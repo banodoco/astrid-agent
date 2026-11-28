@@ -9,6 +9,7 @@ import math
 import shutil
 import subprocess
 from dataclasses import asdict
+from contextvars import ContextVar
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Mapping
@@ -24,6 +25,10 @@ from .masks import (
 from .request import H3Request, H3RequestError, _asset_ids
 from .request_v2 import branch_for, timeline_image_limit_error
 
+
+_MEASURED_SOURCE_PROBES: ContextVar[Mapping[str, Mapping[str, Any]]] = ContextVar(
+    "h3_measured_source_probes", default={},
+)
 
 class _GrantConflictError(PreparationError, CompilationError):
     """Early refusal retaining the compiler boundary's established catch type."""
@@ -252,7 +257,7 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
                 active_video.append(grant)
     for first, second in zip(active_video, active_video[1:]):
         if first["seed"] != second["seed"]:
-            raise _GrantConflictError(f"{first['id']} and {second['id']} conflict on shared sampler field seed: {first['seed']} versus {second['seed']}")
+            raise _GrantConflictError(f"{first['id']} and {second['id']} conflict on shared sampler field seed: {first['seed']} versus {second['seed']}; different seeds require separate sequential passes")
         first_refs = _reference_port_order(tuple(row["occurrence"] for row in first["references"]), reference_modalities)
         second_refs = _reference_port_order(tuple(row["occurrence"] for row in second["references"]), reference_modalities)
         if first_refs != second_refs:
@@ -761,13 +766,13 @@ def _fps_text(rate: Fraction | None) -> str:
 
 
 def _check_source_av_rate(
-    asset_id: str, path: Path, *, expected_size: tuple[int, int] = DEFAULT_SIZE, probe: Mapping[str, Any] | None = None,
+    asset_id: str, path: Path, *, expected_size: tuple[int, int] = DEFAULT_SIZE,
 ) -> None:
     """Reject a source-backed video that is not exactly 24/1 CFR or whose audio and video diverge."""
     ffprobe = shutil.which("ffprobe")
     if ffprobe is None:
         raise _missing_ffprobe(f"{SOURCE_AV_RATE_CODE}: source {asset_id!r} rate check requires ffprobe")
-    payload = probe
+    payload = _MEASURED_SOURCE_PROBES.get().get(str(path))
     if payload is None:
         try:
             result = subprocess.run(
@@ -892,12 +897,14 @@ def _check_source_av_rates(request: H3Request, assets: list[dict[str, Any]], mea
             continue
         digest = next((row.get("sha256") for row in assets if row["asset"] == asset_id), None)
         probe = (measured or {}).get(digest, {}).get("_probe")
-        if probe is not None:
-            _check_source_av_rate(asset_id, path, expected_size=expected_size, probe=probe)
-        elif expected_size == DEFAULT_SIZE:
-            _check_source_av_rate(asset_id, path)
-        else:
-            _check_source_av_rate(asset_id, path, expected_size=expected_size)
+        token = _MEASURED_SOURCE_PROBES.set({str(path): probe} if probe is not None else {})
+        try:
+            if expected_size == DEFAULT_SIZE:
+                _check_source_av_rate(asset_id, path)
+            else:
+                _check_source_av_rate(asset_id, path, expected_size=expected_size)
+        finally:
+            _MEASURED_SOURCE_PROBES.reset(token)
 
 
 def _v2_mask_schedule(
@@ -1353,8 +1360,7 @@ def prepare_request(
             guide for item in request.value["media"] if item.get("role") == "timeline"
             for edit in item.get("edit", []) for guide in edit.get("guides", [])
         }
-        return {
-            **_resolved_job(original_request, resolved_original, original_assets, measurements, source_conform, source_binding_asset, original_bindings),
+        manifest = {
             **({"managed_source": dict(frozen_source["managed_source"])} if frozen_source is not None else {}),
             "source_conform": source_conform,
             "original_request_digest": original_request.digest,
@@ -1389,6 +1395,14 @@ def prepare_request(
             "status": "prepared" if not unresolved else "requires_resolution",
             "runtime_submission": "eligible" if not unresolved else "blocked_until_resolution",
         }
+        try:
+            manifest.update(_resolved_job(original_request, resolved_original, original_assets, measurements,
+                                          source_conform, source_binding_asset, original_bindings))
+        except CompilationError as exc:
+            manifest.update(status="blocked_until_compilation", runtime_submission="blocked_until_compilation")
+            exc.preparation = manifest
+            raise
+        return manifest
     try:
         schedule = build_mask_schedule(request)
     except MaskScheduleError as exc:

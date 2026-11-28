@@ -103,10 +103,17 @@ def plan_request(
     plan_path.unlink(missing_ok=True)
     intent_digest = request.digest
     preparation = None
+    preparation_error = None
     if request.value.get("version") == 2:
         # The planner expands ordered passes above compilation, after the
         # job's measured clocks have resolved the author's time expressions.
-        preparation = prepare_request(request, asset_map=asset_map)
+        try:
+            preparation = prepare_request(request, asset_map=asset_map)
+        except CompilationError as exc:
+            preparation = getattr(exc, "preparation", None)
+            if not isinstance(preparation, Mapping):
+                raise
+            preparation_error = exc
         request = H3Request(value=preparation["request"], digest=preparation["request_digest"])
     spec = canonical_spec(request)
     passes = spec.sampling_passes()
@@ -222,6 +229,8 @@ def plan_request(
     warnings.extend({"code": "h3.plan.preparation_warning", **row} for row in preparation.get("warnings", []))
     compiled: dict[str, Any] = {}
     try:
+        if preparation_error is not None:
+            raise preparation_error
         compiled = compile_preparation(preparation, out_dir=root / "compilation")
     except CompilationError as exc:
         error = H3RequestError(

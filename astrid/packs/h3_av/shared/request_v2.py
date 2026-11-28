@@ -606,14 +606,6 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
                 raise H3RequestError(f"{item['occurrence_id']} cannot be both conditioning and replacement audio")
             item["use"] = next(iter(uses), "conditioning")
     settings = _settings(raw.get("settings", {}))
-    reference_counts = {
-        "Picture": sum(item["role"] == "reference" and item.get("modality") == "image" for item in occurrences),
-        "Video": sum(item["role"] == "reference" and item.get("modality") == "video" for item in occurrences),
-        "Audio": sum(item["role"] == "reference" and (item.get("modality") == "audio" or item.get("modality") == "video" and item.get("audio", True)) for item in occurrences),
-    }
-    for kind, ordinal in re.findall(r"<(Picture|Video|Audio)\s+(\d+)>", prompt):
-        if not 1 <= int(ordinal) <= reference_counts[kind]:
-            raise H3RequestError(f"<{kind} {ordinal}> names no reference; placed items and guides have no prompt tags")
     if duration_fraction is None:
         ends: list[Fraction] = []
         for item in occurrences:
@@ -642,6 +634,14 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
     if duration_fraction is not None:
         _ticks(duration_fraction, FPS, "duration")
     _validate_character_swap_media(settings, occurrences, continuation)
+    reference_counts = {
+        "Picture": sum(item["role"] == "reference" and item.get("modality") == "image" for item in occurrences),
+        "Video": sum(item["role"] == "reference" and item.get("modality") == "video" for item in occurrences),
+        "Audio": sum(item["role"] == "reference" and (item.get("modality") == "audio" or item.get("modality") == "video" and item.get("audio", True)) for item in occurrences),
+    }
+    for kind, ordinal in re.findall(r"<(Picture|Video|Audio)\s+(\d+)>", prompt):
+        if not 1 <= int(ordinal) <= reference_counts[kind]:
+            raise H3RequestError(f"<{kind} {ordinal}> names no reference; placed items and guides have no prompt tags")
     value = {"version": 2, "prompt": prompt, "duration": duration, "media": occurrences, "settings": settings, "continuation": continuation, "profile": PROFILE, "output_count": 1}
     value["canvas"] = {"width": width, "height": height}
     if lead_in != DEFAULT_LEAD_IN:
