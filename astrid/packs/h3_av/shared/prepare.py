@@ -30,6 +30,10 @@ _MEASURED_SOURCE_PROBES: ContextVar[Mapping[str, Mapping[str, Any]]] = ContextVa
     "h3_measured_source_probes", default={},
 )
 
+_MEASURED_CONDITIONING_INPUTS: ContextVar[Mapping[str, Any]] = ContextVar(
+    "h3_measured_conditioning_inputs", default={},
+)
+
 class _GrantConflictError(PreparationError, CompilationError):
     """Early refusal retaining the compiler boundary's established catch type."""
 
@@ -405,10 +409,11 @@ def _reference_size(
         w, h = width, height
     return {"width": max(32, round(w / 32) * 32), "height": max(32, round(h / 32) * 32)}
 
-def _admit_conditioning(request: H3Request, assets: list[dict[str, Any]], warnings: list[dict[str, str]] | None = None, *, original_measurements: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+def _admit_conditioning(request: H3Request, assets: list[dict[str, Any]], warnings: list[dict[str, str]] | None = None) -> list[dict[str, Any]]:
     """Apply the shared reference table before scheduling any paid/runtime work."""
     from .compose import _number, _streams
     warnings = warnings if warnings is not None else []
+    original_measurements = _MEASURED_CONDITIONING_INPUTS.get()
     resolved = {str(row["asset"]): Path(str(row["path"])) for row in assets
                 if row.get("status") == "resolved" and isinstance(row.get("path"), str)}
     refs = [row for row in request.value["media"] if row.get("role") == "reference" and row.get("use") != "replacement"]
@@ -1256,7 +1261,11 @@ def prepare_request(
         still_error = timeline_image_limit_error(request.value)
         if still_error:
             raise PreparationError(still_error)
-        conditioning_measurements = _admit_conditioning(request, assets, warnings, original_measurements=measurements)
+        token = _MEASURED_CONDITIONING_INPUTS.set(measurements)
+        try:
+            conditioning_measurements = _admit_conditioning(request, assets, warnings)
+        finally:
+            _MEASURED_CONDITIONING_INPUTS.reset(token)
         if branch_for(request) == "source_free" and not request.value["media"]:
             warnings.append({"limit": "text_only_documented_use", "message": "Text-only generation is outside the documented use of the Ref2VA checkpoint."})
         if branch_for(request) == "source_backed_v2v":
@@ -1360,6 +1369,9 @@ def prepare_request(
             guide for item in request.value["media"] if item.get("role") == "timeline"
             for edit in item.get("edit", []) for guide in edit.get("guides", [])
         }
+        adapter_value = copy.deepcopy(request.value)
+        for item in adapter_value["media"]:
+            item.pop("resolved_streams", None)
         manifest = {
             **({"managed_source": dict(frozen_source["managed_source"])} if frozen_source is not None else {}),
             "source_conform": source_conform,
@@ -1368,7 +1380,7 @@ def prepare_request(
             "schema_version": 2,
             "kind": "h3_av_preparation",
             "request_digest": request.digest,
-            "request": request.value,
+            "request": adapter_value,
             "media": {"fps": float(fps), "width": int(width), "height": int(height), "sample_rate": int(sample_rate)},
             "assets": assets,
             "conditioning_measurements": conditioning_measurements,

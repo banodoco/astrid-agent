@@ -133,8 +133,6 @@ def _interval(value: Any, path: str, clock: Fraction) -> tuple[list[int | Fracti
     start, end = map(Fraction, expressions)
     if end <= start:
         raise H3RequestError(f"{path} must have end > start")
-    if any((t * clock).denominator != 1 for t in (start, end)):
-        return expressions, None
     return [_time_value(start), _time_value(end)], [_ticks(start, clock, f"{path}[0]"), _ticks(end, clock, f"{path}[1]")]
 
 
@@ -640,7 +638,7 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
         "Audio": sum(item["role"] == "reference" and (item.get("modality") == "audio" or item.get("modality") == "video" and item.get("audio", True)) for item in occurrences),
     }
     for kind, ordinal in re.findall(r"<(Picture|Video|Audio)\s+(\d+)>", prompt):
-        if not 1 <= int(ordinal) <= reference_counts[kind]:
+        if not 1 <= int(ordinal) <= reference_counts[kind] and any(item["role"] == "timeline" for item in occurrences):
             raise H3RequestError(f"<{kind} {ordinal}> names no reference; placed items and guides have no prompt tags")
     value = {"version": 2, "prompt": prompt, "duration": duration, "media": occurrences, "settings": settings, "continuation": continuation, "profile": PROFILE, "output_count": 1}
     value["canvas"] = {"width": width, "height": height}
