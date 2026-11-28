@@ -176,7 +176,13 @@ def materialize_file_map(request: H3Request, files: Mapping[str, Any], destinati
     destination = destination.resolve()
     paths: dict[str, str] = {}
     identities: list[dict[str, Any]] = []
-    for asset_id in _asset_ids(request):
+    asset_ids = list(_asset_ids(request))
+    if request.value.get("version") == 2:
+        for item in request.value["media"]:
+            alias = f"h3-original:{item['occurrence_id']}"
+            if item.get("role") == "timeline" and item.get("modality") == "video" and alias in files:
+                asset_ids.append(alias)
+    for asset_id in dict.fromkeys(asset_ids):
         value = files.get(asset_id)
         if not isinstance(value, str) or not value:
             raise PreparationError(f"asset {asset_id!r} needs a file in asset_map before task submission")

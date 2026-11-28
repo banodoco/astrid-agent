@@ -36,6 +36,20 @@ def _measure_originals(assets: list[dict[str, Any]]) -> dict[str, Any]:
         digest = asset.get("sha256")
         if not digest or digest in measured:
             continue
+        try:
+            from PIL import Image
+            with Image.open(asset["path"]) as picture:
+                picture_width, picture_height = picture.size
+                picture.verify()
+            measured[digest] = {"sha256": digest, "tracks": [
+                {"stream": "video", "index": 0, "clock": Fraction(24), "start_pts": Fraction(0),
+                 "exclusive_end": Fraction(1, 24), "duration": Fraction(1, 24), "count": 1,
+                 "time_base": "1/24", "first_pts": 0, "channels": None, "channel_layout": None,
+                 "width": picture_width, "height": picture_height}
+            ]}
+            continue
+        except (ImportError, OSError, ValueError):
+            pass
         probe = None
         executable = shutil.which("ffprobe")
         if executable:
@@ -71,7 +85,7 @@ def _measure_originals(assets: list[dict[str, Any]]) -> dict[str, Any]:
             frames = [row for row in (probe or {}).get("frames", []) if row.get("stream_index") == stream.get("index")]
             if frames:
                 count = len(frames) if kind == "video" else sum(int(row.get("nb_samples", 0)) for row in frames)
-                if kind == "audio" and count:
+                if count:
                     duration = Fraction(count, clock)
                 timestamp = frames[0].get("best_effort_timestamp")
                 if timestamp is not None and stream.get("time_base"):
@@ -173,7 +187,8 @@ def _conform_identity(conform: Mapping[str, Any] | None) -> dict[str, Any] | Non
 
 def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str, Any]],
                   measurements: Mapping[str, Any], source_conform: Any,
-                  source_binding_asset: str | None = None) -> dict[str, Any]:
+                  source_binding_asset: str | None = None,
+                  original_bindings: Mapping[str, str] | None = None) -> dict[str, Any]:
     """Freeze path-free job semantics separately from prepared file bindings."""
     from .generation import GenerationInputs
     from .compile import _reference_port_order
@@ -194,7 +209,7 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
         asset = by_asset.get(item["asset"], {})
         conformed = bool(source_conform and item["role"] == "timeline" and item.get("modality") == "video")
         bindings.append({"occurrence": occurrence, "asset": item["asset"], "sha256": asset.get("sha256"),
-                         "prepared_asset": source_binding_asset if conformed else item["asset"],
+                         "prepared_asset": source_binding_asset if conformed else (original_bindings or {}).get(occurrence, item["asset"]),
                          "tracks": copy.deepcopy(item.get("resolved_streams", {})),
                          "conform": _conform_identity(source_conform) if conformed else None,
                          "conform_transform": "trim_fill" if conformed else "identity",
@@ -426,11 +441,16 @@ def _admit_conditioning(request: H3Request, assets: list[dict[str, Any]], warnin
             continue
         measurement["bound_file"] = str(path)
         if modality == "image":
+            digest = next((row.get("sha256") for row in assets if row["asset"] == item["asset"]), None)
+            track = next(iter((original_measurements or {}).get(digest, {}).get("tracks", [])), {})
             try:
-                from PIL import Image
-                with Image.open(path) as image:
-                    width, height = image.size
-                    image.verify()
+                if "width" in track and "height" in track:
+                    width, height = track["width"], track["height"]
+                else:
+                    from PIL import Image
+                    with Image.open(path) as image:
+                        width, height = image.size
+                        image.verify()
             except Exception as exc:
                 raise PreparationError(f"conditioning image metadata is unreadable: {item['occurrence_id']}") from exc
             measurement["tracks"] = ["video"]
@@ -448,6 +468,9 @@ def _admit_conditioning(request: H3Request, assets: list[dict[str, Any]], warnin
             raise PreparationError(f"conditioning clip 2–15 seconds: {item['occurrence_id']} has no {modality} stream")
         stream = streams[0]
         measured = _number(stream.get("duration"))
+        measured_tracks = (original_measurements or {}).get(digest, {}).get("tracks", [])
+        if measured is None:
+            measured = next((_number(row["duration"]) for row in measured_tracks if row["stream"] == modality), None)
         width, height = stream.get("width"), stream.get("height")
         if (
             modality == "video"
@@ -512,6 +535,8 @@ def _admit_conditioning(request: H3Request, assets: list[dict[str, Any]], warnin
             if not audio_streams:
                 raise PreparationError(f"conditioning soundtrack trim: {item['occurrence_id']} requests audio but the video has no audio stream")
             audio_duration = _number(audio_streams[0].get("duration"))
+            if audio_duration is None:
+                audio_duration = next((_number(row["duration"]) for row in measured_tracks if row["stream"] == "audio"), None)
             if audio_duration is None:
                 raise PreparationError(f"conditioning soundtrack trim: cannot measure soundtrack for {item['occurrence_id']}")
             audio_start, audio_end = start, end
@@ -1004,10 +1029,10 @@ def _v2_mask_schedule(
 
 
 def _validate_frozen_source(request: H3Request, source: Mapping[str, Any], path: Path,
-                            envelope: Mapping[str, Any], *, canvas: tuple[int, int]) -> dict[str, Any]:
+                            envelope: Mapping[str, Any], *, canvas: tuple[int, int], intent_digest: str | None = None) -> dict[str, Any]:
     """Verify the controller's sealed derivative before using local coordinates."""
     record = envelope.get("conform")
-    if (envelope.get("version") != 1 or envelope.get("request_digest") != request.digest
+    if (envelope.get("version") != 1 or envelope.get("request_digest") != (intent_digest or request.digest)
             or envelope.get("asset") != source.get("asset") or not isinstance(record, Mapping)):
         raise PreparationError("prepared source identity does not match the original request")
     origin, output = record.get("source"), record.get("output")
@@ -1027,6 +1052,11 @@ def _validate_frozen_source(request: H3Request, source: Mapping[str, Any], path:
                  and output["frames"] == expected_frames
                  and output["fps"] == 24 and (output["width"], output["height"]) == canvas
                  and output["range_seconds"] == [0, expected_frames / 24])
+        selected_audio = source.get("resolved_streams", {}).get("audio")
+        if selected_audio is not None:
+            expected_audio = [Fraction(value, 48000) for value in selected_audio["range"]]
+            actual_audio = [Fraction(str(value)) for value in origin.get("audio_range_seconds", origin["range_seconds"])]
+            valid = valid and expected_audio == actual_audio
         digest = output["sha256"]
         original_digest = origin["sha256"]
     except (KeyError, TypeError, ValueError, ZeroDivisionError, IndexError) as exc:
@@ -1114,12 +1144,35 @@ def prepare_request(
     original_request = request
     source_conform = None
     source_binding_asset = None
+    original_bindings = {}
     is_v2 = request.value.get("version") == 2
     measurements = {}
     resolved_original = request
     if is_v2:
-        original_assets = _resolve_assets(request, asset_map)
-        measurements = _measure_originals(original_assets)
+        original_asset_map = dict(asset_map or {})
+        if frozen_source is not None:
+            for item in request.value["media"]:
+                alias = f"h3-original:{item['occurrence_id']}"
+                if item.get("role") == "timeline" and item.get("modality") == "video" and alias in original_asset_map:
+                    original_asset_map[item["asset"]] = original_asset_map[alias]
+        original_assets = _resolve_assets(request, original_asset_map)
+        frozen_origin = (frozen_source or {}).get("conform", {}).get("source", {})
+        frozen_measurement = frozen_origin.get("original_measurement")
+        frozen_assets = []
+        for row in original_assets:
+            if (isinstance(frozen_measurement, Mapping) and row["asset"] == frozen_source.get("asset")
+                    and row.get("sha256") == frozen_source.get("conform", {}).get("output", {}).get("sha256")):
+                if frozen_measurement.get("sha256") != frozen_origin.get("sha256"):
+                    raise PreparationError("prepared source provenance is malformed")
+                row["sha256"] = frozen_origin["sha256"]
+                row["size"] = frozen_origin.get("original_size", row["size"])
+                measurements[row["sha256"]] = dict(frozen_measurement)
+            else:
+                if (frozen_source is not None and row["asset"] == frozen_source.get("asset")
+                        and frozen_origin.get("sha256") and row.get("sha256") != frozen_origin["sha256"]):
+                    raise PreparationError("prepared source original digest does not match its media handle")
+                frozen_assets.append(row)
+        measurements.update(_measure_originals(frozen_assets))
         try:
             request = _resolve_v2_job_times(request, original_assets, measurements)
         except H3RequestError as exc:
@@ -1135,26 +1188,50 @@ def prepare_request(
         if isinstance(source, Mapping) and source.get("range") and asset_map and source["asset"] in asset_map:
             from .conform import conform_source
             from .engine_facts import facts
-            original_path = Path(asset_map[source["asset"]])
+            original_path = Path(original_asset_map[source["asset"]]) if is_v2 else Path(asset_map[source["asset"]])
             source_binding_asset = source["asset"]
             if is_v2 and any(item is not source and item["asset"] == source["asset"] for item in request.value["media"]):
-                source_binding_asset = f"h3-prepared:{source['occurrence_id']}"
+                original_alias = f"h3-original:{source['occurrence_id']}"
+                asset_map = dict(asset_map)
+                asset_map[original_alias] = str(original_path)
+                original_bindings = {item["occurrence_id"]: original_alias for item in request.value["media"]
+                                     if item is not source and item["asset"] == source["asset"]}
             start, end = source["range"]
             if frozen_source is None:
+                selections = {}
+                if is_v2:
+                    streams = source.get("resolved_streams", {})
+                    picture = tuple(str(Fraction(t, 24)) for t in streams.get("video", {}).get("range", []))
+                    soundtrack = tuple(str(Fraction(t, 48000)) for t in streams.get("audio", {}).get("range", []))
+                    if picture and soundtrack and picture != soundtrack:
+                        selections = {"video_range": picture, "audio_range": soundtrack}
                 source_conform = conform_source(
                     original_path, Path(out_dir) / "conformed-source", start=str(start), end=str(end),
                     fit=source.get("fit", "fill"),
-                    validate=facts().measure_source_av, canvas=(width, height),
+                    validate=facts().measure_source_av, canvas=(width, height), **selections,
                 )
+                if is_v2:
+                    from .request_v2 import json_times
+                    original = next(row for row in original_assets if row["asset"] == source["asset"])
+                    if source_conform["source"]["sha256"] != original["sha256"]:
+                        raise PreparationError("source changed while conforming")
+                    source_conform["source"]["original_measurement"] = json_times({key: val for key, val in measurements[original["sha256"]].items() if key != "_probe"})
+                    source_conform["source"]["original_size"] = original["size"]
+                    (Path(out_dir) / "conformed-source" / "manifest.json").write_text(
+                        json.dumps(source_conform, indent=2) + "\n", encoding="utf-8")
                 asset_map = dict(asset_map)
                 asset_map[source_binding_asset] = str(Path(out_dir) / "conformed-source" / "source.mp4")
             else:
-                source_conform = _validate_frozen_source(request, source, original_path, frozen_source, canvas=(width, height))
+                prepared_path = Path(asset_map.get(source_binding_asset, original_path))
+                source_conform = _validate_frozen_source(request, source, prepared_path, frozen_source, canvas=(width, height), intent_digest=original_request.digest)
             adjusted = copy.deepcopy(request.value)
             if is_v2:
                 from .request_v2 import _identity_value, json_times
                 adjusted_source = adjusted["media"][source_index]
                 adjusted_source["asset"] = source_binding_asset
+                for item in adjusted["media"]:
+                    if item["occurrence_id"] in original_bindings:
+                        item["asset"] = original_bindings[item["occurrence_id"]]
                 span = Fraction(str(end)) - Fraction(str(start))
                 adjusted_source["range"] = [Fraction(0), span]
                 adjusted_source["resolved_range"] = [0, int(span * 24)]
@@ -1277,7 +1354,7 @@ def prepare_request(
             for edit in item.get("edit", []) for guide in edit.get("guides", [])
         }
         return {
-            **_resolved_job(original_request, resolved_original, original_assets, measurements, source_conform, source_binding_asset),
+            **_resolved_job(original_request, resolved_original, original_assets, measurements, source_conform, source_binding_asset, original_bindings),
             **({"managed_source": dict(frozen_source["managed_source"])} if frozen_source is not None else {}),
             "source_conform": source_conform,
             "original_request_digest": original_request.digest,
