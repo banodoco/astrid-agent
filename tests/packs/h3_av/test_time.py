@@ -3,12 +3,19 @@ from __future__ import annotations
 import json
 from fractions import Fraction
 from pathlib import Path
+import subprocess
 import wave
 
 import pytest
 
 from astrid.packs.h3_av.shared.errors import PreparationError
-from astrid.packs.h3_av.shared.prepare import prepare_request, validate_resolved_job
+from astrid.packs.h3_av.shared.compile import CompilationError, compile_preparation
+from astrid.packs.h3_av.shared.prepare import (
+    _GrantConflictError,
+    _resolved_job,
+    prepare_request,
+    validate_resolved_job,
+)
 from astrid.packs.h3_av.shared.request import H3RequestError, normalize_request
 from astrid.packs.h3_av.shared.request_v2 import json_times, resolve_time
 
@@ -226,3 +233,78 @@ def test_audio_occurrences_and_reference_tail_survive_prepare_copy_and_build_sta
     loaded = load_build_state(state_dir)
     assert loaded["preparation"]["job"] == prepared["job"]
     assert loaded["preparation"]["job_digest"] == prepared["job_digest"]
+
+
+@pytest.mark.parametrize("fixed", [True, False], ids=["fixed-audio", "generated-audio"])
+def test_video_seed_and_audio_grant_prepare_and_compile_together(
+    tmp_path: Path, fixed: bool,
+) -> None:
+    source = tmp_path / "source.mkv"
+    voice = tmp_path / "voice.wav"
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=64x64:r=24:d=1",
+        "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono", "-t", "1",
+        "-c:v", "ffv1", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", str(source),
+    ], check=True, capture_output=True)
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono",
+        "-t", "1", "-c:a", "pcm_s16le", str(voice),
+    ], check=True, capture_output=True)
+
+    audio_edit = {"stream": "audio", "during": [0, 1]}
+    if fixed:
+        audio_edit["guides"] = ["voice"]
+    media = [{
+        "id": "source", "asset": "source", "role": "timeline", "modality": "video",
+        "at": {"frame": 0}, "range": [0, 1],
+        "edit": [
+            {"stream": "video", "during": [0, 1], "mask": {"full_frame": True}, "seed": 11},
+            audio_edit,
+        ],
+    }]
+    if fixed:
+        media.append({"id": "voice", "asset": "voice", "role": "reference", "modality": "audio", "range": [0, 1]})
+    request = normalize_request({
+        "version": 2, "prompt": "Regenerate the picture and soundtrack.", "duration": 1,
+        "media": media, "settings": {"seed": 11}, "output": {"size": [64, 64]},
+    })
+
+    prepared = prepare_request(request, asset_map={"source": str(source), "voice": str(voice)})
+    assert prepared["job"]["sampling"]["seed"] == 11
+    grants = {grant["stream"]: grant for grant in prepared["job"]["grants"]}
+    assert grants["video"]["seed"] == 11
+    assert grants["audio"]["seed"] == (None if fixed else 11)
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    assert compiled["capabilities"]["edit_binding"]["seed"] == prepared["job"]["sampling"]["seed"] == 11
+
+
+@pytest.mark.parametrize("conflict", ["seed", "references"])
+def test_precompile_video_grant_conflicts_are_dual_class_and_name_both_grants(conflict: str) -> None:
+    edits = [
+        {"stream": "video", "during": [0, 1], "mask": {"full_frame": True}},
+        {"stream": "video", "during": [1, 2], "mask": {"full_frame": True}},
+    ]
+    references = []
+    if conflict == "seed":
+        edits[0]["seed"], edits[1]["seed"] = 11, 12
+        expected = r"source\.edit\[0\].*source\.edit\[1\].*seed"
+    else:
+        references = [
+            {"id": "guide-a", "asset": "a.png", "role": "reference", "modality": "image"},
+            {"id": "guide-b", "asset": "b.png", "role": "reference", "modality": "image"},
+        ]
+        edits[0]["guides"], edits[1]["guides"] = ["guide-a"], ["guide-b"]
+        expected = r"source\.edit\[0\].*source\.edit\[1\].*reference set"
+    request = normalize_request({
+        "version": 2, "prompt": "Check simultaneous video grants.", "duration": 2,
+        "media": [{
+            "id": "source", "asset": "source.mp4", "role": "timeline", "modality": "video",
+            "at": {"frame": 0}, "range": [0, 2], "edit": edits,
+        }, *references],
+        "settings": {"seed": 11},
+    })
+
+    with pytest.raises(_GrantConflictError, match=expected) as caught:
+        _resolved_job(request, request, [], {}, None)
+    assert isinstance(caught.value, PreparationError)
+    assert isinstance(caught.value, CompilationError)

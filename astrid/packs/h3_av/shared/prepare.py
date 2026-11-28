@@ -13,7 +13,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any, Mapping
 
-from .errors import PreparationError
+from .errors import CompilationError, PreparationError
 from .generation import _BUILDER_SLOT_VALUES, DEFAULT_SIZE, LIMITS
 from .masks import (
     MaskScheduleError,
@@ -23,6 +23,10 @@ from .masks import (
 )
 from .request import H3Request, H3RequestError, _asset_ids
 from .request_v2 import branch_for, timeline_image_limit_error
+
+
+class _GrantConflictError(PreparationError, CompilationError):
+    """Early refusal retaining the compiler boundary's established catch type."""
 
 
 def _measure_originals(assets: list[dict[str, Any]]) -> dict[str, Any]:
@@ -172,14 +176,18 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
                   source_binding_asset: str | None = None) -> dict[str, Any]:
     """Freeze path-free job semantics separately from prepared file bindings."""
     from .generation import GenerationInputs
+    from .compile import _reference_port_order
     from .request_v2 import effective_settings, json_times
     from .stages import stable_digest
     value = resolved.value
     placed, grants, conditioning, bindings = [], [], [], []
     by_asset = {row["asset"]: row for row in assets}
     by_name = {row.get("id", row["occurrence_id"]): row["occurrence_id"] for row in value["media"]}
+    references = {row.get("id", row["occurrence_id"]): row for row in value["media"] if row["role"] == "reference"}
+    reference_modalities = {row["occurrence_id"]: row.get("modality") for row in references.values()}
+    default_references = [name for name, row in references.items() if row.get("use") != "replacement"]
     settings = effective_settings(resolved)
-    seeds = []
+    active_video = []
     for item in value["media"]:
         occurrence = item["occurrence_id"]
         name = item.get("id", occurrence)
@@ -218,17 +226,34 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
                            "interval": [start, min(int(Fraction(value["duration"]) * clock), start + count)],
                            "source_offset": selected[0], "clock": clock})
         for index, edit in enumerate(item.get("edit", [])):
+            guides = edit.get("guides", default_references if edit["stream"] == "video" and edit["action"] == "generate" else [])
             grant = {"id": f"{name}.edit[{index}]", "occurrence": occurrence,
                      "stream": edit["stream"], "interval": list(edit["resolved"]["range"]),
                      "action": edit["action"], "region": edit.get("mask"),
                      "strength": edit.get("strength", 1), "seed": edit.get("seed", settings.get("seed")),
-                     "references": [{"id": guide, "occurrence": by_name[guide]} for guide in edit.get("guides", [])]}
+                     "references": [{"id": guide, "occurrence": by_name[guide]} for guide in guides]}
             grants.append(grant)
-            if grant["action"] == "generate" and grant["strength"] > 0:
-                seeds.append(grant)
-    for first, second in zip(seeds, seeds[1:]):
+            if grant["stream"] == "video" and grant["action"] == "generate" and grant["strength"] > 0:
+                active_video.append(grant)
+    for first, second in zip(active_video, active_video[1:]):
         if first["seed"] != second["seed"]:
-            raise PreparationError(f"{first['id']} and {second['id']} conflict on shared sampler field seed")
+            raise _GrantConflictError(f"{first['id']} and {second['id']} conflict on shared sampler field seed: {first['seed']} versus {second['seed']}")
+        first_refs = _reference_port_order(tuple(row["occurrence"] for row in first["references"]), reference_modalities)
+        second_refs = _reference_port_order(tuple(row["occurrence"] for row in second["references"]), reference_modalities)
+        if first_refs != second_refs:
+            raise _GrantConflictError(
+                f"{first['id']} and {second['id']} conflict on reference set "
+                f"{[row['id'] for row in first['references']]} versus {[row['id'] for row in second['references']]}: "
+                "different reference sets require separate sequential passes"
+            )
+    pass_seed = active_video[0]["seed"] if active_video else settings["seed"]
+    for grant in grants:
+        if grant["action"] != "generate" or grant["strength"] == 0:
+            grant["seed"] = None
+        elif grant["stream"] == "audio":
+            # Supplied PCM is spliced, while generated audio shares the paired
+            # sampler's effective seed rather than imposing a second default.
+            grant["seed"] = None if grant["references"] else pass_seed
     # Subtract only full-stream permissions. A spatial grant still leaves
     # protected pixels and cannot discharge a second exact picture owner.
     owners = []
@@ -252,7 +277,7 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
                 "fps": 24, "sample_rate": 48000, "frames": int(Fraction(value["duration"]) * 24)},
         placed=tuple(placed), grants=tuple(grants), conditioning=tuple(conditioning), prompt=value["prompt"],
         model={"base": settings.get("model"), "adapters": [settings["adapter"]] if settings.get("adapter") else []},
-        sampling={key: val for key, val in settings.items() if key not in {"model", "adapter"}},
+        sampling={**{key: val for key, val in settings.items() if key not in {"model", "adapter"}}, "seed": pass_seed},
         passes=({"id": "pass-1"},), branches=({"id": "omni", "encoder": "Omni"},)))
     job = json.loads(json.dumps(json_times(job)))
     # Physical locators remain in preparation.assets, outside the sealed job.
