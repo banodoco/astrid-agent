@@ -103,6 +103,11 @@ def _sealed_plan(compilation: Mapping[str, Any], *, preparation: Mapping[str, An
     if "size" in compilation:
         plan["size"] = dict(compilation["size"])
     if isinstance(preparation, Mapping):
+        if "job" in preparation:
+            from .prepare import validate_resolved_job
+            validate_resolved_job(preparation)
+            plan["job_digest"] = preparation["job_digest"]
+            plan["resolved_job"] = preparation["job"]
         plan["warnings"] = [dict(row) for row in preparation.get("warnings", []) if isinstance(row, Mapping)]
         if isinstance(preparation.get("resource_estimate"), Mapping):
             plan["resource_estimate"] = dict(preparation["resource_estimate"])
@@ -204,7 +209,8 @@ def compile_stages(request: H3Request, files: Mapping[str, Any], destination: Pa
     if publish_source is not None and frozen_source is not None:
         raise PreparationError("worker handoff cannot publish a prepared source again")
     if publish_source is not None and preparation.get("source_conform"):
-        source_id = _authoritative_source_asset_id(request)
+        prepared_request = H3Request(value=preparation["request"], digest=preparation["request_digest"])
+        source_id = _authoritative_source_asset_id(prepared_request)
         source = Path(paths[source_id])
         expected = preparation["source_conform"]["output"]["sha256"]
         published_path, descriptor = publish_source(source, expected)
@@ -251,6 +257,8 @@ def load_build_state(directory: Path) -> dict[str, Any]:
     if request.digest != state["request_digest"]:
         raise ValueError("h3 build state does not match its request digest; rebuild this request")
     preparation = state["preparation"]
+    from .prepare import validate_resolved_job
+    validate_resolved_job(preparation)
     if preparation["request"].get("version") == 2:
         preparation["request"] = read_prepared_request(
             preparation["request"], preparation["request_digest"], require_normalized_v2=True,

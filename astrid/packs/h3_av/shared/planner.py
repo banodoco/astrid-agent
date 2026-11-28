@@ -101,6 +101,13 @@ def plan_request(
     # A failed replacement must not leave an older successful plan visible.
     plan_path = root / "plan.json"
     plan_path.unlink(missing_ok=True)
+    intent_digest = request.digest
+    preparation = None
+    if request.value.get("version") == 2:
+        # The planner expands ordered passes above compilation, after the
+        # job's measured clocks have resolved the author's time expressions.
+        preparation = prepare_request(request, asset_map=asset_map)
+        request = H3Request(value=preparation["request"], digest=preparation["request_digest"])
     spec = canonical_spec(request)
     passes = spec.sampling_passes()
     if not passes:
@@ -153,7 +160,8 @@ def plan_request(
         plan = json_times(plan)
         facts().write_json_atomic(plan_path, plan)
         return plan
-    preparation = prepare_request(request, asset_map=asset_map)
+    if preparation is None:
+        preparation = prepare_request(request, asset_map=asset_map)
     if preparation["unresolved_assets"]:
         raise H3RequestError(
             f"Plan assets are unresolved: {preparation['unresolved_assets']}",
@@ -239,7 +247,8 @@ def plan_request(
                          f"Composition removes {timing['trim']['tail_frames']} excess H3 tail frames"})
     plan = {
         "schema_version": 1, "kind": "h3_av_plan", "status": "planned",
-        "request_digest": request.digest, "spec": asdict(spec),
+        "request_digest": intent_digest, "spec": asdict(spec),
+        **({"resolved_job": preparation["job"], "job_digest": preparation["job_digest"]} if "job" in preparation else {}),
         "bindings": {"assets": preparation["assets"], "regions": regions,
                      "runtime": _runtime_bindings(compiled)},
         "timing": timing, "previews": previews, "pass_count": 1 if joint_still else len(passes),
