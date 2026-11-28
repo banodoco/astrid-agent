@@ -200,7 +200,8 @@ def build(inputs, files, out, *, engine=None, check_runtime=False, publish_sourc
     plan = {**stages._sealed_plan(compilation, preparation=preparation), "request_digest": request.digest}
     if preparation.get("source_conform"):
         plan["source_conform"] = preparation["source_conform"]
-    source_id = stages._authoritative_source_asset_id(request)
+    prepared_request = stages.H3Request(value=preparation["request"], digest=preparation["request_digest"])
+    source_id = stages._authoritative_source_asset_id(prepared_request)
     source = paths[source_id] if source_id else None
     if any(item.get("role") == "timeline" and item.get("modality") == "image" for item in request.value.get("media", [])):
         source = str(work / "plan" / "compile" / "prepared-still-source.mkv")

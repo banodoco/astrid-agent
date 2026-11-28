@@ -1713,6 +1713,13 @@ def compose_candidate(
     schedule = preparation.get("mask_schedule")
     if not isinstance(schedule, Mapping):
         raise CompositionError("preparation is missing mask_schedule")
+    if "job" in preparation:
+        from .prepare import schedule_from_job
+        try:
+            schedule = schedule_from_job(preparation)
+        except ValueError as exc:
+            raise CompositionError(str(exc)) from exc
+        preparation = {**preparation, "mask_schedule": schedule}
     if source is not None and baseline is not None:
         raise CompositionError("source and baseline are mutually exclusive")
     if source is None:

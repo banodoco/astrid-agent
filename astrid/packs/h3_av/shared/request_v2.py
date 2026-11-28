@@ -49,7 +49,7 @@ _MODALITIES = {"image", "video", "audio"}
 _ROLES = {"timeline", "reference"}
 
 
-def _fraction(value: Any, path: str, *, minimum: Fraction = Fraction(0)) -> Fraction:
+def _fraction(value: Any, path: str, *, minimum: Fraction | None = Fraction(0)) -> Fraction:
     if isinstance(value, bool):
         raise H3RequestError(f"{path} must be a rational number")
     try:
@@ -63,7 +63,7 @@ def _fraction(value: Any, path: str, *, minimum: Fraction = Fraction(0)) -> Frac
             raise ValueError
     except (ValueError, ZeroDivisionError):
         raise H3RequestError(f"{path} must be a rational number") from None
-    if result < minimum:
+    if minimum is not None and result < minimum:
         raise H3RequestError(f"{path} must be >= {minimum}")
     return result
 
@@ -96,7 +96,9 @@ def _read_times(raw: Mapping[str, Any]) -> dict[str, Any]:
     value = deepcopy(dict(raw))
 
     def time(item: Any, path: str) -> Any:
-        return _time_value(_fraction(item, path)) if isinstance(item, str) else item
+        if isinstance(item, Mapping):
+            return {key: time(val, path) for key, val in item.items()}
+        return _time_value(_fraction(item, path, minimum=None)) if isinstance(item, str) and item != "end" else item
 
     if "duration" in value:
         value["duration"] = time(value["duration"], "duration")
@@ -106,8 +108,8 @@ def _read_times(raw: Mapping[str, Any]) -> dict[str, Any]:
             continue
         if isinstance(item.get("range"), (list, tuple)):
             item["range"] = [time(t, "media.range") for t in item["range"]]
-        if isinstance(item.get("at"), dict) and "seconds" in item["at"]:
-            item["at"]["seconds"] = time(item["at"]["seconds"], "media.at.seconds")
+        if "at" in item:
+            item["at"] = time(item["at"], "media.at")
         edits = item.get("edit")
         for edit in edits if isinstance(edits, list) else []:
             if isinstance(edit, dict) and isinstance(edit.get("during"), (list, tuple)):
@@ -125,11 +127,62 @@ def _ticks(value: Fraction, clock: Fraction, path: str) -> int:
 def _interval(value: Any, path: str, clock: Fraction) -> tuple[list[int | Fraction], list[int]]:
     if not isinstance(value, (list, tuple)) or len(value) != 2:
         raise H3RequestError(f"{path} must be [start, end]")
-    start = _fraction(value[0], f"{path}[0]")
-    end = _fraction(value[1], f"{path}[1]")
+    expressions = [_time_expression(t, f"{path}[{i}]") for i, t in enumerate(value)]
+    if any(isinstance(t, Mapping) or t == "end" or Fraction(t) < 0 for t in expressions):
+        return expressions, None
+    start, end = map(Fraction, expressions)
     if end <= start:
         raise H3RequestError(f"{path} must have end > start")
     return [_time_value(start), _time_value(end)], [_ticks(start, clock, f"{path}[0]"), _ticks(end, clock, f"{path}[1]")]
+
+
+def _time_expression(value: Any, path: str) -> Any:
+    """Keep units and end-relative intent until a measured clock is available."""
+    if value == "end":
+        return value
+    if isinstance(value, Mapping):
+        _unknown(value, {"frame", "frames", "seconds", "sample", "samples"}, path)
+        if len(value) != 1:
+            raise H3RequestError(f"{path} must contain exactly one time unit")
+        unit, number = next(iter(value.items()))
+        parsed = "end" if number == "end" else _fraction(number, path, minimum=None)
+        if unit != "seconds" and parsed != "end" and parsed.denominator != 1:
+            raise H3RequestError(f"{path}.{unit} must be an integer")
+        return {unit: parsed if parsed == "end" else _time_value(parsed)}
+    return _time_value(_fraction(value, path, minimum=None))
+
+
+def resolve_time(value: Any, *, clock: Fraction, end: int | Fraction | None, path: str,
+                 point: bool = False, source: bool = False) -> int:
+    """Resolve on an integer clock. Source boundaries floor toward earlier ticks.
+
+    For a 6.3s stream the 24fps exclusive boundary is 151, while PCM ends
+    at sample 302400. Negative seconds are added before that floor.
+    """
+    unit = "seconds"
+    if isinstance(value, Mapping):
+        unit, value = next(iter(value.items()))
+    if value == "end":
+        if end is None:
+            raise H3RequestError(f"{path} requires duration or a measured source clock")
+        return math.floor(end) - int(point)
+    number = _fraction(value, path, minimum=None)
+    scale = {"seconds": clock, "frame": clock / FPS, "frames": clock / FPS,
+             "sample": clock / SAMPLE_RATE, "samples": clock / SAMPLE_RATE}[unit]
+    ticks = number * scale
+    if number < 0:
+        if end is None:
+            raise H3RequestError(f"{path} requires duration for an end-relative expression")
+        ticks += end
+    if ticks < 0 or (end is not None and ticks > end):
+        raise H3RequestError(f"{path} is past the measured end or before zero")
+    if source:
+        result = ticks.numerator // ticks.denominator
+    else:
+        result = _ticks(ticks, Fraction(1), path)
+    if result < 0 or (end is not None and (result >= end if point else result > end)):
+        raise H3RequestError(f"{path} is past the measured end or before zero")
+    return result
 
 
 def _asset(value: Any, path: str, modalities: Mapping[str, str] | None) -> tuple[str, str | None]:
@@ -156,7 +209,12 @@ def _asset(value: Any, path: str, modalities: Mapping[str, str] | None) -> tuple
 
 
 def _at(value: Any, path: str) -> tuple[dict[str, int | Fraction], int]:
-    item = _object(value, path) or {}
+    parsed = _time_expression(value, path)
+    if not isinstance(parsed, Mapping):
+        return parsed, None
+    if any(t == "end" or Fraction(t) < 0 for t in parsed.values()) or next(iter(parsed)) not in {"frame", "seconds"}:
+        return parsed, None
+    item = parsed
     _unknown(item, {"frame", "seconds"}, path)
     if len(item) != 1:
         raise H3RequestError(f"{path} must contain exactly one of frame or seconds")
@@ -381,7 +439,7 @@ def _identity_value(value: Mapping[str, Any]) -> dict[str, Any]:
     media = []
     for item in value["media"]:
         row = {key: val for key, val in item.items()
-               if key not in {"inspection", "modality_inferred", "resolved_at", "resolved_range"}}
+               if key not in {"inspection", "modality_inferred", "resolved_at", "resolved_range", "resolved_streams"}}
         if item.get("modality_inferred"):
             row.pop("modality", None)
             row.pop("use", None)
@@ -521,7 +579,6 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
     audio_uses: dict[str, set[str]] = {}
     for item in occurrences:
         if item["role"] != "timeline": continue
-        if item["resolved_at"]["value"] in {other["resolved_at"]["value"] for other in occurrences if other is not item and other["role"] == "timeline"}: raise H3RequestError("conflicting hard anchors share the same placement")
         for edit in item["edit"]:
             guides = edit.get("guides", [])
             fixed = edit["stream"] == "audio" and edit["action"] == "generate" and bool(guides)
@@ -536,7 +593,7 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
                 if target.get("modality") == "audio":
                     audio_uses.setdefault(target["occurrence_id"], set()).add("replacement" if fixed else "conditioning")
                 selected = target.get("resolved_range")
-                if fixed and selected is not None:
+                if fixed and selected is not None and edit["resolved"]["range"] is not None:
                     first, last = edit["resolved"]["range"]
                     if selected[1] - selected[0] < last - first:
                         raise H3RequestError(f"replacement audio length must match or exceed the edited span: {guide!r} is shorter than {last - first} samples at {SAMPLE_RATE} Hz")
@@ -552,19 +609,37 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
         for item in occurrences:
             if item["role"] != "timeline":
                 continue
+            if item["resolved_at"]["value"] is None:
+                raise H3RequestError(f"{item.get('id', item['occurrence_id'])}.at requires duration for an end-relative expression")
             start = Fraction(item["resolved_at"]["value"], int(FPS))
             resolved_range = item.get("resolved_range")
             if isinstance(resolved_range, list) and len(resolved_range) == 2:
                 range_clock = SAMPLE_RATE if item.get("modality") == "audio" else int(FPS)
                 span = Fraction(resolved_range[1] - resolved_range[0], range_clock)
-            else:
+            elif item.get("modality") == "image":
                 span = Fraction(1, int(FPS))
+            else:
+                # The original stream, rather than a one-frame placeholder,
+                # determines the canvas after measurement in preparation.
+                ends = []
+                break
             ends.append(start + span)
-        if not ends: raise H3RequestError("duration is required for a wholly generative request")
-        duration_fraction = max(ends)
-        duration = _time_value(duration_fraction)
-    _ticks(duration_fraction, FPS, "duration")
+        if not ends and not any(item["role"] == "timeline" for item in occurrences):
+            raise H3RequestError("duration is required for a wholly generative request")
+        if ends:
+            duration_fraction = max(ends)
+            duration = _time_value(duration_fraction)
+    if duration_fraction is not None:
+        _ticks(duration_fraction, FPS, "duration")
     _validate_character_swap_media(settings, occurrences, continuation)
+    reference_counts = {
+        "Picture": sum(item["role"] == "reference" and item.get("modality") == "image" for item in occurrences),
+        "Video": sum(item["role"] == "reference" and item.get("modality") == "video" for item in occurrences),
+        "Audio": sum(item["role"] == "reference" and (item.get("modality") == "audio" or item.get("modality") == "video" and item.get("audio", True)) for item in occurrences),
+    }
+    for kind, ordinal in re.findall(r"<(Picture|Video|Audio)\s+(\d+)>", prompt):
+        if not 1 <= int(ordinal) <= reference_counts[kind] and any(item["role"] == "timeline" for item in occurrences):
+            raise H3RequestError(f"<{kind} {ordinal}> names no reference; placed items and guides have no prompt tags")
     value = {"version": 2, "prompt": prompt, "duration": duration, "media": occurrences, "settings": settings, "continuation": continuation, "profile": PROFILE, "output_count": 1}
     value["canvas"] = {"width": width, "height": height}
     if lead_in != DEFAULT_LEAD_IN:

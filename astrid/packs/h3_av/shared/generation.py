@@ -352,6 +352,8 @@ class GenerationInputs:
     prompt: str
     model: Mapping[str, Any]
     sampling: Mapping[str, Any]
+    passes: tuple[Mapping[str, Any], ...] = ()
+    branches: tuple[Mapping[str, Any], ...] = ()
 
 
 
