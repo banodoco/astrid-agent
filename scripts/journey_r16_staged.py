@@ -18,8 +18,9 @@ def _write(path: Path, value: dict) -> None:
     os.replace(temporary, path)
 
 
-def execute(*, candidate, expected, collectors, validators, evidence: Path, cleanup):
-    """Stop at the first missing, failed or rejected stage; retain all prior receipts.
+def execute(*, candidate, expected, collectors, validators, evidence: Path, cleanup,
+            dependencies=None):
+    """Run stages whose dependencies passed, retaining evidence and failures.
 
     Validators return a list of errors, and receive a copy of the current
     partial receipt. Missing collectors or validators are explicitly not run.
@@ -28,14 +29,29 @@ def execute(*, candidate, expected, collectors, validators, evidence: Path, clea
     evidence.mkdir(parents=True, exist_ok=True)
     receipt = {'format': 'astrid-r16-journey/v1', 'candidate': deepcopy(candidate),
                'expected': deepcopy(expected), 'stages': []}
+    legacy_order = dependencies is None
+    if legacy_order:
+        dependencies = {name: STAGES[:index] for index, name in enumerate(STAGES)}
+    if set(dependencies) != set(STAGES):
+        raise ValueError('dependencies must describe every stage')
+    for index, name in enumerate(STAGES):
+        if any(dep not in STAGES[:index] for dep in dependencies[name]):
+            raise ValueError(f'{name}: dependency must precede stage')
     report = {'status': 'not-run', 'stages': {name: 'not-run' for name in STAGES},
-              'failure': None, 'cleanup': 'not-run'}
+              'failure': None, 'failures': {}, 'cleanup': 'not-run'}
     _write(evidence / 'report.json', report)
     try:
         for name in STAGES:
+            if any(report['stages'][dep] != 'pass' for dep in dependencies[name]):
+                if not legacy_order:
+                    report['stages'][name] = 'skipped-dependent'
+                    _write(evidence / 'report.json', report)
+                continue
             if name not in collectors or name not in validators:
-                report['failure'] = f'{name}: collector or validator not implemented'
-                break
+                error = f'{name}: collector or validator not implemented'
+                report['failures'][name] = error
+                report['failure'] = report['failure'] or error
+                continue
             try:
                 item = collectors[name](deepcopy(receipt))
                 if not isinstance(item, dict) or 'stage' in item:
@@ -50,12 +66,13 @@ def execute(*, candidate, expected, collectors, validators, evidence: Path, clea
                 report['stages'][name] = 'pass'
             except Exception as exc:
                 report['stages'][name] = 'failed'
-                report['failure'] = f'{name}: {type(exc).__name__}: {exc}'
-                break
+                error = f'{name}: {type(exc).__name__}: {exc}'
+                report['failures'][name] = error
+                report['failure'] = report['failure'] or error
             finally:
                 _write(evidence / 'partial-receipt.json', receipt)
                 _write(evidence / 'report.json', report)
-        else:
+        if all(value == 'pass' for value in report['stages'].values()):
             errors = receipt_errors(receipt)
             if errors:
                 report['failure'] = 'complete receipt: ' + '; '.join(errors)

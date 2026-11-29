@@ -221,8 +221,8 @@ def projection_chain_errors(before: dict, saved: dict, rollback: dict, reupdate:
 
 # Complete offline receipt contract. Collectors are responsible for capturing
 # observations independently; these checks do not turn claims into observations.
-STAGES = ('admission', 'fixture', 'before_projection', 'update', 'candidate_save',
-          'candidate_projection', 'baseline', 'failure', 'rollback',
+STAGES = ('admission', 'fixture', 'before_projection', 'baseline', 'update', 'candidate_save',
+          'candidate_projection', 'failure', 'rollback',
           'rollback_projection', 'old_edit', 'reupdate', 'final_projection')
 
 
@@ -258,7 +258,6 @@ def receipt_errors(receipt: dict) -> list[str]:
                 or not fixture['revision'] or not fixture['digest']):
             raise ValueError('three-media saved fixture incomplete')
         initial = s['update']
-        errors.extend('initial update: ' + e for e in hosted_reupdate_errors(initial['record'], candidate, initial['installed'], ''))
         for name, old_revision, position, identity in (
             ('candidate_save', fixture['revision'], 2, candidate),
             ('old_edit', s['candidate_save']['revision'], 3, admitted),
@@ -271,10 +270,12 @@ def receipt_errors(receipt: dict) -> list[str]:
                     or item['runtime'] != identity['runtime']):
                 raise ValueError(f'{name} save or Runtime identity mismatch')
         baseline = s['baseline']
-        if baseline['project_revision'] != s['candidate_save']['revision']:
-            raise ValueError('R15 baseline does not preserve candidate-saved revision')
+        if baseline['project_revision'] != fixture['revision']:
+            raise ValueError('R15 baseline does not identify the initial fixture revision')
         failed = s['failure']
         journal = failed['journal']
+        if initial['record'] != failed['record'] or initial['installed'] != failed['staged']:
+            raise ValueError('candidate save and failure must belong to the same forced update')
         errors.extend('failed attempt: ' + e for e in failed_hosted_attempt_errors(failed['record'], journal, candidate, failed['staged']))
         fault = failed['fault']
         if (fault['operation_id'] != failed['record']['request']['operation_id'] or not fault['mechanism']
@@ -294,9 +295,9 @@ def receipt_errors(receipt: dict) -> list[str]:
         reupdate = s['reupdate']
         errors.extend('re-update: ' + e for e in hosted_reupdate_errors(reupdate['record'], candidate, reupdate['installed'],
                       failed['record']['request']['operation_id']))
-        ops = [initial['record']['request']['operation_id'], failed['record']['request']['operation_id'], reupdate['record']['request']['operation_id']]
-        if len(set(ops)) != 3:
-            raise ValueError('hosted operations must be distinct')
+        ops = [failed['record']['request']['operation_id'], reupdate['record']['request']['operation_id']]
+        if len(set(ops)) != 2:
+            raise ValueError('forced update and re-update must be distinct')
         if initial['served_app_sha'] != candidate['app'] or reupdate['served_app_sha'] != candidate['app'] or failed['staged']['served_app_sha'] != candidate['app']:
             raise ValueError('candidate served App identity mismatch')
         snapshots = []

@@ -71,3 +71,36 @@ def test_complete_checker_rejects_forged_stage_passes(tmp_path):
     report = run(tmp_path, receipt, collectors, validators)
     assert report['status'] == 'failed'
     assert report['failure'].startswith('complete receipt:')
+
+
+def test_independent_stage_runs_after_projection_failure_and_dependents_skip(tmp_path):
+    receipt, collectors, validators = setup()
+    validators['before_projection'] = lambda _: ['bundle-dropped-on-save']
+    dependencies = {name: STAGES[:i] for i, name in enumerate(STAGES)}
+    dependencies['failure'] = ('admission', 'fixture')
+    dependencies['rollback'] = ('failure',)
+    calls = []
+    for name in ('failure', 'rollback'):
+        original = collectors[name]
+        collectors[name] = lambda receipt, name=name, original=original: (calls.append(name), original(receipt))[1]
+    report = execute(candidate=receipt['candidate'], expected=receipt['expected'], collectors=collectors,
+                     validators=validators, dependencies=dependencies, evidence=tmp_path, cleanup=lambda: None)
+    assert calls == ['failure', 'rollback']
+    assert report['stages']['before_projection'] == 'failed'
+    assert report['stages']['update'] == 'skipped-dependent'
+    assert report['stages']['failure'] == report['stages']['rollback'] == 'pass'
+    assert report['status'] == 'failed' and 'bundle-dropped-on-save' in report['failure']
+    assert (tmp_path / 'failure.json').exists() and (tmp_path / 'rollback.json').exists()
+
+
+def test_independent_failures_are_all_recorded(tmp_path):
+    receipt, collectors, validators = setup()
+    dependencies = {name: STAGES[:i] for i, name in enumerate(STAGES)}
+    dependencies['failure'] = ('admission', 'fixture')
+    validators['before_projection'] = lambda _: ['missing bundle']
+    validators['failure'] = lambda _: ['missing witness']
+    report = execute(candidate=receipt['candidate'], expected=receipt['expected'], collectors=collectors,
+                     validators=validators, dependencies=dependencies, evidence=tmp_path, cleanup=lambda: None)
+    assert 'missing bundle' in report['failures']['before_projection']
+    assert 'missing witness' in report['failures']['failure']
+    assert (tmp_path / 'failure.json').exists()

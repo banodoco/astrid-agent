@@ -20,16 +20,19 @@ def complete_receipt():
         from scripts.journey_r16_start import installed_manifest_bytes
         item['manifest_sha256'] = hashlib.sha256(installed_manifest_bytes(manifest.encode())).hexdigest()
         item['served_app_sha'] = R15['app']
-    initial = reupdate_evidence()
     final = reupdate_evidence()
-    initial['record']['request']['operation_id'] = '1' * 32
-    initial['record']['final']['operation_id'] = '1' * 32
     projections = projection_evidence()
     projections['candidate'].update(candidate)
     projections['saved']['agent_sha'], projections['saved']['app_sha'] = candidate['agent'], candidate['app']
     projections['reupdate']['agent_sha'], projections['reupdate']['app_sha'] = candidate['agent'], candidate['app']
     seed = {'config': {'x': 1}, 'registry': {'x': 1}, 'bundle': {'x': 1}}
     digest = hashlib.sha256(b'{"x":1}').hexdigest()
+    journal = rollback['journal']
+    proof = {'phases': [{**journal, 'step': step} for step in ('switched', 'rollback_selected', 'rolled_back')],
+             'witness': 'reject epoch=1 boot=1 pid=42 operation=' + 'a' * 32 + ' step=switched current=new port=17340 errno=ECONNREFUSED\n',
+             'installer_log': 'Traceback (most recent call last)\nverify\nVerificationError: expected endpoint: http://127.0.0.1:17340; discovery runtime_instance_id: candidate-instance',
+             'last_run': {'format': 'astrid-last-run/v1', 'kind': 'rolled-back', 'exit_code': 1,
+                          'mode': 'update', 'start': 15, 'still': 15, 'target': 16}, 'port': 17340}
     def projection(name, revision):
         snap = copy.deepcopy(projections[name])
         snap.update(source_bundle_sha256=digest, excluded_fields=[])
@@ -38,11 +41,11 @@ def complete_receipt():
         'admission': {'manifest': manifest, 'served_app_sha': R15['app'], 'installed': admitted},
         'fixture': {'project': 'p', 'timeline': 't', 'media': ['image', 'video', 'audio'], 'revision': 'r1', 'digest': 'd1'},
         'before_projection': projection('before', 'r1'),
-        'update': {'record': initial['record'], 'installed': initial['final'], 'served_app_sha': candidate['app']},
+        'update': {'record': failed['record'], 'installed': {**failed['staged'], 'served_app_sha': candidate['app']}, 'served_app_sha': candidate['app']},
         'candidate_save': {'project': 'p', 'timeline': 't', 'previous_revision': 'r1', 'revision': 'r2', 'digest': 'd2', 'clip': 'video', 'position': 2, 'runtime': candidate['runtime']},
         'candidate_projection': projection('saved', 'r2'),
-        'baseline': {'project_revision': 'r2', 'installed': rollback['before']},
-        'failure': {'record': failed['record'], 'staged': {**failed['staged'], 'served_app_sha': candidate['app']}, 'journal': rollback['journal'], 'fault': {'operation_id': 'a' * 32, 'mechanism': 'injected', 'armed': True, 'health_failed': True, 'cleaned': True, 'evidence': 'health log'}},
+        'baseline': {'project_revision': 'r1', 'installed': rollback['before']},
+        'failure': {'record': failed['record'], 'staged': {**failed['staged'], 'served_app_sha': candidate['app']}, 'journal': rollback['journal'], 'fault': {'operation_id': 'a' * 32, 'mechanism': 'injected', 'armed': True, 'health_failed': True, 'cleaned': True, 'evidence': 'health log', 'proof': proof}},
         'rollback': {'job': rollback['job'], 'installed': rollback['after'], 'opened_project': 'p', 'opened_revision': 'r2'},
         'rollback_projection': projection('rollback', 'r2'),
         'old_edit': {'project': 'p', 'timeline': 't', 'previous_revision': 'r2', 'revision': 'r3', 'digest': 'd3', 'clip': 'video', 'position': 3, 'runtime': R15['runtime']},
@@ -93,6 +96,13 @@ def test_forced_failure_and_projection_provenance_required():
     assert receipt_errors(data)
     data = complete_receipt()
     data['stages'][STAGES.index('final_projection')]['seed']['bundle'] = {'changed': True}
+    assert receipt_errors(data)
+
+
+def test_candidate_save_and_forced_rollback_share_one_update():
+    data = complete_receipt()
+    data['stages'][STAGES.index('update')]['record'] = copy.deepcopy(data['stages'][STAGES.index('update')]['record'])
+    data['stages'][STAGES.index('update')]['record']['request']['operation_id'] = '1' * 32
     assert receipt_errors(data)
 
 
