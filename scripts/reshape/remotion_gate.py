@@ -205,6 +205,12 @@ def _install(tools: RemotionTools, env: dict[str, str]) -> None:
     )
     _validate_install()
     _check_free_space()
+    print(
+        "Remotion dependencies installed. The render browser is not downloaded by this gate; "
+        f"fetch it once with: {tools.node} remotion/scripts/fetch-shared-browser.mjs "
+        "(run from the remotion/ directory), or set ASTRID_REMOTION_BROWSER_EXECUTABLE.",
+        file=sys.stderr,
+    )
 
 
 def main() -> int:

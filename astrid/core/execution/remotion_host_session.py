@@ -24,6 +24,7 @@ from .process_group import popen_owned_group, observe_tree, verify_tree_absent, 
 from .warm_hold import WarmHolds, idle_seconds
 
 _LIMIT = 8 * 1024 * 1024
+_STDERR_TAIL = 2048
 _client = None
 # Environment a render request may carry. Each key is checked in _validate_request;
 # the project itself is already the host-fixed projectDir and is not repeated here.
@@ -184,6 +185,32 @@ class HostRemotionSession:
         # Retain only bounded original-child diagnostics, never env values.
         self._stderr.extend(chunk)
         del self._stderr[:-65536]
+
+    def _stderr_tail(self, limit=_STDERR_TAIL):
+        """Last *limit* bytes of the child's stderr, redacted.
+
+        A reader thread drains the pipe into the buffer, so this never blocks
+        on the live pipe.
+        """
+        text = bytes(self._stderr[-limit:]).decode("utf-8", "replace").strip()
+        if not text:
+            return ""
+        from astrid.core.rendering.transport import _redact_log
+        return _redact_log(text, secret_values=())
+
+    def _settle_stderr(self, timeout=1.0):
+        """Give a just-exited child's stderr reader a bounded moment to hit EOF."""
+        try:
+            self.process.wait(timeout=timeout)
+        except Exception:
+            return
+        thread = getattr(self._stderr_reader, "_thread", None)
+        if thread is not None:
+            thread.join(timeout=timeout)
+
+    def _with_stderr(self, message):
+        tail = self._stderr_tail()
+        return f"{message}\nRemotion child stderr (last {_STDERR_TAIL} bytes):\n{tail}" if tail else message
 
     def _close_pipes(self):
         close_pipe_workers(self._stdout_reader, self._stderr_reader, self._stdin_writer)
@@ -388,7 +415,7 @@ class HostRemotionSession:
             if lease not in self._leases or self._closed:
                 raise RuntimeError("renderer task lease is not active")
             if self.uncertain:
-                raise RuntimeError("original host renderer cleanup is unresolved") from self.uncertain
+                raise RuntimeError(self._with_stderr("original host renderer cleanup is unresolved")) from self.uncertain
             if set(frame) != {"identity", "request"} or not isinstance(frame["identity"], str):
                 raise ValueError("invalid renderer lease request")
             request = frame["request"]
@@ -406,6 +433,13 @@ class HostRemotionSession:
                 # A failed transport/start never authorizes replacement.
                 if self.process is not None and self.uncertain is None:
                     self.uncertain = error
+                if isinstance(error, EOFError) and self.process is not None:
+                    # The child died mid-exchange: say why, to the user and the host log.
+                    self._settle_stderr()
+                    detailed = self._with_stderr(f"{error}: the Remotion child exited unexpectedly"
+                                                 f" (exit status {self.process.poll()})")
+                    self._report(detailed)
+                    raise EOFError(detailed) from error
                 raise
 
     def release(self, lease):

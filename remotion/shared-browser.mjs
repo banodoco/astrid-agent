@@ -3,7 +3,7 @@
 // Remotion downloads its browser into `<project>/node_modules/.remotion` (the
 // nearest package.json above the cwd), so each stack carried its own 193 MB
 // copy. This module points Remotion at one copy per Remotion version under
-// ~/Library/Caches/astrid-remotion-browser/<version>/, which
+// <user cache dir>/astrid-remotion-browser/<version>/ (see sharedBrowserRoot), which
 // scripts/fetch-shared-browser.mjs fills once. When that copy is absent the
 // functions return null and Remotion keeps its per-project default, so nothing
 // here downloads during a render.
@@ -22,8 +22,19 @@ export const BROWSER_ENV = 'ASTRID_REMOTION_BROWSER_EXECUTABLE';
 const here = typeof import.meta.url === 'string' ? path.dirname(fileURLToPath(import.meta.url)) : null;
 const defaultProjectRoot = () => (here === null ? process.cwd() : here);
 
-export const sharedBrowserRoot = () =>
-  path.join(os.homedir(), 'Library', 'Caches', 'astrid-remotion-browser');
+// The per-user cache directory for the platform: ~/Library/Caches on macOS, %LOCALAPPDATA% on Windows,
+// $XDG_CACHE_HOME (when absolute) or ~/.cache elsewhere.
+export const sharedBrowserRoot = ({
+  platform = process.platform,
+  env = process.env,
+  home = os.homedir(),
+} = {}) => {
+  const name = 'astrid-remotion-browser';
+  if (platform === 'darwin') return path.join(home, 'Library', 'Caches', name);
+  if (platform === 'win32') return path.win32.join(env.LOCALAPPDATA || path.win32.join(home, 'AppData', 'Local'), name);
+  const xdg = env.XDG_CACHE_HOME;
+  return path.posix.join(xdg && path.posix.isAbsolute(xdg) ? xdg : path.posix.join(home, '.cache'), name);
+};
 
 // Remotion's own layout inside a download: chrome-headless-shell/<platform>/<dir>/<executable>.
 export function browserPlatformDir(platform = process.platform, arch = process.arch) {
