@@ -1004,7 +1004,8 @@ def cpu_h3_install(session, monkeypatch, request):
         "bytes": len(model), "sha256": hashlib.sha256(model).hexdigest(),
     }]}
     model_results = [DownloadResult("cpu-model", str(model_path), "skipped", len(model), hashlib.sha256(model).hexdigest(), True, 0)]
-    if getattr(request, "param", None) == "outer":
+    if (getattr(request, "param", None) == "outer"
+            or getattr(request, "include_h3_model_inventory", False)):
         from tests.helpers.h3_native_engine import prepare_outer_service
 
         # The outer profile replaces this one-model resolver inventory with

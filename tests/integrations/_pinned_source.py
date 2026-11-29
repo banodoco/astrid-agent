@@ -119,7 +119,8 @@ def attached_comfy(comfy, port=0):
 
 
 @contextlib.contextmanager
-def pinned_cpu_install(session, monkeypatch, tmp_path, comfy_source, *, include_custom_sources=False):
+def pinned_cpu_install(session, monkeypatch, tmp_path, comfy_source, *, include_custom_sources=False,
+                       include_h3_model_inventory=False):
     """Reuse the verified native CPU installation with both real source pins.
 
     The shared fixture supplies an isolated environment, its hash-bound lock,
@@ -150,7 +151,8 @@ def pinned_cpu_install(session, monkeypatch, tmp_path, comfy_source, *, include_
     profile = SimpleNamespace(comfy_source=comfy_source,
         extra_launch_flags=('--use-ck-attention', '--disable-comfy-compiler'),
         standin_distributions={'torch': '2.10.0+cu130', 'comfy-kitchen': '0.2.35', 'comfy-aimdo': '0.5.5'},
-        include_custom_sources=include_custom_sources)
+        include_custom_sources=include_custom_sources,
+        include_h3_model_inventory=include_h3_model_inventory)
     installation = managed_install.__wrapped__(pinned_session, monkeypatch, profile, tmp_path)
     installed = next(installation)
     try:

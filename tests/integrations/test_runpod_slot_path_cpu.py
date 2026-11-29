@@ -59,7 +59,7 @@ def pinned_h3_managed_install(session, monkeypatch, tmp_path, pinned_comfy_sourc
     canonical = _PRODUCT_LOAD_RECIPE("comfyui", "linux-x86_64-cu130")
     session = (*session[:2], replace(session[2], sources=canonical.sources), *session[3:])
     with pinned_cpu_install(session, monkeypatch, tmp_path, pinned_comfy_source,
-                            include_custom_sources=True) as installed:
+                            include_custom_sources=True, include_h3_model_inventory=True) as installed:
         yield installed
 
 SLOTS = sorted(SLOT_DEFAULTS)
@@ -520,9 +520,9 @@ def test_h3_av_through_the_runpod_machine(tmp_path, monkeypatch, real_runtime, t
     request = json.loads(H3_REQUEST.read_text())
     request["media"][0]["asset"]["id"] = "source"
     request["prompt"] += " reference https://example.com/a?q=1"
-    # The tiny installed supervisor fixture narrows recipe sources to its two
-    # launch dependencies. The managed H3 job still sees the product recipe's
-    # exact pinned custom-node identities, as a real RunPod installation does.
+    # The CPU install retains every product source pin and a full H3 declared
+    # model inventory; only model bytes and the full inference environment are
+    # omitted. Restore the canonical graph recipe for the controller build.
     monkeypatch.setattr(_engine_recipe, "load_recipe", _PRODUCT_LOAD_RECIPE)
     registry_cache = tmp_path / "vibecomfy-registry-cache"
     monkeypatch.setenv("VIBECOMFY_REGISTRY_CACHE", str(registry_cache))
