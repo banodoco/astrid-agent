@@ -12,7 +12,7 @@ from astrid.core.generation.engine_facts import comfyui_facts
 from astrid.packs.h3_av.shared import engine_facts
 from astrid.packs.h3_av.shared.compile import CompilationError, compile_preparation
 from astrid.packs.h3_av.shared.compose import compose_candidate
-from astrid.packs.h3_av.shared.prepare import prepare_request
+from astrid.packs.h3_av.shared.prepare import PreparationError, prepare_request
 from astrid.packs.h3_av.shared.request import normalize_request
 from astrid.packs.h3_av.shared.verify import verify_candidate
 from tests.packs.h3_av.test_source_frame_fit import (
@@ -68,6 +68,14 @@ def _mask(path: Path, *, size: tuple[int, int]) -> Path:
 
 
 def _request(fit: str):
+    if fit == "fill":
+        return normalize_request({
+            "version": 2, "duration": 1, "prompt": "Change only the moving masked region.",
+            "media": [{"id": "source", "asset": "source.mp4", "role": "timeline", "modality": "video",
+                       "at": {"frame": 0}, "range": [0, 1],
+                       "edit": [{"stream": "video", "during": [0, 1], "mask": {"asset": "mask.mkv"}}]}],
+            "settings": {"steps": 8, "seed": 7},
+        })
     return normalize_request({
         "version": 1,
         "operation": "edit",
@@ -175,8 +183,15 @@ def test_non16x9_source_masked_edit_preserves_prepared_baseline_on_cpu(
 def test_non16x9_mask_edit_rejects_mask_in_original_source_dimensions(
     tmp_path: Path, monkeypatch, fit: str,
 ) -> None:
-    with pytest.raises(CompilationError, match=r"640x480.*1024x576"):
-        _prepare_compile(tmp_path, fit, (INPUT_WIDTH, INPUT_HEIGHT), monkeypatch)
+    if fit == "fill":
+        with pytest.raises(PreparationError) as caught:
+            _prepare_compile(tmp_path, fit, (INPUT_WIDTH, INPUT_HEIGHT), monkeypatch)
+        assert str(caught.value) == "mask video 'mask.mkv': regional video mask 'mask.mkv' is 640x480 but the source is 1024x576"
+        assert not (tmp_path / "compiled").exists()
+    else:
+        with pytest.raises(CompilationError, match=r"640x480.*1024x576"):
+            _prepare_compile(tmp_path, fit, (INPUT_WIDTH, INPUT_HEIGHT), monkeypatch)
+
 
 
 @pytest.mark.ffmpeg

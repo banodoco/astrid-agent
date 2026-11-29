@@ -49,6 +49,13 @@ def _source(
 
 
 def _request(*, fit: str | None = None):
+    if fit is None:
+        return normalize_request({
+            "version": 2, "duration": 1.5, "prompt": "Preserve the selected source interval.",
+            "media": [{"id": "source", "asset": "source", "role": "timeline", "modality": "video",
+                       "at": {"frame": 0}, "range": [0.5, 2.0]}],
+            "settings": {"seed": 7, "steps": 8},
+        })
     source = {"asset": "source", "range": [0.5, 2.0]}
     if fit is not None:
         source["fit"] = fit
@@ -99,7 +106,7 @@ def test_prepare_request_conforms_nonzero_source_range_and_records_provenance(
     assert derived.is_file()
     assert preparation["original_request_digest"] == request.digest
     assert record["source"]["sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
-    assert record["source"]["range_seconds"] == ["0.5", "2.0"]
+    assert record["source"]["range_seconds"] == (["1/2", "2"] if request.value["version"] == 2 else ["0.5", "2.0"])
     assert record["output"] == {
         "file": "source.mp4",
         "sha256": hashlib.sha256(derived.read_bytes()).hexdigest(),
@@ -116,7 +123,9 @@ def test_prepare_request_conforms_nonzero_source_range_and_records_provenance(
     prepared_asset = next(row for row in preparation["assets"] if row["asset"] == "source")
     assert prepared_asset["path"] == str(derived.resolve())
     assert prepared_asset["sha256"] == record["output"]["sha256"]
-    assert preparation["request"]["source"]["range"] == [0.0, 1.5]
+    source = (preparation["request"]["media"][0] if request.value["version"] == 2
+              else preparation["request"]["source"])
+    assert source["range"] == [0.0, 1.5]
     assert preparation["request_digest"] != request.digest
 
     video = next(row for row in _probe(derived)["streams"] if row["codec_type"] == "video")

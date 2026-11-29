@@ -65,7 +65,7 @@ def test_conform_preserves_anamorphic_display_aspect_for_fill_and_fit(tmp_path: 
     assert source_info["display_aspect_ratio"] == "2:1"
 
     monkeypatch.setattr(engine_facts, "_FACTS", comfyui_facts())
-    request = normalize_request({
+    raw = {
         "version": 1,
         "operation": "edit",
         "source": {"asset": "source", "range": [0, 1], "fit": fit},
@@ -75,7 +75,15 @@ def test_conform_preserves_anamorphic_display_aspect_for_fill_and_fit(tmp_path: 
                                   "action": "generate"}], "audio": []},
         "references": [],
         "overrides": {},
-    })
+    }
+    if fit == "fill":
+        raw = {
+            "version": 2, "duration": 1, "prompt": "Preserve the source geometry.",
+            "media": [{"id": "source", "asset": "source", "role": "timeline", "modality": "video",
+                       "at": {"frame": 0}, "range": [0, 1],
+                       "edit": [{"stream": "video", "during": [0, 1], "mask": {"full_frame": True}}]}],
+        }
+    request = normalize_request(raw)
     preparation = prepare_request(request, asset_map={"source": str(tmp_path / "source.mp4")},
                                   out_dir=tmp_path / f"prepared-{fit}")
     conform = preparation["source_conform"]
