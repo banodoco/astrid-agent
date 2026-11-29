@@ -547,7 +547,7 @@ def test_skill_kind_table_matches_describe_and_schema():
     rows = re.findall(r'^\| (\w+) \| (.+?) \| (.+?) \|$', text, re.M)
     kinds = {name.lower(): left + ' ' + right for name, left, right in rows}
     capabilities = describe_entry('h3')['capabilities']
-    available = {name for name, facts in capabilities.items() if facts.get('status') != 'unavailable'}
+    available = {name.lower() for name, facts in capabilities.items() if facts.get('status') != 'unavailable'}
     # Adapter is a settings choice rather than a separate capability row.
     assert available <= kinds.keys()
     schema = json.loads((SKILL.parent.parent / 'schemas/request.v2.json').read_text())
@@ -556,7 +556,8 @@ def test_skill_kind_table_matches_describe_and_schema():
                   'reference': definitions['media']['properties'],
                   'edit': definitions['edit']['properties'],
                   'settings': {**schema['properties'], **definitions['settings']['properties']},
-                  'adapter': definitions['settings']['properties'],
+                  'lora': definitions['settings']['properties'],
+                  'guide': definitions['edit']['properties'],
                   'prompt': schema['properties']}
     for kind, fields in kinds.items():
         if kind not in properties:

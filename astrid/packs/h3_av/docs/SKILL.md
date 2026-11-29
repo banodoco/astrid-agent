@@ -47,8 +47,9 @@ guides are not available yet; use references for whole-shot influence.
 | Place | `media` with `role: timeline` | Keeps placed image, video or audio. |
 | Edit | `edit` on timeline media | Opens a `stream` and `during`; a video `mask` limits the region. |
 | Reference | `media` with `role: reference` | Conditions appearance, motion or sound. |
+| Guide | `guides` on an edit | Selects references for that edit. |
 | Prompt | `prompt` | Describes the desired shot and spoken words. |
-| Adapter | `settings.adapter` | Selects the supported Character Swap process. |
+| LoRA | `settings.adapter` | Selects the supported Character Swap adapter. |
 | Settings | `settings` | Sets process choices including `seed`, `steps` and `turbo`. |
 
 White in a mask permits video change; black protects. A still mask holds its
