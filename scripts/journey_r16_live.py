@@ -8,6 +8,7 @@ from pathlib import Path
 import urllib.request
 
 from . import ci_journey as journey
+from .journey_r16_fixture import save_fixture
 from .journey_r16_start import admit_served_manifest, export_release15
 
 
@@ -47,3 +48,13 @@ def install_release15(*, app: Path, root: Path, data: Path, evidence: Path, orig
     return {'manifest': raw.decode('utf-8'), 'served_app_sha': served_app_sha,
             'installed': installed, 'source': exported, 'version_path': str(version_path),
             'discovery': discovery}
+
+
+def fixture_release15(*, root: Path, data: Path, evidence: Path, media: Path):
+    """Save the three-media fixture through the selected installed Runtime."""
+    _, _, version = journey.installation(root, data)
+    observed = save_fixture(version, data, evidence, media)
+    read = observed['read']
+    return {'project': observed['project'], 'timeline': observed['timeline'],
+            'media': ['image', 'video', 'audio'], 'revision': read['head_revision_id'],
+            'digest': read['head_content_digest'], 'ids': observed['ids'], 'read': read}

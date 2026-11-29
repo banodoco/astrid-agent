@@ -52,3 +52,14 @@ def test_wrong_served_build_stops_before_install(tmp_path, monkeypatch):
         live.install_release15(app=tmp_path, root=tmp_path, data=tmp_path,
                                evidence=tmp_path / 'evidence', origin='https://astrid.haus')
     assert (tmp_path / 'evidence' / 'served-build.json').exists()
+
+
+def test_fixture_receipt_uses_saved_runtime_revision(tmp_path, monkeypatch):
+    version = {'root': str(tmp_path)}
+    monkeypatch.setattr(live.journey, 'installation', lambda root, data: (None, data, version))
+    observed = {'project': 'project', 'timeline': 'timeline', 'ids': {'timeline': 'id'},
+                'read': {'head_revision_id': 'r1', 'head_content_digest': 'd1'}}
+    monkeypatch.setattr(live, 'save_fixture', lambda *args: observed)
+    result = live.fixture_release15(root=tmp_path, data=tmp_path, evidence=tmp_path, media=tmp_path)
+    assert result['revision'] == 'r1' and result['digest'] == 'd1'
+    assert result['media'] == ['image', 'video', 'audio'] and result['read'] == observed['read']
