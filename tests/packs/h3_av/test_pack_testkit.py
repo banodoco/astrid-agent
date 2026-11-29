@@ -1,0 +1,150 @@
+"""CC-14 runs real initialized H3 and its Comfy CPU sampler; no model downloads."""
+import json
+import os
+from pathlib import Path
+
+import pytest
+import yaml
+
+from astrid.packs.h3_av.shared.contributions import ProviderContribution, assemble_snapshot
+from astrid.packs.h3_av.shared.pack_testkit import measure
+
+pytestmark = pytest.mark.engine_deps
+ROOT = Path(__file__).resolve().parents[3]
+ADAPTER = ROOT / 'tests/fixtures/h3_testkit/contributions.py'
+
+
+def snapshot(surfaces=(), *, cost=0, runtime_hooks=(), id='fixture.measurement'):
+    fields = yaml.safe_load((ROOT / 'tests/fixtures/h3_provider/conditioning.yaml').read_text())
+    for key in ('api', 'summary', 'example', 'version', 'effects'):
+        fields.pop(key)
+    fields['sockets'] = ['model']
+    fields['actions'] = []
+    fields['nodes'] = []
+    fields['capabilities'] = {id: fields['capabilities']['fixture.tint']}
+    fields['footprint'] = {'writes': [{'surface': surface, 'mode': 'chain'} for surface in surfaces],
+                           'requirements': [], 'refuses': [], 'cost': cost, 'runtime_hooks': list(runtime_hooks)}
+    provider = ProviderContribution(id, 1, {'pack': 'fixture', 'version': '1', 'digest': 'a' * 64}, fields)
+    return assemble_snapshot({}, [provider], selected=[id])
+
+
+def run(tmp_path, builder, surfaces=(), *, cost=0, runtime_hooks=(), receipt=False):
+    output = tmp_path / 'receipt.json' if receipt else None
+    result = measure(snapshot(surfaces, cost=cost, runtime_hooks=runtime_hooks), {'fixture.measurement': f'{ADAPTER}:{builder}'},
+        engine=Path(os.environ['ASTRID_H3_TESTKIT_ENGINE']), scratch=tmp_path / 'scratch', receipt=output)
+    return result, output
+
+
+def test_real_tiny_h3_one_euler_step_and_receipt(tmp_path):
+    result, receipt = run(tmp_path, 'matching', ['wrapper:diffusion_model/fixture'], receipt=True)
+    assert result['status'] == 'verified compiles', result['findings']
+    assert result['observed']['model_calls'] == 1
+    assert result['observed']['conditioning_keys'] == ['fixture_hint']
+    assert result['observed']['output_shapes'] == [[1, 24, 1, 2, 2], [1, 32, 2, 1]]
+    assert result['observed']['surfaces'] == ['wrapper:diffusion_model/fixture']
+    assert json.loads(receipt.read_text()) == result
+    assert result['snapshot_digest'] == snapshot(['wrapper:diffusion_model/fixture']).digest
+
+
+@pytest.mark.parametrize(('builder', 'finding'), [
+    ('hidden_wrapper', 'undeclared surface: wrapper:diffusion_model/hidden'),
+    ('class_patch', 'global patch: comfy.ldm.minimax.model.MiniMaxH3Model.fixture_global'),
+    ('transient_class_patch', 'global patch: comfy.ldm.minimax.model.MiniMaxH3Model.fixture_global'),
+    ('module_patch', 'global patch: comfy.ldm.minimax.model.FRAME_RESCALE'),
+    ('outside_write', 'write outside managed scratch:'),
+    ('noise_mask', 'forbidden latent write: noise_mask'),
+    ('environment', 'environment read: H3_FIXTURE_SECRET'),
+    ('user_folder', 'user-folder read:'),
+])
+def test_exact_forbidden_findings_and_no_verified_receipt(tmp_path, builder, finding):
+    result, receipt = run(tmp_path, builder, receipt=True)
+    assert result['status'] == 'refused'
+    assert any(row.startswith(finding) for row in result['findings']), result
+    assert not receipt.exists()
+    assert not (tmp_path / 'escaped.txt').exists()
+
+
+@pytest.mark.parametrize(('builder', 'surfaces'), [
+    ('runtime_wrappers', ['wrapper:prepare_sampling/install', 'wrapper:sampler_sample/runtime']),
+    ('weight_patch', ['weights:diffusion_model.video_patch_proj.weight']),
+    ('object_patch', ['object_patch:diffusion_model.sigma_shift_audio']),
+    ('mask_function', ['denoise_mask_fn']),
+    ('forward_hook', ['forward_hook:diffusion_model.blocks.0']),
+    ('replace_patch', ["patch_replace:dit/('double_block', 0)"]),
+])
+def test_each_real_patch_surface_matches_declaration(tmp_path, builder, surfaces):
+    result, _ = run(tmp_path, builder, surfaces, runtime_hooks=(['wrapper:sampler_sample/runtime'] if builder == 'runtime_wrappers' else []))
+    assert result['status'] == 'verified compiles', result
+    assert result['observed']['surfaces'] == sorted(surfaces)
+
+
+def test_runtime_sampler_wrapper_cannot_hide(tmp_path):
+    result, _ = run(tmp_path, 'runtime_wrappers', ['wrapper:prepare_sampling/install'])
+    assert 'undeclared surface: wrapper:sampler_sample/runtime' in result['findings']
+
+
+def test_extra_real_calls_are_measured(tmp_path):
+    result, _ = run(tmp_path, 'extra_call', ['wrapper:diffusion_model/twice'])
+    assert 'model-call count: declared 1.0, observed 2' in result['findings'] or 'model-call count: declared 1, observed 2' in result['findings']
+    result, _ = run(tmp_path, 'extra_call', ['wrapper:diffusion_model/twice'], cost=1)
+    assert result['status'] == 'verified compiles', result
+    assert result['observed']['model_calls'] == 2
+
+
+def test_registered_routes_recorded_and_unreachable_on_worker(tmp_path):
+    result, _ = run(tmp_path, 'routes')
+    assert result['status'] == 'verified compiles', result
+    assert result['observed']['http_routes'] == ['GET /fixture']
+    assert result['observed']['worker_routes_reachable'] is False
+
+
+def test_direct_tensor_write_is_measured(tmp_path):
+    result, _ = run(tmp_path, 'direct_weight', ['weights:diffusion_model.video_patch_proj.weight'])
+    assert result['status'] == 'verified compiles', result
+
+
+def test_direct_core_call_cannot_hide_from_count(tmp_path):
+    result, _ = run(tmp_path, 'direct_extra_call', ['wrapper:diffusion_model/direct'])
+    assert result['observed']['model_calls'] == 2
+    assert result['status'] == 'refused'
+
+
+def test_http_dependency_refused(tmp_path):
+    result, _ = run(tmp_path, 'route_dependency')
+    assert 'forbidden external effect: socket.connect' in result['findings']
+
+
+def test_contribution_cannot_hide_behind_other_declaration(tmp_path):
+    one = snapshot([], id='fixture.one')
+    two = snapshot(['wrapper:diffusion_model/other'], id='fixture.two')
+    providers = []
+    for admitted in (one, two):
+        entry = admitted.as_dict()['providers'][0]
+        providers.append(ProviderContribution(entry['id'], entry['api'], entry['provenance'], entry['fields']))
+    combined = assemble_snapshot({}, providers, selected=['fixture.one', 'fixture.two'])
+    result = measure(combined, {'fixture.one': f'{ADAPTER}:masquerade', 'fixture.two': f'{ADAPTER}:other'},
+        engine=Path(os.environ['ASTRID_H3_TESTKIT_ENGINE']), scratch=tmp_path / 'scratch')
+    assert result['status'] == 'refused'
+    assert 'fixture.one: undeclared surface: wrapper:diffusion_model/other' in result['findings']
+    assert len(result['individual_measurements']) == 2
+
+
+def test_weight_wildcard_never_hides_an_unmeasured_key(tmp_path):
+    result, _ = run(tmp_path, 'weight_patch', ['weights:*'])
+    assert 'undeclared surface: weights:diffusion_model.video_patch_proj.weight' in result['findings']
+    assert 'unobserved declared surface: weights:*' in result['findings']
+
+
+def test_existing_receipt_cannot_be_reused_for_another_attempt(tmp_path):
+    receipt = tmp_path / 'receipt.json'
+    receipt.write_text('prior evidence')
+    with pytest.raises(FileExistsError, match='receipts are immutable'):
+        run(tmp_path, 'hidden_wrapper', receipt=True)
+    assert receipt.read_text() == 'prior evidence'
+
+
+def test_builder_selection_must_equal_frozen_selection(tmp_path):
+    with pytest.raises(ValueError, match='exactly match the admitted selection'):
+        measure(snapshot(), {}, engine=Path(os.environ['ASTRID_H3_TESTKIT_ENGINE']),
+                scratch=tmp_path / 'scratch')
+    assert not (tmp_path / 'scratch').exists()
