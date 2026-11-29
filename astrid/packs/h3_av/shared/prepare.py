@@ -212,11 +212,14 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
                   source_binding_asset: str | None = None,
                   original_bindings: Mapping[str, str] | None = None) -> dict[str, Any]:
     """Freeze path-free job semantics separately from prepared file bindings."""
-    from .generation import GenerationInputs
+    from .generation import GenerationInputs, LIMITS
     from .compile import _reference_port_order
-    from .request_v2 import effective_settings, json_times
+    from .request_v2 import continuation_prefix_conflict, effective_settings, json_times
     from .stages import stable_digest
     value = resolved.value
+    prefix_conflict = continuation_prefix_conflict(value["media"], value.get("continuation", False), value.get("duration"))
+    if prefix_conflict:
+        raise PreparationError(prefix_conflict)
     placed, grants, conditioning, bindings = [], [], [], []
     by_asset = {row["asset"]: row for row in assets}
     by_name = {row.get("id", row["occurrence_id"]): row["occurrence_id"] for row in value["media"]}
@@ -289,17 +292,16 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
             grants.append(grant)
             if grant["stream"] == "video" and grant["action"] == "generate" and grant["strength"] > 0:
                 active_video.append(grant)
+    pass_limits = LIMITS["edit"]["limits"]["regions_per_pass"]["value"]
     for first, second in zip(active_video, active_video[1:]):
-        if first["seed"] != second["seed"]:
-            raise _GrantConflictError(f"{first['id']} and {second['id']} conflict on shared sampler field seed: {first['seed']} versus {second['seed']}; different seeds require separate sequential passes")
+        if len({first["seed"], second["seed"]}) > pass_limits["seeds"]:
+            conflict = LIMITS["edit"]["conflicts"][0]
+            raise _GrantConflictError(conflict["message"].format(first=first["id"], second=second["id"], first_value=first["seed"], second_value=second["seed"]))
         first_refs = _reference_port_order(tuple(row["occurrence"] for row in first["references"]), reference_modalities)
         second_refs = _reference_port_order(tuple(row["occurrence"] for row in second["references"]), reference_modalities)
-        if first_refs != second_refs:
-            raise _GrantConflictError(
-                f"{first['id']} and {second['id']} conflict on reference set "
-                f"{[row['id'] for row in first['references']]} versus {[row['id'] for row in second['references']]}: "
-                "different reference sets require separate sequential passes"
-            )
+        if len({first_refs, second_refs}) > pass_limits["reference_sets"]:
+            conflict = LIMITS["edit"]["conflicts"][1]
+            raise _GrantConflictError(conflict["message"].format(first=first["id"], second=second["id"], first_value=[row["id"] for row in first["references"]], second_value=[row["id"] for row in second["references"]]))
     generated_video = [grant for grant in grants
                        if grant["stream"] == "video" and grant["action"] == "generate"]
     # A zero-only pass keeps its source, but its exposed inert sampler binding
@@ -660,7 +662,7 @@ def _admit_conditioning(request: H3Request, assets: list[dict[str, Any]], warnin
             span_exact = Fraction(str(span))
             start = 0.0
             end = measured
-        clip_min, clip_max = LIMITS["clip_seconds"]["value"]
+        clip_min, clip_max = LIMITS["reference"]["limits"]["clip_seconds"]["value"]
         exact_trim = isinstance(selected, list) and len(selected) == 2
         uncertainty = Fraction(0) if exact_trim else Fraction(1, duration_clock[modality])
         if span_exact < Fraction(str(clip_min)) - uncertainty or span_exact > Fraction(str(clip_max)) + uncertainty:
@@ -744,12 +746,12 @@ def _admit_conditioning(request: H3Request, assets: list[dict[str, Any]], warnin
     for modality, slot_limit in entry.items():
         if counts[modality] > slot_limit:
             raise PreparationError(f"builder slots {entry}: {modality} has {counts[modality]} references (limit {slot_limit})")
-    if files > LIMITS["conditioning_files"]["value"]:
+    if files > LIMITS["reference"]["limits"]["conditioning_files"]["value"]:
         raise PreparationError("conditioning files 12: supplied conditioning occurrences exceed 12")
-    if files == LIMITS["conditioning_files"]["value"]:
+    if files == LIMITS["reference"]["limits"]["conditioning_files"]["value"]:
         warnings.append({"limit": "conditioning_files", "message": "Conditioning references are at the 12-file limit."})
     for modality, total in totals.items():
-        limit = Fraction(str(LIMITS["modality_seconds"]["value"]))
+        limit = Fraction(str(LIMITS["reference"]["limits"]["modality_seconds"]["value"]))
         uncertainty = total_uncertainty.get(modality, Fraction(0))
         if total > limit + uncertainty:
             raise PreparationError(f"per modality total 15 seconds: {modality} selects {float(total):.3f}s")
@@ -757,7 +759,7 @@ def _admit_conditioning(request: H3Request, assets: list[dict[str, Any]], warnin
             warnings.append({"limit": "modality_seconds", "message": f"{modality} selects {float(total):.3f}s near the modality duration limit."})
     continuation = request.value.get("continuation")
     if continuation:
-        allowed = LIMITS["continuation_references"]["value"]
+        allowed = LIMITS["place"]["limits"]["continuation_references"]["value"]
         if counts["image"] > allowed["image"] or counts["video"] > allowed["video"] or counts["audio"] > allowed["audio"]:
             raise PreparationError(f"continuation references {allowed}: supplied references exceed lowering slots")
     return measurements
@@ -1283,7 +1285,7 @@ def prepare_request(
         effective_height = resolved_canvas.get("height")
     else:
         effective_width, effective_height = DEFAULT_SIZE
-    canvas = LIMITS["canvas_dimension"]["value"]
+    canvas = LIMITS["settings"]["limits"]["canvas_dimension"]["value"]
     # Compatibility for existing internal callers. Normalized request records
     # are authoritative: a compatibility argument may confirm, but cannot
     # replace, their canvas. Unresolved legacy records have no canvas to conflict.
@@ -1305,7 +1307,7 @@ def prepare_request(
     if fps <= 0 or sample_rate <= 0:
         raise PreparationError("fps and sample_rate must be positive")
     duration = request.value.get("duration") if request.value.get("version") == 2 else request.value.get("output", {}).get("duration")
-    duration_limits = LIMITS["job_duration_seconds"]
+    duration_limits = LIMITS["settings"]["limits"]["job_duration_seconds"]
     warnings = []
     if duration is not None and not duration_limits["value"][0] <= float(duration) <= duration_limits["value"][1]:
         warnings.append({"limit": "job_duration_seconds", "message": duration_limits["warning"]})

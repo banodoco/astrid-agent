@@ -93,6 +93,7 @@ def contributed_entries(*, exclude: Any = ()) -> list[dict[str, Any]]:
                     rows.append({"needs": [], "binds": {}, "defaults": {}, **raw,
                                  **({"hooks_declared": declared} if declared else {}),
                                  **({"inspect_inputs_declared": True} if data.get("inspect_inputs") else {}),
+                                 **({"capabilities_declared": True} if data.get("capabilities") else {}),
                                  "bundle": str(bundle if bundle.is_absolute() else (ready / bundle).resolve()),
                                  "contribution": f"{pack.name}.{manifest.stem}", "contribution_scope": root.scope,
                                  "pack_root": str(pack.resolve())})
@@ -653,6 +654,8 @@ def describe_entry(entry_id: str, mode: str | None = None, *, registry: Any = No
         (row for row in rows.values() if row['availability'] == 'available'),
         next(iter(rows.values()), availability_projection({'available': True})))
     description.update({key: projection[key] for key in ('availability', 'reason', 'fix')})
+    if base['source'] == 'workflow' and entry.get('capabilities_declared'):
+        description['capabilities'] = _entry_capabilities(entry)
     return description if _native else public_description(description)
 
 
@@ -1460,6 +1463,23 @@ def _entry_contribution(entry: Mapping[str, Any], registry: Any = None) -> Any:
                 return None
             return contribution
     return None
+
+
+def _entry_capabilities(entry: Mapping[str, Any]) -> dict[str, Any]:
+    """Project an optional contribution-owned capability mapping."""
+    from astrid.core.generation import workflows
+    from astrid.core.generation.engine_facts import comfyui_facts
+
+    contribution = _entry_contribution(entry)
+    if contribution is None:
+        raise ValueError(f"workflow capabilities are unavailable for entry {entry['id']!r}")
+    provider = workflows.hook(None, contribution, 'capabilities')
+    if provider is None:
+        raise ValueError(f"workflow capabilities are unavailable for entry {entry['id']!r}")
+    result = provider(engine=comfyui_facts())
+    if not isinstance(result, Mapping):
+        raise ValueError('workflow capabilities must be a mapping')
+    return dict(result)
 
 
 def inspect_entry_inputs(

@@ -24,7 +24,7 @@ from .request import (
 FPS = Fraction(24, 1)
 SAMPLE_RATE = 48000
 PROFILE = "h3_av.native.v2"
-REF2VA_MODEL = "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
+from .generation import REF2VA_MODEL
 CHARACTER_SWAP_ID = "character_swap_v1"
 _NATIVE_SAMPLERS = frozenset({
     "euler", "euler_cfg_pp", "euler_ancestral", "euler_ancestral_cfg_pp",
@@ -46,7 +46,7 @@ _NATIVE_SCHEDULERS = frozenset({
     "ddim_uniform", "beta", "linear_quadratic", "kl_optimal",
 })
 _MODALITIES = {"image", "video", "audio"}
-_ROLES = {"timeline", "reference"}
+_ROLES = {"timeline", "reference", "control"}
 
 
 def _fraction(value: Any, path: str, *, minimum: Fraction | None = Fraction(0)) -> Fraction:
@@ -301,6 +301,7 @@ def v1_native_settings(overrides: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _settings(value: Any) -> dict[str, Any]:
+    from .generation import LIMITS
     item = _object(value, "settings") or {}
     _unknown(item, {"model", "steps", "sampler", "scheduler", "seed", "turbo", "adapter", "guidance_scale", "guidance", "cfg", "video_shift", "audio_shift"}, "settings")
     aliases = [name for name in ("guidance", "guidance_scale") if name in item]
@@ -323,21 +324,23 @@ def _settings(value: Any) -> dict[str, Any]:
         "cfg": 1.0, "video_shift": 12.0, "audio_shift": 3.0,
     }
     for key in ("cfg", "video_shift", "audio_shift"):
-        if key in item: result[key] = _number(item[key], f"settings.{key}", minimum=0)
-    if result["cfg"] != 1.0:
-        raise H3RequestError("settings.cfg must be 1.0; native BasicGuider does not support CFG overrides")
+        if key in item: result[key] = _number(item[key], f"settings.{key}", minimum=LIMITS["settings"]["limits"]["shift"]["value"]["min"] if key != "cfg" else 0)
+    if result["cfg"] != LIMITS["settings"]["limits"]["cfg"]["value"][0]:
+        raise H3RequestError("settings.cfg must be 1.0; remove the override or set it to 1.0")
     if "model" in item: result["model"] = _nonblank(item["model"], "settings.model")
     if "sampler" in item: result["sampler"] = _nonblank(item["sampler"], "settings.sampler")
     if result["sampler"] not in _NATIVE_SAMPLERS:
-        raise H3RequestError("settings.sampler is not supported by the native KSamplerSelect contract")
+        raise H3RequestError("settings.sampler is unsupported; choose a supported sampler")
     if result["sampler"] not in _SUPPORTED_SAMPLERS:
-        raise H3RequestError("settings.sampler requires unconditional CFG predictions; H3 uses BasicGuider, not CFG")
+        raise H3RequestError("settings.sampler requires unconditional CFG predictions; choose a supported sampler")
     if "scheduler" in item: result["scheduler"] = _nonblank(item["scheduler"], "settings.scheduler")
     if result["scheduler"] not in _NATIVE_SCHEDULERS:
-        raise H3RequestError("settings.scheduler is not supported by the native BasicScheduler contract")
-    if "steps" in item and (type(item["steps"]) is not int or not 1 <= item["steps"] <= 200): raise H3RequestError("settings.steps must be an integer from 1 to 200")
+        raise H3RequestError("settings.scheduler is unsupported; choose a supported scheduler")
+    step_min, step_max = LIMITS["settings"]["limits"]["steps"]["value"]
+    if "steps" in item and (type(item["steps"]) is not int or not step_min <= item["steps"] <= step_max): raise H3RequestError("settings.steps must be an integer from 1 to 200")
     if "steps" in item: result["steps"] = item["steps"]
-    if "seed" in item and (type(item["seed"]) is not int or not 0 <= item["seed"] <= 2**64 - 1): raise H3RequestError("settings.seed must be an unsigned 64-bit integer")
+    seed_min, seed_max = LIMITS["settings"]["limits"]["seed"]["value"]
+    if "seed" in item and (type(item["seed"]) is not int or not seed_min <= item["seed"] <= seed_max): raise H3RequestError("settings.seed must be an unsigned 64-bit integer")
     if "seed" in item: result["seed"] = item["seed"]
     if "enabled" in turbo:
         if type(turbo["enabled"]) is not bool:
@@ -345,22 +348,27 @@ def _settings(value: Any) -> dict[str, Any]:
         result["turbo"]["enabled"] = turbo["enabled"]
     if aliases:
         alias = aliases[0]
-        result["turbo"]["strength"] = _number(item[alias], f"settings.{alias}", minimum=0)
+        result["turbo"]["strength"] = _number(item[alias], f"settings.{alias}", minimum=LIMITS["settings"]["limits"]["turbo_strength"]["value"]["min"])
     elif "strength" in turbo:
-        result["turbo"]["strength"] = _number(turbo["strength"], "settings.turbo.strength", minimum=0)
+        result["turbo"]["strength"] = _number(turbo["strength"], "settings.turbo.strength", minimum=LIMITS["settings"]["limits"]["turbo_strength"]["value"]["min"])
     if result["turbo"]["enabled"] and (result["model"] != REF2VA_MODEL or lora == "lightx2v_8step"):
-        raise H3RequestError(f"settings.turbo.lora {lora!r} has no matching variant for model {result['model']!r} on the native route")
+        raise H3RequestError(f"settings.turbo.lora {lora!r} has no matching variant for model {result['model']!r}; choose a supported model and LoRA combination")
     if "adapter" in item:
         adapter = _object(item["adapter"], "settings.adapter") or {}
-        _unknown(adapter, {"id", "strength"}, "settings.adapter")
-        if adapter.get("id") != CHARACTER_SWAP_ID:
-            raise H3RequestError(f"settings.adapter.id must be {CHARACTER_SWAP_ID!r}")
-        strength = _number(adapter.get("strength", 1.0), "settings.adapter.strength", minimum=0)
-        if strength > 2:
+        _unknown(adapter, {"id", "strength", "phase"}, "settings.adapter")
+        if adapter.get("id") not in LIMITS["LoRA"]["adapters"]:
+            allowed = ", ".join(repr(name) for name in LIMITS["LoRA"]["adapters"])
+            raise H3RequestError(f"settings.adapter.id must be {allowed}")
+        strength_min, strength_max = LIMITS["LoRA"]["limits"]["adapter_strength"]["value"]
+        strength = _number(adapter.get("strength", 1.0), "settings.adapter.strength", minimum=strength_min)
+        if strength > strength_max:
             raise H3RequestError("settings.adapter.strength must be in the range 0..2")
-        if result["model"] != REF2VA_MODEL:
-            raise H3RequestError(f"settings.adapter {CHARACTER_SWAP_ID} requires Ref2VA model {REF2VA_MODEL!r}; the selected model is not changed")
-        result["adapter"] = {"id": CHARACTER_SWAP_ID, "strength": strength}
+        if result["model"] not in LIMITS["LoRA"]["adapter_models"][adapter["id"]]:
+            conflict = LIMITS["LoRA"]["conflicts"][1]
+            raise H3RequestError(f"{conflict['features'][0]} and {conflict['features'][1]}: settings.adapter {adapter['id']} requires Ref2VA model {LIMITS['LoRA']['adapter_models'][adapter['id']][0]!r}; {conflict['fix']}")
+        if "phase" in adapter and LIMITS["LoRA"]["shared_fields"]["phase"]["status"] == "unavailable":
+            raise H3RequestError("settings.adapter.phase is unavailable; " + LIMITS["LoRA"]["shared_fields"]["phase"]["fix"])
+        result["adapter"] = {"id": adapter["id"], "strength": strength}
     if not result["turbo"]["enabled"] and result["model"] != REF2VA_MODEL:
         raise H3RequestError("settings.turbo.enabled=false requires the supported native Ref2VA base; no non-Turbo recipe is declared for this model")
     return result
@@ -387,22 +395,26 @@ def _validate_character_swap_media(settings: Mapping[str, Any], media: list[dict
     references = [item for item in media if item.get("role") == "reference"]
     modalities = [str(item.get("modality")) for item in references]
     from .generation import LIMITS
-    minimum = LIMITS["character_swap_references"]["value"]
+    minimum = LIMITS["LoRA"]["limits"]["character_swap_references"]["value"]
     if (
         modalities.count("image") < minimum["image"]
         or modalities.count("video") < minimum["video"]
     ):
         raise H3RequestError("character_swap_v1 references: lowering requires at least one video (<Video 1>) and one image (<Picture 1>); further references are allowed but untested")
     if continuation:
-        raise H3RequestError("character_swap_v1 does not support continuation")
+        conflict = LIMITS["LoRA"]["conflicts"][0]
+        raise H3RequestError(f"{conflict['features'][0]} and {conflict['features'][1]}: {conflict['reason']}; {conflict['fix']}")
     timeline = [item for item in media if item.get("role") == "timeline"]
     if any(item.get("modality") == "audio" for item in timeline) and not any(item.get("modality") == "video" for item in timeline):
-        raise H3RequestError("character_swap_v1 does not support an audio-only timeline")
+        conflict = LIMITS["LoRA"]["conflicts"][2]
+        raise H3RequestError(f"{conflict['features'][0]} and {conflict['features'][1]}: {conflict['reason']}; {conflict['fix']}")
     videos = [item for item in timeline if item.get("modality") == "video"]
     if any(item.get("modality") != "video" for item in timeline):
-        raise H3RequestError("character_swap_v1 supports at most one video timeline source; separate timeline audio or image anchors are unsupported")
+        conflict = LIMITS["LoRA"]["conflicts"][3]
+        raise H3RequestError(f"{conflict['features'][0]} and {conflict['features'][1]}: {conflict['reason']}; {conflict['fix']}")
     if len(videos) > 1:
-        raise H3RequestError("character_swap_v1 supports at most one timeline video source")
+        conflict = LIMITS["LoRA"]["conflicts"][4]
+        raise H3RequestError(f"{conflict['features'][0]} and {conflict['features'][1]}: {conflict['reason']}; {conflict['fix']}")
     if videos:
         source = videos[0]
         resolved_at = source.get("resolved_at")
@@ -415,6 +427,35 @@ def _validate_character_swap_media(settings: Mapping[str, Any], media: list[dict
             isinstance(edit, Mapping) and edit.get("stream") == "video" for edit in edits
         ):
             raise H3RequestError("character_swap_v1 does not support the implicit continuation route; declare the timeline's video edit permissions")
+
+
+def continuation_prefix_conflict(media: list[dict[str, Any]], continuation: bool, duration: Any = None) -> str | None:
+    """Refuse generated video edits within an explicitly continued prefix.
+
+    Unmeasured source ranges are checked again after preparation resolves them.
+    """
+    if not continuation:
+        return None
+    from .generation import LIMITS
+    conflict = LIMITS["place"]["conflicts"][0]
+    for index, item in enumerate(media):
+        if item.get("role") != "timeline" or item.get("modality") != "video":
+            continue
+        selected = item.get("resolved_range")
+        start = item.get("resolved_at", {}).get("value")
+        if not isinstance(selected, list) or len(selected) != 2 or type(start) is not int or start != 0:
+            continue
+        end = start + selected[1] - selected[0]
+        if duration is not None and end >= Fraction(duration) * FPS:
+            continue
+        for edit_index, edit in enumerate(item.get("edit", [])):
+            interval = edit.get("resolved", {}).get("range")
+            if (edit.get("stream") == "video" and edit.get("action") == "generate"
+                    and isinstance(interval, list) and len(interval) == 2
+                    and max(start, interval[0]) < min(end, interval[1])):
+                label = f"media[{index}].edit[{edit_index}]"
+                return f"{conflict['features'][0]} and {label}: {conflict['reason']}; {conflict['fix']}"
+    return None
 
 
 def _identity_value(value: Mapping[str, Any]) -> dict[str, Any]:
@@ -462,7 +503,7 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
     if "lead_in" in output:
         lead_in = lead_in_mode(output["lead_in"], "output.lead_in")
     size = output.get("size", DEFAULT_SIZE)
-    size_limits = LIMITS["canvas_dimension"]["value"]
+    size_limits = LIMITS["settings"]["limits"]["canvas_dimension"]["value"]
     if (("size" in output and not isinstance(size, list))
             or not isinstance(size, (list, tuple)) or len(size) != 2
             or any(type(dimension) is not int for dimension in size)):
@@ -473,9 +514,9 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
         raise H3RequestError(
             "output.size width and height must each be 32–16384 inclusive and divisible by 32"
         )
-    if continuation and tuple(size) != tuple(LIMITS["continuation_canvas"]["value"]):
+    if continuation and tuple(size) != tuple(LIMITS["place"]["limits"]["continuation_canvas"]["value"]):
         raise H3RequestError(
-            f"output.size is limited by continuation_canvas: {LIMITS['continuation_canvas']['value']}"
+            f"output.size is limited by continuation_canvas: {LIMITS['place']['limits']['continuation_canvas']['value']}"
         )
     duration_fraction = (
         None if raw.get("duration") is None else _fraction(raw["duration"], "duration")
@@ -496,6 +537,8 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
         identifier = _nonblank(item["id"], f"{path}.id") if "id" in item else f"occurrence-{index + 1}"
         if identifier in ids: raise H3RequestError(f"{path}.occurrence_id {identifier!r} is duplicated")
         ids.add(identifier)
+        if role == "control" and LIMITS["control"]["status"] == "unavailable":
+            raise H3RequestError(f"{path}.role control is unavailable; " + LIMITS["control"]["fix"])
         occurrence: dict[str, Any] = {"occurrence_id": f"occurrence-{index + 1}", "asset": asset, "role": role}
         if "id" in item: occurrence["id"] = identifier
         if modality is not None:
@@ -552,14 +595,15 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
                         raise H3RequestError(f"{edit_path} strength requires a generated edit and seed requires a generated video edit")
                     if "strength" in edit:
                         from .generation import LIMITS
-                        lower, upper = LIMITS["audio_grant_strength"]["value"] if stream == "audio" else (0, 1)
+                        lower, upper = LIMITS["edit"]["limits"][f"{stream}_grant_strength"]["value"]
                         label = "audio grant strength" if stream == "audio" else f"{edit_path}.strength"
                         strength = _number(edit["strength"], label, minimum=lower)
                         if strength > upper:
                             raise H3RequestError(f"{label} must be in the range {lower}..{upper}")
                         normalized["strength"] = strength
                     if "seed" in edit:
-                        if type(edit["seed"]) is not int or not 0 <= edit["seed"] <= 2**64 - 1:
+                        seed_min, seed_max = LIMITS["settings"]["limits"]["seed"]["value"]
+                        if type(edit["seed"]) is not int or not seed_min <= edit["seed"] <= seed_max:
                             raise H3RequestError(f"{edit_path}.seed must be an unsigned 64-bit integer")
                         normalized["seed"] = edit["seed"]
                 occurrence["edit"].append(normalized)
@@ -621,6 +665,9 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
     if duration_fraction is not None:
         _ticks(duration_fraction, FPS, "duration")
     _validate_character_swap_media(settings, occurrences, continuation)
+    prefix_conflict = continuation_prefix_conflict(occurrences, continuation, duration)
+    if prefix_conflict:
+        raise H3RequestError(prefix_conflict)
     reference_counts = {
         "Picture": sum(item["role"] == "reference" and item.get("modality") == "image" for item in occurrences),
         "Video": sum(item["role"] == "reference" and item.get("modality") == "video" for item in occurrences),
@@ -657,7 +704,7 @@ def timeline_image_limit_error(value: Mapping[str, Any]) -> str | None:
     for item in value["media"]:
         if item.get("role") != "timeline" or item.get("modality") != "image":
             continue
-        frame = LIMITS["timeline_image_frame"]["value"]
+        frame = LIMITS["place"]["limits"]["timeline_image_frame"]["value"]
         if item["resolved_at"]["value"] != frame:
             return f"timeline image frame: only frame {frame} is supported by this lowering"
         if item.get("edit") or item.get("hard") or item.get("latent_pin") or value.get("continuation"):

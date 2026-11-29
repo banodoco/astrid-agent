@@ -131,9 +131,12 @@ def _description(pack: str) -> tuple[Path, dict[str, Any]]:
         description["source"] = {"repository": comfy.repository, "revision": comfy.revision}
         description["vibecomfy_source"] = {"repository": vibecomfy.repository,
                                              "revision": vibecomfy.revision}
-        for node in description["custom_nodes"]:
-            pin = sources[node.pop("pin")]
-            node.update(repository=pin.repository, revision=pin.revision)
+        description["custom_nodes"] = [
+            {"name": Path(source.relative_path).name,
+             "repository": source.pin.repository, "revision": source.pin.revision}
+            for source in recipe.sources
+            if Path(source.relative_path).parent.as_posix() == "runtime/ComfyUI/custom_nodes"
+        ]
     else:
         pin = sources["wan2gp"]
         description["source"] = {"repository": pin.repository, "revision": pin.revision}

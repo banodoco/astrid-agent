@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+from copy import deepcopy
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -28,134 +29,175 @@ class _JobLengthFrameValues(TypedDict):
     stride: int
 
 
-class _NamedIntLimit(TypedDict):
-    min: int
-    max: int
-    multiple: int
-
-
-class _CharacterSwapReferences(TypedDict):
-    video: int
-    image: int
-    additional: str
-
-
-class _ContinuationReferences(TypedDict):
-    image: int
-    video: int
-    audio: int
-
-
-class _RegionsPerPass(TypedDict):
-    seeds: int
-    reference_sets: int
-
-
-class _LimitSource(TypedDict):
-    value: str
-    source: str
-
-
-class _BuilderSlotsLimit(TypedDict):
-    value: _BuilderSlotValues
-    source: str
-
-
-class _ClipSecondsLimit(TypedDict):
-    value: list[int]
-    source: str
-
-
-class _IntLimit(TypedDict):
-    value: int
-    source: str
-
-
-class _CanvasLimit(TypedDict):
-    value: _NamedIntLimit
-    source: str
-
-
-class _AudioStrengthLimit(TypedDict):
-    value: list[int]
-    source: str
-
-
-class _JobLengthLimit(TypedDict):
-    value: _JobLengthFrameValues
-    source: str
-
-
-class _JobDurationLimit(TypedDict):
-    value: list[float]
-    source: str
-    warning: str
-
-
-class _CharacterSwapReferencesLimit(TypedDict):
-    value: _CharacterSwapReferences
-    source: str
-
-
-class _ContinuationReferencesLimit(TypedDict):
-    value: _ContinuationReferences
-    source: str
-
-
-class _RegionsPerPassLimit(TypedDict):
-    value: _RegionsPerPass
-    source: str
-
-
-class _ContinuationCanvasLimit(TypedDict):
-    value: list[int]
-    source: str
-
-
-class _Limits(TypedDict):
-    builder_slots: _BuilderSlotsLimit
-    clip_seconds: _ClipSecondsLimit
-    modality_seconds: _IntLimit
-    conditioning_files: _IntLimit
-    canvas_dimension: _CanvasLimit
-    audio_grant_strength: _AudioStrengthLimit
-    job_length_frames: _JobLengthLimit
-    job_duration_seconds: _JobDurationLimit
-    character_swap_references: _CharacterSwapReferencesLimit
-    character_swap_mask_rectangle: _LimitSource
-    continuation_references: _ContinuationReferencesLimit
-    continuation_canvas: _ContinuationCanvasLimit
-    timeline_image_frame: _IntLimit
-    regions_per_pass: _RegionsPerPassLimit
-
-
 _BUILDER_SLOT_VALUES: _BuilderSlotValues = {"image": 9, "video": 3, "audio": 3}
 _JOB_LENGTH_FRAME_VALUES: _JobLengthFrameValues = {"min": 5, "max": 3600, "stride": 17}
 
 DEFAULT_SIZE = (1024, 576)
+CHARACTER_SWAP_ID = "character_swap_v1"
+REF2VA_MODEL = "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
 
-LIMITS: _Limits = {
-    # Model facts.
-    "builder_slots": {"value": _BUILDER_SLOT_VALUES, "source": "node"},
-    "clip_seconds": {"value": [2, 15], "source": "model card"},
-    "modality_seconds": {"value": 15, "source": "model card"},
-    "conditioning_files": {"value": 12, "source": "model card"},
-    "canvas_dimension": {"value": {"min": 32, "max": 16384, "multiple": 32}, "source": "node"},
-    "audio_grant_strength": {"value": [0, 1], "source": "node"},
-    "job_length_frames": {"value": _JOB_LENGTH_FRAME_VALUES, "source": "node"},
-    "job_duration_seconds": {"value": [124 / 24, 362 / 24], "source": "node", "warning": "Outside 124–362 frames is outside the tested range."},
-    # Current lowering limits. SR-3 owns shared seed/reference-set validation;
-    # the regions-per-pass row is not enforced here.
-    "character_swap_references": {"value": {"video": 1, "image": 1, "additional": "allowed but untested"}, "source": "Astrid lowering"},
-    "character_swap_mask_rectangle": {"value": "integer pixel coordinates", "source": "Astrid lowering"},
-    "continuation_references": {"value": {"image": 2, "video": 0, "audio": 0}, "source": "Astrid lowering"},
-    "continuation_canvas": {"value": list(DEFAULT_SIZE), "source": "Astrid lowering"},
-    "timeline_image_frame": {"value": 0, "source": "Astrid lowering"},
-    "regions_per_pass": {"value": {"seeds": 1, "reference_sets": 1}, "source": "Astrid lowering"},
+# The limits are grouped by the request lever that owns each rule.
+LIMITS = {
+    "place": {
+        "family": "Output",
+        "shared_fields": {"asset": {"required": True}, "at": {"required": True}, "range": {"default": None}},
+        "params": {"modality": {"default": "inferred"}, "hard": {"default": False}},
+        "conflicts": [{"features": ["continuation=true", "media[].edit"], "reason": "a video edit overlaps the continuation prefix", "fix": "Edit the prefix in one job, then continue the result in a second job.", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-2"}],
+        "node_requirements": [{'when': 'continuation', 'source': 'ComfyUI-H3-Motion-Context-MultiRef', 'repository': 'https://github.com/seitanism/ComfyUI-H3-Motion-Context-MultiRef.git', 'commit': '361624fb406b63eb6694442eac6c895fc1533a70', 'classes': ['MiniMaxH3AVExtensionController', 'MiniMaxH3AVSourceAudioModeParam', 'MiniMaxH3AVStartModeParam', 'MiniMaxH3AudioVAECompatibility', 'MiniMaxH3CropTo32', 'MiniMaxH3CustomKeyframes', 'MiniMaxH3FinalizeVHSOutput', 'MiniMaxH3GeneratedAVMaskedContext', 'MiniMaxH3LastActiveVHSPreviewBarrier', 'MiniMaxH3ReferenceToVideo', 'MiniMaxH3SigmaShift', 'MiniMaxH3SourceAudioPolicy', 'MiniMaxH3SourceAudioRegenLength', 'MiniMaxH3SourceAudioRegenMask', 'MiniMaxH3StartCanvasSelector', 'MiniMaxH3StartMaskedContext', 'MiniMaxH3StreamLiveExtensionAVToVHS', 'MiniMaxH3Validate24FPSVideo'], 'source_kind': 'astrid_rule', 'source_ref': 'Plan 66 CC-2'}, {'when': 'continuation', 'source': 'ComfyUI-VideoHelperSuite', 'repository': 'https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git', 'commit': '4ee72c065db22c9d96c2427954dc69e7b908444b', 'classes': ['VHS_LoadVideoFFmpeg', 'VHS_VideoCombine'], 'source_kind': 'astrid_rule', 'source_ref': 'Plan 66 CC-2'}],
+        "source_kind": "astrid_rule",
+        "source_ref": "Plan 66 CC-2",
+        "status": "compiles",
+        "control_rules": {
+            "legacy_continuation": {"features": ["continuation=true", "media[].edit[].seed or strength"], "reason": "per-operation controls are not bound", "fix": "Remove the per-operation controls or use separate jobs.", "seed": "present", "strength": "present", "boundary": "_compile_continuation_context", "message": "native-v2 continuation has no per-operation strength or seed binding", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-1.2"},
+            "sealed_continuation": {"features": ["continuation=true", "media[].edit[].seed or strength"], "reason": "per-operation controls are not bound", "fix": "Remove the per-operation controls or use separate jobs.", "seed": "authored", "strength": "authored", "boundary": "compile_job", "message": "native-v2 continuation has no per-operation strength or seed binding", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-1.2"},
+        },
+        "limits": {
+            "continuation_references": {"value": {"image": 2, "video": 0, "audio": 0}, "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"},
+            "continuation_canvas": {"value": list(DEFAULT_SIZE), "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"},
+            "timeline_image_frame": {"value": 0, "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"},
+        },
+    },
+    "edit": {
+        "family": "Output",
+        "shared_fields": {"stream": {"required": True}, "during": {"required": True}, "mask": {"default": {"full_frame": True}, "when": "video"}, "strength": {"default": 1}},
+        "params": {"action": {"default": "generate"}, "keep": {"default": False}, "guides": {"default": "all conditioning references for generated video; otherwise none"}, "channels": {"default": "all"}, "seed": {"default": None}},
+        "conflicts": [
+            {"features": ["media[].edit[].seed", "another media[].edit[].seed"], "reason": "different seeds cannot share a pass", "fix": "Use separate sequential passes.", "message": "{first} and {second} conflict on shared sampler field seed: {first_value} versus {second_value}; different seeds require separate sequential passes", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"},
+            {"features": ["media[].edit[].guides", "another media[].edit[].guides"], "reason": "different reference sets cannot share a pass", "fix": "Use separate sequential passes.", "message": "{first} and {second} conflict on reference set {first_value} versus {second_value}: different reference sets require separate sequential passes", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"},
+        ],
+        "node_requirements": [{"when": "masked_edit", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-2", "source": "ComfyUI-H3-Motion-Context-MultiRef", "repository": "https://github.com/seitanism/ComfyUI-H3-Motion-Context-MultiRef.git", "commit": "361624fb406b63eb6694442eac6c895fc1533a70", "classes": ["H3V2VGranularFractionalDenoise"]}, {"when": "masked_edit_audio_mask", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-2", "source": "ComfyUI-H3-Motion-Context-MultiRef", "repository": "https://github.com/seitanism/ComfyUI-H3-Motion-Context-MultiRef.git", "commit": "361624fb406b63eb6694442eac6c895fc1533a70", "classes": ["MiniMaxH3SetAVNoiseMask"]}, {"when": "masked_edit", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-2", "source": "ComfyUI-VideoHelperSuite", "repository": "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git", "commit": "4ee72c065db22c9d96c2427954dc69e7b908444b", "classes": ["VHS_LoadVideoFFmpeg"]}],
+        "source_kind": "astrid_rule",
+        "source_ref": "Plan 66 CC-2",
+        "status": "compiles",
+        "limits": {
+            "video_grant_strength": {"value": [0, 1], "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"},
+            "audio_grant_strength": {"value": [0, 1], "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-2"},
+            "regions_per_pass": {"value": {"seeds": 1, "reference_sets": 1}, "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"},
+        },
+    },
+    "guide": {
+        "family": "Context",
+        "shared_fields": {},
+        "params": {"guides": {"default": "all conditioning references for generated video; otherwise none"}},
+        "conflicts": [],
+        "node_requirements": [],
+        "source_kind": "astrid_rule",
+        "source_ref": "Plan 66 CC-2",
+        "status": "compiles",
+        "limits": {
+        },
+    },
+    "reference": {
+        "family": "Context",
+        "shared_fields": {"asset": {"required": True}, "range": {"default": None}},
+        "params": {"modality": {"default": "inferred"}, "audio": {"default": True, "when": "video"}},
+        "conflicts": [],
+        "node_requirements": [{"when": "video_reference", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-2", "source": "ComfyUI-VideoHelperSuite", "repository": "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git", "commit": "4ee72c065db22c9d96c2427954dc69e7b908444b", "classes": ["VHS_LoadVideoFFmpeg"]}],
+        "source_kind": "astrid_rule",
+        "source_ref": "Plan 66 CC-2",
+        "status": "compiles",
+        "limits": {
+            "builder_slots": {"value": _BUILDER_SLOT_VALUES, "source_kind": "node_schema", "source_ref": "vibecomfy@55c3948212d23cf037fae8a4c6faad77d33e7279/porting/cache/object_info/comfy_core@cpu-runtime.json#MiniMaxH3ReferenceToVideo.inputs.optional.ref_images,ref_videos,ref_audios.template.max"},
+            "clip_seconds": {"value": [2, 15], "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-2"},
+            "modality_seconds": {"value": 15, "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-2"},
+            "conditioning_files": {"value": 12, "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-2"},
+        },
+    },
+    "prompt": {
+        "family": "Context",
+        "shared_fields": {},
+        "params": {"prompt": {"required": True}},
+        "conflicts": [],
+        "node_requirements": [],
+        "source_kind": "astrid_rule",
+        "source_ref": "Plan 66 CC-2",
+        "status": "compiles",
+        "limits": {
+        },
+    },
+    "LoRA": {
+        "family": "Process",
+        "shared_fields": {"strength": {"default": 1.0}, "phase": {"status": "unavailable", "fix": "Remove settings.adapter.phase.", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-2"}},
+        "params": {"id": {"required": True}},
+        "conflicts": [{"features": ["settings.adapter.id=character_swap_v1", "continuation=true"], "reason": "character_swap_v1 does not support continuation", "fix": "Remove settings.adapter or continue the result in a separate job.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"features": ["settings.adapter.id=character_swap_v1", "settings.model"], "reason": "settings.adapter requires its supported base model", "fix": "Select the supported settings.model or remove settings.adapter.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"features": ["settings.adapter.id=character_swap_v1", "media[].role=timeline with modality=audio"], "reason": "character_swap_v1 does not support an audio-only timeline", "fix": "Remove the adapter or use a supported video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"features": ["settings.adapter.id=character_swap_v1", "media[].role=timeline with modality other than video"], "reason": "character_swap_v1 supports at most one video timeline source; separate timeline audio or image anchors are unsupported", "fix": "Remove the adapter or use a single video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"features": ["settings.adapter.id=character_swap_v1", "multiple media[].role=timeline videos"], "reason": "character_swap_v1 supports at most one timeline video source", "fix": "Remove the adapter or use a single video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}],
+        "node_requirements": [],
+        "source_kind": "astrid_rule",
+        "source_ref": "Plan 66 CC-2",
+        "status": "compiles",
+        "control_rules": {
+            "legacy_adapter": {"features": ["settings.adapter.id=character_swap_v1", "media[].edit[].seed or nondefault strength"], "reason": "per-operation controls are not bound", "fix": "Remove the per-operation controls or remove the adapter.", "seed": "present", "strength": "nondefault", "boundary": "_compile_legacy_native_v2 and _compile_character_swap_v2", "message": "character_swap_v1 does not bind per-operation strength or seed", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-1.2"},
+            "sealed_adapter": {"features": ["settings.adapter.id=character_swap_v1", "media[].edit[].seed or nondefault strength"], "reason": "per-operation controls are not bound", "fix": "Remove the per-operation controls or remove the adapter.", "seed": "authored", "strength": "nondefault", "boundary": "compile_job", "message": "character_swap_v1 does not bind per-operation strength or seed", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-1.2"},
+        },
+        "adapters": [CHARACTER_SWAP_ID],
+        "adapter_models": {CHARACTER_SWAP_ID: [REF2VA_MODEL]},
+        "limits": {
+            "adapter_strength": {"value": [0, 2], "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"},
+            "character_swap_references": {"value": {"video": 1, "image": 1, "additional": "allowed but untested"}, "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"},
+            "character_swap_mask_rectangle": {"value": "integer pixel coordinates", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"},
+        },
+    },
+    "control": {
+        "family": "Process",
+        "shared_fields": {"asset": {"required": True}},
+        "params": {},
+        "conflicts": [],
+        "node_requirements": [],
+        "source_kind": "astrid_rule",
+        "source_ref": "Plan 66 CC-2",
+        "status": "unavailable",
+        "fix": "Remove the control media item or use a supported reference.",
+        "limits": {
+        },
+    },
+    "settings": {
+        "family": "Process",
+        "shared_fields": {},
+        "params": {"model": {"default": REF2VA_MODEL}, "steps": {"default": 8}, "seed": {"default": 123456789}, "sampler": {"default": "res_multistep"}, "scheduler": {"default": "simple"}, "cfg": {"default": 1.0}, "video_shift": {"default": 12.0}, "audio_shift": {"default": 3.0}, "turbo": {"default": {"enabled": True, "strength": 1.0, "lora": "pika_flex_8step"}}},
+        "conflicts": [],
+        "node_requirements": [{"when": "generated_builder", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-2", "source": "ComfyUI-H3-Motion-Context-MultiRef", "repository": "https://github.com/seitanism/ComfyUI-H3-Motion-Context-MultiRef.git", "commit": "361624fb406b63eb6694442eac6c895fc1533a70", "classes": ["MiniMaxH3AudioVAECompatibility"]}, {"when": "generated_builder", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-2", "source": "ComfyUI-VideoHelperSuite", "repository": "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git", "commit": "4ee72c065db22c9d96c2427954dc69e7b908444b", "classes": ["VHS_VideoCombine"]}],
+        "source_kind": "astrid_rule",
+        "source_ref": "Plan 66 CC-2",
+        "status": "compiles",
+        "limits": {
+            "cfg": {"value": [1, 1], "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-2"},
+            "shift": {"value": {"min": 0}, "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-2"},
+            "turbo_strength": {"value": {"min": 0}, "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-2"},
+            "steps": {"value": [1, 200], "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-2"},
+            "seed": {"value": [0, 2**64 - 1], "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-2"},
+            "canvas_dimension": {"value": {"min": 32, "max": 16384, "multiple": 32}, "source_kind": "node_schema", "source_ref": "vibecomfy@55c3948212d23cf037fae8a4c6faad77d33e7279/porting/cache/object_info/comfy_core@cpu-runtime.json#MiniMaxH3ReferenceToVideo.inputs.required.width,height"},
+            "job_length_frames": {"value": _JOB_LENGTH_FRAME_VALUES, "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-2"},
+            "job_duration_seconds": {"value": [124 / 24, 362 / 24], "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-2", "warning": "Outside 124–362 frames is outside the tested range."},
+        },
+    },
 }
+def authored_control_refusal(kind: str, rule_name: str, edits: Any) -> str | None:
+    """Evaluate the table's authored-control rule at its declared boundary."""
+    rule = LIMITS[kind]["control_rules"][rule_name]
+    for edit in edits:
+        for field in ("seed", "strength"):
+            mode = rule[field]
+            if ((mode == "present" and field in edit)
+                    or (mode == "authored" and edit.get(f"{field}_authored"))
+                    or (mode == "nondefault" and edit.get(field, 1) != 1)):
+                return rule["message"]
+    return None
+
+
+def describe_capabilities() -> dict[str, Any]:
+    """Return the admission table after verifying its node pins against the host."""
+    rows = deepcopy(LIMITS)
+    sources = facts().custom_node_sources()
+    for row in rows.values():
+        for requirement in row["node_requirements"]:
+            pin = sources.get(requirement["source"])
+            if (pin is None or pin.repository != requirement["repository"]
+                    or pin.revision != requirement["commit"]):
+                raise ValueError(f"capability node requirement {requirement['source']!r} does not match the worker pins")
+    return rows
+
+
 IMAGE_REFERENCE_CAPACITY = _BUILDER_SLOT_VALUES["image"]
 VIDEO_REFERENCE_CAPACITY = _BUILDER_SLOT_VALUES["video"]
-CHARACTER_SWAP_ID = "character_swap_v1"
 CHARACTER_SWAP_REPOSITORY = "akatz-ai/MiniMax-H3-Character-Swap-LoRA"
 CHARACTER_SWAP_REVISION = "62407e0cc8089c363abd9ce4b0b27662abb237af"
 CHARACTER_SWAP_FILENAME = "h3_character_swap_pro4500_1000.safetensors"

@@ -34,4 +34,5 @@ entries:
 build: hooks.py:build
 after_outputs: hooks.py:after_outputs
 inspect_inputs: hooks.py:inspect_inputs
+capabilities: hooks.py:capabilities
 publish_source: true

@@ -66,7 +66,7 @@ def test_generation_binds_standalone_audio_to_audio_typed_reference_port():
 def test_builder_reference_port_counts_match_the_limits_table():
     from astrid.packs.h3_av.shared.generation import LIMITS, build_generation_workflow
 
-    capacities = LIMITS["builder_slots"]["value"]
+    capacities = LIMITS["reference"]["limits"]["builder_slots"]["value"]
     workflow = build_generation_workflow(generation_inputs_from_bindings(
         references=[f"image-{index}" for index in range(capacities["image"])],
         video_references=[{"binding": f"video-{index}"} for index in range(capacities["video"])],
@@ -79,7 +79,7 @@ def test_builder_reference_port_counts_match_the_limits_table():
     assert sum(name.startswith("ref_videos.") for name in ports) == capacities["video"]
     assert sum(name.startswith("ref_audios.") for name in ports) == capacities["audio"]
     assert all(ports[f"ref_audios.ref_audio_{index}"] == "AUDIO" for index in range(capacities["audio"]))
-    dimensions = LIMITS["canvas_dimension"]["value"]
+    dimensions = LIMITS["settings"]["limits"]["canvas_dimension"]["value"]
     assert (dimensions["min"], dimensions["max"], dimensions["multiple"]) == (32, 16384, 32)
 
 
@@ -88,7 +88,7 @@ def test_builder_rejects_one_past_standalone_audio_slots():
 
     with pytest.raises(ValueError, match="at most three standalone audio references"):
         build_generation_workflow(generation_inputs_from_bindings(references=["image-0"], audio_references=[
-            {"binding": f"audio-{index}"} for index in range(LIMITS["builder_slots"]["value"]["audio"] + 1)
+            {"binding": f"audio-{index}"} for index in range(LIMITS["reference"]["limits"]["builder_slots"]["value"]["audio"] + 1)
         ], prompt="A scene", frames=24, model="minimax_h3_ref2va_pruned_int8_convrot.safetensors", steps=8, seed=1))
 
 
@@ -102,7 +102,7 @@ def test_limits_match_the_pinned_cached_h3_node_schema():
     schema = classes["MiniMaxH3ReferenceToVideo"]
     assert schema["git_commit"] == "6bfaacc67c2103481e5f0c84d75257cd0581d86a"
     optional = schema["inputs"]["optional"]
-    slots = LIMITS["builder_slots"]["value"]
+    slots = LIMITS["reference"]["limits"]["builder_slots"]["value"]
     assert optional["ref_images"][1]["template"]["max"] == slots["image"]
     assert optional["ref_videos"][1]["template"]["max"] == slots["video"]
     assert optional["ref_audios"][1]["template"]["max"] == slots["audio"]
@@ -110,9 +110,9 @@ def test_limits_match_the_pinned_cached_h3_node_schema():
     height = schema["inputs"]["required"]["height"][1]
     for dim in (width, height):
         assert (dim["min"], dim["max"], dim["step"]) == (
-            LIMITS["canvas_dimension"]["value"]["min"],
-            LIMITS["canvas_dimension"]["value"]["max"],
-            LIMITS["canvas_dimension"]["value"]["multiple"],
+            LIMITS["settings"]["limits"]["canvas_dimension"]["value"]["min"],
+            LIMITS["settings"]["limits"]["canvas_dimension"]["value"]["max"],
+            LIMITS["settings"]["limits"]["canvas_dimension"]["value"]["multiple"],
         )
 
 
