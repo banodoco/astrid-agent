@@ -719,3 +719,111 @@ def test_continuation_compose_rejects_missing_generated_dimensions(
     with pytest.raises(CompositionError, match="generated video has no usable decoded dimensions"):
         compose_candidate(preparation=preparation, generated=generated, source=source,
                           out_dir=tmp_path / "composition")
+
+
+@pytest.mark.ffmpeg
+@pytest.mark.parametrize("frames", [5, 7])
+def test_occurrence_delivery_uses_each_trim_and_exact_stereo_clock(tmp_path: Path, frames: int) -> None:
+    """Both directions of 40 Hz rounding leave exact owners untouched."""
+    import wave
+    from array import array
+
+    source = tmp_path / "source.mkv"
+    voice = tmp_path / "stereo.wav"
+    samples = array("h", ((index * 97 + channel * 12001) % 30001 - 15000
+                           for index in range(24000) for channel in range(2)))
+    with wave.open(str(voice), "wb") as wav:
+        wav.setnchannels(2)
+        wav.setsampwidth(2)
+        wav.setframerate(48000)
+        wav.writeframes(samples.tobytes())
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "testsrc=size=1024x576:rate=24", "-i", str(voice), "-frames:v", "12",
+                    "-c:v", "ffv1", "-pix_fmt", "gbrp", "-c:a", "pcm_s16le", str(source)], check=True)
+    generated = tmp_path / "generated.mkv"
+    tick_samples = round(frames * 2000 / 1200) * 1200
+    generated_pcm = tmp_path / "generated.wav"
+    with wave.open(str(generated_pcm), "wb") as wav:
+        wav.setnchannels(2)
+        wav.setsampwidth(2)
+        wav.setframerate(48000)
+        wav.writeframes(bytes(tick_samples * 4))
+    video_only = tmp_path / "generated-video.mkv"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "color=c=black:s=1024x576:r=24", "-frames:v", str(frames),
+                    "-c:v", "ffv1", "-pix_fmt", "gbrp", str(video_only)], check=True)
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(video_only), "-i", str(generated_pcm),
+                    "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
+                    "-c:a", "pcm_s16le", str(generated)], check=True)
+    request = normalize_request({"version": 2, "prompt": "Paste each occurrence.",
+        "duration": f"{frames}/24", "media": [
+            {"id": "first", "asset": "clip", "role": "timeline", "modality": "video",
+             "at": {"frame": 0}, "range": [{"frame": 1}, {"frame": 2}]},
+            {"id": "second", "asset": "clip", "role": "timeline", "modality": "video",
+             "at": {"frame": 3}, "range": [{"frame": 7}, {"frame": 8}]},
+        ]})
+    prepared = prepare_request(request, asset_map={"clip": str(source)})
+    from astrid.packs.h3_av.shared.prepare import PreparationError
+    overlapping = normalize_request({"version": 2, "prompt": "Conflicting owners.", "duration": f"{frames}/24", "media": [
+        {"id": name, "asset": "clip", "role": "timeline", "modality": "video",
+         "at": {"frame": 0}, "range": [{"frame": 1}, {"frame": 2}]} for name in ("first", "second")]})
+    with pytest.raises(PreparationError, match="first.*second|second.*first"):
+        prepare_request(overlapping, asset_map={"clip": str(source)})
+    result = compose_candidate(preparation=prepared, generated=generated, source=source,
+                               out_dir=tmp_path / "composed")
+    verified = verify_candidate(preparation=prepared, composition=result, source=source)
+    assert verified["preservation"]["exact_delivery"]["status"] == "byte_identical"
+    delivered, channels = compose_module._decode_exact_pcm(Path(result["candidate"]["path"]))
+    original, _ = compose_module._decode_exact_pcm(source)
+    assert channels == 2
+    assert len(delivered) == frames * 2000 * 4
+    assert delivered[:2000 * 4] == original[2000 * 4:4000 * 4]
+    assert delivered[6000 * 4:8000 * 4] == original[14000 * 4:16000 * 4]
+    def rgb(path):
+        return subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-vf",
+                               "scale=1024:576:flags=lanczos,format=gbrp,format=rgb24",
+                               "-an", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], check=True, capture_output=True).stdout
+    original_rgb, delivered_rgb = rgb(source), rgb(result["candidate"]["path"])
+    frame_size = 1024 * 576 * 3
+    assert delivered_rgb[:frame_size] == original_rgb[frame_size:2 * frame_size]
+    assert delivered_rgb[3 * frame_size:4 * frame_size] == original_rgb[7 * frame_size:8 * frame_size]
+    evidence = result["preservation_evidence"]["exact_delivery"]
+    assert evidence["status"] == "byte_identical"
+    assert len({row["occurrence"] for row in evidence["occurrences"]}) == 2
+    # An off-by-one shift in either channel is not a similarity claim.
+    corrupted = tmp_path / "shifted.wav"
+    shifted = bytearray(delivered)
+    shifted[2:4] = delivered[6:8]
+    with wave.open(str(corrupted), "wb") as wav:
+        wav.setnchannels(2)
+        wav.setsampwidth(2)
+        wav.setframerate(48000)
+        wav.writeframes(shifted)
+    tampered = tmp_path / "tampered.mkv"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", result["candidate"]["path"],
+                    "-i", str(corrupted), "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
+                    "-c:a", "pcm_s16le", str(tampered)], check=True)
+    with pytest.raises(CompositionError, match="published PCM differs"):
+        compose_module._verify_occurrence_delivery(prepared, tampered)
+    tampered_composition = {**result, "coverage": {**result["coverage"], "candidate":
+                            compose_module._validate_candidate_coverage(preparation=prepared, candidate=tampered)},
+                            "candidate": {"path": str(tampered),
+                            "sha256": hashlib.sha256(tampered.read_bytes()).hexdigest(),
+                            "size": tampered.stat().st_size}}
+    with pytest.raises(VerificationError, match="published PCM differs"):
+        verify_candidate(preparation=prepared, composition=tampered_composition, source=source)
+
+
+@pytest.mark.ffmpeg
+def test_generated_only_clock_delivers_exact_pcm_count(tmp_path: Path) -> None:
+    request = normalize_request({"version": 2, "prompt": "Generate a short clip.",
+                                 "duration": "5/24", "media": []})
+    prepared = prepare_request(request)
+    timing = generation_timing(5 / 24)
+    generated = tmp_path / "generated.mkv"
+    _av(generated, frames=timing["raw_frames"], color="blue", frequency=440)
+    composed = compose_candidate(preparation=prepared, generated=generated, out_dir=tmp_path / "out")
+    pcm, channels = compose_module._decode_exact_pcm(Path(composed["candidate"]["path"]))
+    assert len(pcm) == 10000 * channels * 2
+    assert composed["coverage"]["candidate"]["video"]["frames"] == 5
+    assert verify_candidate(preparation=prepared, composition=composed)["status"] == "verified"

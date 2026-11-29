@@ -12,6 +12,7 @@ from typing import Any, Mapping
 from .compose import (
     CompositionError,
     _audio_witness,
+    _exact_delivery_owners,
     _guard_unprepared_static_permissions,
     _mask_segment_evidence,
     _sample_digest,
@@ -19,6 +20,7 @@ from .compose import (
     _spatial_video_masks,
     _validate_candidate_coverage,
     _validate_video_size,
+    _verify_occurrence_delivery,
     _verify_spatial_mask_complement,
 )
 
@@ -280,6 +282,15 @@ def verify_candidate(
         _guard_unprepared_static_permissions(preparation)
     except CompositionError as exc:
         raise VerificationError(str(exc)) from exc
+    exact_owners = []
+    if "job" in preparation:
+        from .prepare import schedule_from_job
+        try:
+            schedule = schedule_from_job(preparation)
+        except ValueError as exc:
+            raise VerificationError(str(exc)) from exc
+        exact_owners = _exact_delivery_owners(preparation)
+        preparation = {**preparation, "mask_schedule": schedule}
     if composition.get("status") != "composed":
         raise VerificationError("composition is not settled")
     _verify_provenance(preparation, composition)
@@ -350,7 +361,24 @@ def verify_candidate(
     source_info = composition.get("source")
     if source_path is not None and isinstance(source_info, Mapping):
         if source_info.get("sha256") != _sha256(source_path):
-            raise VerificationError("authoritative source does not match composition evidence")
+            # A multi-occurrence composition publishes a lossless assembled
+            # baseline. The caller may still name one original occurrence.
+            prepared_digests = {row.get("prepared_sha256") for row in preparation.get("occurrence_bindings", [])}
+            if not exact_owners or _sha256(source_path) not in prepared_digests:
+                raise VerificationError("authoritative source does not match composition evidence")
+            source_path = Path(str(source_info.get("path", "")))
+            if not source_path.is_file() or _sha256(source_path) != source_info.get("sha256"):
+                raise VerificationError("authoritative occurrence baseline does not match composition evidence")
+
+    exact_delivery = None
+    if exact_owners:
+        try:
+            exact_masks = _spatial_video_masks(preparation, source_path)
+            exact_delivery = _verify_occurrence_delivery(preparation, candidate_path, exact_masks)
+        except CompositionError as exc:
+            raise VerificationError(str(exc)) from exc
+        if evidence.get("exact_delivery") != exact_delivery:
+            raise VerificationError("exact occurrence delivery does not match composition evidence")
 
     wholly_protected = (
         _covers_whole(protected_video, schedule.get("duration"))
@@ -439,6 +467,7 @@ def verify_candidate(
             "video": protected_video,
             "audio": protected_audio,
             "spatial_complement": spatial_evidence,
+            **({"exact_delivery": exact_delivery} if exact_delivery is not None else {}),
         },
         "provenance": composition.get("provenance", {}),
         "coverage": actual_coverage,
