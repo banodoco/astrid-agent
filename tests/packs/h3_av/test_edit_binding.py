@@ -62,8 +62,10 @@ def test_imported_v1_and_v2_use_the_same_native_lowering(case, tmp_path, monkeyp
 
     assert not hasattr(compiler, "_compile_lanpaint")
     assets = _assets(tmp_path)
-    assert normalize_request(case["v1"]).canonical == normalize_request(case["v2"]).canonical
-    compiled = [_compile(case[f"v{version}"], tmp_path, assets, f"v{version}") for version in (1, 2)]
+    with pytest.raises(H3RequestError) as refused:
+        normalize_request(case["v1"])
+    assert str(refused.value) == "Request version 1 is no longer supported; rewrite it as request v2."
+    compiled = [_compile(case["v2"], tmp_path, assets, "v2")]
     for manifest, api in compiled:
         edit = _node(api, "H3V2VGranularFractionalDenoise")
         assert (edit["mode"], edit["crop"], edit["audio_strength"], edit["outside_strength"]) == ("spatial", "disabled", 0, 0)
@@ -90,9 +92,6 @@ def test_imported_v1_and_v2_use_the_same_native_lowering(case, tmp_path, monkeyp
         else:
             assert mask["class_type"] == "LoadImageMask"
         assert manifest["capabilities"]["reference_order"] == ["look.png"]
-    # API identities and sealed input contents agree across compatibility import.
-    assert compiled[0][1] == compiled[1][1]
-    assert compiled[0][0]["managed_assets"]["sha256"] == compiled[1][0]["managed_assets"]["sha256"]
 
 
 def test_static_mask_is_the_canonical_b2_raster(tmp_path):
