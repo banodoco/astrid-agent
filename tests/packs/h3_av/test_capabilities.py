@@ -428,7 +428,10 @@ def test_regions_per_pass_limit_and_one_past(vary):
     normalized = normalize_request(request)
     with pytest.raises(_GrantConflictError) as exc:
         _resolved_job(normalized, normalized, [], {}, None)
-    assert str(exc.value), row["source_ref"]
+    conflict = LIMITS["edit"]["conflicts"][0 if vary == "seeds" else 1]
+    message = str(exc.value)
+    assert "source.edit[0]" in message and "source.edit[1]" in message, row["source_ref"]
+    assert conflict["fix"].removeprefix("Use ").rstrip(".").lower() in message.lower(), row["source_ref"]
 
 
 @pytest.mark.parametrize("field", ["steps", "seed"])
@@ -489,6 +492,9 @@ def test_each_builtin_kind_has_discoverable_contract_metadata():
             assert row.get("run_reference") and row.get("date"), kind
         for limit in row["limits"].values():
             assert limit["source_kind"] in {"node_schema", "model_card", "astrid_rule"} and limit["source_ref"], kind
+        for conflict in [*row["conflicts"], *row.get("control_rules", {}).values()]:
+            assert len(conflict["features"]) == 2 and all(conflict["features"]), kind
+            assert conflict["reason"] and conflict["fix"] and conflict["source_ref"], kind
 
 
 def test_fixed_cfg_limit_and_values_on_each_side():
@@ -536,3 +542,61 @@ def test_description_refuses_drift_from_worker_pins(monkeypatch, missing):
     monkeypatch.setattr(generation, "facts", lambda: SimpleNamespace(custom_node_sources=lambda: altered))
     with pytest.raises(ValueError, match="does not match the worker pins"):
         generation.describe_capabilities()
+
+
+def test_public_entry_and_cli_description_match_admission_table(capsys):
+    from astrid.core.generation import cli, entries
+
+    description = entries.describe_entry("h3")
+    assert description["capabilities"] == LIMITS
+    assert description["id"] == "h3" and description["modes"]
+    assert cli.main(["describe", "--entry", "h3", "--json"]) == 0
+    document = json.loads(capsys.readouterr().out)
+    assert document["capabilities"] == LIMITS
+    assert document["id"] == description["id"]
+
+
+def test_generic_host_accepts_only_a_mapping_from_the_optional_hook(monkeypatch):
+    from astrid.core.generation import entries, workflows
+
+    contribution = object()
+    monkeypatch.setattr(entries, "_entry_contribution", lambda entry: contribution)
+    monkeypatch.setattr(workflows, "hook", lambda registry, selected, name: lambda *, engine: {"arbitrary": [1, 2]})
+    assert entries._entry_capabilities({"id": "example"}) == {"arbitrary": [1, 2]}
+    monkeypatch.setattr(workflows, "hook", lambda registry, selected, name: lambda *, engine: [1, 2])
+    with pytest.raises(ValueError, match="must be a mapping"):
+        entries._entry_capabilities({"id": "example"})
+
+
+@pytest.mark.parametrize("feature", ["control", "phase", "prefix"])
+def test_public_sdk_and_cli_refuse_before_build(feature, tmp_path, monkeypatch, capsys):
+    from astrid.core.generation import cli, entries, preflight, settings
+    from astrid.core.generation.preflight import GenerationReadinessError
+    from astrid.sdk.generation import GenerationFacade
+
+    monkeypatch.setattr(settings, "read", lambda *args, **kwargs: settings.Snapshot({"defaults": {}}, 1, "runtime"))
+    monkeypatch.setattr(preflight, "select_generation_target", lambda *args, **kwargs: None)
+    monkeypatch.setattr(preflight, "require_generation_target_readiness", lambda *args, **kwargs: None)
+    monkeypatch.setattr(entries, "build_entry", lambda *args, **kwargs: pytest.fail("refusal reached build"))
+    document = _request()
+    if feature == "control":
+        document["media"][0]["role"] = "control"
+        label = "control"
+    elif feature == "phase":
+        document["settings"]["adapter"] = {"id": "character_swap_v1", "phase": "late"}
+        label = "settings.adapter.phase"
+    else:
+        document["continuation"] = True
+        document["media"] = [{"asset": "clip.mp4", "role": "timeline", "modality": "video",
+                              "at": {"frame": 0}, "range": [0, 3],
+                              "edit": [{"stream": "video", "during": [1, 2], "mask": {"full_frame": True}}]}]
+        label = "media[0].edit[0]"
+    path = tmp_path / "request.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    with pytest.raises(GenerationReadinessError) as caught:
+        GenerationFacade().video(entry="h3", placement="local", request=str(path), dry_run=True)
+    assert label in str(caught.value)
+    inputs = tmp_path / "inputs.json"
+    inputs.write_text(json.dumps({"request": str(path)}), encoding="utf-8")
+    assert cli.main(["video", "--entry", "h3", "--placement", "local", "--inputs-json", str(inputs), "--json", "--dry-run"]) == 2
+    assert label in capsys.readouterr().out
