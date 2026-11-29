@@ -406,6 +406,40 @@ def generation_inputs_from_bindings(*, references: list[str], prompt: str, frame
                   "video_shift": video_shift, "audio_shift": audio_shift},
     )
 
+@dataclass(frozen=True)
+class _GraphLowering:
+    name: str
+    requires: tuple[str, ...]
+    apply: Any
+
+
+def _execute_graph_lowerings(lowerings: tuple[_GraphLowering, ...]):
+    """Run fixed graph stages against their actual previously produced handles."""
+    state: dict[str, Any] = {}
+    for lowering in lowerings:
+        missing = tuple(name for name in lowering.requires if name not in state)
+        if missing:
+            raise ValueError(f"generation graph lowering {lowering.name} requires missing handles {missing}")
+        produced = lowering.apply(state)
+        if not isinstance(produced, Mapping):
+            raise ValueError(f"generation graph lowering {lowering.name} must return a handle mapping")
+        state.update(produced)
+    if "workflow" not in state:
+        raise ValueError("generation graph lowerings did not produce a finalized workflow")
+    return state["workflow"]
+
+
+def _generation_lowerings(callbacks: Mapping[str, Any]) -> tuple[_GraphLowering, ...]:
+    """Return the fixed executable graph contribution order."""
+    return (
+        _GraphLowering("model", (), callbacks["model"]),
+        _GraphLowering("references", ("clip", "video_vae", "audio"), callbacks["references"]),
+        _GraphLowering("masks", ("target", "shifted", "video_vae", "audio"), callbacks["masks"]),
+        _GraphLowering("sample", ("sampling_model", "sampling_latent", "target", "video_vae", "audio"), callbacks["sample"]),
+        _GraphLowering("compose", ("sampled", "video_vae", "audio"), callbacks["compose"]),
+    )
+
+
 def build_generation_workflow(inputs: GenerationInputs):
     """Build ordinary H3 nodes and one muxed sink, ready for canonical emission.
 
@@ -537,195 +571,226 @@ def build_generation_workflow(inputs: GenerationInputs):
         },
     )
     with new_workflow(metadata, source_path=__file__) as wf:
-        unet = UNETLoader(unet_name=model, weight_dtype="default", _id="model")
-        clip = CLIPLoader(clip_name=names["clip"][1], type="minimax", device="default")
-        video_vae = VAELoader(vae_name=names["video_vae"][1])
-        audio_vae = VAELoader(vae_name=names["audio_vae"][1])
-        audio = node("MiniMaxH3AudioVAECompatibility", _outputs=("audio_vae",), audio_vae=audio_vae.out("VAE"))
-        attention = node("ModelAttentionBackend", _outputs=("MODEL",), model=unet.out("MODEL"), attention="comfy kitchen attention")
-        upstream = attention.out("MODEL")
-        if adapter_strength is not None:
-            character_swap = LoraLoaderModelOnly(
-                model=upstream, lora_name=CHARACTER_SWAP_FILENAME,
-                strength_model=adapter_strength, _id="character_swap",
-            )
-            upstream = character_swap.out("MODEL")
-        if turbo_enabled:
-            turbo = LoraLoaderModelOnly(
-                model=upstream, lora_name=turbo_filename,
-                strength_model=guidance, _id="turbo_lora",
-            )
-            upstream = turbo.out("MODEL")
-        shifted = node("MiniMaxH3SigmaShift", _outputs=("MODEL",), model=upstream, shift_audio=audio_shift, shift_video=video_shift)
-        refs = {}
-        for index in range(len(references)):
-            ident = f"reference_{index}"
-            # Canonical emission deliberately clears media defaults. Keep the
-            # template unbound and supply filenames only via managed run inputs
-            # so emitting/reloading cannot change the graph's semantic digest.
-            loaded = LoadImage(image="", _id=ident)
-            wf.register_input(ident, ident, "image", "", type="CHOICE", default="", required=True, media_semantics="image")
-            refs[f"ref_images.ref_image_{index}"] = loaded.out("IMAGE")
-        video_audio_inputs: set[str] = set()
-        for index, reference in enumerate(video_references):
-            ident = str(reference.get("binding", f"video_reference_{index}"))
-            loader = VHS_LoadVideoFFmpeg(
-                custom_height=0,
-                custom_width=0,
-                force_rate=24,
-                format="AnimateDiff",
-                frame_load_cap=int(reference.get("frame_load_cap", 0)),
-                start_time=float(reference.get("start_time", 0.0)),
-                video="",
-                videopreview={"hidden": False, "paused": False, "params": {}, "muted": False},
-                _id=ident,
-            )
-            wf.register_input(ident, ident, "video", "", type="CHOICE", default="", required=True, media_semantics="video")
-            refs[f"ref_videos.ref_video_{index}"] = loader.out("IMAGE")
-            if reference.get("audio", True):
-                audio_port = f"ref_video_audios.ref_video_audio_{index}"
-                refs[audio_port] = loader.out(2)
-                video_audio_inputs.add(audio_port)
-        for index, reference in enumerate(audio_references):
-            ident = str(reference.get("binding", f"audio_reference_{index}"))
-            loader = LoadAudio(audio="", _id=ident)
-            wf.register_input(ident, ident, "audio", "", type="CHOICE", default="", required=True, media_semantics="audio")
-            audio_output = loader.out("audio")
-            selected = reference.get("resolved_range")
-            if isinstance(selected, list):
-                audio_output = TrimAudioDuration(audio=audio_output, start_index=float(selected[0]) / 48000, duration=float(selected[1] - selected[0]) / 48000).out("AUDIO")
-            refs[f"ref_audios.ref_audio_{index}"] = audio_output
-        # Retain the pinned define_schema contract: the offline schema predates
-        # this node. Declare only the exact dynamic reference ports used here.
-        target_inputs = ["clip", "vae", "audio_vae", "prompt", "width", "height", "length", "ref_image_size", *refs]
-        target = node("MiniMaxH3ReferenceToVideo", _id="target", _outputs=("positive", "LATENT"),
-                      _native_ports={
-                          "native_input_names": target_inputs,
-                          "native_input_types": ["CLIP", "VAE", "VAE", "STRING", "INT", "INT", "INT", "COMBO", *["AUDIO" if name in video_audio_inputs or name.startswith("ref_audios.") else "IMAGE" for name in refs]],
-                          "native_output_names": ["positive", "LATENT"],
-                          "native_output_types": ["CONDITIONING", "LATENT"],
-                      },
-                      clip=clip.out("CLIP"), vae=video_vae.out("VAE"), audio_vae=audio.out("audio_vae"),
-                      prompt=prompt, width=inputs.canvas["width"], height=inputs.canvas["height"], length=frames, ref_image_size="match", **refs)
-        sampling_model = shifted.out("MODEL")
-        sampling_latent = target.out("LATENT")
-        if masked_edit:
-            from vibecomfy.nodes.core import LoadImageMask
-            source = VHS_LoadVideoFFmpeg(
-                custom_height=0, custom_width=0, force_rate=24, format="AnimateDiff",
-                frame_load_cap=int(masked_edit["frame_load_cap"]),
-                start_time=float(masked_edit["start_time"]), video="",
-                videopreview={"hidden": False, "paused": False, "params": {}, "muted": False},
-                # Match the existing vibecomfy.run source-node contract used
-                # by the packaged H3 continuation workflows.
-                _id="99",
-            )
-            wf.register_input(masked_edit["source_binding"], "99", "video", "",
-                              type="CHOICE", default="", required=True, media_semantics="video")
-            source_frames = source.out("IMAGE")
-            source_audio = source.out(2)
-            if masked_edit.get("audio_source_binding"):
-                ident = masked_edit["audio_source_binding"]
-                prepared_audio = LoadAudio(audio="", _id=ident)
+        def lower_model(state):
+            unet = UNETLoader(unet_name=model, weight_dtype="default", _id="model")
+            clip = CLIPLoader(clip_name=names["clip"][1], type="minimax", device="default")
+            video_vae = VAELoader(vae_name=names["video_vae"][1])
+            audio_vae = VAELoader(vae_name=names["audio_vae"][1])
+            audio = node("MiniMaxH3AudioVAECompatibility", _outputs=("audio_vae",), audio_vae=audio_vae.out("VAE"))
+            attention = node("ModelAttentionBackend", _outputs=("MODEL",), model=unet.out("MODEL"), attention="comfy kitchen attention")
+            upstream = attention.out("MODEL")
+            if adapter_strength is not None:
+                character_swap = LoraLoaderModelOnly(
+                    model=upstream, lora_name=CHARACTER_SWAP_FILENAME,
+                    strength_model=adapter_strength, _id="character_swap",
+                )
+                upstream = character_swap.out("MODEL")
+            if turbo_enabled:
+                turbo = LoraLoaderModelOnly(
+                    model=upstream, lora_name=turbo_filename,
+                    strength_model=guidance, _id="turbo_lora",
+                )
+                upstream = turbo.out("MODEL")
+            shifted = node("MiniMaxH3SigmaShift", _outputs=("MODEL",), model=upstream, shift_audio=audio_shift, shift_video=video_shift)
+            return {"clip": clip, "video_vae": video_vae, "audio": audio, "shifted": shifted}
+
+        def lower_references(state):
+            clip = state["clip"]
+            video_vae = state["video_vae"]
+            audio = state["audio"]
+            refs = {}
+            for index in range(len(references)):
+                ident = f"reference_{index}"
+                # Canonical emission deliberately clears media defaults. Keep the
+                # template unbound and supply filenames only via managed run inputs
+                # so emitting/reloading cannot change the graph's semantic digest.
+                loaded = LoadImage(image="", _id=ident)
+                wf.register_input(ident, ident, "image", "", type="CHOICE", default="", required=True, media_semantics="image")
+                refs[f"ref_images.ref_image_{index}"] = loaded.out("IMAGE")
+            video_audio_inputs: set[str] = set()
+            for index, reference in enumerate(video_references):
+                ident = str(reference.get("binding", f"video_reference_{index}"))
+                loader = VHS_LoadVideoFFmpeg(
+                    custom_height=0,
+                    custom_width=0,
+                    force_rate=24,
+                    format="AnimateDiff",
+                    frame_load_cap=int(reference.get("frame_load_cap", 0)),
+                    start_time=float(reference.get("start_time", 0.0)),
+                    video="",
+                    videopreview={"hidden": False, "paused": False, "params": {}, "muted": False},
+                    _id=ident,
+                )
+                wf.register_input(ident, ident, "video", "", type="CHOICE", default="", required=True, media_semantics="video")
+                refs[f"ref_videos.ref_video_{index}"] = loader.out("IMAGE")
+                if reference.get("audio", True):
+                    audio_port = f"ref_video_audios.ref_video_audio_{index}"
+                    refs[audio_port] = loader.out(2)
+                    video_audio_inputs.add(audio_port)
+            for index, reference in enumerate(audio_references):
+                ident = str(reference.get("binding", f"audio_reference_{index}"))
+                loader = LoadAudio(audio="", _id=ident)
                 wf.register_input(ident, ident, "audio", "", type="CHOICE", default="", required=True, media_semantics="audio")
-                source_audio = prepared_audio.out("audio")
-            source_count = int(masked_edit["frame_load_cap"])
-            tail_frames = frames - source_count
-            if source_count < 1 or tail_frames < 0:
-                raise ValueError("masked edit source window must contain 1..target frames")
-            if tail_frames:
-                # Append a fixed R-N tail, never pad-to-length: missing requested
-                # frames must remain missing when the native node checks R.
-                last = ImageFromBatch(image=source_frames, batch_index=source_count - 1, length=1)
-                tail = RepeatImageBatch(image=last.out("IMAGE"), amount=tail_frames)
-                source_frames = ImageBatch(image1=source_frames, image2=tail.out("IMAGE")).out("IMAGE")
-                silence = EmptyAudio(duration=tail_frames / 24, sample_rate=44100, channels=2)
-                source_audio = AudioConcat(audio1=source_audio, audio2=silence.out("AUDIO"),
-                                           direction="after").out("AUDIO")
-            if masked_edit.get("mask_kind") == "video":
-                # Binary mask video: read the RED channel of the IMAGE output. The VHS MASK
-                # output is alpha-derived and must not be used.
-                mask_loader = VHS_LoadVideoFFmpeg(
+                audio_output = loader.out("audio")
+                selected = reference.get("resolved_range")
+                if isinstance(selected, list):
+                    audio_output = TrimAudioDuration(audio=audio_output, start_index=float(selected[0]) / 48000, duration=float(selected[1] - selected[0]) / 48000).out("AUDIO")
+                refs[f"ref_audios.ref_audio_{index}"] = audio_output
+            # Retain the pinned define_schema contract: the offline schema predates
+            # this node. Declare only the exact dynamic reference ports used here.
+            target_inputs = ["clip", "vae", "audio_vae", "prompt", "width", "height", "length", "ref_image_size", *refs]
+            target = node("MiniMaxH3ReferenceToVideo", _id="target", _outputs=("positive", "LATENT"),
+                          _native_ports={
+                              "native_input_names": target_inputs,
+                              "native_input_types": ["CLIP", "VAE", "VAE", "STRING", "INT", "INT", "INT", "COMBO", *["AUDIO" if name in video_audio_inputs or name.startswith("ref_audios.") else "IMAGE" for name in refs]],
+                              "native_output_names": ["positive", "LATENT"],
+                              "native_output_types": ["CONDITIONING", "LATENT"],
+                          },
+                          clip=clip.out("CLIP"), vae=video_vae.out("VAE"), audio_vae=audio.out("audio_vae"),
+                          prompt=prompt, width=inputs.canvas["width"], height=inputs.canvas["height"], length=frames, ref_image_size="match", **refs)
+            return {"target": target, "positive": target.out("positive"), "references": refs}
+
+        def lower_masks(state):
+            target = state["target"]
+            shifted = state["shifted"]
+            video_vae = state["video_vae"]
+            audio = state["audio"]
+            sampling_model = shifted.out("MODEL")
+            sampling_latent = target.out("LATENT")
+            if masked_edit:
+                from vibecomfy.nodes.core import LoadImageMask
+                source = VHS_LoadVideoFFmpeg(
                     custom_height=0, custom_width=0, force_rate=24, format="AnimateDiff",
                     frame_load_cap=int(masked_edit["frame_load_cap"]),
-                    start_time=0.0, video="",
+                    start_time=float(masked_edit["start_time"]), video="",
                     videopreview={"hidden": False, "paused": False, "params": {}, "muted": False},
-                    _id=masked_edit["mask_binding"],
+                    # Match the existing vibecomfy.run source-node contract used
+                    # by the packaged H3 continuation workflows.
+                    _id="99",
                 )
-                wf.register_input(masked_edit["mask_binding"], masked_edit["mask_binding"], "video", "",
+                wf.register_input(masked_edit["source_binding"], "99", "video", "",
                                   type="CHOICE", default="", required=True, media_semantics="video")
-                mask_frames = mask_loader.out("IMAGE")
+                source_frames = source.out("IMAGE")
+                source_audio = source.out(2)
+                if masked_edit.get("audio_source_binding"):
+                    ident = masked_edit["audio_source_binding"]
+                    prepared_audio = LoadAudio(audio="", _id=ident)
+                    wf.register_input(ident, ident, "audio", "", type="CHOICE", default="", required=True, media_semantics="audio")
+                    source_audio = prepared_audio.out("audio")
+                source_count = int(masked_edit["frame_load_cap"])
+                tail_frames = frames - source_count
+                if source_count < 1 or tail_frames < 0:
+                    raise ValueError("masked edit source window must contain 1..target frames")
                 if tail_frames:
-                    # The internal tail grants no additional edit permissions.
-                    preserve = EmptyImage(width=inputs.canvas["width"], height=inputs.canvas["height"], batch_size=tail_frames, color=0)
-                    mask_frames = ImageBatch(image1=mask_frames, image2=preserve.out("IMAGE")).out("IMAGE")
-                mask = node("ImageToMask", _outputs=("MASK",), image=mask_frames,
-                            channel=masked_edit["mask_channel"])
-            else:
-                mask = LoadImageMask(image="", channel=masked_edit["mask_channel"], _id=masked_edit["mask_binding"])
-                wf.register_input(masked_edit["mask_binding"], masked_edit["mask_binding"], "image", "",
-                                  type="CHOICE", default="", required=True, media_semantics="image")
-            v2v_inputs = ["latent", "model", "vae", "audio_vae", "source_frames", "source_audio", "source_fps",
-                          "mode", "global_strength", "inside_strength", "outside_strength", "audio_strength",
-                          "source_fit", "crop", "mask_temporal_reduce", "invert_mask", "source_mask"]
-            v2v = node("H3V2VGranularFractionalDenoise", _id="masked_edit",
-                       _outputs=("LATENT", "MODEL", "diagnostics"),
-                       _native_ports={
-                           "native_input_names": v2v_inputs,
-                           "native_input_types": ["LATENT", "MODEL", "VAE", "VAE", "IMAGE", "AUDIO", "FLOAT",
-                                                  "COMBO", "FLOAT", "FLOAT", "FLOAT", "FLOAT", "COMBO", "COMBO",
-                                                  "COMBO", "BOOLEAN", "MASK"],
-                           "native_output_names": ["latent", "model", "diagnostics"],
-                           "native_output_types": ["LATENT", "MODEL", "STRING"],
-                       },
-                       latent=target.out("LATENT"), model=shifted.out("MODEL"), vae=video_vae.out("VAE"),
-                       audio_vae=audio.out("audio_vae"), source_frames=source_frames,
-                       source_audio=source_audio, source_fps=24.0, mode="spatial",
-                       global_strength=0.9995, inside_strength=masked_edit.get("strength", 1), outside_strength=0, audio_strength=0,
-                       source_fit="start", crop="disabled", mask_temporal_reduce="max", invert_mask=False,
-                       source_mask=mask.out("MASK"))
-            sampling_model = v2v.out("MODEL")
-            sampling_latent = v2v.out("LATENT")
-            if masked_edit.get("audio_mask_binding"):
-                ident = masked_edit["audio_mask_binding"]
-                audio_mask_loader = VHS_LoadVideoFFmpeg(
-                    custom_height=0, custom_width=0, force_rate=24, format="AnimateDiff",
-                    frame_load_cap=frames, start_time=0.0, video="",
-                    videopreview={"hidden": False, "paused": False, "params": {}, "muted": False}, _id=ident)
-                wf.register_input(ident, ident, "video", "", type="CHOICE", default="", required=True, media_semantics="video")
-                red = node("ImageToMask", _outputs=("MASK",), image=audio_mask_loader.out("IMAGE"), channel="red")
-                scalar = CropMask(mask=red.out("MASK"), x=0, y=0, width=1, height=1)
-                av_mask = node("MiniMaxH3SetAVNoiseMask", _id="audio_time_mask_apply", _outputs=("latent",),
-                               _native_ports={"native_input_names": ["latent", "audio_mask"],
-                                              "native_input_types": ["LATENT", "MASK"],
-                                              "native_output_names": ["latent"], "native_output_types": ["LATENT"]},
-                               latent=v2v.out("LATENT"), audio_mask=scalar.out("MASK"))
-                sampling_latent = av_mask.out("latent")
-        schedule = BasicScheduler(model=sampling_model, scheduler=scheduler, steps=steps, denoise=1.0, _id="schedule")
-        selected = KSamplerSelect(sampler_name=sampler, _id="sampler")
-        noise = RandomNoise(noise_seed=seed, _id="noise")
-        guider = BasicGuider(model=sampling_model, conditioning=target.out("positive"))
-        sampled = SamplerCustomAdvanced(guider=guider.out("GUIDER"), latent_image=sampling_latent,
-                                       noise=noise.out("NOISE"), sampler=selected.out("SAMPLER"), sigmas=schedule.out("SIGMAS"))
-        video = VAEDecode(samples=sampled.out("OUTPUT"), vae=video_vae.out("VAE"))
-        sound = VAEDecodeAudio(samples=sampled.out("OUTPUT"), vae=audio.out("audio_vae"))
-        movie = VHS_VideoCombine(images=video.out("IMAGE"), audio=sound.out("AUDIO"),
-                                frame_rate=24, loop_count=0, filename_prefix="h3_av/generated",
-                                format="video/h264-mp4", pingpong=False, save_output=True,
-                                crf=19, pix_fmt="yuv420p", save_metadata=False, trim_to_audio=False)
-        input_rows = [
-            ("prompt", "target", "prompt", prompt, "STRING"),
-            ("model", "model", "unet_name", model, "CHOICE"),
-            ("steps", "schedule", "steps", steps, "INT"),
-            ("seed", "noise", "noise_seed", seed, "INT"),
-            ("sampler", "sampler", "sampler_name", sampler, "COMBO"),
-            ("scheduler", "schedule", "scheduler", scheduler, "COMBO"),
-        ]
-        if turbo_enabled:
-            input_rows.append(("guidance", "turbo_lora", "strength_model", guidance, "FLOAT"))
-        for name, ident, field, value, kind in input_rows:
-            wf.register_input(name, ident, field, value, type=kind, default=value)
-        return wf.finalize({}, outputs=[OutputSpec(
-            node=movie, output_type="VHS_VideoCombine", name="video", artifact_kind="video",
-            mime_type="video/mp4", filename_prefix="h3_av/generated", expected_cardinality="one",
-        )])
+                    # Append a fixed R-N tail, never pad-to-length: missing requested
+                    # frames must remain missing when the native node checks R.
+                    last = ImageFromBatch(image=source_frames, batch_index=source_count - 1, length=1)
+                    tail = RepeatImageBatch(image=last.out("IMAGE"), amount=tail_frames)
+                    source_frames = ImageBatch(image1=source_frames, image2=tail.out("IMAGE")).out("IMAGE")
+                    silence = EmptyAudio(duration=tail_frames / 24, sample_rate=44100, channels=2)
+                    source_audio = AudioConcat(audio1=source_audio, audio2=silence.out("AUDIO"),
+                                               direction="after").out("AUDIO")
+                if masked_edit.get("mask_kind") == "video":
+                    # Binary mask video: read the RED channel of the IMAGE output. The VHS MASK
+                    # output is alpha-derived and must not be used.
+                    mask_loader = VHS_LoadVideoFFmpeg(
+                        custom_height=0, custom_width=0, force_rate=24, format="AnimateDiff",
+                        frame_load_cap=int(masked_edit["frame_load_cap"]),
+                        start_time=0.0, video="",
+                        videopreview={"hidden": False, "paused": False, "params": {}, "muted": False},
+                        _id=masked_edit["mask_binding"],
+                    )
+                    wf.register_input(masked_edit["mask_binding"], masked_edit["mask_binding"], "video", "",
+                                      type="CHOICE", default="", required=True, media_semantics="video")
+                    mask_frames = mask_loader.out("IMAGE")
+                    if tail_frames:
+                        # The internal tail grants no additional edit permissions.
+                        preserve = EmptyImage(width=inputs.canvas["width"], height=inputs.canvas["height"], batch_size=tail_frames, color=0)
+                        mask_frames = ImageBatch(image1=mask_frames, image2=preserve.out("IMAGE")).out("IMAGE")
+                    mask = node("ImageToMask", _outputs=("MASK",), image=mask_frames,
+                                channel=masked_edit["mask_channel"])
+                else:
+                    mask = LoadImageMask(image="", channel=masked_edit["mask_channel"], _id=masked_edit["mask_binding"])
+                    wf.register_input(masked_edit["mask_binding"], masked_edit["mask_binding"], "image", "",
+                                      type="CHOICE", default="", required=True, media_semantics="image")
+                v2v_inputs = ["latent", "model", "vae", "audio_vae", "source_frames", "source_audio", "source_fps",
+                              "mode", "global_strength", "inside_strength", "outside_strength", "audio_strength",
+                              "source_fit", "crop", "mask_temporal_reduce", "invert_mask", "source_mask"]
+                v2v = node("H3V2VGranularFractionalDenoise", _id="masked_edit",
+                           _outputs=("LATENT", "MODEL", "diagnostics"),
+                           _native_ports={
+                               "native_input_names": v2v_inputs,
+                               "native_input_types": ["LATENT", "MODEL", "VAE", "VAE", "IMAGE", "AUDIO", "FLOAT",
+                                                      "COMBO", "FLOAT", "FLOAT", "FLOAT", "FLOAT", "COMBO", "COMBO",
+                                                      "COMBO", "BOOLEAN", "MASK"],
+                               "native_output_names": ["latent", "model", "diagnostics"],
+                               "native_output_types": ["LATENT", "MODEL", "STRING"],
+                           },
+                           latent=target.out("LATENT"), model=shifted.out("MODEL"), vae=video_vae.out("VAE"),
+                           audio_vae=audio.out("audio_vae"), source_frames=source_frames,
+                           source_audio=source_audio, source_fps=24.0, mode="spatial",
+                           global_strength=0.9995, inside_strength=masked_edit.get("strength", 1), outside_strength=0, audio_strength=0,
+                           source_fit="start", crop="disabled", mask_temporal_reduce="max", invert_mask=False,
+                           source_mask=mask.out("MASK"))
+                sampling_model = v2v.out("MODEL")
+                sampling_latent = v2v.out("LATENT")
+                if masked_edit.get("audio_mask_binding"):
+                    ident = masked_edit["audio_mask_binding"]
+                    audio_mask_loader = VHS_LoadVideoFFmpeg(
+                        custom_height=0, custom_width=0, force_rate=24, format="AnimateDiff",
+                        frame_load_cap=frames, start_time=0.0, video="",
+                        videopreview={"hidden": False, "paused": False, "params": {}, "muted": False}, _id=ident)
+                    wf.register_input(ident, ident, "video", "", type="CHOICE", default="", required=True, media_semantics="video")
+                    red = node("ImageToMask", _outputs=("MASK",), image=audio_mask_loader.out("IMAGE"), channel="red")
+                    scalar = CropMask(mask=red.out("MASK"), x=0, y=0, width=1, height=1)
+                    av_mask = node("MiniMaxH3SetAVNoiseMask", _id="audio_time_mask_apply", _outputs=("latent",),
+                                   _native_ports={"native_input_names": ["latent", "audio_mask"],
+                                                  "native_input_types": ["LATENT", "MASK"],
+                                                  "native_output_names": ["latent"], "native_output_types": ["LATENT"]},
+                                   latent=v2v.out("LATENT"), audio_mask=scalar.out("MASK"))
+                    sampling_latent = av_mask.out("latent")
+            return {"sampling_model": sampling_model, "sampling_latent": sampling_latent,
+                    "video_vae": video_vae, "audio": audio}
+
+        def lower_sample(state):
+            sampling_model = state["sampling_model"]
+            sampling_latent = state["sampling_latent"]
+            target = state["target"]
+            schedule = BasicScheduler(model=sampling_model, scheduler=scheduler, steps=steps, denoise=1.0, _id="schedule")
+            selected = KSamplerSelect(sampler_name=sampler, _id="sampler")
+            noise = RandomNoise(noise_seed=seed, _id="noise")
+            guider = BasicGuider(model=sampling_model, conditioning=target.out("positive"))
+            sampled = SamplerCustomAdvanced(guider=guider.out("GUIDER"), latent_image=sampling_latent,
+                                           noise=noise.out("NOISE"), sampler=selected.out("SAMPLER"), sigmas=schedule.out("SIGMAS"))
+            return {"sampled": sampled, "video_vae": state["video_vae"], "audio": state["audio"]}
+
+        def lower_compose(state):
+            sampled = state["sampled"]
+            video_vae = state["video_vae"]
+            audio = state["audio"]
+            video = VAEDecode(samples=sampled.out("OUTPUT"), vae=video_vae.out("VAE"))
+            sound = VAEDecodeAudio(samples=sampled.out("OUTPUT"), vae=audio.out("audio_vae"))
+            movie = VHS_VideoCombine(images=video.out("IMAGE"), audio=sound.out("AUDIO"),
+                                    frame_rate=24, loop_count=0, filename_prefix="h3_av/generated",
+                                    format="video/h264-mp4", pingpong=False, save_output=True,
+                                    crf=19, pix_fmt="yuv420p", save_metadata=False, trim_to_audio=False)
+            input_rows = [
+                ("prompt", "target", "prompt", prompt, "STRING"),
+                ("model", "model", "unet_name", model, "CHOICE"),
+                ("steps", "schedule", "steps", steps, "INT"),
+                ("seed", "noise", "noise_seed", seed, "INT"),
+                ("sampler", "sampler", "sampler_name", sampler, "COMBO"),
+                ("scheduler", "schedule", "scheduler", scheduler, "COMBO"),
+            ]
+            if turbo_enabled:
+                input_rows.append(("guidance", "turbo_lora", "strength_model", guidance, "FLOAT"))
+            for name, ident, field, value, kind in input_rows:
+                wf.register_input(name, ident, field, value, type=kind, default=value)
+            return {"workflow": wf.finalize({}, outputs=[OutputSpec(
+                node=movie, output_type="VHS_VideoCombine", name="video", artifact_kind="video",
+                mime_type="video/mp4", filename_prefix="h3_av/generated", expected_cardinality="one",
+            )])}
+
+        callbacks = {"model": lower_model, "references": lower_references,
+                     "masks": lower_masks, "sample": lower_sample, "compose": lower_compose}
+        return _execute_graph_lowerings(_generation_lowerings(callbacks))
