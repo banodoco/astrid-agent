@@ -457,6 +457,14 @@ def build_generation_workflow(inputs: GenerationInputs):
     references = [row["input_binding"]["binding"] for row in inputs.conditioning if row["modality"] == "image"]
     video_references = [dict(row["input_binding"]) for row in inputs.conditioning if row["modality"] == "video"]
     audio_references = [dict(row["input_binding"]) for row in inputs.conditioning if row["modality"] == "audio"]
+    branches = inputs.branches or ({"encoder": "Omni"},)
+    if len(branches) != 1:
+        raise ValueError("generation currently supports exactly one branch")
+    encoder = branches[0].get("encoder")
+    if encoder not in ("Omni", "FirstFrame"):
+        raise ValueError(f"unsupported branch encoder: {encoder!r}")
+    if encoder == "FirstFrame" and (len(references) != 1 or video_references or audio_references):
+        raise ValueError("FirstFrame requires exactly one image and no video or audio references")
     prompt = inputs.prompt
     frames = inputs.canvas["frames"]
     model = inputs.model["base"]
@@ -636,6 +644,21 @@ def build_generation_workflow(inputs: GenerationInputs):
                 if isinstance(selected, list):
                     audio_output = TrimAudioDuration(audio=audio_output, start_index=float(selected[0]) / 48000, duration=float(selected[1] - selected[0]) / 48000).out("AUDIO")
                 refs[f"ref_audios.ref_audio_{index}"] = audio_output
+            if encoder == "FirstFrame":
+                # The captured native workflow describes these ports; its schema
+                # is marked unresolved, so live node compatibility remains unverified.
+                target = node("MiniMaxH3ImageToVideo", _id="target", _outputs=("positive", "LATENT"),
+                              _native_ports={
+                                  "native_input_names": ["clip", "vae", "first_frame", "last_frame", "prompt", "width", "height", "length"],
+                                  "native_input_types": ["CLIP", "VAE", "IMAGE", "IMAGE", "STRING", "INT", "INT", "INT"],
+                                  "native_input_optional": [False, False, True, True, False, False, False, False],
+                                  "native_output_names": ["positive", "LATENT"],
+                                  "native_output_types": ["CONDITIONING", "LATENT"],
+                              },
+                              clip=clip.out("CLIP"), vae=video_vae.out("VAE"),
+                              first_frame=refs["ref_images.ref_image_0"], prompt=prompt,
+                              width=inputs.canvas["width"], height=inputs.canvas["height"], length=frames)
+                return {"target": target, "positive": target.out("positive"), "references": refs}
             # Retain the pinned define_schema contract: the offline schema predates
             # this node. Declare only the exact dynamic reference ports used here.
             target_inputs = ["clip", "vae", "audio_vae", "prompt", "width", "height", "length", "ref_image_size", *refs]

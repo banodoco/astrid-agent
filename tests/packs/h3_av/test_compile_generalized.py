@@ -357,3 +357,19 @@ def test_v1_sequential_operations_remain_fail_closed(tmp_path, valid_h3_av_sourc
             _prepared(tmp_path, request, source_path=valid_h3_av_source),
             out_dir=tmp_path / "compiled",
         )
+
+
+def test_lower_job_model_preserves_branch_selection():
+    from types import SimpleNamespace
+    from astrid.packs.h3_av.shared.compile import _lower_job_model
+
+    branches = [{"id": "first", "encoder": "FirstFrame"}]
+    state = {
+        "job": {"canvas": {"width": 1024, "height": 576, "frames": 24},
+                "prompt": "A scene.", "model": {"base": "model"},
+                "sampling": {"steps": 8, "seed": 1}, "branches": branches},
+        "request": SimpleNamespace(value={"settings": {"adapter": None,
+            "turbo": {"strength": 0.95, "enabled": True}}}),
+    }
+    _lower_job_model(state)
+    assert state["inputs"].branches == tuple(branches)
