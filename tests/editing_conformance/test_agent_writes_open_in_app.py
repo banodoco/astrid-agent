@@ -986,7 +986,7 @@ def test_native_params_saved_child_loader(tmp_path):
 
 
 @pytest.mark.parametrize('operation', ['clip.move', 'clip.trim', 'clip.split', 'clip.set', 'clip.set-params',
-                                       'clip.add', 'clip.delete', 'track.create', 'track.set'])
+                                       'clip.add', 'clip.add-media', 'clip.delete', 'track.create', 'track.set'])
 def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     import copy
     from astrid.sdk.timeline._clip_commands import capture_clip_add
@@ -996,6 +996,7 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     from astrid.sdk.timeline._split_commands import capture_clip_split
     from astrid.sdk.timeline.capture import capture_clip_delete, capture_move, capture_track_create
     from astrid.sdk.timeline.commands import execute
+    from astrid.sdk.timeline.native_parent_media_commands import capture_clip_add_media
     from tests.editing_conformance.app_open.fixture_recipe import build
 
     checkout = build(tmp_path)
@@ -1013,6 +1014,7 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     ref = 'parent/clip:video'
     row = {'id': 'extra-image', 'clipType': 'text', 'track': 'picture',
            'at': 3, 'hold': 1, 'params': {'text': 'fixture'}}
+    verified = ()
     if operation == 'clip.move':
         command = capture_move(original, ref, 2)
     elif operation == 'clip.trim':
@@ -1025,6 +1027,15 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         command = capture_clip_set_params(original, ref, values={'fixture': 1})
     elif operation == 'clip.add':
         command = capture_clip_add(original, 'parent', row)
+    elif operation == 'clip.add-media':
+        pin = {'asset': 'extra-video', 'generation_id': 'fixture-generation', 'variant_id': 'fixture-variant',
+               'object_id': original['parent']['registry']['assets']['video']['media_id'],
+               'catalog_digest': 'sha256:' + 'b' * 64}
+        verified = [{'selection': pin, 'media_type': 'video/x-matroska', 'size': (tmp_path / 'video.mkv').stat().st_size,
+                     'duration_seconds': 1}]
+        media_row = {'id': 'extra-video', 'clipType': 'video', 'track': 'picture',
+                     'asset': pin['asset'], 'at': 3, 'from': 0, 'to': 1, 'hold': 1}
+        command = capture_clip_add_media(original, media_row, pin, verified_media=verified)
     elif operation == 'clip.delete':
         original = execute(original, [capture_clip_add(original, 'parent', row)]).bundle
         command = capture_clip_delete(original, 'parent/clip:extra-image')
@@ -1032,7 +1043,7 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         command = capture_track_create(original, 'parent', {'id': 'extra', 'kind': 'visual'})
     else:
         command = capture_track_set(original, 'parent/track:picture', values={'label': 'Qualified'})
-    plan = execute(original, [command])
+    plan = execute(original, [command], verified_media=verified)
     (tmp_path / 'native-command-output.json').write_text(json.dumps(plan.bundle, sort_keys=True))
     authored = copy.deepcopy(plan.bundle['parent']['config'])
     edited = Checkout(plan.bundle, path=tmp_path / 'native-draft.json')
