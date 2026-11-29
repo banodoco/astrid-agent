@@ -6,9 +6,10 @@ from scripts import journey_r16_live as live
 from scripts.journey_r16_start import R15
 
 
-def test_live_install_uses_served_bytes_and_checks_installed_identity(tmp_path, monkeypatch):
+@pytest.mark.parametrize('mutate', [False, True])
+def test_live_install_uses_served_bytes_and_checks_installed_identity(tmp_path, monkeypatch, mutate):
     raw = json.dumps({'release': 15, 'agent': {'sha': R15['agent']},
-                      'runtime': {'sha': R15['runtime']}}).encode()
+                      'runtime': {'sha': R15['runtime']}, 'tools': {'uv': {'version': '1'}}}).encode()
     fetched = []
     def get(url):
         fetched.append(url)
@@ -25,19 +26,28 @@ def test_live_install_uses_served_bytes_and_checks_installed_identity(tmp_path, 
     monkeypatch.setattr(live.journey, 'bootstrap', lambda *args: calls.append(args))
     version_root = tmp_path / 'version'
     version_root.mkdir()
-    (version_root / 'manifest.json').write_bytes(raw)
+    installed = json.loads(raw)
+    if mutate:
+        installed['tools']['uv']['version'] = '2'
+    installed_raw = (json.dumps(installed, indent=2, sort_keys=True) + '\n').encode()
+    assert installed_raw != raw
+    (version_root / 'manifest.json').write_bytes(installed_raw)
     monkeypatch.setattr(live.journey, 'installation', lambda root, data: (version_root / 'version.json', data, {'root': str(version_root)}))
     monkeypatch.setattr(live.journey, 'wait_ready', lambda data: None)
     monkeypatch.setattr(live.journey, 'healthy', lambda data: {'runtime_instance_id': 'live', 'identity': {'release': 15}})
     evidence = tmp_path / 'evidence'
     args = dict(app=tmp_path / 'app', root=tmp_path / 'root', data=tmp_path / 'data',
                 evidence=evidence, origin='https://astrid.haus')
+    if mutate:
+        with pytest.raises(ValueError, match='serialized served'):
+            live.install_release15(**args)
+        return
     result = live.install_release15(**args)
     assert fetched == ['https://astrid.haus/build.json', 'https://astrid.haus/install-manifest.json']
     assert calls[0][2:4] == ('bash', 'install')
     assert result['installed']['app'] == R15['app']
     assert (evidence / 'served-manifest.json').read_bytes() == raw
-    assert (evidence / 'installed-manifest.json').read_bytes() == raw
+    assert (evidence / 'installed-manifest.json').read_bytes() == installed_raw
 
 
 def test_foreign_origin_is_rejected_before_network(tmp_path):

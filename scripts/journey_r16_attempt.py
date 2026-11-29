@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import subprocess
 import sys
@@ -12,7 +13,7 @@ from . import journey_hosted_update as hosted
 from . import journey_r16_gates as gates
 from . import journey_r16_live as live
 from .journey_r16_receipts import STAGES
-from .journey_r16_start import admit_candidate
+from .journey_r16_start import admit_candidate, installed_manifest_bytes
 from .journey_r16_staged import _write
 from .journey_ur_stack import observe
 
@@ -84,7 +85,7 @@ def collect(*, candidate, app, r15_app, agent, run_root, evidence):
                 if (observation['tuple']['release'] != manifest['release'] or
                     observation['tuple']['agent'] != candidate['agent'] or
                     observation['tuple']['runtime'] != candidate['runtime'] or
-                    observation['manifest_sha256'] != candidate['manifest_sha256'] or
+                    observation['manifest_sha256'] != hashlib.sha256(installed_manifest_bytes(raw)).hexdigest() or
                     (observation['health'].get('identity') or {}).get('release') != manifest['release']):
                     raise ValueError('installed and healthy candidate identity does not match candidate')
                 _write(evidence / 'post_update_identity.json', observation)

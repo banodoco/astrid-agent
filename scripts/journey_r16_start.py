@@ -9,6 +9,11 @@ R15 = {'app': 'cc1d48f016fde55ad6b0609c619d8a4bcec56823',
        'runtime': '686ca695469bda48cd40a70824c4ccef2a137284'}
 
 
+def installed_manifest_bytes(raw: bytes) -> bytes:
+    """Reproduce the installer's sorted JSON write, retaining every manifest field."""
+    return (json.dumps(json.loads(raw), indent=2, sort_keys=True) + '\n').encode('utf-8')
+
+
 def admit_served_manifest(raw: bytes, *, served_app_sha: str) -> dict:
     """Caller must independently capture the served App identity; do not infer it from its manifest."""
     if served_app_sha != R15['app']:

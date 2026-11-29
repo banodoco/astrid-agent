@@ -1,4 +1,5 @@
 import json
+import hashlib
 from contextlib import nullcontext
 
 import pytest
@@ -39,7 +40,8 @@ def setup_attempt(tmp_path, monkeypatch, fail=None):
     monkeypatch.setattr(attempt.journey, 'installation', lambda *args: (None, None, {'python': 'python'}))
     monkeypatch.setattr(attempt.hosted, 'run_hosted_update', lambda **kwargs: {'request': {'status': 202}})
     monkeypatch.setattr(attempt.journey, 'wait_ready', lambda *args: None)
-    monkeypatch.setattr(attempt, 'observe', lambda *args: {'tuple': {'release': 16, 'agent': 'candidate-agent', 'runtime': 'candidate-runtime'}, 'manifest_sha256': 'digest', 'health': {'identity': {'release': 16}}})
+    installed_hash = hashlib.sha256(b'{\n  "release": 16\n}\n').hexdigest()
+    monkeypatch.setattr(attempt, 'observe', lambda *args: {'tuple': {'release': 16, 'agent': 'candidate-agent', 'runtime': 'candidate-runtime'}, 'manifest_sha256': installed_hash, 'health': {'identity': {'release': 16}}})
     monkeypatch.setattr(attempt.journey, 'runtime_processes', lambda *args: [])
     return dict(candidate=candidate, app=app, r15_app=tmp_path / 'r15', agent=tmp_path / 'agent', run_root=root, evidence=ev)
 
@@ -74,3 +76,14 @@ def test_wrong_candidate_identity_fails_after_update(tmp_path, monkeypatch):
     assert report['post_update_identity'] == 'failed'
     assert report['failure'].startswith('post_update_identity:')
     assert report['cleanup'] == 'pass'
+
+
+def test_changed_installed_manifest_fails_after_update(tmp_path, monkeypatch):
+    args = setup_attempt(tmp_path, monkeypatch)
+    monkeypatch.setattr(attempt, 'observe', lambda *args: {
+        'tuple': {'release': 16, 'agent': 'candidate-agent', 'runtime': 'candidate-runtime'},
+        'manifest_sha256': hashlib.sha256(b'changed').hexdigest(),
+        'health': {'identity': {'release': 16}}})
+    report = attempt.collect(**args)
+    assert report['stages']['update'] == 'pass'
+    assert report['post_update_identity'] == 'failed'

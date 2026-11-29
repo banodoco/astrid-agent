@@ -9,7 +9,7 @@ import urllib.request
 
 from . import ci_journey as journey
 from .journey_r16_fixture import save_fixture
-from .journey_r16_start import admit_served_manifest, export_release15
+from .journey_r16_start import admit_served_manifest, export_release15, installed_manifest_bytes
 
 
 def _get(url):
@@ -41,15 +41,15 @@ def install_release15(*, app: Path, root: Path, data: Path, evidence: Path, orig
     version_path, _, version = journey.installation(root, data)
     installed_raw = (Path(version['root']) / 'manifest.json').read_bytes()
     (evidence / 'installed-manifest.json').write_bytes(installed_raw)
-    installed = admit_served_manifest(installed_raw, served_app_sha=served_app_sha)
-    if installed != admitted:
-        raise ValueError('installed manifest differs from served Release 15 bytes')
+    admit_served_manifest(installed_raw, served_app_sha=served_app_sha)
+    if installed_raw != installed_manifest_bytes(raw):
+        raise ValueError('installed manifest differs from serialized served Release 15 manifest')
     journey.wait_ready(data)
     discovery = journey.healthy(data)
     if (discovery.get('identity') or {}).get('release') != 15:
         raise ValueError('live Runtime identity is not Release 15')
     return {'manifest': raw.decode('utf-8'), 'served_app_sha': served_app_sha,
-            'installed': installed, 'source': exported, 'version_path': str(version_path),
+            'installed': admitted, 'source': exported, 'version_path': str(version_path),
             'discovery': discovery}
 
 
