@@ -52,3 +52,35 @@ def test_saved_refresh_parser_mutations(monkeypatch, tmp_path):
     result = open_bundle(path)
     assert result.returncode != 0 and 'schema_version' in result.stderr
     print('schema mutation diagnostic:', result.stderr)
+
+
+def test_recipe_saved_provider_has_three_media(tmp_path, monkeypatch):
+    from tests.editing_conformance.app_open.fixture_recipe import build
+
+    checkout = build(tmp_path / 'first')
+    build(tmp_path / 'second')
+    first = json.loads((tmp_path / 'first' / 'manifest.json').read_text())
+    second = json.loads((tmp_path / 'second' / 'manifest.json').read_text())
+    assert first['media'] == second['media']
+    checkout.clip('video').on(2)
+    checkout.save(quiet=True)
+    source = words.default_source_order()[0]
+    media = checkout.bundle['parent']['registry']['assets']['audio']['media_id']
+    stored = {media: {source: _stored(media, source, [(0, 0.5, 'fixture')])}}
+    monkeypatch.setattr(Checkout, 'open', classmethod(lambda cls, project, ref, client: checkout))
+    monkeypatch.setattr(cli_working, 'working_copy', lambda parsed, create: (checkout, True))
+    monkeypatch.setattr(words, 'load_timeline_transcripts', lambda *args, **kwargs: stored)
+    args = Namespace(client=object(), project='p', ref='cut', shot=None, run_missing=False,
+                     placement=None, dry_run=False, draft=None, use_source=source, use_document=None)
+    assert cli_working._cmd_transcripts_refresh(args) == 0
+    parent = Checkout.load(checkout.path).bundle['parent']
+    assert parent['config']['bundle']['transcriptReferences']['associations']
+    seed = {'config': parent['config'], 'registry': parent['registry'], 'bundle': parent['config']['bundle']}
+    path = tmp_path / 'seed.json'
+    path.write_text(json.dumps(seed))
+    result = open_bundle(path)
+    assert result.returncode == 0, result.stderr
+    loaded = json.loads(result.stdout)
+    assert loaded['clipOrder']['picture'] == ['image', 'video']
+    assert loaded['clipOrder']['sound'] == ['audio']
+    assert next(action for row in loaded['rows'] for action in row['actions'] if action['id'] == 'video')['start'] == 2
