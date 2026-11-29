@@ -1078,7 +1078,7 @@ from astrid.core.generation.engine_contracts import DataRef,RequirementsSpec,Sta
 from astrid.core.generation.engine_execution import LocalLinuxExecutionContext
 base=recipes.load_recipe('comfyui',{PLATFORM!r})
 recipe=replace(base,
- sources=tuple(replace(s,pin=replace(s.pin,revision=({comfy_revision!r} if s.name=='comfyui' else {revision!r}))) for s in base.sources if s.name in {source_names!r}),
+ sources=tuple(replace(s,pin=replace(s.pin,revision=({comfy_revision!r} if s.name=='comfyui' else {revision!r} if s.name=='vibecomfy' else s.pin.revision))) for s in base.sources if s.name in {source_names!r}),
  environments=(replace(base.environments[0],name='cpu',relative_path={environment_relative!r},python_version={sys.version.split()[0]!r},uv_version={uv_version!r},requirements=RequirementsSpec('packaged',DataRef('cpu-fixture/requirements.lock',{hashlib.sha256(lock).hexdigest()!r}),(),(),None),final_wheels=(),node_lock=None,source_installs=()),),
  primary_environment='cpu',models_lock=DataRef('cpu-fixture/models.json',{hashlib.sha256(model_bytes).hexdigest()!r}),
  start=StartSpec({original.start.argv!r},{str(comfy)!r},{{'VIBECOMFY_HEADLESS':'1','VIBECOMFY_MODELS_ROOT':'{{models_root}}'}},'127.0.0.1',{original.start.port}),
