@@ -85,7 +85,12 @@ def test_public_hooks_preserve_single_snapshot_through_compile_reload_and_view(t
     assert len(assembled) == 1
     snapshot = assembled[0]
     plan = built['plan']
+    view = plan['resolved_job_view']
     assert plan['contribution_snapshot_digest'] == snapshot.digest
+    assert view['contribution_snapshot_digest'] == snapshot.digest
+    assert view['providers'] == plan['providers']
+    assert view['provider_requirements'] == plan['provider_requirements']
+    assert view['provider_model_requirements'] == plan['provider_model_requirements']
     assert plan['resolved_job']['contribution_snapshot']['document'] == snapshot.as_dict()
     assert 'fixture.palette' in snapshot.document['selected']
     assert 'h3_av.reference' in snapshot.document['selected']

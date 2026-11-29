@@ -653,6 +653,48 @@ def test_sealed_view_preserves_sr5_audio_grants_mask_and_span_kinds():
         assert settled["audio"]["actual_delivered_sample_spans"] == expected
 
 
+def test_resolved_job_view_separates_requested_latent_and_delivered_occurrences(monkeypatch):
+    from types import SimpleNamespace
+    from astrid.packs.h3_av.shared import contributions
+    from astrid.packs.h3_av.shared.stages import _resolved_job_view
+
+    snapshot = SimpleNamespace(as_dict=lambda: {"node_requirements": [], "model_requirements": []})
+    monkeypatch.setattr(contributions, "snapshot_from_job", lambda job: snapshot)
+    monkeypatch.setattr(contributions, "selected_provider_metadata", lambda snapshot: [
+        {"id": "h3_av.reference", "api_version": "1", "pinned_identity": "sha256:" + "a" * 64}])
+    job = {"canvas": {"width": 512, "height": 288, "frames": 10},
+           "grants": [{"id": "source.edit[0]", "occurrence": "source", "stream": "video",
+                       "interval": [3, 6], "action": "generate", "strength": 1}],
+           "placed": [], "conditioning": [], "prompt": "<Picture 1> exact prompt",
+           "contribution_snapshot": {"digest": "b" * 64}}
+    preparation = {"job": job, "job_digest": "c" * 64, "intent_digest": "d" * 64,
+                   "mask_schedule": {"video": {"protected_intervals": [[0, 3 / 24], [6 / 24, 10 / 24]],
+                                                   "generated_intervals": [[3 / 24, 6 / 24]]},
+                                     "audio": {"protected_intervals": [[0, 100 / 48000]],
+                                                "generated_intervals": [[100 / 48000, 200 / 48000]]}}}
+    compilation = {"compilation_digest": "e" * 64, "generation_timing": {
+        "requested_frames": 10, "raw_frames": 35}, "workflow_inputs": {"prompt": "<Picture 1> exact prompt"},
+        "capabilities": {"conditioning": [{"occurrence": "picture", "tag": "<Picture 1>",
+                                              "modality": "image", "purpose": "reference",
+                                              "mechanism": "reference_slot"}]}}
+    view = _resolved_job_view(preparation, compilation)
+    assert view["requested_grants"][0]["interval"] == [3, 6]
+    assert view["requested_grants"][0]["interval_units"] == "frames"
+    assert view["requested_grants"][0]["interval_semantics"] == "half_open"
+    assert view["effective_video_latent_spans"] == [{"grant": "source.edit[0]", "requested_frames": [3, 6],
+                                                       "effective_latent_spans": [[1, 5], [5, 9]]}]
+    assert view["delivered_ownership"]["video_frames"] == {
+        "protected": [[0, 3], [6, 10]], "generated": [[3, 6]]}
+    assert view["delivered_ownership"]["audio_samples"] == {
+        "protected": [[0, 100]], "generated": [[100, 200]]}
+    assert view["canvas"] == {"width": 512, "height": 288}
+    assert (view["raw_sampled_frame_count"], view["delivered_frame_count"]) == (35, 10)
+    assert view["references"][0]["tag"] == "<Picture 1>"
+    assert view["references"][0]["purpose"] == "conditioning"
+    assert view["references"][0]["mechanism"] == "reference_slot"
+    assert view["prompt"] == "<Picture 1> exact prompt"
+
+
 def test_character_swap_sealed_view_uses_compilation_level_timing(tmp_path, monkeypatch):
     import subprocess
     from astrid.packs.h3_av.shared import generation

@@ -24,6 +24,14 @@ from typing import Any, Mapping
 _PACK = "_h3_av_pack"
 
 
+class _SettledOutputs(list):
+    """List-compatible output replacement with optional host-owned evidence."""
+
+    def __init__(self, outputs, producer_evidence):
+        super().__init__(outputs)
+        self.producer_evidence = producer_evidence
+
+
 def _pack():
     """The h3_av package, loaded once from this file's pack root under a private name."""
     module = sys.modules.get(_PACK)
@@ -289,9 +297,27 @@ def after_outputs(job_dir, inputs, files, outputs, *, engine=None):
             state["plan"]["reference_view"], reference_assets=state.get("reference_assets", {}), workdir=work,
             composition=composition.get("composition") if isinstance(composition, Mapping) else None,
         )
+    view = state.get("plan", {}).get("resolved_job_view")
+    if not isinstance(view, Mapping):
+        raise ValueError("H3 settled result is missing its sealed resolved-job view")
+    if (view.get("request_digest") != state.get("request_digest")
+            or view.get("job_digest") != preparation.get("job_digest")
+            or view.get("compilation_digest") != state.get("plan", {}).get("compilation_digest")
+            or view.get("contribution_snapshot_digest") != preparation["job"].get("contribution_snapshot", {}).get("digest")):
+        raise ValueError("H3 settled resolved-job view differs from its sealed request, compilation, or provider snapshot")
+    settled_view = dict(view)
+    if isinstance(verification.get("reference_view"), Mapping):
+        settled_view["references"] = verification["reference_view"].get("references", [])
+        if "audio" in verification["reference_view"]:
+            settled_view["audio"] = verification["reference_view"]["audio"]
+    verification["resolved_job_view"] = settled_view
     facts.write_json_atomic(work / "verify.json", verification)
     _continuation_take(work, state, composition, facts)
-    return [composition["candidate"]["path"], *outputs[1:]]
+    return _SettledOutputs([composition["candidate"]["path"], *outputs[1:]], {
+        "authority": {key: view[key] for key in (
+            "request_digest", "job_digest", "compilation_digest", "contribution_snapshot_digest")},
+        "view": settled_view,
+    })
 
 
 def _continuation_take(work, state, composition, facts) -> None:

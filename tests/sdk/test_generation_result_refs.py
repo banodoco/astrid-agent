@@ -101,3 +101,40 @@ def test_runtime_unprefixed_cas_refs_keep_their_original_identity():
     assert result.result_manifest['object_id'] == 'c' * 64
     assert result.source_ref == fixture.source
     assert result.effective_settings_ref == fixture.settings
+
+
+def test_opted_in_workflow_evidence_is_read_only_from_authenticated_settled_manifest():
+    import hashlib
+    import json
+    from astrid.core.generation.workflows import seal_hook_evidence
+
+    authority = {"task_id": "task-1", "attempt_id": "attempt-1", "primary_output_sha256": "a" * 64}
+    contract = {"capability": "fixture.view.v1", "max_bytes": 4096}
+    evidence = seal_hook_evidence({"view": {"request_digest": "b" * 64}},
+        capability=contract["capability"], max_bytes=contract["max_bytes"], authority=authority)
+    managed = {"task_id": "task-1", "attempt_id": "attempt-1", "outputs": [
+        {"ordinal": 0, "sha256": "a" * 64}], "evidence": {"producer": {
+            "workflow_hook_evidence_required": contract, "workflow_hook_evidence": evidence}}}
+    manifest_digest = hashlib.sha256(json.dumps(managed, sort_keys=True, separators=(",", ":"),
+                                               ensure_ascii=False).encode()).hexdigest()
+    association = {"output_port": "result_manifest", "object_id": "sha256:" + manifest_digest}
+    result = InvocationResult("vibecomfy.run", "executor", "command", True,
+        kernel_task_id="task-1", raw_result={"task": {"task_id": "task-1", "state": "succeeded",
+            "result": {"result_manifest": association}}, "managed_outputs": [association],
+            "payload": {"manifest": {"managed_generation_result": managed,
+                                         "producer_hook_evidence_required": contract}}})
+
+    reconstructed = _reconstruct_generation_result(result)
+    carried = reconstructed.manifest["_producer_hook_evidence"]
+    assert carried["authority"] == authority
+    assert carried["value"] == {"view": {"request_digest": "b" * 64}}
+    assert carried["sha256"] == evidence["sha256"]
+
+    managed["evidence"]["producer"]["workflow_hook_evidence"]["value"]["view"]["request_digest"] = "c" * 64
+    result.raw_result["payload"]["manifest"]["managed_generation_result"] = managed
+    with pytest.raises(Exception, match="integrity|authenticated"):
+        _reconstruct_generation_result(result)
+
+    result.raw_result["payload"]["manifest"] = {"producer_hook_evidence_required": contract}
+    with pytest.raises(Exception, match="evidence is unavailable"):
+        _reconstruct_generation_result(result)

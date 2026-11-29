@@ -55,6 +55,11 @@ def test_h3_contribution_build_and_after_outputs_end_to_end(tmp_path):
     built = entries.build_entry(entry, inputs, job_dir)
     assert built is not None and {"workflow", "bindings", "plan"} <= set(built)
     assert built["plan"]["request_digest"] and built["bindings"]
+    assert built["plan"]["resolved_job_view"]["job_digest"] == built["plan"]["job_digest"]
+    assert built["plan"]["resolved_job_view"]["compilation_digest"] == built["plan"]["compilation_digest"]
+    assert built["plan"]["resolved_job_view"]["contribution_snapshot_digest"] == built["plan"]["contribution_snapshot_digest"]
+    assert built["plan"]["resolved_job_view"]["providers"] == built["plan"]["providers"]
+    assert built["plan"]["resolved_job_view"]["provider_requirements"] == built["plan"]["provider_requirements"]
     state = job_dir / "h3" / "build-state.json"
     assert state.is_file()
 
@@ -107,7 +112,7 @@ def test_the_run_actions_after_outputs_spec_composes_the_candidate(tmp_path):
     request = json.loads(REQUEST.read_text())
     inputs = {"request": str(REQUEST), "asset_map": {request["media"][0]["asset"]["id"]: str(source), "source": str(source)}}
     job_dir = tmp_path / "job"
-    entries.build_entry(entry, inputs, job_dir)
+    built = entries.build_entry(entry, inputs, job_dir)
     job = entries.entry_job(entry, inputs, job_dir, hooks={})
     spec = json.dumps({"entry": "h3", "job_dir": str(job_dir), "inputs": job["inputs"], "files": job["files"]})
     run = importlib.import_module("astrid.packs.vibecomfy.actions.run.run")
@@ -115,6 +120,11 @@ def test_the_run_actions_after_outputs_spec_composes_the_candidate(tmp_path):
     generated = _video(tmp_path / "generated.mp4", seconds=4.5)
     produced = after_outputs([generated])
     assert Path(produced[0]).is_file() and Path(produced[0]) != generated
+    evidence = produced.producer_evidence
+    for key in ("request_digest", "job_digest", "compilation_digest", "contribution_snapshot_digest", "canvas"):
+        assert evidence["view"][key] == built["plan"]["resolved_job_view"][key]
+    assert evidence["view"]["requested_grants"] == built["plan"]["resolved_job_view"]["requested_grants"]
+    assert "/tmp/" not in str(evidence["view"])
     assert run._after_outputs("{}") is None
 
 
