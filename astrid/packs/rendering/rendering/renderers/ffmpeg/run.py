@@ -154,6 +154,7 @@ def _support_load_failure(reason: str) -> SupportReport:
             "whole_media": False,
             "whole_media_optimization": False,
             "stream_copy": False,
+            "concat_copy": False,
             "static_image_overlay": False,
             "audio_ownership": AudioOwnership.NONE.value,
         },
@@ -261,6 +262,7 @@ def _protocol_render(
     output_path = outputs_dir / request.output_name
     outputs_dir.mkdir(parents=True, exist_ok=True)
     output_path.unlink(missing_ok=True)
+    render_path = "filter_graph"
     try:
         if specialization_spec is not None:
             audio_reactive_colour.render(specialization_spec, output_path)
@@ -274,12 +276,17 @@ def _protocol_render(
                 text_overlays = _text_overlay_specs(
                     timeline_data, rasterize_dir=Path(overlay_tmp)
                 )
-                subprocess.run(
-                    build_render_command(
-                        request, workspace, text_overlays=text_overlays
-                    ),
-                    check=True,
+                argv = build_render_command(
+                    request,
+                    workspace,
+                    text_overlays=text_overlays,
+                    scratch_dir=Path(overlay_tmp),
                 )
+                if "concat" in argv[: argv.index("-i") + 1]:
+                    render_path = "concat_copy"
+                elif argv[argv.index("-c:v") + 1] == "copy":
+                    render_path = "stream_copy"
+                subprocess.run(argv, check=True)
         try:
             probe = ffprobe_metadata_strict(output_path)
             probed_profile = _profile_from_probe(probe, ownership)
@@ -304,6 +311,7 @@ def _protocol_render(
             "renderer": "ffmpeg",
             "renderer_version": BACKEND_VERSION,
             "support_evidence": report.features,
+            "render_path": render_path,
             **backend_provenance,
         }
         if specialization_spec is not None:
@@ -337,7 +345,7 @@ def _protocol_render(
             audio_ownership=ownership,
             backend_fragments={BACKEND_ID: fragment},
             normalization=[],
-            logs=[],
+            logs=[f"rendering.ffmpeg render path: {render_path}"],
             metadata=request.metadata,
         )
         validate_render_result(
