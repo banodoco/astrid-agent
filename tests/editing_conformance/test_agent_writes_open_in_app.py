@@ -888,3 +888,41 @@ def test_native_restructure_saved_app_loader(tmp_path):
     result = open_bundle(path)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)['config']['clips'] == saved_parent['config']['clips']
+
+
+@pytest.mark.parametrize('fixture', ['recipe_m1_move.json', 'recipe_m2_scalar_track.json'])
+def test_native_parent_move_or_track_saved_loader(fixture, tmp_path):
+    import copy
+    import hashlib
+    from tests.editing_conformance.app_open.fixture_recipe import build
+    from astrid.sdk.timeline.commands import execute
+    from tests.editing_conformance.fixture_loader import load_fixture
+
+    golden = load_fixture(Path(__file__).parent / 'fixtures' / fixture)
+    original = golden['bundle']
+    parent = original['parent']
+    parent['config']['clips'] = copy.deepcopy(parent['clips'])
+    parent['config']['bundle'] = {'schema_version': 1, 'itemsBySchemaRef': {}}
+    build(tmp_path / 'media')
+    media_path = tmp_path / 'media' / 'image.png'
+    media_id = 'sha256:' + hashlib.sha256(media_path.read_bytes()).hexdigest()
+    parent['registry'] = {'assets': {}}
+    for clip in parent['clips']:
+        if clip.get('asset'):
+            parent['registry']['assets'][clip['asset']] = {'file': str(media_path), 'type': 'image', 'media_id': media_id}
+    plan = execute(original, [golden['command']])
+    authored = copy.deepcopy(plan.bundle['parent']['config'])
+    checkout = Checkout(plan.bundle, path=tmp_path / 'draft.json')
+    checkout.save(quiet=True)
+    saved = Checkout.load(checkout.path).bundle['parent']
+    path = tmp_path / 'provider.json'
+    path.write_text(json.dumps({'config': saved['config'], 'registry': saved['registry'],
+                                'bundle': saved['config']['bundle']}))
+    result = open_bundle(path)
+    assert result.returncode == 0, result.stderr
+    loaded = json.loads(result.stdout)
+    assert [(c['id'], c['at']) for c in loaded['config']['clips']] == [
+        (c['id'], c['at']) for c in authored['clips']]
+    assert [(t['id'], t.get('label')) for t in loaded['tracks']] == [
+        (t['id'], t.get('label')) for t in authored['tracks']]
+    assert any(loaded['clipOrder'].values())
