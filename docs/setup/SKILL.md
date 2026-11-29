@@ -188,9 +188,12 @@ block. Do not change permission defaults.
 **No target in Release 16 (Linux/CPU).** Only when `ladder.stopped_at` is
 `installed`, its reason is `no_install_found`, and `next_action.who=person`,
 report the emitted step: Managed ComfyUI install is not available in Release 16.
-Tell the person to manually install and start their own ComfyUI, in CPU mode
-on Linux without a GPU. The person does this, not the agent. The separate-copy `alternative` has `available=false`; do not run an
-installer or preview, fetch an install script, or promise disk, time or cost.
+First ask whether the person knows an existing ComfyUI address; if so, check
+it explicitly as below before suggesting an install. Otherwise, tell the person
+to manually install and start their own ComfyUI, in CPU mode on Linux without
+a GPU. The person does this, not the agent. The separate-copy `alternative`
+has `available=false`; do not run an installer or preview, fetch an install
+script, or promise disk, time or cost.
 Wait until the person has started ComfyUI, then run the emitted read-only
 `then_argv` (`generate targets --placement auto`) through the launcher. If the
 person supplies a URL not found by discovery, check it explicitly instead:
@@ -200,8 +203,8 @@ person supplies a URL not found by discovery, check it explicitly instead:
 ```
 
 Follow the recheck's single action; do not proceed to generation until it is
-ready. Attachment still needs its own consent as described below. A compute check (`computes`)
-is for a selected environment, never an install signal. A failed or unchecked
+ready. Attachment still needs its own consent as described below. A compute
+check (`computes`) is for a selected environment, never an install signal. A failed or unchecked
 compute rung is not permission to install another environment or bypass a
 model-download refusal.
 

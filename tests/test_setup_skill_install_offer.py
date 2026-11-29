@@ -38,6 +38,8 @@ def test_no_target_guide_is_not_an_installer(guide):
         "Attachment still needs its own consent",
     ):
         assert phrase in branch, phrase
+    assert branch.index("knows an existing ComfyUI address") < branch.index("manually install")
+    assert "check it explicitly as below before suggesting an install" in branch
     assert branch.index("Wait until") < branch.index("`then_argv`")
     for forbidden in ("engines install", "comfyui install", "machines claim", "curl ", "git clone"):
         assert forbidden not in guide, forbidden
