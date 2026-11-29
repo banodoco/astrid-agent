@@ -155,9 +155,12 @@ def test_builder_selection_must_equal_frozen_selection(tmp_path):
     ('private_forward', ['object_patch:diffusion_model._forward'], 'verified compiles'),
     ('private_forward_patcher', ['object_patch:diffusion_model._forward'], 'verified compiles'),
     ('instance_class', [], 'refused'),
+    ('instance_class', ['object_patch:diffusion_model.video_patch_proj'], 'verified compiles'),
     ('replace_module', [], 'refused'),
     ('ordinary_replace', [], 'refused'),
+    ('ordinary_replace', ['object_patch:diffusion_model.video_patch_proj'], 'verified compiles'),
     ('base_model_method', [], 'refused'),
+    ('base_model_method', ['object_patch:process_latent_out'], 'verified compiles'),
     ('plain_patcher_replace', [], 'refused'),
     ('plain_patcher_replace', ['object_patch:diffusion_model.video_patch_proj'], 'verified compiles'),
     ('global_forward_hook', [], 'refused'),
@@ -171,6 +174,17 @@ def test_review_model_route_and_hook_controls(tmp_path, builder, surfaces, expec
         engine=Path(os.environ['ASTRID_H3_TESTKIT_ENGINE']), scratch=tmp_path / 'scratch', receipt=receipt)
     assert result['status'] == expected, result
     assert receipt.exists() == (expected == 'verified compiles')
+    if expected == 'refused':
+        paths = {'private_forward': 'diffusion_model._forward',
+                 'base_model_method': 'process_latent_out',
+                 'instance_class': 'diffusion_model.video_patch_proj',
+                 'replace_module': 'diffusion_model.video_patch_proj',
+                 'ordinary_replace': 'diffusion_model.video_patch_proj',
+                 'plain_patcher_replace': 'diffusion_model.video_patch_proj'}
+        if builder in paths:
+            assert f'undeclared surface: object_patch:{paths[builder]}' in result['findings']
+        if builder == 'global_forward_hook':
+            assert 'unsupported global forward hook' in result['findings']
     if expected == 'verified compiles':
         assert result['observed']['surfaces'] == sorted(surfaces)
         assert result['observed']['model_calls'] == 1
@@ -259,3 +273,23 @@ def test_review_metadata_descriptor_and_relative_scratch_controls(tmp_path, buil
         engine=Path(os.environ['ASTRID_H3_TESTKIT_ENGINE']), scratch=tmp_path / 'scratch')
     assert result['status'] == 'verified compiles', result
     assert result['observed']['surfaces'] == []
+
+
+def test_review_local_hook_options_remain_one_hook_surface(tmp_path):
+    adapter = ADAPTER.with_name('review_regressions.py')
+    result = measure(snapshot(['forward_hook:diffusion_model.blocks.0']),
+        {'fixture.measurement': f'{adapter}:local_hook_options'},
+        engine=Path(os.environ['ASTRID_H3_TESTKIT_ENGINE']), scratch=tmp_path / 'scratch')
+    assert result['status'] == 'verified compiles', result
+    assert result['observed']['surfaces'] == ['forward_hook:diffusion_model.blocks.0']
+
+
+@pytest.mark.parametrize(('builder', 'expected'), [('rename_outside', 'refused'), ('rename_inside', 'verified compiles')])
+def test_review_rename_controls(tmp_path, builder, expected):
+    adapter = ADAPTER.with_name('review_regressions.py')
+    result = measure(snapshot(), {'fixture.measurement': f'{adapter}:{builder}'},
+        engine=Path(os.environ['ASTRID_H3_TESTKIT_ENGINE']), scratch=tmp_path / 'scratch')
+    assert result['status'] == expected, result
+    assert not (tmp_path / 'escaped.txt').exists()
+    if builder == 'rename_inside':
+        assert (tmp_path / 'scratch/moved.txt').read_text() == 'managed'

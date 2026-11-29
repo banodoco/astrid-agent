@@ -18,6 +18,8 @@ from typing import Any
 from .contributions import ContributionSnapshot
 
 PIN_FILE = Path(__file__).parents[1] / 'testkit/engine.json'
+_FORWARD_HOOK_FIELDS = ('_forward_hooks', '_forward_pre_hooks', '_forward_hooks_with_kwargs',
+                        '_forward_pre_hooks_with_kwargs', '_forward_hooks_always_called')
 
 
 def _digest(value: Any) -> str:
@@ -170,6 +172,8 @@ class _Observer:
         self.busy = False
         self.home = Path.home()
         self.globals = self._globals()
+        # Retain baseline objects so deletion/replacement cannot recycle their IDs.
+        self.baseline_modules = tuple(context.patcher.model.modules())
         self.instance = self._instances()
         self.hooks = self._hooks()
         self.tensors = {key: value.detach().clone() for key, value in context.patcher.model.state_dict().items()}
@@ -190,13 +194,12 @@ class _Observer:
         # not imply equal computation. Include private and base-model methods.
         return {name: (id(module), id(type(module)),
                        {key: _fingerprint(v) for key, v in vars(module).copy().items()
-                        if key not in ('_parameters', '_buffers', '_modules',
-                                       '_forward_hooks', '_forward_pre_hooks')})
+                        if key not in ('_parameters', '_buffers', '_modules') + _FORWARD_HOOK_FIELDS})
                 for name, module in self.context.patcher.model.named_modules()}
 
     def _hooks(self):
         import torch.nn.modules.module as module_api
-        hooks = {name: (_fingerprint(module._forward_hooks), _fingerprint(module._forward_pre_hooks))
+        hooks = {name: tuple(_fingerprint(getattr(module, key)) for key in _FORWARD_HOOK_FIELDS)
                  for name, module in self.context.patcher.model.named_modules()}
         hooks['<global>'] = (_fingerprint(module_api._global_forward_hooks),
                              _fingerprint(module_api._global_forward_pre_hooks))
@@ -235,7 +238,7 @@ class _Observer:
                     self.surfaces.add(f'weights:{key}')
             current_hooks = self._hooks()
             for module, hooks in current_hooks.items():
-                if hooks != self.hooks.get(module, ((), ())):
+                if hooks != self.hooks.get(module, ((),) * len(_FORWARD_HOOK_FIELDS)):
                     if module == '<global>':
                         self.findings.add('unsupported global forward hook')
                     else:
@@ -266,7 +269,7 @@ class _Observer:
                     continue
                 old = self.instance.get(name, (None, None, {}))[2]
                 for key in set(old) | set(attrs):
-                    if not name and key in lifecycle:
+                    if not name and key in lifecycle and self.phase == 'step':
                         continue
                     if old.get(key) != attrs.get(key):
                         path = f'{name}.{key}' if name else key
@@ -305,6 +308,7 @@ class _Observer:
             raise PermissionError(event)
         path = None
         writing = False
+        dir_fd = None
         if event == 'open':
             path, mode, flags = arguments
             writing = (isinstance(mode, str) and any(c in mode for c in 'wax+')) or bool(flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC))
@@ -313,16 +317,31 @@ class _Observer:
         elif event in ('os.remove', 'os.rmdir', 'os.mkdir', 'os.rename', 'os.link', 'os.symlink', 'os.chmod', 'os.truncate',
                        'os.utime', 'os.chown', 'os.setxattr', 'os.removexattr'):
             path, writing = arguments[0], True
-            if event in ('os.rename', 'os.link', 'os.symlink'):
-                for other in arguments[:2]:
-                    self._file(other, True)
+            if event in ('os.rename', 'os.link'):
+                for index, other in enumerate(arguments[:2]):
+                    self._file(other, True, arguments[index + 2])
+                return
+            if event == 'os.symlink':
+                self._file(arguments[0], True)
+                self._file(arguments[1], True, arguments[2])
+                return
+            positions = {'os.remove': 1, 'os.rmdir': 1, 'os.mkdir': 2,
+                         'os.chmod': 2, 'os.chown': 3, 'os.utime': 3}
+            if event in positions:
+                dir_fd = arguments[positions[event]]
         if path is not None:
-            self._file(path, writing)
+            self._file(path, writing, dir_fd)
 
-    def _file(self, path, writing):
+    def _file(self, path, writing, dir_fd=None):
         if isinstance(path, int):
-            return
-        target = Path(os.fsdecode(path)).resolve()
+            if not writing:
+                return
+            target = Path(os.readlink(f'/proc/self/fd/{path}'))
+        else:
+            target = Path(os.fsdecode(path))
+        if not target.is_absolute() and dir_fd not in (None, -1):
+            target = Path(os.readlink(f'/proc/self/fd/{dir_fd}')) / target
+        target = target.resolve()
         if writing and not target.is_relative_to(self.context.scratch):
             self.findings.add(f'write outside managed scratch: {target}')
             raise PermissionError(str(target))

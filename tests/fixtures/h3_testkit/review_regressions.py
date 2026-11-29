@@ -121,8 +121,7 @@ def replacement_and_other_write(context):
 
 
 def mixed_routes(context):
-    from aiohttp import web
-    context.routes.extend([web.static('/assets', context.scratch)])
+    context.routes.static('/assets', context.scratch)
     @context.routes.get('/fixture')
     async def handler(request):
         return None
@@ -196,3 +195,20 @@ def chmod_fd_inside(context):
 
 def chmod_relative_inside(context):
     metadata_variant(context, 'chmod', inside=True, relative=True)
+
+
+def local_hook_options(context):
+    target = context.patcher.model.diffusion_model.blocks[0]
+    target.register_forward_hook(lambda module, args, kwargs, result: result,
+                                 with_kwargs=True, always_call=True)
+    target.register_forward_pre_hook(lambda module, args, kwargs: None, with_kwargs=True)
+
+
+def rename_outside(context):
+    (context.scratch / 'move.txt').write_text('managed')
+    (context.scratch / 'move.txt').rename(context.scratch.parent / 'escaped.txt')
+
+
+def rename_inside(context):
+    (context.scratch / 'move.txt').write_text('managed')
+    (context.scratch / 'move.txt').rename(context.scratch / 'moved.txt')
