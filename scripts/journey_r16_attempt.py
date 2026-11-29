@@ -100,7 +100,15 @@ def collect(*, candidate, app, r15_app, agent, run_root, evidence):
                 report['stages'][stage] = 'pass'
                 _write(evidence / 'report.json', report)
                 stage = 'before_projection'
-                _write(evidence / 'pre-update-identity.json', observe(root, data))
+                baseline = observe(root, data)
+                _write(evidence / 'pre-update-identity.json', baseline)
+                if (any(baseline['tuple'].get(k) != v for k, v in
+                        {'release': 15, 'agent': R15['agent'], 'runtime': R15['runtime']}.items())
+                        or baseline['manifest_sha256'] != hashlib.sha256(installed_manifest_bytes(
+                            (r15_app / 'public/install-manifest.json').read_bytes())).hexdigest()
+                        or baseline['health'].get('status') != 'ok'
+                        or (baseline['health'].get('identity') or {}).get('release') != 15):
+                    raise ValueError('pre-update installation is not the admitted healthy R15')
                 before = capture_projection(data=data, fixture=fixture, app=r15_app, identity=R15,
                                             snapshot='before-update', position=1, evidence=evidence / stage)
                 report['stages'][stage] = 'pass'

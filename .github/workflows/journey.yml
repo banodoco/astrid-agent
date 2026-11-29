@@ -883,6 +883,11 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version-file: app/.nvmrc
+      - name: Set up Node 20.19.4 for the R16 App builds and projections
+        if: matrix.leg == 'release15-then-update-now'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20.19.4
       - name: Build the candidate's hosted App and the browser that clicks it
         if: matrix.job_id == 'direct-linux-fresh' || matrix.leg == 'release15-then-update-now'
         shell: bash
@@ -933,16 +938,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ffmpeg
           python -c 'import sys; from pathlib import Path; from scripts.journey_r16_attempt import media_files; media_files(Path(sys.argv[1]))' "$RUNNER_TEMP/r16-media-preflight"
-      - name: Set up Node 20.19.4 for R16 projections
-        if: matrix.leg == 'release15-then-update-now'
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20.19.4
-      - name: Install pinned Release 15 App projection dependencies
-        if: matrix.leg == 'release15-then-update-now'
-        shell: bash
-        working-directory: release15-app
-        run: npm ci --legacy-peer-deps
       - name: Run early Release 15 hosted journey
         if: matrix.leg == 'release15-then-update-now'
         shell: bash

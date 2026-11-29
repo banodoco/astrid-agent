@@ -61,7 +61,10 @@ def setup_attempt(tmp_path, monkeypatch, fail=None):
     monkeypatch.setattr(attempt.hosted, 'run_hosted_update', lambda **kwargs: {'request': {'status': 202}})
     monkeypatch.setattr(attempt.journey, 'wait_ready', lambda *args: None)
     installed_hash = hashlib.sha256(b'{\n  "release": 16\n}\n').hexdigest()
-    monkeypatch.setattr(attempt, 'observe', lambda *args: {'tuple': {'release': 16, 'agent': 'candidate-agent', 'runtime': 'candidate-runtime'}, 'manifest_sha256': installed_hash, 'health': {'identity': {'release': 16}}})
+    old = {'tuple': {'release': 15, 'agent': attempt.R15['agent'], 'runtime': attempt.R15['runtime']},
+           'manifest_sha256': hashlib.sha256(b'{}\n').hexdigest(), 'health': {'status': 'ok', 'identity': {'release': 15}}}
+    new = {'tuple': {'release': 16, 'agent': 'candidate-agent', 'runtime': 'candidate-runtime'}, 'manifest_sha256': installed_hash, 'health': {'identity': {'release': 16}}}
+    monkeypatch.setattr(attempt, 'observe', lambda *args: old if not (ev / 'update.json').exists() else new)
     monkeypatch.setattr(attempt.journey, 'runtime_processes', lambda *args: [])
     return dict(candidate=candidate, app=app, r15_app=tmp_path / 'r15', agent=tmp_path / 'agent', run_root=root, evidence=ev)
 
@@ -98,7 +101,8 @@ def test_failure_names_stage_and_does_not_run_later_steps(tmp_path, monkeypatch)
 
 def test_wrong_candidate_identity_fails_after_update(tmp_path, monkeypatch):
     args = setup_attempt(tmp_path, monkeypatch)
-    monkeypatch.setattr(attempt, 'observe', lambda *args: {'tuple': {'release': 15, 'agent': 'wrong', 'runtime': 'wrong'}, 'manifest_sha256': 'wrong', 'health': {'identity': {'release': 15}}})
+    original = attempt.observe
+    monkeypatch.setattr(attempt, 'observe', lambda *values: {'tuple': {'release': 15, 'agent': 'wrong', 'runtime': 'wrong'}, 'manifest_sha256': 'wrong', 'health': {'identity': {'release': 15}}} if (args['evidence'] / 'update.json').exists() else original(*values))
     report = attempt.collect(**args)
     assert report['stages']['update'] == 'pass'
     assert report['post_update_identity'] == 'failed'
@@ -131,10 +135,11 @@ def test_candidate_projection_mismatch_fails_closed(tmp_path, monkeypatch):
 
 def test_changed_installed_manifest_fails_after_update(tmp_path, monkeypatch):
     args = setup_attempt(tmp_path, monkeypatch)
-    monkeypatch.setattr(attempt, 'observe', lambda *args: {
+    original = attempt.observe
+    monkeypatch.setattr(attempt, 'observe', lambda *values: {
         'tuple': {'release': 16, 'agent': 'candidate-agent', 'runtime': 'candidate-runtime'},
         'manifest_sha256': hashlib.sha256(b'changed').hexdigest(),
-        'health': {'identity': {'release': 16}}})
+        'health': {'identity': {'release': 16}}} if (args['evidence'] / 'update.json').exists() else original(*values))
     report = attempt.collect(**args)
     assert report['stages']['update'] == 'pass'
     assert report['post_update_identity'] == 'failed'
