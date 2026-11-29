@@ -171,7 +171,11 @@ endpoint. Read `status`, `ladder.through`, `ladder.stopped_at`, the stopped rung
 `reason` and `message`, and the single `next_action`. With `through=compatible`,
 `ready` means the endpoint prefix passed; compute, workflow and delivery are not
 yet checked. A bound running Desktop has no next action; report its summary and
-keep that endpoint.
+keep that endpoint. When a checked existing endpoint is ready, take `URL` from
+that response's `target.endpoint`. Carry this exact URL through model planning,
+model downloads and the first image. In particular, after manual open or a
+choice, use the ready recheck's endpoint, not the earlier discovery result,
+settings or an automatic placement.
 
 If blocked, report the stopped message and follow only the emitted action. For
 `who=person`, say its `step`, wait for the person, then use `then_argv` if present.
@@ -192,6 +196,9 @@ their Desktop or Pinokio yourself.
 "Use the ComfyUI at this address to generate?" On that yes, save the connection
 with the exact emitted command (the form below is an example, not an additional
 step). On no, do not change placement or automatically offer another route.
+Stop this route on refusal. An explicit URL recheck with no attach action is
+transient: do not save it. A yes to the first image is not consent to save
+placement; any persistent placement change needs its own fresh consent.
 Saving creates no project; the first generation creates one if there is none.
 Undo on request with `settings unset placement`.
 
@@ -199,7 +206,9 @@ Undo on request with `settings unset placement`.
 "${XDG_DATA_HOME:-$HOME/.local/share}/astrid/run-astrid" generate settings set placement http://127.0.0.1:PORT
 ```
 
-**First image.** Find the entry for slot `image.t2i` in the `defaults` output.
+**First image.** For a ready existing endpoint, use the checked `URL` throughout
+this step, even when no attach action was emitted. Find the entry for slot
+`image.t2i` in the `defaults` output.
 If its models are missing from their ComfyUI, show the download plan. The plan
 writes nothing. It lists the files, their sizes, the folder and the total:
 
@@ -214,14 +223,16 @@ This is the only write setup makes to their ComfyUI:
 "${XDG_DATA_HOME:-$HOME/.local/share}/astrid/run-astrid" generate fetch-models ENTRY t2i --comfy-url URL --apply PLAN_SHA256
 ```
 
-Then ask for a yes to the first image, and run it:
+Then ask for a yes to the first image at that exact checked URL, and run it.
+Use `--placement URL` as a per-image request, not a settings change:
 
 ```sh
-"${XDG_DATA_HOME:-$HOME/.local/share}/astrid/run-astrid" generate image --entry ENTRY --inputs-json /absolute/path/inputs.json --json
+"${XDG_DATA_HOME:-$HOME/.local/share}/astrid/run-astrid" generate image --entry ENTRY --inputs-json /absolute/path/inputs.json --placement URL --json
 ```
 
 If they say no to the downloads, use one of their saved workflows instead
-(fetched read-only; its saved seed is kept), as in the generation skill's
+(fetched read-only; its saved seed is kept), keeping the same `--placement URL`
+for the first image, as in the generation skill's
 [Set up my generation](https://github.com/banodoco/astrid-agent/blob/main/astrid/packs/generation/docs/SKILL.md#set-up-my-generation).
 
 A finished generation's JSON result has an `open_url`. Give that link once,
