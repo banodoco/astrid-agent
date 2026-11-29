@@ -410,11 +410,11 @@ def _normalize_spec(
         )
     from .generation import LIMITS
     conditioning = [ref for ref in refs.values() if ref.use != "replacement"]
-    slot_limits = LIMITS["builder_slots"]["value"]
+    slot_limits = LIMITS["reference"]["limits"]["builder_slots"]["value"]
     for modality, limit in slot_limits.items():
         if sum(ref.modality == modality for ref in conditioning) > limit:
             _fail("unsupported_reference", f"builder slots: at most {limit} {modality} references", "refs", "Reduce references for this modality")
-    file_limit = LIMITS["conditioning_files"]["value"]
+    file_limit = LIMITS["reference"]["limits"]["conditioning_files"]["value"]
     if len(conditioning) > file_limit:
         _fail("unsupported_reference", f"conditioning files: at most {file_limit} references", "refs", "Reduce the number of conditioning occurrences")
     for index, op in enumerate(ops):

@@ -134,6 +134,12 @@ def _state_dir(job_dir) -> Path:
     return (Path(job_dir) if job_dir else Path(tempfile.mkdtemp(prefix="astrid-h3-"))) / "h3"
 
 
+def capabilities(*, engine):
+    """Expose the builtin admission table using the host's pinned engine facts."""
+    _shared("engine_facts").install(engine)
+    return _shared("generation").describe_capabilities()
+
+
 def inspect_inputs(inputs, *, host):
     """Declare the controller's project media dependencies before build."""
     supplied = host.read_file_map_document(

@@ -241,6 +241,7 @@ def test_per_operation_controls_fail_closed_on_other_native_routes(tmp_path, con
     else:
         raw = copy.deepcopy(CASES[2]["v2"])
         raw.update(continuation=True, duration=5)
+        raw["media"][0]["edit"][0]["during"] = [4, 5]
         raw["media"][0]["edit"][0][control] = value
         preparation = prepare_request(normalize_request(raw), asset_map=_assets(tmp_path))
         message = "native-v2 continuation has no per-operation strength or seed binding"
