@@ -1402,3 +1402,40 @@ def test_refresh_default_without_choice_is_status_only(tmp_path, monkeypatch):
     assert cli_working._cmd_transcripts_refresh(args) == 0
     assert checkout.path.read_bytes() == before
     assert 'transcriptReferences' not in Checkout.load(checkout.path).bundle['parent']['config']['bundle']
+
+
+@pytest.mark.parametrize('mode', ['source', 'document', 'default'])
+def test_cli_refresh_parsing_and_saved_loader(mode, tmp_path, monkeypatch):
+    from astrid.packs.timeline import cli as timeline_cli
+    from tests.editing_conformance.app_open.fixture_recipe import build
+
+    checkout = build(tmp_path)
+    checkout.save(quiet=True)
+    source = words.default_source_order()[0]
+    media = checkout.bundle['parent']['registry']['assets']['audio']['media_id']
+    stored = fixture_stored(media, source)
+    monkeypatch.setattr(Checkout, 'open', classmethod(lambda cls, project, ref, client: checkout))
+    monkeypatch.setattr(cli_working, 'working_copy', lambda parsed, create: (checkout, True))
+    monkeypatch.setattr(words, 'load_timeline_transcripts', lambda *args, **kwargs: {media: {source: stored}})
+    parser = timeline_cli.build_parser(None)
+    if mode == 'default':
+        seed = parser.parse_args(['transcripts', 'refresh', 'cut', '--project', 'p', '--use-source', source])
+        assert seed.handler(seed) == 0
+    argv = ['transcripts', 'refresh', 'cut', '--project', 'p']
+    if mode == 'source':
+        argv += ['--use-source', source]
+    elif mode == 'document':
+        argv += ['--use-document', stored['document_id']]
+    before = checkout.path.read_bytes()
+    parsed = parser.parse_args(argv)
+    assert parsed.handler(parsed) == 0
+    if mode == 'default':
+        assert checkout.path.read_bytes() == before
+    parent = Checkout.load(checkout.path).bundle['parent']
+    assert parent['config']['bundle']['transcriptReferences']['associations']
+    path = tmp_path / 'provider.json'
+    path.write_text(json.dumps({'config': parent['config'], 'registry': parent['registry'],
+                                'bundle': parent['config']['bundle']}))
+    result = open_bundle(path)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)['clipOrder']['sound'] == ['audio']
