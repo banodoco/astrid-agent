@@ -994,7 +994,7 @@ def test_native_params_saved_child_loader(tmp_path):
     assert clip['params'] == expected
 
 
-@pytest.mark.parametrize('operation', ['doc.patch', 'timeline.inverse', 'timeline.restore', 'occurrence.create', 'occurrence.delete', 'occurrence.duplicate',
+@pytest.mark.parametrize('operation', ['doc.patch', 'text-binding.set', 'timeline.inverse', 'timeline.restore', 'occurrence.create', 'occurrence.delete', 'occurrence.duplicate',
                                        'occurrence.fork', 'occurrence.place-shared', 'clip.anchor', 'occurrence.add-media', 'occurrence.swap-media', 'shot.pool', 'placement.create', 'placement.unplace', 'placement.move', 'clip.move', 'clip.trim', 'clip.split', 'clip.set', 'clip.set-params',
                                        'clip.add', 'clip.add-media', 'clip.swap-media', 'clip.duplicate-media', 'clip.delete', 'track.create', 'track.set'])
 def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
@@ -1044,6 +1044,16 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         original, inverse_records = moved.bundle, moved.records
         command = {'schema_version': 1, 'op': 'timeline.inverse', 'version': '1',
                    'select': None, 'args': {'publications': ['fixture-publication']}}
+    elif operation == 'text-binding.set':
+        from astrid.sdk.timeline.native_text_binding import capture_text_binding_set
+        from tests.editing_conformance.test_recipe_text_binding_native import descriptor
+        text_path = tmp_path / 'narration.txt'
+        text_path.write_bytes(b'fixture narration')
+        text_pin = descriptor(text_path.read_bytes())
+        verified = [{**text_pin, 'utf8': True}]
+        command = capture_text_binding_set(original, 'occurrence:occ-A',
+                                           {'kind': 'voiceover_script', 'slot': None},
+                                           text=text_pin, verified_text=verified)
     elif operation == 'doc.patch':
         from astrid.sdk.timeline._command_state import ABSENT
         from tests.editing_conformance.test_doc_patch_v2 import change, patch
@@ -1179,6 +1189,10 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         assert any(row['occurrence_id'] == expected_id for row in saved['placements'])
     elif operation == 'occurrence.fork':
         assert any(row['shot_id'] == 'fork-shot' for row in saved['placements'])
+    elif operation == 'text-binding.set':
+        from astrid.sdk.timeline._command_state import State
+        owner_shot = State(saved).occurrence('occurrence:occ-A')['shot_id']
+        assert saved['shots'][owner_shot]['payload']['text_bindings']
     parent = saved['parent']
     if operation in ('occurrence.delete', 'occurrence.duplicate', 'occurrence.fork', 'occurrence.place-shared'):
         for shot_id, shot in saved['shots'].items():
