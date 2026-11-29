@@ -1389,8 +1389,10 @@ class GenerationFacade:
             if updates:
                 raise ValueError('local target input updates are not supported; select an explicit URL')
             from astrid.core.generation import listing as generation_listing
-            # Inspect and save the same selection. Discovery is never a binding.
-            selection = generation_listing.target_selection(client, placement, repo=project_root)
+            # Legacy TOML save must never copy the Runtime placement default.
+            # Inspect the very same selection that may be saved; discovery is not a binding.
+            selection = (targets.resolve_target(placement, repo=project_root) if save
+                         else generation_listing.target_selection(client, placement, repo=project_root))
             if save and not selection.bound:
                 raise ValueError('select an explicit target before saving discovered defaults')
             record = selection.record
