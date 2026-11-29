@@ -187,8 +187,7 @@ block. Do not change permission defaults.
 `installed`, its reason is `no_install_found`, and `next_action.who=person`,
 report the emitted step: Managed ComfyUI install is not available in Release 16.
 Tell the person to manually install and start their own ComfyUI, in CPU mode
-on Linux without a GPU. The person does this, not the
-agent. The separate-copy `alternative` has `available=false`; do not run an
+on Linux without a GPU. The person does this, not the agent. The separate-copy `alternative` has `available=false`; do not run an
 installer or preview, fetch an install script, or promise disk, time or cost.
 Wait until the person has started ComfyUI, then run the emitted read-only
 `then_argv` (`generate targets --placement auto`) through the launcher. If the
@@ -198,8 +197,8 @@ person supplies a URL not found by discovery, check it explicitly instead:
 "${XDG_DATA_HOME:-$HOME/.local/share}/astrid/run-astrid" generate targets --placement URL
 ```
 
-Do not proceed until the recheck is ready. Follow its single action; attachment
-still needs its own consent as described below. A compute check (`computes`)
+Follow the recheck's single action; do not proceed to generation until it is
+ready. Attachment still needs its own consent as described below. A compute check (`computes`)
 is for a selected environment, never an install signal. A failed or unchecked
 compute rung is not permission to install another environment or bypass a
 model-download refusal.
@@ -264,8 +263,9 @@ install. Setup never installs nodes.
 [Set up my generation](https://github.com/banodoco/astrid-agent/blob/main/astrid/packs/generation/docs/SKILL.md#set-up-my-generation)
 step.
 
-**No local GPU or ComfyUI?** In Release 16 use the manual Linux/CPU route
-above, not the managed engine instructions in the generation skill's
+**No local GPU or ComfyUI?** Keep a ready existing CPU endpoint. Lack of a GPU
+alone is not absence. In Release 16, for confirmed absence use the manual
+Linux/CPU route above, not the managed engine instructions in the generation skill's
 [Placement](https://github.com/banodoco/astrid-agent/blob/main/astrid/packs/generation/docs/SKILL.md#placement).
 The [RunPod machine skill](https://github.com/banodoco/astrid-agent/blob/main/astrid/packs/runpod/docs/SKILL.md#runpod-generation-machines)
 describes a separate paid route, not a Release 16 setup fallback. Never rent a

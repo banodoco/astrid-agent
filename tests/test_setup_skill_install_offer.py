@@ -35,13 +35,15 @@ def test_no_target_guide_is_not_an_installer(guide):
         "Wait until the person has started ComfyUI",
         "`then_argv` (`generate targets --placement auto`)",
         "never an install signal",
-        "attachment still needs its own consent",
+        "Attachment still needs its own consent",
     ):
         assert phrase in branch, phrase
     assert branch.index("Wait until") < branch.index("`then_argv`")
     for forbidden in ("engines install", "comfyui install", "machines claim", "curl ", "git clone"):
         assert forbidden not in guide, forbidden
     tail = " ".join(guide.split("**No local GPU or ComfyUI?**", 1)[1].split())
+    assert "Lack of a GPU alone is not absence." in tail
+    assert "for confirmed absence use the manual Linux/CPU route" in tail
     assert "not the managed engine instructions" in tail
     assert "not a Release 16 setup fallback" in tail
     assert "Never rent a RunPod GPU automatically." in tail
