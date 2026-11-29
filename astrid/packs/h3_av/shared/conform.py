@@ -10,7 +10,7 @@ import time
 from fractions import Fraction
 from pathlib import Path
 
-from astrid.core.media_framing import fill_filter, probe_streams
+from .engine_facts import facts
 
 from .errors import PreparationError
 from .generation import DEFAULT_SIZE
@@ -27,7 +27,7 @@ def _digest(path: Path) -> str:
 
 def _probe(path: Path) -> dict:
     try:
-        return probe_streams(path)
+        return facts().probe_streams(path)
     except ValueError as exc:
         raise PreparationError(str(exc)) from exc
 
@@ -323,7 +323,7 @@ def conform_source(source: Path, destination: Path, *, start: str, end: str, fit
         work = Path(temporary)
         output = work / 'source.mp4'
         if fit == 'fill':
-            scale = fill_filter(width, height, square_default=square_default)
+            scale = facts().fill_filter(width, height, square_default=square_default)
         else:
             scale = (f"scale=w='if(gt(dar,{width}/{height}),{width},max(2,trunc({height}*dar/2)*2))':"
                      f"h='if(gt(dar,{width}/{height}),max(2,trunc({width}/dar/2)*2),{height})',"

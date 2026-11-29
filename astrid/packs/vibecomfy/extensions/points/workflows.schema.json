@@ -53,6 +53,7 @@
     "build": {"type": "string", "pattern": "^[^:]+\\.py:[A-Za-z_]\\w*$"},
     "after_outputs": {"type": "string", "pattern": "^[^:]+\\.py:[A-Za-z_]\\w*$"},
     "inspect_inputs": {"type": "string", "pattern": "^[^:]+\\.py:[A-Za-z_]\\w*$"},
+    "capabilities": {"type": "string", "pattern": "^[^:]+\\.py:[A-Za-z_]\\w*$"},
     "publish_source": {"type": "boolean", "default": false}
   }
 }

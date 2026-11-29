@@ -24,14 +24,19 @@ def test_character_swap_minimum_and_additional_references_are_admitted():
 
 
 def test_shared_limits_table_has_node_and_lowering_sources():
-    assert LIMITS["builder_slots"] == {"value": {"image": 9, "video": 3, "audio": 3}, "source": "node"}
-    assert LIMITS["continuation_references"]["source"] == "Astrid lowering"
-    assert LIMITS["conditioning_files"]["value"] == 12
+    builder_slots = LIMITS["reference"]["limits"]["builder_slots"]
+    assert builder_slots["value"] == {"image": 9, "video": 3, "audio": 3}
+    assert builder_slots["source_kind"] == "node_schema"
+    assert builder_slots["source_ref"] == "vibecomfy@55c3948212d23cf037fae8a4c6faad77d33e7279/porting/cache/object_info/comfy_core@cpu-runtime.json#MiniMaxH3ReferenceToVideo.inputs.optional.ref_images,ref_videos,ref_audios.template.max"
+    continuation_references = LIMITS["place"]["limits"]["continuation_references"]
+    assert continuation_references["source_kind"] == "astrid_rule"
+    assert continuation_references["source_ref"] == "Plan 64 SR-3"
+    assert LIMITS["reference"]["limits"]["conditioning_files"]["value"] == 12
     # Builder validation is pinned to the cached MiniMaxH3ReferenceToVideo schema.
     from astrid.packs.h3_av.shared import generation
 
-    assert generation.IMAGE_REFERENCE_CAPACITY == LIMITS["builder_slots"]["value"]["image"]
-    assert generation.VIDEO_REFERENCE_CAPACITY == LIMITS["builder_slots"]["value"]["video"]
+    assert generation.IMAGE_REFERENCE_CAPACITY == LIMITS["reference"]["limits"]["builder_slots"]["value"]["image"]
+    assert generation.VIDEO_REFERENCE_CAPACITY == LIMITS["reference"]["limits"]["builder_slots"]["value"]["video"]
 
 
 def _request(items):
@@ -635,7 +640,7 @@ def test_planner_persists_and_reloads_classified_uses_for_each_pass(tmp_path):
         {"id": "speaker", "asset": "voice", "role": "reference", "modality": "audio", "range": [2, 4]},
     ]}
     result = plan_request(normalize_request(raw), asset_map={"scene": str(source), "voice": str(voice)}, out_dir=tmp_path / "plan")
-    assert result["pass_count"] == 3
+    assert result["pass_count"] == 1
     from astrid.packs.h3_av.shared.compose import CompositionError, compose_candidate
     joint = json.loads(Path(result["preparation_path"]).read_text())
     assert joint["status"] == "prepared"

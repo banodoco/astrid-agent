@@ -209,8 +209,15 @@ def test_adapter_strength_must_be_finite_numeric_and_bounded(strength: object) -
         normalize_request(raw)
 
 
+def test_unknown_adapter_id_is_structural_but_refused_by_admission() -> None:
+    raw = _request(adapter=False)
+    raw["settings"] = {"adapter": {"id": "other"}}
+    SCHEMA.validate(raw)
+    with pytest.raises(H3RequestError, match="settings.adapter.id must be 'character_swap_v1'"):
+        normalize_request(raw)
+
+
 @pytest.mark.parametrize("settings", [
-    {"adapter": {"id": "other"}},
     {"adapter": {}},
     {"adapter": {"id": "character_swap_v1", "url": "https://example.invalid/lora"}},
     {"adapters": [{"id": "character_swap_v1"}]},
@@ -219,7 +226,7 @@ def test_adapter_strength_must_be_finite_numeric_and_bounded(strength: object) -
     {"guidance": 0.4, "guidance_scale": 0.4},
     {"guidance": 0.4, "turbo": {"strength": 0.4}},
     {"turbo": {"enabled": 1}},
-])
+], ids=["settings1", "settings2", "settings3", "settings4", "settings5", "settings6", "settings7", "settings8"])
 def test_invalid_adapter_and_turbo_contract_fails_in_schema_or_normalizer(settings: dict) -> None:
     raw = _request(adapter=False)
     raw["settings"] = settings
