@@ -740,12 +740,16 @@ def loopback_observation_server(*, payload=None, status=200, redirect_to=None,
 
 @contextmanager
 def refusing_loopback_endpoint():
-    # Reserve the port without listening so refusal is real and another process
-    # cannot take the test endpoint between selecting a port and connecting.
+    # A bound, non-listening socket can time out on macOS. Release the
+    # temporary reservation, then require genuine refusal on this proof host.
     with socket.socket() as reserved:
         reserved.bind(("127.0.0.1", 0))
         port = reserved.getsockname()[1]
-        yield SimpleNamespace(url=f"http://127.0.0.1:{port}", port=port, requests=[])
+    with socket.socket() as probe:
+        probe.settimeout(1.0)
+        with pytest.raises(ConnectionRefusedError):
+            probe.connect(("127.0.0.1", port))
+    yield SimpleNamespace(url=f"http://127.0.0.1:{port}", port=port, requests=[])
 
 
 def record_real_connections(monkeypatch):
