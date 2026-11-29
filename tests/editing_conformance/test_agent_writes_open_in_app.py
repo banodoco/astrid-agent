@@ -696,9 +696,15 @@ def test_refresh_default_saved_three_media_app_loader(tmp_path, monkeypatch):
     monkeypatch.setattr(cli_working, 'working_copy', lambda parsed, create: (checkout, True))
     monkeypatch.setattr(words, 'load_timeline_transcripts', lambda *args, **kwargs: {
         media: {source: fixture_stored(media, source)}})
+    # Seed an association through the actual explicit writer; the default
+    # status-only call must preserve it byte-for-byte without writing.
     args = Namespace(client=object(), project='p', ref='cut', shot=None, run_missing=False,
-                     placement=None, dry_run=False, draft=None, use_source=None, use_document=None)
+                     placement=None, dry_run=False, draft=None, use_source=source, use_document=None)
     assert cli_working._cmd_transcripts_refresh(args) == 0
+    before = checkout.path.read_bytes()
+    args.use_source = None
+    assert cli_working._cmd_transcripts_refresh(args) == 0
+    assert checkout.path.read_bytes() == before
     parent = Checkout.load(checkout.path).bundle['parent']
     associations = parent['config']['bundle']['transcriptReferences']['associations']
     assert any(row['assetId'] == 'audio' for row in associations)
@@ -1377,3 +1383,22 @@ def test_refresh_use_document_saved_app_loader(tmp_path, monkeypatch):
     result = open_bundle(seed)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)['clipOrder']['sound'] == ['audio']
+
+
+def test_refresh_default_without_choice_is_status_only(tmp_path, monkeypatch):
+    from tests.editing_conformance.app_open.fixture_recipe import build
+
+    checkout = build(tmp_path)
+    checkout.save(quiet=True)
+    before = checkout.path.read_bytes()
+    source = words.default_source_order()[0]
+    media = checkout.bundle['parent']['registry']['assets']['audio']['media_id']
+    monkeypatch.setattr(Checkout, 'open', classmethod(lambda cls, project, ref, client: checkout))
+    monkeypatch.setattr(cli_working, 'working_copy', lambda parsed, create: (checkout, True))
+    monkeypatch.setattr(words, 'load_timeline_transcripts', lambda *args, **kwargs: {
+        media: {source: fixture_stored(media, source)}})
+    args = Namespace(client=object(), project='p', ref='cut', shot=None, run_missing=False,
+                     placement=None, dry_run=False, draft=None, use_source=None, use_document=None)
+    assert cli_working._cmd_transcripts_refresh(args) == 0
+    assert checkout.path.read_bytes() == before
+    assert 'transcriptReferences' not in Checkout.load(checkout.path).bundle['parent']['config']['bundle']
