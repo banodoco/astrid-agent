@@ -1,11 +1,6 @@
-"""Fail-closed adapter for row 4's *proposed* version 1 snapshot projection.
-
-The executable interface and selected fields are pending row 4; this module only
-validates and compares its documented output, never fabricates a projection.
-"""
+"""Fail-closed adapter for row 4's saved-provider snapshot projection."""
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 import subprocess
@@ -16,7 +11,7 @@ DIGEST = re.compile(r'^[0-9a-f]{64}$')
 SNAPSHOTS = ('before-update', 'after-rollback', 'after-re-update')
 
 
-def load_snapshot(path: Path, *, snapshot: str, agent_sha: str, app_sha: str, bundle: Path) -> dict:
+def load_snapshot(path: Path, *, snapshot: str, agent_sha: str, app_sha: str, seed: Path) -> dict:
     data = json.loads(path.read_text(encoding='utf-8'))
     if not isinstance(data, dict) or type(data.get('format_version')) is not int or data['format_version'] != 1:
         raise ValueError('missing or unsupported projection format')
@@ -25,7 +20,13 @@ def load_snapshot(path: Path, *, snapshot: str, agent_sha: str, app_sha: str, bu
     for key, expected in (('agent_sha', agent_sha), ('app_sha', app_sha)):
         if not isinstance(expected, str) or not SHA.fullmatch(expected) or data.get(key) != expected:
             raise ValueError(f'{key} identity mismatch')
-    actual = hashlib.sha256(bundle.read_bytes()).hexdigest()
+    # Use JavaScript's JSON number/string encoding, exactly as the projection does.
+    js = """const fs=require('fs'),c=require('crypto');
+const s=v=>Array.isArray(v)?v.map(s):v&&typeof v==='object'?Object.fromEntries(Object.keys(v).sort().map(k=>[k,s(v[k])])):v;
+const x=JSON.parse(fs.readFileSync(process.argv[1],'utf8'));
+if (!x.config || !x.registry || !x.bundle) throw Error('missing saved provider seed');
+process.stdout.write(c.createHash('sha256').update(JSON.stringify(s(x.bundle))).digest('hex'));"""
+    actual = subprocess.run(['node', '-e', js, str(seed)], check=True, capture_output=True, text=True).stdout
     if not DIGEST.fullmatch(str(data.get('source_bundle_sha256', ''))) or data['source_bundle_sha256'] != actual:
         raise ValueError('bundle digest mismatch')
     if not isinstance(data.get('projection'), dict) or not data['projection']:
@@ -61,11 +62,18 @@ def compare(snapshots: list[dict]) -> dict:
             'excluded_fields': {s['snapshot']: s['excluded_fields'] for s in snapshots}}
 
 
-def project(command: list[str], *, snapshot: str, bundle: Path, agent_sha: str, app_sha: str, output: Path) -> dict:
-    """Assumed CLI until row 4 supplies one; command must write an output file."""
+def project(command: list[str], *, snapshot: str, seed: Path, agent_sha: str, app_sha: str,
+            edited_clip_id: str, edited_start_seconds: float, output: Path, app: Path) -> dict:
+    """Run the row 4 positional CLI from its App checkout and validate stdout."""
     if not command:
         raise ValueError('row 4 projection command is required')
+    import os
     output.unlink(missing_ok=True)
-    subprocess.run([*command, '--snapshot', snapshot, '--bundle', str(bundle), '--agent-sha', agent_sha,
-                    '--app-sha', app_sha, '--out', str(output)], check=True)
-    return load_snapshot(output, snapshot=snapshot, agent_sha=agent_sha, app_sha=app_sha, bundle=bundle)
+    env = dict(os.environ, ASTRID_APP_ROOT=str(app.resolve()), TSX_TSCONFIG_PATH=str(app.resolve() / 'tsconfig.json'))
+    result = subprocess.run([*command, str(seed.resolve()), snapshot, agent_sha, app_sha,
+                             edited_clip_id, str(edited_start_seconds)], cwd=app, env=env,
+                            check=True, capture_output=True, text=True)
+    if not result.stdout.strip():
+        raise ValueError('projection returned empty output')
+    output.write_text(result.stdout, encoding='utf-8')
+    return load_snapshot(output, snapshot=snapshot, agent_sha=agent_sha, app_sha=app_sha, seed=seed)
