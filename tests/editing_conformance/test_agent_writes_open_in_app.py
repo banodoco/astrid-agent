@@ -1022,9 +1022,11 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     inverse_records = ()
     closures = None
     if operation == 'timeline.restore':
-        pin = original['base_parent']
-        closures = {pin['revision_id']: original}
-        moved = execute(original, [capture_move(original, ref, 2)])
+        from astrid.sdk.timeline.commit import bundle_from_document, document_from_bundle
+        historical = bundle_from_document(document_from_bundle(original))
+        pin = historical['base_parent']
+        closures = {pin['revision_id']: historical}
+        moved = execute(historical, [capture_move(historical, ref, 2)])
         original = moved.bundle
         command = {'schema_version': 1, 'op': 'timeline.restore', 'version': '1',
                    'select': None, 'args': {key: pin[key] for key in ('revision_id', 'content_digest')}}
