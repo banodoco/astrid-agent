@@ -54,10 +54,19 @@ def differences(left, right, path='$') -> list[str]:
     return [] if left == right else [path]
 
 
-def compare(snapshots: list[dict]) -> dict:
+def compare(snapshots: list[dict], *, expected: dict, candidate_saved: dict) -> dict:
+    """Compare each stage to its own expected state and rollback to candidate save.
+
+    The caller must capture expected states independently and document edits.
+    """
     if len(snapshots) != 3 or [s.get('snapshot') for s in snapshots] != list(SNAPSHOTS):
         raise ValueError('all three ordered snapshots are required')
-    changes = {s['snapshot']: differences(snapshots[0]['projection'], s['projection']) for s in snapshots[1:]}
+    if not isinstance(expected, dict) or set(expected) != set(SNAPSHOTS) or not isinstance(candidate_saved, dict) or not candidate_saved:
+        raise ValueError('independent expected states and candidate-saved projection are required')
+    if any(not isinstance(expected[name], dict) or not expected[name] for name in SNAPSHOTS):
+        raise ValueError('each expected projection must be present')
+    changes = {s['snapshot']: differences(expected[s['snapshot']], s['projection']) for s in snapshots}
+    changes['candidate-saved-to-rollback'] = differences(candidate_saved, snapshots[1]['projection'])
     return {'ok': not any(changes.values()), 'differences': changes,
             'excluded_fields': {s['snapshot']: s['excluded_fields'] for s in snapshots}}
 

@@ -27,9 +27,10 @@ def test_valid_snapshot_and_comparison(snapshot):
     before = load(path, bundle)
     after = {**before, 'snapshot': 'after-rollback'}
     final = {**before, 'snapshot': 'after-re-update'}
-    assert projection.compare([before, after, final])['ok']
+    expected = {name: before['projection'] for name in projection.SNAPSHOTS}
+    assert projection.compare([before, after, final], expected=expected, candidate_saved=before['projection'])['ok']
     final = {**final, 'projection': {'tracks': [{'clips': ['image', 'audio', 'video']}]}}
-    assert projection.compare([before, after, final])['differences']['after-re-update'] == ['$.tracks[0].clips[1]', '$.tracks[0].clips[2]']
+    assert projection.compare([before, after, final], expected=expected, candidate_saved=before['projection'])['differences']['after-re-update'] == ['$.tracks[0].clips[1]', '$.tracks[0].clips[2]']
 
 
 @pytest.mark.parametrize('key,value', [('format_version', True), ('agent_sha', 'c' * 40), ('app_sha', 'c' * 40),
@@ -49,7 +50,20 @@ def test_missing_receipt_and_snapshots_fail(snapshot):
     with pytest.raises(FileNotFoundError):
         load(path, bundle)
     with pytest.raises(ValueError):
-        projection.compare([data])
+        projection.compare([data], expected={}, candidate_saved={})
+
+
+def test_expected_edits_and_candidate_rollback_must_be_checked(snapshot):
+    path, bundle, _ = snapshot
+    before = load(path, bundle)
+    changed = {'tracks': [{'clips': ['image', 'video', 'audio', 'edit']}]}
+    after = {**before, 'snapshot': 'after-rollback', 'projection': changed}
+    final = {**after, 'snapshot': 'after-re-update'}
+    expected = {'before-update': before['projection'], 'after-rollback': changed, 'after-re-update': changed}
+    assert projection.compare([before, after, final], expected=expected, candidate_saved=changed)['ok']
+    assert not projection.compare([before, after, final], expected=expected, candidate_saved=before['projection'])['ok']
+    with pytest.raises(ValueError):
+        projection.compare([before, after, final], expected={}, candidate_saved=changed)
 
 
 def test_adapter_invokes_projection_stub(snapshot, tmp_path):
