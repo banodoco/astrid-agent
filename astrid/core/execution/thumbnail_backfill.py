@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 import tempfile
 import uuid
 from collections.abc import Mapping
@@ -250,9 +251,21 @@ def _ready_variant_thumbnail(variant: Mapping[str, Any]) -> bool:
     )
 
 
+# Runtime wire grammar for Idempotency-Key (astrid-runtime runtime_protocol/service.py).
+_RUNTIME_IDEMPOTENCY_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._~-]{0,255}$")
+
+
 def _stable_key(*parts: str) -> str:
     payload = "\x1f".join(parts).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
+
+
+def _child_key(parent: str, purpose: str) -> str:
+    """Derive a Runtime-valid sub-key from a parent key, hashing when it cannot fit."""
+    candidate = f"{parent}-{purpose}"
+    if _RUNTIME_IDEMPOTENCY_KEY_RE.fullmatch(candidate):
+        return candidate
+    return _stable_key(parent, purpose)
 
 
 def _output_idempotency_key(binding: Mapping[str, Any]) -> str:
@@ -335,7 +348,7 @@ def ensure_imported_source_thumbnail(
             thumbnail_path.read_bytes(),
             media_type="image/jpeg",
             filename=f"thumbnail-{identity[:16]}.jpg",
-            idempotency_key=f"{idempotency_key}:thumbnail:upload",
+            idempotency_key=_child_key(idempotency_key, "thumbnail-upload"),
         ))
     thumbnail_object_id = uploaded.get("object_id")
     if not isinstance(thumbnail_object_id, str):
@@ -349,7 +362,7 @@ def ensure_imported_source_thumbnail(
     ensured = _plain(runtime.ensure_source_frame_thumbnail(
         project_id,
         descriptor,
-        idempotency_key=f"{idempotency_key}:thumbnail:ensure",
+        idempotency_key=_child_key(idempotency_key, "thumbnail-ensure"),
     ))
     if isinstance(ensured, Mapping) and isinstance(ensured.get("data"), Mapping):
         return ensured["data"]
