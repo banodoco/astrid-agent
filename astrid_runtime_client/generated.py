@@ -1201,14 +1201,28 @@ class WorkspaceClient:
         _, _, body = self._request("POST", f"/v1/projects/{_path_part(project_id)}/objects", body=stream, headers=headers, expected=(200, 201))
         return self._mutation_json(body)
 
-    def import_project_media(self, project_id: str, data: bytes, *, media_type: str, idempotency_key: str, filename: str | None = None, expected_digest: str | None = None, width: int | None = None, height: int | None = None, duration_seconds: float | None = None) -> MutationResult:
+    def import_project_media(self, project_id: str, data: bytes | BinaryIO, *, size: int | None = None, media_type: str, idempotency_key: str, filename: str | None = None, expected_digest: str | None = None, width: int | None = None, height: int | None = None, duration_seconds: float | None = None) -> MutationResult:
+        """Import bytes or a readable binary stream of known size.
+
+        Streams are consumed from their current position without buffering or
+        closing them; the caller supplies the remaining byte count.
+        """
         headers = {"Content-Type": media_type, "Idempotency-Key": idempotency_key}
+        if callable(getattr(data, "read", None)):
+            if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+                raise ValueError("stream size must be a non-negative integer")
+            headers["Content-Length"] = str(size)
+            request_body = data
+        else:
+            if size is not None:
+                raise TypeError("size is only supported for readable streams")
+            request_body = bytes(data)
         if filename is not None: headers["X-Original-Name"] = filename
         if expected_digest is not None: headers["X-Expected-Digest"] = expected_digest
         if width is not None: headers["X-Media-Width"] = str(width)
         if height is not None: headers["X-Media-Height"] = str(height)
         if duration_seconds is not None: headers["X-Media-Duration-Seconds"] = str(duration_seconds)
-        _, _, body = self._request("POST", f"/v1/projects/{_path_part(project_id)}/media-imports", body=bytes(data), headers=headers, expected=(200, 201))
+        _, _, body = self._request("POST", f"/v1/projects/{_path_part(project_id)}/media-imports", body=request_body, headers=headers, expected=(200, 201))
         return self._mutation_json(body)
 
     def get_project_media_import(self, project_id: str, import_operation_id: str) -> Mapping[str, Any]:
