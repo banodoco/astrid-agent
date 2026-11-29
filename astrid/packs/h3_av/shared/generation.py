@@ -96,6 +96,18 @@ LIMITS = {
         "source_kind": "astrid_rule",
         "source_ref": "Plan 66 CC-2",
         "status": "compiles",
+        "encoders": {
+            "FirstFrame": {
+                "node": "MiniMaxH3ImageToVideo",
+                "inputs": {"image": 1, "video": 0, "audio": 0},
+                "image_port": "first_frame",
+                "status": "compiles",
+                "verification": "Graph compilation only; live node compatibility is unverified.",
+                "source_kind": "astrid_rule",
+                "source_ref": "Plan 66 CC-15",
+                "node_provenance": "astrid/packs/h3_av/workflows/lanpaint_h3_av_generalized/workflow.py#105::104 (schema marked unresolved)",
+            },
+        },
         "limits": {
             "builder_slots": {"value": _BUILDER_SLOT_VALUES, "source_kind": "node_schema", "source_ref": "vibecomfy@55c3948212d23cf037fae8a4c6faad77d33e7279/porting/cache/object_info/comfy_core@cpu-runtime.json#MiniMaxH3ReferenceToVideo.inputs.optional.ref_images,ref_videos,ref_audios.template.max"},
             "clip_seconds": {"value": [2, 15], "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-2"},
@@ -499,6 +511,14 @@ def build_generation_workflow(inputs: GenerationInputs):
     references = [row["input_binding"]["binding"] for row in inputs.conditioning if row["modality"] == "image"]
     video_references = [dict(row["input_binding"]) for row in inputs.conditioning if row["modality"] == "video"]
     audio_references = [dict(row["input_binding"]) for row in inputs.conditioning if row["modality"] == "audio"]
+    branches = inputs.branches or ({"encoder": "Omni"},)
+    if len(branches) != 1:
+        raise ValueError("generation currently supports exactly one branch")
+    encoder = branches[0].get("encoder")
+    if encoder not in ("Omni", "FirstFrame"):
+        raise ValueError(f"unsupported branch encoder: {encoder!r}")
+    if encoder == "FirstFrame" and (len(references) != 1 or video_references or audio_references):
+        raise ValueError("FirstFrame requires exactly one image and no video or audio references")
     prompt = inputs.prompt
     frames = inputs.canvas["frames"]
     model = inputs.model["base"]
@@ -678,6 +698,21 @@ def build_generation_workflow(inputs: GenerationInputs):
                 if isinstance(selected, list):
                     audio_output = TrimAudioDuration(audio=audio_output, start_index=float(selected[0]) / 48000, duration=float(selected[1] - selected[0]) / 48000).out("AUDIO")
                 refs[f"ref_audios.ref_audio_{index}"] = audio_output
+            if encoder == "FirstFrame":
+                # The captured native workflow describes these ports; its schema
+                # is marked unresolved, so live node compatibility remains unverified.
+                target = node("MiniMaxH3ImageToVideo", _id="target", _outputs=("positive", "LATENT"),
+                              _native_ports={
+                                  "native_input_names": ["clip", "vae", "first_frame", "last_frame", "prompt", "width", "height", "length"],
+                                  "native_input_types": ["CLIP", "VAE", "IMAGE", "IMAGE", "STRING", "INT", "INT", "INT"],
+                                  "native_input_optional": [False, False, True, True, False, False, False, False],
+                                  "native_output_names": ["positive", "LATENT"],
+                                  "native_output_types": ["CONDITIONING", "LATENT"],
+                              },
+                              clip=clip.out("CLIP"), vae=video_vae.out("VAE"),
+                              first_frame=refs["ref_images.ref_image_0"], prompt=prompt,
+                              width=inputs.canvas["width"], height=inputs.canvas["height"], length=frames)
+                return {"target": target, "positive": target.out("positive"), "references": refs}
             # Retain the pinned define_schema contract: the offline schema predates
             # this node. Declare only the exact dynamic reference ports used here.
             target_inputs = ["clip", "vae", "audio_vae", "prompt", "width", "height", "length", "ref_image_size", *refs]
