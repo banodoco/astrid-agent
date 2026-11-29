@@ -37,7 +37,7 @@ def existing_selectors(transport, project, digest):
 
 def _selection(session, bundle, source):
     from astrid.core.media import MediaProbeError
-    from astrid.sdk.authoring_media import _metadata
+    from astrid.sdk.authoring_media import _metadata, _staged_local_media
     from astrid.sdk.media_handles import resolve_media_handle
     from astrid.sdk.pagination import paged_rows
     from astrid.sdk.timeline_media_replacement import _plain, _verified
@@ -54,15 +54,16 @@ def _selection(session, bundle, source):
                                     'use a readable image, video, or audio file') from exc
         if metadata['media_type'].split('/')[0] not in ('image', 'video', 'audio'):
             raise TimelineEditError('media layers require an image, video, or audio file')
-        payload = path.read_bytes()
-        if 'sha256:' + hashlib.sha256(payload).hexdigest() != metadata['digest']:
-            raise TimelineEditError('local media changed during import; retry after the file is saved')
-        imported = _plain(transport.import_project_media(
-            project, payload, media_type=metadata['media_type'], filename=metadata['filename'],
-            expected_digest=metadata['digest'],
-            idempotency_key='timeline-media-' + hashlib.sha256(request_bytes(metadata)).hexdigest(),
-            **{key: metadata[key] for key in ('width', 'height', 'duration_seconds') if key in metadata},
-        ))
+        with _staged_local_media(path, metadata, TimelineEditError(
+            'local media changed during import; retry after the file is saved'
+        )) as payload:
+            imported = _plain(transport.import_project_media(
+                project, payload, size=metadata['size'],
+                media_type=metadata['media_type'], filename=metadata['filename'],
+                expected_digest=metadata['digest'],
+                idempotency_key='timeline-media-' + hashlib.sha256(request_bytes(metadata)).hexdigest(),
+                **{key: metadata[key] for key in ('width', 'height', 'duration_seconds') if key in metadata},
+            ))
         selectors = {'asset': imported['variant_id'], 'generation_id': imported['generation_id'],
                      'variant_id': imported['variant_id']}
     else:
