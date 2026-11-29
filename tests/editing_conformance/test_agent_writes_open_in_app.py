@@ -1289,9 +1289,13 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         owner_shot = State(saved).occurrence('occurrence:occ-A')['shot_id']
         assert saved['shots'][owner_shot]['payload']['text_bindings']
     parent = saved['parent']
-    if operation in ('occurrence.delete', 'occurrence.duplicate', 'occurrence.fork', 'occurrence.place-shared', 'shot.set', 'text-binding.set'):
+    if operation in ('occurrence.create', 'occurrence.delete', 'occurrence.duplicate', 'occurrence.fork', 'occurrence.place-shared', 'shot.set', 'text-binding.set', 'timeline.duplicate', 'timeline.inverse', 'timeline.restore'):
         for shot_id, shot in saved['shots'].items():
             child = shot['internal_timeline']
+            if 'bundle' not in child:
+                assert operation == 'occurrence.create' and child['clips'] == []
+                print(f'{shot_id}: empty newly created child has no emitted bundle')
+                continue
             child_path = tmp_path / f'child-{shot_id}.json'
             child_path.write_text(json.dumps({'config': child, 'registry': child['registry'], 'bundle': child['bundle']}))
             child_result = open_bundle(child_path)
