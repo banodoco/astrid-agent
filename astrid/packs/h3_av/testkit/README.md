@@ -1,0 +1,149 @@
+# H3 CPU pack test kit (CC-14)
+
+Run from an astrid-agent checkout:
+
+```sh
+# Once in a fresh checkout; existing environments are never deleted/reset.
+bash scripts/worker-env/h3-engine-deps.sh setup
+# Reusable proof command; explicitly selects the existing engine_deps lane.
+bash scripts/worker-env/h3-engine-deps.sh run -q -rA
+# The same environment/selector accepts additional engine_deps unit/pack tests.
+bash scripts/worker-env/h3-engine-deps.sh run tests/packs/h3_av/test_pack_testkit.py -q -rA
+```
+
+`engine.json` pins the clean ComfyUI source revision, CPU torch/torchvision and
+model-import kernel dependencies. ComfyUI matches `runpod/pins.json`; torch
+2.10.0 matches the worker's release, with CPU wheels replacing CUDA wheels.
+Missing or changed engine dependencies fail the lane; they never skip. Setup
+uses public source and package downloads, no model weights, GPUs or credentials.
+The existing lane registry already declares `engine_deps` and excludes it from
+the ordinary suite. No new CI dispatch or CI job is installed by this kit.
+
+## Pack adapter
+
+Pass the **same admitted `ContributionSnapshot`** used by the job, plus one explicit
+adapter per selected contribution. The kit does no discovery and no re-admission:
+
+```python
+from pathlib import Path
+from astrid.packs.h3_av.shared.pack_testkit import measure
+
+result = measure(
+    snapshot,
+    {"my_pack.my_contribution": "/checkout/tests/tiny_adapter.py:build"},
+    engine=Path("/checkout.env/comfyui"),
+    scratch=Path("/proof/unique-run"),
+    receipt=Path("/proof/unique-receipt.json"),
+)
+assert result["status"] == "verified compiles", result["findings"]
+```
+
+The adapter's `build(context)` calls the pack's real node(s), assigns a returned
+model to `context.patcher` when needed, and updates `context.conditioning` or
+`context.latent`. The context starts with a real `comfy.model_base.MiniMaxH3`
+containing a real `MiniMaxH3Model`: one transformer block, width 12, finite
+initialized parameters, one video patch and two audio tokens. A real Comfy
+`CFGGuider` and Euler sampler run one denoising step with CFG 1. No trained model,
+text encoder or VAE is downloaded. Adapters must exercise their real contribution
+path; an adapter that substitutes another implementation proves only itself.
+
+The pack gets `context.scratch` for writes and an unserved aiohttp
+`context.routes` registry. Import effects are observed too. Each contribution
+runs alone in a fresh interpreter before the selected combination runs together.
+This prevents one contributor borrowing another's footprint declaration. The
+baseline is warmed before observation, and its one real model evaluation is
+reported separately. Cost is **additional** evaluations for this first step;
+the kit compares `1 + sum(effective footprint.cost[0])` with actual DiT-core
+calls, including direct calls which bypass PyTorch module hooks.
+
+## Measurements and refusals
+
+The receipt records exact surfaces, real model calls, conditioning metadata keys,
+registered HTTP routes, output shapes and runtime-installed hook surfaces.
+Persistent patcher wrappers and cloned runtime `model_options` wrappers are both
+observed, including `prepare_sampling` and `sampler_sample`. Effective footprints
+come from the frozen snapshot, including parent/selected-row union and costs.
+
+Surface spelling follows actual Comfy keys:
+
+- `wrapper:<lowercase WrappersMP value>/<key>`, e.g. `wrapper:sampler_sample/runtime`.
+- `object_patch:<dotted model path>`.
+- `patch_replace:<category>/<repr(tuple key)>`, e.g. `patch_replace:dit/('double_block', 0)`.
+- `weights:<actual state/Patcher key>`; direct in-place tensor changes are measured too.
+- `denoise_mask_fn` and `forward_hook:<named module>` (pre-hooks included).
+
+`runtime_hooks` lists the same surface strings for hooks first installed while
+the step runs, rather than during adapter construction. Both undeclared effects
+and declared-but-unobserved effects refuse the run. `weights:*` never counts as
+a measured key: measurement requires exact keys. Legacy unkeyed transformer
+patches refuse rather than receiving an invented keyed identity.
+
+Module/class changes under `comfy.ldm.minimax` are refused, including transient
+changes in adapter code. Provider writes of `noise_mask`, writes outside scratch,
+environment reads from provider execution, and user-home reads are refused with
+exact findings. Network connections, listening sockets and child processes are
+blocked. Registered routes are recorded but never served: workers have no HTTP
+server in this harness, and a contribution that tries to bind/connect is refused.
+The tests include positive registration and a negative HTTP dependency.
+
+This is a Python observation harness, **not a hostile-code sandbox**. Native-code
+I/O, deliberate trace/audit evasion, unexecuted branches, alternate shapes and
+long schedules need additional qualification. Passing this tiny step makes no
+trained-output, numerical-quality, production memory, GPU, installed-provider,
+worker-envelope, or full feature-combination claim. A multi-step cost schedule is
+only sampled at its first step. Use real pack adapters and representative cases
+alongside the mandatory fixtures; don't generalize a receipt beyond its inputs.
+
+## Receipts and source custody
+
+Only passing measurements create a durable receipt file. Receipt paths are
+immutable: reuse fails instead of leaving a stale success under a new attempt.
+Each receipt binds the snapshot digest (including provider provenance/pins,
+selection and job facts), clean engine identity/package pins, adapter bytes,
+adapter-directory Python-source digest, observed combination and individual
+measurements. Its SHA256 detects accidental content changes. It is evidence,
+not an installation signature. The snapshot's capability status is unchanged;
+combination status is `verified compiles` in the receipt, otherwise `refused`.
+No absent receipt upgrades `untested`, and the kit never writes back to admission.
+
+## Native wildcard follow-up remains explicit
+
+The synthetic tiny weight fixture measures the real key
+`diffusion_model.video_patch_proj.weight`; it does **not** justify replacing
+native production adapter footprints with that key. Decision 135 B.5 preserves
+`weights:*` as conservative admission until actual native per-model keys are
+measured. No production adapter tensor file is checked into this repository.
+
+The release model lock identifies these required inputs:
+
+- Pika Flex Ref2VA: `Pika-Labs/Pika-H3-Flex-Turbo-LoRA` at
+  `dcacd93a50f714ba1cd61c7ca2cc5f65e9a1ec60`,
+  `pika_h3_flex_turbo_8step_hd_ref2va.safetensors`, 3,912,311,400 bytes,
+  SHA256 `dfe46d972408d1094053ff1f30c720bf16176ec334962009767ab0fff29e6de2`.
+- The remaining native adapters/base configurations must likewise come from
+  their frozen model/adapter inventory, not fabricated tensor names.
+
+To close that CC-14 follow-up, supply approved local files matching the frozen
+lock, execute the real loader against each supported production model layout,
+record accepted Patcher keys and then replace that model's wildcard with those
+measured keys through the native footprint owner. Header-only inspection or
+this tiny fixture alone cannot assert that real tensors load against production
+shapes. This kit makes the missing evidence visible; it does not close that gap.
+
+`character-swap-measured.json` is narrower supporting evidence: the real public
+Character Swap adapter pinned in `character-swap-identity.json` contains 416
+tensors; Comfy's actual native mapping and ModelPatcher accept 208 exact weight
+keys, and applying those patches to meta base tensors preserves every expected
+shape. It uses the production topology defaults of the pinned engine. It does
+not load a trained base checkpoint or run production inference, and does not
+cover Flex Ref2VA or other model layouts. Native admission keeps its conservative
+wildcard pending the footprint owner's ruling and the remaining model evidence.
+Reproduce this measurement with matching local adapter bytes:
+
+```sh
+work_python="$(pwd).env/venv/bin/python"
+"$work_python" -m astrid.packs.h3_av.testkit.native_lora \
+  --asset /approved/local/h3_character_swap_pro4500_1000.safetensors \
+  --identity astrid/packs/h3_av/testkit/character-swap-identity.json \
+  --engine "$(pwd).env/comfyui" --output /proof/new-character-swap-measured.json
+```
