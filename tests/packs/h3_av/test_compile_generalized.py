@@ -32,7 +32,7 @@ def test_compile_job_assembles_same_executable_contributions(tmp_path, monkeypat
 
     job, bindings = _feature_job(tmp_path, kind)
     for name in ("_compile_generation", "_compile_native_masked_edit", "_compile_character_swap_v2"):
-        monkeypatch.setattr(compiler, name, lambda *args, **kwargs: pytest.fail("whole request compiler selected"))
+        assert not hasattr(compiler, name)
     executed = []
     resolved = []
     resolve = vibecomfy.model_assets.resolve_referenced_assets
