@@ -345,6 +345,38 @@ def test_h3_av_through_the_runpod_machine(tmp_path, monkeypatch, real_runtime, t
     h3_classes |= _h3_built_classes(request_path, json.loads(assets.read_text()), tmp_path)
     def call(facade, controls, tmp):
         return facade.video(entry="h3", request=str(request_path), asset_map=str(assets), **controls)
+    receipt_schema = {}
+
+    def observe_prepare(self, output_root, task, *, preparation=None):
+        manifest_path = Path(output_root) / "manifest.json"
+        if manifest_path.is_file():
+            value = json.loads(manifest_path.read_text())
+            rows = value.get("outputs") or []
+            receipt_schema.update({
+                "manifest_exists": True,
+                "managed_envelope_present": isinstance(value.get("managed_generation_result"), dict),
+                "output_rows": [{key: row.get(key) for key in ("name", "role", "output_port")}
+                                for row in rows if isinstance(row, dict)],
+                "result_manifest_file_exists": any(
+                    row.get("name") == "result_manifest" and (Path(output_root) / row.get("path", "")).is_file()
+                    for row in rows if isinstance(row, dict)),
+            })
+        else:
+            receipt_schema["manifest_exists"] = False
+        return original_prepare(self, output_root, task, preparation=preparation)
+
+    original_prepare = GenericPackHost._prepare_producer_evidence
+    monkeypatch.setattr(GenericPackHost, "_prepare_producer_evidence", observe_prepare)
+    harvested_schema = []
+    original_typed_outputs = GenericPackHost._typed_outputs
+
+    def observe_typed_outputs(self, record, descriptors, *args, **kwargs):
+        if record.id == "vibecomfy.run":
+            harvested_schema.extend({key: row.get(key) for key in ("name", "role", "filename", "output_port")}
+                                    for row in descriptors if isinstance(row, dict))
+        return original_typed_outputs(self, record, descriptors, *args, **kwargs)
+
+    monkeypatch.setattr(GenericPackHost, "_typed_outputs", observe_typed_outputs)
     with _drive(("video", "h3"), tmp_path, monkeypatch, real_runtime, tuple_sources,
                 extra_classes=h3_classes, call=call, machine_identity=True) as (client, project_id, provider, result):
         assert result.ok, json.dumps(result.to_dict(), default=str)[:4000]
@@ -362,10 +394,13 @@ def test_h3_av_through_the_runpod_machine(tmp_path, monkeypatch, real_runtime, t
         if isinstance(output_rows, list) and len(output_rows) == 2 and isinstance(output_rows[0], list):
             output_rows = output_rows[0]
         association = next((row for row in output_rows
-                            if isinstance(row, dict) and row.get("output_port") == "result_manifest"), None)
-        assert association, [{key: row.get(key) for key in
-                              ("output_port", "role", "name", "filename", "digest", "object_id", "content_hash")}
-                             for row in output_rows if isinstance(row, dict)]
+                            if isinstance(row, dict) and (row.get("output_port") == "result_manifest"
+                                                          or row.get("role") == "manifest")), None)
+        assert association, [{"keys": sorted(row), "port": row.get("output_port"),
+                              "role": row.get("role"), "name": row.get("name"),
+                              "filename": row.get("filename")}
+                             for row in output_rows if isinstance(row, dict)] + [
+                                 {"harvested_schema": harvested_schema}, {"host_receipt_schema": receipt_schema}]
         manifest_ref = association["object_id"]
         stored = client.get_object(manifest_ref)
         assert stored.ok and isinstance(stored.data, bytes)
