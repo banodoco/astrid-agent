@@ -1,0 +1,76 @@
+import json
+from contextlib import nullcontext
+
+import pytest
+
+from scripts import journey_r16_attempt as attempt
+from scripts.journey_r16_receipts import STAGES
+
+
+def setup_attempt(tmp_path, monkeypatch, fail=None):
+    app = tmp_path / 'app'
+    (app / 'public').mkdir(parents=True)
+    (app / 'dist').mkdir()
+    (app / 'public/install-manifest.json').write_text('{"release":16}')
+    (app / 'dist/build.json').write_text('{"app":"candidate-app"}')
+    root = tmp_path / 'run'
+    ev = tmp_path / 'evidence'
+    candidate = {'app': 'candidate-app', 'agent': 'candidate-agent', 'runtime': 'candidate-runtime', 'manifest_sha256': 'digest'}
+    monkeypatch.setattr(attempt.journey, 'run_scope', lambda *args: None)
+    monkeypatch.setattr(attempt.journey, 'isolated_environment', lambda *args: nullcontext())
+    monkeypatch.setattr(attempt.journey, 'runner_identity', lambda: {})
+    monkeypatch.setattr(attempt.journey, 'assert_runner_identity', lambda *args: None)
+    monkeypatch.setattr(attempt.journey, 'assert_host_available', lambda *args: None)
+    monkeypatch.setattr(attempt, 'admit_candidate', lambda *args: None)
+    monkeypatch.setattr(attempt.hosted, 'page_routes', lambda *args: ({}, {}))
+    monkeypatch.setattr(attempt.hosted, 'release_routes', lambda *args: {})
+    monkeypatch.setattr(attempt.hosted, 'Intercept', lambda *args, **kwargs: nullcontext())
+    (tmp_path / 'r15/public').mkdir(parents=True)
+    (tmp_path / 'r15/public/install-manifest.json').write_text('{}')
+    monkeypatch.setattr(attempt.live, 'install_release15', lambda **kwargs: {'ok': True})
+    monkeypatch.setattr(attempt.gates, 'admission', lambda x: [])
+    monkeypatch.setattr(attempt, 'media_files', lambda *args: None)
+    def fixture(**kwargs):
+        if fail == 'fixture':
+            raise RuntimeError('save failed')
+        return {'revision': 'r1'}
+    monkeypatch.setattr(attempt.live, 'fixture_release15', fixture)
+    monkeypatch.setattr(attempt.gates, 'fixture', lambda x: [])
+    monkeypatch.setattr(attempt.journey, 'installation', lambda *args: (None, None, {'python': 'python'}))
+    monkeypatch.setattr(attempt.hosted, 'run_hosted_update', lambda **kwargs: {'request': {'status': 202}})
+    monkeypatch.setattr(attempt.journey, 'wait_ready', lambda *args: None)
+    monkeypatch.setattr(attempt, 'observe', lambda *args: {'tuple': {'release': 16, 'agent': 'candidate-agent', 'runtime': 'candidate-runtime'}, 'manifest_sha256': 'digest', 'health': {'identity': {'release': 16}}})
+    monkeypatch.setattr(attempt.journey, 'runtime_processes', lambda *args: [])
+    return dict(candidate=candidate, app=app, r15_app=tmp_path / 'r15', agent=tmp_path / 'agent', run_root=root, evidence=ev)
+
+
+def test_partial_attempt_runs_update_and_fails_closed(tmp_path, monkeypatch):
+    args = setup_attempt(tmp_path, monkeypatch)
+    report = attempt.collect(**args)
+    assert report['status'] == 'failed'
+    assert [report['stages'][s] for s in ('admission', 'fixture', 'update')] == ['pass'] * 3
+    assert report['post_update_identity'] == 'pass'
+    assert all(report['stages'][s] == 'not-run' for s in STAGES if s not in ('admission', 'fixture', 'update'))
+    assert report['cleanup'] == 'pass'
+    assert json.loads((args['evidence'] / 'report.json').read_text()) == report
+    assert (args['evidence'] / 'update.json').exists()
+
+
+def test_failure_names_stage_and_does_not_run_later_steps(tmp_path, monkeypatch):
+    args = setup_attempt(tmp_path, monkeypatch, fail='fixture')
+    monkeypatch.setattr(attempt.hosted, 'run_hosted_update', lambda **kw: pytest.fail('must not update'))
+    report = attempt.collect(**args)
+    assert report['stages']['fixture'] == 'failed'
+    assert report['failure'].startswith('fixture:')
+    assert report['stages']['update'] == 'not-run'
+    assert report['cleanup'] == 'pass'
+
+
+def test_wrong_candidate_identity_fails_after_update(tmp_path, monkeypatch):
+    args = setup_attempt(tmp_path, monkeypatch)
+    monkeypatch.setattr(attempt, 'observe', lambda *args: {'tuple': {'release': 15, 'agent': 'wrong', 'runtime': 'wrong'}, 'manifest_sha256': 'wrong', 'health': {'identity': {'release': 15}}})
+    report = attempt.collect(**args)
+    assert report['stages']['update'] == 'pass'
+    assert report['post_update_identity'] == 'failed'
+    assert report['failure'].startswith('post_update_identity:')
+    assert report['cleanup'] == 'pass'

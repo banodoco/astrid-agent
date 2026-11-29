@@ -543,6 +543,19 @@ jobs:
           ref: ${{ needs.config.outputs.driver_agent_ref }}
           path: agent
           persist-credentials: false
+      - name: Initialize Release 15 attempt report
+        if: matrix.leg == 'release15-then-update-now'
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/r16-attempt"
+          PYTHONPATH="$PWD/agent" python - <<'PYCODE'
+          import json, os
+          from pathlib import Path
+          from scripts.journey_r16_receipts import STAGES
+          report = {'status': 'failed', 'stages': {name: 'not-run' for name in STAGES},
+                    'post_update_identity': 'not-run', 'failure': 'prerequisites: not completed', 'cleanup': 'not-run'}
+          Path(os.environ['RUNNER_TEMP'], 'r16-attempt', 'report.json').write_text(json.dumps(report, indent=2) + '\n')
+          PYCODE
       - name: Check out frozen App candidate
         uses: actions/checkout@v4
         with:
@@ -603,12 +616,6 @@ jobs:
           path: release15-app
           fetch-depth: 1
           persist-credentials: false
-      - name: Refuse incomplete Release 15 journey
-        if: matrix.leg == 'release15-then-update-now'
-        shell: bash
-        run: |
-          echo 'Release 15 journey cannot run: live installer, hosted request, Runtime and projection adapters, R15 baseline restoration, verified health-fault injection and cleanup, and stage-by-stage evidence gates are missing' >&2
-          exit 1
       - name: Check out the pinned Release 9 App for the Release 9 and R0 handoff legs
         if: matrix.leg == 'release9-then-install' || matrix.leg == 'r0-handoff-then-update'
         uses: actions/checkout@v4
@@ -872,12 +879,12 @@ jobs:
       # The fresh Linux row updates by clicking Update now in the candidate's own hosted App build:
       # the driver serves this build at https://astrid.haus through the update leg's intercept.
       - name: Set up Node for the hosted App build
-        if: matrix.job_id == 'direct-linux-fresh' || matrix.leg == 'fresh-install-autostart-off' || (matrix.leg == 'release13-required-update' || matrix.leg == 'release13-realm-reopen' || matrix.leg == 'r13-reload-inflight') || (startsWith(matrix.job_id, 'pinokio-') && steps.candidate_files.outputs.release == '14')
+        if: matrix.job_id == 'direct-linux-fresh' || matrix.leg == 'release15-then-update-now' || matrix.leg == 'fresh-install-autostart-off' || (matrix.leg == 'release13-required-update' || matrix.leg == 'release13-realm-reopen' || matrix.leg == 'r13-reload-inflight') || (startsWith(matrix.job_id, 'pinokio-') && steps.candidate_files.outputs.release == '14')
         uses: actions/setup-node@v4
         with:
           node-version-file: app/.nvmrc
       - name: Build the candidate's hosted App and the browser that clicks it
-        if: matrix.job_id == 'direct-linux-fresh'
+        if: matrix.job_id == 'direct-linux-fresh' || matrix.leg == 'release15-then-update-now'
         shell: bash
         working-directory: app
         timeout-minutes: 30
@@ -897,6 +904,43 @@ jobs:
             printf 'Pinned App checkout has tracked changes:\n%s\n' "$tracked_changes" >&2
             exit 1
           fi
+      - name: Make the Release 15 installer consent declaration readable
+        if: matrix.leg == 'release15-then-update-now'
+        shell: bash
+        run: git -C candidate-agent fetch --no-tags origin dc45d97c6bc2734cbfb9b2a25b43cb40ed5757e5
+      - name: Build published Release 15 hosted App
+        if: matrix.leg == 'release15-then-update-now'
+        shell: bash
+        working-directory: release15-app
+        timeout-minutes: 30
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: |
+          set -euo pipefail
+          npm ci --legacy-peer-deps
+          unset ASTRID_APP_DIRECT_DOOR_PORT
+          npm run build:hosted
+          test -f dist/index.html
+          test -f dist/build.json
+          test -z "$(git status --porcelain --untracked-files=no)"
+      - name: Run early Release 15 hosted journey
+        if: matrix.leg == 'release15-then-update-now'
+        shell: bash
+        env:
+          ASTRID_CI_EXPECTED_RUNNER: ubuntu-24.04
+          PYTHONPATH: ${{ github.workspace }}/agent
+        run: |
+          python -u -m scripts.journey_r16_attempt \
+            --candidate "$RUNNER_TEMP/candidate.json" --app "$PWD/app" --r15-app "$PWD/release15-app" --agent "$PWD/candidate-agent" \
+            --run-root "$RUNNER_TEMP/$JOURNEY_ROOT_NAME" --evidence "$RUNNER_TEMP/r16-attempt"
+      - name: Retain early Release 15 receipts
+        if: always() && matrix.leg == 'release15-then-update-now'
+        uses: actions/upload-artifact@v4
+        with:
+          name: r16-early-attempt
+          path: ${{ runner.temp }}/r16-attempt
+          retention-days: 30
+          if-no-files-found: warn
       - name: Build the staged App for Pinokio Open Astrid
         if: startsWith(matrix.job_id, 'pinokio-') && steps.candidate_files.outputs.release == '14'
         shell: bash
@@ -964,7 +1008,7 @@ jobs:
             exit 1
           fi
       - name: Run the matrix-owned lifecycle driver
-        if: ${{ !startsWith(matrix.job_id, 'pinokio-') }}
+        if: ${{ !startsWith(matrix.job_id, 'pinokio-') && matrix.leg != 'release15-then-update-now' }}
         env:
           ASTRID_CI_EXPECTED_RUNNER: ${{ matrix.runner }}
           ASTRID_CI_HOSTED_APP_DIST: ${{ matrix.job_id == 'direct-linux-fresh' && format('{0}/app/dist', github.workspace) || '' }}
@@ -1066,7 +1110,7 @@ jobs:
       - name: Make sure the hosted-update intercept left no trace on the runner
         # The update leg maps astrid.haus to a local HTTPS stand-in with a CA only this runner trusts.
         # The driver removes both in a finally block; this repeats the removal if the driver was killed.
-        if: ${{ always() && (matrix.job_id == 'direct-windows' || matrix.job_id == 'direct-linux-fresh' || matrix.job_id == 'direct-macos-fresh' || (matrix.leg == 'release13-required-update' || matrix.leg == 'release13-realm-reopen' || matrix.leg == 'r13-reload-inflight')) }}
+        if: ${{ always() && (matrix.job_id == 'direct-windows' || matrix.job_id == 'direct-linux-fresh' || matrix.job_id == 'direct-macos-fresh' || matrix.leg == 'release15-then-update-now' || (matrix.leg == 'release13-required-update' || matrix.leg == 'release13-realm-reopen' || matrix.leg == 'r13-reload-inflight')) }}
         timeout-minutes: 5
         run: python agent/scripts/journey_hosted_update.py revert
       - name: Run the Pinokio launcher row driver

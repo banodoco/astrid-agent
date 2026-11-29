@@ -1398,9 +1398,11 @@ def test_journey_workflow_selects_five_direct_rows_and_keeps_full_gate(tmp_path)
     r15 = matrix("false", JOURNEY_ROW="direct-linux-r15-update-now")
     assert r15 == [dict(job_id="direct-linux-r15-update-now", mode="direct", runner="ubuntu-24.04",
                         shell="sh", os="linux", leg="release15-then-update-now")]
-    guard = workflow.split("      - name: Refuse incomplete Release 15 journey\n", 1)[1].split("      - name:", 1)[0]
-    assert "matrix.leg == 'release15-then-update-now'" in guard and "exit 1" in guard
-    assert "live installer, hosted request, Runtime and projection adapters, R15 baseline restoration, verified health-fault injection and cleanup, and stage-by-stage evidence gates are missing" in guard
+    attempt = workflow.split("      - name: Run early Release 15 hosted journey\n", 1)[1].split("      - name:", 1)[0]
+    assert "matrix.leg == 'release15-then-update-now'" in attempt
+    assert "scripts.journey_r16_attempt" in attempt
+    upload = workflow.split("      - name: Retain early Release 15 receipts\n", 1)[1].split("      - name:", 1)[0]
+    assert "always()" in upload and "r16-attempt" in upload
     expected_direct = {
         ("direct-linux", "direct", "ubuntu-24.04", "r0-handoff-then-update"),
         ("direct-macos", "direct", "macos-15", "r0-handoff-then-update"),

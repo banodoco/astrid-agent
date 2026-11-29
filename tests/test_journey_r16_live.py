@@ -27,7 +27,8 @@ def test_live_install_uses_served_bytes_and_checks_installed_identity(tmp_path, 
     version_root.mkdir()
     (version_root / 'manifest.json').write_bytes(raw)
     monkeypatch.setattr(live.journey, 'installation', lambda root, data: (version_root / 'version.json', data, {'root': str(version_root)}))
-    monkeypatch.setattr(live.journey, 'healthy', lambda data: {'runtime_instance_id': 'live'})
+    monkeypatch.setattr(live.journey, 'wait_ready', lambda data: None)
+    monkeypatch.setattr(live.journey, 'healthy', lambda data: {'runtime_instance_id': 'live', 'identity': {'release': 15}})
     evidence = tmp_path / 'evidence'
     args = dict(app=tmp_path / 'app', root=tmp_path / 'root', data=tmp_path / 'data',
                 evidence=evidence, origin='https://astrid.haus')

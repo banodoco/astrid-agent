@@ -18,7 +18,7 @@ def _get(url):
         return response.read()
 
 
-def install_release15(*, app: Path, root: Path, data: Path, evidence: Path, origin: str):
+def install_release15(*, app: Path, root: Path, data: Path, evidence: Path, origin: str, agent: Path | None = None):
     """Read served bytes, install their pinned R15 source, and verify selected bytes.
 
     The URL must refer to the currently active journey-controlled hosted App;
@@ -37,14 +37,17 @@ def install_release15(*, app: Path, root: Path, data: Path, evidence: Path, orig
     manifest, exported = export_release15(app, source, served_app_sha=served_app_sha)
     if manifest.read_bytes() != raw:
         raise ValueError('served manifest differs from pinned Release 15 App bytes')
-    journey.bootstrap(source, manifest, 'bash', 'install', evidence, root, data)
+    journey.bootstrap(source, manifest, 'bash', 'install', evidence, root, data, agent)
     version_path, _, version = journey.installation(root, data)
     installed_raw = (Path(version['root']) / 'manifest.json').read_bytes()
     (evidence / 'installed-manifest.json').write_bytes(installed_raw)
     installed = admit_served_manifest(installed_raw, served_app_sha=served_app_sha)
     if installed != admitted:
         raise ValueError('installed manifest differs from served Release 15 bytes')
+    journey.wait_ready(data)
     discovery = journey.healthy(data)
+    if (discovery.get('identity') or {}).get('release') != 15:
+        raise ValueError('live Runtime identity is not Release 15')
     return {'manifest': raw.decode('utf-8'), 'served_app_sha': served_app_sha,
             'installed': installed, 'source': exported, 'version_path': str(version_path),
             'discovery': discovery}
