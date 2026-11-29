@@ -186,6 +186,11 @@ def test_a_frame_inside_a_text_entrance_clip_still_goes_to_remotion(tmp_path: Pa
     provider = _provider(tmp_path, timeline, sources, FrameCaptureCache(tmp_path / "cache"), fake_remotion)
     # The real key digests a Remotion project, which this environment does not have.
     monkeypatch.setattr(composed_frame, "frame_cache_key", lambda *a, **k: "ab" * 32)
+    # Registry discovery checks Composition's public registry through Node.
+    # This test is about routing frames to Remotion, so keep that check out of
+    # the environment and independent of any local Remotion installation.
+    monkeypatch.setattr(composed_frame, "_render_registry_cache_inputs",
+                        lambda *a, **k: ([], "test-registry"))
     cards = [{"frame": 20 * FPS, "image": "frames/in-title.png"},
              {"frame": 10 * FPS, "image": "frames/before-title.png"}]
     capture = provider.capture(cards, tmp_path / "out", None)
