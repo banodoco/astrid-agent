@@ -942,3 +942,35 @@ def test_same_caller_identity_cannot_reuse_changed_host_selected_helper(tmp_path
     finally:
         second.close()
         manager.close()
+
+
+def test_child_death_surfaces_redacted_stderr_tail(tmp_path, monkeypatch):
+    """A real child that writes to stderr and exits: the error names why."""
+    manager, _ = owner(tmp_path)
+    notes = []
+    manager._report = notes.append
+    env = environment(tmp_path)
+    script = ("import sys; sys.stderr.write('x' * 5000 + '\\nchrome crashed: no browser at /nope "
+              "token=sk-abcdefghijklmnop1234\\n'); sys.stderr.flush()")
+
+    def start(argv, **kwargs):
+        return subprocess.Popen([sys.executable, "-c", script], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    monkeypatch.setattr(host, "popen_owned_group", start)
+    monkeypatch.setattr(host, "observe_tree", lambda p: {})
+    lease = manager.lease(env, attempt=tmp_path)
+    try:
+        with pytest.raises(EOFError) as caught:
+            manager.request(lease, request(env))
+        message = str(caught.value)
+        assert "renderer lease channel closed" in message
+        assert "chrome crashed: no browser at /nope" in message
+        assert "sk-abcdefghijklmnop1234" not in message
+        assert len(message) < 2048 + 400
+        assert notes and "chrome crashed" in notes[0]
+        with pytest.raises(RuntimeError, match="cleanup is unresolved") as again:
+            manager.request(lease, request(env))
+        assert "chrome crashed" in str(again.value)
+    finally:
+        lease.close()
+        manager._closed = True
