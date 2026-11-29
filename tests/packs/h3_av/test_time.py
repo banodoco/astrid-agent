@@ -117,6 +117,195 @@ def test_measured_reference_ranges_resolve_each_stream_and_freeze_in_job(
         validate_resolved_job(serialized)
 
 
+def test_unselected_replacement_use_survives_job_serialization(tmp_path: Path) -> None:
+    from astrid.packs.h3_av.shared.prepare import write_preparation
+    from astrid.packs.h3_av.shared.spec import sampling_request
+
+    scene = tmp_path / "scene.mp4"
+    voice = tmp_path / "voice.wav"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+         "color=size=1024x576:rate=24:duration=5", "-f", "lavfi", "-i",
+         "sine=frequency=440:sample_rate=48000:duration=5", "-c:v", "libx264",
+         "-pix_fmt", "yuv420p", "-c:a", "aac", str(scene)],
+        check=True, capture_output=True, text=True, timeout=60,
+    )
+    with wave.open(str(voice), "wb") as output:
+        output.setnchannels(1)
+        output.setsampwidth(2)
+        output.setframerate(48000)
+        output.writeframes(b"\0\0" * (4 * 48000))
+
+    video_pass = {"stream": "video", "during": [0, 5], "guides": []}
+    base = {
+        "version": 2, "duration": 5, "prompt": "Edit", "media": [
+            {"id": "source", "asset": "scene", "role": "timeline", "modality": "video",
+             "at": {"frame": 0}, "range": [0, 5], "edit": [video_pass]},
+            {"id": "voice", "asset": "voice", "role": "reference", "modality": "audio",
+             "range": [0, 2]},
+        ],
+    }
+    full = deepcopy(base)
+    full["media"][0]["edit"].append(
+        {"stream": "audio", "during": [0, 2], "guides": ["voice"]}
+    )
+    replacement_request = sampling_request(normalize_request(full), 0)
+    conditioning_request = normalize_request(base)
+    assert replacement_request.value["media"][1]["use"] == "replacement"
+    assert conditioning_request.value["media"][1]["use"] == "conditioning"
+
+    assets = {"scene": str(scene), "voice": str(voice)}
+    replacement = prepare_request(replacement_request, asset_map=assets)
+    conditioning = prepare_request(conditioning_request, asset_map=assets)
+    replacement_path = write_preparation(tmp_path / "replacement.json", replacement)
+    conditioning_path = write_preparation(tmp_path / "conditioning.json", conditioning)
+    replacement_read = json.loads(replacement_path.read_text())
+    conditioning_read = json.loads(conditioning_path.read_text())
+    validate_resolved_job(replacement_read)
+    validate_resolved_job(conditioning_read)
+
+    replacement_use = replacement_read["job"]["conditioning"][0]["use"]
+    conditioning_use = conditioning_read["job"]["conditioning"][0]["use"]
+    assert replacement_use == "replacement"
+    assert conditioning_use == "conditioning"
+    assert replacement_use != "conditioning"
+    assert replacement_read["job"] != conditioning_read["job"]
+    assert replacement_read["occurrence_bindings"] == conditioning_read["occurrence_bindings"]
+
+
+@pytest.mark.parametrize(
+    ("at", "expected_frames"),
+    [(0, 48), ({"frames": 0}, 48), ({"frame": 0}, 48), ({"seconds": 0}, 48),
+     (0.5, 60), ({"seconds": 0.5}, 60)],
+)
+def test_absolute_at_spellings_infer_duration_from_measured_source(
+    tmp_path: Path, at: object, expected_frames: int,
+) -> None:
+    if at == 0.5 or at == {"seconds": 0.5}:
+        source = tmp_path / "source.wav"
+        with wave.open(str(source), "wb") as output:
+            output.setnchannels(1)
+            output.setsampwidth(2)
+            output.setframerate(48000)
+            output.writeframes(b"\0\0" * (2 * 48000))
+        modality = "audio"
+        expected_start = 24000
+    else:
+        source = tmp_path / "source.mp4"
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+             "color=size=1024x576:rate=24:duration=2", "-f", "lavfi", "-i",
+             "sine=frequency=440:sample_rate=48000:duration=2", "-c:v", "libx264",
+             "-pix_fmt", "yuv420p", "-c:a", "aac", str(source)],
+            check=True, capture_output=True, text=True, timeout=60,
+        )
+        modality = "video"
+        expected_start = 0
+    request = normalize_request({
+        "version": 2, "prompt": "Place the measured source.", "media": [{
+            "id": "source", "asset": "source", "role": "timeline", "modality": modality, "at": at,
+        }],
+    })
+    prepared = prepare_request(request, asset_map={"source": str(source)})
+    assert prepared["job"]["canvas"]["frames"] == expected_frames
+    assert prepared["job"]["placed"][0]["interval"][0] == expected_start
+
+
+@pytest.mark.parametrize("at", [-1, "end", {"frames": -1}, {"seconds": "end"}])
+def test_end_relative_at_still_requires_authored_duration(at: object) -> None:
+    with pytest.raises(H3RequestError, match="requires duration"):
+        normalize_request({
+            "version": 2, "prompt": "Place the measured source.", "media": [{
+                "id": "source", "asset": "source", "role": "timeline", "modality": "video", "at": at,
+            }],
+        })
+
+
+def test_other_occurrence_audio_grant_cannot_release_timeline_owner(tmp_path: Path) -> None:
+    from astrid.packs.h3_av.shared.compose import _decode_exact_pcm, compose_candidate
+    from astrid.packs.h3_av.shared.prepare import schedule_from_job
+
+    source_a, source_b, generated = tmp_path / "A.mkv", tmp_path / "B.wav", tmp_path / "C.mkv"
+    for path, color, tone in ((source_a, "blue", 440), (generated, "green", 880)):
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+             f"color=c={color}:size=64x64:rate=24:duration=2", "-f", "lavfi", "-i",
+             f"sine=frequency={tone}:sample_rate=48000:duration=2", "-c:v", "ffv1",
+             "-c:a", "pcm_s16le", str(path)],
+            check=True, capture_output=True, text=True, timeout=60,
+        )
+    with wave.open(str(source_b), "wb") as output:
+        output.setnchannels(1)
+        output.setsampwidth(2)
+        output.setframerate(48000)
+        output.writeframes(b"\0\0" * 48000)
+
+    document = {
+        "version": 2, "duration": 2, "prompt": "Keep each occurrence's audio.",
+        "output": {"size": [64, 64]}, "media": [
+            {"id": "A", "asset": "A", "role": "timeline", "modality": "video",
+             "at": {"frame": 0}, "range": [0, 2],
+             "edit": [{"stream": "audio", "during": [1, 2]}]},
+            {"id": "B", "asset": "B", "role": "timeline", "modality": "audio",
+             "at": {"frame": 24}, "range": [0, 1]},
+        ],
+    }
+    request = normalize_request(document)
+    prepared = prepare_request(request, asset_map={"A": str(source_a), "B": str(source_b)})
+    schedule = schedule_from_job(prepared)
+    assert schedule["audio"]["protected_intervals"] == [[0.0, 2.0]]
+    assert schedule["audio"]["generated_intervals"] == []
+
+    result = compose_candidate(
+        preparation=prepared, generated=generated, source=source_a, out_dir=tmp_path / "composed",
+    )
+    delivered, channels = _decode_exact_pcm(Path(result["candidate"]["path"]))
+    source_pcm, source_channels = _decode_exact_pcm(source_a)
+    owner_pcm, owner_channels = _decode_exact_pcm(source_b)
+    assert channels == source_channels == owner_channels == 1
+    assert delivered[:48000 * 2] == source_pcm[:48000 * 2]
+    assert delivered[48000 * 2:96000 * 2] == owner_pcm[:48000 * 2]
+
+    unreleased = deepcopy(document)
+    unreleased["media"][0]["edit"] = []
+    with pytest.raises(PreparationError, match="exact audio owners A and B overlap"):
+        prepare_request(normalize_request(unreleased), asset_map={"A": str(source_a), "B": str(source_b)})
+
+
+def test_spatial_video_release_does_not_steal_silent_video_owner(tmp_path: Path) -> None:
+    from astrid.packs.h3_av.shared.prepare import schedule_from_job
+
+    source_a, source_b = tmp_path / "A.mkv", tmp_path / "B.mkv"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+         "color=c=blue:size=64x64:rate=24:duration=2", "-f", "lavfi", "-i",
+         "sine=frequency=440:sample_rate=48000:duration=2", "-c:v", "ffv1",
+         "-c:a", "pcm_s16le", str(source_a)],
+        check=True, capture_output=True, text=True, timeout=60,
+    )
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+         "color=c=red:size=64x64:rate=24:duration=1", "-c:v", "ffv1", str(source_b)],
+        check=True, capture_output=True, text=True, timeout=60,
+    )
+    request = normalize_request({
+        "version": 2, "duration": 2, "prompt": "Respect per-occurrence video ownership.",
+        "output": {"size": [64, 64]}, "media": [
+            {"id": "A", "asset": "A", "role": "timeline", "modality": "video",
+             "at": {"frame": 0}, "range": [0, 2], "edit": [
+                 {"stream": "video", "during": [1, 2], "mask": {"full_frame": True}},
+                 {"stream": "video", "during": [0, 2], "mask": {"rectangle": [0, 0, 32, 32]}},
+             ]},
+            {"id": "B", "asset": "B", "role": "timeline", "modality": "video",
+             "at": {"frame": 24}, "range": [0, 1]},
+        ],
+    })
+    prepared = prepare_request(request, asset_map={"A": str(source_a), "B": str(source_b)})
+    schedule = schedule_from_job(prepared)
+    assert schedule["video"]["generated_intervals"] == [[0.0, 1.0]]
+    assert schedule["video"]["protected_intervals"] == [[1.0, 2.0]]
+
+
 def test_audio_and_image_can_own_disjoint_streams_at_the_same_frame() -> None:
     request = normalize_request({
         "version": 2,

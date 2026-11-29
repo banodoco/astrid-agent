@@ -208,8 +208,8 @@ def test_audio_edit_binds_time_mask_to_native_v2v(tmp_path, monkeypatch):
     subprocess.run(
         [
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-            "-f", "lavfi", "-i", "color=size=1024x576:rate=24:duration=4",
-            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=4",
+            "-f", "lavfi", "-i", "color=size=1024x576:rate=24:duration=6",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=6",
             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(source),
         ],
         check=True, capture_output=True, text=True, timeout=30,

@@ -1689,6 +1689,79 @@ def _auto_sample_evidence(
     return result
 
 
+def _occurrence_audio_baseline(preparation: Mapping[str, Any], source: Path,
+                               destination: Path) -> tuple[Path, bool]:
+    """Bind exact PCM owners before applying the shared composition schedule.
+
+    Keep the single-source fast path. With a second PCM occurrence, the source
+    baseline must contain that occurrence's own samples, not the first clip's
+    samples at the same destination time.
+    """
+    job = preparation.get("job")
+    if not isinstance(job, Mapping):
+        return source, False
+    videos = [item for item in preparation["request"].get("media", [])
+              if item.get("role") == "timeline" and item.get("modality") == "video"]
+    if len(videos) != 1:
+        return source, False
+    from .prepare import _remaining_ownership
+    owners = [(row, span) for row, span in _remaining_ownership(job["placed"], job["grants"])
+              if row["stream"] == "audio"]
+    if not any(row["occurrence"] != videos[0]["occurrence_id"] for row, _ in owners):
+        return source, False
+    assets = {row["asset"]: row for row in preparation.get("assets", [])}
+    bindings = {row["occurrence"]: row for row in preparation["occurrence_bindings"]}
+    coverage = _video_coverage(source)
+    source_start = round(_source_offset(preparation) * 48000)
+    total = job["canvas"]["frames"] * 2000
+    samples = max(round(coverage["duration"] * 48000), source_start + total)
+    decoded = {}
+    channels = None
+    pieces = []
+    for row, span in owners:
+        binding = bindings[row["occurrence"]]
+        asset = assets.get(binding.get("prepared_asset", binding["asset"]))
+        if not asset or asset.get("status") != "resolved" or not asset.get("path"):
+            raise CompositionError(f"{row['id']}: exact audio occurrence is unresolved")
+        path = Path(asset["path"])
+        digest = binding.get("prepared_sha256")
+        if not digest or not path.is_file() or _sha256(path) != digest:
+            raise CompositionError(f"{row['id']}: prepared audio occurrence digest mismatch")
+        if digest not in decoded:
+            pcm, channels = _decode_exact_pcm(path, expected_channels=channels)
+            decoded[digest] = pcm
+        pcm = decoded[digest]
+        offset = binding.get("prepared_offsets", {}).get("audio", row["source_offset"])
+        first = offset + span[0] - row["interval"][0]
+        count = span[1] - span[0]
+        stride = channels * 2
+        if first < 0 or len(pcm) < (first + count) * stride:
+            raise CompositionError(f"{row['id']}: prepared audio does not cover its owned samples")
+        pieces.append((source_start + span[0], pcm[first * stride:(first + count) * stride]))
+    baseline_pcm = bytearray(samples * channels * 2)
+    for first, pcm in pieces:
+        baseline_pcm[first * channels * 2:first * channels * 2 + len(pcm)] = pcm
+    destination.mkdir(parents=True, exist_ok=True)
+    audio = destination / "occurrence-source-audio.wav"
+    with wave.open(str(audio), "wb") as output:
+        output.setnchannels(channels)
+        output.setsampwidth(2)
+        output.setframerate(48000)
+        output.writeframes(baseline_pcm)
+    baseline = destination / "occurrence-source-baseline.mkv"
+    try:
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(source), "-i", str(audio),
+                        "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "pcm_s16le", str(baseline)],
+                       check=True, capture_output=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise CompositionError("could not bind occurrence-owned audio for composition") from exc
+    actual, actual_channels = _decode_exact_pcm(baseline, expected_channels=channels)
+    if actual_channels != channels or actual != baseline_pcm:
+        raise CompositionError("occurrence audio baseline did not preserve its prepared PCM")
+    needs_trim = source_start != 0 or coverage["frames"] != job["canvas"]["frames"]
+    return baseline, needs_trim
+
+
 def compose_candidate(
     *,
     preparation: Mapping[str, Any],
@@ -1729,6 +1802,10 @@ def compose_candidate(
         source_path = Path(source).expanduser().resolve()
         if not source_path.is_file():
             raise CompositionError(f"source does not exist: {source_path}")
+    trim_occurrence_baseline = False
+    if source_path is not None:
+        source_path, trim_occurrence_baseline = _occurrence_audio_baseline(
+            preparation, source_path, Path(out_dir).expanduser().resolve())
     spatial_video_masks = _spatial_video_masks(preparation, source_path)
     protected = (
         any(schedule[domain]["protected_intervals"] for domain in ("video", "audio"))
@@ -1764,7 +1841,7 @@ def compose_candidate(
                        "-c:a", "aac", str(candidate)]
             subprocess.run(command, check=True, capture_output=True)
             composition_method = {"method": "h3-generation-tail-trim-v1", **plan}
-        elif source_path is not None and protected and not any(
+        elif source_path is not None and protected and not trim_occurrence_baseline and not any(
             schedule[domain]["generated_intervals"] for domain in ("video", "audio")
         ):
             # An admitted preserve-only request has no generated permissions.
@@ -1772,9 +1849,9 @@ def compose_candidate(
             candidate = destination / f"{source_path.stem}.preserved{source_path.suffix}"
             shutil.copy2(source_path, candidate)
             composition_method = {"method": "h3-source-preservation-v1"}
-        elif source_path is not None and (protected or exact_audio_requested) and any(
+        elif source_path is not None and (protected or exact_audio_requested) and (trim_occurrence_baseline or any(
             schedule[domain]["generated_intervals"] for domain in ("video", "audio")
-        ):
+        )):
             if _probe(source_path) is not None and _probe(generated_video) is not None:
                 candidate = destination / f"{generated_video.stem}.composed.mkv"
                 exact_audio = _exact_audio_for_request(
