@@ -84,3 +84,74 @@ def test_recipe_saved_provider_has_three_media(tmp_path, monkeypatch):
     assert loaded['clipOrder']['picture'] == ['image', 'video']
     assert loaded['clipOrder']['sound'] == ['audio']
     assert next(action for row in loaded['rows'] for action in row['actions'] if action['id'] == 'video')['start'] == 2
+
+
+# Golden inputs are real authenticated command-engine examples. These are pure
+# engine outputs until a route persists them; no Runtime publication is claimed.
+import pytest
+
+
+@pytest.mark.parametrize('fixture', [
+    'recipe_m2_clip_split.json', 'recipe_m2_clip_trim.json',
+    'recipe_m2_clip_add.json', 'recipe_m2_parent_media.json',
+])
+def test_native_golden_command_round_trip(fixture, tmp_path):
+    from astrid.sdk.timeline.commands import execute
+    from astrid.sdk.timeline.commit import bundle_from_document, document_from_bundle
+    from tests.editing_conformance.fixture_loader import load_fixture
+
+    golden = load_fixture(Path(__file__).parent / 'fixtures' / fixture)
+    original = bundle_from_document(golden['input'])
+    plan = execute(original, golden['commands'], verified_media=golden.get('verified_media', ()))
+    assert plan.records == golden['records']
+    document = document_from_bundle(plan.bundle)
+    assert document == golden['output']
+    path = tmp_path / 'pure-command-output.json'
+    path.write_text(json.dumps(document, sort_keys=True))
+    assert document_from_bundle(bundle_from_document(json.loads(path.read_text()))) == document
+
+
+@pytest.mark.parametrize('fixture', [
+    'recipe_m1_move.json', 'recipe_m1_occurrence.json', 'recipe_m2_shot_set.json',
+    'recipe_m2_occurrence_delete.json', 'recipe_m2_occurrence_duplicate.json',
+    'recipe_clip_delete.json', 'recipe_m2_scalar_track.json',
+    'recipe_m2_scalar_params_object.json', 'recipe_m2_clip_set_element.json',
+])
+def test_native_bundle_golden(fixture, tmp_path):
+    from astrid.sdk.timeline.commands import execute
+    from tests.editing_conformance.fixture_loader import load_fixture
+
+    source = Path(__file__).parent / 'fixtures' / fixture
+    if fixture == 'recipe_m2_shot_set.json':
+        from tests.editing_conformance.test_recipe_shot_set import FIXTURES
+        source = FIXTURES / fixture
+    golden = load_fixture(source)
+    plan = execute(golden['bundle'], [golden['command']],
+                   verified_media=golden.get('verified_media', ()),
+                   schema_inputs=golden.get('schema_inputs', ()), realm_id='realm')
+    assert plan.bundle == golden['after_bundle']
+    output = tmp_path / 'pure-bundle.json'
+    output.write_text(json.dumps(plan.bundle, sort_keys=True))
+    assert json.loads(output.read_text()) == golden['after_bundle']
+
+
+@pytest.mark.parametrize(('fixture', 'case'), [
+    ('recipe_m2_occurrence_media.json', 'add'),
+    ('recipe_m2_occurrence_media.json', 'swap'),
+    ('recipe_m2_placement_create_unplace.json', 'create'),
+    ('recipe_m2_placement_create_unplace.json', 'unplace'),
+])
+def test_native_nested_golden(fixture, case, tmp_path):
+    from astrid.sdk.timeline.commands import execute
+    from astrid.sdk.timeline.commit import bundle_from_document, document_from_bundle
+    from tests.editing_conformance.fixture_loader import load_fixture
+
+    golden = load_fixture(Path(__file__).parent / 'fixtures' / fixture)[case]
+    plan = execute(bundle_from_document(golden['input']), golden['commands'],
+                   verified_media=golden.get('verified_media', ()))
+    assert plan.records == golden['records']
+    output = document_from_bundle(plan.bundle)
+    assert output == golden['output']
+    path = tmp_path / 'pure-command-output.json'
+    path.write_text(json.dumps(output, sort_keys=True))
+    assert document_from_bundle(bundle_from_document(json.loads(path.read_text()))) == output
