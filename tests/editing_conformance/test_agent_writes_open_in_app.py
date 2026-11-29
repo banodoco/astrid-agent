@@ -994,7 +994,7 @@ def test_native_params_saved_child_loader(tmp_path):
     assert clip['params'] == expected
 
 
-@pytest.mark.parametrize('operation', ['doc.patch', 'shot.set', 'text-binding.set', 'timeline.inverse', 'timeline.restore', 'occurrence.create', 'occurrence.delete', 'occurrence.duplicate',
+@pytest.mark.parametrize('operation', ['doc.patch', 'timeline.duplicate', 'shot.set', 'text-binding.set', 'timeline.inverse', 'timeline.restore', 'occurrence.create', 'occurrence.delete', 'occurrence.duplicate',
                                        'occurrence.fork', 'occurrence.place-shared', 'clip.anchor', 'occurrence.add-media', 'occurrence.swap-media', 'shot.pool', 'placement.create', 'placement.unplace', 'placement.move', 'clip.move', 'clip.trim', 'clip.split', 'clip.set', 'clip.set-params',
                                        'clip.add', 'clip.add-media', 'clip.swap-media', 'clip.duplicate-media', 'clip.delete', 'track.create', 'track.set'])
 def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
@@ -1030,7 +1030,28 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     verified = ()
     inverse_records = ()
     closures = None
-    if operation == 'timeline.restore':
+    resolver = None
+    if operation == 'timeline.duplicate':
+        from astrid.sdk.timeline.commit import bundle_from_document, document_from_bundle
+        from tests.editing_conformance.test_pristine_initialize import empty_document
+        source_doc = document_from_bundle(original)
+        source_bundle = bundle_from_document(source_doc)
+        parent_image = source_doc['parent_revision']
+        target_doc = empty_document()
+        target_doc.update(project_id='p', timeline_id='fixture-destination')
+        original = bundle_from_document(target_doc)
+        source_ref = {'project_id': 'p', 'timeline_id': source_doc['timeline_id'],
+                      'revision_id': parent_image['revision_id'], 'content_digest': parent_image['content_digest'],
+                      'publication_id': 'fixture-publication'}
+        command = {'schema_version': 1, 'op': 'timeline.duplicate', 'version': '1', 'select': 'parent',
+                   'args': {'source_ref': source_ref,
+                            'shots': {s['shot_id']: 'copy-' + s['shot_id'] for s in source_doc['shot_revisions']},
+                            'occurrences': {o['occurrence_id']: 'copy-' + o['occurrence_id']
+                                            for o in parent_image['payload']['occurrences']}}}
+        def resolver(ctx):
+            ctx.source_copy = source_bundle
+            return []
+    elif operation == 'timeline.restore':
         from astrid.sdk.timeline.commit import bundle_from_document, document_from_bundle
         historical = bundle_from_document(document_from_bundle(original))
         pin = historical['base_parent']
@@ -1166,7 +1187,7 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         command = capture_track_create(original, 'parent', {'id': 'extra', 'kind': 'visual'})
     else:
         command = capture_track_set(original, 'parent/track:picture', values={'label': 'Qualified'})
-    plan = execute(original, [command], verified_media=verified, inverse_records=inverse_records, closures=closures)
+    plan = execute(original, [command], verified_media=verified, inverse_records=inverse_records, closures=closures, resolve_inputs=resolver)
     (tmp_path / 'native-command-output.json').write_text(json.dumps(plan.bundle, sort_keys=True))
     authored = copy.deepcopy(plan.bundle['parent']['config'])
     edited = Checkout(plan.bundle, path=tmp_path / 'native-draft.json')
