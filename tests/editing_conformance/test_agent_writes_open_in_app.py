@@ -1286,3 +1286,28 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         {k: c[k] for k in fields if k in c} for c in authored['clips']]
     assert [(t['id'], t.get('label')) for t in loaded['tracks']] == [
         (t['id'], t.get('label')) for t in authored['tracks']]
+
+
+def test_refresh_use_document_saved_app_loader(tmp_path, monkeypatch):
+    from tests.editing_conformance.app_open.fixture_recipe import build
+
+    checkout = build(tmp_path)
+    checkout.save(quiet=True)
+    source = words.default_source_order()[0]
+    media = checkout.bundle['parent']['registry']['assets']['audio']['media_id']
+    stored = fixture_stored(media, source)
+    monkeypatch.setattr(Checkout, 'open', classmethod(lambda cls, project, ref, client: checkout))
+    monkeypatch.setattr(cli_working, 'working_copy', lambda parsed, create: (checkout, True))
+    monkeypatch.setattr(words, 'load_timeline_transcripts', lambda *args, **kwargs: {media: {source: stored}})
+    args = Namespace(client=object(), project='p', ref='cut', shot=None, run_missing=False,
+                     placement=None, dry_run=False, draft=None, use_source=None, use_document=stored['document_id'])
+    assert cli_working._cmd_transcripts_refresh(args) == 0
+    parent = Checkout.load(checkout.path).bundle['parent']
+    associations = parent['config']['bundle']['transcriptReferences']['associations']
+    assert any(row['documentId'] == stored['document_id'] and row['assetId'] == 'audio' for row in associations)
+    seed = tmp_path / 'provider.json'
+    seed.write_text(json.dumps({'config': parent['config'], 'registry': parent['registry'],
+                                'bundle': parent['config']['bundle']}))
+    result = open_bundle(seed)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)['clipOrder']['sound'] == ['audio']
