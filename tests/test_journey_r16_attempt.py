@@ -51,7 +51,12 @@ def setup_attempt(tmp_path, monkeypatch, fail=None):
         return {'revision': 'r1'}
     monkeypatch.setattr(attempt.live, 'fixture_release15', fixture)
     monkeypatch.setattr(attempt.gates, 'fixture', lambda x: [])
-    monkeypatch.setattr(attempt, 'capture_projection', lambda **kwargs: {})
+    def projection(**kwargs):
+        kwargs['evidence'].mkdir(parents=True, exist_ok=True)
+        return {'snapshot': {'projection': {'state': kwargs['position']}}}
+    monkeypatch.setattr(attempt, 'capture_projection', projection)
+    monkeypatch.setattr(attempt, 'move_video', lambda *args, **kwargs: {'head_revision_id': 'r2', 'head_content_digest': 'd2'})
+    monkeypatch.setattr(attempt, 'expected_move', lambda *args, **kwargs: {'state': 2})
     monkeypatch.setattr(attempt.journey, 'installation', lambda *args: (None, None, {'python': 'python'}))
     monkeypatch.setattr(attempt.hosted, 'run_hosted_update', lambda **kwargs: {'request': {'status': 202}})
     monkeypatch.setattr(attempt.journey, 'wait_ready', lambda *args: None)
@@ -68,7 +73,8 @@ def test_partial_attempt_runs_update_and_fails_closed(tmp_path, monkeypatch):
     assert [report['stages'][s] for s in ('admission', 'fixture', 'update')] == ['pass'] * 3
     assert report['post_update_identity'] == 'pass'
     assert report['stages']['before_projection'] == 'pass'
-    assert all(report['stages'][s] == 'not-run' for s in STAGES if s not in ('admission', 'fixture', 'before_projection', 'update'))
+    assert report['stages']['candidate_save'] == report['stages']['candidate_projection'] == 'pass'
+    assert all(report['stages'][s] == 'not-run' for s in STAGES if s not in ('admission', 'fixture', 'before_projection', 'update', 'candidate_save', 'candidate_projection'))
     assert report['cleanup'] == 'pass'
     assert json.loads((args['evidence'] / 'report.json').read_text()) == report
     assert (args['evidence'] / 'update.json').exists()
@@ -110,6 +116,17 @@ def test_projection_failure_names_stage_and_prevents_update(tmp_path, monkeypatc
     assert report['stages']['before_projection'] == 'failed'
     assert report['failure'].startswith('before_projection:')
     assert report['stages']['update'] == 'not-run'
+
+
+def test_candidate_projection_mismatch_fails_closed(tmp_path, monkeypatch):
+    args = setup_attempt(tmp_path, monkeypatch)
+    monkeypatch.setattr(attempt, 'expected_move', lambda *args, **kwargs: {'state': 'different'})
+    report = attempt.collect(**args)
+    assert report['stages']['candidate_save'] == 'pass'
+    assert report['stages']['candidate_projection'] == 'failed'
+    assert report['failure'].startswith('candidate_projection:')
+    assert report['stages']['baseline'] == 'not-run'
+    assert json.loads((args['evidence'] / 'candidate_projection/comparison.json').read_text())['differences']
 
 
 def test_changed_installed_manifest_fails_after_update(tmp_path, monkeypatch):

@@ -18,7 +18,8 @@ from .journey_r16_staged import _write
 from .journey_ur_stack import observe
 from . import journey_live_workspace as workspace
 from .journey_r16_seed import export_provider_seed
-from .journey_r16_projection import project
+from .journey_r16_projection import project, expected_move, differences
+from .journey_r16_fixture import move_video
 from .journey_r16_start import R15
 
 
@@ -100,8 +101,8 @@ def collect(*, candidate, app, r15_app, agent, run_root, evidence):
                 _write(evidence / 'report.json', report)
                 stage = 'before_projection'
                 _write(evidence / 'pre-update-identity.json', observe(root, data))
-                capture_projection(data=data, fixture=fixture, app=r15_app, identity=R15,
-                                   snapshot='before-update', position=1, evidence=evidence / stage)
+                before = capture_projection(data=data, fixture=fixture, app=r15_app, identity=R15,
+                                            snapshot='before-update', position=1, evidence=evidence / stage)
                 report['stages'][stage] = 'pass'
                 _write(evidence / 'report.json', report)
                 stage = 'update'
@@ -127,7 +128,25 @@ def collect(*, candidate, app, r15_app, agent, run_root, evidence):
                     raise ValueError('installed and healthy candidate identity does not match candidate')
                 _write(evidence / 'post_update_identity.json', observation)
                 report[stage] = 'pass'
-                report['failure'] = 'candidate_save and remaining stages: not run'
+                _write(evidence / 'report.json', report)
+                stage = 'candidate_save'
+                _, _, version = journey.installation(root, data)
+                (evidence / stage).mkdir(parents=True, exist_ok=True)
+                saved = move_video(version, data, evidence / stage, fixture, start_seconds=2, key='r16-candidate-move')
+                candidate_fixture = {**fixture, 'revision': saved['head_revision_id'], 'digest': saved['head_content_digest']}
+                _write(evidence / 'candidate_save.json', candidate_fixture)
+                report['stages'][stage] = 'pass'
+                _write(evidence / 'report.json', report)
+                stage = 'candidate_projection'
+                projected = capture_projection(data=data, fixture=candidate_fixture, app=app, identity=candidate,
+                                               snapshot='after-rollback', position=2, evidence=evidence / stage)
+                expected = expected_move(before['snapshot']['projection'], clip_id='video', old_start=1, new_start=2)
+                changes = differences(expected, projected['snapshot']['projection'])
+                _write(evidence / stage / 'comparison.json', {'differences': changes})
+                if changes:
+                    raise ValueError(f'candidate projection differs from expected edit: {changes}')
+                report['stages'][stage] = 'pass'
+                report['failure'] = 'baseline and remaining stages: not run'
             finally:
                 try:
                     if (root / 'current').is_file():
