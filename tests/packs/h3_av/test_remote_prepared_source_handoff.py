@@ -44,17 +44,11 @@ def _controller_plan(
     source = tmp_path / "original.mp4"
     _source(source)
     document = {
-        "version": 1,
-        "operation": "edit",
-        "source": {"asset": "source", "range": [0.5, 2.0], "fit": "fit"},
-        "output": {"duration": 1.5},
-        "content": {"prompt": "Keep the selected source interval."},
-        "changes": {
-            "video": [{"during": [0, 1.5], "area": {"full_frame": True}, "action": "generate"}],
-            "audio": [],
-        },
-        "references": [],
-        "overrides": {"seed": 7, "steps": 8},
+        "version": 2, "duration": 1.5, "prompt": "Keep the selected source interval.",
+        "media": [{"id": "source", "asset": "source", "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0.5, 2.0],
+                   "edit": [{"stream": "video", "during": [0, 1.5], "mask": {"full_frame": True}}]}],
+        "settings": {"seed": 7, "steps": 8},
     }
     request = normalize_request(document)
     request_path = tmp_path / "request.json"
@@ -138,8 +132,8 @@ def test_h3_remote_handoff_archives_only_prepared_source_and_keeps_lineage(
     assert handoff["descriptor"] == publication["descriptor"]
     assert publication["events"] == ["publish", "reopen", "compile"]
     assert handoff["lineage"]["source_sha256"] == hashlib.sha256(original_bytes).hexdigest()
-    assert handoff["lineage"]["source_range"] == ["0.5", "2.0"]
-    assert handoff["lineage"]["fit"] == "fit"
+    assert handoff["lineage"]["source_range"] == ["1/2", "2"]
+    assert handoff["lineage"]["fit"] == "fill"
     assert handoff["lineage"]["request_digest"] == normalize_request(original_request).digest
 
     graph_lineage = source_asset_lineage(publication["build_plan"])
@@ -150,15 +144,15 @@ def test_h3_remote_handoff_archives_only_prepared_source_and_keeps_lineage(
         "kind": "h3_source_conform",
         "sha256": "sha256:" + handoff["descriptor"]["sha256"],
         "source_sha256": "sha256:" + hashlib.sha256(original_bytes).hexdigest(),
-        "source_range_seconds": ["0.5", "2.0"],
-        "fit": "fit",
+        "source_range_seconds": ["1/2", "2"],
+        "fit": "fill",
     }
 
     archived_handoff = json.loads(
         Path(handoff["inputs"]["asset_map"]["__astrid_h3_prepared__"]).read_text(encoding="utf-8"))
     assert archived_handoff["request_digest"] == handoff["lineage"]["request_digest"]
-    assert archived_handoff["conform"]["source"]["range_seconds"] == ["0.5", "2.0"]
-    assert archived_handoff["conform"]["output"]["fit"] == "fit"
+    assert archived_handoff["conform"]["source"]["range_seconds"] == ["1/2", "2"]
+    assert archived_handoff["conform"]["output"]["fit"] == "fill"
     assert json.loads(Path(handoff["inputs"]["request"]).read_text(encoding="utf-8")) == original_request
 
     archive_path = tmp_path / "entry-inputs.zip"

@@ -1,4 +1,6 @@
-"""CPU-only Phase B view. Public documents still use the v1/v2 normalizers.
+"""CPU intent view, including the fenced ordered-v1 planner dependencies.
+
+Lead #7253564917 retains ordered v1 until Plan 107 supplies v2 ordering.
 
 The typed input below is an adapter to that validation path, not another JSON
 request grammar. It describes intent and ordered dependencies, never GPU proof.
@@ -644,7 +646,7 @@ def _from_v2(request: H3Request) -> H3Spec:
             ):
                 _fail(
                     "unsupported_op",
-                    "Dialogue and channel conditioning are outside SPEC-MIN",
+                    "Dialogue and audio edits for individual channels are unavailable",
                     "media.edit",
                     "Use video edits or whole-stream preservation",
                 )
@@ -731,7 +733,7 @@ def canonical_spec(
                                   else {"during", "action"}):
                     _fail(
                         "unsupported_op",
-                        "Advanced legacy changes are outside SPEC-MIN",
+                        "These v1 edit fields are unavailable; rewrite the request as request v2",
                         "changes",
                         "Use static video permissions or whole-stream preservation",
                     )

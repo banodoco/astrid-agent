@@ -114,19 +114,18 @@ def _assert_g21(error: BaseException, code: str | None = None) -> None:
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case["name"])
-def test_v1_v2_and_typed_spec_have_equal_semantics_without_changing_identity(case: dict) -> None:
-    requests = [normalize_request(case[f"v{version}"]) for version in (1, 2)]
+def test_v2_and_typed_spec_have_equal_semantics_without_changing_identity(case: dict) -> None:
+    requests = [normalize_request(case["v2"])]
     snapshots = [copy.deepcopy(request.value) for request in requests]
     semantics = [request.canonical for request in requests]
     expected = normalize_spec(_typed_case(case["name"]))
 
-    assert semantics == [expected, expected]
+    assert semantics == [expected]
     assert all(spec.sampling_passes() == expected.sampling_passes() for spec in semantics)
     assert normalize_spec(expected) == expected
     assert [request.value for request in requests] == snapshots
-    assert tuple(request.digest for request in requests) == LEGACY_DIGESTS[case["name"]]
-    assert requests[0].digest != requests[1].digest
-    assert [request.value["version"] for request in requests] == [1, 2]
+    assert requests[0].digest == LEGACY_DIGESTS[case["name"]][1]
+    assert requests[0].value["version"] == 2
     assert expected.refs == (Reference("ref-1", "look.png"),)
     if case["name"] == "source_free_generate":
         assert expected.source is None
@@ -149,27 +148,27 @@ def test_versioned_schema_bytes_and_legacy_fixture_validation(version: int) -> N
         jsonschema.validate(case[f"v{version}"], schema)
 
 
-def test_canonical_view_preserves_v1_prompt_bytes_and_legacy_digest() -> None:
-    raw = copy.deepcopy(CASES[0]["v1"])
-    raw["content"]["prompt"] = " \tA café scene.  \n"
+def test_canonical_view_normalizes_v2_prompt_and_preserves_digest() -> None:
+    raw = copy.deepcopy(CASES[0]["v2"])
+    raw["prompt"] = " \tA café scene.  \n"
     request = normalize_request(raw)
     digest = request.digest
-    assert request.canonical.prompt == raw["content"]["prompt"]
+    assert request.canonical.prompt == "A café scene."
     assert request.digest == digest
-    assert request.digest != normalize_request(CASES[0]["v1"]).digest
+    assert request.digest != normalize_request(CASES[0]["v2"]).digest
 
 
-def test_legacy_edit_uses_native_model_and_keeps_sampling_defaults_and_explicit_settings() -> None:
-    raw = copy.deepcopy(CASES[1]["v1"])
-    raw["overrides"] = {}
+def test_v2_edit_uses_native_model_and_keeps_sampling_defaults_and_explicit_settings() -> None:
+    raw = copy.deepcopy(CASES[1]["v2"])
+    raw["settings"] = {}
     legacy = normalize_request(raw).canonical
     native = normalize_request(CASES[1]["v2"]).canonical
     assert legacy.settings["model"] == native.settings["model"]
     assert legacy.settings["model"] == "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
     assert legacy.settings["steps"] == 8
-    assert legacy.settings["seed"] == 0
-    assert legacy != native
-    raw["overrides"] = {"model": native.settings["model"], "steps": 12, "seed": 42}
+    assert legacy.settings["seed"] == 123456789
+    assert legacy == native
+    raw["settings"] = {"model": native.settings["model"], "steps": 12, "seed": 42}
     customized = normalize_request(raw).canonical
     assert customized.settings["model"] == native.settings["model"]
     assert customized.settings["steps"] == 12
@@ -221,10 +220,9 @@ def test_legacy_v2_dangling_guides_have_the_g21_error_fields() -> None:
     assert "dangling" in str(error.value)
 
 
-@pytest.mark.parametrize("version", (1, 2))
-def test_legacy_import_rejects_overlapping_edit_and_preservation(version: int) -> None:
-    raw = copy.deepcopy(CASES[1][f"v{version}"])
-    edits = raw["changes"]["video"] if version == 1 else raw["media"][0]["edit"]
+def test_v2_import_rejects_overlapping_edit_and_preservation() -> None:
+    raw = copy.deepcopy(CASES[1]["v2"])
+    edits = raw["media"][0]["edit"]
     preserve = copy.deepcopy(edits[0])
     preserve["action"] = "preserve"
     preserve.pop("guides", None)
@@ -234,15 +232,14 @@ def test_legacy_import_rejects_overlapping_edit_and_preservation(version: int) -
     _assert_g21(error.value, "conflicting_permissions")
 
 
-def test_mask_file_v1_v2_and_typed_spec_are_equivalent() -> None:
-    v1, v2 = (copy.deepcopy(CASES[1][f"v{version}"]) for version in (1, 2))
-    v1["changes"]["video"][0]["area"] = {"mask_asset": "area.png"}
+def test_mask_file_v2_and_typed_spec_are_equivalent() -> None:
+    v2 = copy.deepcopy(CASES[1]["v2"])
     v2["media"][0]["edit"][0]["mask"] = {"asset": "area.png"}
     typed = replace(
         _typed_case(CASES[1]["name"]), regions=(Region("subject", mask_asset="area.png"),)
     )
     assert (
-        normalize_request(v1).canonical == normalize_request(v2).canonical == normalize_spec(typed)
+        normalize_request(v2).canonical == normalize_spec(typed)
     )
 
 

@@ -22,7 +22,6 @@ from astrid.packs.h3_av.shared.compose import (
 from astrid.packs.h3_av.shared.generation import generation_timing
 from astrid.packs.h3_av.shared.prepare import prepare_request
 from astrid.packs.h3_av.shared.request import normalize_request
-from astrid.packs.h3_av.shared.request_v2 import branch_for
 from astrid.packs.h3_av.shared.verify import VerificationError, verify_candidate
 
 PACK = Path(__file__).resolve().parents[3] / "astrid/packs/h3_av"
@@ -63,7 +62,8 @@ def test_native_v2_schema_profile_and_supported_branch_bindings(tmp_path: Path) 
     schema = json.loads((PACK / "schemas/request.v2.json").read_text(encoding="utf-8"))
     profile = yaml.safe_load((PACK / "profiles/native-v2.yaml").read_text(encoding="utf-8"))
     assert schema["properties"]["version"] == {"const": 2}
-    assert profile["branches"] == ["source_free", "audio_only", "extension_context", "source_backed_v2v"]
+    assert profile["fps"] == 24
+    assert profile["sample_rate"] == 48000
     paths = {}
     for name in ("look.png", "voice.wav", "source.mp4"):
         path = tmp_path / name
@@ -72,11 +72,14 @@ def test_native_v2_schema_profile_and_supported_branch_bindings(tmp_path: Path) 
         else:
             path.write_bytes(name.encode("utf-8"))
         paths[name] = str(path)
-    for branch in profile["branches"]:
+    for branch in ("source_free", "audio_only", "extension_context", "source_backed_v2v"):
         raw = _case(branch)
         jsonschema.validate(raw, schema)
         request = normalize_request(raw)
-        assert branch_for(request) == branch
+        assert request.value["continuation"] is (branch == "extension_context")
+        assert [(item["role"], item["modality"]) for item in request.value["media"]] == [
+            (item["role"], item["modality"]) for item in raw["media"]
+        ]
         prepared = prepare_request(request, asset_map=paths)
         assert set(prepared["mask_schedule"]["video"]) >= {
             "generated_intervals", "protected_intervals"
@@ -85,12 +88,12 @@ def test_native_v2_schema_profile_and_supported_branch_bindings(tmp_path: Path) 
             "generated_intervals", "protected_intervals"
         }
         if branch == "audio_only":
-            with pytest.raises(CompilationError, match="VHS_LoadVideoFFmpeg.*no timeline-audio input"):
+            with pytest.raises(CompilationError, match=r"media timeline audio requires a paired video input; supply a video timeline or remove the audio placement\."):
                 compile_preparation(prepared, out_dir=tmp_path / branch)
             continue
         compiled = compile_preparation(prepared, out_dir=tmp_path / branch)
         assert compiled["profile"] == "h3_av.native.v2"
-        assert compiled["branch"] == branch
+        assert compiled["request_digest"] == prepared["request_digest"]
         assert compiled["capabilities"]["output_contract"] == "muxed_av_full_timeline"
         workflow_path = Path(compiled["workflow"]["workflow.py"]["path"])
         workflow = load_workflow_any(str(workflow_path))
@@ -153,8 +156,8 @@ def test_source_backed_v2_requires_native_fps_and_exact_frames(
         lambda _path: {"duration": 1.0, "sample_rate": 48_000},
     )
     preparation = {
-        "request": {"version": 2},
-        "mask_schedule": {"branch": "source_backed_v2v", "duration": 1.0},
+        "request": {"version": 2, "media": [{"asset": "source", "role": "timeline", "modality": "video"}]},
+        "mask_schedule": {"duration": 1.0},
     }
 
     with pytest.raises(CompositionError, match=message):
@@ -175,8 +178,8 @@ def test_source_backed_v2_accepts_exact_native_video_coverage(
         lambda _path: {"duration": 1.0, "sample_rate": 48_000},
     )
     preparation = {
-        "request": {"version": 2},
-        "mask_schedule": {"branch": "source_backed_v2v", "duration": 1.0},
+        "request": {"version": 2, "media": [{"asset": "source", "role": "timeline", "modality": "video"}]},
+        "mask_schedule": {"duration": 1.0},
     }
 
     coverage = _validate_candidate_coverage(
@@ -214,22 +217,11 @@ def test_regional_video_mask_restores_and_verifies_pixels_outside_edit_area(
             mask_image.putpixel((x, y), 255)
     mask_image.save(mask)
     request = normalize_request({
-        "version": 1,
-        "operation": "edit",
-        "source": {"asset": "source.mkv", "range": [0, 1]},
-        "output": {"duration": 1},
-        "content": {"prompt": "Edit only the white half of the mask."},
-        "changes": {
-            "video": [{
-                "during": [0, 0.5],
-                "area": {"rectangle": [0, 0, 512, 576]},
-                "mask_asset": "mask.png",
-                "action": "generate",
-            }],
-            "audio": [],
-        },
-        "references": [],
-        "overrides": {},
+        "version": 2, "prompt": "Edit only the white half of the mask.", "duration": 1,
+        "media": [{"asset": "source.mkv", "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0, 1],
+                   "edit": [{"stream": "video", "during": [0, 0.5],
+                             "mask": {"asset": "mask.png"}}]}],
     })
     preparation = prepare_request(
         request,
@@ -273,8 +265,9 @@ def test_regional_video_mask_restores_and_verifies_pixels_outside_edit_area(
         "sha256": hashlib.sha256(tampered.read_bytes()).hexdigest(),
         "size": tampered.stat().st_size,
     })
-    with pytest.raises(VerificationError, match="outside the declared regional video mask"):
+    with pytest.raises(VerificationError) as tamper_error:
         verify_candidate(preparation=preparation, composition=composition, source=source)
+    assert str(tamper_error.value) == "occurrence-1: published RGB differs from its prepared occurrence at frame 0"
 
 
 @pytest.mark.ffmpeg
@@ -362,7 +355,7 @@ def test_canonical_v2_source_free_reaches_real_compose_and_verify_boundary(
     assert schedule["video"]["protected_intervals"] == []
     assert schedule["audio"]["protected_intervals"] == []
     compilation = compile_preparation(preparation, out_dir=tmp_path / "compiled")
-    assert compilation["branch"] == "source_free"
+    assert compilation["capabilities"]["references"] == 1
 
     generated = tmp_path / "generated.mkv"
     timing = generation_timing(1)
@@ -532,7 +525,7 @@ def test_v2_audio_only_fails_before_graph_composition_on_actual_video_port(
     assert loader["inputs"]["video"] == "source.mp4"
     with pytest.raises(
         CompilationError,
-        match="source_video port is video-semantic.*VHS_LoadVideoFFmpeg.*no timeline-audio input",
+        match=r"media timeline audio requires a paired video input; supply a video timeline or remove the audio placement\.",
     ):
         compile_preparation(preparation, out_dir=tmp_path / "compiled")
 
@@ -549,8 +542,16 @@ def test_parent_v1_source_free_generation_and_reference_capacity_are_retained() 
             "references": [{"asset": f"ref-{index}.png", "purpose": "appearance"} for index in range(count)],
             "overrides": {},
         }
-        normalized = normalize_request(request)
-        assert normalized.value["version"] == 1
+        from astrid.packs.h3_av.shared.request import H3RequestError
+        with pytest.raises(H3RequestError) as caught:
+            normalize_request(request)
+        assert str(caught.value) == "Request version 1 is no longer supported; rewrite it as request v2."
+        normalized = normalize_request({
+            "version": 2, "prompt": "Generation.", "duration": 5,
+            "media": [{"asset": f"ref-{index}.png", "role": "reference", "modality": "image"}
+                      for index in range(count)],
+        })
+        assert len(normalized.value["media"]) == count
         assert _authoritative_source_asset_id(normalized) is None
 
 
@@ -586,7 +587,7 @@ def test_native_v2_source_free_reference_capacity_uses_declared_ports(tmp_path: 
 
 
 def test_v1_edit_continue_and_separate_av_semantics_remain_in_the_parent_contract() -> None:
-    edit = normalize_request({
+    edit_document = {
         "version": 1,
         "operation": "edit",
         "source": {"asset": "source.mp4", "range": [0, 4]},
@@ -595,8 +596,8 @@ def test_v1_edit_continue_and_separate_av_semantics_remain_in_the_parent_contrac
         "changes": {"video": [{"during": [1, 2], "area": {"full_frame": True}, "action": "generate"}], "audio": [{"during": [1, 2], "action": "generate"}]},
         "references": [],
         "overrides": {},
-    })
-    continuation = normalize_request({
+    }
+    continuation_document = {
         "version": 1,
         "operation": "continue",
         "source": {"asset": "source.mp4", "range": [0, 4]},
@@ -605,9 +606,27 @@ def test_v1_edit_continue_and_separate_av_semantics_remain_in_the_parent_contrac
         "changes": {"video": [{"during": [4, 8], "area": {"full_frame": True}, "action": "generate"}], "audio": [{"during": [4, 8], "action": "generate"}]},
         "references": [],
         "overrides": {},
+    }
+    from astrid.packs.h3_av.shared.request import H3RequestError
+    for document in (edit_document, continuation_document):
+        with pytest.raises(H3RequestError) as caught:
+            normalize_request(document)
+        assert str(caught.value) == "Request version 1 is no longer supported; rewrite it as request v2."
+    edit = normalize_request({
+        "version": 2, "prompt": "Edit the source.", "duration": 4,
+        "media": [{"asset": "source.mp4", "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0, 4], "edit": [
+                       {"stream": "video", "during": [1, 2], "mask": {"full_frame": True}},
+                       {"stream": "audio", "during": [1, 2]},
+                   ]}],
     })
-    assert edit.value["operation"] == "edit"
-    assert continuation.value["operation"] == "continue"
+    continuation = normalize_request({
+        "version": 2, "prompt": "Continue the source.", "duration": 8, "continuation": True,
+        "media": [{"asset": "source.mp4", "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0, 4]}],
+    })
+    assert [(grant["stream"], grant["during"]) for grant in edit.value["media"][0]["edit"]] == [("video", [1, 2]), ("audio", [1, 2])]
+    assert continuation.value["continuation"] is True
     assert _authoritative_source_asset_id(edit) == "source.mp4"
     assert _authoritative_source_asset_id(continuation) == "source.mp4"
 
@@ -680,8 +699,8 @@ def test_candidate_coverage_helper_accepts_synthetic_preparation_without_media(
         "duration": 1.0, "sample_rate": 48_000,
     })
     coverage = _validate_candidate_coverage(
-        preparation={"request": {"version": 2},
-                     "mask_schedule": {"branch": "source_backed_v2v", "duration": 1.0}},
+        preparation={"request": {"version": 2, "media": [{"asset": "source", "role": "timeline", "modality": "video"}]},
+                     "mask_schedule": {"duration": 1.0}},
         candidate=tmp_path / "synthetic.mkv",
     )
     assert coverage["status"] == "covered"

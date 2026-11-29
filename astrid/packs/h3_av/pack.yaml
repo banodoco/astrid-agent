@@ -45,8 +45,8 @@ agent:
   normal_entrypoints:
   - generate video --entry h3
   required_context:
-  - schemas/request.v1.json
-  - profiles/native-v1.yaml
+  - schemas/request.v2.json
+  - profiles/native-v2.yaml
 documentation:
   kind: skill
   path: docs/SKILL.md

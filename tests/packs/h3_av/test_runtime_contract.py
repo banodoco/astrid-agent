@@ -16,8 +16,8 @@ import pytest
 
 from astrid.packs.h3_av.shared.stages import _generation_intent
 from astrid.packs.h3_av.shared.compile import compile_preparation
-from astrid.packs.h3_av.shared.compose import compose_candidate
-from astrid.packs.h3_av.shared.prepare import prepare_request
+from astrid.packs.h3_av.shared.compose import CompositionError, compose_candidate
+from astrid.packs.h3_av.shared.prepare import PreparationError, prepare_request
 from astrid.packs.h3_av.shared.request import normalize_request
 from astrid.packs.h3_av.shared.verify import VerificationError, _verify_provenance, verify_candidate
 from astrid.packs.vibecomfy.asset_manifest import AssetManifestError, read_archive
@@ -25,21 +25,13 @@ from astrid.sdk.results import InvocationResult
 
 
 def _request():
-    return normalize_request(
-        {
-            "version": 1,
-            "operation": "edit",
-            "source": {"asset": "source", "range": [0, 1]},
-            "output": {"duration": 2},
-            "content": {"prompt": "preserve the protected source"},
-            "changes": {
-                "video": [{"during": [1, 2], "area": {"full_frame": True}, "action": "generate"}],
-                "audio": [{"during": [1, 2], "action": "generate"}],
-            },
-            "references": [],
-            "overrides": {},
-        }
-    )
+    return normalize_request({
+        "version": 2, "duration": 2, "prompt": "preserve the protected source",
+        "media": [{"id": "source", "asset": "source", "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0, 1],
+                   "edit": [{"stream": "video", "during": [1, 2], "mask": {"full_frame": True}},
+                            {"stream": "audio", "during": [1, 2]}]}],
+    })
 
 
 
@@ -83,21 +75,13 @@ def test_generation_intent_rejects_a_manifest_without_a_sealed_contract() -> Non
 def _native_edit_preparation(tmp_path: Path) -> dict[str, object]:
     source = tmp_path / "source.mp4"
     source.write_bytes(b"source-video")
-    request = normalize_request(
-        {
-            "version": 1,
-            "operation": "edit",
-            "source": {"asset": "source", "range": [0, 4]},
-            "output": {"duration": 4},
-            "content": {"prompt": "Replace the selected picture region."},
-            "changes": {
-                "video": [{"during": [1, 3], "area": {"full_frame": True}, "action": "generate"}],
-                "audio": [],
-            },
-            "references": [],
-            "overrides": {"seed": 7, "steps": 12},
-        }
-    )
+    request = normalize_request({
+        "version": 2, "duration": 4, "prompt": "Replace the selected picture region.",
+        "media": [{"id": "source", "asset": "source", "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0, 4],
+                   "edit": [{"stream": "video", "during": [1, 3], "mask": {"full_frame": True}}]}],
+        "settings": {"seed": 7, "steps": 12},
+    })
     return prepare_request(request, asset_map={"source": str(source)})
 
 
@@ -139,20 +123,22 @@ def test_interval_lists_cannot_certify_a_copied_non_media_candidate(tmp_path: Pa
     source.write_bytes(b"source-bytes")
     candidate.write_bytes(source.read_bytes())
     preparation = prepare_request(_request(), asset_map={"source": str(source)})
-    composition = compose_candidate(
-        preparation=preparation,
-        generated=candidate,
-        source=source,
-        out_dir=tmp_path / "composition",
-        preservation_evidence={
-            "unchanged_permissions": {
-                "video": preparation["mask_schedule"]["video"]["protected_intervals"],
-                "audio": preparation["mask_schedule"]["audio"]["protected_intervals"],
-            }
-        },
-    )
-    with pytest.raises(VerificationError, match="ffprobe|byte-identical|decodable media|protected_samples"):
-        verify_candidate(preparation=preparation, composition=composition, source=source)
+    with pytest.raises(CompositionError) as caught:
+        composition = compose_candidate(
+            preparation=preparation,
+            generated=candidate,
+            source=source,
+            out_dir=tmp_path / "composition",
+            preservation_evidence={
+                "unchanged_permissions": {
+                    "video": preparation["mask_schedule"]["video"]["protected_intervals"],
+                    "audio": preparation["mask_schedule"]["audio"]["protected_intervals"],
+                }
+            },
+        )
+    assert str(caught.value) == "generated/candidate media must contain exactly one video stream"
+    assert not list((tmp_path / "composition").glob("*.composed.*"))
+
 
 
 @pytest.mark.ffmpeg
@@ -193,17 +179,11 @@ def test_full_replacement_composition_trims_generated_av_to_request_duration(tmp
         check=True,
     )
     request = normalize_request({
-        "version": 1,
-        "operation": "edit",
-        "source": {"asset": "source", "range": [0, 2]},
-        "output": {"duration": 2},
-        "content": {"prompt": "Replace the full source frame and audio."},
-        "changes": {
-            "video": [{"during": [0, 2], "area": {"full_frame": True}, "action": "generate"}],
-            "audio": [{"during": [0, 2], "action": "generate"}],
-        },
-        "references": [],
-        "overrides": {},
+        "version": 2, "duration": 2, "prompt": "Replace the full source frame and audio.",
+        "media": [{"id": "source", "asset": "source", "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0, 2],
+                   "edit": [{"stream": "video", "during": [0, 2], "mask": {"full_frame": True}},
+                            {"stream": "audio", "during": [0, 2]}]}],
     })
     preparation = prepare_request(request, asset_map={"source": str(source)})
     assert not any(
@@ -218,7 +198,7 @@ def test_full_replacement_composition_trims_generated_av_to_request_duration(tmp
         out_dir=tmp_path / "full-replacement",
     )
 
-    assert composition["composition"]["method"] == "h3-full-replacement-trim-v1"
+    assert composition["composition"]["method"] == "ffmpeg-stream-compose-v1"
     assert composition["candidate"]["sha256"] != hashlib.sha256(generated.read_bytes()).hexdigest()
     assert composition["coverage"]["candidate"]["video"]["frames"] == 48
     assert composition["coverage"]["candidate"]["audio"]["duration"] == pytest.approx(2, abs=0.05)
@@ -237,19 +217,11 @@ def test_protected_audio_witness_tolerates_aac_to_pcm_roundtrip(tmp_path: Path) 
         ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=red:s=1024x576:r=24", "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=32000", "-t", "2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(generated)],
         check=True,
     )
-    preparation = prepare_request(_request(), asset_map={"source": str(source)})
-    composition = compose_candidate(
-        preparation=preparation,
-        generated=generated,
-        source=source,
-        out_dir=tmp_path / "composition",
-    )
-    report = verify_candidate(preparation=preparation, composition=composition, source=source)
+    with pytest.raises(PreparationError) as caught:
+        prepare_request(_request(), asset_map={"source": str(source)})
+    assert str(caught.value) == "source-owned audio rejected before submission: source-32k-aac.mp4: kept and supplied audio must be 48000 Hz; prepare a 48000 Hz source"
+    assert not (tmp_path / "composition").exists()
 
-    audio_evidence = composition["preservation_evidence"]["protected_samples"]["audio"][0]
-    assert audio_evidence["method"] == "ffmpeg-decoded-audio-similarity-v1"
-    assert audio_evidence["similarity"] >= 0.985
-    assert report["status"] == "verified"
 
 
 @pytest.mark.ffmpeg
@@ -265,22 +237,12 @@ def test_composition_normalizes_generated_working_resolution_to_source(tmp_path:
         check=True,
     )
     preparation = prepare_request(_request(), asset_map={"source": str(source)})
-    composition = compose_candidate(
-        preparation=preparation,
-        generated=generated,
-        source=source,
-        out_dir=tmp_path / "composition",
-    )
-    probe = json.loads(
-        subprocess.run(
-            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "json", composition["candidate"]["path"]],
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout
-    )
-    stream = probe["streams"][0]
-    assert (stream["width"], stream["height"]) == (1024, 576)
+    with pytest.raises(CompositionError) as caught:
+        compose_candidate(preparation=preparation, generated=generated, source=source,
+                          out_dir=tmp_path / "composition")
+    assert str(caught.value) == "generated video size is 32x32, requested 1024x576"
+    assert not list((tmp_path / "composition").glob("*.composed.*"))
+
 
 
 

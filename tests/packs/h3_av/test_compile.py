@@ -23,21 +23,12 @@ PROMPT = (
 
 
 def _request(prompt: str = PROMPT):
-    return normalize_request(
-        {
-            "version": 1,
-            "operation": "continue",
-            "source": {"asset": "source", "range": [0, 4]},
-            "output": {"duration": 8},
-            "content": {"prompt": prompt},
-            "changes": {
-                "video": [{"during": [4, 8], "area": {"full_frame": True}, "action": "generate"}],
-                "audio": [{"during": [4, 8], "action": "generate"}],
-            },
-            "references": [],
-            "overrides": {"seed": 42, "steps": 8},
-        }
-    )
+    return normalize_request({
+        "version": 2, "duration": 8, "prompt": prompt, "continuation": True,
+        "media": [{"id": "source", "asset": "source", "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0, 4]}],
+        "settings": {"seed": 42, "steps": 8},
+    })
 
 
 def test_compile_freezes_bundle_and_is_deterministic(tmp_path: Path) -> None:
@@ -91,6 +82,6 @@ def test_compilation_manifest_round_trips(tmp_path: Path) -> None:
     )
     persisted = json.loads(Path(result["manifest_path"]).read_text(encoding="utf-8"))
     assert persisted["compilation_digest"] == result["compilation_digest"]
-    assert persisted["capabilities"]["operation"] == "continue"
+    assert persisted["capabilities"]["operation"] == "transform"
 
 

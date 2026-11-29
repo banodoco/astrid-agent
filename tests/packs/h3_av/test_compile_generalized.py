@@ -7,7 +7,7 @@ import pytest
 
 from astrid.packs.h3_av.shared.stages import _generation_intent
 from astrid.packs.h3_av.shared.compile import CompilationError, compile_preparation
-from astrid.packs.h3_av.shared.prepare import prepare_request
+from astrid.packs.h3_av.shared.prepare import PreparationError, prepare_request
 from astrid.packs.h3_av.shared.request import normalize_request
 from astrid.packs.vibecomfy.invocation_preflight import InvocationPreflightError, preflight_invocation
 
@@ -32,7 +32,7 @@ def test_compile_job_assembles_same_executable_contributions(tmp_path, monkeypat
 
     job, bindings = _feature_job(tmp_path, kind)
     for name in ("_compile_generation", "_compile_native_masked_edit", "_compile_character_swap_v2"):
-        monkeypatch.setattr(compiler, name, lambda *args, **kwargs: pytest.fail("whole request compiler selected"))
+        assert not hasattr(compiler, name)
     executed = []
     resolved = []
     resolve = vibecomfy.model_assets.resolve_referenced_assets
@@ -154,7 +154,9 @@ def test_compile_job_uses_frozen_job_without_request_or_route_selection(tmp_path
     }), asset_map={"subject": str(reference)})
     bindings = {key: preparation[key] for key in ("assets", "occurrence_bindings", "request_digest")}
     preparation["request"]["prompt"] = "This unsealed request must never be consulted."
-    monkeypatch.setattr(compiler, "branch_for", lambda *_: pytest.fail("compile_job selected a request route"))
+    from astrid.packs.h3_av.shared import request_v2
+    assert not hasattr(compiler, "branch_for")
+    assert not hasattr(request_v2, "branch_for")
     result = compiler.compile_job(preparation["job"], bindings, tmp_path / "compiled")
     graph = load_workflow_any(result["workflow"]["workflow.py"]["path"]).compile("api", run_inputs=result["workflow_inputs"])
     target = next(row for row in graph.values() if row["class_type"] == "MiniMaxH3ReferenceToVideo")
@@ -213,19 +215,37 @@ def _prepared(
     return prepare_request(request, asset_map=asset_map)
 
 
-def test_audio_regeneration_fails_closed_without_legacy_edit_dispatch(tmp_path: Path) -> None:
-    with pytest.raises(CompilationError, match="Advanced legacy changes are outside SPEC-MIN"):
-        compile_preparation(_prepared(tmp_path, _request()), out_dir=tmp_path / "compiled")
+def _prepared_v2(tmp_path: Path, document):
+    from PIL import Image
+    from tests.packs.h3_av.test_native_v2_contract import _av
+
+    source = tmp_path / "source.mkv"
+    _av(source, frames=96, color="blue", frequency=440)
+    mask = tmp_path / "mask.png"
+    Image.new("L", (1024, 576), 255).save(mask)
+    reference = tmp_path / "reference.png"
+    Image.new("RGB", (32, 32), "blue").save(reference)
+    return prepare_request(normalize_request(document), asset_map={
+        "source.mp4": str(source), "mask.png": str(mask), "reference.png": str(reference),
+    })
+
+
+def _native_edit_document(*, during):
+    return {"version": 2, "prompt": "Keep the shot and replace the spoken line.", "duration": 4,
+            "media": [{"id": "source", "asset": "source.mp4", "role": "timeline", "modality": "video",
+                       "at": {"frame": 0}, "range": [0, 4],
+                       "edit": [{"stream": "video", "during": during, "mask": {"asset": "mask.png"}}]}],
+            "settings": {"steps": 12, "seed": 7}}
+
+
 
 
 def test_imported_v1_regional_change_binds_native_red_mask(tmp_path: Path) -> None:
     from vibecomfy.cli_loader import load_workflow_any
 
-    request = _request(changes={
-        "video": [{"during": [1, 3], "area": {"rectangle": [0, 0, 100, 100]},
-                   "mask_asset": "mask.png", "action": "generate"}], "audio": [],
-    })
-    compiled = compile_preparation(_prepared(tmp_path, request, masks=True), out_dir=tmp_path / "compiled")
+    compiled = compile_preparation(
+        _prepared_v2(tmp_path, _native_edit_document(during=[1, 3])), out_dir=tmp_path / "compiled",
+    )
     workflow = load_workflow_any(compiled["workflow"]["workflow.py"]["path"])
     api = workflow.compile("api", run_inputs=compiled["workflow_inputs"])
     mask = next(node for node in api.values() if node["class_type"] == "ImageToMask")
@@ -238,11 +258,9 @@ def test_imported_v1_regional_change_binds_native_red_mask(tmp_path: Path) -> No
 
 
 def test_native_masked_edit_source_binding_matches_worker_contract(tmp_path: Path) -> None:
-    request = _request(changes={
-        "video": [{"during": [0, 4], "area": {"rectangle": [0, 0, 100, 100]},
-                   "mask_asset": "mask.png", "action": "generate"}], "audio": [],
-    })
-    compiled = compile_preparation(_prepared(tmp_path, request, masks=True), out_dir=tmp_path / "compiled")
+    compiled = compile_preparation(
+        _prepared_v2(tmp_path, _native_edit_document(during=[0, 4])), out_dir=tmp_path / "compiled",
+    )
     workflow_path = compiled["workflow"]["workflow.py"]["path"]
     kwargs = {"run_inputs": compiled["workflow_inputs"], "expected_source_node": "99", "expected_source_field": "video"}
 
@@ -257,19 +275,16 @@ def test_native_masked_edit_source_binding_matches_worker_contract(tmp_path: Pat
 
 @pytest.mark.parametrize("count", [0, 1, 2])
 def test_native_continuation_binds_zero_one_or_two_actual_reference_slots(tmp_path: Path, count: int) -> None:
-    request = normalize_request(
-        {
-            "version": 1,
-            "operation": "continue",
-            "source": {"asset": "source.mp4", "range": [0, 4]},
-            "output": {"duration": 7},
-            "content": {"prompt": "Continue the action without a reset."},
-            "changes": {"video": [{"during": [4, 7], "area": {"full_frame": True}, "action": "generate"}], "audio": [{"during": [4, 7], "action": "generate"}]},
-            "references": [{"asset": "reference.png", "purpose": "appearance"} for _ in range(count)],
-            "overrides": {"seed": 9},
-        }
-    )
-    compiled = compile_preparation(_prepared(tmp_path, request, references=True), out_dir=tmp_path / f"compiled-{count}")
+    document = {
+        "version": 2, "prompt": "Continue the action without a reset.", "duration": 7,
+        "continuation": True,
+        "media": [{"id": "source", "asset": "source.mp4", "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0, 4]},
+                  *[{"asset": "reference.png", "role": "reference", "modality": "image"}
+                    for _ in range(count)]],
+        "settings": {"seed": 9},
+    }
+    compiled = compile_preparation(_prepared_v2(tmp_path, document), out_dir=tmp_path / f"compiled-{count}")
     inputs = compiled["workflow_inputs"]
     assert inputs["prompt"] == "Continue the action without a reset."
     assert inputs["duration"] == 124 / 24
@@ -289,62 +304,68 @@ def test_native_continuation_binds_zero_one_or_two_actual_reference_slots(tmp_pa
 
 
 def test_unsupported_capabilities_fail_before_graph_submission(tmp_path: Path) -> None:
-    too_many = normalize_request(
-        {
-            "version": 1,
-            "operation": "continue",
-            "source": {"asset": "source.mp4", "range": [0, 4]},
-            "output": {"duration": 7},
-            "content": {"prompt": "continue"},
-            "changes": {"video": [{"during": [4, 7], "area": {"full_frame": True}, "action": "generate"}], "audio": [{"during": [4, 7], "action": "generate"}]},
-            "references": [{"asset": "reference.png", "purpose": "appearance"} for _ in range(3)],
-            "overrides": {},
-        }
-    )
-    with pytest.raises(CompilationError, match="two image-reference slots"):
-        compile_preparation(_prepared(tmp_path, too_many, references=True), out_dir=tmp_path / "too-many")
+    document = {"version": 2, "prompt": "continue", "duration": 7, "continuation": True,
+                "media": [{"id": "source", "asset": "source.mp4", "role": "timeline", "modality": "video",
+                           "at": {"frame": 0}, "range": [0, 4]},
+                          *[{"asset": "reference.png", "role": "reference", "modality": "image"}
+                            for _ in range(3)]]}
+    with pytest.raises(PreparationError) as caught:
+        _prepared_v2(tmp_path, document)
+    assert str(caught.value) == "continuation references {'image': 2, 'video': 0, 'audio': 0}: supplied references exceed lowering slots"
 
-    unsupported_audio = _request(changes={"video": [], "audio": [{"during": [1, 2], "action": "generate", "stem": "voice"}]})
-    with pytest.raises(CompilationError, match="Advanced legacy changes are outside SPEC-MIN"):
-        compile_preparation(_prepared(tmp_path, unsupported_audio), out_dir=tmp_path / "stem")
-
-    edit_with_refs = _request(
-        changes={"video": [{"during": [0, 4], "area": {"full_frame": True}, "action": "generate"}], "audio": []},
-        references=[{"asset": "reference.png", "purpose": "appearance"}],
-    )
-    compiled = compile_preparation(_prepared(tmp_path, edit_with_refs, references=True), out_dir=tmp_path / "edit-refs")
+    document = _native_edit_document(during=[0, 4])
+    document["media"][0]["edit"][0]["mask"] = {"full_frame": True}
+    document["media"].append({"asset": "reference.png", "role": "reference", "modality": "image"})
+    compiled = compile_preparation(_prepared_v2(tmp_path, document), out_dir=tmp_path / "edit-refs")
     assert compiled["capabilities"]["reference_order"] == ["reference.png"]
     assert compiled["workflow_inputs"]["reference_0"].endswith("reference.png")
 
 
 # Parent coverage retained during the Release-1 + Timeline merge.
-def test_lanpaint_bindings_preserve_prompt_duration_masks_and_audio_intervals(tmp_path: Path) -> None:
-    compiled = compile_preparation(_prepared(tmp_path, _request()), out_dir=tmp_path / "compiled")
+def test_native_bindings_preserve_prompt_duration_masks_and_audio_intervals(tmp_path: Path) -> None:
+    import subprocess
+    from vibecomfy.cli_loader import load_workflow_any
+
+    document = _native_edit_document(during=[1, 3])
+    document["media"][0]["edit"][0]["mask"] = {"full_frame": True}
+    document["media"][0]["edit"].append({"stream": "audio", "during": [0.5, 1.25]})
+    prepared = _prepared_v2(tmp_path, document)
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
     inputs = compiled["workflow_inputs"]
-
-    frozen_workflow = Path(compiled["workflow"]["workflow.py"]["path"])
-    assert "LanPaint_VideoMaskEditor" in frozen_workflow.read_text(encoding="utf-8")
-    assert inputs["duration"] == 4.0
+    api = load_workflow_any(compiled["workflow"]["workflow.py"]["path"]).compile("api", run_inputs=inputs)
+    assert any(row["class_type"] == "H3V2VGranularFractionalDenoise" for row in api.values())
+    assert not any("LanPaint" in row["class_type"] for row in api.values())
+    assert prepared["request"]["duration"] == 4
+    canvas = prepared["job"]["canvas"]
+    assert canvas == {"width": 1024, "height": 576, "fps": 24, "sample_rate": 48000, "frames": 96}
+    assert canvas["frames"] / canvas["fps"] == 4
     assert "Keep the shot" in inputs["prompt"]
-    assert "Say hello." in inputs["prompt"]
-    assert json.loads(inputs["audio_intervals"]) == [{"start": 0.5, "end": 1.25}]
-    keyframes = json.loads(inputs["mask_keyframes"])
-    assert keyframes["24"].endswith("mask_full_frame.png")
-    assert keyframes["72"].endswith("mask_preserve.png")
-    assert compiled["capabilities"]["audio_mask"] == "independent sample intervals"
-    assert compiled["capabilities"]["output_contract"] == "separate_av_full_timeline"
-    _assert_single_public_video(compiled, internal_outputs=["audio"])
+    audio = next(row for row in prepared["job"]["grants"] if row["stream"] == "audio")
+    video = next(row for row in prepared["job"]["grants"] if row["stream"] == "video")
+    assert (audio["action"], audio["interval"], canvas["sample_rate"]) == ("generate", [24000, 60000], 48000)
+    assert (video["action"], video["interval"], canvas["fps"]) == ("generate", [24, 72], 24)
+    assert prepared["mask_schedule"]["video"]["protected_intervals"] == [[0, 1], [3, 4]]
+    assert prepared["mask_schedule"]["audio"]["protected_intervals"] == [[0, 0.5], [1.25, 4]]
+    assert api["audio_time_mask"]["inputs"]["video"] == inputs["audio_time_mask"]
+    assert api["audio_time_mask_apply"]["class_type"] == "MiniMaxH3SetAVNoiseMask"
+    mask = api[api["audio_time_mask_apply"]["inputs"]["audio_mask"][0]]
+    assert mask["class_type"] == "CropMask"
+    assert {key: mask["inputs"][key] for key in ("height", "width", "x", "y")} == {"height": 1, "width": 1, "x": 0, "y": 0}
+    decoded_mask = api[mask["inputs"]["mask"][0]]
+    assert decoded_mask["class_type"] == "ImageToMask"
+    assert decoded_mask["inputs"]["channel"] == "red"
+    assert decoded_mask["inputs"]["image"] == ["audio_time_mask", 0]
+    sampler = next(row for row in api.values() if row["class_type"] == "SamplerCustomAdvanced")
+    assert sampler["inputs"]["latent_image"] == ["audio_time_mask_apply", 0]
+    def pixels(name):
+        return subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(tmp_path / "compiled" / name),
+                                        "-vf", "scale=1:1,format=gray", "-fps_mode", "passthrough",
+                                        "-f", "rawvideo", "-pix_fmt", "gray", "-"])
+    assert pixels("bounded-mask.mkv") == bytes(24) + bytes([255]) * 48 + bytes(24)
+    assert pixels("audio-time-mask.mkv") == bytes(12) + bytes([255]) * 18 + bytes(77)
+    assert compiled["capabilities"]["output_contract"] == "muxed_av_full_timeline"
+    _assert_single_public_video(compiled, internal_outputs=[])
 
-def test_lanpaint_regional_change_requires_and_binds_real_mask_asset(tmp_path: Path) -> None:
-    request = _request(
-        changes={
-            "video": [{"during": [1, 3], "area": {"rectangle": [0, 0, 100, 100]}, "mask_asset": "mask.png", "action": "generate"}],
-            "audio": [],
-        }
-    )
-    compiled = compile_preparation(_prepared(tmp_path, request, masks=True), out_dir=tmp_path / "compiled")
-    keyframes = json.loads(compiled["workflow_inputs"]["mask_keyframes"])
-    assert keyframes["24"].endswith("mask.png")
 
 
 def test_v1_sequential_operations_remain_fail_closed(tmp_path, valid_h3_av_source):
@@ -352,7 +373,7 @@ def test_v1_sequential_operations_remain_fail_closed(tmp_path, valid_h3_av_sourc
         {"during": [0, 2], "area": {"full_frame": True}, "action": "generate"},
         {"during": [2, 4], "area": {"full_frame": True}, "action": "generate"},
     ], "audio": []})
-    with pytest.raises(CompilationError, match="exactly one modifying video operation"):
+    with pytest.raises(CompilationError, match=r"^Ordered version 1 requests must be planned before compilation\.$"):
         compile_preparation(
             _prepared(tmp_path, request, source_path=valid_h3_av_source),
             out_dir=tmp_path / "compiled",
