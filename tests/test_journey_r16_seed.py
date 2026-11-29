@@ -12,9 +12,9 @@ class Client:
         self.reads = 0
         self.change_after = None
 
-    def request(self, method, route):
+    def request(self, method, route, *, binary=False):
         if '/composition-revisions/' in route:
-            return self.revision
+            return json.dumps(self.revision, indent=3).encode() if binary else self.revision
         self.reads += 1
         return {'head_revision_id': 'other', 'head_publication_id': 'p1'} if self.reads == self.change_after else self.head
 
@@ -49,7 +49,21 @@ def test_export_rejects_missing_or_changed_authority(tmp_path, mutation):
 def test_failed_seed_preserves_actual_saved_revision(tmp_path):
     client = Client()
     client.revision['payload'] = {'config': {'clips': []}, 'registry': {}, 'clips': [], 'occurrences': []}
-    with pytest.raises(ValueError, match='saved revision lacks'):
+    with pytest.raises(ValueError, match='bundle-dropped-on-save'):
         export_provider_seed(client, 'project', 'timeline', tmp_path / 'seed.json')
     assert json.loads((tmp_path / 'revision.json').read_text()) == client.revision
     assert not (tmp_path / 'seed.json').exists()
+
+
+def test_missing_bundle_has_explicit_failure_and_retains_revision(tmp_path):
+    client = Client()
+    del client.revision['payload']['config']['bundle']
+    with pytest.raises(ValueError, match='bundle-dropped-on-save'):
+        export_provider_seed(client, 'project', 'timeline', tmp_path / 'seed.json')
+    assert json.loads((tmp_path / 'revision.json').read_text()) == client.revision
+
+
+def test_revision_is_preserved_as_received_bytes(tmp_path):
+    client = Client()
+    export_provider_seed(client, 'project', 'timeline', tmp_path / 'seed.json')
+    assert (tmp_path / 'revision.json').read_bytes() == json.dumps(client.revision, indent=3).encode()

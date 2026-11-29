@@ -11,7 +11,7 @@ def test_installed_fixture_saves_and_reads_all_media(tmp_path, monkeypatch):
         (media / name).write_bytes(b'media')
     calls = []
     monkeypatch.setattr(fixture.journey, 'installed_cli', lambda *a, **k: json.dumps({'timeline_id': 't1'}))
-    monkeypatch.setattr(fixture.journey, 'run', lambda argv, *a, **k: calls.append(argv) or '{"committed": true}')
+    monkeypatch.setattr(fixture.journey, 'run', lambda argv, *a, **k: calls.append(argv) or '{"committed": true, "receipt": {"new_head": "r1"}}')
     def read(data, project, timeline, ids):
         ids['project'] = 'p1'
         return {'head_revision_id': 'r1', 'head_content_digest': 'digest',
@@ -21,6 +21,9 @@ def test_installed_fixture_saves_and_reads_all_media(tmp_path, monkeypatch):
     assert result['ids'] == {'project': 'p1', 'timeline': 't1'}
     assert calls[0][:3] == ['/installed/python', '-I', '-c']
     assert calls[0][-3:] == [str(media / name) for name in ('image.png', 'video.mkv', 'audio.wav')]
+    monkeypatch.setattr(fixture.journey, 'run', lambda *args, **kwargs: '{"committed": true, "receipt": {"new_head": "other"}}')
+    with pytest.raises(RuntimeError, match='readback differs'):
+        fixture.save_fixture({'python': '/installed/python', 'env': {}}, tmp_path, tmp_path / 'evidence', media)
 
 
 def test_missing_media_fails_before_project_creation(tmp_path):
@@ -46,3 +49,30 @@ def test_video_move_requires_new_revision_and_matching_position(tmp_path, monkey
     with pytest.raises(RuntimeError):
         fixture.move_video({'python': 'python', 'env': {}}, tmp_path, tmp_path, seed,
                            start_seconds=3, key='old-save')
+
+
+def test_fixture_script_publishes_recipe_bundle(monkeypatch, capsys):
+    import sys
+    import types
+
+    calls = []
+    checkout = types.SimpleNamespace(bundle={'parent': {'config': {}}})
+    def publish(label, **kwargs):
+        calls.append((label, kwargs, dict(checkout.bundle['parent']['config'])))
+        return {'new_head': 'revision'}
+    checkout.publish = publish
+    class Timeline:
+        @staticmethod
+        def open(*args):
+            return types.SimpleNamespace(commit=lambda callback, **kwargs: {'summary': 'saved'})
+    module = types.ModuleType('astrid.sdk.timeline.api')
+    module.Timeline = Timeline
+    checkout_module = types.ModuleType('astrid.sdk.timeline_checkout')
+    checkout_module.Checkout = types.SimpleNamespace(open=lambda *args: checkout)
+    monkeypatch.setitem(sys.modules, 'astrid.sdk.timeline.api', module)
+    monkeypatch.setitem(sys.modules, 'astrid.sdk.timeline_checkout', checkout_module)
+    monkeypatch.setattr(sys, 'argv', ['fixture', 'p', 't', 'image', 'video', 'audio'])
+    exec(fixture.SAVE_MEDIA, {})
+    assert calls == [('R16 row 4 bundle', {'idempotency_key': 'r16-row4-bundle'},
+                      {'bundle': {'schema_version': 1, 'itemsBySchemaRef': {}}})]
+    assert json.loads(capsys.readouterr().out)['receipt']['new_head'] == 'revision'

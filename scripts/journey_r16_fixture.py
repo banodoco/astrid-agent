@@ -21,7 +21,13 @@ def populate(t):
     t.add(video, at=1, track="V1", id="video")
     t.add(audio, at=0, track="A1", id="audio")
 r = Timeline.open(project, timeline).commit(populate, label="R16 three media", idempotency_key="r16-three-media")
-print(json.dumps({"committed": True, "result": str(r.get("summary") if isinstance(r, dict) else r)[:200]}))
+# Seed the exact data-lane envelope from the row-4 recipe on the saved
+# authoring checkout, then publish through the installed SDK's guarded path.
+from astrid.sdk.timeline_checkout import Checkout
+tl = Checkout.open(project, timeline)
+tl.bundle['parent']['config']['bundle'] = {'schema_version': 1, 'itemsBySchemaRef': {}}
+receipt = tl.publish("R16 row 4 bundle", idempotency_key="r16-row4-bundle")
+print(json.dumps({"committed": True, "receipt": receipt}, default=str))
 '''
 
 
@@ -43,8 +49,9 @@ def save_fixture(version: dict, data: Path, evidence: Path, media: Path) -> dict
     output = journey.run([version['python'], '-I', '-c', SAVE_MEDIA, project, timeline, *map(str, paths)],
                          evidence / 'save-three-media.log', env=env, timeout=300)
     rows = [line for line in output.splitlines() if line.startswith('{')]
-    if not rows or json.loads(rows[-1]).get('committed') is not True:
-        raise RuntimeError('installed SDK did not report saving the three-media fixture')
+    result = json.loads(rows[-1]) if rows else {}
+    if result.get('committed') is not True or not isinstance(result.get('receipt'), dict) or not result['receipt'].get('new_head'):
+        raise RuntimeError('installed SDK did not report the saved bundle revision')
     ids = {'timeline': timeline_id}
     read = runtime_read(data, project, timeline, ids)
     clips = read.get('parent_clips')
@@ -52,6 +59,8 @@ def save_fixture(version: dict, data: Path, evidence: Path, media: Path) -> dict
         raise RuntimeError('Runtime did not read back all three saved media clips')
     if not read.get('head_revision_id') or not read.get('head_content_digest'):
         raise RuntimeError('saved fixture has no revision or content digest')
+    if read['head_revision_id'] != result['receipt']['new_head']:
+        raise RuntimeError('saved fixture readback differs from published revision')
     return {'project': project, 'timeline': timeline, 'ids': ids, 'read': read}
 
 MOVE_CLIP = r'''
@@ -60,7 +69,13 @@ from astrid.sdk.timeline.api import Timeline
 project, timeline, clip, start, key = sys.argv[1:]
 r = Timeline.open(project, timeline).commit(lambda t: t.clip(clip).on(float(start)),
                                              label="R16 move video", idempotency_key=key)
-print(json.dumps({"committed": True, "result": str(r.get("summary") if isinstance(r, dict) else r)[:200]}))
+# Seed the exact data-lane envelope from the row-4 recipe on the saved
+# authoring checkout, then publish through the installed SDK's guarded path.
+from astrid.sdk.timeline_checkout import Checkout
+tl = Checkout.open(project, timeline)
+tl.bundle['parent']['config']['bundle'] = {'schema_version': 1, 'itemsBySchemaRef': {}}
+receipt = tl.publish("R16 row 4 bundle", idempotency_key="r16-row4-bundle")
+print(json.dumps({"committed": True, "receipt": receipt}, default=str))
 '''
 
 

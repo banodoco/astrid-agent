@@ -21,13 +21,19 @@ def export_provider_seed(client, project: str, timeline: str, output: Path) -> d
     revision_id, publication_id = head.get('head_revision_id'), head.get('head_publication_id')
     if not all(isinstance(x, str) and x for x in (project, timeline, revision_id, publication_id)):
         raise ValueError('timeline must have a published head')
-    revision = live.read_composition_head(client, project, timeline, revision_id, publication_id)
+    class RecordRevision:
+        def request(self, method, route):
+            if '/composition-revisions/' not in route:
+                return client.request(method, route)
+            raw = client.request(method, route, binary=True)
+            output.with_name('revision.json').write_bytes(raw)
+            return json.loads(raw)
+
+    revision = live.read_composition_head(RecordRevision(), project, timeline, revision_id, publication_id)
     payload = revision['payload']
-    # Preserve the actual immutable response even if the seed cannot be built.
-    # A failed hosted projection otherwise loses the only evidence of its shape.
-    output.with_name('revision.json').write_text(
-        json.dumps(revision, sort_keys=True, separators=(',', ':')) + '\n', encoding='utf-8')
     config, registry = payload.get('config'), payload.get('registry')
+    if isinstance(config, dict) and 'bundle' not in config:
+        raise ValueError('bundle-dropped-on-save')
     if (not isinstance(config, dict) or not isinstance(registry, dict)
             or not isinstance(registry.get('assets'), dict) or not isinstance(config.get('bundle'), dict)):
         raise ValueError('saved revision lacks config, registry.assets or config.bundle')
