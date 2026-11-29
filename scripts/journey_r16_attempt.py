@@ -21,6 +21,7 @@ from .journey_r16_seed import export_provider_seed
 from .journey_r16_projection import project, expected_move, differences
 from .journey_r16_fixture import move_video
 from .journey_r16_start import R15
+from .journey_r16_fault import unwind_on_sigterm
 
 
 def capture_projection(*, data, fixture, app, identity, snapshot, position, evidence):
@@ -194,8 +195,9 @@ def main():
     for name in ('candidate', 'app', 'r15-app', 'agent', 'run-root', 'evidence'):
         parser.add_argument('--' + name, type=Path, required=True)
     args = parser.parse_args()
-    report = collect(candidate=json.loads(args.candidate.read_text()), app=args.app.resolve(),
-                     r15_app=args.r15_app.resolve(), agent=args.agent.resolve(), run_root=args.run_root.resolve(), evidence=args.evidence.resolve())
+    with unwind_on_sigterm():
+        report = collect(candidate=json.loads(args.candidate.read_text()), app=args.app.resolve(),
+                         r15_app=args.r15_app.resolve(), agent=args.agent.resolve(), run_root=args.run_root.resolve(), evidence=args.evidence.resolve())
     print(json.dumps(report, indent=2), flush=True)
     return 1  # This attempt cannot satisfy the complete receipt contract.
 

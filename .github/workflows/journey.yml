@@ -948,6 +948,13 @@ jobs:
           python -u -m scripts.journey_r16_attempt \
             --candidate "$RUNNER_TEMP/candidate.json" --app "$PWD/app" --r15-app "$PWD/release15-app" --agent "$PWD/candidate-agent" \
             --run-root "$RUNNER_TEMP/$JOURNEY_ROOT_NAME" --evidence "$RUNNER_TEMP/r16-attempt"
+      - name: Clean up Release 15 worker fault
+        if: always() && matrix.leg == 'release15-then-update-now'
+        shell: bash
+        env:
+          PYTHONPATH: ${{ github.workspace }}/agent
+        run: |
+          python -m scripts.journey_r16_fault cleanup --artifacts "$RUNNER_TEMP/r16-attempt/fault"
       - name: Retain early Release 15 receipts
         if: always() && matrix.leg == 'release15-then-update-now'
         uses: actions/upload-artifact@v4

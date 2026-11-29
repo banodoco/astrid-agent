@@ -288,3 +288,38 @@ def test_prepare_refuses_ambiguous_baseline(controller, bad):
     write_json(path, version)
     with pytest.raises((ValueError, FileExistsError)):
         WorkerDoorFault.prepare(root, units, artifacts.with_name("refused"), run=lambda _: None)
+
+
+def test_sigterm_unwinds_and_restores_handler():
+    import signal
+    from scripts.journey_r16_fault import unwind_on_sigterm
+    before = signal.getsignal(signal.SIGTERM)
+    events = []
+    with pytest.raises(SystemExit) as exc:
+        with unwind_on_sigterm():
+            try:
+                os.kill(os.getpid(), signal.SIGTERM)
+            finally:
+                events.append('unwound')
+    assert exc.value.code == 128 + signal.SIGTERM
+    assert events == ['unwound']
+    assert signal.getsignal(signal.SIGTERM) == before
+
+
+def test_persisted_cleanup_absent_or_incomplete_plan(tmp_path):
+    from scripts.journey_r16_fault import cleanup_persisted
+    path = tmp_path / 'fault'
+    assert cleanup_persisted(path) is False
+    path.mkdir()
+    with pytest.raises(RuntimeError, match='without a persisted plan'):
+        cleanup_persisted(path)
+
+
+def test_workflow_cleanup_uses_persisted_plan(controller):
+    from scripts.journey_r16_fault import cleanup_persisted
+    fault, commands, _, _, artifacts = controller
+    fault.arm()
+    assert cleanup_persisted(artifacts, run=lambda argv: commands.append(argv)) is True
+    assert not Path(fault.plan['config']['armed']).exists()
+    assert not Path(fault.plan['dropin']).exists()
+    assert commands[-1] == ['systemctl', '--user', 'daemon-reload']

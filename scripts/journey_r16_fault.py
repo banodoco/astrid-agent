@@ -6,10 +6,12 @@ connect rejection consults the product journal on every call, never a watcher.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import time
 
@@ -138,6 +140,36 @@ class WorkerDoorFault:
         self.cleanup()
 
 
+
+@contextmanager
+def unwind_on_sigterm():
+    """Turn SIGTERM into an exception so armed context managers unwind."""
+    previous = signal.getsignal(signal.SIGTERM)
+
+    def terminate(signum, frame):
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, terminate)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def cleanup_persisted(artifacts: Path, *, run=_command):
+    """Independent workflow cleanup, including when prepare never completed."""
+    artifacts = _path(artifacts)
+    plan = artifacts / "fault-plan.json"
+    if not plan.exists():
+        if artifacts.exists():
+            raise RuntimeError("Fault artifacts exist without a persisted plan")
+        return False
+    fault = WorkerDoorFault(artifacts, _read(plan), run=run)
+    fault.cleanup()
+    if Path(fault.plan["config"]["armed"]).exists() or Path(fault.plan["dropin"]).exists():
+        raise RuntimeError("Fault remains armed after cleanup")
+    return True
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -151,9 +183,13 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.command == "prepare":
         fault = WorkerDoorFault.prepare(args.root, args.unit_config, args.artifacts, ttl=args.ttl)
+    elif args.command == "cleanup":
+        cleaned = cleanup_persisted(args.artifacts)
+        print(json.dumps({"state": "clean" if cleaned else "not-prepared", "artifacts": str(args.artifacts)}))
+        return 0
     else:
         fault = WorkerDoorFault(args.artifacts, _read(args.artifacts / "fault-plan.json"))
-        getattr(fault, args.command)()
+        fault.arm()
     print(json.dumps({"state": fault.state, "artifacts": str(fault.artifacts)}))
     return 0
 
