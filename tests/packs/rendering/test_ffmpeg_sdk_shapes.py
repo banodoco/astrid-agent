@@ -11,7 +11,6 @@ from __future__ import annotations
 import json
 import os
 import random
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -236,11 +235,7 @@ console.log(JSON.stringify(cases.map(({clip, fps}) => {
 """
 
 
-@pytest.mark.skipif(
-    not (REMOTION / "node_modules" / "@banodoco" / "timeline-composition").is_dir()
-    or not shutil.which("node"),
-    reason="remotion/node_modules or node is absent",
-)
+@pytest.mark.remotion
 def test_clock_matches_the_composition_package_in_node() -> None:
     # getTimelineDurationInFrames is max(1, start + length): with at=0 it is the clip length, so
     # the difference is the start frame.  (The /evaluation entry point does not export it.)
@@ -258,7 +253,7 @@ def test_clock_matches_the_composition_package_in_node() -> None:
 # --- Real ffmpeg -----------------------------------------------------------------
 
 
-@pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="ffmpeg is absent")
+@pytest.mark.ffmpeg
 @pytest.mark.parametrize("fps", [30, 25])
 def test_real_render_has_the_canonical_frame_count_and_audio(tmp_path: Path, fps: int) -> None:
     sources = {}
