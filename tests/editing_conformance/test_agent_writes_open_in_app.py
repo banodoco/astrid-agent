@@ -985,7 +985,7 @@ def test_native_params_saved_child_loader(tmp_path):
     assert clip['params'] == expected
 
 
-@pytest.mark.parametrize('operation', ['clip.move', 'clip.trim', 'clip.set', 'clip.set-params',
+@pytest.mark.parametrize('operation', ['clip.move', 'clip.trim', 'clip.split', 'clip.set', 'clip.set-params',
                                        'clip.add', 'clip.delete', 'track.create', 'track.set'])
 def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     import copy
@@ -993,6 +993,7 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     from astrid.sdk.timeline._clip_scalar_commands import capture_clip_set
     from astrid.sdk.timeline._scalar_commands import capture_clip_set_params, capture_track_set
     from astrid.sdk.timeline._trim_commands import capture_clip_trim
+    from astrid.sdk.timeline._split_commands import capture_clip_split
     from astrid.sdk.timeline.capture import capture_clip_delete, capture_move, capture_track_create
     from astrid.sdk.timeline.commands import execute
     from tests.editing_conformance.app_open.fixture_recipe import build
@@ -1016,6 +1017,8 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         command = capture_move(original, ref, 2)
     elif operation == 'clip.trim':
         command = capture_clip_trim(original, ref, in_s=0.2, out_s=0.8)
+    elif operation == 'clip.split':
+        command = capture_clip_split(original, ref, on=1.5, right_id='video-right')
     elif operation == 'clip.set':
         command = capture_clip_set(original, ref, values={'hold': 0.5})
     elif operation == 'clip.set-params':
