@@ -174,3 +174,39 @@ def test_detached_cli_edit_saved_app_loader(tmp_path):
     assert result.returncode == 0, result.stderr
     loaded = json.loads(result.stdout)
     assert next(action for row in loaded['rows'] for action in row['actions'] if action['id'] == 'video')['start'] == 2
+
+
+def test_row3_projection_and_path_diff(tmp_path):
+    import sys
+    from tests.editing_conformance.app_open.fixture_recipe import build
+
+    checkout = build(tmp_path)
+    checkout.clip('video').on(2)
+    checkout.save(quiet=True)
+    parent = Checkout.load(checkout.path).bundle['parent']
+    seed = tmp_path / 'seed.json'
+    seed.write_text(json.dumps({'config': parent['config'], 'registry': parent['registry'],
+                                'bundle': parent['config']['bundle']}))
+    script = BRIDGE.with_name('project-snapshot.mts')
+    env = dict(os.environ, TSX_TSCONFIG_PATH=str(APP / 'tsconfig.json'))
+    files = []
+    for name in ('before-update', 'after-rollback', 'after-re-update'):
+        result = subprocess.run([str(APP / 'node_modules/.bin/tsx'), str(script), str(seed), name,
+                                 'a' * 40, 'b' * 40, 'video', '2'],
+                                cwd=APP, env=env, text=True, capture_output=True)
+        assert result.returncode == 0, result.stderr
+        doc = json.loads(result.stdout)
+        assert doc['snapshot'] == name and doc['format_version'] == 1
+        target = tmp_path / (name + '.json')
+        target.write_text(result.stdout)
+        files.append(target)
+    diff = BRIDGE.with_name('diff-projections.py')
+    result = subprocess.run([sys.executable, str(diff), *map(str, files)], text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    assert all(not rows for rows in json.loads(result.stdout)['differences_from_before_update'].values())
+    doc = json.loads(files[1].read_text())
+    doc['projection']['clips'][1]['at'] = 3
+    files[1].write_text(json.dumps(doc))
+    result = subprocess.run([sys.executable, str(diff), *map(str, files)], text=True, capture_output=True)
+    assert result.returncode == 1
+    assert json.loads(result.stdout)['differences_from_before_update']['after-rollback'][0]['path'] == '$.clips[1].at'
