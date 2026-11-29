@@ -51,6 +51,13 @@ pytestmark = pytest.mark.integration
 @pytest.fixture
 def pinned_h3_managed_install(session, monkeypatch, tmp_path, pinned_comfy_source):
     """CPU test install with every exact product source tree, no product weights."""
+    from dataclasses import replace
+
+    # The general custody fixture intentionally narrows sources. Public H3's
+    # machine recipe needs all seven product source identities even though
+    # its test environment and model inventory remain CPU-only.
+    canonical = _PRODUCT_LOAD_RECIPE("comfyui", "linux-x86_64-cu130")
+    session = (*session[:2], replace(session[2], sources=canonical.sources), *session[3:])
     with pinned_cpu_install(session, monkeypatch, tmp_path, pinned_comfy_source,
                             include_custom_sources=True) as installed:
         yield installed
