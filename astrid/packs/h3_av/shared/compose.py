@@ -1264,14 +1264,15 @@ def _normalize_full_replacement(
 
 
 def _decode_exact_pcm(path: Path, *, expected_channels: int | None = None, generated: bool = False,
-                      model_context: bool = False) -> tuple[bytes, int]:
-    """Decode the named baseline as 48 kHz interleaved signed 16-bit PCM.
+                      model_context: bool = False, sample_rate: int = 48000) -> tuple[bytes, int]:
+    """Decode interleaved signed 16-bit PCM at the required rate (48 kHz by default).
 
-    Kept and supplied inputs must already have a 48 kHz mono or stereo layout;
+    Kept and supplied inputs must already have the required mono or stereo rate/layout;
     the generated input alone may be conformed to the baseline sample rate.
     Stereo generated audio is mixed to mono as (left + right) / 2 when the
     prepared source is mono. Optional model context may also duplicate mono
     to stereo; no kept or supplied delivery channel is transformed.
+    An untouched whole video soundtrack may explicitly retain its native rate.
     """
     probe = _probe(path)
     streams = _streams(probe, "audio") if probe else []
@@ -1289,12 +1290,12 @@ def _decode_exact_pcm(path: Path, *, expected_channels: int | None = None, gener
     if (allowed_layout is None or layout not in (None, "unknown", allowed_layout)
             or (expected_channels is not None and channels != expected_channels and not (downmix or duplicate_context))):
         raise CompositionError(f"{path.name}: audio layout must match the source mono or stereo layout")
-    if rate != 48000 and not (generated or model_context):
-        raise CompositionError(f"{path.name}: kept and supplied audio must be 48000 Hz; prepare a 48000 Hz source")
+    if rate != sample_rate and not (generated or model_context):
+        raise CompositionError(f"{path.name}: kept and supplied audio must be {sample_rate} Hz; prepare a {sample_rate} Hz source")
     channel_filter = ("pan=mono|c0=0.5*c0+0.5*c1" if downmix else
                       "pan=stereo|c0=c0|c1=c0" if duplicate_context else None)
     command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(path),
-               "-map", "0:a:0", "-vn", *( ["-ar", "48000"] if generated or model_context else [] ),
+               "-map", "0:a:0", "-vn", *( ["-ar", str(sample_rate)] if generated or model_context else [] ),
                *( ["-af", channel_filter] if channel_filter else [] ),
                "-c:a", "pcm_s16le", "-f", "s16le", "-"]
     try:
@@ -1875,8 +1876,28 @@ def _verify_occurrence_delivery(preparation: Mapping[str, Any], candidate: Path,
     coverage = _video_coverage(candidate)
     if coverage["frames"] != expected_frames or coverage["fps"] != 24:
         raise CompositionError("published RGB count differs from the resolved canvas")
-    actual_pcm, channels = _decode_exact_pcm(candidate)
-    if len(actual_pcm) != expected_frames * 2000 * channels * 2:
+    audio_rate = 48000
+    audio_owners = [(row, span) for row, span in owners if row["stream"] == "audio"]
+    if (len(audio_owners) == 1 and audio_owners[0][0]["modality"] == "video"
+            and audio_owners[0][1] == [0, expected_frames * 2000]
+            and not any(grant["stream"] == "audio" and grant["action"] == "generate"
+                        and grant["strength"] > 0 for grant in job["grants"])):
+        # Existing video-only edits may keep a whole native-rate soundtrack.
+        # Preserve its PCM representation; never round a job-clock endpoint.
+        audio_source, _ = _occurrence_source(preparation, audio_owners[0][0])
+        stream = _streams(_probe(audio_source), "audio")
+        if len(stream) == 1:
+            try:
+                audio_rate = int(stream[0]["sample_rate"])
+            except (KeyError, TypeError, ValueError):
+                raise CompositionError("untouched source audio has no measurable native rate") from None
+            if audio_rate <= 0:
+                raise CompositionError("untouched source audio has no measurable native rate")
+    native_total = Fraction(expected_frames * 2000 * audio_rate, 48000)
+    if native_total.denominator != 1:
+        raise CompositionError("untouched native-rate audio has non-integral sample endpoints")
+    actual_pcm, channels = _decode_exact_pcm(candidate, sample_rate=audio_rate)
+    if len(actual_pcm) != int(native_total) * channels * 2:
         raise CompositionError("published PCM count differs from the resolved canvas")
     decoded_audio = {}
     results = []
@@ -1887,10 +1908,19 @@ def _verify_occurrence_delivery(preparation: Mapping[str, Any], candidate: Path,
         evidence = {"occurrence": row["occurrence"], "stream": row["stream"],
                     "destination": list(span), "prepared_offset": first, "count": count}
         if row["stream"] == "audio":
+            native_points = [Fraction(value * audio_rate, 48000)
+                             for value in (first, span[0], span[1])]
+            if any(value.denominator != 1 for value in native_points):
+                raise CompositionError("untouched native-rate audio has non-integral sample endpoints")
+            first, destination_first, destination_last = map(int, native_points)
+            count = destination_last - destination_first
+            if audio_rate != 48000:
+                evidence.update(job_destination_samples=list(span), destination=[destination_first, destination_last],
+                                prepared_offset=first, count=count)
             if path not in decoded_audio:
-                decoded_audio[path], _ = _decode_exact_pcm(path, expected_channels=channels)
+                decoded_audio[path], _ = _decode_exact_pcm(path, expected_channels=channels, sample_rate=audio_rate)
             expected = decoded_audio[path][first * channels * 2:(first + count) * channels * 2]
-            actual = actual_pcm[span[0] * channels * 2:span[1] * channels * 2]
+            actual = actual_pcm[destination_first * channels * 2:destination_last * channels * 2]
             if len(expected) != count * channels * 2 or actual != expected:
                 raise CompositionError(f"{row['id']}: published PCM differs from its prepared occurrence")
             evidence["channel_sha256"] = [
@@ -1943,7 +1973,9 @@ def _verify_occurrence_delivery(preparation: Mapping[str, Any], candidate: Path,
             evidence.update(protected_pixels=pixel_count, protected_rgb_sha256=digest.hexdigest())
         results.append(evidence)
     return {"video": {"fps": 24, "frames": expected_frames, "conversion": _CANONICAL_RGB_FILTER},
-            "audio": {"rate": 48000, "channels": channels, "layout": "mono" if channels == 1 else "stereo",
+            "audio": {"rate": audio_rate, "channels": channels, "layout": "mono" if channels == 1 else "stereo",
+                      **({"job_sample_rate": 48000, "policy": "untouched-source-native-rate"}
+                         if audio_rate != 48000 else {}),
                       "representation": "interleaved signed 16-bit little endian", "samples": len(actual_pcm) // (channels * 2)},
             "occurrences": results, "status": "byte_identical"}
 

@@ -897,3 +897,27 @@ def test_generated_only_clock_delivers_exact_pcm_count(tmp_path: Path) -> None:
     assert len(pcm) == 10000 * channels * 2
     assert composed["coverage"]["candidate"]["video"]["frames"] == 5
     assert verify_candidate(preparation=prepared, composition=composed)["status"] == "verified"
+
+
+@pytest.mark.ffmpeg
+def test_untouched_native_rate_audio_refuses_nonintegral_sample_endpoints(tmp_path: Path) -> None:
+    source = tmp_path / "native-44100.mkv"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "color=c=blue:s=1024x576:r=24", "-f", "lavfi", "-i",
+                    "sine=frequency=440:sample_rate=44100", "-t", "0.25", "-frames:v", "6",
+                    "-c:v", "ffv1", "-c:a", "pcm_s16le", str(source)], check=True)
+    whole = normalize_request({"version": 2, "duration": "6/24", "prompt": "Keep native audio.",
+        "media": [{"id": "source", "asset": "source", "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [{"frame": 0}, {"frame": 6}]}]})
+    whole_prepared = prepare_request(whole, asset_map={"source": str(source)})
+    kept = compose_candidate(preparation=whole_prepared, generated=source, source=source,
+                             out_dir=tmp_path / "whole")
+    native = kept["preservation_evidence"]["exact_delivery"]["audio"]
+    assert native["rate"] == 44100 and native["samples"] == 11025
+    assert verify_candidate(preparation=whole_prepared, composition=kept, source=source)["status"] == "verified"
+    request = normalize_request({"version": 2, "duration": "5/24", "prompt": "Keep native audio.",
+        "media": [{"id": "source", "asset": "source", "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [{"frame": 0}, {"frame": 5}]}]})
+    prepared = prepare_request(request, asset_map={"source": str(source)})
+    with pytest.raises(CompositionError, match="native-rate audio has non-integral sample endpoints"):
+        compose_candidate(preparation=prepared, generated=source, source=source, out_dir=tmp_path / "out")
