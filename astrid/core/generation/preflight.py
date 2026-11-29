@@ -522,8 +522,9 @@ def _empty_discovery(scan):
     Its optional Pinokio phase can also run out of budget. Recheck those
     boundaries without changing its public servers/errors/Pinokio semantics.
     """
-    from .desktop_install import DESKTOP_CANDIDATE_PORTS
     from astrid.packs.vibecomfy import local
+
+    from .desktop_install import DESKTOP_CANDIDATE_PORTS
 
     default = "http://127.0.0.1:8188"
     for port in DESKTOP_CANDIDATE_PORTS:
@@ -568,9 +569,10 @@ def inspect_existing_selection(selection):
     A discovered record is still unbound; only an explicit later placement
     command can change the user's selected job identity. No writer is called.
     """
+    from astrid.packs.vibecomfy import local
+
     from . import desktop_install
     from .targets import TargetRecord, TargetSelection
-    from astrid.packs.vibecomfy import local
 
     record = selection.record
     url = record.endpoint

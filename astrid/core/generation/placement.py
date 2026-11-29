@@ -144,7 +144,9 @@ def resolve_placement(request: Mapping[str, Any] | Placement | None = None, *,
     # above a saved Runtime placement, but below a request for a place.
     if not over:
         import os
+
         from .targets import normalize_target
+
         override = os.environ.get("VIBECOMFY_COMFYUI_URL")
         if override is not None:
             over = {"kind": "attached", "endpoint": normalize_target({"endpoint": override}).endpoint}

@@ -119,7 +119,8 @@ def read_registrations(environ=None, *, registry=None, read_text=None):
     environ = os.environ if environ is None else environ
     registry = _windows_registry if registry is None else registry
     if read_text is None:
-        read_text = lambda path: Path(path).read_text(encoding="utf-8")
+        def read_text(path):
+            return Path(path).read_text(encoding="utf-8")
 
     try:
         entries = registry()
