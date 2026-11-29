@@ -47,7 +47,7 @@ agent:
   required_context:
   - docs/SKILL.md
   - docs/reference.md
-  - astrid generate templates list
+  - docs/recipes/source-free.json
 documentation:
   kind: skill
   path: docs/SKILL.md
