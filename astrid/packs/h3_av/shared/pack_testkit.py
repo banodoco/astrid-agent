@@ -1,0 +1,418 @@
+"""CPU contribution measurements in a disposable interpreter, never admission.
+
+This is an observation harness, not a sandbox for hostile Python. It exercises
+real Comfy sampling with a tiny randomly initialized H3; it proves no live quality.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+from .contributions import ContributionSnapshot
+
+PIN_FILE = Path(__file__).parents[1] / 'testkit/engine.json'
+
+
+def _digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
+
+
+def measure(snapshot: ContributionSnapshot, builders: dict[str, str], *, engine: Path,
+            scratch: Path, receipt: Path | None = None, timeout: int = 90) -> dict:
+    """Run the admitted selection, with explicit ``id -> /file.py:callable`` adapters.
+
+    An adapter receives a TestContext with real patcher, conditioning, latent,
+    scratch and routes. Import and execution are observed in the child. No provider
+    is discovered, installed, or re-admitted here. Use an adapter around node calls.
+    """
+    selected = sorted(snapshot.document['selected'])
+    if sorted(builders) != selected:
+        raise ValueError('test kit builders must exactly match the admitted selection')
+    scratch = scratch.resolve()
+    scratch.mkdir(parents=True, exist_ok=True)
+    request = {'snapshot': snapshot.as_dict(), 'snapshot_digest': snapshot.digest,
+               'builders': builders, 'engine': str(engine.resolve()), 'scratch': str(scratch)}
+    if receipt is not None and receipt.exists():
+        raise FileExistsError(f'test kit receipts are immutable; choose a new path: {receipt}')
+    probes = []
+    groups = [[owner] for owner in selected] + [selected] if len(selected) > 1 else [selected]
+    for index, group in enumerate(groups):
+        request['owners'] = group
+        request_path = scratch / f'testkit-request-{index}.json'
+        result_path = scratch / f'testkit-result-{index}.json'
+        result_path.unlink(missing_ok=True)
+        request_path.write_text(json.dumps(request))
+        command = [sys.executable, '-m', __name__, str(request_path), str(result_path)]
+        child = subprocess.run(command, text=True, capture_output=True, timeout=timeout,
+                               env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1', 'CUDA_VISIBLE_DEVICES': ''})
+        if child.returncode or not result_path.is_file():
+            raise RuntimeError(f'engine_deps test kit failed ({child.returncode}):\n{child.stdout}\n{child.stderr}')
+        probes.append(json.loads(result_path.read_text()))
+    result = probes[-1]
+    result['individual_measurements'] = probes[:-1]
+    for probe in probes[:-1]:
+        for finding in probe['findings']:
+            result['findings'].append(f"{probe['selected'][0]}: {finding}")
+    result['findings'] = sorted(set(result['findings']))
+    if result['findings']:
+        result['status'] = 'refused'
+    result.pop('receipt_digest')
+    result['receipt_digest'] = _digest(result)
+    if receipt is not None and result['status'] == 'verified compiles':
+        receipt.parent.mkdir(parents=True, exist_ok=True)
+        with receipt.open('x') as stream:
+            stream.write(json.dumps(result, sort_keys=True, indent=2) + '\n')
+    return result
+
+
+def _identity(engine: Path) -> dict:
+    pins = json.loads(PIN_FILE.read_text())
+    revision = subprocess.check_output(['git', '-C', str(engine), 'rev-parse', 'HEAD'], text=True).strip()
+    dirty = subprocess.check_output(['git', '-C', str(engine), 'status', '--porcelain', '--untracked-files=no'], text=True)
+    if revision != pins['comfyui']['revision'] or dirty:
+        raise ValueError('engine_deps requires the exact clean pinned ComfyUI checkout')
+    import importlib.metadata
+    for package, version in pins['packages'].items():
+        actual = importlib.metadata.version(package)
+        if actual != version:
+            raise ValueError(f'engine_deps pin mismatch: {package} expected {version}, actual {actual}')
+    return pins
+
+
+def _engine(engine: Path):
+    sys.path.insert(0, str(engine))
+    import comfy.options
+    comfy.options.enable_args_parsing(False)
+    from comfy.cli_args import args
+    args.cpu = True
+    import comfy.ops
+    import torch
+    from comfy import latent_formats, model_base, model_patcher, samplers, supported_models_base
+    from comfy.nested_tensor import NestedTensor
+
+    class TinyConfig(supported_models_base.BASE):
+        unet_extra_config = {}
+        latent_format = latent_formats.MiniMaxH3AV
+        custom_operations = comfy.ops.disable_weight_init
+        sampling_settings = {'shift': 12.0, 'audio_shift': 3.0}
+
+    config = TinyConfig(dict(hidden_size=12, num_layers=1, token_refiner_num_layers=0,
+        num_attention_heads=1, attention_head_dim=12, ffn_hidden_size=24, text_dim=12,
+        timestep_input_dim=4, time_embed_hidden_size=12, time_embed_dim=12,
+        rope_inv_freq_len=2, dtype=torch.float32))
+    model = model_base.MiniMaxH3(config, device=torch.device('cpu'))
+    with torch.inference_mode():
+        for parameter in model.parameters():
+            parameter.fill_(0.01)
+        model.diffusion_model.rope.inv_freq.fill_(1.0)
+    patcher = model_patcher.ModelPatcher(model, torch.device('cpu'), torch.device('cpu'))
+    samples = NestedTensor([torch.zeros(1, 24, 1, 2, 2), torch.zeros(1, 32, 2, 1)])
+    conditioning = [[torch.zeros(1, 1, 12), {}]]
+
+    def step(context):
+        guider = samplers.CFGGuider(context.patcher)
+        guider.set_conds(context.conditioning, [])
+        guider.set_cfg(1.0)
+        with torch.inference_mode():
+            output = guider.sample(context.latent['samples'], context.latent['samples'],
+                samplers.sampler_object('euler'), torch.tensor([0.5, 0.0]),
+                denoise_mask=context.latent.get('noise_mask'), disable_pbar=True, seed=0)
+        streams = output.unbind()
+        if len(streams) != 2 or not all(bool(torch.isfinite(t).all()) for t in streams):
+            raise ValueError('tiny real H3 step produced invalid output')
+        return [list(t.shape) for t in streams]
+
+    return patcher, samples, conditioning, step
+
+
+def _fingerprint(value, depth=0):
+    if isinstance(value, (str, int, float, bool, type(None))):
+        return value
+    if depth < 3 and isinstance(value, dict):
+        return tuple(sorted((repr(k), _fingerprint(v, depth + 1)) for k, v in value.items()))
+    if depth < 3 and isinstance(value, (list, tuple)):
+        return tuple(_fingerprint(v, depth + 1) for v in value)
+    return id(value)
+
+
+class TestContext:
+    """Explicit inputs to a pack's tiny-model adapter; no hidden host discovery."""
+    def __init__(self, patcher, samples, conditioning, scratch):
+        from aiohttp.web_routedef import RouteTableDef
+        self.patcher = patcher
+        self.conditioning = conditioning
+        self.latent = {'samples': samples}
+        self.scratch = scratch
+        self.routes = RouteTableDef()
+
+
+class _Observer:
+    def __init__(self, context, roots):
+        self.context = context
+        self.roots = roots
+        self.findings = set()
+        self.surfaces = set()
+        self.runtime = set()
+        self.phase = 'build'
+        self.options = []
+        self.conditioning = set()
+        self.routes = set()
+        self.calls = 0
+        self.forward_code = context.patcher.model.diffusion_model._forward.__func__.__code__
+        self.active = False
+        self.busy = False
+        self.home = Path.home()
+        self.globals = self._globals()
+        self.instance = self._instances()
+        self.hooks = self._hooks()
+        self.tensors = {key: value.detach().clone() for key, value in context.patcher.model.state_dict().items()}
+
+    def _globals(self):
+        objects = {}
+        for name, module in list(sys.modules.items()):
+            if name == 'comfy.ldm.minimax' or name.startswith('comfy.ldm.minimax.'):
+                objects[name] = module
+                for key, value in vars(module).copy().items():
+                    if isinstance(value, type) and value.__module__.startswith('comfy.ldm.minimax'):
+                        objects[f'{name}.{key}'] = value
+        return {name: {key: _fingerprint(value) for key, value in vars(obj).copy().items()}
+                for name, obj in objects.items()}
+
+    def _instances(self):
+        return {name: {key: _fingerprint(v) for key, v in vars(module).copy().items()
+                       if key not in ('_parameters', '_buffers', '_modules', '_forward_hooks', '_forward_pre_hooks')}
+                for name, module in self.context.patcher.model.named_modules()}
+
+    def _hooks(self):
+        return {name: (set(module._forward_hooks), set(module._forward_pre_hooks))
+                for name, module in self.context.patcher.model.named_modules()}
+
+    def capture(self):
+        if self.busy:
+            return
+        self.busy = True
+        try:
+            previous = set(self.surfaces)
+            p = self.context.patcher
+            for path in p.object_patches:
+                self.surfaces.add(f'object_patch:{path}')
+            for key in set(p.patches) | set(p.weight_wrapper_patches):
+                self.surfaces.add(f'weights:{key}')
+            for options in [p.model_options, *self.options]:
+                transformer = options.get('transformer_options', options)
+                for wrappers in (p.wrappers, transformer.get('wrappers', {})):
+                    for kind, keyed in wrappers.items():
+                        for key, functions in keyed.items():
+                            if functions:
+                                self.surfaces.add(f'wrapper:{kind}/{key}')
+                for category, values in transformer.get('patches_replace', {}).items():
+                    for key in values:
+                        self.surfaces.add(f'patch_replace:{category}/{key!r}')
+                for category in transformer.get('patches', {}):
+                    self.findings.add(f'unsupported unkeyed patch: {category}')
+                if options.get('denoise_mask_function') is not None:
+                    self.surfaces.add('denoise_mask_fn')
+                if options.get('model_function_wrapper') is not None:
+                    self.surfaces.add('wrapper:apply_model/legacy')
+            import torch
+            for key, value in p.model.state_dict().items():
+                if key not in self.tensors or not torch.equal(value, self.tensors[key]):
+                    self.surfaces.add(f'weights:{key}')
+            current_hooks = self._hooks()
+            for module, hooks in current_hooks.items():
+                if hooks != self.hooks.get(module, (set(), set())):
+                    self.surfaces.add(f'forward_hook:{module}')
+            current = self._globals()
+            for owner in set(current) | set(self.globals):
+                old, new = self.globals.get(owner, {}), current.get(owner, {})
+                for key in set(old) | set(new):
+                    if old.get(key) != new.get(key):
+                        self.findings.add(f'global patch: {owner}.{key}')
+            instances = self._instances()
+            for name, attrs in instances.items():
+                old = self.instance.get(name, {})
+                for key in set(old) | set(attrs):
+                    # Engine lifecycle fields are not instance patches. Methods
+                    # and new public attributes on diffusion modules are.
+                    if name.startswith('diffusion_model') and not key.startswith('_') and old.get(key) != attrs.get(key):
+                        self.surfaces.add(f'object_patch:{name}.{key}')
+            if 'noise_mask' in self.context.latent:
+                self.findings.add('forbidden latent write: noise_mask')
+            if self.phase == 'step':
+                self.runtime.update(self.surfaces - previous)
+            self.conditioning.update(key for _, metadata in self.context.conditioning for key in metadata)
+        finally:
+            self.busy = False
+
+    def trace(self, frame, event, arg):
+        if self.active and event == 'call' and frame.f_code is self.forward_code:
+            self.calls += 1
+            self.capture()
+        if self.active and not self.busy and event in ('line', 'return'):
+            filename = frame.f_code.co_filename
+            if any(filename == root or filename.startswith(str(Path(root).parent) + os.sep) for root in self.roots):
+                self.capture()
+        return self.trace
+
+    def audit(self, event, arguments):
+        if not self.active or self.busy:
+            return
+        if event in ('socket.connect', 'socket.bind', 'subprocess.Popen', 'os.system', 'os.fork'):
+            self.findings.add(f'forbidden external effect: {event}')
+            raise PermissionError(event)
+        path = None
+        writing = False
+        if event == 'open':
+            path, mode, flags = arguments
+            writing = (isinstance(mode, str) and any(c in mode for c in 'wax+')) or bool(flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC))
+        elif event in ('os.listdir', 'os.scandir'):
+            path = arguments[0]
+        elif event in ('os.remove', 'os.rmdir', 'os.mkdir', 'os.rename', 'os.link', 'os.symlink', 'os.chmod', 'os.truncate'):
+            path, writing = arguments[0], True
+            if event in ('os.rename', 'os.link', 'os.symlink'):
+                for other in arguments[:2]:
+                    self._file(other, True)
+        if path is not None:
+            self._file(path, writing)
+
+    def _file(self, path, writing):
+        if isinstance(path, int):
+            return
+        target = Path(os.fsdecode(path)).resolve()
+        if writing and not target.is_relative_to(self.context.scratch):
+            self.findings.add(f'write outside managed scratch: {target}')
+            raise PermissionError(str(target))
+        if not writing and target.is_relative_to(self.home) and not target.is_relative_to(self.context.scratch):
+            self.findings.add(f'user-folder read: {target}')
+            raise PermissionError(str(target))
+
+    def start(self):
+        import os as os_module
+
+        import comfy.patcher_extension as extension
+        from aiohttp.web_routedef import RouteTableDef
+        original_wrappers = extension.get_all_wrappers
+        original_getitem = os_module._Environ.__getitem__
+        original_route = RouteTableDef.route
+        observer = self
+
+        def getenv(env, key):
+            if observer.active:
+                # Restrict this finding to a provider's execution stack; torch
+                # internals can read their own process-level tuning variables.
+                frame = sys._getframe(1)
+                while frame:
+                    if any(frame.f_code.co_filename == root or frame.f_code.co_filename.startswith(str(Path(root).parent) + os.sep) for root in observer.roots):
+                        observer.findings.add(f'environment read: {os.fsdecode(key)}')
+                        break
+                    frame = frame.f_back
+            return original_getitem(env, key)
+
+        def route(table, method, path, **kwargs):
+            observer.routes.add(f'{method} {path}')
+            return original_route(table, method, path, **kwargs)
+
+        def wrappers(kind, options, is_model_options=False):
+            if options is not None and all(options is not old for old in observer.options):
+                observer.options.append(options)
+            observer.capture()
+            return original_wrappers(kind, options, is_model_options)
+
+        extension.get_all_wrappers = wrappers
+        os_module._Environ.__getitem__ = getenv
+        RouteTableDef.route = route
+        sys.addaudithook(self.audit)
+        sys.settrace(self.trace)
+        self.active = True
+
+
+def _run(request):
+    snapshot = ContributionSnapshot.restore(request['snapshot'], request['snapshot_digest'])
+    pins = _identity(Path(request['engine']))
+    patcher, samples, conditioning, step = _engine(Path(request['engine']))
+    scratch = Path(request['scratch'])
+    context = TestContext(patcher, samples, conditioning, scratch)
+    # Warm the exact real CPU path before observing provider effects. This also
+    # makes baseline call count explicit instead of charging it to a pack.
+    baseline_shapes = step(context)
+    entries = {}
+    identities = {}
+    for owner, entry in sorted(request['builders'].items()):
+        if owner not in request['owners']:
+            continue
+        filename, symbol = entry.rsplit(':', 1)
+        filename = str(Path(filename).resolve())
+        entries[owner] = (filename, symbol)
+        identities[owner] = {'source_tree_sha256': _digest({str(path.relative_to(Path(filename).parent)): hashlib.sha256(path.read_bytes()).hexdigest() for path in sorted(Path(filename).parent.rglob('*.py'))}), 'adapter_sha256': hashlib.sha256(Path(filename).read_bytes()).hexdigest(), 'symbol': symbol}
+    observer = _Observer(context, [filename for filename, _ in entries.values()])
+    # Trace the actual DiT core, including direct calls bypassing nn.Module hooks.
+    observer.start()
+    shapes = None
+    try:
+        for owner, (filename, symbol) in entries.items():
+            spec = importlib.util.spec_from_file_location('_h3_kit_' + owner.replace('.', '_'), filename)
+            sys.path.insert(0, str(Path(filename).parent))
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            getattr(module, symbol)(context)
+            observer.capture()
+        observer.phase = 'step'
+        shapes = step(context)
+        observer.capture()
+    except Exception as exc:  # noqa: BLE001 -- report arbitrary provider failures at the process boundary
+        observer.findings.add(f'execution refused: {type(exc).__name__}: {exc}')
+    finally:
+        observer.active = False
+        sys.settrace(None)
+    footprints = {owner: value for owner, value in snapshot.as_dict()['footprints'].items() if owner in entries}
+    declared = {write['surface'] for footprint in footprints.values() for write in footprint['writes']}
+    observed = observer.surfaces
+    hooks = {hook for footprint in footprints.values() for hook in footprint.get('runtime_hooks', [])}
+    for hook in sorted(observer.runtime - hooks):
+        observer.findings.add(f'undeclared runtime hook: {hook}')
+    for hook in sorted(hooks - observer.runtime):
+        observer.findings.add(f'unobserved runtime hook: {hook}')
+    for surface in sorted(observed - declared):
+        observer.findings.add(f'undeclared surface: {surface}')
+    for surface in sorted(declared - observed):
+        observer.findings.add(f'unobserved declared surface: {surface}')
+    # One native CFG=1 Euler evaluation; footprint costs are extra evaluations.
+    expected_calls = 1 + sum(footprint['cost'][0] for footprint in footprints.values())
+    if observer.calls != expected_calls:
+        observer.findings.add(f'model-call count: declared {expected_calls}, observed {observer.calls}')
+    if shapes != baseline_shapes:
+        observer.findings.add(f'output shapes: expected {baseline_shapes}, observed {shapes}')
+    result = {'api': 1, 'status': 'refused' if observer.findings else 'verified compiles',
+        'kit_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        'snapshot_digest': snapshot.digest, 'engine': pins, 'adapters': identities,
+        'selected': sorted(entries), 'observed': {'surfaces': sorted(observed),
+            'runtime_hooks': sorted(observer.runtime), 'model_calls': observer.calls, 'baseline_model_calls': 1,
+            'conditioning_keys': sorted(observer.conditioning), 'http_routes': sorted(observer.routes),
+            'worker_routes_reachable': False, 'output_shapes': shapes},
+        'findings': sorted(observer.findings),
+        'limits': ['one CPU step on tiny initialized H3; no trained weights or live output claim',
+                   'Python observation harness, not a hostile-code sandbox',
+                   'runtime path coverage is adapter/input specific; no unexecuted path claim']}
+    result['receipt_digest'] = _digest(result)
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('request', type=Path)
+    parser.add_argument('result', type=Path)
+    args = parser.parse_args()
+    request = json.loads(args.request.read_text())
+    result = _run(request)
+    args.result.write_text(json.dumps(result, sort_keys=True, indent=2) + '\n')
+
+
+if __name__ == '__main__':
+    main()
