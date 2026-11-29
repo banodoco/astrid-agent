@@ -235,3 +235,50 @@ def test_detached_cli_undo_redo_app_loader(tmp_path, monkeypatch):
         assert result.returncode == 0, result.stderr
         loaded = json.loads(result.stdout)
         assert next(action for row in loaded['rows'] for action in row['actions'] if action['id'] == 'video')['start'] == start
+
+
+@pytest.mark.parametrize('fixture', ['recipe_parent_media.json', 'recipe_m2_app_clip_scalar_fields.json'])
+def test_native_multi_command_golden(fixture, tmp_path):
+    from astrid.sdk.timeline.commands import execute
+    from tests.editing_conformance.fixture_loader import load_fixture
+
+    golden = load_fixture(Path(__file__).parent / 'fixtures' / fixture)
+    plan = execute(golden['bundle'], golden['commands'], verified_media=golden.get('verified_media', ()))
+    assert plan.bundle == golden['after_bundle']
+    assert plan.records == golden['records']
+    path = tmp_path / 'pure-bundle.json'
+    path.write_text(json.dumps(plan.bundle, sort_keys=True))
+    assert json.loads(path.read_text()) == golden['after_bundle']
+
+
+@pytest.mark.parametrize('index', [0, 1])
+def test_native_placement_move_golden(index, tmp_path):
+    from astrid.sdk.timeline.commands import execute
+    from astrid.sdk.timeline.commit import bundle_from_document, document_from_bundle
+    from tests.editing_conformance.fixture_loader import load_fixture
+
+    case = load_fixture(Path(__file__).parent / 'fixtures' / 'recipe_m2_placement.json')['cases'][index]
+    plan = execute(bundle_from_document(case['input']), [case['command']])
+    assert plan.records == case['records']
+    output = document_from_bundle(plan.bundle)
+    assert output == case['output']
+    path = tmp_path / 'pure-command-output.json'
+    path.write_text(json.dumps(output, sort_keys=True))
+    assert document_from_bundle(bundle_from_document(json.loads(path.read_text()))) == output
+
+
+def test_native_occurrence_create_and_inverse(tmp_path):
+    from astrid.sdk.timeline.commands import execute
+    from astrid.sdk.timeline.commit import bundle_from_document, document_from_bundle
+    from tests.editing_conformance.test_recipe_m1_commands import inverse
+    from tests.editing_conformance.test_recipe_occurrence_create import birth, empty_bundle
+    from tests.editing_conformance.test_recipe_occurrence_duplicate import accepted
+
+    original = empty_bundle()
+    plan = execute(original, [birth(original, on=1)])
+    output = document_from_bundle(plan.bundle)
+    path = tmp_path / 'pure-command-output.json'
+    path.write_text(json.dumps(output, sort_keys=True))
+    reloaded = bundle_from_document(json.loads(path.read_text()))
+    undone = inverse(reloaded, accepted(plan.records, original, reloaded))
+    assert document_from_bundle(undone.bundle, source_bundles=(original, reloaded)) == document_from_bundle(original)
