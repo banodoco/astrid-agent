@@ -101,7 +101,7 @@ def _plain_request(inputs: Mapping[str, Any], files: Mapping[str, Any], facts: A
     if image:
         raw_frames = (inputs or {}).get("frames")
         frames = 120 if raw_frames is None else int(raw_frames)
-        return ({**base, "duration": frames / 24, "media": [
+        return ({**base, "duration": f"{frames}/24", "media": [
             {"id": "look", "asset": "image_ref", "role": "reference", "modality": "image"}]},
             {"image_ref": str(image)})
     if (inputs or {}).get("frames") is not None:
@@ -120,7 +120,7 @@ def _plain_request(inputs: Mapping[str, Any], files: Mapping[str, Any], facts: A
             raise ValueError("h3 video_ref needs a measurable video duration") from exc
     if duration_frames <= 0:
         raise ValueError("h3 video_ref is shorter than one 24 fps frame")
-    duration = duration_frames / 24
+    duration = f"{duration_frames}/24"
     return ({**base, "duration": duration, "media": [{
         "id": "source", "asset": "video_ref", "role": "timeline", "modality": "video",
         "at": {"frame": 0}, "range": [0.0, duration],

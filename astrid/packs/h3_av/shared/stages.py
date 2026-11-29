@@ -212,7 +212,7 @@ def compile_stages(request: H3Request, files: Mapping[str, Any], destination: Pa
     # An existing conform belongs to the previously sealed request and input bytes.
     # Check custody before materialization can overwrite any staged asset.
     preparation_dir = destination
-    if (destination / "conformed-source").exists():
+    if (destination.parent / STATE_NAME).exists() or (destination / "conformed-source").exists():
         try:
             previous = load_build_state(destination.parent)
             identities = previous["preparation"]["input_assets"]
