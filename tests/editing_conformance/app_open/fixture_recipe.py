@@ -1,12 +1,14 @@
 """Version 1 local fixture; materialize media and seed a detached checkout."""
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import subprocess
 from pathlib import Path
 
 from astrid.sdk.timeline_checkout import Checkout
+from astrid.sdk.timeline.commit import _digest, _manifest, bundle_from_document
 from tests.editing_conformance.fixture_loader import load_fixture
 
 ROOT = Path(__file__).resolve().parents[2] / 'fixtures' / 'timeline_editing'
@@ -45,5 +47,33 @@ def build(directory: Path) -> Checkout:
     raw['parent']['registry'] = registry
     raw['parent']['config'].update({'tracks': tracks, 'clips': clips, 'output': {'fps': 30, 'resolution': '16x16', 'file': 'out.mp4'},
                                     'bundle': {'schema_version': 1, 'itemsBySchemaRef': {}}})
-    Checkout._pin_initial_base(raw)
-    return Checkout(raw, path=directory / 'draft.json')
+    # Build a real pinned source document, then use the Agent's own adapter.
+    # The tiny fixtures provide the authored rows; local media replaces their
+    # non-content-addressed example IDs so the candidate can be validated.
+    parent = copy.deepcopy(raw['parent'])
+    placements = copy.deepcopy(raw['placements'])
+    shots, internals = [], []
+    for shot_id, row in raw['shots'].items():
+        internal = copy.deepcopy(row['internal_timeline'])
+        for key, entry in internal.get('registry', {}).get('assets', {}).items():
+            source = {'P': 'image', 'R': 'video', 'Q': 'audio'}.get(key, 'image')
+            entry['media_id'] = registry['assets'][source]['media_id']
+        internal_id = 'internal-' + shot_id
+        shot_payload = copy.deepcopy(row.get('payload', {}))
+        shot_payload['internal_timeline_revision_id'] = internal_id
+        shots.append({'shot_id': shot_id, 'revision_id': 'shot-' + shot_id,
+                      'internal_timeline_revision_id': internal_id,
+                      'payload': shot_payload, 'content_digest': _digest(shot_payload)})
+        internals.append({'timeline_id': 't', 'revision_id': internal_id,
+                          'payload': internal, 'content_digest': _digest(internal)})
+    for placement in placements:
+        placement['shot_revision_id'] = 'shot-' + placement['shot_id']
+    parent['occurrences'] = placements
+    parent_revision = {'revision_id': 'rev-0', 'payload': parent, 'content_digest': _digest(parent)}
+    pins = [{'media_id': entry['media_id'], 'content_digest': entry['media_id']}
+            for entry in registry['assets'].values()]
+    document = {'schema_version': 1, 'project_id': raw['project_id'], 'timeline_id': raw['timeline_id'],
+                'parent_revision': parent_revision, 'shot_revisions': shots,
+                'internal_timeline_revisions': internals,
+                'dependency_manifest': _manifest(shots, internals, pins, [])}
+    return Checkout(bundle_from_document(document), path=directory / 'draft.json')

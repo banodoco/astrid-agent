@@ -100,6 +100,7 @@ def test_recipe_saved_provider_has_three_media(tmp_path, monkeypatch):
     from tests.editing_conformance.app_open.fixture_recipe import build
 
     checkout = build(tmp_path / 'first')
+    assert checkout._check_core().valid, checkout._check_core().brief()
     build(tmp_path / 'second')
     first = json.loads((tmp_path / 'first' / 'manifest.json').read_text())
     second = json.loads((tmp_path / 'second' / 'manifest.json').read_text())
