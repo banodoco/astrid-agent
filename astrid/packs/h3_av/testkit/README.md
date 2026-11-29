@@ -91,7 +91,11 @@ server in this harness, and a contribution that tries to bind/connect is refused
 Routes registered on a provider’s own `aiohttp.RouteTableDef` are recorded too,
 including static resources. The tests include positive registration and a
 negative HTTP dependency. Descriptor-relative `os.open` writes resolve against
-the directory fd before opening; unresolved descriptors refuse honestly.
+the directory fd before opening; unresolved descriptors refuse honestly. A
+relative `open(opener=...)` from outside scratch is refused as `unresolvable
+relative open` before invoking the callback: the outer audit event does not
+expose the callback’s target. That event is never suppressed. Native writers
+inside custom openers retain the native-I/O limitation below.
 `sqlite3.connect` outside scratch is refused before opening (SQLite URI filenames
 are unsupported; `:memory:` is allowed).
 

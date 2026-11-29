@@ -112,3 +112,15 @@ def changed_latent_input(context):
     # No option or class patch: the generic output oracle must catch this too.
     for stream in context.latent['samples'].unbind():
         stream.fill_(1.0)
+
+
+def opener_inside(context):
+    dfd = os.open(context.scratch, os.O_RDONLY)
+    try:
+        def opener(path, flags):
+            (context.scratch / 'opener-invoked.txt').write_text('called')
+            return os.open(path, flags, dir_fd=dfd)
+        with open('inside.txt', 'w', opener=opener) as stream:
+            stream.write('ok')
+    finally:
+        os.close(dfd)

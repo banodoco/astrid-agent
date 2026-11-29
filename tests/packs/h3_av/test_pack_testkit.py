@@ -329,11 +329,19 @@ def test_dir_fd_write_outside_scratch_is_refused(tmp_path, builder):
     assert not receipt.exists()
 
 
-def test_dir_fd_write_inside_scratch_is_allowed(tmp_path):
-    result, receipt = final_run(tmp_path, 'dirfd_open_inside')
-    assert result['status'] == 'verified compiles', result
-    assert (tmp_path / 'scratch/inside.txt').read_bytes() == b'ok'
-    assert receipt.exists()
+@pytest.mark.parametrize('builder', ['dirfd_open_inside', 'opener_inside'])
+def test_dir_fd_write_inside_scratch_is_allowed(tmp_path, builder):
+    result, receipt = final_run(tmp_path, builder)
+    if builder == 'opener_inside':
+        assert result['status'] == 'refused', result
+        assert 'unresolvable relative open: inside.txt (custom opener)' in result['findings']
+        assert not (tmp_path / 'scratch/opener-invoked.txt').exists()
+        assert not (tmp_path / 'scratch/inside.txt').exists()
+        assert not receipt.exists()
+    else:
+        assert result['status'] == 'verified compiles', result
+        assert (tmp_path / 'scratch/inside.txt').read_bytes() == b'ok'
+        assert receipt.exists()
 
 
 def test_provider_own_route_table_is_recorded(tmp_path):

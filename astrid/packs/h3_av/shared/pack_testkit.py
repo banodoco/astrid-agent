@@ -380,6 +380,8 @@ class _Observer:
 
     def start(self):
         import os as os_module
+        import builtins
+        import io
 
         import comfy.patcher_extension as extension
         import torch.nn.modules.module as module_api
@@ -387,6 +389,7 @@ class _Observer:
         original_route = RouteTableDef.route
         original_static = RouteTableDef.static
         original_open = os_module.open
+        original_builtin_open = builtins.open
         original_wrappers = extension.get_all_wrappers
         original_getitem = os_module._Environ.__getitem__
         observer = self
@@ -408,6 +411,17 @@ class _Observer:
                 observer.options.append(options)
             observer.capture()
             return original_wrappers(kind, options, is_model_options)
+
+        def open_with_opener(file, *args, **kwargs):
+            # A custom opener may reinterpret a relative filename. CPython
+            # audits the outer open before invoking it, without its dir_fd.
+            # Never suppress that event or run an ambiguous callback first.
+            if observer.active and kwargs.get('opener') is not None:
+                path = Path(os.fsdecode(file))
+                if not path.is_absolute() and not path.resolve().is_relative_to(observer.context.scratch):
+                    observer.findings.add(f'unresolvable relative open: {os.fsdecode(file)} (custom opener)')
+                    raise PermissionError(os.fsdecode(file))
+            return original_builtin_open(file, *args, **kwargs)
 
         def open_relative(path, flags, mode=0o777, *, dir_fd=None):
             # The CPython open audit event omits dir_fd. Resolve before calling
@@ -440,6 +454,8 @@ class _Observer:
 
         RouteTableDef.route = route
         RouteTableDef.static = static
+        builtins.open = open_with_opener
+        io.open = open_with_opener
         os_module.open = open_relative
         extension.get_all_wrappers = wrappers
         os_module._Environ.__getitem__ = getenv
@@ -456,6 +472,9 @@ class _Observer:
             setattr(module_api, name, observe_global_registration(getattr(module_api, name)))
         sys.addaudithook(self.audit)
         sys.settrace(self.trace)
+        # Instrumentation changes shared builtins too; capture it before any
+        # provider module is imported, rather than charging our hooks to it.
+        self.globals = self._globals()
         self.active = True
 
 
