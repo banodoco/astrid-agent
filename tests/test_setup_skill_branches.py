@@ -16,6 +16,7 @@ import pytest
 from astrid.core.generation import engine_readiness
 from astrid.packs.vibecomfy import local as local_scan
 from tests.packs.runpod.conftest import (  # noqa: F401
+    acknowledged_watchdog as acknowledged_watchdog,
     lease_https_transport as lease_https_transport,
     pod_watchdog_transport as pod_watchdog_transport,
 )
@@ -338,61 +339,64 @@ def test_runpod_setup_from_pristine_settings_preserves_choices_and_quotes_withou
     from astrid.sdk.client import AstridClient
     from astrid.sdk.generation import GenerationFacade
 
-    c = small_lease
-    raw = {**c.raw, "budget_cap_usd": 5.0}
-    prefs = RunPodPreferences.from_mapping(raw)
-    c.owner.preferences = prefs
-    owner = c.fresh()
-    assert settings.read(legacy_path=tmp_path / "missing").content == settings.empty_document()
-    calls = []
+    # The shared paid-claim fixture seeds a saved policy. Keep that fixture intact
+    # and run this first-setup journey against its own genuinely pristine Runtime store.
+    with settings.using(type(generation_settings_store)()) as pristine_store:
+        c = small_lease
+        raw = {**c.raw, "budget_cap_usd": 5.0}
+        prefs = RunPodPreferences.from_mapping(raw)
+        c.owner.preferences = prefs
+        owner = c.fresh()
+        assert settings.read(legacy_path=tmp_path / "missing").content == settings.empty_document()
+        calls = []
 
-    class Client:
-        def __enter__(self): return self
-        def __exit__(self, *args): pass
-        def invoke_result(self, action, **kwargs):
-            policy = json.loads(kwargs["inputs"]["placement_policy"])
-            assert RunPodPreferences.from_mapping(policy["preferences"]) == prefs
-            calls.append(action)
-            if action == "runpod.setup":
-                result = owner.setup()
-                return SimpleNamespace(ok=True, raw_result={"payload": {"target_operation": result}})
-            assert action == "runpod.status" and kwargs["inputs"]["include_quote"]
-            offer = c.owner.observe_offer()
-            result = {"offer": {"gpu_type": offer.gpu_type, "hourly_usd": offer.hourly_usd},
-                      "offer_digest": offer.digest(prefs)}
-            return SimpleNamespace(ok=True, raw_result={"result": {"payload": {"target_operation": result}}})
+        class Client:
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def invoke_result(self, action, **kwargs):
+                policy = json.loads(kwargs["inputs"]["placement_policy"])
+                assert RunPodPreferences.from_mapping(policy["preferences"]) == prefs
+                calls.append(action)
+                if action == "runpod.setup":
+                    result = owner.setup()
+                    return SimpleNamespace(ok=True, raw_result={"payload": {"target_operation": result}})
+                assert action == "runpod.status" and kwargs["inputs"]["include_quote"]
+                offer = c.owner.observe_offer()
+                result = {"offer": {"gpu_type": offer.gpu_type, "hourly_usd": offer.hourly_usd},
+                          "offer_digest": offer.digest(prefs)}
+                return SimpleNamespace(ok=True, raw_result={"result": {"payload": {"target_operation": result}}})
 
-    client = Client()
-    monkeypatch.setattr(AstridClient, "open_from_launcher", lambda: client)
-    runpod_doc = _SETUP.parents[2] / "astrid/packs/runpod/docs/SKILL.md"
-    snippet = _guide_command('"runpod.setup", kind="action"', runpod_doc)
-    exec(snippet, {"preferences": raw})
-    saved = settings.read().content["machines"]["runpod"]
-    assert saved == prefs.as_mapping()
+        client = Client()
+        monkeypatch.setattr(AstridClient, "open_from_launcher", lambda: client)
+        runpod_doc = _SETUP.parents[2] / "astrid/packs/runpod/docs/SKILL.md"
+        snippet = _guide_command('"runpod.setup", kind="action"', runpod_doc)
+        exec(snippet, {"preferences": raw})
+        saved = settings.read().content["machines"]["runpod"]
+        assert saved == prefs.as_mapping()
 
-    monkeypatch.setattr(cli, "_open_client", lambda: nullcontext(client))
-    monkeypatch.setattr(settings, "transport_of", lambda _: generation_settings_store)
-    path = tmp_path / "generation.json"
-    checkout = _CHECKOUT
-    checkin = _CHECKIN
-    assert cli.main([arg.replace("/absolute/path/generation.json", str(path)) for arg in checkout[1:]]) == 0
-    document = json.loads(path.read_text())
-    document["placement"] = {"kind": "runpod"}
-    path.write_text(json.dumps(document))
-    assert cli.main([arg.replace("/absolute/path/generation.json", str(path)) for arg in checkin[1:]]) == 0
-    assert settings.read().content["machines"]["runpod"] == saved
-    offer_args = cli._parser().parse_args(_DESCRIBE[1:])
-    quote = GenerationFacade().describe(placement=offer_args.placement, engine=offer_args.engine, client=client)
-    assert quote["offer"]["gpu_type"] == prefs.gpu_types[0]
-    grant = replace(c.grant, offer_digest=quote["offer_digest"], max_usd=5.0)
-    assert c.owner.consented_offer(grant, c.owner.clock())[0] == c.offer
-    with pytest.raises(PaidSelectionError, match="ceiling"):
-        c.owner.consented_offer(replace(grant, max_usd=5.01), c.owner.clock())
-    with pytest.raises(PaidSelectionError, match="consent"):
-        c.owner.consented_offer(replace(grant, consent=()), c.owner.clock())
-    assert calls == ["runpod.setup", "runpod.status"]
-    assert c.creates == 0 and not c.owner.path.exists()
-    capsys.readouterr()
+        monkeypatch.setattr(cli, "_open_client", lambda: nullcontext(client))
+        monkeypatch.setattr(settings, "transport_of", lambda _: pristine_store)
+        path = tmp_path / "generation.json"
+        checkout = _CHECKOUT
+        checkin = _CHECKIN
+        assert cli.main([arg.replace("/absolute/path/generation.json", str(path)) for arg in checkout[1:]]) == 0
+        document = json.loads(path.read_text())
+        document["placement"] = {"kind": "runpod"}
+        path.write_text(json.dumps(document))
+        assert cli.main([arg.replace("/absolute/path/generation.json", str(path)) for arg in checkin[1:]]) == 0
+        assert settings.read().content["machines"]["runpod"] == saved
+        offer_args = cli._parser().parse_args(_DESCRIBE[1:])
+        quote = GenerationFacade().describe(placement=offer_args.placement, engine=offer_args.engine, client=client)
+        assert quote["offer"]["gpu_type"] == prefs.gpu_types[0]
+        grant = replace(c.grant, offer_digest=quote["offer_digest"], max_usd=5.0)
+        assert c.owner.consented_offer(grant, c.owner.clock())[0] == c.offer
+        with pytest.raises(PaidSelectionError, match="ceiling"):
+            c.owner.consented_offer(replace(grant, max_usd=5.01), c.owner.clock())
+        with pytest.raises(PaidSelectionError, match="consent"):
+            c.owner.consented_offer(replace(grant, consent=()), c.owner.clock())
+        assert calls == ["runpod.setup", "runpod.status"]
+        assert c.creates == 0 and not c.owner.path.exists()
+        capsys.readouterr()
 
 
 def _generation_setup_section() -> str:
