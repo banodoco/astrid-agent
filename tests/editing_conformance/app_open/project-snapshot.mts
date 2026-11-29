@@ -1,4 +1,5 @@
 // Offline row-3 projection from a saved provider seed, using the actual App loader.
+import './node-guard.cjs';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { parseTimelineBundle } from '@/tools/video-editor/data/typed/timelineBundle.ts';
@@ -40,11 +41,15 @@ async function main() {
     tracks: loaded.tracks.map(track => pick(track, ['id', 'kind', 'label'])),
     clipOrder: loaded.clipOrder, clips,
     rows: loaded.rows.map(row => ({id: row.id, actions: row.actions.map(a => pick(a, ['id', 'start', 'end']))}))};
-  // No R15-incompatible fields are excluded without evidence; the selection is
-  // intentionally explicit and excludes nonsemantic provider URL/revision data.
+  // R15-incompatible fields are not inferred; these are volatile provider fields.
   const result = {format_version: 1, agent_sha: agentSha, app_sha: appSha, snapshot,
     source_bundle_sha256: createHash('sha256').update(JSON.stringify(sorted(seed.bundle))).digest('hex'),
-    projection, excluded_fields: []};
+    projection, excluded_fields: [
+      {path: '$.configVersion', reason: 'provider revision counter; not a timeline edit', source: 'src/tools/video-editor/lib/timeline-data.ts:101'},
+      {path: '$.head', reason: 'revision identity changes across the journey', source: 'src/tools/video-editor/lib/timeline-data.ts:104'},
+      {path: '$.resolvedConfig.registry.*.src', reason: 'resolved provider URLs are environment-dependent', source: 'src/tools/video-editor/lib/timeline-data.ts:108'},
+      {path: '$.signature', reason: 'derived resolved-state signature includes nonsemantic provider data', source: 'src/tools/video-editor/lib/timeline-data.ts:116'},
+    ]};
   process.stdout.write(JSON.stringify(sorted(result)) + '\n');
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });
