@@ -69,21 +69,31 @@ def _assets(tmp_path: Path, *, source=False, look=False, mask=False) -> dict[str
 
 
 def test_plan_records_canonical_spec_bindings_schedule_and_preserve_pass(tmp_path: Path) -> None:
-    request = _source_edit(
-        area={"full_frame": True},
-        extra_video=({"during": [0, 1], "area": {"full_frame": True}, "action": "preserve"},),
-    )
+    request = normalize_request(_authored_source_edit(
+        extra_edits=({"stream": "video", "during": [0, 1], "mask": {"full_frame": True}, "action": "preserve"},),
+    ))
     plan = plan_request(request, asset_map=_assets(tmp_path, source=True), out_dir=tmp_path / "plan")
 
     assert plan["status"] == "planned"
-    assert plan["spec"]["prompt"] == request.value["content"]["prompt"]
+    assert plan["spec"]["prompt"] == request.value["prompt"]
     assert plan["bindings"]["assets"][0]["asset"] == "source.mp4"
     assert plan["bindings"]["runtime"]
     assert plan["mask_schedule"]["video"]["generated_intervals"] == [[1, 3]]
     assert plan["pass_count"] == 1
     assert plan["passes"][0]["reads"] == "source"
-    assert plan["passes"][0]["preserves"][0]["op"] == "preserve"
-    assert plan["passes"][0]["preserve_reads"] == "original_source"
+    preserved = plan["mask_schedule"]["video"]["changes"][1]
+    assert preserved["action"] == "preserve"
+    assert preserved["during"] == [0, 1]
+    assert preserved["area"]["full_frame"] is True
+    assert plan["mask_schedule"]["video"]["protected_intervals"] == [[0, 1], [3, 4]]
+    assert plan["mask_schedule"]["audio"]["protected_intervals"] == [[0, 4]]
+    job = plan["resolved_job"]
+    grant = next(row for row in job["grants"] if row["id"] == "source.edit[1]")
+    assert (grant["stream"], grant["action"], grant["interval"]) == ("video", "preserve", [0, 24])
+    placed = next(row for row in job["placed"] if row["stream"] == "video")
+    assert placed["id"] == "source"
+    assert placed["occurrence"] == grant["occurrence"] == "occurrence-1"
+    assert (placed["clock"], placed["interval"], placed["source_offset"]) == (24, [0, 96], 0)
     assert json.loads(Path(plan["plan_path"]).read_text()) == json.loads(json.dumps(plan))
 
 
