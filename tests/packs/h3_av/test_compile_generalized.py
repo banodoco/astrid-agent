@@ -373,3 +373,34 @@ def test_lower_job_model_preserves_branch_selection():
     }
     _lower_job_model(state)
     assert state["inputs"].branches == tuple(branches)
+
+
+def test_compile_job_first_frame_branch_emits_bound_graph(tmp_path):
+    from PIL import Image
+    from vibecomfy.cli_loader import load_workflow_any
+    from astrid.packs.h3_av.shared.compile import compile_job
+    from astrid.packs.h3_av.shared.generation import describe_capabilities
+
+    reference = tmp_path / "reference.png"
+    Image.new("RGB", (64, 64), "blue").save(reference)
+    prepared = prepare_request(normalize_request({
+        "version": 2, "duration": 1, "prompt": "A subject waves.",
+        "media": [{"id": "subject", "asset": "subject", "role": "reference", "modality": "image"}],
+    }), asset_map={"subject": str(reference)})
+    job = prepared["job"]
+    job["branches"] = [{"id": "first", "encoder": "FirstFrame"}]
+    bindings = {key: prepared[key] for key in ("assets", "occurrence_bindings", "request_digest")}
+    result = compile_job(job, bindings, tmp_path / "compiled")
+    graph = load_workflow_any(result["workflow"]["workflow.py"]["path"]).compile("api", run_inputs=result["workflow_inputs"])
+    target = next(row for row in graph.values() if row["class_type"] == "MiniMaxH3ImageToVideo")
+    values = target["inputs"]
+    assert values["prompt"] == job["prompt"]
+    assert (values["width"], values["height"], values["length"]) == (1024, 576, 39)
+    assert graph[values["first_frame"][0]]["inputs"]["image"] == result["workflow_inputs"]["reference_0"]
+    assert graph[values["clip"][0]]["class_type"] == "CLIPLoader"
+    assert graph[values["vae"][0]]["class_type"] == "VAELoader"
+    assert "last_frame" not in values
+    row = describe_capabilities()["reference"]["encoders"]["FirstFrame"]
+    assert row["node"] == target["class_type"]
+    assert row["source_kind"] == "captured_workflow"
+    assert "unverified" in row["verification"]

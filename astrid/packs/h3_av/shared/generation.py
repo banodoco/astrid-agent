@@ -96,6 +96,17 @@ LIMITS = {
         "source_kind": "astrid_rule",
         "source_ref": "Plan 66 CC-2",
         "status": "compiles",
+        "encoders": {
+            "FirstFrame": {
+                "node": "MiniMaxH3ImageToVideo",
+                "inputs": {"image": 1, "video": 0, "audio": 0},
+                "image_port": "first_frame",
+                "status": "compiles",
+                "verification": "Graph compilation only; live node compatibility is unverified.",
+                "source_kind": "captured_workflow",
+                "source_ref": "astrid/packs/h3_av/workflows/lanpaint_h3_av_generalized/workflow.py#105::104 (schema marked unresolved)",
+            },
+        },
         "limits": {
             "builder_slots": {"value": _BUILDER_SLOT_VALUES, "source_kind": "node_schema", "source_ref": "vibecomfy@55c3948212d23cf037fae8a4c6faad77d33e7279/porting/cache/object_info/comfy_core@cpu-runtime.json#MiniMaxH3ReferenceToVideo.inputs.optional.ref_images,ref_videos,ref_audios.template.max"},
             "clip_seconds": {"value": [2, 15], "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-2"},
