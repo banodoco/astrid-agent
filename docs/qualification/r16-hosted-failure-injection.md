@@ -1,5 +1,19 @@
 # R16 hosted update failure injection investigation
 
+R16-Q-12 follow-up: `update_job.py:1484` explicitly reapplies `old.env` in
+the native worker wrapper. A systemd/manager port-zero override therefore loses
+to the installed R15 port, even if it reaches that process. `service-env.json`
+does not admit a door-port setting (`service.py:41`). The alternatives below
+remain historical designs, not established mechanisms.
+
+The test-only `scripts/journey_r16_fault.py` and
+`scripts/journey_r16_fault_connect.c` now prototype worker-cgroup-scoped native
+connection refusal gated on the real journal's `switched` phase. Every connect
+rereads that phase; `recovering` makes the fault inert before workspace restore,
+without polling to remove a network rule. Offline tests cover its barrier and
+cleanup; no hosted worker, health failure or rollback has been proved. This
+prototype is not wired into the journey workflow.
+
 The R14 rollback helper `scripts/journey_ur_stack.py:update_with_door_port` sets
 `ASTRID_RUNTIME_DOOR_PORT=0` in the environment of its direct `public/install
 --update` subprocess. `astrid/installer/backend.py` uses that variable when it
