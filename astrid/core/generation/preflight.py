@@ -549,17 +549,14 @@ def _empty_discovery(scan):
             or scan["pinokio"].get("available") is not False):
         return default, "discovery_incomplete"
     # Pinokio being unavailable is not itself evidence of a refused connection.
-    try:
-        local._get_json(local._PINOKIO_INFO_URL, timeout=local._PINOKIO_REQUEST_TIMEOUT_SECONDS)
-    except Exception as exc:  # noqa: BLE001 - an unknown Pinokio failure leaves discovery incomplete
-        if _connection_refused(exc):
-            # On Windows an absent APPDATA prevents a complete config read.
-            import os
-            if _platform() == "win32" and not os.environ.get("APPDATA"):
-                return default, "discovery_incomplete"
-            return default, "no_install_found"
-        # This was the optional Pinokio API, not the selected Comfy endpoint.
-        # Do not attribute its timeout or denial to the default Comfy address.
+    if local._bounded_pinokio_refusal():
+        # On Windows an absent APPDATA prevents a complete config read.
+        import os
+        if _platform() == "win32" and not os.environ.get("APPDATA"):
+            return default, "discovery_incomplete"
+        return default, "no_install_found"
+    # A busy/unfinished worker or any response cannot prove original-endpoint
+    # refusal. Do not attribute the optional API's failure to the Comfy address.
     return default, "discovery_incomplete"
 
 

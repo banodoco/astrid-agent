@@ -2,9 +2,14 @@ from __future__ import annotations
 
 import http.client
 import json
+import socket
 import threading
+import time
+import urllib.request
+from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -667,3 +672,187 @@ def test_wan2gp_probe_reads_files_only(tmp_path: Path, capsys: pytest.CaptureFix
     assert local_scan.main(["wan2gp", str(install)]) == 0
     printed = json.loads(capsys.readouterr().out)
     assert printed["is_wan2gp"] is True
+
+
+@contextmanager
+def loopback_observation_server(*, payload=None, status=200, redirect_to=None,
+                                redirect_path=None, drip=None):
+    """Real local transport for the HTTP observation repair's adversarial cases."""
+    requests = []
+    started, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append(self.path)
+            started.set()
+            try:
+                if drip == "headers":
+                    self.connection.sendall(b"HTTP/1.1 200 OK\r\nX-Slow: ")
+                    while not release.wait(0.025):
+                        self.connection.sendall(b"x")
+                    self.connection.sendall(b"\r\nContent-Length: 2\r\n\r\n{}")
+                    return
+                if redirect_to is not None and (redirect_path is None or self.path == redirect_path):
+                    self.send_response(302)
+                    self.send_header("Location", redirect_to + self.path)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                if drip == "body":
+                    self.send_header("Content-Length", "1000000")
+                    self.end_headers()
+                    self.wfile.write(b" ")
+                    self.wfile.flush()
+                    while not release.wait(0.025):
+                        self.wfile.write(b" ")
+                        self.wfile.flush()
+                    return
+                body = json.dumps(payload(self.path) if callable(payload) else payload).encode()
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # A bounded observer may close while the fixture is still sending.
+            finally:
+                finished.set()
+
+        def log_message(self, _format, *_args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=lambda: server.serve_forever(poll_interval=0.01), daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        yield SimpleNamespace(url=f"http://127.0.0.1:{port}", port=port, requests=requests,
+                              started=started, release=release, finished=finished)
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+        if started.is_set():
+            assert finished.wait(2)
+
+
+@contextmanager
+def refusing_loopback_endpoint():
+    # A bound, non-listening socket can time out on macOS. Release the
+    # temporary reservation, then require genuine refusal on this proof host.
+    with socket.socket() as reserved:
+        reserved.bind(("127.0.0.1", 0))
+        port = reserved.getsockname()[1]
+    with socket.socket() as probe:
+        probe.settimeout(1.0)
+        with pytest.raises(ConnectionRefusedError):
+            probe.connect(("127.0.0.1", port))
+    yield SimpleNamespace(url=f"http://127.0.0.1:{port}", port=port, requests=[])
+
+
+def record_real_connections(monkeypatch):
+    connections = []
+    original = socket.create_connection
+
+    def connect(address, *args, **kwargs):
+        connections.append(address)
+        return original(address, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "create_connection", connect)
+    return connections
+
+
+def set_loopback_environment_proxy(monkeypatch, url):
+    for key in ("http_proxy", "HTTP_PROXY"):
+        monkeypatch.setenv(key, url)
+    for key in ("no_proxy", "NO_PROXY"):
+        monkeypatch.setenv(key, "")
+    # Keep the old raw urlopen path sensitive to this environment in the
+    # regression control, even if a preceding test initialized its opener.
+    monkeypatch.setattr(urllib.request, "_opener", None)
+    assert urllib.request.getproxies()["http"] == url
+    assert not urllib.request.proxy_bypass("127.0.0.1")
+
+
+@pytest.mark.parametrize("destination", ["refusing", "responding"])
+def test_pinokio_refusal_observation_never_follows_redirects(destination, monkeypatch):
+    with ExitStack() as stack:
+        target = stack.enter_context(refusing_loopback_endpoint() if destination == "refusing"
+                                     else loopback_observation_server(payload={"home": "/other"}))
+        source = stack.enter_context(loopback_observation_server(redirect_to=target.url))
+        monkeypatch.setattr(local_scan, "_PINOKIO_INFO_URL", source.url + "/pinokio/info")
+        connections = record_real_connections(monkeypatch)
+        assert local_scan._bounded_pinokio_refusal() is False
+        assert source.requests == ["/pinokio/info"]
+        assert target.requests == []
+        assert connections == [("127.0.0.1", source.port)]
+
+
+def test_pinokio_original_refusal_bypasses_environment_proxy(monkeypatch):
+    with refusing_loopback_endpoint() as original, loopback_observation_server(payload={}) as proxy:
+        set_loopback_environment_proxy(monkeypatch, proxy.url)
+        monkeypatch.setattr(local_scan, "_PINOKIO_INFO_URL", original.url + "/pinokio/info")
+        connections = record_real_connections(monkeypatch)
+        assert local_scan._bounded_pinokio_refusal() is True
+        assert proxy.requests == []
+        assert connections == [("127.0.0.1", original.port)]
+
+
+@pytest.mark.parametrize("status", [200, 401, 403, 500])
+def test_pinokio_answer_or_denial_never_proves_absence(status, monkeypatch):
+    with loopback_observation_server(status=status, payload={}) as server:
+        monkeypatch.setattr(local_scan, "_PINOKIO_INFO_URL", server.url + "/pinokio/info")
+        assert local_scan._bounded_pinokio_refusal() is False
+        assert server.requests == ["/pinokio/info"]
+
+
+@pytest.mark.parametrize("drip", ["headers", "body"])
+def test_pinokio_refusal_observation_has_whole_operation_budget(drip, monkeypatch):
+    with loopback_observation_server(drip=drip) as server:
+        monkeypatch.setattr(local_scan, "_PINOKIO_INFO_URL", server.url + "/pinokio/info")
+        started = time.monotonic()
+        assert local_scan._bounded_pinokio_refusal() is False
+        elapsed = time.monotonic() - started
+        assert elapsed < local_scan._PINOKIO_SCAN_BUDGET_SECONDS + 0.3
+        assert server.started.is_set() and not server.release.is_set()
+        assert server.requests == ["/pinokio/info"]
+        if drip == "headers":
+            # Bytes keep arriving inside the inactivity timeout, so the worker
+            # is still live after the caller's whole-operation budget expires.
+            assert local_scan._PINOKIO_SCAN_LOCK.locked()
+            workers = set(threading.enumerate())
+            for _ in range(5):
+                assert local_scan._bounded_pinokio_refusal() is False
+                assert local_scan._bounded_pinokio_discovery(set()) == (None, {}, [], [])
+            assert server.requests == ["/pinokio/info"]
+            assert set(threading.enumerate()) <= workers
+        else:
+            # Receipt of headers is sufficient; no JSON body completion is needed.
+            assert not local_scan._PINOKIO_SCAN_LOCK.locked()
+    assert local_scan._PINOKIO_SCAN_LOCK.acquire(timeout=2)
+    local_scan._PINOKIO_SCAN_LOCK.release()
+
+
+def test_outstanding_scan_prevents_repeated_pinokio_refusal_workers(monkeypatch):
+    with loopback_observation_server(drip="body") as server:
+        monkeypatch.setattr(local_scan, "_PINOKIO_INFO_URL", server.url + "/pinokio/info")
+        connections = record_real_connections(monkeypatch)
+        assert local_scan._bounded_pinokio_discovery(set()) == (None, {}, [], [])
+        assert server.started.is_set() and local_scan._PINOKIO_SCAN_LOCK.locked()
+        workers = set(threading.enumerate())
+        started = time.monotonic()
+        for _ in range(5):
+            assert local_scan._bounded_pinokio_refusal() is False
+            assert local_scan._bounded_pinokio_discovery(set()) == (None, {}, [], [])
+        assert time.monotonic() - started < local_scan._PINOKIO_SCAN_BUDGET_SECONDS
+        assert connections == [("127.0.0.1", server.port)]
+        assert server.requests == ["/pinokio/info"]
+        assert set(threading.enumerate()) <= workers
+        assert not server.release.is_set()
+    assert local_scan._PINOKIO_SCAN_LOCK.acquire(timeout=2)
+    local_scan._PINOKIO_SCAN_LOCK.release()
+    with refusing_loopback_endpoint() as endpoint:
+        monkeypatch.setattr(local_scan, "_PINOKIO_INFO_URL", endpoint.url + "/pinokio/info")
+        assert local_scan._bounded_pinokio_refusal() is True

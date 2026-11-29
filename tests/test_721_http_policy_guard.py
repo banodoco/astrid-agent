@@ -205,7 +205,7 @@ LOOPBACK_HTTP_OPENINGS = {
     ),
     ("astrid/packs/vibecomfy/local.py", "_get_json", "urllib.request.urlopen"): (
         1,
-        "355401289403130d0ca0c4ada7827ccd3f70e1fdece5e688226df7932620461c",
+        "32933443376c67fd684a4d4f506f16b1bcd2b05a027217ba861599efb639f589",
     ),
     # One GET per attempt, up to two per engine and four across one restart.
     # Literal IPv4 loopback only; redirects and environment proxies are disabled.
