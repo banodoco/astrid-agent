@@ -794,6 +794,18 @@ def test_occurrence_delivery_uses_each_trim_and_exact_stereo_clock(tmp_path: Pat
     evidence = result["preservation_evidence"]["exact_delivery"]
     assert evidence["status"] == "byte_identical"
     assert len({row["occurrence"] for row in evidence["occurrences"]}) == 2
+    # A prior pass's output cannot replace the sealed source of kept content.
+    single_request = normalize_request({"version": 2, "prompt": "Keep the bound occurrence.",
+        "duration": f"{frames}/24", "media": [
+            {"id": "kept", "asset": "clip", "role": "timeline", "modality": "video",
+             "at": {"frame": 0}, "range": [{"frame": 1}, {"frame": 3}]}]})
+    single_prepared = prepare_request(single_request, asset_map={"clip": str(source)})
+    restored = compose_candidate(preparation=single_prepared, generated=generated, source=generated,
+                                 out_dir=tmp_path / "restored")
+    assert restored["source"]["sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
+    restored_pcm, _ = compose_module._decode_exact_pcm(Path(restored["candidate"]["path"]))
+    assert restored_pcm[:4000 * 4] == original[2000 * 4:6000 * 4]
+    assert rgb(restored["candidate"]["path"])[:2 * frame_size] == original_rgb[frame_size:3 * frame_size]
     # An off-by-one shift in either channel is not a similarity claim.
     corrupted = tmp_path / "shifted.wav"
     shifted = bytearray(delivered)
