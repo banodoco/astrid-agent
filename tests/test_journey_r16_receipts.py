@@ -117,3 +117,58 @@ def test_projection_chain_rejects_unexplained_changes(field):
     if field == 'reupdate-edit': data['reupdate']['projection']['rows'][0]['actions'][0]['end'] = 8
     if field == 'missing': data['saved'] = {}
     assert projection_chain_errors(**data)
+
+
+def failed_attempt_evidence():
+    data = reupdate_evidence()
+    record = copy.deepcopy(data['record'])
+    record['request']['operation_id'] = 'a' * 32
+    record['final'].update(operation_id='a' * 32, outcome='rolled_back')
+    candidate = {**data['candidate'], 'app': '7' * 40}
+    journal = {'update_job': {'operation_id': 'a' * 32},
+               'candidate': {'root': '/program/versions/new', 'identity': {'release': 16}}}
+    staged = {**data['final'], 'version_id': 'new', 'runtime_instance_id': 'candidate-instance'}
+    return dict(record=record, journal=journal, candidate=candidate, staged=staged)
+
+
+def test_failed_attempt_binds_hosted_operation_and_live_candidate():
+    from scripts.journey_r16_receipts import failed_hosted_attempt_errors
+    assert failed_hosted_attempt_errors(**failed_attempt_evidence()) == []
+
+
+@pytest.mark.parametrize('section,key,value', [
+    ('record', 'request', None), ('record', 'final', None), ('record', 'served', None),
+    ('record', 'intercept_reverted', False), ('journal', 'update_job', {}),
+    ('journal', 'candidate', {}), ('candidate', 'release', 15), ('candidate', 'release', True),
+    ('candidate', 'app', 'bad'), ('candidate', 'agent', 'bad'), ('candidate', 'runtime', 'bad'),
+    ('candidate', 'manifest_sha256', 'bad'), ('staged', 'version_id', 'old'),
+    ('staged', 'tuple', {}), ('staged', 'health', {}), ('staged', 'runtime_instance_id', ''),
+    ('staged', 'manifest_sha256', '0' * 64),
+])
+def test_failed_attempt_rejects_missing_or_mismatched_fields(section, key, value):
+    from scripts.journey_r16_receipts import failed_hosted_attempt_errors
+    data = failed_attempt_evidence()
+    data[section][key] = value
+    assert failed_hosted_attempt_errors(**data)
+
+
+@pytest.mark.parametrize('section,key,value', [
+    ('request', 'method', 'GET'), ('request', 'path', '/other'), ('request', 'origin', 'other'),
+    ('request', 'content_length', True), ('request', 'content_length', 1),
+    ('request', 'authorization', True), ('request', 'cookie', True), ('request', 'status', 500),
+    ('request', 'operation_id', 'bad'), ('final', 'state', 'active'),
+    ('final', 'outcome', 'failed'), ('final', 'operation_id', 'b' * 32),
+    ('served', '/install', 0), ('served', '/install-manifest.json', True),
+])
+def test_failed_attempt_rejects_bad_hosted_record(section, key, value):
+    from scripts.journey_r16_receipts import failed_hosted_attempt_errors
+    data = failed_attempt_evidence()
+    data['record'][section][key] = value
+    assert failed_hosted_attempt_errors(**data)
+
+
+def test_failed_attempt_rejects_non_object_evidence():
+    from scripts.journey_r16_receipts import failed_hosted_attempt_errors
+    data = failed_attempt_evidence()
+    data['staged'] = None
+    assert failed_hosted_attempt_errors(**data)
