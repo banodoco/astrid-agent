@@ -642,6 +642,7 @@ def _fetch_into_folder(item: dict[str, Any], http_client, *, progress=None) -> i
 def _stopped(plan: dict[str, Any], done: list[dict[str, Any]], failed: dict[str, Any], exc: Exception) -> AttachedDownloadRefused:
     """Say truthfully what this run finished and what it did not, so the same digest can be confirmed again."""
     from astrid.core.contracts.errors import TLS_VERIFICATION_CODE, coerce_astrid_error
+
     from .engine_contracts import IntegrityError
 
     code = exc.code if isinstance(exc, AttachedDownloadRefused) else 'download_failed'

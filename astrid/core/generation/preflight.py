@@ -741,6 +741,7 @@ def _compute_binding(plan, observer, device):
     import os
     import time
     from pathlib import Path
+
     from .target_launch import LaunchVerificationError, _match_process
 
     deadline = time.monotonic() + 5.0
@@ -824,8 +825,12 @@ def observe_compute_rung(ladder, selection, *, device, backend, required_operati
         return unknown("interpreter_required", "Access to the selected ComfyUI environment could not be verified.")
 
     from . import gpu_environment
-    from .target_launch import (LaunchVerificationError, ProcLaunchObserver,
-                                prepare_target_launch, _revalidate)
+    from .target_launch import (
+        LaunchVerificationError,
+        ProcLaunchObserver,
+        _revalidate,
+        prepare_target_launch,
+    )
 
     # E validates the actual operator/dtype request before any process runs.
     request, reason, message = gpu_environment._compute_request(
