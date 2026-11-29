@@ -243,6 +243,7 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
         if item["role"] == "reference":
             conditioning.append({"occurrence": occurrence, "id": name, "asset": item["asset"],
                                  "modality": item.get("modality"), "use": item.get("use", "conditioning"),
+                                 **({"audio": item["audio"]} if "audio" in item else {}),
                                  "streams": copy.deepcopy(item.get("resolved_streams", {}))})
             continue
         for stream in (("video",) if item.get("modality") == "image" else
@@ -261,6 +262,7 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
                     selected = [0, int(Fraction(value["duration"]) * clock)]
             count = 1 if item.get("modality") == "image" else selected[1] - selected[0]
             placed.append({"occurrence": occurrence, "id": name, "stream": stream,
+                           "modality": item.get("modality"), "hard": item.get("hard", False),
                            "interval": [start, min(int(Fraction(value["duration"]) * clock), start + count)],
                            "source_offset": selected[0], "clock": clock})
         for index, edit in enumerate(item.get("edit", [])):
@@ -268,8 +270,22 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
             grant = {"id": f"{name}.edit[{index}]", "occurrence": occurrence,
                      "stream": edit["stream"], "interval": list(edit["resolved"]["range"]),
                      "action": edit["action"], "region": edit.get("mask"),
+                     **({"channels": edit["channels"]} if "channels" in edit else {}),
                      "strength": edit.get("strength", 1), "seed": edit.get("seed", settings.get("seed")),
+                     **({"seed_authored": True} if "seed" in edit else {}),
+                     **({"strength_authored": True} if "strength" in edit else {}),
                      "references": [{"id": guide, "occurrence": by_name[guide]} for guide in guides]}
+            mask_id = (grant.get("region") or {}).get("asset")
+            if mask_id is not None:
+                mask_asset = by_asset.get(mask_id, {})
+                grant["region_sha256"] = None
+                if mask_asset.get("status") == "resolved":
+                    try:
+                        grant["region_sha256"] = _file_digest(Path(mask_asset["path"]))
+                    except (OSError, KeyError) as exc:
+                        raise PreparationError(f"grant {grant['id']} mask asset {mask_id!r} cannot be read") from exc
+                    if grant["region_sha256"] != mask_asset.get("sha256"):
+                        raise PreparationError(f"grant {grant['id']} mask asset {mask_id!r} changed during preparation")
             grants.append(grant)
             if grant["stream"] == "video" and grant["action"] == "generate" and grant["strength"] > 0:
                 active_video.append(grant)
@@ -371,6 +387,20 @@ def validate_resolved_job(preparation: Mapping[str, Any]) -> None:
             raise PreparationError(f"{binding['occurrence']}: prepared bytes do not match occurrence binding digest")
         if binding.get("conform") is not None and stable_digest(binding["conform"]) != stable_digest(_conform_identity(preparation.get("source_conform"))):
             raise PreparationError(f"{binding['occurrence']}: conform transform does not match frozen binding")
+    for grant in preparation["job"]["grants"]:
+        mask_id = (grant.get("region") or {}).get("asset")
+        if mask_id is None or "region_sha256" not in grant:
+            continue  # Older sealed records remain readable without resealing.
+        asset = assets.get(mask_id, {})
+        expected = grant["region_sha256"]
+        if expected is None and asset.get("status") != "resolved":
+            continue
+        try:
+            actual = _file_digest(Path(asset["path"]))
+        except (OSError, KeyError, TypeError) as exc:
+            raise PreparationError(f"grant {grant['id']} mask asset {mask_id!r} cannot be read") from exc
+        if not isinstance(expected, str) or asset.get("sha256") != expected or actual != expected:
+            raise PreparationError(f"grant {grant['id']} mask asset {mask_id!r} differs from its sealed digest")
 
 
 def schedule_from_job(preparation: Mapping[str, Any]) -> dict[str, Any]:

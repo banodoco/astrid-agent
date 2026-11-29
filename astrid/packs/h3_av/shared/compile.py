@@ -7,6 +7,7 @@ import json
 import re
 import shutil
 import subprocess
+from dataclasses import asdict, dataclass, is_dataclass
 from fractions import Fraction
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping
@@ -724,6 +725,7 @@ def _resample_audio_mask(values: list[float], ticks: int) -> list[float]:
 def _compile_native_masked_edit(
     request: H3Request, assets: Mapping[str, Path], destination: Path, *, branch: str,
     preparation: Mapping[str, Any] | None = None,
+    controls_resolved: bool = False,
 ) -> dict[str, Any]:
     """Compile a regional source-backed edit to native H3 nodes (no LanPaint).
 
@@ -774,7 +776,7 @@ def _compile_native_masked_edit(
     audio_passes = [p for p in passes if p.operation.stream == "audio" and p.operation.strength > 0]
     references_by_name = {item.name: item for item in spec.refs}
     active_passes = [p for p in video_passes if p.operation.strength > 0]
-    if len(active_passes) > 1:
+    if not controls_resolved and len(active_passes) > 1:
         seeds = {p.operation.seed if p.operation.seed is not None else settings["seed"] for p in active_passes}
         reference_sets = {_reference_port_order(tuple(p.operation.refs),
                                                 {name: ref.modality for name, ref in references_by_name.items()})
@@ -1145,6 +1147,7 @@ def _compile_character_swap_v2(
     destination: Path,
     *,
     branch: str,
+    controls_resolved: bool = False,
 ) -> dict[str, Any]:
     """Compile the opt-in adapter through the current H3 AV generation path.
 
@@ -1187,7 +1190,7 @@ def _compile_character_swap_v2(
         if item["role"] != "timeline":
             continue
         for edit_index, edit in enumerate(item.get("edit", [])):
-            if edit.get("strength", 1) != 1 or "seed" in edit:
+            if not controls_resolved and (edit.get("strength", 1) != 1 or "seed" in edit):
                 raise CompilationError("character_swap_v1 does not bind per-operation strength or seed")
             if edit.get("stream") == "video":
                 mask = edit.get("mask", {})
@@ -1218,7 +1221,7 @@ def _compile_character_swap_v2(
                 continue
             guide_sets.append(tuple(by_id[name] for name in edit["guides"]) if "guides" in edit else all_occurrences)
     modalities = {item["occurrence_id"]: item.get("modality", "") for item in references}
-    if len({_reference_port_order(guides, modalities) for guides in guide_sets}) > 1:
+    if not controls_resolved and len({_reference_port_order(guides, modalities) for guides in guide_sets}) > 1:
         raise CompilationError("regions per pass: grants with different reference sets require separate sequential passes, which this lowering cannot execute")
     selected = guide_sets[0] if guide_sets else None
     conditioning, bindings = _conditioning_rows(request, assets, selected=selected)
@@ -1431,12 +1434,11 @@ def _continuation_bundle(source: Path, destination: Path, settings: Mapping[str,
     return destination
 
 
-def _compile_native_v2(
+def _compile_legacy_native_v2(
     request: H3Request, assets: Mapping[str, Path], destination: Path,
     preparation: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Bind native-v2 media semantics to existing declared Vibe inputs."""
-    from .generation import LIMITS
     branch = branch_for(request)
     settings = effective_settings(request)
     if settings.get("adapter", {}).get("id") == CHARACTER_SWAP_ID:
@@ -1473,6 +1475,14 @@ def _compile_native_v2(
     if branch == "source_backed_v2v":
         return _compile_native_masked_edit(request, assets, destination, branch=branch, preparation=preparation)
 
+    return _compile_continuation_context(request, assets, destination, settings=settings)
+
+
+def _compile_continuation_context(request: H3Request, assets: Mapping[str, Path], destination: Path,
+                                  *, settings: Mapping[str, Any]) -> dict[str, Any]:
+    """Lower a measured unchanged prefix and its uncovered suffix."""
+    from .generation import LIMITS
+    branch = "extension_context"
     destination.mkdir(parents=True, exist_ok=True)
 
     timelines = [item for item in request.value["media"] if item["role"] == "timeline"]
@@ -1590,22 +1600,322 @@ def _native_v2_prompt(request: H3Request) -> str:
     return request.value["prompt"]
 
 
+@dataclass(frozen=True)
+class _LegacyCompileJob:
+    """Temporary adapter for v1 and preparation records predating resolved jobs."""
+
+    request: H3Request
+    preparation: Mapping[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class _Lowering:
+    name: str
+    feeds: tuple[str, ...]
+    depends: tuple[str, ...]
+    artifacts: tuple[str, ...] = ()
+    conflicts: tuple[str, ...] = ()
+
+
+_MODEL = _Lowering("model", ("model",), ())
+_REFERENCES = _Lowering("references", ("conditioning", "paired_latent"), ("model",))
+_SOURCE = _Lowering("source", ("source_latent", "video_mask", "audio_mask"),
+                    ("model", "paired_latent"), ("source",), ("continuation_context",))
+_ADAPTER = _Lowering("character_swap", ("adapted_model",), ("model",))
+_CONTEXT = _Lowering("continuation_context", ("source_latent", "video_mask", "audio_mask"),
+                     ("model", "paired_latent"), ("source",), ("source",))
+_SAMPLE = _Lowering("sample", ("sampled_av",), ("model", "conditioning", "paired_latent"))
+
+
+def _resolve_lowerings(lowerings: list[_Lowering], available_artifacts: set[str]) -> None:
+    """Check the selected mechanisms and their artifact dependencies once."""
+    mechanisms: set[str] = set()
+    names: set[str] = set()
+    selected = {lowering.name for lowering in lowerings}
+    for lowering in lowerings:
+        if lowering.name in names:
+            raise CompilationError(f"duplicate lowering {lowering.name}")
+        missing = set(lowering.depends) - mechanisms
+        if missing:
+            raise CompilationError(f"lowering {lowering.name} requires mechanisms {sorted(missing)}")
+        missing_artifacts = set(lowering.artifacts) - available_artifacts
+        if missing_artifacts:
+            raise CompilationError(f"lowering {lowering.name} requires artifacts {sorted(missing_artifacts)}")
+        conflicts = set(lowering.conflicts) & selected
+        if conflicts:
+            raise CompilationError(f"lowering {lowering.name} conflicts with {sorted(conflicts)}")
+        names.add(lowering.name)
+        mechanisms.update(lowering.feeds)
+
+
+def _validate_job_pass_controls(job: Mapping[str, Any]) -> None:
+    """Resolve the one shared seed and reference set from active sealed grants."""
+    modalities = {row["occurrence"]: row["modality"] for row in job["conditioning"]}
+    video_references: tuple[tuple[str, ...], ...] | None = None
+    reference_owner = None
+    for grant in job["grants"]:
+        if grant["action"] != "generate" or grant["strength"] == 0:
+            continue
+        if grant.get("seed") is not None and grant["seed"] != job["sampling"]["seed"]:
+            raise CompilationError(f"grant {grant['id']} conflicts with the shared sampler seed")
+        if grant["stream"] != "video":
+            continue
+        selected = tuple(row["occurrence"] for row in grant["references"])
+        missing = set(selected) - set(modalities)
+        if missing:
+            raise CompilationError(f"grant {grant['id']} has unresolved references {sorted(missing)}")
+        effective = _reference_port_order(selected, modalities)
+        if video_references is not None and effective != video_references:
+            raise CompilationError(f"grants {reference_owner} and {grant['id']} have different reference sets in one pass")
+        video_references, reference_owner = effective, grant["id"]
+
+
+def _job_lowering_inputs(job: Mapping[str, Any], bindings: Mapping[str, Any], *, continuation: bool
+                         ) -> tuple[H3Request, dict[str, Path], dict[str, Any]]:
+    """Project sealed integer-clock rows onto the existing lowering interfaces.
+
+    This adapter never reads the author's request or intent. The projection is
+    temporary while the lowerings shed their legacy H3Request interfaces.
+    Physical locators and provenance belong to bindings, never to job intent.
+    """
+    from .prepare import _remaining_ownership, _subtract_owned_interval
+
+    records = bindings.get("assets")
+    occurrences = bindings.get("occurrence_bindings")
+    if not isinstance(records, list) or not isinstance(occurrences, list):
+        raise CompilationError("job bindings require assets and occurrence_bindings arrays")
+    by_asset = {row["asset"]: row for row in records}
+    for grant in job["grants"]:
+        mask_id = (grant.get("region") or {}).get("asset")
+        if mask_id is None:
+            continue
+        asset = by_asset.get(mask_id, {})
+        try:
+            actual = _sha256(Path(asset["path"]))
+        except (OSError, KeyError, TypeError) as exc:
+            raise CompilationError(f"grant {grant['id']} mask asset {mask_id!r} cannot be read") from exc
+        expected = grant.get("region_sha256")
+        if not isinstance(expected, str) or asset.get("sha256") != expected or actual != expected:
+            raise CompilationError(f"grant {grant['id']} mask asset {mask_id!r} differs from its sealed digest")
+    assets = _asset_paths({"assets": records})
+    placed = list(job["placed"])
+    grants = list(job["grants"])
+    conditioning = {row["occurrence"]: row for row in job["conditioning"]}
+    if len(conditioning) != len(job["conditioning"]):
+        raise CompilationError("resolved job has duplicate conditioning occurrences")
+    seen: set[str] = set()
+    media = []
+    for binding in occurrences:
+        occurrence = binding["occurrence"]
+        if occurrence in seen:
+            raise CompilationError(f"duplicate occurrence binding {occurrence!r}")
+        seen.add(occurrence)
+        owners = [row for row in placed if row["occurrence"] == occurrence]
+        reference = conditioning.get(occurrence)
+        if not owners and reference is None:
+            raise CompilationError(f"occurrence {occurrence!r} has no job row")
+        prepared_asset = binding.get("prepared_asset", binding["asset"])
+        asset = by_asset.get(prepared_asset)
+        if asset is None or prepared_asset not in assets:
+            raise CompilationError(f"occurrence {occurrence!r} prepared asset is unresolved")
+        if binding.get("prepared_sha256") != asset.get("sha256"):
+            raise CompilationError(f"occurrence {occurrence!r} prepared bytes changed")
+        row = reference if reference is not None else owners[0]
+        modality = row.get("modality")
+        if modality not in {"image", "video", "audio"}:
+            raise CompilationError(f"occurrence {occurrence!r} has no resolved modality")
+        item: dict[str, Any] = {"occurrence_id": occurrence, "id": row.get("id", occurrence),
+                                "asset": prepared_asset, "modality": modality,
+                                "role": "reference" if reference is not None else "timeline"}
+        if reference is not None:
+            item["use"] = reference.get("use", "conditioning")
+            if modality == "video":
+                item["audio"] = reference.get("audio", True)
+        else:
+            primary = next((owner for owner in owners if owner["stream"] == modality), owners[0])
+            frame = primary["interval"][0] * 24 // primary["clock"]
+            item.update(at={"frame": frame}, resolved_at={"unit": "frames", "value": frame},
+                        hard=row.get("hard", False), edit=[])
+        if modality != "image":
+            clock = 48000 if modality == "audio" else 24
+            track = binding.get("tracks", {}).get(modality)
+            selected = (track or {}).get("range")
+            offset = binding.get("prepared_offsets", {}).get(modality,
+                       binding.get("prepared_local_offset", 0))
+            if selected is not None:
+                count = selected[1] - selected[0]
+            elif owners:
+                primary = next(owner for owner in owners if owner["stream"] == modality)
+                count = primary["interval"][1] - primary["interval"][0]
+            else:
+                count = None
+            if count is not None:
+                item["resolved_range"] = [offset, offset + count]
+                item["range"] = [Fraction(offset, clock), Fraction(offset + count, clock)]
+        media.append(item)
+    expected = {row["occurrence"] for row in placed} | set(conditioning)
+    if expected != seen:
+        raise CompilationError(f"job occurrence bindings are missing {sorted(expected - seen)}")
+    by_occurrence = {item["occurrence_id"]: item for item in media}
+    for grant in grants:
+        item = by_occurrence.get(grant["occurrence"])
+        if item is None or item["role"] != "timeline":
+            raise CompilationError(f"grant {grant['id']} does not name a placed occurrence")
+        clock = 48000 if grant["stream"] == "audio" else 24
+        edit = {"stream": grant["stream"], "action": grant["action"],
+                "during": [Fraction(value, clock) for value in grant["interval"]],
+                "resolved": {"unit": "samples" if clock == 48000 else "frames", "range": list(grant["interval"])},
+                "guides": [row["id"] for row in grant["references"]]}
+        if grant["stream"] == "video":
+            edit["mask"] = grant.get("region") or {"full_frame": True}
+        else:
+            edit["channels"] = grant.get("channels", "all")
+        if grant.get("strength_authored") or grant["strength"] != 1:
+            edit["strength"] = grant["strength"]
+        if grant.get("seed_authored"):
+            edit["seed"] = grant["seed"]
+        item["edit"].append(edit)
+    settings = {**job["sampling"], "model": job["model"]["base"]}
+    adapters = job["model"].get("adapters", [])
+    if len(adapters) > 1:
+        raise CompilationError("the current adapter lowering supports one adapter")
+    if adapters:
+        settings["adapter"] = adapters[0]
+    value = {"version": 2, "duration": Fraction(job["canvas"]["frames"], 24),
+             "canvas": {key: job["canvas"][key] for key in ("width", "height")},
+             "prompt": job["prompt"], "settings": settings, "media": media,
+             "continuation": continuation, "profile": "h3_av.native.v2", "output_count": 1}
+    digest = bindings.get("request_digest")
+    if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+        raise CompilationError("job bindings require the prepared request_digest")
+    request = H3Request(value=value, digest=digest)
+    owners = _remaining_ownership(placed, grants)
+    count = job["canvas"]["frames"] * 2000
+    generated = [[0, count]]
+    for owner, span in owners:
+        if owner["stream"] == "audio":
+            generated = _subtract_owned_interval(generated, span)
+    schedule = {"branch": "extension_context" if continuation else "source_backed_v2v",
+                "audio": {"baseline_intervals": [[float(Fraction(row["interval"][0], 48000)),
+                                                     float(Fraction(row["interval"][1], 48000))]
+                                                    for row in placed if row["stream"] == "audio"],
+                          "generated_intervals": [[float(Fraction(a, 48000)), float(Fraction(b, 48000))]
+                                                  for a, b in generated]}}
+    return request, assets, {"request": value, "assets": records, "mask_schedule": schedule}
+
+
+def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> dict[str, Any]:
+    """Compile a frozen resolved job and verified occurrence file bindings.
+
+    ``bindings`` contains prepared ``assets`` and ``occurrence_bindings`` rows,
+    plus the original ``request_digest`` for compilation provenance. Request
+    documents, scheduling flags and authored expressions are not inputs.
+    """
+    destination = Path(out_dir).expanduser().resolve()
+    if isinstance(job, _LegacyCompileJob):
+        request = job.request
+        assets = bindings["asset_paths"]
+        destination.mkdir(parents=True, exist_ok=True)
+        if request.value.get("version") == 2:
+            return _compile_legacy_native_v2(request, assets, destination, preparation=job.preparation)
+        operation = request.value["operation"]
+        if operation == "generate":
+            return _compile_generation(request, assets, destination)
+        if operation == "edit":
+            return _compile_native_masked_edit(request, assets, destination, branch="source_backed_v2v")
+        if operation == "continue":
+            return _compile_native(request, assets, destination)
+        raise CompilationError(f"unsupported H3 operation: {operation!r}")
+    if is_dataclass(job):
+        job = asdict(job)
+    if not isinstance(job, Mapping):
+        raise CompilationError("compile_job requires a resolved GenerationInputs job")
+    for field in ("canvas", "placed", "grants", "conditioning", "prompt", "model", "sampling"):
+        if field not in job:
+            raise CompilationError(f"resolved job is missing {field}")
+    _validate_job_pass_controls(job)
+    video_owners = [row for row in job["placed"] if row["stream"] == "video"]
+    video_occurrences = {row["occurrence"] for row in video_owners}
+    if len(video_occurrences) > 1:
+        raise CompilationError("the source latent lowering currently requires one placed picture occurrence")
+    video_grants = [row for row in job["grants"] if row["stream"] == "video" and row["action"] == "generate"]
+    regional = any(not (grant.get("region") or {}).get("full_frame") for grant in video_grants)
+    audio_grants = [row for row in job["grants"] if row["stream"] == "audio"
+                    and row["action"] == "generate" and row["strength"] > 0]
+    continuation = (len(video_owners) == 1 and video_owners[0].get("modality") == "video"
+                    and video_owners[0]["interval"][0] == 0
+                    and video_owners[0]["interval"][1] < job["canvas"]["frames"]
+                    and not video_grants)
+    adapters = job["model"].get("adapters", [])
+    lowerings = [_MODEL]
+    if adapters:
+        lowerings.append(_ADAPTER)
+    lowerings.append(_Lowering(_REFERENCES.name, _REFERENCES.feeds, _REFERENCES.depends,
+                               ("references",) if job["conditioning"] else ()))
+    source_latent = bool(video_owners and (not adapters or regional or audio_grants))
+    if continuation or source_latent:
+        lowerings.append(_CONTEXT if continuation else _SOURCE)
+    lowerings.append(_SAMPLE)
+    request, assets, preparation = _job_lowering_inputs(job, bindings, continuation=continuation)
+    available = ({"source"} if video_owners else set()) | ({"references"} if job["conditioning"] else set())
+    _resolve_lowerings(lowerings, available)
+    if job["placed"] and not video_owners:
+        raise CompilationError("the current paired latent initializer has no timeline-audio input")
+    destination.mkdir(parents=True, exist_ok=True)
+    if continuation:
+        return _compile_continuation_context(request, assets, destination, settings=request.value["settings"])
+    if adapters:
+        # Preserve the admitted adapter's authored-control refusals before any
+        # output artifact is built. Effective per-pass controls remain sealed.
+        if any(grant.get("seed_authored") or grant["strength"] != 1 for grant in job["grants"]):
+            raise CompilationError("character_swap_v1 does not bind per-operation strength or seed")
+        for grant in job["grants"]:
+            if grant["stream"] == "audio" and grant.get("channels", "all") != "all":
+                raise CompilationError(f"character_swap_v1 grant {grant['id']} requests channel-specific audio; "
+                                       "the current composer supports whole-stream audio intervals only")
+        if not source_latent:
+            return _compile_character_swap_v2(request, assets, destination,
+                                               branch="source_backed_v2v" if video_owners else "source_free",
+                                               controls_resolved=True)
+    if video_owners:
+        return _compile_native_masked_edit(request, assets, destination,
+                                           branch="source_backed_v2v", preparation=preparation,
+                                           controls_resolved=True)
+    return _compile_generation(request, assets, destination, profile_id="h3_av.native.v2",
+                               native_v2_branch="source_free", native_settings=request.value["settings"])
+
+
+def _compile_native_v2(request: H3Request, assets: Mapping[str, Path], destination: Path,
+                       preparation: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Compatibility adapter for callers awaiting CC-1.3 migration."""
+    return compile_job(_LegacyCompileJob(request, preparation), {"asset_paths": assets}, destination)
+
+
 def compile_preparation(preparation: Mapping[str, Any], *, out_dir: str | Path) -> dict[str, Any]:
     """Compile one prepared request into immutable runtime bindings and assets."""
     request = _resolved_request(preparation)
-    assets = _asset_paths(preparation)
     destination = Path(out_dir).expanduser().resolve()
     destination.mkdir(parents=True, exist_ok=True)
-    if request.value.get("version") == 2:
-        result = _compile_native_v2(request, assets, destination, preparation=preparation)
-    elif request.value["operation"] == "generate":
-        result = _compile_generation(request, assets, destination)
-    elif request.value["operation"] == "edit":
-        result = _compile_native_masked_edit(request, assets, destination, branch="source_backed_v2v")
-    elif request.value["operation"] == "continue":
-        result = _compile_native(request, assets, destination)
+    if "job" in preparation:
+        from .prepare import validate_resolved_job
+        validate_resolved_job(preparation)
+        job = preparation["job"]
+        legacy_rows = (any("modality" not in row or "hard" not in row for row in job["placed"])
+                       or any(row.get("modality") == "video" and "audio" not in row for row in job["conditioning"])
+                       or any(row["stream"] == "audio" and "channels" not in row for row in job["grants"])
+                       or any((row.get("region") or {}).get("asset") and "region_sha256" not in row
+                              for row in job["grants"]))
+        if legacy_rows:
+            # Previously sealed rows remain byte-identical. Their old compiler
+            # adapter supplies fields that were not yet in the job contract.
+            result = compile_job(_LegacyCompileJob(request, preparation),
+                                 {"asset_paths": _asset_paths(preparation)}, destination)
+        else:
+            result = compile_job(job, {key: preparation[key] for key in
+                ("assets", "occurrence_bindings", "request_digest")}, destination)
     else:
-        raise CompilationError(f"unsupported H3 operation: {request.value['operation']!r}")
+        assets = _asset_paths(preparation)
+        result = compile_job(_LegacyCompileJob(request, preparation), {"asset_paths": assets}, destination)
     managed = result.get("managed_assets", {})
     records = managed.get("manifest", {}).get("assets", [])
     permission_records = [r for r in records if str(r.get("binding", "")).startswith("permission_mask_")]
@@ -1820,4 +2130,4 @@ def _compile_generation(
     )
 
 
-__all__ = ["CompilationError", "compile_preparation"]
+__all__ = ["CompilationError", "compile_job", "compile_preparation"]

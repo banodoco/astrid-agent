@@ -728,3 +728,209 @@ def test_character_swap_unresolved_reference_modality_fails_with_compilation_err
     request = normalize_request(raw)
     with pytest.raises(CompilationError, match="unresolved modality"):
         _compile_native_v2(request, {}, tmp_path / "out")
+
+
+@pytest.mark.parametrize("field", ["channels", "hard", "audio", "modality"])
+def test_resolved_job_seals_lowering_discriminators_and_reloads(field):
+    """Requests with different loader or permission semantics cannot share a job."""
+    import copy
+
+    from astrid.packs.h3_av.shared.prepare import (
+        PreparationError, _resolve_v2_job_times, _resolved_job, validate_resolved_job,
+    )
+    from astrid.packs.h3_av.shared.request_v2 import json_times
+
+    raw = {
+        "version": 2, "prompt": "A person speaks.", "duration": 1,
+        "media": [{"id": "clip", "asset": "clip", "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0, 1],
+                   "edit": [{"stream": "audio", "during": [0, 1], "channels": "all"}]},
+                  {"id": "reference", "asset": "clip", "role": "reference", "modality": "video",
+                   "range": [0, 1], "audio": True}],
+    }
+    assets = [{"asset": "clip", "sha256": "a" * 64, "status": "resolved"}]
+    measurements = {"a" * 64: {"tracks": [
+        {"stream": "video", "duration": 1, "index": 0},
+        {"stream": "audio", "duration": 1, "index": 1, "channels": 2},
+    ]}}
+    if field == "modality":
+        raw["duration"] = "1/24"
+        raw["media"] = [{"id": "clip", "asset": "clip", "role": "timeline",
+                         "modality": "video", "at": {"frame": 0}}]
+        measurements["a" * 64]["tracks"] = [{"stream": "video", "duration": "1/24", "index": 0}]
+
+    changed = copy.deepcopy(raw)
+    if field == "channels":
+        changed["media"][0]["edit"][0][field] = "voice"
+    elif field == "hard":
+        changed["media"][0][field] = True
+    elif field == "audio":
+        changed["media"][1][field] = False
+    else:
+        changed["media"][0][field] = "image"
+
+    sealed = []
+    for document in (raw, changed):
+        intent = normalize_request(document)
+        resolved = _resolve_v2_job_times(intent, assets, measurements)
+        envelope = _resolved_job(intent, resolved, assets, measurements, None)
+        restored = json.loads(json.dumps(json_times({**envelope, "assets": assets})))
+        validate_resolved_job(restored)
+        assert restored["job"] == envelope["job"]
+        sealed.append(restored)
+
+    assert sealed[0]["job"] != sealed[1]["job"]
+    assert sealed[0]["job_digest"] != sealed[1]["job_digest"]
+
+    # Optional authored fields retain their existing normalized defaults.
+    defaulted = copy.deepcopy(raw)
+    if field == "channels":
+        defaulted["media"][0]["edit"][0].pop(field)
+    elif field == "hard":
+        defaulted["media"][0][field] = False
+    elif field == "audio":
+        defaulted["media"][1].pop(field)
+    else:
+        defaulted["media"][0].pop(field)
+    intent = normalize_request(defaulted, asset_modalities={"clip": "video"})
+    resolved = _resolve_v2_job_times(intent, assets, measurements)
+    assert _resolved_job(intent, resolved, assets, measurements, None)["job"] == sealed[0]["job"]
+
+    # An older sealed row remains readable without injecting a new default.
+    from astrid.packs.h3_av.shared.stages import stable_digest
+    legacy = copy.deepcopy(sealed[0])
+    rows = legacy["job"]["grants"] if field == "channels" else (
+        legacy["job"]["conditioning"] if field == "audio" else legacy["job"]["placed"])
+    for row in rows:
+        row.pop(field, None)
+    legacy["job_digest"] = stable_digest({key: legacy[key] for key in
+        ("job", "occurrence_bindings", "measurements", "intent", "intent_digest")})
+    before = copy.deepcopy(legacy)
+    validate_resolved_job(legacy)
+    assert legacy == before
+
+    tampered = copy.deepcopy(sealed[0])
+    if field in {"hard", "modality"}:
+        tampered["job"]["placed"][0][field] = sealed[1]["job"]["placed"][0][field]
+    elif field == "audio":
+        tampered["job"]["conditioning"][0][field] = False
+    else:
+        tampered["job"]["grants"][0][field] = "voice"
+    with pytest.raises(PreparationError, match="resolved job or occurrence bindings digest mismatch"):
+        validate_resolved_job(tampered)
+
+
+def test_resolved_job_retains_authored_seed_equal_to_global(tmp_path):
+    from astrid.packs.h3_av.shared.compile import compile_job
+    from astrid.packs.h3_av.shared.prepare import prepare_request
+
+    files = _files(tmp_path, source=True)
+    raw = _request(source=True)
+    ordinary = prepare_request(normalize_request(raw), asset_map={key: str(path) for key, path in files.items()})
+    raw["media"][0]["edit"][0]["seed"] = ordinary["job"]["sampling"]["seed"]
+    explicit = prepare_request(normalize_request(raw), asset_map={key: str(path) for key, path in files.items()})
+    assert explicit["job"]["grants"][0]["seed"] == ordinary["job"]["grants"][0]["seed"]
+    assert "seed_authored" not in ordinary["job"]["grants"][0]
+    assert explicit["job"]["grants"][0]["seed_authored"] is True
+    assert explicit["job"] != ordinary["job"]
+    bindings = {key: explicit[key] for key in ("assets", "occurrence_bindings", "request_digest")}
+    with pytest.raises(CompilationError, match="does not bind per-operation strength or seed"):
+        compile_job(explicit["job"], bindings, tmp_path / "explicit")
+    result = compile_job(ordinary["job"], {key: ordinary[key] for key in bindings}, tmp_path / "ordinary")
+    assert result["capabilities"]["character_swap"]["id"] == "character_swap_v1"
+
+
+@pytest.mark.ffmpeg
+def test_resolved_job_retains_authored_continuation_strength(tmp_path):
+    from astrid.packs.h3_av.shared.compile import compile_job
+    from astrid.packs.h3_av.shared.prepare import prepare_request
+    from tests.packs.h3_av.test_native_v2_contract import _av
+
+    source = tmp_path / "source.mkv"
+    _av(source, frames=42, color="blue", frequency=440)
+    raw = {"version": 2, "prompt": "Continue", "duration": 2, "continuation": True,
+           "media": [{"asset": "source", "role": "timeline", "modality": "video",
+                      "at": {"frame": 0}, "range": [0, 1.75],
+                      "edit": [{"stream": "audio", "during": [0, 1]}]}]}
+    ordinary = prepare_request(normalize_request(raw), asset_map={"source": str(source)})
+    raw["media"][0]["edit"][0]["strength"] = 1
+    explicit = prepare_request(normalize_request(raw), asset_map={"source": str(source)})
+    assert "strength_authored" not in ordinary["job"]["grants"][0]
+    assert explicit["job"]["grants"][0]["strength_authored"] is True
+    assert explicit["job"] != ordinary["job"]
+    bindings = {key: explicit[key] for key in ("assets", "occurrence_bindings", "request_digest")}
+    with pytest.raises(CompilationError, match="no per-operation strength or seed binding"):
+        compile_job(explicit["job"], bindings, tmp_path / "explicit")
+    result = compile_job(ordinary["job"], {key: ordinary[key] for key in bindings}, tmp_path / "ordinary")
+    assert result["capabilities"]["native_v2_branch"] == "extension_context"
+
+
+@pytest.mark.ffmpeg
+def test_character_swap_full_frame_fixed_audio_enters_paired_source_latent(tmp_path):
+    from vibecomfy.cli_loader import load_workflow_any
+    from astrid.packs.h3_av.shared.prepare import prepare_request
+
+    files = _files(tmp_path, source=True)
+    voice = tmp_path / "voice.wav"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "sine=frequency=880:sample_rate=48000:duration=1", "-ac", "1",
+                    "-c:a", "pcm_s16le", str(voice)], check=True, capture_output=True)
+    files["voice"] = voice
+    raw = _request(source=True)
+    raw["media"].append({"id": "voice", "asset": "voice", "role": "reference", "modality": "audio"})
+    raw["media"][0]["edit"].append({"stream": "audio", "during": [0, 0.5], "guides": ["voice"]})
+    prepared = prepare_request(normalize_request(raw), asset_map={key: str(path) for key, path in files.items()})
+    result = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    graph = load_workflow_any(result["workflow"]["workflow.py"]["path"]).compile("api", run_inputs=result["workflow_inputs"])
+    source = next(row for row in graph.values() if row["class_type"] == "H3V2VGranularFractionalDenoise")
+    audio = graph[source["inputs"]["source_audio"][0]]
+    if audio["class_type"] == "AudioConcat":
+        padding = graph[audio["inputs"]["audio2"][0]]
+        assert padding["class_type"] == "EmptyAudio"
+        audio = graph[audio["inputs"]["audio1"][0]]
+    assert audio["class_type"] == "LoadAudio"
+    assert audio["inputs"]["audio"] == result["workflow_inputs"]["source_audio_prepared"]
+    assert source["inputs"]["audio_strength"] == 0
+    assert sum(row["class_type"] == "SamplerCustomAdvanced" for row in graph.values()) == 1
+
+
+def test_compile_job_seals_mask_bytes_against_mutable_asset_records(tmp_path):
+    from PIL import Image
+    from astrid.packs.h3_av.shared.compile import compile_job
+    from astrid.packs.h3_av.shared.prepare import PreparationError, prepare_request, validate_resolved_job
+
+    files = _files(tmp_path, source=True)
+    mask = tmp_path / "mask.png"
+    Image.new("L", (1024, 576), 255).save(mask)
+    files["mask"] = mask
+    raw = _request(source=True, adapter=False)
+    raw["media"][0]["edit"][0]["mask"] = {"asset": "mask"}
+    prepared = prepare_request(normalize_request(raw), asset_map={key: str(path) for key, path in files.items()})
+    grant = prepared["job"]["grants"][0]
+    assert grant["region"]["asset"] == "mask"
+    assert grant["region_sha256"] == hashlib.sha256(mask.read_bytes()).hexdigest()
+    validate_resolved_job(prepared)
+    bindings = {key: prepared[key] for key in ("assets", "occurrence_bindings", "request_digest")}
+    assert compile_job(prepared["job"], bindings, tmp_path / "unchanged")["status"] == "compiled"
+
+    # An attacker can update the mutable locator record as well as the file;
+    # neither update grants authority to change the sealed regional permission.
+    Image.new("L", (1024, 576), 0).save(mask)
+    record = next(row for row in prepared["assets"] if row["asset"] == "mask")
+    record.update(sha256=hashlib.sha256(mask.read_bytes()).hexdigest(), size=mask.stat().st_size)
+    match = r"grant baseline\.edit\[0\] mask asset 'mask'.*sealed digest"
+    with pytest.raises(PreparationError, match=match):
+        validate_resolved_job(prepared)
+    with pytest.raises(CompilationError, match=match):
+        compile_job(prepared["job"], bindings, tmp_path / "changed")
+
+
+def test_sealed_character_swap_keeps_channel_specific_audio_refusal(tmp_path):
+    from astrid.packs.h3_av.shared.prepare import prepare_request
+
+    files = _files(tmp_path, source=True)
+    raw = _request(source=True)
+    raw["media"][0]["edit"].append({"stream": "audio", "during": [0, 1], "channels": "voice"})
+    prepared = prepare_request(normalize_request(raw), asset_map={key: str(path) for key, path in files.items()})
+    with pytest.raises(CompilationError, match="channel-specific audio"):
+        compile_preparation(prepared, out_dir=tmp_path / "compiled")

@@ -12,6 +12,28 @@ from astrid.packs.h3_av.shared.request import normalize_request
 from astrid.packs.vibecomfy.invocation_preflight import InvocationPreflightError, preflight_invocation
 
 
+def test_compile_job_uses_frozen_job_without_request_or_route_selection(tmp_path, monkeypatch):
+    from PIL import Image
+    from vibecomfy.cli_loader import load_workflow_any
+    from astrid.packs.h3_av.shared import compile as compiler
+
+    reference = tmp_path / "reference.png"
+    Image.new("RGB", (64, 64), "blue").save(reference)
+    preparation = prepare_request(normalize_request({
+        "version": 2, "duration": 1, "prompt": "The subject in <Picture 1> waves.",
+        "media": [{"id": "subject", "asset": "subject", "role": "reference", "modality": "image"}],
+    }), asset_map={"subject": str(reference)})
+    bindings = {key: preparation[key] for key in ("assets", "occurrence_bindings", "request_digest")}
+    preparation["request"]["prompt"] = "This unsealed request must never be consulted."
+    monkeypatch.setattr(compiler, "branch_for", lambda *_: pytest.fail("compile_job selected a request route"))
+    result = compiler.compile_job(preparation["job"], bindings, tmp_path / "compiled")
+    graph = load_workflow_any(result["workflow"]["workflow.py"]["path"]).compile("api", run_inputs=result["workflow_inputs"])
+    target = next(row for row in graph.values() if row["class_type"] == "MiniMaxH3ReferenceToVideo")
+    assert target["inputs"]["prompt"] == preparation["job"]["prompt"]
+    assert result["request_digest"] == bindings["request_digest"]
+    assert result["capabilities"]["conditioning"][0]["occurrence"] == preparation["job"]["conditioning"][0]["occurrence"]
+
+
 def _assert_single_public_video(compiled: dict, *, internal_outputs: list[str]) -> None:
     persisted = json.loads(Path(compiled["manifest_path"]).read_text())
     public = persisted["capabilities"]["public_generation"]
