@@ -111,7 +111,7 @@ def _measure_originals(assets: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _resolve_v2_job_times(request: H3Request, assets: list[dict[str, Any]],
-                          measurements: Mapping[str, Any]) -> H3Request:
+                          measurements: Mapping[str, Any], *, conform_timeline: bool = False) -> H3Request:
     from .request_v2 import FPS, SAMPLE_RATE, resolve_time
     value = copy.deepcopy(request.value)
     identities = {row["asset"]: row.get("sha256") for row in assets}
@@ -133,8 +133,16 @@ def _resolve_v2_job_times(request: H3Request, assets: list[dict[str, Any]],
             clock = FPS if kind == "video" else Fraction(SAMPLE_RATE)
             limit = Fraction(track["duration"]) * clock
             expression = item.get("range", [0, "end"])
-            selected = [resolve_time(t, clock=clock, end=limit, source=True,
-                                     path=f"{name}.range[{i}]") for i, t in enumerate(expression)]
+            selected = []
+            for i, t in enumerate(expression):
+                number = next(iter(t.values())) if isinstance(t, Mapping) else t
+                # A timeline conform owns the bounded head/tail repair policy.
+                # Keep absolute requested PCM bounds for that validation; end-
+                # relative expressions still resolve on the actual track clock.
+                defer_coverage = (conform_timeline and kind == "audio" and item["role"] == "timeline"
+                                  and modality == "video" and number != "end" and Fraction(number) >= 0)
+                selected.append(resolve_time(t, clock=clock, end=None if defer_coverage else limit,
+                                             source=True, path=f"{name}.range[{i}]"))
             if selected[1] <= selected[0]:
                 raise PreparationError(f"{name}.range must have end > start on its {kind} clock")
             if kind == "audio" and item["role"] == "reference" and track.get("channels") not in {1, 2}:
@@ -143,6 +151,11 @@ def _resolve_v2_job_times(request: H3Request, assets: list[dict[str, Any]],
             item["resolved_streams"][kind] = {"track": track["index"], "clock": int(clock), "range": selected,
                                                "source_pts": origin + Fraction(selected[0], clock),
                                                "source_end_pts": origin + Fraction(selected[1], clock)}
+            if selected[1] > limit:
+                item["resolved_streams"][kind]["coverage_repair"] = {
+                    "policy": "timeline_conform", "measured_end": math.floor(limit),
+                    "requested_end": selected[1],
+                }
         kind = item.get("modality")
         selected = item["resolved_streams"].get(kind)
         if selected:
@@ -229,7 +242,8 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
                          "destination_frame": item.get("resolved_at", {}).get("value")})
         if item["role"] == "reference":
             conditioning.append({"occurrence": occurrence, "id": name, "asset": item["asset"],
-                                 "modality": item.get("modality"), "streams": copy.deepcopy(item.get("resolved_streams", {}))})
+                                 "modality": item.get("modality"), "use": item.get("use", "conditioning"),
+                                 "streams": copy.deepcopy(item.get("resolved_streams", {}))})
             continue
         for stream in (("video",) if item.get("modality") == "image" else
                        tuple(item.get("resolved_streams", {})) or (("audio",) if item.get("modality") == "audio" else ("video", "audio"))):
@@ -278,24 +292,20 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
             # Supplied PCM is spliced, while generated audio shares the paired
             # sampler's effective seed rather than imposing a second default.
             grant["seed"] = None if grant["references"] else pass_seed
-    # Subtract only full-stream permissions. A spatial grant still leaves
-    # protected pixels and cannot discharge a second exact picture owner.
-    owners = []
-    for row in placed:
-        spans = [row["interval"]]
-        for grant in grants:
-            if grant["occurrence"] != row["occurrence"] or grant["stream"] != row["stream"] or grant["action"] != "generate" or grant["strength"] == 0:
-                continue
-            if row["stream"] == "video" and not (grant.get("region") or {}).get("full_frame"):
-                continue
-            a, b = grant["interval"]
-            spans = [part for left, right in spans
-                     for part in ([left, min(right, a)], [max(left, b), right])
-                     if part[0] < part[1]]
-        for other, span in owners:
-            if other["stream"] == row["stream"] and other["occurrence"] != row["occurrence"] and any(max(span[0], part[0]) < min(span[1], part[1]) for part in spans):
+    owners = _remaining_ownership(placed, grants)
+    replacement_occurrences = {row["occurrence"] for row in conditioning if row["use"] == "replacement"}
+    for grant in grants:
+        if (grant["stream"] == "audio" and grant["action"] == "generate" and grant["strength"] > 0
+                and any(ref["occurrence"] in replacement_occurrences for ref in grant["references"])):
+            # Supplied PCM replaces the released source but remains an exact
+            # ownership claim, unlike an ordinary generation permission.
+            owners.append(({"stream": "audio", "occurrence": grant["id"],
+                            "id": f"{grant['id']} replacement audio"}, grant["interval"]))
+    for index, (row, span) in enumerate(owners):
+        for other, previous in owners[:index]:
+            if (other["stream"] == row["stream"] and other["occurrence"] != row["occurrence"]
+                    and max(previous[0], span[0]) < min(previous[1], span[1])):
                 raise PreparationError(f"exact {row['stream']} owners {other['id']} and {row['id']} overlap")
-        owners.extend((row, span) for span in spans)
     job = asdict(GenerationInputs(
         canvas={**value.get("canvas", {"width": DEFAULT_SIZE[0], "height": DEFAULT_SIZE[1]}),
                 "fps": 24, "sample_rate": 48000, "frames": int(Fraction(value["duration"]) * 24)},
@@ -308,6 +318,33 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
     envelope = {"job": job, "occurrence_bindings": bindings, "measurements": {digest: {key: val for key, val in row.items() if key != "_probe"} for digest, row in measurements.items()},
                 "intent": intent.value, "intent_digest": intent.digest}
     return {**envelope, "job_digest": stable_digest(envelope)}
+
+
+def _subtract_owned_interval(spans: list[list[int]], removed: list[int]) -> list[list[int]]:
+    first, last = removed
+    return [part for left, right in spans
+            for part in ([left, min(right, first)], [max(left, last), right])
+            if part[0] < part[1]]
+
+
+def _remaining_ownership(placed, grants):
+    """Subtract each occurrence's full-stream releases from its own exact spans.
+
+    A spatial permission leaves protected pixels, so it cannot discharge an
+    exact picture owner's temporal footprint or another occurrence's rights.
+    """
+    owners = []
+    for row in placed:
+        spans = [list(row["interval"])]
+        for grant in grants:
+            if (grant["occurrence"] != row["occurrence"] or grant["stream"] != row["stream"]
+                    or grant["action"] != "generate" or grant["strength"] == 0):
+                continue
+            if row["stream"] == "video" and not (grant.get("region") or {}).get("full_frame"):
+                continue
+            spans = _subtract_owned_interval(spans, grant["interval"])
+        owners.extend((row, span) for span in spans)
+    return owners
 
 
 def validate_resolved_job(preparation: Mapping[str, Any]) -> None:
@@ -343,19 +380,48 @@ def schedule_from_job(preparation: Mapping[str, Any]) -> dict[str, Any]:
     job = preparation.get("job")
     if not isinstance(job, Mapping):
         return schedule
+    owners = _remaining_ownership(job["placed"], job["grants"])
+    # Keep spatial permissions attached to their owner. A full release on A
+    # grants no authority over an exact B occupying that released interval.
+    video_changes = []
+    spatial_intervals = []
+    for change in schedule["video"].get("changes", []):
+        if change.get("action") != "generate":
+            video_changes.append(change)
+            continue
+        grant = next((row for row in job["grants"]
+                      if row["occurrence"] == change.get("occurrence_id") and row["stream"] == "video"
+                      and row["id"].endswith(f".edit[{change.get('index')}]")), None)
+        if grant is None:
+            video_changes.append(change)
+            continue
+        partial = not (grant.get("region") or {}).get("full_frame")
+        if partial:
+            spans = [[max(grant["interval"][0], span[0]), min(grant["interval"][1], span[1])]
+                     for owner, span in owners
+                     if owner["stream"] == "video" and owner["occurrence"] == grant["occurrence"]]
+            spans = [span for span in spans if span[0] < span[1]]
+        else:
+            spans = [list(grant["interval"])]
+            for owner, span in owners:
+                if owner["stream"] == "video" and owner["occurrence"] != grant["occurrence"]:
+                    spans = _subtract_owned_interval(spans, span)
+        for span in spans:
+            video_changes.append({**change, "during": [float(Fraction(t, 24)) for t in span]})
+            if partial:
+                spatial_intervals.append(span)
+    schedule["video"]["changes"] = video_changes
     for stream in ("video", "audio"):
         clock = 24 if stream == "video" else 48000
         count = job["canvas"]["frames"] * clock // 24
-        owners = [row["interval"] for row in job["placed"] if row["stream"] == stream]
-        releases = [row["interval"] for row in job["grants"] if row["stream"] == stream
-                    and row["action"] == "generate" and row["strength"] > 0]
-        # Sweep integer boundaries. The model fills all unowned cells.
-        boundaries = sorted({0, count, *(x for span in owners + releases for x in span)})
+        kept = [span for row, span in owners if row["stream"] == stream]
+        partial = spatial_intervals if stream == "video" else []
+        boundaries = sorted({0, count, *(x for span in kept + partial for x in span)})
         protected, generated = [], []
         for start, end in zip(boundaries, boundaries[1:]):
             if start >= count or end <= start:
                 continue
-            keep = any(a <= start and end <= b for a, b in owners) and not any(a <= start and end <= b for a, b in releases)
+            keep = any(a <= start and end <= b for a, b in kept) and not any(a <= start and end <= b for a, b in partial)
             target = protected if keep else generated
             interval = [float(Fraction(start, clock)), float(Fraction(end, clock))]
             if target and target[-1][1] == interval[0]:
@@ -364,6 +430,11 @@ def schedule_from_job(preparation: Mapping[str, Any]) -> dict[str, Any]:
                 target.append(interval)
         schedule[stream]["protected_intervals"] = protected
         schedule[stream]["generated_intervals"] = generated
+    schedule["source_protected"] = not any(schedule[stream]["generated_intervals"] for stream in ("video", "audio"))
+    schedule.pop("digest", None)
+    from .request_v2 import json_times
+    schedule["digest"] = hashlib.sha256(json.dumps(json_times(schedule), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
     return schedule
 
 
@@ -1186,7 +1257,13 @@ def prepare_request(
                 frozen_assets.append(row)
         measurements.update(_measure_originals(frozen_assets))
         try:
-            request = _resolve_v2_job_times(request, original_assets, measurements)
+            request = _resolve_v2_job_times(
+                request, original_assets, measurements,
+                conform_timeline=out_dir is not None and sum(
+                    item.get("role") == "timeline" and item.get("modality") == "video"
+                    for item in request.value["media"]
+                ) == 1,
+            )
         except H3RequestError as exc:
             raise PreparationError(str(exc)) from exc
         resolved_original = request

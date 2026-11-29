@@ -208,23 +208,12 @@ def _asset(value: Any, path: str, modalities: Mapping[str, str] | None) -> tuple
     return asset_id, modality
 
 
-def _at(value: Any, path: str) -> tuple[dict[str, int | Fraction], int]:
+def _at(value: Any, path: str) -> tuple[Any, int | None]:
     parsed = _time_expression(value, path)
-    if not isinstance(parsed, Mapping):
+    number = next(iter(parsed.values())) if isinstance(parsed, Mapping) else parsed
+    if number == "end" or Fraction(number) < 0:
         return parsed, None
-    if any(t == "end" or Fraction(t) < 0 for t in parsed.values()) or next(iter(parsed)) not in {"frame", "seconds"}:
-        return parsed, None
-    item = parsed
-    _unknown(item, {"frame", "seconds"}, path)
-    if len(item) != 1:
-        raise H3RequestError(f"{path} must contain exactly one of frame or seconds")
-    if "frame" in item:
-        frame = _fraction(item["frame"], f"{path}.frame")
-        if frame.denominator != 1:
-            raise H3RequestError(f"{path}.frame must be an integer")
-        return {"frame": frame.numerator}, frame.numerator
-    seconds = _fraction(item["seconds"], f"{path}.seconds")
-    return {"seconds": _time_value(seconds)}, _ticks(seconds, FPS, f"{path}.seconds")
+    return parsed, resolve_time(parsed, clock=FPS, end=None, path=path, point=True)
 
 
 def _edge(value: Any, path: str) -> dict[str, int]:
