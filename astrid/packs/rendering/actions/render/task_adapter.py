@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
 import mimetypes
 import os
 import shutil
@@ -28,11 +29,14 @@ from astrid.pack_api import load_default_registry
 from astrid.core.execution.executor.runner import ExecutorRunRequest, run_executor
 from astrid.pack_api import require_runtime_materialized_file
 
+_LOG = logging.getLogger(__name__)
+
 PACK_ID = "rendering.render"
 FAMILY = "render_export"
 # The paired/local worker owns backend selection.  Ordinary media timelines
-# use the canonical FFmpeg renderer; timelines containing non-media elements
-# require the server-owned Remotion runtime.  This is fixed policy, never a
+# use the canonical FFmpeg renderer; timelines the FFmpeg backend's structural
+# check rejects (see ``remotion_routing_reasons``) require the server-owned
+# Remotion runtime.  This is fixed policy, never a
 # task/browser parameter.
 FFMPEG_SELECTOR = "rendering.ffmpeg"
 REMOTION_SELECTOR = "rendering.remotion"
@@ -314,6 +318,22 @@ def _pack_revision_warnings(output: Path) -> list[str]:
     return warnings
 
 
+def remotion_routing_reasons(config: Mapping[str, Any]) -> list[str]:
+    """Why ``config`` cannot be rendered by ``rendering.ffmpeg``; empty means FFmpeg.
+
+    The single routing rule: FFmpeg exactly when the FFmpeg backend's own
+    structural check accepts the timeline, Remotion otherwise.  Only the
+    structural check is consulted here.  The probe-dependent half of
+    ``support()`` (missing assets, stream layout, PNG overlays) is a property
+    of the media rather than of the timeline's shape; a failure there is
+    reported by the backend with its own reasons instead of silently
+    re-routing a film to a far slower engine.
+    """
+    from astrid.packs.rendering.rendering.renderers.ffmpeg.support import structural_reasons
+
+    return structural_reasons(config, allow_audio_reactive=False)
+
+
 class RenderExportTaskAdapter:
     """Execute one admitted render-export task through ``rendering.render``."""
 
@@ -327,12 +347,12 @@ class RenderExportTaskAdapter:
         context = context or RenderExportExecutionContext.bounded()
         context.report("admit", 0)
         project_slug, config, registry, params = _decode_spec(task)
-        from astrid.core.rendering.remotion_runtime import (
-            remotion_runtime_status,
-            timeline_requires_remotion,
-        )
+        from astrid.core.rendering.remotion_runtime import remotion_runtime_status
 
-        requires_remotion = timeline_requires_remotion(config)
+        remotion_reasons = remotion_routing_reasons(config)
+        requires_remotion = bool(remotion_reasons)
+        if requires_remotion:
+            _LOG.info("rendering with Remotion because: %s", remotion_reasons[0])
         remotion_status = (
             remotion_runtime_status(require_explicit_project=True)
             if requires_remotion
@@ -549,6 +569,9 @@ class RenderExportTaskAdapter:
                 "expected_version": params.get("expected_version"),
                 "semantic_role": "render",
                 "selector": selector,
+                # Why the slower engine was chosen, so a user can see which
+                # clip to change to get the FFmpeg path.
+                **({"selector_reason": remotion_reasons[0]} if remotion_reasons else {}),
             },
             "outputs": [
                 {
