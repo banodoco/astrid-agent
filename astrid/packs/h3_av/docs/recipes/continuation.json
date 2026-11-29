@@ -1,0 +1,66 @@
+{
+  "template": {
+    "namespace": "h3",
+    "name": "continuation",
+    "purpose": "Continue a captured source clip.",
+    "holes": [
+      {
+        "name": "duration",
+        "type": "number",
+        "help": "duration",
+        "source": {
+          "set": "duration"
+        }
+      },
+      {
+        "name": "prompt",
+        "type": "string",
+        "help": "prompt",
+        "source": {
+          "set": "prompt"
+        }
+      },
+      {
+        "name": "source",
+        "type": "string",
+        "help": "source",
+        "source": {
+          "set": "source"
+        }
+      },
+      {
+        "name": "source_range",
+        "type": "array",
+        "help": "source range",
+        "source": {
+          "set": "source_range"
+        }
+      }
+    ]
+  },
+  "request": {
+    "version": 2,
+    "duration": {
+      "$hole": "duration"
+    },
+    "prompt": {
+      "$hole": "prompt"
+    },
+    "continuation": true,
+    "media": [
+      {
+        "asset": {
+          "$hole": "source"
+        },
+        "role": "timeline",
+        "modality": "video",
+        "at": {
+          "frame": 0
+        },
+        "range": {
+          "$hole": "source_range"
+        }
+      }
+    ]
+  }
+}
