@@ -162,7 +162,7 @@ def test_h3_digest_handle_is_admitted_with_prepared_source_receipt(
             assert source_row["sha256"] == prepared_sha256, source_row
             assert source_row["lineage"]["kind"] == "h3_source_conform", source_row
             assert source_row["lineage"]["source_sha256"] == source_digest, source_row
-            assert source_row["lineage"]["source_range_seconds"] == ["0.5", "2.5"], source_row
+            assert source_row["lineage"]["source_range_seconds"] == ["1/2", "5/2"], source_row
 
         # Reconstruct the exact uploaded machine job from its preserved bytes,
         # then exercise the real worker build and after_outputs hook locally.
