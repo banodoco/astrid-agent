@@ -516,3 +516,25 @@ def test_detached_cli_add_media_app_loader(tmp_path, monkeypatch):
     result = open_bundle(path)
     assert result.returncode == 0, result.stderr
     assert 'added-audio' in json.loads(result.stdout)['clipOrder']['sound']
+
+
+def test_detached_cli_add_layer_app_loader(tmp_path, monkeypatch):
+    from astrid.packs.timeline import cli as timeline_cli, cli_sweep
+    from tests.editing_conformance.app_open.fixture_recipe import build
+
+    checkout = build(tmp_path)
+    checkout.bundle['shots']['A']['internal_timeline']['bundle'] = {'schema_version': 1, 'itemsBySchemaRef': {}}
+    checkout.save(quiet=True)
+    monkeypatch.setattr(timeline_cli, '_edit_checkout', lambda parsed: Checkout.load(checkout.path))
+    monkeypatch.setattr(cli_sweep, 'touched_cuts', lambda *args: set())
+    monkeypatch.setattr(cli_sweep, 'auto_sweep_after_edit', lambda *args, **kwargs: 0)
+    parsed = timeline_cli.build_parser(None).parse_args([
+        'edit', 'cut', '--project', 'p', '--add-layer', 'type', '--track', 'type',
+        '--on', 'c1 +2s', '--id', 'added-layer', '--for', '1', '--set', 'text=hello'])
+    assert parsed.handler(parsed) == 0
+    child = Checkout.load(checkout.path).bundle['shots']['A']['internal_timeline']
+    path = tmp_path / 'provider.json'
+    path.write_text(json.dumps({'config': child, 'registry': child['registry'], 'bundle': child['bundle']}))
+    result = open_bundle(path)
+    assert result.returncode == 0, result.stderr
+    assert 'added-layer' in json.loads(result.stdout)['clipOrder']['type']
