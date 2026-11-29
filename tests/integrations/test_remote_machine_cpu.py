@@ -415,7 +415,24 @@ class MachineProviderHTTP:
             return
         out = root + "/out"
         if self.execute_uploaded_job is not None:
-            result, actual_tree = self.execute_uploaded_job(root, job["job"])
+            future = job.get("execution_future")
+            if future is None:
+                from concurrent.futures import ThreadPoolExecutor
+
+                executor = getattr(self, "execution_executor", None)
+                if executor is None:
+                    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cpu-uploaded-job")
+                    self.execution_executor = executor
+                future = executor.submit(self.execute_uploaded_job, root, job["job"])
+                job["execution_future"] = future
+                return
+            if not future.done():
+                return
+            result, actual_tree = future.result()
+            if result.get("status") == "running":
+                # The real local_job can take longer than one HTTP poll. Keep
+                # the detached task live and let the next exit poll collect it.
+                return
             tree = {f"{out}/{relative}": data for relative, data in actual_tree.items()}
         else:
             # The producer's own result manifest, written by the same helpers vibecomfy.run uses.

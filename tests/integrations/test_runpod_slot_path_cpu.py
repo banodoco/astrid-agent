@@ -465,6 +465,9 @@ def _drive(slot, tmp_path, monkeypatch, real_runtime, tuple_sources, extra_class
         (tmp_path / "provider-http-events.json").write_text(json.dumps(
             {"events": provider.events, "commands": provider.commands,
              "rejections": provider.comfy.rejections, "bridge_rejections": provider.bridge_rejections}, indent=1, default=str))
+        executor = getattr(provider, "execution_executor", None)
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=True)
         host._shutdown.set()
         worker.join(timeout=35)
         host.shutdown()
