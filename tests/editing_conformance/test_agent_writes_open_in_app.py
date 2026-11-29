@@ -730,3 +730,26 @@ def test_restructure_pure_transform_only(tmp_path):
     path = tmp_path / 'pure-transform.json'
     path.write_text(json.dumps(transformed, sort_keys=True))
     assert json.loads(path.read_text()) == transformed
+
+
+def test_saved_edit_all_millisecond_fields_are_integers(tmp_path):
+    from tests.editing_conformance.app_open.fixture_recipe import build
+
+    checkout = build(tmp_path)
+    checkout.clip('video').on(2)
+    checkout.save(quiet=True)
+    document = json.loads(checkout.path.read_text())
+    checked = []
+    def walk(value, path='$'):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                next_path = f'{path}.{key}'
+                if key.endswith('_ms') and item is not None:
+                    assert type(item) is int, f'{next_path}={item!r} ({type(item).__name__})'
+                    checked.append(next_path)
+                walk(item, next_path)
+        elif isinstance(value, list):
+            for index, item in enumerate(value):
+                walk(item, f'{path}[{index}]')
+    walk(document)
+    assert checked, 'fixture must contain millisecond fields'
