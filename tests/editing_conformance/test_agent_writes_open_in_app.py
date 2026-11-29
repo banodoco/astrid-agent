@@ -336,3 +336,32 @@ def test_native_additional_pure_writers(operation, tmp_path):
     path = tmp_path / 'pure-bundle.json'
     path.write_text(json.dumps(plan.bundle, sort_keys=True))
     assert json.loads(path.read_text()) == plan.bundle
+
+
+def test_native_doc_patch_pure(tmp_path):
+    from astrid.sdk.timeline._command_state import ABSENT
+    from astrid.sdk.timeline.commands import execute
+    from astrid.sdk.timeline.commit import bundle_from_document, document_from_bundle
+    from tests.editing_conformance.test_doc_patch_v2 import bundle, change, patch
+
+    plan = execute(bundle(), [patch(change(['unknown', 'qualifier'], ABSENT, 'fixture'))])
+    output = document_from_bundle(plan.bundle)
+    assert output['parent_revision']['payload']['unknown']['qualifier'] == 'fixture'
+    path = tmp_path / 'pure-command-output.json'
+    path.write_text(json.dumps(output, sort_keys=True))
+    assert document_from_bundle(bundle_from_document(json.loads(path.read_text()))) == output
+
+
+def test_native_word_anchor_pure(tmp_path):
+    from astrid.sdk.timeline.commands import execute
+    from tests.editing_conformance.test_native_word_anchor_vectors import FIXTURE, fixture, vector
+
+    expected = json.loads(FIXTURE.read_text())['a']
+    assert vector('a') == expected
+    original, _, _ = fixture()
+    plan = execute(original, [expected['command']])
+    assert plan.records == expected['records']
+    assert plan.bundle['parent']['clips'][0] == expected['clip']
+    path = tmp_path / 'pure-bundle.json'
+    path.write_text(json.dumps(plan.bundle, sort_keys=True))
+    assert json.loads(path.read_text()) == plan.bundle
