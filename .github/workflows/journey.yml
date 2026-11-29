@@ -186,6 +186,7 @@ on:
           - direct-linux-r11-update
           - direct-macos-r11-update
           - direct-linux-r13-update
+          - direct-linux-r15-update-now
           - direct-macos-r13-update
           - direct-windows-r13-update
           - direct-windows-r13-killed-update
@@ -391,12 +392,14 @@ jobs:
                             *journey_matrix.FIX17_REQUIRED_UPDATE_MATRIX, journey_matrix.FIX17_RELOAD_INFLIGHT_ROW)
           release13_job_ids = tuple(row["job_id"] for row in release13_rows)
           release13_only = journey_row in release13_job_ids
-          valid_rows = {"", *journey_matrix.RELEASE1_JOB_IDS, *journey_matrix.FIX17_JOB_IDS, "direct", "pinokio", *pinokio_job_ids, *release11_job_ids, *release13_job_ids}
+          release15_job_ids = tuple(row["job_id"] for row in journey_matrix.RELEASE15_UPDATE_MATRIX)
+          release15_only = journey_row in release15_job_ids
+          valid_rows = {"", *journey_matrix.RELEASE1_JOB_IDS, *journey_matrix.FIX17_JOB_IDS, "direct", "pinokio", *pinokio_job_ids, *release11_job_ids, *release13_job_ids, *release15_job_ids}
           if journey_row not in valid_rows:
               raise SystemExit("row must be one of " + ", ".join(sorted(valid_rows - {""})))
           if journey_row:
               direct_only = True
-          if (release11_only or release13_only) and os.environ["DIAGNOSTIC_KEEP_GOING"].lower() == "true":
+          if (release11_only or release13_only or release15_only) and os.environ["DIAGNOSTIC_KEEP_GOING"].lower() == "true":
               raise SystemExit("release11-then-update rows do not support non-proof keep-going diagnostics")
           diagnostic_leg = os.environ["DIAGNOSTIC_LEG"]
           if diagnostic_leg not in {"release9-then-install", "fresh-install", "both"}:
@@ -457,6 +460,8 @@ jobs:
               matrix = [dict(row) for row in journey_matrix.RELEASE11_UPDATE_MATRIX]
           elif release13_only:
               matrix = [dict(row) for row in release13_rows]
+          elif release15_only:
+              matrix = [dict(row) for row in journey_matrix.RELEASE15_UPDATE_MATRIX]
           elif journey_row == "":
               # An automatic push or schedule runs the five rows that existed before the release9 and release11 legs.
               matrix = [dict(row) for row in journey_matrix.RELEASE1_AUTOMATIC_MATRIX]
@@ -589,6 +594,21 @@ jobs:
           path: release13-app
           fetch-depth: 1
           persist-credentials: false
+      - name: Check out the pinned Release 15 App
+        if: matrix.leg == 'release15-then-update-now'
+        uses: actions/checkout@v4
+        with:
+          repository: banodoco/astrid-app
+          ref: cc1d48f016fde55ad6b0609c619d8a4bcec56823
+          path: release15-app
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Refuse incomplete Release 15 journey
+        if: matrix.leg == 'release15-then-update-now'
+        shell: bash
+        run: |
+          echo 'Release 15 hosted rollback driver and receipt are not implemented' >&2
+          exit 1
       - name: Check out the pinned Release 9 App for the Release 9 and R0 handoff legs
         if: matrix.leg == 'release9-then-install' || matrix.leg == 'r0-handoff-then-update'
         uses: actions/checkout@v4

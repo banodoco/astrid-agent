@@ -62,6 +62,9 @@ RELEASE13_UPDATE_MATRIX: Final = (
     {"job_id": RELEASE13_WINDOWS_JOB_ID, "mode": "direct", "runner": "windows-2022", "shell": "powershell.exe", "os": "windows", "leg": "release13-then-update"},
 )
 RELEASE13_UPDATE_JOB_IDS: Final = tuple(row["job_id"] for row in RELEASE13_UPDATE_MATRIX)
+RELEASE15_UPDATE_MATRIX: Final = (
+    {"job_id": "direct-linux-r15-update-now", "mode": "direct", "runner": "ubuntu-24.04", "shell": "sh", "os": "linux", "leg": "release15-then-update-now"},
+)
 # The candidate update is forcibly terminated on an owned Windows runner at an
 # observed durable checkpoint; a retry must restore the Release 13 installation.
 RELEASE13_KILLED_LEG: Final = "release13-then-killed-update"
