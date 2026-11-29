@@ -48,3 +48,39 @@ def test_rejects_non_object_inputs():
     data = evidence()
     data['journal'] = None
     assert rollback_errors(**data)
+
+
+def reupdate_evidence():
+    data = evidence()
+    request = {**data['request'], 'operation_id': 'e' * 32}
+    candidate = {'release': 16, 'agent': 'f' * 40, 'runtime': '9' * 40, 'manifest_sha256': '8' * 64}
+    record = {'request': request, 'final': {'state': 'terminal', 'operation_id': 'e' * 32, 'outcome': 'updated'},
+              'served': {'/install': 1, '/install-manifest.json': 1}, 'intercept_reverted': True}
+    final = {'tuple': {'release': 16, 'agent': 'f' * 40, 'runtime': '9' * 40}, 'manifest_sha256': '8' * 64,
+             'health': {'status': 'ok', 'identity': {'release': 16}}}
+    return dict(record=record, candidate=candidate, final=final, first_operation='a' * 32)
+
+
+def test_reupdate_binds_new_hosted_operation_and_candidate():
+    from scripts.journey_r16_receipts import hosted_reupdate_errors
+    assert hosted_reupdate_errors(**reupdate_evidence()) == []
+
+
+@pytest.mark.parametrize('field', ['same-operation', 'wrong-outcome', 'wrong-terminal-operation', 'manifest-not-served',
+                                    'bootstrap-not-served', 'cleanup', 'release', 'agent', 'runtime', 'hash', 'health'])
+def test_reupdate_rejects_unproven_state(field):
+    from scripts.journey_r16_receipts import hosted_reupdate_errors
+    data = reupdate_evidence()
+    record, final = data['record'], data['final']
+    if field == 'same-operation': record['request']['operation_id'] = data['first_operation']
+    if field == 'wrong-outcome': record['final']['outcome'] = 'rolled_back'
+    if field == 'wrong-terminal-operation': record['final']['operation_id'] = 'a' * 32
+    if field == 'manifest-not-served': record['served']['/install-manifest.json'] = 0
+    if field == 'bootstrap-not-served': record['served']['/install'] = 0
+    if field == 'cleanup': record['intercept_reverted'] = False
+    if field == 'release': final['tuple']['release'] = 15
+    if field == 'agent': final['tuple']['agent'] = 'a' * 40
+    if field == 'runtime': final['tuple']['runtime'] = 'a' * 40
+    if field == 'hash': final['manifest_sha256'] = 'a' * 64
+    if field == 'health': final['health']['status'] = 'failed'
+    assert hosted_reupdate_errors(**data)

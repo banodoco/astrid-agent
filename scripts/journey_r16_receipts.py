@@ -66,3 +66,44 @@ def rollback_errors(*, request: dict, job: dict, journal: dict, before: dict, af
         if not isinstance(health, dict) or health.get('status') != 'ok' or not isinstance(identity, dict) or identity.get('release') != 15:
             errors.append(f'{phase} R15 Runtime health is missing or unhealthy')
     return errors
+
+
+def hosted_reupdate_errors(record: dict, candidate: dict, final: dict, first_operation: str) -> list[str]:
+    """Require a distinct accepted hosted re-update ending on the exact candidate."""
+    if not all(isinstance(value, dict) for value in (record, candidate, final)):
+        return ['re-update record, candidate and final observation are required']
+    errors = []
+    request = record.get('request')
+    terminal = record.get('final')
+    served = record.get('served')
+    if not isinstance(request, dict):
+        return ['re-update request is missing']
+    operation = request.get('operation_id')
+    if (request.get('method') != 'POST' or request.get('path') != '/api/runtime/v1/update'
+            or request.get('origin') != 'https://astrid.haus' or type(request.get('content_length')) is not int
+            or request.get('content_length') != 0 or request.get('status') != 202
+            or request.get('authorization') is not False or request.get('cookie') is not False
+            or not isinstance(operation, str) or OPERATION.fullmatch(operation) is None
+            or operation == first_operation):
+        errors.append('re-update is not a distinct accepted hosted request')
+    if (not isinstance(terminal, dict) or terminal.get('state') != 'terminal'
+            or terminal.get('operation_id') != operation or terminal.get('outcome') != 'updated'):
+        errors.append('re-update did not finish as updated for that operation')
+    if (record.get('intercept_reverted') is not True or not isinstance(served, dict)
+            or type(served.get('/install-manifest.json')) is not int or served['/install-manifest.json'] < 1
+            or type(served.get('/install')) is not int or served['/install'] < 1):
+        errors.append('candidate manifest/bootstrap serving and intercept cleanup are not established')
+    installed = final.get('tuple')
+    health = final.get('health')
+    identity = health.get('identity') if isinstance(health, dict) else None
+    if (not isinstance(installed, dict) or type(candidate.get('release')) is not int
+            or candidate['release'] <= 15 or installed.get('release') != candidate['release']
+            or any(installed.get(key) != candidate.get(key) or not isinstance(candidate.get(key), str)
+                   or re.fullmatch(r'[0-9a-f]{40}', candidate[key]) is None for key in ('agent', 'runtime'))
+            or final.get('manifest_sha256') != candidate.get('manifest_sha256')
+            or not isinstance(candidate.get('manifest_sha256'), str)
+            or re.fullmatch(r'[0-9a-f]{64}', candidate['manifest_sha256']) is None
+            or not isinstance(health, dict) or health.get('status') != 'ok'
+            or not isinstance(identity, dict) or identity.get('release') != candidate['release']):
+        errors.append('final installed candidate tuple, manifest or healthy Runtime does not match')
+    return errors
