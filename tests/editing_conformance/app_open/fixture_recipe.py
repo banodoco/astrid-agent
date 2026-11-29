@@ -15,7 +15,7 @@ from tests.editing_conformance.fixture_loader import load_fixture
 ROOT = Path(__file__).resolve().parents[2] / 'fixtures' / 'timeline_editing'
 
 
-def build(directory: Path) -> Checkout:
+def build(directory: Path, *, no_child_intent: bool = False) -> Checkout:
     directory.mkdir(parents=True, exist_ok=True)
     # A single deterministic frame, a silent PCM stream, and a lossless video.
     commands = [
@@ -48,6 +48,15 @@ def build(directory: Path) -> Checkout:
     raw['parent']['registry'] = registry
     raw['parent']['config'].update({'tracks': tracks, 'clips': clips, 'output': {'fps': 30, 'resolution': '16x16', 'file': 'out.mp4'},
                                     'bundle': {'schema_version': 1, 'itemsBySchemaRef': {}}})
+    # The delete recipe refuses any declared timeline relation anywhere in the
+    # closure. Its deliberately relation-free variant is still three-media.
+    if no_child_intent:
+        from astrid.sdk.timeline._delete_commands import RELATIONS
+        for shot in raw['shots'].values():
+            for clip in shot['internal_timeline']['clips']:
+                for container in (clip.get('app', {}), clip.get('app', {}).get('astrid', {})):
+                    for key in RELATIONS:
+                        container.pop(key, None)
     # Normalize tiny's legacy intent before recording its source baseline.
     timeline_intent.migrate(raw)
     # Build a real pinned source document, then use the Agent's own adapter.

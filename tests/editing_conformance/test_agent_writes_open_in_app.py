@@ -1000,7 +1000,7 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     from astrid.sdk.timeline.native_parent_media_commands import capture_clip_add_media
     from tests.editing_conformance.app_open.fixture_recipe import build
 
-    checkout = build(tmp_path)
+    checkout = build(tmp_path, no_child_intent=operation == 'clip.delete')
     checkout.save(quiet=True)
     source = words.default_source_order()[0]
     media = checkout.bundle['parent']['registry']['assets']['audio']['media_id']
