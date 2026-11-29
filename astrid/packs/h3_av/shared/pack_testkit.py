@@ -129,7 +129,7 @@ def _engine(engine: Path):
         streams = output.unbind()
         if len(streams) != 2 or not all(bool(torch.isfinite(t).all()) for t in streams):
             raise ValueError('tiny real H3 step produced invalid output')
-        return [list(t.shape) for t in streams]
+        return [t.detach().clone() for t in streams]
 
     return patcher, samples, conditioning, step
 
@@ -164,6 +164,17 @@ class _Observer:
         self.runtime = set()
         self.phase = 'build'
         self.options = []
+        self.unsupported_options = {
+            'sampler_post_cfg_function', 'sampler_cfg_function',
+            'sampler_pre_cfg_function', 'sampler_calc_cond_batch_function',
+            'optimized_attention_override', 'minimax_h3_sigma_shift_video',
+            'minimax_h3_sigma_shift_audio'}
+        self.baseline_options = {
+            key: _fingerprint(options[key])
+            for options in (context.patcher.model_options,
+                            context.patcher.model_options.get('transformer_options', {}))
+            for key in self.unsupported_options if key in options}
+
         self.conditioning = set()
         self.routes = set()
         self.calls = 0
@@ -171,6 +182,10 @@ class _Observer:
         self.active = False
         self.busy = False
         self.home = Path.home()
+        # Retain the actual baseline classes: new replacement subclasses belong
+        # to the replacement surface, rather than becoming global patches.
+        self.model_classes = {cls for obj in (context.patcher, *context.patcher.model.modules())
+                              for cls in type(obj).__mro__}
         self.globals = self._globals()
         # Retain baseline objects so deletion/replacement cannot recycle their IDs.
         self.baseline_modules = tuple(context.patcher.model.modules())
@@ -186,6 +201,8 @@ class _Observer:
                 for key, value in vars(module).copy().items():
                     if isinstance(value, type) and value.__module__.startswith('comfy.ldm.minimax'):
                         objects[f'{name}.{key}'] = value
+        for cls in self.model_classes:
+            objects[f'{cls.__module__}.{cls.__qualname__}'] = cls
         return {name: {key: _fingerprint(value) for key, value in vars(obj).copy().items()}
                 for name, obj in objects.items()}
 
@@ -218,6 +235,10 @@ class _Observer:
                 self.surfaces.add(f'weights:{key}')
             for options in [p.model_options, *self.options]:
                 transformer = options.get('transformer_options', options)
+                for mapping in (options, transformer):
+                    for key in self.unsupported_options & mapping.keys():
+                        if key not in self.baseline_options or _fingerprint(mapping[key]) != self.baseline_options[key]:
+                            self.findings.add(f'unsupported model option: {key}')
                 for wrappers in (p.wrappers, transformer.get('wrappers', {})):
                     for kind, keyed in wrappers.items():
                         for key, functions in keyed.items():
@@ -312,6 +333,14 @@ class _Observer:
         if event == 'open':
             path, mode, flags = arguments
             writing = (isinstance(mode, str) and any(c in mode for c in 'wax+')) or bool(flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC))
+        elif event == 'sqlite3.connect':
+            # SQLite's native writer emits this event before opening the database.
+            path, writing = arguments[0], True
+            if os.fsdecode(path) == ':memory:':
+                return
+            if os.fsdecode(path).startswith('file:'):
+                self.findings.add('unsupported sqlite URI: ' + os.fsdecode(path))
+                raise PermissionError(os.fsdecode(path))
         elif event in ('os.listdir', 'os.scandir'):
             path = arguments[0]
         elif event in ('os.remove', 'os.rmdir', 'os.mkdir', 'os.rename', 'os.link', 'os.symlink', 'os.chmod', 'os.truncate',
@@ -354,6 +383,10 @@ class _Observer:
 
         import comfy.patcher_extension as extension
         import torch.nn.modules.module as module_api
+        from aiohttp.web_routedef import RouteTableDef
+        original_route = RouteTableDef.route
+        original_static = RouteTableDef.static
+        original_open = os_module.open
         original_wrappers = extension.get_all_wrappers
         original_getitem = os_module._Environ.__getitem__
         observer = self
@@ -376,6 +409,38 @@ class _Observer:
             observer.capture()
             return original_wrappers(kind, options, is_model_options)
 
+        def open_relative(path, flags, mode=0o777, *, dir_fd=None):
+            # The CPython open audit event omits dir_fd. Resolve before calling
+            # the native open, then pass an absolute path so its audit agrees.
+            if observer.active and dir_fd is not None and not os.path.isabs(path):
+                try:
+                    path = str(Path(os.readlink(f'/proc/self/fd/{dir_fd}')) / os.fsdecode(path))
+                except OSError as exc:
+                    observer.findings.add(f'unresolvable relative open: {os.fsdecode(path)}')
+                    raise PermissionError(os.fsdecode(path)) from exc
+                writing = bool(flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC))
+                observer._file(path, writing)
+                dir_fd = None
+            return original_open(path, flags, mode, dir_fd=dir_fd)
+
+        def route(table, method, path, **kwargs):
+            decorator = original_route(table, method, path, **kwargs)
+            def register(handler):
+                result = decorator(handler)
+                if observer.active:
+                    observer.routes.add(f'{method} {path}')
+                return result
+            return register
+
+        def static(table, prefix, path, **kwargs):
+            result = original_static(table, prefix, path, **kwargs)
+            if observer.active:
+                observer.routes.add(f'STATIC {prefix}')
+            return result
+
+        RouteTableDef.route = route
+        RouteTableDef.static = static
+        os_module.open = open_relative
         extension.get_all_wrappers = wrappers
         os_module._Environ.__getitem__ = getenv
         def observe_global_registration(original):
@@ -402,7 +467,19 @@ def _run(request):
     context = TestContext(patcher, samples, conditioning, scratch)
     # Warm the exact real CPU path before observing provider effects. This also
     # makes baseline call count explicit instead of charging it to a pack.
-    baseline_shapes = step(context)
+    baseline_calls = 0
+    forward_code = patcher.model.diffusion_model._forward.__func__.__code__
+    def baseline_trace(frame, event, arg):
+        nonlocal baseline_calls
+        if event == 'call' and frame.f_code is forward_code:
+            baseline_calls += 1
+        return baseline_trace
+    sys.settrace(baseline_trace)
+    try:
+        baseline_output = step(context)
+    finally:
+        sys.settrace(None)
+    baseline_shapes = [list(t.shape) for t in baseline_output]
     entries = {}
     identities = {}
     for owner, entry in sorted(request['builders'].items()):
@@ -416,6 +493,7 @@ def _run(request):
     # Trace the actual DiT core, including direct calls bypassing nn.Module hooks.
     observer.start()
     shapes = None
+    output_matches = None
     try:
         for owner, (filename, symbol) in entries.items():
             spec = importlib.util.spec_from_file_location('_h3_kit_' + owner.encode().hex(), filename)
@@ -426,7 +504,11 @@ def _run(request):
             getattr(module, symbol)(context)
             observer.capture()
         observer.phase = 'step'
-        shapes = step(context)
+        output = step(context)
+        shapes = [list(t.shape) for t in output]
+        import torch
+        output_matches = len(output) == len(baseline_output) and all(
+            torch.equal(actual, expected) for actual, expected in zip(output, baseline_output))
         observer.capture()
     except Exception as exc:  # noqa: BLE001 -- report arbitrary provider failures at the process boundary
         observer.findings.add(f'execution refused: {type(exc).__name__}: {exc}')
@@ -446,16 +528,19 @@ def _run(request):
     for surface in sorted(declared - observed):
         observer.findings.add(f'unobserved declared surface: {surface}')
     # One native CFG=1 Euler evaluation; footprint costs are extra evaluations.
-    expected_calls = 1 + sum(footprint['cost'][0] for footprint in footprints.values())
+    expected_calls = baseline_calls + sum(footprint['cost'][0] for footprint in footprints.values())
     if observer.calls != expected_calls:
         observer.findings.add(f'model-call count: declared {expected_calls}, observed {observer.calls}')
+    if not declared and output_matches is False:
+        observer.findings.add('output values changed with empty footprint')
     if shapes != baseline_shapes:
         observer.findings.add(f'output shapes: expected {baseline_shapes}, observed {shapes}')
     result = {'api': 1, 'status': 'refused' if observer.findings else 'verified compiles',
         'kit_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         'snapshot_digest': snapshot.digest, 'engine': pins, 'adapters': identities,
         'selected': sorted(entries), 'observed': {'surfaces': sorted(observed),
-            'runtime_hooks': sorted(observer.runtime), 'model_calls': observer.calls, 'baseline_model_calls': 1,
+            'runtime_hooks': sorted(observer.runtime), 'model_calls': observer.calls, 'baseline_model_calls': baseline_calls,
+            'output_matches_baseline': output_matches,
             'conditioning_keys': sorted(observer.conditioning), 'http_routes': sorted(observer.routes),
             'worker_routes_reachable': False, 'output_shapes': shapes},
         'findings': sorted(observer.findings),

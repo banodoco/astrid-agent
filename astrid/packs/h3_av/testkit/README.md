@@ -52,14 +52,17 @@ The pack gets `context.scratch` for writes and an unserved aiohttp
 runs alone in a fresh interpreter before the selected combination runs together.
 This prevents one contributor borrowing another's footprint declaration. The
 baseline is warmed before observation, and its one real model evaluation is
-reported separately. Cost is **additional** evaluations for this first step;
+measured and reported separately. The contributed run uses the same real step;
+exact output tensor values are compared against the warmed baseline. Changed
+values with an empty write footprint refuse as `output values changed with empty
+footprint`, independently of surface enumeration. Cost is **additional** evaluations for this first step;
 the kit compares `1 + sum(effective footprint.cost[0])` with actual DiT-core
 calls, including direct calls which bypass PyTorch module hooks.
 
 ## Measurements and refusals
 
 The receipt records exact surfaces, real model calls, conditioning metadata keys,
-registered HTTP routes, output shapes and runtime-installed hook surfaces.
+registered HTTP routes, output shapes, baseline output equality and runtime-installed hook surfaces.
 Persistent patcher wrappers and cloned runtime `model_options` wrappers are both
 observed, including `prepare_sampling` and `sampler_sample`. Effective footprints
 come from the frozen snapshot, including parent/selected-row union and costs.
@@ -78,17 +81,27 @@ and declared-but-unobserved effects refuse the run. `weights:*` never counts as
 a measured key: measurement requires exact keys. Legacy unkeyed transformer
 patches refuse rather than receiving an invented keyed identity.
 
-Module/class changes under `comfy.ldm.minimax` are refused, including transient
+Module/class changes under `comfy.ldm.minimax`, and class changes along the
+actual model modules’ and patcher’s complete MROs, are refused, including transient
 changes in adapter code. Provider writes of `noise_mask`, writes outside scratch,
 environment reads from provider execution, and user-home reads are refused with
 exact findings. Network connections, listening sockets and child processes are
 blocked. Registered routes are recorded but never served: workers have no HTTP
 server in this harness, and a contribution that tries to bind/connect is refused.
-The tests include positive registration and a negative HTTP dependency.
+Routes registered on a provider’s own `aiohttp.RouteTableDef` are recorded too,
+including static resources. The tests include positive registration and a
+negative HTTP dependency. Descriptor-relative `os.open` writes resolve against
+the directory fd before opening; unresolved descriptors refuse honestly.
+`sqlite3.connect` outside scratch is refused before opening (SQLite URI filenames
+are unsupported; `:memory:` is allowed).
 
 This is a Python observation harness, **not a hostile-code sandbox**. Native-code
-I/O, deliberate trace/audit evasion, unexecuted branches, alternate shapes and
-long schedules need additional qualification. Passing this tiny step makes no
+I/O (including `safetensors.torch.save_file` / native safetensors writers),
+`os.mkfifo` writes, deliberate trace/audit evasion, unexecuted branches, alternate shapes and
+long schedules need additional qualification. Library import-time environment
+reads can be attributed to the importing adapter: for example `from aiohttp
+import web` can refuse for `AIOHTTP_NOSENDFILE`. Pre-importing a library is not
+proof of its unexecuted import path. Passing this tiny step makes no
 trained-output, numerical-quality, production memory, GPU, installed-provider,
 worker-envelope, or full feature-combination claim. A multi-step cost schedule is
 only sampled at its first step. Use real pack adapters and representative cases
