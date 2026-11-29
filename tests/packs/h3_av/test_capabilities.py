@@ -93,12 +93,10 @@ def test_continuation_prefix_edit_is_refused_with_two_job_fix():
 
 @pytest.mark.parametrize("control,value", [("strength", 0.5), ("seed", 17)])
 def test_continuation_prefix_edit_with_control_refuses_before_build(control, value):
-    request = _request()
+    cases = json.loads((Path(__file__).parent / "fixtures/edit_binding.json").read_text())
+    request = cases[2]["v2"]
     request.update(duration=5, continuation=True)
-    request["media"] = [{"asset": "clip.mp4", "role": "timeline", "modality": "video",
-                         "at": {"frame": 0}, "range": [2, 6],
-                         "edit": [{"stream": "video", "during": [0, 4],
-                                   "mask": {"full_frame": True}, control: value}]}]
+    request["media"][0]["edit"][0][control] = value
     conflict = LIMITS["place"]["conflicts"][0]
     with pytest.raises(H3RequestError) as exc:
         normalize_request(request)
