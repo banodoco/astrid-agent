@@ -8,6 +8,9 @@ import pytest
 from astrid.core.generation import asset_gaps, gpu_environment as gpu, preflight, settings, targets
 from tests.core.generation.environment_states import snapshot
 from tests.core.generation.test_gpu_compute_probe import report
+from tests.core.generation.test_gpu_compute_probe import r11_import_environment
+from tests.core.generation.test_computes_rung import r11_selected_import_environment
+from tests.core.generation.test_generate_targets_desktop import scenario, URL
 
 
 @pytest.fixture
@@ -159,3 +162,51 @@ def test_bad_consent_and_no_missing_files_skip_compute(machine, monkeypatch):
     with pytest.raises(asset_gaps.AttachedDownloadRefused) as caught:
         machine.apply(machine.request)
     assert caught.value.code == "nothing_to_download" and not machine.calls
+
+
+@pytest.mark.parametrize("isolated", [False, True])
+def test_r11_real_import_binding_controls_transfer_before_writes(
+    r11_selected_import_environment, monkeypatch, tmp_path, isolated,
+):
+    """Use the actual F binding and E child, never the gate-owner observation fake."""
+    selected = r11_selected_import_environment
+    if isolated:
+        selected.select("-I")
+    assert "error" in selected.environment.ordinary
+    assert selected.environment.isolated["numeric"] == [[2., 7.], [6., 15.]]
+    folder = tmp_path / "r11-models"
+    folder.mkdir()
+    plan = {"entry": "entry", "mode": "mode", "target": URL,
+            "files": [{"file": "model", "folder": str(folder), "bytes": 8}],
+            "present": [], "manual": [], "total_bytes": 8, "partial_bytes": [],
+            "space_ok": True, "plan_sha256": "a" * 64}
+    request = {"entry": "entry", "mode": "mode", "device": "cuda:0",
+               "backend": "cuda", "required_operations": ["matmul_fp32"]}
+    monkeypatch.setattr(asset_gaps, "plan_attached_model_download", lambda *a, **kw: plan)
+    events = []
+    real_observe = preflight.observe_compute_rung
+
+    def observe(*args, **kwargs):
+        events.append("compute")
+        return real_observe(*args, **kwargs)
+
+    monkeypatch.setattr(preflight, "observe_compute_rung", observe)
+    monkeypatch.setattr(asset_gaps, "_hard_links_supported", lambda *a: events.append("link") or True)
+    monkeypatch.setattr(asset_gaps, "_fetch_into_folder", lambda *a, **kw: events.append("fetch") or 0)
+    client = SimpleNamespace(target=SimpleNamespace(url=URL, kind="attached"))
+    before = snapshot(folder)
+    if isolated:
+        result = asset_gaps.apply_attached_model_download(
+            client, "entry", "mode", plan_sha256="a" * 64, compute_request=request)
+        assert events == ["compute", "link", "fetch"]
+        assert len(result["downloaded"]) == 1
+        assert len(selected.state["calls"]) == 1
+    else:
+        with pytest.raises(asset_gaps.AttachedDownloadRefused) as caught:
+            asset_gaps.apply_attached_model_download(
+                client, "entry", "mode", plan_sha256="a" * 64, compute_request=request)
+        assert caught.value.code == "compute_unknown"
+        assert "isolated (-I) import mode" in str(caught.value)
+        assert str(caught.value).endswith("Nothing was downloaded.")
+        assert events == ["compute"] and selected.state["calls"] == []
+        assert snapshot(folder) == before
