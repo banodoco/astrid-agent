@@ -217,7 +217,7 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
     from .request_v2 import continuation_prefix_conflict, effective_settings, json_times
     from .stages import stable_digest
     value = resolved.value
-    prefix_conflict = continuation_prefix_conflict(value["media"], value.get("continuation", False))
+    prefix_conflict = continuation_prefix_conflict(value["media"], value.get("continuation", False), value.get("duration"))
     if prefix_conflict:
         raise PreparationError(prefix_conflict)
     placed, grants, conditioning, bindings = [], [], [], []

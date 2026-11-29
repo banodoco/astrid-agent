@@ -43,7 +43,7 @@ LIMITS = {
         "shared_fields": {"asset": {"required": True}, "at": {"required": True}, "range": {"default": None}},
         "params": {"modality": {"default": "inferred"}, "hard": {"default": False}},
         "conflicts": [{"features": ["continuation=true", "media[].edit"], "reason": "a video edit overlaps the continuation prefix", "fix": "Edit the prefix in one job, then continue the result in a second job.", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-2"}],
-        "node_requirements": [{'when': 'continuation', 'source': 'ComfyUI-H3-Motion-Context-MultiRef', 'classes': ['MiniMaxH3AVExtensionController', 'MiniMaxH3AVSourceAudioModeParam', 'MiniMaxH3AVStartModeParam', 'MiniMaxH3AudioVAECompatibility', 'MiniMaxH3CropTo32', 'MiniMaxH3CustomKeyframes', 'MiniMaxH3FinalizeVHSOutput', 'MiniMaxH3GeneratedAVMaskedContext', 'MiniMaxH3LastActiveVHSPreviewBarrier', 'MiniMaxH3ReferenceToVideo', 'MiniMaxH3SigmaShift', 'MiniMaxH3SourceAudioPolicy', 'MiniMaxH3SourceAudioRegenLength', 'MiniMaxH3SourceAudioRegenMask', 'MiniMaxH3StartCanvasSelector', 'MiniMaxH3StartMaskedContext', 'MiniMaxH3StreamLiveExtensionAVToVHS', 'MiniMaxH3Validate24FPSVideo'], 'source_kind': 'astrid_rule', 'source_ref': 'Plan 66 CC-2'}, {'when': 'continuation', 'source': 'ComfyUI-VideoHelperSuite', 'classes': ['VHS_LoadVideoFFmpeg', 'VHS_VideoCombine'], 'source_kind': 'astrid_rule', 'source_ref': 'Plan 66 CC-2'}],
+        "node_requirements": [{'when': 'continuation', 'source': 'ComfyUI-H3-Motion-Context-MultiRef', 'repository': 'https://github.com/seitanism/ComfyUI-H3-Motion-Context-MultiRef.git', 'commit': '361624fb406b63eb6694442eac6c895fc1533a70', 'classes': ['MiniMaxH3AVExtensionController', 'MiniMaxH3AVSourceAudioModeParam', 'MiniMaxH3AVStartModeParam', 'MiniMaxH3AudioVAECompatibility', 'MiniMaxH3CropTo32', 'MiniMaxH3CustomKeyframes', 'MiniMaxH3FinalizeVHSOutput', 'MiniMaxH3GeneratedAVMaskedContext', 'MiniMaxH3LastActiveVHSPreviewBarrier', 'MiniMaxH3ReferenceToVideo', 'MiniMaxH3SigmaShift', 'MiniMaxH3SourceAudioPolicy', 'MiniMaxH3SourceAudioRegenLength', 'MiniMaxH3SourceAudioRegenMask', 'MiniMaxH3StartCanvasSelector', 'MiniMaxH3StartMaskedContext', 'MiniMaxH3StreamLiveExtensionAVToVHS', 'MiniMaxH3Validate24FPSVideo'], 'source_kind': 'astrid_rule', 'source_ref': 'Plan 66 CC-2'}, {'when': 'continuation', 'source': 'ComfyUI-VideoHelperSuite', 'repository': 'https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git', 'commit': '4ee72c065db22c9d96c2427954dc69e7b908444b', 'classes': ['VHS_LoadVideoFFmpeg', 'VHS_VideoCombine'], 'source_kind': 'astrid_rule', 'source_ref': 'Plan 66 CC-2'}],
         "source_kind": "astrid_rule",
         "source_ref": "Plan 66 CC-2",
         "status": "compiles",
@@ -65,7 +65,7 @@ LIMITS = {
             {"features": ["media[].edit[].seed", "another media[].edit[].seed"], "reason": "different seeds cannot share a pass", "fix": "Use separate sequential passes.", "message": "{first} and {second} conflict on shared sampler field seed: {first_value} versus {second_value}; different seeds require separate sequential passes", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"},
             {"features": ["media[].edit[].guides", "another media[].edit[].guides"], "reason": "different reference sets cannot share a pass", "fix": "Use separate sequential passes.", "message": "{first} and {second} conflict on reference set {first_value} versus {second_value}: different reference sets require separate sequential passes", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"},
         ],
-        "node_requirements": [{"when": "masked_edit", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-2", "source": "ComfyUI-H3-Motion-Context-MultiRef", "classes": ["H3V2VGranularFractionalDenoise"]}, {"when": "masked_edit_audio_mask", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-2", "source": "ComfyUI-H3-Motion-Context-MultiRef", "classes": ["MiniMaxH3SetAVNoiseMask"]}, {"when": "masked_edit", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-2", "source": "ComfyUI-VideoHelperSuite", "classes": ["VHS_LoadVideoFFmpeg"]}],
+        "node_requirements": [{"when": "masked_edit", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-2", "source": "ComfyUI-H3-Motion-Context-MultiRef", "repository": "https://github.com/seitanism/ComfyUI-H3-Motion-Context-MultiRef.git", "commit": "361624fb406b63eb6694442eac6c895fc1533a70", "classes": ["H3V2VGranularFractionalDenoise"]}, {"when": "masked_edit_audio_mask", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-2", "source": "ComfyUI-H3-Motion-Context-MultiRef", "repository": "https://github.com/seitanism/ComfyUI-H3-Motion-Context-MultiRef.git", "commit": "361624fb406b63eb6694442eac6c895fc1533a70", "classes": ["MiniMaxH3SetAVNoiseMask"]}, {"when": "masked_edit", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-2", "source": "ComfyUI-VideoHelperSuite", "repository": "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git", "commit": "4ee72c065db22c9d96c2427954dc69e7b908444b", "classes": ["VHS_LoadVideoFFmpeg"]}],
         "source_kind": "astrid_rule",
         "source_ref": "Plan 66 CC-2",
         "status": "compiles",
@@ -92,7 +92,7 @@ LIMITS = {
         "shared_fields": {"asset": {"required": True}, "range": {"default": None}},
         "params": {"modality": {"default": "inferred"}, "audio": {"default": True, "when": "video"}},
         "conflicts": [],
-        "node_requirements": [{"when": "video_reference", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-2", "source": "ComfyUI-VideoHelperSuite", "classes": ["VHS_LoadVideoFFmpeg"]}],
+        "node_requirements": [{"when": "video_reference", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-2", "source": "ComfyUI-VideoHelperSuite", "repository": "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git", "commit": "4ee72c065db22c9d96c2427954dc69e7b908444b", "classes": ["VHS_LoadVideoFFmpeg"]}],
         "source_kind": "astrid_rule",
         "source_ref": "Plan 66 CC-2",
         "status": "compiles",
@@ -154,7 +154,7 @@ LIMITS = {
         "shared_fields": {},
         "params": {"model": {"default": REF2VA_MODEL}, "steps": {"default": 8}, "seed": {"default": 123456789}, "sampler": {"default": "res_multistep"}, "scheduler": {"default": "simple"}, "cfg": {"default": 1.0}, "video_shift": {"default": 12.0}, "audio_shift": {"default": 3.0}, "turbo": {"default": {"enabled": True, "strength": 1.0, "lora": "pika_flex_8step"}}},
         "conflicts": [],
-        "node_requirements": [{"when": "generated_builder", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-2", "source": "ComfyUI-H3-Motion-Context-MultiRef", "classes": ["MiniMaxH3AudioVAECompatibility"]}, {"when": "generated_builder", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-2", "source": "ComfyUI-VideoHelperSuite", "classes": ["VHS_VideoCombine"]}],
+        "node_requirements": [{"when": "generated_builder", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-2", "source": "ComfyUI-H3-Motion-Context-MultiRef", "repository": "https://github.com/seitanism/ComfyUI-H3-Motion-Context-MultiRef.git", "commit": "361624fb406b63eb6694442eac6c895fc1533a70", "classes": ["MiniMaxH3AudioVAECompatibility"]}, {"when": "generated_builder", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-2", "source": "ComfyUI-VideoHelperSuite", "repository": "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git", "commit": "4ee72c065db22c9d96c2427954dc69e7b908444b", "classes": ["VHS_VideoCombine"]}],
         "source_kind": "astrid_rule",
         "source_ref": "Plan 66 CC-2",
         "status": "compiles",
@@ -184,14 +184,15 @@ def authored_control_refusal(kind: str, rule_name: str, edits: Any) -> str | Non
 
 
 def describe_capabilities() -> dict[str, Any]:
-    """Project the admission table with node repositories from the host pins."""
+    """Return the admission table after verifying its node pins against the host."""
     rows = deepcopy(LIMITS)
     sources = facts().custom_node_sources()
     for row in rows.values():
         for requirement in row["node_requirements"]:
-            pin = sources[requirement["source"]]
-            requirement["repository"] = pin.repository
-            requirement["commit"] = pin.revision
+            pin = sources.get(requirement["source"])
+            if (pin is None or pin.repository != requirement["repository"]
+                    or pin.revision != requirement["commit"]):
+                raise ValueError(f"capability node requirement {requirement['source']!r} does not match the worker pins")
     return rows
 
 

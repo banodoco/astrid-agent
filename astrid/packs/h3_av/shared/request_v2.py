@@ -429,7 +429,7 @@ def _validate_character_swap_media(settings: Mapping[str, Any], media: list[dict
             raise H3RequestError("character_swap_v1 does not support the implicit continuation route; declare the timeline's video edit permissions")
 
 
-def continuation_prefix_conflict(media: list[dict[str, Any]], continuation: bool) -> str | None:
+def continuation_prefix_conflict(media: list[dict[str, Any]], continuation: bool, duration: Any = None) -> str | None:
     """Refuse generated video edits within an explicitly continued prefix.
 
     Unmeasured source ranges are checked again after preparation resolves them.
@@ -443,9 +443,11 @@ def continuation_prefix_conflict(media: list[dict[str, Any]], continuation: bool
             continue
         selected = item.get("resolved_range")
         start = item.get("resolved_at", {}).get("value")
-        if not isinstance(selected, list) or len(selected) != 2 or type(start) is not int:
+        if not isinstance(selected, list) or len(selected) != 2 or type(start) is not int or start != 0:
             continue
         end = start + selected[1] - selected[0]
+        if duration is not None and end >= Fraction(duration) * FPS:
+            continue
         for edit_index, edit in enumerate(item.get("edit", [])):
             interval = edit.get("resolved", {}).get("range")
             if (edit.get("stream") == "video" and edit.get("action") == "generate"
@@ -663,7 +665,7 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
     if duration_fraction is not None:
         _ticks(duration_fraction, FPS, "duration")
     _validate_character_swap_media(settings, occurrences, continuation)
-    prefix_conflict = continuation_prefix_conflict(occurrences, continuation)
+    prefix_conflict = continuation_prefix_conflict(occurrences, continuation, duration)
     if prefix_conflict:
         raise H3RequestError(prefix_conflict)
     reference_counts = {

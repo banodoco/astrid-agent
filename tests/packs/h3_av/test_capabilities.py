@@ -51,14 +51,12 @@ def test_description_projects_table_with_worker_pins():
 
     description = describe_capabilities()
     pins = facts().custom_node_sources()
-    assert description.keys() == LIMITS.keys()
-    for kind, row in LIMITS.items():
-        projected = description[kind]
-        for key in row.keys() - {"node_requirements"}:
-            assert projected[key] == row[key]
-        for expected, actual in zip(row["node_requirements"], projected["node_requirements"], strict=True):
-            pin = pins[expected["source"]]
-            assert actual == {**expected, "repository": pin.repository, "commit": pin.revision}
+    assert description == LIMITS
+    for row in LIMITS.values():
+        for requirement in row["node_requirements"]:
+            pin = pins[requirement["source"]]
+            assert requirement["repository"] == pin.repository
+            assert requirement["commit"] == pin.revision
     json.dumps(description)
 
 
@@ -88,6 +86,9 @@ def test_continuation_prefix_edit_is_refused_with_two_job_fix():
     assert "continuation=true" in str(exc.value)
     assert "media[0].edit[0]" in str(exc.value)
     assert conflict["fix"] in str(exc.value)
+    # A full-length placement has no continuation suffix.
+    request["media"][0]["range"] = [0, 5]
+    assert normalize_request(request)
 
 
 def test_prefix_check_uses_half_open_intervals_and_requires_continuation():
@@ -518,3 +519,20 @@ def test_nonnegative_settings_limit_and_one_past(field):
             with pytest.raises(H3RequestError) as exc:
                 normalize_request(request)
             assert str(exc.value), row["source_ref"]
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_description_refuses_drift_from_worker_pins(monkeypatch, missing):
+    from types import SimpleNamespace
+    from astrid.packs.h3_av.shared import generation
+
+    real = generation.facts().custom_node_sources()
+    altered = dict(real)
+    key = next(iter(LIMITS["settings"]["node_requirements"]))["source"]
+    if missing:
+        del altered[key]
+    else:
+        altered[key] = SimpleNamespace(repository=real[key].repository, revision="0" * 40)
+    monkeypatch.setattr(generation, "facts", lambda: SimpleNamespace(custom_node_sources=lambda: altered))
+    with pytest.raises(ValueError, match="does not match the worker pins"):
+        generation.describe_capabilities()
