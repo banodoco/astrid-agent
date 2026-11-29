@@ -151,3 +151,26 @@ def test_h3_builds_the_same_request_from_the_kinds_plain_inputs(tmp_path):
     for bad in ({}, {"prompt": "x"}, {"prompt": "x", "image_ref": "a.png", "video_ref": "b.mp4"}, {"image_ref": "a.png"}):
         with pytest.raises(ValueError, match="request.*or a prompt with exactly one of"):
             hooks._plain_request(bad, {}, Facts)
+
+
+@pytest.mark.parametrize("change", ["request", "asset"])
+def test_h3_rebuild_refuses_different_input_without_overwriting_custody(tmp_path, change):
+    entry = entries.find_entry("h3")
+    source = _video(tmp_path / "source.mp4", frames=57)
+    request = json.loads(REQUEST.read_text())
+    asset_map = {request["media"][0]["asset"]["id"]: str(source), "source": str(source)}
+    inputs = {"request": str(REQUEST), "asset_map": asset_map}
+    job = tmp_path / "job"
+    entries.build_entry(entry, inputs, job)
+    state_path = job / "h3" / "build-state.json"
+    before = state_path.read_bytes()
+    if change == "asset":
+        source.write_bytes(source.read_bytes() + b"changed")
+    else:
+        request["prompt"] = "A different request"
+        changed_request = tmp_path / "changed.json"
+        changed_request.write_text(json.dumps(request))
+        inputs["request"] = str(changed_request)
+    with pytest.raises(ValueError, match="output directory already exists"):
+        entries.build_entry(entry, inputs, job)
+    assert state_path.read_bytes() == before

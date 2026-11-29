@@ -681,7 +681,7 @@ def test_multi_pass_root_preparation_rejects_composition_and_verification(tmp_pa
     assert request.value["canvas"] == {"width": 512, "height": 288}
     assert plan["compilation"]["status"] == "compiled"
     assert plan["compilation"]["size"] == {"width": 512, "height": 288}
-    for item in plan["passes"]:
-        handoff = json.loads(Path(item["preparation_path"]).read_text())
+    for index in (1, 2):
+        handoff = json.loads((tmp_path / "plan" / "passes" / f"{index:02d}" / "preparation.json").read_text())
         assert handoff["request"]["canvas"] == {"width": 512, "height": 288}
         assert handoff["runtime_submission"] == "blocked_inspection_only"
