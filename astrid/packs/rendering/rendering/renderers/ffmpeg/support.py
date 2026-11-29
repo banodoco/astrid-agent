@@ -804,6 +804,103 @@ def _whole_media_optimization(
     )
 
 
+_CUT_LIST_CLIP_KEYS = frozenset({"transition", *_POSITION_KEYS, *_CROP_KEYS, *_EFFECT_KEYS})
+
+
+def _colour_state(probe: MediaProbe) -> str | None:
+    """``"bt709"`` or ``"untagged"`` when a stream may be tagged BT.709 limited by copy; else ``None``."""
+
+    streams = probe._raw.get("streams") if isinstance(probe._raw, Mapping) else None
+    video = next(
+        (
+            s
+            for s in streams or ()
+            if isinstance(s, Mapping) and s.get("codec_type") == "video"
+        ),
+        None,
+    )
+    if video is None:
+        return "untagged"  # no raw evidence; the stream carries no colour tags we can see
+    values = [video.get(k) for k in ("color_space", "color_primaries", "color_transfer")]
+    values = [None if v in (None, "", "unknown", "unspecified") else v for v in values]
+    if video.get("color_range") not in (None, "", "unknown", "tv"):
+        return None
+    if all(v is None for v in values):
+        return "untagged"
+    return "bt709" if all(v == "bt709" for v in values) else None
+
+
+def _whole_media_cut_list(
+    timeline_data: Mapping[str, Any],
+    assets: Mapping[str, Any],
+    probes: Mapping[str, MediaProbe],
+) -> list[Mapping[str, Any]] | None:
+    """The base clips, in order, when the film is a stream-copyable cut list; else ``None``.
+
+    Every picture clip must be a plain ``media`` clip on a visual track that plays
+    its whole source (``from == 0``, canonical frame count == probed frame count),
+    the clips must tile the frame line from 0 without gap or overlap, and every
+    probe must agree on codec, profile, pixel format, size, fps and time base and
+    match the canvas. A single clip keeps the exact-duration rule of the
+    one-clip optimization; two or more use the integer frame count.
+    """
+
+    tracks = {
+        track.get("id"): track
+        for track in timeline_data.get("tracks", [])
+        if isinstance(track, Mapping)
+    }
+    table = _assets_table(assets)
+    visual = [
+        clip
+        for clip in timeline_data.get("clips", [])
+        if isinstance(clip, Mapping)
+        and clip.get("clipType") == "media"
+        and tracks.get(clip.get("track"), {}).get("kind") == "visual"
+    ]
+    if not visual or table is None:
+        return None
+    try:
+        width, height, fps = _canvas(timeline_data)
+    except ValueError:
+        return None
+    ordered = sorted(visual, key=lambda c: clip_start_frame(c, fps))
+    cursor = 0
+    reference: tuple[Any, ...] | None = None
+    for clip in ordered:
+        if _is_static_hold_clip(clip) or any(key in clip for key in _CUT_LIST_CLIP_KEYS):
+            return None
+        entry = table.get(clip.get("asset"))
+        probe = probes.get(str(clip.get("asset")))
+        if not isinstance(entry, Mapping) or probe is None or not probe.has_video_stream:
+            return None
+        try:
+            bounds = _clip_range(clip, fps)
+        except ValueError:
+            return None
+        if bounds.start != cursor or bounds.source_from != 0:
+            return None
+        cursor = bounds.end
+        if (probe.width, probe.height) != (width, height) or probe.fps_rational is None:
+            return None
+        if Fraction(*probe.fps_rational) != fps:
+            return None
+        if probe.frames != bounds.end - bounds.start:
+            return None
+        if (probe.video_codec or "") != "h264" or (probe.pixel_format or "") != "yuv420p":
+            return None
+        if not _probe_time_base_matches(probe, (1, _mp4_time_base(Fraction(fps))[1])):
+            return None
+        if _colour_state(probe) is None:
+            return None
+        signature = (probe.video_profile, probe.video_level, probe.time_base)
+        if reference is None:
+            reference = signature
+        elif signature != reference:
+            return None
+    return ordered
+
+
 def _probe_time_base_matches(
     probe: MediaProbe, expected: tuple[int, int]
 ) -> bool:
@@ -1158,6 +1255,12 @@ def support(
         and not has_text_overlay
         and _whole_media_optimization(timeline_data, assets, probes)
     )
+    cut_list = (
+        _whole_media_cut_list(timeline_data, assets, probes)
+        if not reactive and not has_text_overlay and not static_overlay_clips
+        else None
+    )
+    concat_copy = cut_list is not None and len(cut_list) > 1
     features: dict[str, bool | str] = {
         "media_only": not specialization and not has_text_overlay,
         "full_timeline": True,
@@ -1169,6 +1272,7 @@ def support(
         "whole_media": whole_media,
         "whole_media_optimization": whole_media,
         "stream_copy": whole_media,
+        "concat_copy": concat_copy,
         "static_image_overlay": bool(static_overlay_clips),
         "audio_ownership": ownership.value,
     }

@@ -56,6 +56,9 @@ class RenderCommandInputs:
     # registry metadata alone).
     stream_copy_allowed: bool = False
     text_overlays: tuple[TextOverlaySpec, ...] = ()
+    # Set (by the caller, who owns the file) to stream-copy a conformant cut
+    # list through this ffconcat list instead of running the filter graph.
+    concat_list_path: Path | None = None
 
 
 def timeline_canvas(timeline_data: Mapping[str, Any]) -> tuple[int, int, int]:
@@ -100,10 +103,12 @@ def _media_clip_groups(
     return base, overlays, sorted(of_kind("audio"), key=by_start)
 
 
-def _ordered_asset_keys(timeline_data: Mapping[str, Any]) -> list[str]:
+def _ordered_asset_keys(
+    timeline_data: Mapping[str, Any], *, audio_only: bool = False
+) -> list[str]:
     base, overlays, audio = _media_clip_groups(timeline_data)
     keys: list[str] = []
-    for clip in [*base, *overlays, *audio]:
+    for clip in ([*audio] if audio_only else [*base, *overlays, *audio]):
         key = str(clip.get("asset") or "")
         if key and key not in keys:
             keys.append(key)
@@ -183,6 +188,7 @@ def build_filter_graph(
     if not video_clips:
         raise ValueError("ffmpeg engine needs at least one visual media clip")
 
+    concat_copy = inputs.concat_list_path is not None
     asset_keys: list[str] = []
     for clip in [*video_clips, *overlay_clips, *audio_clips]:
         asset_key = str(clip.get("asset") or "")
@@ -199,10 +205,20 @@ def build_filter_graph(
     asset_index = {
         asset_key: index for index, asset_key in enumerate(asset_keys)
     }
+    if concat_copy:
+        # Input 0 is the ffconcat list (all the picture); audio sources follow it.
+        asset_index = {
+            key: index + 1
+            for index, key in enumerate(
+                _ordered_asset_keys(timeline_data, audio_only=True)
+            )
+        }
     filters: list[str] = []
     video_labels: list[str] = []
-    copy_video_input: int | None = None
-    if len(video_clips) == 1 and not overlay_clips:
+    copy_video_input: int | None = 0 if concat_copy else None
+    if concat_copy:
+        pass
+    elif len(video_clips) == 1 and not overlay_clips:
         clip = video_clips[0]
         asset_key = str(clip["asset"])
         entry = registry["assets"][asset_key]
@@ -368,6 +384,9 @@ def _asset_input_argv(inputs: RenderCommandInputs) -> list[str]:
     asset_keys = _ordered_asset_keys(timeline_data)
 
     argv: list[str] = []
+    if inputs.concat_list_path is not None:
+        asset_keys = _ordered_asset_keys(timeline_data, audio_only=True)
+        argv.extend(["-f", "concat", "-safe", "0", "-i", str(inputs.concat_list_path)])
     for asset_key in asset_keys:
         entry = registry["assets"][asset_key]
         file_value = entry.get("file")
@@ -417,6 +436,39 @@ _COLOUR_FRAMES = "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt7
 _COLOUR_TAGS = ("-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv")
 
 
+# Stream copy cannot convert, only describe: rewrite the SPS VUI so an untagged cut list says BT.709 limited.
+_TAG_BT709_BSF = (
+    "h264_metadata=colour_primaries=1:transfer_characteristics=1:"
+    "matrix_coefficients=1:video_full_range_flag=0"
+)
+
+
+def render_path(inputs: RenderCommandInputs) -> str:
+    """Name the path ``build_render_command_from_inputs`` takes: concat_copy, stream_copy or filter_graph."""
+
+    if inputs.concat_list_path is not None:
+        return "concat_copy"
+    _filters, copy_video_input = build_filter_graph(inputs)
+    return "stream_copy" if copy_video_input is not None else "filter_graph"
+
+
+def concat_list_text(timeline_data: Mapping[str, Any], registry: Mapping[str, Any], assets_path: Path) -> str:
+    """ffconcat list of the base clips' sources in timeline order."""
+
+    from astrid.packs.rendering.rendering.finalizers.ffmpeg.run import _concat_file_line
+
+    base, _overlays, _audio = _media_clip_groups(timeline_data)
+    _w, _h, fps = timeline_canvas(timeline_data)
+    lines = ["ffconcat version 1.0"]
+    for clip in sorted(base, key=lambda c: clip_start_frame(c, fps)):
+        file_value = str(registry["assets"][str(clip["asset"])]["file"])
+        path = Path(file_value)
+        if not path.is_absolute():
+            path = assets_path.parent / path
+        lines.append(_concat_file_line(path))
+    return "\n".join(lines) + "\n"
+
+
 def build_render_command_from_inputs(inputs: RenderCommandInputs) -> list[str]:
     """Return FFmpeg argv for already-resolved, strictly supported inputs."""
     filters, copy_video_input = build_filter_graph(inputs)
@@ -442,6 +494,7 @@ def build_render_command_from_inputs(inputs: RenderCommandInputs) -> list[str]:
             else []
         ),
         *(["-pix_fmt", "yuv420p", *_COLOUR_TAGS] if copy_video_input is None else []),
+        *(["-bsf:v", _TAG_BT709_BSF] if inputs.concat_list_path is not None else []),
         *(
             ["-c:a", "aac", "-b:a", "192k"]
             if has_audio
@@ -458,13 +511,17 @@ def build_render_command(
     workspace: Path,
     *,
     text_overlays: tuple[TextOverlaySpec, ...] = (),
+    scratch_dir: Path | None = None,
 ) -> list[str]:
     """Build FFmpeg argv for ``workspace/outputs/<request.output_name>``.
 
     Stream-copy is permitted only when strict support's probe evidence says
     the whole source is compatible (never trust registry metadata alone).
     Text overlays are caller-provided rasterized PNG specs; nothing is
-    rasterized or fade-parsed here.
+    rasterized or fade-parsed here. When strict support reports a
+    stream-copyable cut list (``concat_copy``) and ``scratch_dir`` is given,
+    the ffconcat list is written there (the one file this builder creates)
+    and the picture is copied, not re-encoded.
     """
     inputs = resolve_render_command_inputs(request, workspace)
     try:
@@ -484,13 +541,27 @@ def build_render_command(
         stream_copy_allowed = (
             report.supported and bool(report.features.get("stream_copy"))
         )
+        concat_copy = (
+            report.supported
+            and bool(report.features.get("concat_copy"))
+            and not text_overlays
+            and scratch_dir is not None
+        )
     except Exception:
         stream_copy_allowed = False
+        concat_copy = False
     inputs = replace(
         inputs,
         stream_copy_allowed=stream_copy_allowed,
         text_overlays=text_overlays,
     )
+    if concat_copy:
+        list_path = Path(scratch_dir) / "cut-list.ffconcat"
+        list_path.write_text(
+            concat_list_text(inputs.timeline_data, inputs.registry, inputs.assets_path),
+            encoding="utf-8",
+        )
+        inputs = replace(inputs, concat_list_path=list_path)
     return build_render_command_from_inputs(inputs)
 
 
@@ -500,6 +571,8 @@ __all__ = [
     "build_filter_graph",
     "build_render_command",
     "build_render_command_from_inputs",
+    "concat_list_text",
+    "render_path",
     "resolve_render_command_inputs",
     "timeline_canvas",
     "validate_ffmpeg_media_timeline",
