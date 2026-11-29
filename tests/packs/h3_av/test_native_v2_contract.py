@@ -977,6 +977,23 @@ def test_untouched_native_rate_audio_refuses_nonintegral_sample_endpoints(
         first = start * 44100 // 24
         assert delivered == source_pcm[first * 2:(first + 11025) * 2]
         assert verify_candidate(preparation=whole_prepared, composition=kept, source=source)["status"] == "verified"
+    import copy
+
+    for forged_digest in (None, "0" * 64):
+        forged = copy.deepcopy(whole_prepared)
+        binding = next(row for row in forged["occurrence_bindings"] if row["occurrence"] == "occurrence-1")
+        binding["prepared_sha256"] = forged_digest
+        with pytest.raises(CompositionError, match="prepared occurrence digest mismatch"):
+            compose_module._exact_delivery_audio_clock(forged, defer_unmeasured=True)
+    provisional = copy.deepcopy(whole_prepared)
+    opaque = tmp_path / "provisional-video.bin"
+    opaque.touch()
+    provisional["assets"][0]["path"] = str(opaque)
+    provisional["assets"][0]["sha256"] = None
+    provisional["occurrence_bindings"][0]["prepared_sha256"] = None
+    assert compose_module._exact_delivery_audio_clock(provisional, defer_unmeasured=True) == (48000, 12000)
+    with pytest.raises(CompositionError, match="prepared occurrence digest mismatch"):
+        compose_module._exact_delivery_audio_clock(provisional)
     fractional_destination = request(5, 0)
     with pytest.raises(PreparationError, match=r"non-integral sample endpoints \(destination end\)"):
         prepare_request(fractional_destination, asset_map={"source": str(source)})
