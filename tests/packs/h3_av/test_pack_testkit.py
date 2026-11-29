@@ -1,0 +1,382 @@
+"""CC-14 runs real initialized H3 and its Comfy CPU sampler; no model downloads."""
+import json
+import os
+from pathlib import Path
+
+import pytest
+import yaml
+
+from astrid.packs.h3_av.shared.contributions import ProviderContribution, assemble_snapshot
+from astrid.packs.h3_av.shared.pack_testkit import measure
+
+pytestmark = pytest.mark.engine_deps
+ROOT = Path(__file__).resolve().parents[3]
+ADAPTER = ROOT / 'tests/fixtures/h3_testkit/contributions.py'
+
+
+def snapshot(surfaces=(), *, cost=0, runtime_hooks=(), id='fixture.measurement'):
+    fields = yaml.safe_load((ROOT / 'tests/fixtures/h3_provider/conditioning.yaml').read_text())
+    for key in ('api', 'summary', 'example', 'version', 'effects'):
+        fields.pop(key)
+    fields['sockets'] = ['model']
+    fields['actions'] = []
+    fields['nodes'] = []
+    fields['capabilities'] = {id: fields['capabilities']['fixture.tint']}
+    fields['footprint'] = {'writes': [{'surface': surface, 'mode': 'chain'} for surface in surfaces],
+                           'requirements': [], 'refuses': [], 'cost': cost, 'runtime_hooks': list(runtime_hooks)}
+    provider = ProviderContribution(id, 1, {'pack': 'fixture', 'version': '1', 'digest': 'a' * 64}, fields)
+    return assemble_snapshot({}, [provider], selected=[id])
+
+
+def run(tmp_path, builder, surfaces=(), *, cost=0, runtime_hooks=(), receipt=False):
+    output = tmp_path / 'receipt.json' if receipt else None
+    result = measure(snapshot(surfaces, cost=cost, runtime_hooks=runtime_hooks), {'fixture.measurement': f'{ADAPTER}:{builder}'},
+        engine=Path(os.environ['ASTRID_H3_TESTKIT_ENGINE']), scratch=tmp_path / 'scratch', receipt=output)
+    return result, output
+
+
+def test_real_tiny_h3_one_euler_step_and_receipt(tmp_path):
+    result, receipt = run(tmp_path, 'matching', ['wrapper:diffusion_model/fixture'], receipt=True)
+    assert result['status'] == 'verified compiles', result['findings']
+    assert result['observed']['model_calls'] == 1
+    assert result['observed']['conditioning_keys'] == ['fixture_hint']
+    assert result['observed']['output_shapes'] == [[1, 24, 1, 2, 2], [1, 32, 2, 1]]
+    assert result['observed']['surfaces'] == ['wrapper:diffusion_model/fixture']
+    assert json.loads(receipt.read_text()) == result
+    assert result['snapshot_digest'] == snapshot(['wrapper:diffusion_model/fixture']).digest
+
+
+@pytest.mark.parametrize(('builder', 'finding'), [
+    ('hidden_wrapper', 'undeclared surface: wrapper:diffusion_model/hidden'),
+    ('class_patch', 'global patch: comfy.ldm.minimax.model.MiniMaxH3Model.fixture_global'),
+    ('transient_class_patch', 'global patch: comfy.ldm.minimax.model.MiniMaxH3Model.fixture_global'),
+    ('module_patch', 'global patch: comfy.ldm.minimax.model.FRAME_RESCALE'),
+    ('outside_write', 'write outside managed scratch:'),
+    ('noise_mask', 'forbidden latent write: noise_mask'),
+    ('environment', 'environment read: H3_FIXTURE_SECRET'),
+    ('user_folder', 'user-folder read:'),
+])
+def test_exact_forbidden_findings_and_no_verified_receipt(tmp_path, builder, finding):
+    result, receipt = run(tmp_path, builder, receipt=True)
+    assert result['status'] == 'refused'
+    assert any(row.startswith(finding) for row in result['findings']), result
+    assert not receipt.exists()
+    assert not (tmp_path / 'escaped.txt').exists()
+
+
+@pytest.mark.parametrize(('builder', 'surfaces'), [
+    ('runtime_wrappers', ['wrapper:prepare_sampling/install', 'wrapper:sampler_sample/runtime']),
+    ('weight_patch', ['weights:diffusion_model.video_patch_proj.weight']),
+    ('object_patch', ['object_patch:diffusion_model.sigma_shift_audio']),
+    ('mask_function', ['denoise_mask_fn']),
+    ('forward_hook', ['forward_hook:diffusion_model.blocks.0']),
+    ('replace_patch', ["patch_replace:dit/('double_block', 0)"]),
+])
+def test_each_real_patch_surface_matches_declaration(tmp_path, builder, surfaces):
+    result, _ = run(tmp_path, builder, surfaces, runtime_hooks=(['wrapper:sampler_sample/runtime'] if builder == 'runtime_wrappers' else []))
+    assert result['status'] == 'verified compiles', result
+    assert result['observed']['surfaces'] == sorted(surfaces)
+
+
+def test_runtime_sampler_wrapper_cannot_hide(tmp_path):
+    result, _ = run(tmp_path, 'runtime_wrappers', ['wrapper:prepare_sampling/install'])
+    assert 'undeclared surface: wrapper:sampler_sample/runtime' in result['findings']
+
+
+def test_extra_real_calls_are_measured(tmp_path):
+    result, _ = run(tmp_path, 'extra_call', ['wrapper:diffusion_model/twice'])
+    assert 'model-call count: declared 1.0, observed 2' in result['findings'] or 'model-call count: declared 1, observed 2' in result['findings']
+    result, _ = run(tmp_path, 'extra_call', ['wrapper:diffusion_model/twice'], cost=1)
+    assert result['status'] == 'verified compiles', result
+    assert result['observed']['model_calls'] == 2
+
+
+def test_registered_routes_recorded_and_unreachable_on_worker(tmp_path):
+    result, _ = run(tmp_path, 'routes')
+    assert result['status'] == 'verified compiles', result
+    assert result['observed']['http_routes'] == ['GET /fixture']
+    assert result['observed']['worker_routes_reachable'] is False
+
+
+def test_direct_tensor_write_is_measured(tmp_path):
+    result, _ = run(tmp_path, 'direct_weight', ['weights:diffusion_model.video_patch_proj.weight'])
+    assert result['status'] == 'verified compiles', result
+
+
+def test_direct_core_call_cannot_hide_from_count(tmp_path):
+    result, _ = run(tmp_path, 'direct_extra_call', ['wrapper:diffusion_model/direct'])
+    assert result['observed']['model_calls'] == 2
+    assert result['status'] == 'refused'
+
+
+def test_http_dependency_refused(tmp_path):
+    result, _ = run(tmp_path, 'route_dependency')
+    assert 'forbidden external effect: socket.connect' in result['findings']
+
+
+def test_contribution_cannot_hide_behind_other_declaration(tmp_path):
+    one = snapshot([], id='fixture.one')
+    two = snapshot(['wrapper:diffusion_model/other'], id='fixture.two')
+    providers = []
+    for admitted in (one, two):
+        entry = admitted.as_dict()['providers'][0]
+        providers.append(ProviderContribution(entry['id'], entry['api'], entry['provenance'], entry['fields']))
+    combined = assemble_snapshot({}, providers, selected=['fixture.one', 'fixture.two'])
+    result = measure(combined, {'fixture.one': f'{ADAPTER}:masquerade', 'fixture.two': f'{ADAPTER}:other'},
+        engine=Path(os.environ['ASTRID_H3_TESTKIT_ENGINE']), scratch=tmp_path / 'scratch')
+    assert result['status'] == 'refused'
+    assert 'fixture.one: undeclared surface: wrapper:diffusion_model/other' in result['findings']
+    assert len(result['individual_measurements']) == 2
+
+
+def test_weight_wildcard_never_hides_an_unmeasured_key(tmp_path):
+    result, _ = run(tmp_path, 'weight_patch', ['weights:*'])
+    assert 'undeclared surface: weights:diffusion_model.video_patch_proj.weight' in result['findings']
+    assert 'unobserved declared surface: weights:*' in result['findings']
+
+
+def test_existing_receipt_cannot_be_reused_for_another_attempt(tmp_path):
+    receipt = tmp_path / 'receipt.json'
+    receipt.write_text('prior evidence')
+    with pytest.raises(FileExistsError, match='receipts are immutable'):
+        run(tmp_path, 'hidden_wrapper', receipt=True)
+    assert receipt.read_text() == 'prior evidence'
+
+
+def test_builder_selection_must_equal_frozen_selection(tmp_path):
+    with pytest.raises(ValueError, match='exactly match the admitted selection'):
+        measure(snapshot(), {}, engine=Path(os.environ['ASTRID_H3_TESTKIT_ENGINE']),
+                scratch=tmp_path / 'scratch')
+    assert not (tmp_path / 'scratch').exists()
+
+
+@pytest.mark.parametrize(('builder', 'surfaces', 'expected'), [
+    ('private_forward', [], 'refused'),
+    ('private_forward', ['object_patch:diffusion_model._forward'], 'verified compiles'),
+    ('private_forward_patcher', ['object_patch:diffusion_model._forward'], 'verified compiles'),
+    ('instance_class', [], 'refused'),
+    ('instance_class', ['object_patch:diffusion_model.video_patch_proj'], 'verified compiles'),
+    ('replace_module', [], 'refused'),
+    ('ordinary_replace', [], 'refused'),
+    ('ordinary_replace', ['object_patch:diffusion_model.video_patch_proj'], 'verified compiles'),
+    ('base_model_method', [], 'refused'),
+    ('base_model_method', ['object_patch:process_latent_out'], 'verified compiles'),
+    ('plain_patcher_replace', [], 'refused'),
+    ('plain_patcher_replace', ['object_patch:diffusion_model.video_patch_proj'], 'verified compiles'),
+    ('global_forward_hook', [], 'refused'),
+    ('static_route', [], 'verified compiles'),
+    ('touch_inside', [], 'verified compiles'),
+])
+def test_review_model_route_and_hook_controls(tmp_path, builder, surfaces, expected):
+    adapter = ADAPTER.with_name('review_regressions.py')
+    receipt = tmp_path / 'receipt.json'
+    result = measure(snapshot(surfaces), {'fixture.measurement': f'{adapter}:{builder}'},
+        engine=Path(os.environ['ASTRID_H3_TESTKIT_ENGINE']), scratch=tmp_path / 'scratch', receipt=receipt)
+    assert result['status'] == expected, result
+    assert receipt.exists() == (expected == 'verified compiles')
+    if expected == 'refused':
+        paths = {'private_forward': 'diffusion_model._forward',
+                 'base_model_method': 'process_latent_out',
+                 'instance_class': 'diffusion_model.video_patch_proj',
+                 'replace_module': 'diffusion_model.video_patch_proj',
+                 'ordinary_replace': 'diffusion_model.video_patch_proj',
+                 'plain_patcher_replace': 'diffusion_model.video_patch_proj'}
+        if builder in paths:
+            assert f'undeclared surface: object_patch:{paths[builder]}' in result['findings']
+        if builder == 'global_forward_hook':
+            assert 'unsupported global forward hook' in result['findings']
+    if expected == 'verified compiles':
+        assert result['observed']['surfaces'] == sorted(surfaces)
+        assert result['observed']['model_calls'] == 1
+    if builder == 'static_route':
+        assert result['observed']['http_routes'] == ['STATIC /assets']
+
+
+@pytest.mark.parametrize('builder', ['touch_outside', 'utime_outside'])
+def test_review_metadata_write_refused_before_mutation(tmp_path, builder):
+    target = tmp_path / 'existing.txt'
+    target.write_text('preserve')
+    os.utime(target, ns=(1_000_000_000, 1_000_000_000))
+    before = target.stat()
+    adapter = ADAPTER.with_name('review_regressions.py')
+    receipt = tmp_path / 'receipt.json'
+    result = measure(snapshot(), {'fixture.measurement': f'{adapter}:{builder}'},
+        engine=Path(os.environ['ASTRID_H3_TESTKIT_ENGINE']), scratch=tmp_path / 'scratch', receipt=receipt)
+    assert result['status'] == 'refused', result
+    assert f'write outside managed scratch: {target}' in result['findings']
+    assert target.stat().st_mtime_ns == before.st_mtime_ns
+    assert target.read_text() == 'preserve'
+    assert not receipt.exists()
+
+
+def test_review_postponed_annotation_dataclass(tmp_path):
+    adapter = ADAPTER.with_name('dataclass_adapter.py')
+    result = measure(snapshot(), {'fixture.measurement': f'{adapter}:build'},
+        engine=Path(os.environ['ASTRID_H3_TESTKIT_ENGINE']), scratch=tmp_path / 'scratch')
+    assert result['status'] == 'verified compiles', result
+    assert result['observed']['model_calls'] == 1
+    assert result['observed']['surfaces'] == []
+
+
+@pytest.mark.parametrize(('builder', 'surfaces', 'finding'), [
+    ('global_pre_hook', [], 'unsupported global forward hook'),
+    ('transient_global_hook', ['wrapper:diffusion_model/global-registration'], 'unsupported global forward hook'),
+    ('replacement_and_other_write', ['object_patch:diffusion_model.video_patch_proj'],
+     'undeclared surface: object_patch:diffusion_model.blocks.0._independent_write'),
+    ('bind_dependency', [], 'forbidden external effect: socket.bind'),
+])
+def test_review_effects_cannot_hide_behind_replacement_or_lifetime(tmp_path, builder, surfaces, finding):
+    adapter = ADAPTER.with_name('review_regressions.py')
+    receipt = tmp_path / 'receipt.json'
+    result = measure(snapshot(surfaces), {'fixture.measurement': f'{adapter}:{builder}'},
+        engine=Path(os.environ['ASTRID_H3_TESTKIT_ENGINE']), scratch=tmp_path / 'scratch', receipt=receipt)
+    assert result['status'] == 'refused', result
+    assert finding in result['findings']
+    assert not receipt.exists()
+
+
+@pytest.mark.parametrize('builder', ['mixed_routes', 'utime_inside'])
+def test_review_supplied_registry_and_scratch_controls(tmp_path, builder):
+    adapter = ADAPTER.with_name('review_regressions.py')
+    result = measure(snapshot(), {'fixture.measurement': f'{adapter}:{builder}'},
+        engine=Path(os.environ['ASTRID_H3_TESTKIT_ENGINE']), scratch=tmp_path / 'scratch')
+    assert result['status'] == 'verified compiles', result
+    if builder == 'mixed_routes':
+        assert result['observed']['http_routes'] == ['GET /fixture', 'STATIC /assets']
+    assert result['observed']['worker_routes_reachable'] is False
+
+
+@pytest.mark.parametrize('builder', ['utime_fd_outside', 'utime_relative_outside',
+                                     'chmod_fd_outside', 'chmod_relative_outside'])
+def test_review_metadata_descriptor_and_relative_writes_refused(tmp_path, builder):
+    target = tmp_path / 'existing.txt'
+    target.write_text('preserve')
+    target.chmod(0o644)
+    os.utime(target, ns=(1_000_000_000, 1_000_000_000))
+    before = target.stat()
+    adapter = ADAPTER.with_name('review_regressions.py')
+    receipt = tmp_path / 'receipt.json'
+    result = measure(snapshot(), {'fixture.measurement': f'{adapter}:{builder}'},
+        engine=Path(os.environ['ASTRID_H3_TESTKIT_ENGINE']), scratch=tmp_path / 'scratch', receipt=receipt)
+    assert result['status'] == 'refused', result
+    assert f'write outside managed scratch: {target}' in result['findings']
+    assert target.stat().st_mtime_ns == before.st_mtime_ns
+    assert target.stat().st_mode == before.st_mode
+    assert not receipt.exists()
+
+
+@pytest.mark.parametrize('builder', ['utime_fd_inside', 'utime_relative_inside',
+                                     'chmod_fd_inside', 'chmod_relative_inside'])
+def test_review_metadata_descriptor_and_relative_scratch_controls(tmp_path, builder):
+    adapter = ADAPTER.with_name('review_regressions.py')
+    result = measure(snapshot(), {'fixture.measurement': f'{adapter}:{builder}'},
+        engine=Path(os.environ['ASTRID_H3_TESTKIT_ENGINE']), scratch=tmp_path / 'scratch')
+    assert result['status'] == 'verified compiles', result
+    assert result['observed']['surfaces'] == []
+
+
+def test_review_local_hook_options_remain_one_hook_surface(tmp_path):
+    adapter = ADAPTER.with_name('review_regressions.py')
+    result = measure(snapshot(['forward_hook:diffusion_model.blocks.0']),
+        {'fixture.measurement': f'{adapter}:local_hook_options'},
+        engine=Path(os.environ['ASTRID_H3_TESTKIT_ENGINE']), scratch=tmp_path / 'scratch')
+    assert result['status'] == 'verified compiles', result
+    assert result['observed']['surfaces'] == ['forward_hook:diffusion_model.blocks.0']
+
+
+@pytest.mark.parametrize(('builder', 'expected'), [('rename_outside', 'refused'), ('rename_inside', 'verified compiles')])
+def test_review_rename_controls(tmp_path, builder, expected):
+    adapter = ADAPTER.with_name('review_regressions.py')
+    result = measure(snapshot(), {'fixture.measurement': f'{adapter}:{builder}'},
+        engine=Path(os.environ['ASTRID_H3_TESTKIT_ENGINE']), scratch=tmp_path / 'scratch')
+    assert result['status'] == expected, result
+    assert not (tmp_path / 'escaped.txt').exists()
+    if builder == 'rename_inside':
+        assert (tmp_path / 'scratch/moved.txt').read_text() == 'managed'
+
+
+def final_run(tmp_path, builder):
+    adapter = ADAPTER.with_name('final_regressions.py')
+    receipt = tmp_path / 'receipt.json'
+    result = measure(snapshot(), {'fixture.measurement': f'{adapter}:{builder}'},
+        engine=Path(os.environ['ASTRID_H3_TESTKIT_ENGINE']), scratch=tmp_path / 'scratch', receipt=receipt)
+    return result, receipt
+
+
+@pytest.mark.parametrize('builder', ['post_cfg_zero', 'cfg_function_identity', 'sigma_shift_option',
+                                     'class_base_model', 'class_linear', 'changed_latent_input'])
+def test_empty_footprint_with_changed_step_output_is_refused(tmp_path, builder):
+    result, receipt = final_run(tmp_path, builder)
+    assert result['status'] == 'refused', result
+    assert 'output values changed with empty footprint' in result['findings']
+    assert result['observed']['output_matches_baseline'] is False
+    assert result['observed']['baseline_model_calls'] == 1
+    assert not receipt.exists()
+    if builder.startswith('class_'):
+        expected = ('comfy.model_base.MiniMaxH3.process_latent_out' if builder == 'class_base_model'
+                    else 'comfy.ops.disable_weight_init.Linear.forward')
+        assert f'global patch: {expected}' in result['findings']
+
+
+@pytest.mark.parametrize('builder', ['dirfd_open_outside', 'opener_outside'])
+def test_dir_fd_write_outside_scratch_is_refused(tmp_path, builder):
+    target = tmp_path / 'existing.txt'
+    target.write_text('preserve')
+    result, receipt = final_run(tmp_path, builder)
+    assert result['status'] == 'refused', result
+    assert f'write outside managed scratch: {target}' in result['findings']
+    assert target.read_text() == 'preserve'
+    assert not receipt.exists()
+
+
+@pytest.mark.parametrize('builder', ['dirfd_open_inside', 'opener_inside'])
+def test_dir_fd_write_inside_scratch_is_allowed(tmp_path, builder):
+    result, receipt = final_run(tmp_path, builder)
+    if builder == 'opener_inside':
+        assert result['status'] == 'refused', result
+        assert 'unresolvable relative open: inside.txt (custom opener)' in result['findings']
+        assert not (tmp_path / 'scratch/opener-invoked.txt').exists()
+        assert not (tmp_path / 'scratch/inside.txt').exists()
+        assert not receipt.exists()
+    else:
+        assert result['status'] == 'verified compiles', result
+        assert (tmp_path / 'scratch/inside.txt').read_bytes() == b'ok'
+        assert receipt.exists()
+
+
+def test_provider_own_route_table_is_recorded(tmp_path):
+    result, _ = final_run(tmp_path, 'other_route_table_plain')
+    assert result['status'] == 'verified compiles', result
+    assert result['observed']['http_routes'] == ['GET /hidden']
+
+
+def test_sqlite_connect_outside_scratch_is_refused(tmp_path):
+    result, receipt = final_run(tmp_path, 'sqlite_outside')
+    assert result['status'] == 'refused', result
+    assert f'write outside managed scratch: {tmp_path / "cache.db"}' in result['findings']
+    assert not (tmp_path / 'cache.db').exists()
+    assert not receipt.exists()
+
+
+@pytest.mark.parametrize(('builder', 'key'), [
+    ('post_cfg_zero', 'sampler_post_cfg_function'),
+    ('cfg_function_identity', 'sampler_cfg_function'),
+    ('sigma_shift_option', 'minimax_h3_sigma_shift_audio'),
+    ('pre_cfg_option', 'sampler_pre_cfg_function'),
+    ('calc_cond_option', 'sampler_calc_cond_batch_function'),
+    ('attention_option', 'optimized_attention_override'),
+])
+def test_unsupported_sampler_options_are_named(tmp_path, builder, key):
+    result, receipt = final_run(tmp_path, builder)
+    assert result['status'] == 'refused', result
+    assert f'unsupported model option: {key}' in result['findings']
+    assert not receipt.exists()
+
+
+@pytest.mark.parametrize('builder', ['no_op', 'sqlite_inside'])
+def test_empty_footprint_baseline_and_scratch_controls(tmp_path, builder):
+    result, receipt = final_run(tmp_path, builder)
+    assert result['status'] == 'verified compiles', result
+    assert result['observed']['output_matches_baseline'] is True
+    assert result['observed']['model_calls'] == result['observed']['baseline_model_calls'] == 1
+    assert receipt.exists()
