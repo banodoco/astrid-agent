@@ -14,7 +14,7 @@ import os
 import stat
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, BinaryIO, Mapping
 from urllib.parse import quote, urlsplit
 
 from astrid_runtime_client import WorkspaceClient as GeneratedWorkspaceClient
@@ -895,17 +895,19 @@ class WorkspaceClient:
         return self._call_generated("import_timeline", project_id, prepared, idempotency_key=idempotency_key)
 
     def import_project_media(
-        self, project_id: str, data: bytes, *, media_type: str,
+        self, project_id: str, data: bytes | BinaryIO, *, media_type: str,
         idempotency_key: str, filename: str | None = None,
         expected_digest: str | None = None, width: int | None = None,
         height: int | None = None, duration_seconds: float | None = None,
+        size: int | None = None,
     ) -> Any:
-        """Import managed bytes and their truthful project catalog entry together."""
+        """Import managed bytes or a sized binary stream; Runtime owns admission."""
         return self._call_generated(
             "import_project_media", project_id, data, media_type=media_type,
             idempotency_key=idempotency_key, filename=filename,
             expected_digest=expected_digest, width=width, height=height,
             duration_seconds=duration_seconds,
+            **({"size": size} if size is not None else {}),
         )
 
     def get_project_media_import(self, project_id: str, import_operation_id: str) -> Any:

@@ -67,6 +67,11 @@ class Catalog:
         return self.variants[generation_id], None
 
     def import_project_media(self, project_id, payload, **kwargs):
+        if hasattr(payload, "read"):
+            chunks = iter(lambda: payload.read(1024 * 1024), b"")
+            body = b"".join(chunks)
+            assert len(body) == kwargs["size"]
+            payload = body
         self.calls.append((project_id, payload, kwargs))
         gid = f"generation-{len(self.calls)}"
         variant = {
@@ -899,7 +904,13 @@ def test_real_runtime_import_and_parent_publication_roundtrip(tmp_path):
 
             def import_project_media(self, project_id, payload, **kwargs):
                 kwargs["original_name"] = kwargs.pop("filename")
-                return service.import_media(project_id, payload, actor_id="test-user", **kwargs)
+                size = kwargs.pop("size")
+                with service.stage_object(
+                    iter(lambda: payload.read(1024 * 1024), b""),
+                    expected_digest=kwargs["expected_digest"],
+                ) as staged:
+                    assert staged.size == size
+                    return service.import_media(project_id, staged, actor_id="test-user", **kwargs)
 
             def list_timeline_commits(self, project_id, timeline_id, **kwargs):
                 return service.list_timeline_commits(project_id, timeline_id, authorize=lambda: None, **kwargs)

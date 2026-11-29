@@ -182,9 +182,13 @@ provenance and historical generation inputs remain pinned. If one old object
 has multiple different new selections, update each mirror explicitly rather
 than relying on an ambiguous replacement.
 
-Preflight rejects missing/non-media/undecodable files and files over the existing
-64 MiB Runtime limit before importing anything. Files are checked again before
-the first import. Repeated references share an import; retries have stable
+Preflight rejects missing/non-media/undecodable files before importing anything.
+The Agent has no separate size cap; Runtime owns the per-file limit (default and
+hard maximum 5 GiB / 5368709120 bytes, optionally lowered by
+`RUNTIME_MAX_OBJECT_BYTES`). Runtime rejects a known oversize request before
+reading its body: `request body exceeds <limit> byte limit`. All local files
+are checked again and staged in bounded chunks before the first import.
+Repeated references share an import; retries have stable
 import keys and reuse matching imported catalog entries. A different imported
 filename retains its distinct import provenance even when bytes match.
 

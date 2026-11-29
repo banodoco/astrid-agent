@@ -11,8 +11,10 @@ import hashlib
 import json
 import mimetypes
 import re
+import tempfile
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, BinaryIO, Mapping
 from urllib.parse import urlsplit
 
 from astrid.core.media import ffprobe_metadata_strict
@@ -24,7 +26,7 @@ from astrid.sdk.pagination import paged_rows
 _DIGEST = re.compile(r"^(?:sha256:)?[0-9a-f]{64}$")
 _PATH_FIELDS = ("local_path", "file", "path", "src")
 _ID_FIELDS = ("media_id", "object_id", "digest", "content_digest", "content_sha256")
-_MAX_BYTES = 64 * 1024 * 1024
+_MEDIA_CHUNK_BYTES = 1024 * 1024
 
 
 def _identity(value: Any) -> str | None:
@@ -105,11 +107,33 @@ def _source(entry: Mapping[str, Any], baseline: Mapping[str, Any], directory: Pa
     return changed[0] if changed else None
 
 
+def _hash_local_file(path: Path, *, copy_to: BinaryIO | None = None) -> tuple[str, int]:
+    """Hash a source with bounded reads, optionally capturing the same bytes."""
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as source:
+        while chunk := source.read(_MEDIA_CHUNK_BYTES):
+            digest.update(chunk)
+            size += len(chunk)
+            if copy_to is not None:
+                copy_to.write(chunk)
+    return "sha256:" + digest.hexdigest(), size
+
+
+@contextmanager
+def _staged_local_media(path: Path, metadata: Mapping[str, Any], changed_error: ValueError):
+    """Hold a verified, private disk snapshot, not a file-sized Python buffer."""
+    with tempfile.TemporaryFile(mode="w+b") as staged:
+        digest, size = _hash_local_file(path, copy_to=staged)
+        if digest != metadata["digest"] or size != metadata["size"]:
+            raise changed_error
+        staged.seek(0)
+        yield staged
+
+
 def _metadata(path: Path) -> dict[str, Any]:
     if not path.is_file():
         raise ValueError(f"Local media must be a regular file: {path}")
-    if path.stat().st_size > _MAX_BYTES:
-        raise ValueError(f"Local media exceeds Runtime's 64 MiB limit: {path}")
     media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
     kind = media_type.split("/", 1)[0]
     if kind not in {"image", "video", "audio"}:
@@ -136,11 +160,7 @@ def _metadata(path: Path) -> dict[str, Any]:
         metadata["duration_seconds"] = probe.duration_seconds
         if kind == "video":
             metadata.update(width=probe.width, height=probe.height)
-    payload = path.read_bytes()
-    if len(payload) > _MAX_BYTES:
-        raise ValueError(f"Local media exceeds Runtime's 64 MiB limit: {path}")
-    metadata["digest"] = "sha256:" + hashlib.sha256(payload).hexdigest()
-    metadata["size"] = len(payload)
+    metadata["digest"], metadata["size"] = _hash_local_file(path)
     return metadata
 
 
@@ -588,61 +608,62 @@ def import_authoring_media(plan: Mapping[str, Any], transport: Any) -> dict[str,
            ("candidate", "validation", "input_candidate", "base_directory")):
         raise ValueError("Media plan changed after preflight; check again")
     work = copy.deepcopy(expected["candidate"])
-    # Read and verify ALL files before the first mutation (including TOCTOU).
-    payloads = []
-    for row in expected["imports"]:
-        payload = Path(row["path"]).read_bytes()
-        if (
-            len(payload) > _MAX_BYTES
-            or "sha256:" + hashlib.sha256(payload).hexdigest() != row["digest"]
-        ):
-            raise ValueError(f"Local media changed after check; check again: {row['path']}")
-        payloads.append(payload)
-    catalog = _existing_imports(transport, work["project_id"]) if payloads else []
-    receipts = []
-    for row, payload in zip(expected["imports"], payloads):
-        existing = next(
-            (
-                entry
-                for entry in catalog
-                if entry["variant"].get("object_id") == row["digest"]
-                and entry["details"].get("mime_type") == row["media_type"]
-                and entry["details"].get("filename") == row["filename"]
-                and all(
-                    entry["details"].get(key) == row.get(key)
-                    for key in ("width", "height", "duration_seconds")
-                )
-            ),
-            None,
-        )
-        if existing:
-            receipts.append(
-                {
-                    "asset_id": row["digest"],
-                    "generation_id": existing["generation"]["generation_id"],
-                    "variant_id": existing["variant"]["variant_id"],
-                    "reused": True,
-                }
+    # Verify ALL sources and retain private disk snapshots before the first
+    # mutation, including sources that may already exist in the catalog.
+    with ExitStack() as stack:
+        payloads = [
+            stack.enter_context(_staged_local_media(
+                Path(row["path"]), row,
+                ValueError(f"Local media changed after check; check again: {row['path']}"),
+            ))
+            for row in expected["imports"]
+        ]
+        catalog = _existing_imports(transport, work["project_id"]) if payloads else []
+        receipts = []
+        for row, payload in zip(expected["imports"], payloads):
+            existing = next(
+                (
+                    entry
+                    for entry in catalog
+                    if entry["variant"].get("object_id") == row["digest"]
+                    and entry["details"].get("mime_type") == row["media_type"]
+                    and entry["details"].get("filename") == row["filename"]
+                    and all(
+                        entry["details"].get(key) == row.get(key)
+                        for key in ("width", "height", "duration_seconds")
+                    )
+                ),
+                None,
             )
-            continue
-        response = transport.import_project_media(
-            work["project_id"],
-            payload,
-            media_type=row["media_type"],
-            filename=row["filename"],
-            expected_digest=row["digest"],
-            idempotency_key=row["import_key"],
-            **{key: row[key] for key in ("width", "height", "duration_seconds") if key in row},
-        )
-        resource = response.get("data", response)
-        if (
-            resource.get("status") != "completed"
-            or resource.get("asset_id") != row["digest"]
-            or not resource.get("generation_id")
-            or not resource.get("variant_id")
-        ):
-            raise ValueError("Runtime import did not return a completed managed catalog pair")
-        receipts.append(dict(resource))
+            if existing:
+                receipts.append(
+                    {
+                        "asset_id": row["digest"],
+                        "generation_id": existing["generation"]["generation_id"],
+                        "variant_id": existing["variant"]["variant_id"],
+                        "reused": True,
+                    }
+                )
+                continue
+            response = transport.import_project_media(
+                work["project_id"],
+                payload,
+                size=row["size"],
+                media_type=row["media_type"],
+                filename=row["filename"],
+                expected_digest=row["digest"],
+                idempotency_key=row["import_key"],
+                **{key: row[key] for key in ("width", "height", "duration_seconds") if key in row},
+            )
+            resource = response.get("data", response)
+            if (
+                resource.get("status") != "completed"
+                or resource.get("asset_id") != row["digest"]
+                or not resource.get("generation_id")
+                or not resource.get("variant_id")
+            ):
+                raise ValueError("Runtime import did not return a completed managed catalog pair")
+            receipts.append(dict(resource))
     # Runtime owns the exact generation/variant pair for every imported object;
     # preserve it on the detached alias so native capture can authenticate it.
     receipts_by_object = {row["asset_id"]: row for row in receipts}
