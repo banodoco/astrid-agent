@@ -548,13 +548,12 @@ def test_skill_kind_table_matches_describe_and_schema():
     kinds = {name.lower(): left + ' ' + right for name, left, right in rows}
     capabilities = describe_entry('h3')['capabilities']
     available = {name.lower() for name, facts in capabilities.items() if facts.get('status') != 'unavailable'}
-    # Adapter is a settings choice rather than a separate capability row.
     assert available <= kinds.keys()
     schema = json.loads((SKILL.parent.parent / 'schemas/request.v2.json').read_text())
     definitions = schema['$defs']
-    properties = {'place': definitions['media']['properties'],
-                  'reference': definitions['media']['properties'],
-                  'edit': definitions['edit']['properties'],
+    properties = {'place': {**schema['properties'], **definitions['media']['properties']},
+                  'reference': {**schema['properties'], **definitions['media']['properties']},
+                  'edit': {**definitions['media']['properties'], **definitions['edit']['properties']},
                   'settings': {**schema['properties'], **definitions['settings']['properties']},
                   'lora': definitions['settings']['properties'],
                   'guide': definitions['edit']['properties'],
