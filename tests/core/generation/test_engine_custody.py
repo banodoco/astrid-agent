@@ -1048,6 +1048,24 @@ def cpu_h3_install(session, monkeypatch, request):
                        else ["git", "remote", "add", "origin", spec.pin.repository])
             subprocess.run(command,
                            cwd=root / spec.relative_path, check=True, capture_output=True, timeout=5)
+        elif getattr(request, "include_custom_sources", False):
+            # An opt-in public managed-route fixture keeps the exact pinned
+            # custom-node source trees, while retaining the CPU-only lock and
+            # model-free install profile below. These are real shallow Git
+            # checkouts at the product recipe revisions, not receipt-only
+            # declarations or generated output stand-ins.
+            checkout = root / spec.relative_path
+            checkout.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "clone", "--quiet", "--filter=blob:none", "--no-checkout",
+                            "--depth=1", spec.pin.repository, str(checkout)],
+                           check=True, capture_output=True, timeout=180)
+            subprocess.run(["git", "-C", str(checkout), "fetch", "--quiet", "--depth=1",
+                            "origin", spec.pin.revision], check=True, capture_output=True, timeout=180)
+            subprocess.run(["git", "-C", str(checkout), "checkout", "--quiet", "--detach",
+                            spec.pin.revision], check=True, capture_output=True, timeout=60)
+    source_names = {s.name for s in original.sources}
+    if not getattr(request, "include_custom_sources", False):
+        source_names &= {"comfyui", "vibecomfy"}
     program_path = fixture / "bootstrap.py"
     # Real helper dispatch independently recomputes identities against these
     # hash-checked CPU inputs. No service/status/health result is fabricated.
@@ -1060,7 +1078,7 @@ from astrid.core.generation.engine_contracts import DataRef,RequirementsSpec,Sta
 from astrid.core.generation.engine_execution import LocalLinuxExecutionContext
 base=recipes.load_recipe('comfyui',{PLATFORM!r})
 recipe=replace(base,
- sources=tuple(replace(s,pin=replace(s.pin,revision=({comfy_revision!r} if s.name=='comfyui' else {revision!r}))) for s in base.sources if s.name in {{'comfyui','vibecomfy'}}),
+ sources=tuple(replace(s,pin=replace(s.pin,revision=({comfy_revision!r} if s.name=='comfyui' else {revision!r}))) for s in base.sources if s.name in {source_names!r}),
  environments=(replace(base.environments[0],name='cpu',relative_path={environment_relative!r},python_version={sys.version.split()[0]!r},uv_version={uv_version!r},requirements=RequirementsSpec('packaged',DataRef('cpu-fixture/requirements.lock',{hashlib.sha256(lock).hexdigest()!r}),(),(),None),final_wheels=(),node_lock=None,source_installs=()),),
  primary_environment='cpu',models_lock=DataRef('cpu-fixture/models.json',{hashlib.sha256(model_bytes).hexdigest()!r}),
  start=StartSpec({original.start.argv!r},{str(comfy)!r},{{'VIBECOMFY_HEADLESS':'1','VIBECOMFY_MODELS_ROOT':'{{models_root}}'}},'127.0.0.1',{original.start.port}),
