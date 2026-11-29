@@ -54,6 +54,34 @@ def differences(left, right, path='$') -> list[str]:
     return [] if left == right else [path]
 
 
+def expected_move(projection: dict, *, clip_id: str, old_start: float, new_start: float) -> dict:
+    """Apply the one documented placement edit to an independently captured projection."""
+    import copy
+    import math
+    if not isinstance(projection, dict) or not isinstance(clip_id, str) or not clip_id:
+        raise ValueError('a projection and clip id are required')
+    if any(type(value) not in (int, float) or not math.isfinite(value) or value < 0
+           for value in (old_start, new_start)):
+        raise ValueError('clip positions must be finite nonnegative seconds')
+    result = copy.deepcopy(projection)
+    clips, rows = result.get('clips'), result.get('rows')
+    if not isinstance(clips, list) or not isinstance(rows, list):
+        raise ValueError('projection clips and rows are required')
+    matches = [clip for clip in clips if isinstance(clip, dict) and clip.get('id') == clip_id]
+    actions = [action for row in rows if isinstance(row, dict) and isinstance(row.get('actions'), list)
+               for action in row['actions'] if isinstance(action, dict) and action.get('id') == clip_id]
+    if len(matches) != 1 or len(actions) != 1:
+        raise ValueError('the edited clip and action must each appear exactly once')
+    clip, action = matches[0], actions[0]
+    start, end = action.get('start'), action.get('end')
+    if (type(clip.get('at')) not in (int, float) or clip['at'] != old_start
+            or type(start) not in (int, float) or start != old_start
+            or type(end) not in (int, float) or not math.isfinite(end) or end < start):
+        raise ValueError('the starting clip and action placement must match')
+    clip['at'], action['start'], action['end'] = new_start, new_start, end + (new_start - old_start)
+    return result
+
+
 def compare(snapshots: list[dict], *, expected: dict, candidate_saved: dict) -> dict:
     """Compare each stage to its own expected state and rollback to candidate save.
 

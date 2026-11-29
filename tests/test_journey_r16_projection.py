@@ -90,3 +90,20 @@ def test_adapter_requires_tool_and_does_not_accept_stale_output(snapshot, tmp_pa
     with pytest.raises(ValueError):
         projection.project([], snapshot='before-update', seed=bundle, agent_sha='a' * 40,
                            app_sha='b' * 40, edited_clip_id='clip', edited_start_seconds=4, output=output, app=tmp_path)
+
+
+def test_expected_move_changes_only_the_selected_clip_and_action():
+    original = {'clips': [{'id': 'image', 'at': 0}, {'id': 'video', 'at': 1}],
+                'rows': [{'id': 'picture', 'actions': [{'id': 'image', 'start': 0, 'end': 1},
+                                                        {'id': 'video', 'start': 1, 'end': 2}]}]}
+    moved = projection.expected_move(original, clip_id='video', old_start=1, new_start=2)
+    assert moved['clips'][1]['at'] == 2
+    assert moved['rows'][0]['actions'][1] == {'id': 'video', 'start': 2, 'end': 3}
+    assert original['clips'][1]['at'] == 1
+    assert projection.differences(original, moved) == ['$.clips[1].at', '$.rows[0].actions[1].end', '$.rows[0].actions[1].start']
+    with pytest.raises(ValueError):
+        projection.expected_move(original, clip_id='video', old_start=0, new_start=2)
+    with pytest.raises(ValueError):
+        projection.expected_move(original, clip_id='absent', old_start=1, new_start=2)
+    with pytest.raises(ValueError):
+        projection.expected_move(original, clip_id='video', old_start=1, new_start=float('nan'))
