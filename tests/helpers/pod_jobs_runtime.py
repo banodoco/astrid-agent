@@ -61,7 +61,17 @@ elif args[:2] == ["action", "run"]:
     request = json.loads(pathlib.Path(option("--request")).read_text())
     assets = json.loads(pathlib.Path(option("--asset-map")).read_text())
     assert request["version"] == 2
-    assert {row["asset"] for row in request["media"]} <= assets.keys()
+    def asset_id(value):
+        return value.get("id", value.get("asset")) if isinstance(value, dict) else value
+    needed = {asset_id(row["asset"]) for row in request["media"]}
+    for row in request["media"]:
+        for edit in row.get("edit", []):
+            mask = edit.get("mask")
+            if isinstance(mask, str):
+                needed.add(mask)
+            elif isinstance(mask, dict) and "asset" in mask:
+                needed.add(asset_id(mask["asset"]))
+    assert needed <= assets.keys()
     assert assets and all(pathlib.Path(value).is_file() for value in assets.values())
     seconds = request["duration"]
     record("h3:" + str(seconds))

@@ -1033,7 +1033,7 @@ def test_asset_map_must_cover_the_request(tmp_path):
 
 
 @pytest.mark.parametrize("role,modality", [("timeline", "video"), ("timeline", "audio"),
-                                          ("reference", "image"), ("speaker", "audio")])
+                                          ("reference", "image"), ("reference", "audio")])
 def test_v2_asset_map_covers_every_media_binding(tmp_path, role, modality):
     request = REQUEST | {"media": [{"id": "bound", "asset": "bound", "role": role,
                                     "modality": modality}]}
@@ -2025,3 +2025,41 @@ raise SystemExit(cli.main())
     report = (Path(args.workdir) / "pod-session-progress.json").read_text()
     assert "secret-provider-response" not in report + "\n".join(messages)
     assert "private-id" not in report + "\n".join(messages)
+
+
+@pytest.mark.parametrize("binding", ["source", {"id": "source", "modality": "video"},
+                                     {"asset": "source", "inspection": {"modality": "video"}}])
+@pytest.mark.parametrize("mask", ["mask", {"asset": "mask"},
+                                  {"asset": {"id": "mask", "modality": "image"}},
+                                  {"asset": {"asset": "mask", "inspection": {"modality": "image"}}}])
+def test_public_v2_media_and_mask_assets_are_required(tmp_path, binding, mask):
+    from astrid.packs.h3_av.shared.request_v2 import normalize_v2
+    request = {"version": 2, "duration": 9, "prompt": "Edit the shot.", "media": [
+        {"id": "shot", "asset": binding, "role": "timeline", "modality": "video", "at": 0,
+         "range": [0, 9], "edit": [{"stream": "video", "during": [1, 2], "mask": mask}]},
+        {"id": "voice", "asset": {"asset": "voice", "modality": "audio"}, "role": "reference"}]}
+    normalize_v2(request)
+    assert ps.request_assets(request) == {"source", "mask", "voice"}
+    local = tmp_path / "asset.bin"
+    local.write_bytes(b"asset")
+    mapping = tmp_path / "map.json"
+    mapping.write_text(json.dumps({"source": str(local), "voice": str(local)}))
+    with pytest.raises(ps.SessionError, match="mask"):
+        ps.remote_asset_map(mapping, request)
+    mapping.write_text(json.dumps({key: str(local) for key in ("source", "mask", "voice")}))
+    remote, uploads = ps.remote_asset_map(mapping, request)
+    assert set(remote) == {"source", "mask", "voice"}
+    assert set(uploads) == set(remote.values())
+
+
+def test_review_video_infers_local_modality_without_authored_metadata(tmp_path, video):
+    source = tmp_path / "opaque-input"
+    source.write_bytes(video)
+    image = tmp_path / "still.png"
+    image.write_bytes(b"unused image")
+    request = {"version": 2, "duration": 9, "prompt": "Keep shot.", "media": [
+        {"asset": "image", "role": "timeline", "at": 0},
+        {"asset": {"id": "clip"}, "role": "timeline", "at": 0}]}
+    from astrid.packs.h3_av.shared.request_v2 import normalize_v2
+    normalize_v2(request)
+    assert ps.timeline_video_asset(request, {"image": image, "clip": source}) == "clip"

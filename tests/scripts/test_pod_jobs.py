@@ -1881,15 +1881,25 @@ def test_source_bound_installer_then_h3_held_accounting(tmp_path, monkeypatch, f
              failure="command", after_run=after_run)
 
 
-def test_review_derivative_prefers_v2_timeline_video(tmp_path, monkeypatch):
+@pytest.mark.parametrize("binding,modality", [
+    ("timeline", "video"), ({"id": "timeline", "modality": "video"}, "video"),
+    ({"id": "timeline", "modality": "video"}, None),
+    ({"asset": "timeline", "inspection": {"modality": "video"}}, None),
+    ("timeline", None)])
+def test_review_derivative_prefers_v2_timeline_video(tmp_path, monkeypatch, binding, modality):
     assets = tmp_path / "inputs/assets"
     assets.mkdir(parents=True)
     reference, timeline = assets / "reference.png", assets / "timeline.mp4"
     reference.write_bytes(b"reference")
     timeline.write_bytes(b"timeline")
     request = tmp_path / "request.json"
-    request.write_text(json.dumps(REQUEST | {"media": [
-        *REQUEST["media"], {"id": "shot", "asset": "timeline", "role": "timeline", "modality": "video"}]}))
+    row = {"id": "shot", "asset": binding, "role": "timeline", "at": 0}
+    if modality:
+        row["modality"] = modality
+    value = REQUEST | {"media": [*REQUEST["media"], row]}
+    from astrid.packs.h3_av.shared.request_v2 import normalize_v2
+    normalize_v2(value)
+    request.write_text(json.dumps(value))
     session = object.__new__(ps.JobListSession)
     calls = []
     def run(argv, **kwargs):
@@ -1904,3 +1914,24 @@ def test_review_derivative_prefers_v2_timeline_video(tmp_path, monkeypatch):
     assert calls[0][calls[0].index("-i") + 1] == str(timeline)
     assert "-stream_loop" in calls[0]
     assert job["outputs"]["side-by-side.mp4"] == {"verified": True}
+
+
+@pytest.mark.parametrize("mask", ["mask", {"asset": {"id": "mask", "modality": "image"}}])
+def test_job_manifest_requires_public_v2_object_and_mask_bindings(tmp_path, mask):
+    manifest, document = make_manifest(tmp_path)
+    request = REQUEST | {"media": [
+        {"id": "shot", "asset": {"id": "source", "modality": "video"},
+         "role": "timeline", "at": 0, "range": [0, 9],
+         "edit": [{"stream": "video", "during": [1, 2], "mask": mask}]}]}
+    from astrid.packs.h3_av.shared.request_v2 import normalize_v2
+    normalize_v2(request)
+    (tmp_path / "request.json").write_text(json.dumps(request))
+    document["jobs"][0]["assets"] = {"source": "reference.png"}
+    manifest.write_text(yaml.safe_dump(document))
+    with pytest.raises(ps.SessionError, match="mask"):
+        ps.load_jobs(manifest)
+    document["jobs"][0]["assets"]["mask"] = "reference.png"
+    manifest.write_text(yaml.safe_dump(document))
+    job = ps.load_jobs(manifest)[0]
+    assert set(job["assets"]) == {"source", "mask"}
+    assert job["prompt"] == request["prompt"]
