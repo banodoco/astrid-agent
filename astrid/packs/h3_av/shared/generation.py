@@ -48,8 +48,8 @@ LIMITS = {
         "source_ref": "Plan 66 CC-2",
         "status": "compiles",
         "control_rules": {
-            "legacy_continuation": {"seed": "present", "strength": "present", "boundary": "_compile_continuation_context", "message": "native-v2 continuation has no per-operation strength or seed binding", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-1.2"},
-            "sealed_continuation": {"seed": "authored", "strength": "authored", "boundary": "compile_job", "message": "native-v2 continuation has no per-operation strength or seed binding", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-1.2"},
+            "legacy_continuation": {"features": ["continuation=true", "media[].edit[].seed or strength"], "reason": "per-operation controls are not bound", "fix": "Remove the per-operation controls or use separate jobs.", "seed": "present", "strength": "present", "boundary": "_compile_continuation_context", "message": "native-v2 continuation has no per-operation strength or seed binding", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-1.2"},
+            "sealed_continuation": {"features": ["continuation=true", "media[].edit[].seed or strength"], "reason": "per-operation controls are not bound", "fix": "Remove the per-operation controls or use separate jobs.", "seed": "authored", "strength": "authored", "boundary": "compile_job", "message": "native-v2 continuation has no per-operation strength or seed binding", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-1.2"},
         },
         "limits": {
             "continuation_references": {"value": {"image": 2, "video": 0, "audio": 0}, "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"},
@@ -117,7 +117,7 @@ LIMITS = {
     },
     "LoRA": {
         "family": "Process",
-        "shared_fields": {"strength": {"default": 1.0}, "phase": {"status": "unavailable", "fix": "Remove settings.adapter.phase."}},
+        "shared_fields": {"strength": {"default": 1.0}, "phase": {"status": "unavailable", "fix": "Remove settings.adapter.phase.", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-2"}},
         "params": {"id": {"required": True}},
         "conflicts": [{"features": ["settings.adapter.id=character_swap_v1", "continuation=true"], "reason": "character_swap_v1 does not support continuation", "fix": "Remove settings.adapter or continue the result in a separate job.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"features": ["settings.adapter.id=character_swap_v1", "settings.model"], "reason": "settings.adapter requires its supported base model", "fix": "Select the supported settings.model or remove settings.adapter.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"features": ["settings.adapter.id=character_swap_v1", "media[].role=timeline with modality=audio"], "reason": "character_swap_v1 does not support an audio-only timeline", "fix": "Remove the adapter or use a supported video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"features": ["settings.adapter.id=character_swap_v1", "media[].role=timeline with modality other than video"], "reason": "character_swap_v1 supports at most one video timeline source; separate timeline audio or image anchors are unsupported", "fix": "Remove the adapter or use a single video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"features": ["settings.adapter.id=character_swap_v1", "multiple media[].role=timeline videos"], "reason": "character_swap_v1 supports at most one timeline video source", "fix": "Remove the adapter or use a single video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}],
         "node_requirements": [],
@@ -125,8 +125,8 @@ LIMITS = {
         "source_ref": "Plan 66 CC-2",
         "status": "compiles",
         "control_rules": {
-            "legacy_adapter": {"seed": "present", "strength": "nondefault", "boundary": "_compile_legacy_native_v2 and _compile_character_swap_v2", "message": "character_swap_v1 does not bind per-operation strength or seed", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-1.2"},
-            "sealed_adapter": {"seed": "authored", "strength": "nondefault", "boundary": "compile_job", "message": "character_swap_v1 does not bind per-operation strength or seed", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-1.2"},
+            "legacy_adapter": {"features": ["settings.adapter.id=character_swap_v1", "media[].edit[].seed or nondefault strength"], "reason": "per-operation controls are not bound", "fix": "Remove the per-operation controls or remove the adapter.", "seed": "present", "strength": "nondefault", "boundary": "_compile_legacy_native_v2 and _compile_character_swap_v2", "message": "character_swap_v1 does not bind per-operation strength or seed", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-1.2"},
+            "sealed_adapter": {"features": ["settings.adapter.id=character_swap_v1", "media[].edit[].seed or nondefault strength"], "reason": "per-operation controls are not bound", "fix": "Remove the per-operation controls or remove the adapter.", "seed": "authored", "strength": "nondefault", "boundary": "compile_job", "message": "character_swap_v1 does not bind per-operation strength or seed", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-1.2"},
         },
         "adapters": [CHARACTER_SWAP_ID],
         "adapter_models": {CHARACTER_SWAP_ID: [REF2VA_MODEL]},
