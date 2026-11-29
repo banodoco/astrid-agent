@@ -7,7 +7,7 @@ import jsonschema
 import pytest
 import yaml
 
-from astrid.packs.h3_av.shared.compile import compile_preparation
+from astrid.packs.h3_av.shared.compile import CompilationError, compile_preparation
 from astrid.packs.h3_av.shared.request import H3RequestError, normalize_request
 
 
@@ -89,17 +89,27 @@ def test_profile_and_schema_agree_on_operations_and_route_capacity() -> None:
     assert profile["source_free_generation"]["reference_capacity"] == 9
 
 
-def test_compile_rejects_source_free_masks_before_assets(tmp_path: Path) -> None:
-    with pytest.raises(H3RequestError, match="changes/masks require"):
+def test_compile_rejects_source_free_masks_before_assets(tmp_path: Path, monkeypatch) -> None:
+    from astrid.packs.h3_av.shared import compile as compiler
+
+    # The retired v1 oracle is covered by the exact single-pass refusal below.
+    # A source-free v2 reference cannot carry a timeline edit or mask.
+    raw = {"version": 2, "duration": 8, "prompt": "Generate a scene.", "media": [{
+        "id": "image", "asset": "missing.png", "modality": "image", "role": "reference",
+        "edit": [{"stream": "video", "during": [0, 8], "mask": {"full_frame": True}}],
+    }]}
+
+    def assets_must_not_be_read(*args, **kwargs):
+        pytest.fail("invalid source-free edit reached asset resolution")
+
+    monkeypatch.setattr(compiler, "_asset_paths", assets_must_not_be_read)
+    with pytest.raises(CompilationError) as caught:
         compile_preparation(
-            {
-                "kind": "h3_av_preparation",
-                "status": "prepared",
-                "runtime_submission": "eligible",
-                "request": _request(operation="generate", source=None),
-            },
+            {"kind": "h3_av_preparation", "status": "prepared", "runtime_submission": "eligible",
+             "request": raw, "request_digest": "0" * 64},
             out_dir=tmp_path / "compiled",
         )
+    assert str(caught.value) == "media[0] reference entries cannot contain placement or edit fields"
     assert not (tmp_path / "compiled").exists()
 
 

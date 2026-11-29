@@ -46,15 +46,10 @@ def test_h3_handle_resolution_merges_json_map_with_document_relative_siblings(tm
     map_path = tmp_path / "assets.json"
     map_path.write_text(json.dumps({"mask": "mask.png"}), encoding="utf-8")
     request = {
-        "version": 1,
-        "operation": "edit",
-        "source": {"asset": handle, "range": [0, 1]},
-        "output": {"duration": 1},
-        "content": {"prompt": "Use the project source."},
-        "changes": {"video": [{"during": [0, 1], "area": {"full_frame": True},
-                                  "action": "generate"}], "audio": []},
-        "references": [],
-        "overrides": {},
+        "version": 2, "duration": 1, "prompt": "Use the project source.",
+        "media": [{"id": "source", "asset": handle, "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0, 1],
+                   "edit": [{"stream": "video", "during": [0, 1], "mask": {"full_frame": True}}]}],
     }
     request_path = tmp_path / "request.json"
     request_path.write_text(json.dumps(request), encoding="utf-8")
