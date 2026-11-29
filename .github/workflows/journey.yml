@@ -923,6 +923,16 @@ jobs:
           test -f dist/index.html
           test -f dist/build.json
           test -z "$(git status --porcelain --untracked-files=no)"
+      - name: Prepare Release 15 fixture media tool
+        if: matrix.leg == 'release15-then-update-now'
+        shell: bash
+        env:
+          PYTHONPATH: ${{ github.workspace }}/agent
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          python -c 'import sys; from pathlib import Path; from scripts.journey_r16_attempt import media_files; media_files(Path(sys.argv[1]))' "$RUNNER_TEMP/r16-media-preflight"
       - name: Run early Release 15 hosted journey
         if: matrix.leg == 'release15-then-update-now'
         shell: bash

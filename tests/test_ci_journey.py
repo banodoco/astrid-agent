@@ -1401,6 +1401,10 @@ def test_journey_workflow_selects_five_direct_rows_and_keeps_full_gate(tmp_path)
     attempt = workflow.split("      - name: Run early Release 15 hosted journey\n", 1)[1].split("      - name:", 1)[0]
     assert "matrix.leg == 'release15-then-update-now'" in attempt
     assert "scripts.journey_r16_attempt" in attempt
+    preflight = workflow.split("      - name: Prepare Release 15 fixture media tool\n", 1)[1].split("      - name:", 1)[0]
+    assert "matrix.leg == 'release15-then-update-now'" in preflight
+    assert "apt-get install -y ffmpeg" in preflight and "media_files(" in preflight
+    assert workflow.index("      - name: Prepare Release 15 fixture media tool\n") < workflow.index("      - name: Run early Release 15 hosted journey\n")
     upload = workflow.split("      - name: Retain early Release 15 receipts\n", 1)[1].split("      - name:", 1)[0]
     assert "always()" in upload and "r16-attempt" in upload
     expected_direct = {

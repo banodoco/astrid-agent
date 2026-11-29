@@ -1,11 +1,25 @@
 import json
 import hashlib
+import os
+import shutil
 from contextlib import nullcontext
 
 import pytest
 
 from scripts import journey_r16_attempt as attempt
 from scripts.journey_r16_receipts import STAGES
+
+
+def test_media_generator_needs_provisioned_ffmpeg_and_creates_all_media(tmp_path, monkeypatch):
+    ffmpeg = shutil.which('ffmpeg')
+    assert ffmpeg, 'offline test requires ffmpeg to exercise the real fixture generator'
+    monkeypatch.setenv('PATH', str(tmp_path / 'empty'))
+    with pytest.raises(FileNotFoundError, match='ffmpeg'):
+        attempt.media_files(tmp_path / 'missing')
+    monkeypatch.setenv('PATH', os.path.dirname(ffmpeg))
+    attempt.media_files(tmp_path / 'media')
+    for name in ('image.png', 'video.mkv', 'audio.wav'):
+        assert (tmp_path / 'media' / name).stat().st_size > 0
 
 
 def setup_attempt(tmp_path, monkeypatch, fail=None):
