@@ -558,6 +558,10 @@ def test_skill_kind_table_matches_describe_and_schema():
                   'lora': definitions['settings']['properties'],
                   'guide': definitions['edit']['properties'],
                   'prompt': schema['properties']}
+    for field in re.findall(r'`settings\.([a-z_]+)`', text):
+        assert field in definitions['settings']['properties'], field
+    for field in re.findall(r'`output\.([a-z_]+)`', text):
+        assert field in schema['properties']['output']['properties'], field
     for kind, fields in kinds.items():
         if kind not in properties:
             continue
