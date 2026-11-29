@@ -186,3 +186,68 @@ def test_continuation_host_lock_provenance_preserves_graph_and_absent_entry_admi
     assert base['size_bytes'] is None
     compiled = compile_preparation(prepared, out_dir=tmp_path / 'compiled')
     assert compiled['provider_requirements']['models'] == document['model_requirements']
+
+
+def _inventory_prepared(tmp_path, case):
+    if case in ('source-free', 'adapter', 'continuation', 'character-swap'):
+        return _prepared(tmp_path, case)
+    from PIL import Image
+    if case in ('still', 'still-speaker'):
+        Image.new('RGB', (64, 64), 'yellow').save(tmp_path / 'still.png')
+        media = [{'asset': 'still.png', 'role': 'timeline', 'modality': 'image', 'at': {'frame': 0}}]
+        files = {'still.png': str(tmp_path / 'still.png')}
+        if case == 'still-speaker':
+            from tests.packs.h3_av.test_remote_prepared_source_handoff import _source
+            _source(tmp_path / 'speaker.mp4')
+            media.append({'asset': 'speaker.mp4', 'role': 'reference', 'modality': 'video',
+                          'range': [0, 3], 'audio': True})
+            files['speaker.mp4'] = str(tmp_path / 'speaker.mp4')
+    else:
+        from tests.packs.h3_av.test_remote_prepared_source_handoff import _ffmpeg
+        _ffmpeg('-f', 'lavfi', '-i', 'color=s=64x64:r=24:d=1',
+                '-f', 'lavfi', '-i', 'sine=sample_rate=48000:duration=1',
+                '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac',
+                '-shortest', tmp_path / 'source.mp4')
+        media = [{'asset': 'source.mp4', 'role': 'timeline', 'modality': 'video',
+                  'at': {'frame': 0}, 'range': [0, 1],
+                  'edit': [{'stream': 'video', 'during': [0, 1]}]}]
+        if case == 'joint-audio':
+            media[0]['edit'].append({'stream': 'audio', 'during': [0, 1]})
+        files = {'source.mp4': str(tmp_path / 'source.mp4')}
+    return prepare_request(normalize_request({'version': 2, 'duration': 1,
+        'prompt': 'Animate.', 'output': {'size': [64, 64]}, 'media': media}), asset_map=files)
+
+
+@pytest.mark.parametrize('case', ['still', 'still-speaker', 'temporal', 'joint-audio', 'source-free', 'adapter', 'continuation', 'character-swap'])
+def test_admitted_native_inventory_matches_emitted_graph(tmp_path, case):
+    from vibecomfy.cli_loader import load_workflow_any
+    from astrid.packs.h3_av.shared.compile import _node_identities
+    prepared = _inventory_prepared(tmp_path, case)
+    snapshot = prepared['job']['contribution_snapshot']['document']
+    compiled = compile_preparation(prepared, out_dir=tmp_path / 'compiled')
+    graph = load_workflow_any(compiled['workflow']['workflow.py']['path'])
+    nodes = graph.requirements.custom_node_refs or graph.metadata['requirements'].get('custom_node_refs')
+    if nodes is None:
+        nodes = graph.metadata.get('custom_node_packs', {}).values()
+    assert _node_identities(snapshot['node_requirements']) == _node_identities(nodes)
+    declared = {name for row in snapshot['node_requirements'] for name in row['classes']}
+    assert declared <= {node.class_type for node in graph.nodes.values()}
+    assert compiled['provider_requirements']['nodes'] == snapshot['node_requirements']
+    if case in ('still', 'still-speaker'):
+        assert prepared['job']['grants'] == []
+        assert 'edit' not in snapshot['used_kinds']
+        assert {'H3V2VGranularFractionalDenoise', 'MiniMaxH3SetAVNoiseMask'} <= declared
+
+
+@pytest.mark.parametrize('case', ['still', 'temporal', 'joint-audio'])
+def test_implicit_source_node_revision_drift_refuses(tmp_path, monkeypatch, case):
+    prepared = _inventory_prepared(tmp_path, case)
+    host = engine_facts.facts()
+    sources = dict(host.custom_node_sources())
+    key = 'ComfyUI-H3-Motion-Context-MultiRef'
+    old = sources[key]
+    sources[key] = replace(old, revision='1' * 40)
+    monkeypatch.setattr(engine_facts, '_FACTS', SimpleNamespace(**{**vars(host), 'custom_node_sources': lambda: sources}))
+    _assert_refusal(prepared, tmp_path, 'custom node sources',
+        [{'repository': old.repository, 'commit': old.revision}],
+        [{'repository': old.repository, 'commit': '1' * 40}])

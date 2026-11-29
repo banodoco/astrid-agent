@@ -465,3 +465,17 @@ def test_row_refusal_uses_selected_native_kind_without_duplicate_host_feature():
     with pytest.raises(ValueError) as error:
         admit([provider], used_kinds=['prompt', 'fixture.tint'])
     assert str(error.value) == 'fixture.tint and kind=prompt: declared footprint refusal; remove one contribution or change the request.'
+
+
+def test_implicit_native_graph_requirements_do_not_select_authored_capabilities():
+    rows = base()
+    rows['edit'] = {**rows['prompt'], 'node_requirements': [
+        {'when': 'masked_edit', 'repository': 'repo', 'commit': 'pin', 'classes': ['ImplicitSource']},
+        {'when': 'continuation', 'repository': 'repo', 'commit': 'pin', 'classes': ['UnusedContinuation']}]}
+    snapshot = assemble_snapshot(rows, [fixture()], used_kinds=['prompt'],
+                                 requirement_conditions=['masked_edit'], admitted_actions=['fixture.palette'],
+                                 available_requirements=['fixture.palette'])
+    assert snapshot.document['used_kinds'] == ('prompt',)
+    assert snapshot.document['selected'] == ('h3_av.prompt',)
+    assert [node['classes'] for node in snapshot.document['node_requirements']] == [('ImplicitSource',)]
+    assert snapshot.document['requirements'] == ()

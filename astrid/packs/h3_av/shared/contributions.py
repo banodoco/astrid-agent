@@ -341,11 +341,16 @@ def assemble_snapshot(
     # Native node rows retain pins and conditions, rather than conflating discovery
     # with requirements of an actual emitted graph.
     nodes = [thaw(node) for p in active for node in p.fields.get('nodes', ())]
-    for kind in sorted(set(used_kinds)):
+    for kind in sorted(set(used_kinds) | set(limits)):
         for requirement in rows[kind].get('node_requirements', ()):
-            if requirement.get('when') is None or requirement['when'] in requirement_conditions:
-                if requirement not in nodes:
-                    nodes.append(requirement)
+            condition = requirement.get('when')
+            # Native graph conditions also cover implicit lowering, such as a
+            # placed still with no authored edit grants. External capabilities
+            # remain used-only; an unused provider contributes no requirements.
+            selected_requirement = (condition in requirement_conditions if condition is not None
+                                    else kind in used_kinds)
+            if selected_requirement and requirement not in nodes:
+                nodes.append(requirement)
     document = freeze({'api': API_VERSION, 'capabilities': rows,
         'providers': [{'id': p.id, 'api': p.api, 'provenance': p.provenance, 'fields': p.fields} for p in sorted(inventory.values(), key=lambda p: p.id)],
         'selected': sorted(requested), 'used_kinds': sorted(set(used_kinds)),
