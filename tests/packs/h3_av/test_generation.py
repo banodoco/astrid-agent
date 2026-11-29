@@ -355,7 +355,11 @@ def test_sixteen_seconds_compiles_and_warns(tmp_path):
     from vibecomfy.cli_loader import load_workflow_any
     image = tmp_path / "reference.png"
     Image.new("RGB", (32, 32)).save(image)
-    prepared = prepare_request(request(1, output={"duration": 16}), asset_map={"image-0": str(image)})
+    prepared = prepare_request(normalize_request({
+        "version": 2, "prompt": "A subject crosses the scene in <Picture 1>.", "duration": 16,
+        "media": [{"asset": "image-0", "role": "reference", "modality": "image"}],
+        "settings": {"steps": 8, "seed": 42},
+    }), asset_map={"image-0": str(image)})
     assert prepared["warnings"][0]["limit"] == "job_duration_seconds"
     compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled-16")
     workflow = load_workflow_any(compiled["workflow"]["workflow.py"]["path"])

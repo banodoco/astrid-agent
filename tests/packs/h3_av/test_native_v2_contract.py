@@ -217,22 +217,11 @@ def test_regional_video_mask_restores_and_verifies_pixels_outside_edit_area(
             mask_image.putpixel((x, y), 255)
     mask_image.save(mask)
     request = normalize_request({
-        "version": 1,
-        "operation": "edit",
-        "source": {"asset": "source.mkv", "range": [0, 1]},
-        "output": {"duration": 1},
-        "content": {"prompt": "Edit only the white half of the mask."},
-        "changes": {
-            "video": [{
-                "during": [0, 0.5],
-                "area": {"rectangle": [0, 0, 512, 576]},
-                "mask_asset": "mask.png",
-                "action": "generate",
-            }],
-            "audio": [],
-        },
-        "references": [],
-        "overrides": {},
+        "version": 2, "prompt": "Edit only the white half of the mask.", "duration": 1,
+        "media": [{"asset": "source.mkv", "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0, 1],
+                   "edit": [{"stream": "video", "during": [0, 0.5],
+                             "mask": {"asset": "mask.png"}}]}],
     })
     preparation = prepare_request(
         request,
@@ -276,8 +265,9 @@ def test_regional_video_mask_restores_and_verifies_pixels_outside_edit_area(
         "sha256": hashlib.sha256(tampered.read_bytes()).hexdigest(),
         "size": tampered.stat().st_size,
     })
-    with pytest.raises(VerificationError, match="outside the declared regional video mask"):
+    with pytest.raises(VerificationError) as tamper_error:
         verify_candidate(preparation=preparation, composition=composition, source=source)
+    assert str(tamper_error.value) == "occurrence-1: published RGB differs from its prepared occurrence at frame 0"
 
 
 @pytest.mark.ffmpeg
