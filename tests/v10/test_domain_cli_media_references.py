@@ -93,7 +93,7 @@ class _RecordingMedia:
             idempotency_key=key,
         )
 
-    def import_directory(self, *, project, directory, realm="managed_local", idempotency_key=None):
+    def import_directory(self, *, project, directory, realm="managed_local", idempotency_key=None, include=None, recursive=True, dry_run=False):
         self._owner.calls.append(
             (
                 "media.import_directory",
@@ -102,6 +102,9 @@ class _RecordingMedia:
                     "directory": str(directory),
                     "realm": realm,
                     "idempotency_key": idempotency_key,
+                    "include": include,
+                    "recursive": recursive,
+                    "dry_run": dry_run,
                 },
             )
         )
@@ -558,11 +561,29 @@ def test_media_import_directory_is_one_sdk_call(tmp_path, capsys) -> None:
         "directory": str(directory),
         "realm": "managed_local",
         "idempotency_key": "dir-key",
+        "include": None,
+        "recursive": True,
+        "dry_run": False,
     }
     envelope = json.loads(capsys.readouterr().out)
     assert envelope["ok"] is True
     assert envelope["data"][0]["idempotency_key"] == "dir-key#0"
     assert envelope["idempotency_key"] == "dir-key"
+
+
+def test_media_import_directory_forwards_filters(tmp_path) -> None:
+    directory = tmp_path / "in"
+    directory.mkdir()
+    client = _FakeClient()
+    rc = _run(
+        "media",
+        ["import", str(directory), "--project", "demo", "--include", "*.mp4", "--include", "*.mov", "--dry-run", "--no-recursive"],
+        client=client,
+    )
+    assert rc == 0
+    assert client.calls[0][1]["include"] == ["*.mp4", "*.mov"]
+    assert client.calls[0][1]["recursive"] is False
+    assert client.calls[0][1]["dry_run"] is True
 
 
 def test_media_import_rejects_non_file_or_directory(tmp_path) -> None:
