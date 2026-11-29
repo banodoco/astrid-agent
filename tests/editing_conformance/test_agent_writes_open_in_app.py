@@ -994,7 +994,7 @@ def test_native_params_saved_child_loader(tmp_path):
     assert clip['params'] == expected
 
 
-@pytest.mark.parametrize('operation', ['doc.patch', 'timeline.init', 'timeline.assembled-target', 'timeline.duplicate', 'shot.set', 'text-binding.set', 'timeline.inverse', 'timeline.restore', 'occurrence.create', 'occurrence.delete', 'occurrence.duplicate',
+@pytest.mark.parametrize('operation', ['doc.patch', 'producer.guard', 'timeline.init', 'timeline.assembled-target', 'timeline.duplicate', 'shot.set', 'text-binding.set', 'timeline.inverse', 'timeline.restore', 'occurrence.create', 'occurrence.delete', 'occurrence.duplicate',
                                        'occurrence.fork', 'occurrence.place-shared', 'clip.anchor', 'occurrence.add-media', 'occurrence.swap-media', 'shot.pool', 'placement.create', 'placement.unplace', 'placement.move', 'clip.move', 'clip.trim', 'clip.split', 'clip.set', 'clip.set-params',
                                        'clip.add', 'clip.add-media', 'clip.swap-media', 'clip.duplicate-media', 'clip.delete', 'track.create', 'track.set'])
 def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
@@ -1029,9 +1029,14 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
            'at': 3, 'hold': 1, 'params': {'text': 'fixture'}}
     verified = ()
     inverse_records = ()
+    extra_commands = []
     closures = None
     resolver = None
-    if operation == 'timeline.init':
+    if operation == 'producer.guard':
+        from tests.editing_conformance.test_settled_proposal_contract import golden
+        command = golden()['commands'][0]
+        extra_commands = [capture_move(original, ref, 2)]
+    elif operation == 'timeline.init':
         from astrid.sdk.timeline._command_state import ABSENT
         from astrid.sdk.timeline.commit import bundle_from_document
         from astrid.sdk.timeline.native_initialize import capture_initialize
@@ -1225,9 +1230,12 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         command = capture_track_create(original, 'parent', {'id': 'extra', 'kind': 'visual'})
     else:
         command = capture_track_set(original, 'parent/track:picture', values={'label': 'Qualified'})
-    plan = execute(original, [command], verified_media=verified, inverse_records=inverse_records, closures=closures, resolve_inputs=resolver)
+    plan = execute(original, [command, *extra_commands], verified_media=verified, inverse_records=inverse_records, closures=closures, resolve_inputs=resolver)
     if operation == 'timeline.assembled-target':
         assert plan.records[0]['writes'] == []
+    if operation == 'producer.guard':
+        assert plan.records[0]['writes'] == []
+        assert plan.records[0]['dependencies']
     (tmp_path / 'native-command-output.json').write_text(json.dumps(plan.bundle, sort_keys=True))
     authored = copy.deepcopy(plan.bundle['parent']['config'])
     edited = Checkout(plan.bundle, path=tmp_path / 'native-draft.json')
