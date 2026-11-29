@@ -70,6 +70,10 @@ def test_partial_attempt_runs_update_and_fails_closed(tmp_path, monkeypatch):
     assert report['cleanup'] == 'pass'
     assert json.loads((args['evidence'] / 'report.json').read_text()) == report
     assert (args['evidence'] / 'update.json').exists()
+    staged = json.loads((args['run_root'] / 'evidence-upload/after-cleanup/journey-result.json').read_text())
+    assert staged['status'] == 'fail'
+    assert staged['error'] == report['failure']
+    assert staged['r16_partial_report'] == report
 
 
 def test_failure_names_stage_and_does_not_run_later_steps(tmp_path, monkeypatch):
@@ -78,6 +82,8 @@ def test_failure_names_stage_and_does_not_run_later_steps(tmp_path, monkeypatch)
     report = attempt.collect(**args)
     assert report['stages']['fixture'] == 'failed'
     assert report['failure'].startswith('fixture:')
+    staged = json.loads((args['run_root'] / 'evidence-upload/after-cleanup/journey-result.json').read_text())
+    assert staged['status'] == 'fail' and staged['error'] == report['failure']
     assert report['stages']['update'] == 'not-run'
     assert report['cleanup'] == 'pass'
 

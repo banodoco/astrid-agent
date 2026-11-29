@@ -111,6 +111,17 @@ def collect(*, candidate, app, r15_app, agent, run_root, evidence):
         report['failure'] = f'{stage}: {type(exc).__name__}: {exc}'
     finally:
         _write(evidence / 'report.json', report)
+        # The generic artifact boundary requires a lifecycle result even for a
+        # partial driver. Publish a truthful failure, never a complete receipt.
+        staged = run_root / 'evidence-upload' / 'after-cleanup'
+        staged.mkdir(parents=True, exist_ok=True)
+        _write(staged / 'journey-result.json', {
+            'schema_version': 2, 'receipt_kind': 'release1-installed-lifecycle',
+            'job_id': 'direct-linux-r15-update-now', 'mode': 'direct',
+            'scenario': 'release15-then-update-now', 'status': 'fail',
+            'error': report['failure'] or 'incomplete R16 journey',
+            'r16_partial_report': report,
+        })
     return report
 
 
