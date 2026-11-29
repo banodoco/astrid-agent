@@ -1435,19 +1435,6 @@ def resolve_remotion_runtime_tools(
     return RemotionRuntimeTools(node_executable, node_version, cli_resolved), None
 
 
-def timeline_requires_remotion(config: Mapping[str, Any]) -> bool:
-    """Return whether a timeline contains a non-media Remotion element."""
-
-    clips = config.get("clips")
-    if not isinstance(clips, list):
-        return False
-    return any(
-        isinstance(clip, Mapping)
-        and clip.get("clipType", "media") != "media"
-        for clip in clips
-    )
-
-
 def resolve_remotion_project_dir(*, environment: Mapping[str, str] | None = None) -> Path:
     """Resolve the server-owned project, with a source-checkout development fallback.
 
@@ -1600,5 +1587,4 @@ __all__ = [
     "resolve_remotion_runtime_tools",
     "remotion_install_problem",
     "remotion_runtime_status",
-    "timeline_requires_remotion",
 ]
