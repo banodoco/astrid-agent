@@ -51,6 +51,7 @@ def setup_attempt(tmp_path, monkeypatch, fail=None):
         return {'revision': 'r1'}
     monkeypatch.setattr(attempt.live, 'fixture_release15', fixture)
     monkeypatch.setattr(attempt.gates, 'fixture', lambda x: [])
+    monkeypatch.setattr(attempt, 'capture_projection', lambda **kwargs: {})
     monkeypatch.setattr(attempt.journey, 'installation', lambda *args: (None, None, {'python': 'python'}))
     monkeypatch.setattr(attempt.hosted, 'run_hosted_update', lambda **kwargs: {'request': {'status': 202}})
     monkeypatch.setattr(attempt.journey, 'wait_ready', lambda *args: None)
@@ -66,7 +67,8 @@ def test_partial_attempt_runs_update_and_fails_closed(tmp_path, monkeypatch):
     assert report['status'] == 'failed'
     assert [report['stages'][s] for s in ('admission', 'fixture', 'update')] == ['pass'] * 3
     assert report['post_update_identity'] == 'pass'
-    assert all(report['stages'][s] == 'not-run' for s in STAGES if s not in ('admission', 'fixture', 'update'))
+    assert report['stages']['before_projection'] == 'pass'
+    assert all(report['stages'][s] == 'not-run' for s in STAGES if s not in ('admission', 'fixture', 'before_projection', 'update'))
     assert report['cleanup'] == 'pass'
     assert json.loads((args['evidence'] / 'report.json').read_text()) == report
     assert (args['evidence'] / 'update.json').exists()
@@ -96,6 +98,18 @@ def test_wrong_candidate_identity_fails_after_update(tmp_path, monkeypatch):
     assert report['post_update_identity'] == 'failed'
     assert report['failure'].startswith('post_update_identity:')
     assert report['cleanup'] == 'pass'
+
+
+def test_projection_failure_names_stage_and_prevents_update(tmp_path, monkeypatch):
+    args = setup_attempt(tmp_path, monkeypatch)
+    def fail(**kwargs):
+        raise FileNotFoundError('node')
+    monkeypatch.setattr(attempt, 'capture_projection', fail)
+    monkeypatch.setattr(attempt.hosted, 'run_hosted_update', lambda **kwargs: pytest.fail('must not update'))
+    report = attempt.collect(**args)
+    assert report['stages']['before_projection'] == 'failed'
+    assert report['failure'].startswith('before_projection:')
+    assert report['stages']['update'] == 'not-run'
 
 
 def test_changed_installed_manifest_fails_after_update(tmp_path, monkeypatch):

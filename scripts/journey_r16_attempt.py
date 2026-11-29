@@ -16,6 +16,37 @@ from .journey_r16_receipts import STAGES
 from .journey_r16_start import admit_candidate, installed_manifest_bytes
 from .journey_r16_staged import _write
 from .journey_ur_stack import observe
+from . import journey_live_workspace as workspace
+from .journey_r16_seed import export_provider_seed
+from .journey_r16_projection import project
+from .journey_r16_start import R15
+
+
+def capture_projection(*, data, fixture, app, identity, snapshot, position, evidence):
+    evidence.mkdir(parents=True, exist_ok=True)
+    tool = Path(__file__).resolve().parents[1] / 'tests/editing_conformance/app_open/project-snapshot.mts'
+    tsx = app / 'node_modules/.bin/tsx'
+    if not tool.is_file() or not (tool.parent / 'node-guard.cjs').is_file():
+        raise ValueError('row 4 projection tool is missing')
+    if not app.is_dir() or not tsx.is_file() or not (app / 'tsconfig.json').is_file():
+        raise ValueError('App checkout or npm ci dependencies missing')
+    node = subprocess.run(['node', '--version'], check=True, capture_output=True, text=True).stdout.strip()
+    if node != 'v20.19.4':
+        raise ValueError('projection requires Node 20.19.4')
+    sha = subprocess.run(['git', '-C', str(app), 'rev-parse', 'HEAD'], check=True, capture_output=True, text=True).stdout.strip()
+    if sha != identity['app']:
+        raise ValueError('projection App checkout identity mismatch')
+    discovery = journey.read_json(data / 'runtime/discovery.json')
+    client = workspace.LiveWorkspace(discovery['endpoint'], workspace.credential_token(Path(discovery['credential_file'])))
+    seed = evidence / 'seed.json'
+    captured = export_provider_seed(client, fixture['ids']['project'], fixture['ids']['timeline'], seed)
+    if captured['revision_id'] != fixture['revision']:
+        raise ValueError('projection seed revision differs from saved fixture')
+    _write(evidence / 'capture.json', captured)
+    result = project([str(tsx), str(tool)], snapshot=snapshot, seed=seed, agent_sha=identity['agent'],
+                     app_sha=identity['app'], edited_clip_id='video', edited_start_seconds=position,
+                     output=evidence / 'snapshot.json', app=app)
+    return {'capture': captured, 'snapshot': result}
 
 
 def media_files(path):
@@ -67,6 +98,12 @@ def collect(*, candidate, app, r15_app, agent, run_root, evidence):
                 _write(evidence / 'fixture.json', fixture)
                 report['stages'][stage] = 'pass'
                 _write(evidence / 'report.json', report)
+                stage = 'before_projection'
+                _write(evidence / 'pre-update-identity.json', observe(root, data))
+                capture_projection(data=data, fixture=fixture, app=r15_app, identity=R15,
+                                   snapshot='before-update', position=1, evidence=evidence / stage)
+                report['stages'][stage] = 'pass'
+                _write(evidence / 'report.json', report)
                 stage = 'update'
                 _, _, version = journey.installation(root, data)
                 build = json.loads((app / 'dist/build.json').read_text())
@@ -90,7 +127,7 @@ def collect(*, candidate, app, r15_app, agent, run_root, evidence):
                     raise ValueError('installed and healthy candidate identity does not match candidate')
                 _write(evidence / 'post_update_identity.json', observation)
                 report[stage] = 'pass'
-                report['failure'] = 'before_projection and remaining stages: not run'
+                report['failure'] = 'candidate_save and remaining stages: not run'
             finally:
                 try:
                     if (root / 'current').is_file():
