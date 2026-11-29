@@ -293,3 +293,58 @@ def test_review_rename_controls(tmp_path, builder, expected):
     assert not (tmp_path / 'escaped.txt').exists()
     if builder == 'rename_inside':
         assert (tmp_path / 'scratch/moved.txt').read_text() == 'managed'
+
+
+def final_run(tmp_path, builder):
+    adapter = ADAPTER.with_name('final_regressions.py')
+    receipt = tmp_path / 'receipt.json'
+    result = measure(snapshot(), {'fixture.measurement': f'{adapter}:{builder}'},
+        engine=Path(os.environ['ASTRID_H3_TESTKIT_ENGINE']), scratch=tmp_path / 'scratch', receipt=receipt)
+    return result, receipt
+
+
+@pytest.mark.parametrize('builder', ['post_cfg_zero', 'cfg_function_identity', 'sigma_shift_option',
+                                     'class_base_model', 'class_linear'])
+def test_empty_footprint_with_changed_step_output_is_refused(tmp_path, builder):
+    result, receipt = final_run(tmp_path, builder)
+    assert result['status'] == 'refused', result
+    assert 'output values changed with empty footprint' in result['findings']
+    assert result['observed']['output_matches_baseline'] is False
+    assert result['observed']['baseline_model_calls'] == 1
+    assert not receipt.exists()
+    if builder.startswith('class_'):
+        expected = ('comfy.model_base.MiniMaxH3.process_latent_out' if builder == 'class_base_model'
+                    else 'comfy.ops.disable_weight_init.Linear.forward')
+        assert f'global patch: {expected}' in result['findings']
+
+
+@pytest.mark.parametrize('builder', ['dirfd_open_outside', 'opener_outside'])
+def test_dir_fd_write_outside_scratch_is_refused(tmp_path, builder):
+    target = tmp_path / 'existing.txt'
+    target.write_text('preserve')
+    result, receipt = final_run(tmp_path, builder)
+    assert result['status'] == 'refused', result
+    assert f'write outside managed scratch: {target}' in result['findings']
+    assert target.read_text() == 'preserve'
+    assert not receipt.exists()
+
+
+def test_dir_fd_write_inside_scratch_is_allowed(tmp_path):
+    result, receipt = final_run(tmp_path, 'dirfd_open_inside')
+    assert result['status'] == 'verified compiles', result
+    assert (tmp_path / 'scratch/inside.txt').read_bytes() == b'ok'
+    assert receipt.exists()
+
+
+def test_provider_own_route_table_is_recorded(tmp_path):
+    result, _ = final_run(tmp_path, 'other_route_table_plain')
+    assert result['status'] == 'verified compiles', result
+    assert result['observed']['http_routes'] == ['GET /hidden']
+
+
+def test_sqlite_connect_outside_scratch_is_refused(tmp_path):
+    result, receipt = final_run(tmp_path, 'sqlite_outside')
+    assert result['status'] == 'refused', result
+    assert f'write outside managed scratch: {tmp_path / "cache.db"}' in result['findings']
+    assert not (tmp_path / 'cache.db').exists()
+    assert not receipt.exists()
