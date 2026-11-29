@@ -986,7 +986,7 @@ def test_native_params_saved_child_loader(tmp_path):
 
 
 @pytest.mark.parametrize('operation', ['doc.patch', 'occurrence.create', 'occurrence.delete', 'occurrence.duplicate',
-                                       'occurrence.fork', 'occurrence.place-shared', 'occurrence.add-media', 'shot.pool', 'placement.create', 'placement.unplace', 'placement.move', 'clip.move', 'clip.trim', 'clip.split', 'clip.set', 'clip.set-params',
+                                       'occurrence.fork', 'occurrence.place-shared', 'occurrence.add-media', 'occurrence.swap-media', 'shot.pool', 'placement.create', 'placement.unplace', 'placement.move', 'clip.move', 'clip.trim', 'clip.split', 'clip.set', 'clip.set-params',
                                        'clip.add', 'clip.add-media', 'clip.delete', 'track.create', 'track.set'])
 def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     import copy
@@ -1000,7 +1000,7 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     from astrid.sdk.timeline.native_parent_media_commands import capture_clip_add_media
     from tests.editing_conformance.app_open.fixture_recipe import build
 
-    placement_case = operation in ('placement.create', 'placement.unplace', 'occurrence.add-media', 'shot.pool')
+    placement_case = operation in ('placement.create', 'placement.unplace', 'occurrence.add-media', 'occurrence.swap-media', 'shot.pool')
     checkout = build(tmp_path, no_child_intent=operation == 'clip.delete' or placement_case,
                      placement_ready=placement_case)
     checkout.save(quiet=True)
@@ -1056,6 +1056,15 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         else:
             command = capture_placement_create(original, 'occurrence:occ-A', 'placed-image', pin, 1, 1,
                                                ownership='occurrence', verified_media=verified)
+        if operation == 'occurrence.swap-media':
+            from astrid.sdk.timeline.native_occurrence_media_commands import capture_occurrence_swap_media
+            original = execute(original, [command], verified_media=verified).bundle
+            replacement = {**pin, 'asset': 'replacement-image', 'variant_id': 'fixture-variant-2',
+                           'catalog_digest': 'sha256:' + 'c' * 64}
+            verified = [*verified, {'selection': replacement, 'media_type': 'image/png',
+                                    'size': (tmp_path / 'image.png').stat().st_size}]
+            command = capture_occurrence_swap_media(original, 'occurrence:occ-A/clip:placed-image',
+                                                    pin, replacement, verified_media=verified)
         if operation == 'placement.unplace':
             created = command
             original = execute(original, [created], verified_media=verified).bundle
@@ -1132,6 +1141,10 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
             assert ('placed-image' in ids) == (operation == 'placement.create')
         elif operation == 'occurrence.add-media':
             assert 'placed-image' in ids
+        elif operation == 'occurrence.swap-media':
+            assert 'placed-image' in ids
+        if operation == 'occurrence.swap-media':
+            assert next(c for c in json.loads(child_result.stdout)['config']['clips'] if c['id'] == 'placed-image')['asset'] == 'replacement-image'
         if operation == 'shot.pool':
             assert json.loads(child_result.stdout)['config']['app']['astrid']['pool']
     path = tmp_path / 'provider.json'
