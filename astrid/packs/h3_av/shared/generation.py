@@ -182,6 +182,18 @@ LIMITS = {
         },
     },
 }
+# These are compiler-owned operations, not provider patches. The footprint
+# describes managed ComfyUI patch surfaces only; H3 remains the sole mask writer.
+for _kind, _row in LIMITS.items():
+    _row["footprint"] = {
+        "writes": ([{"surface": "weights:*", "mode": "chain", "scope": "global"}]
+                   if _kind == "LoRA" else []),
+        "requirements": [], "refuses": [], "cost": 0,
+        "runtime_hooks": [], "self_clocking": False, "node_classes": [],
+    }
+del _kind, _row
+
+
 def authored_control_refusal(kind: str, rule_name: str, edits: Any) -> str | None:
     """Evaluate the table's authored-control rule at its declared boundary."""
     rule = LIMITS[kind]["control_rules"][rule_name]

@@ -1,0 +1,700 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "sockets": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "actions",
+          "conditioning",
+          "model",
+          "guider",
+          "sampler_wrap",
+          "loop",
+          "media"
+        ]
+      },
+      "uniqueItems": true
+    },
+    "nodes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "repository": {
+            "type": "string",
+            "minLength": 1
+          },
+          "commit": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$"
+          },
+          "classes": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "repository",
+          "commit",
+          "classes"
+        ]
+      },
+      "uniqueItems": true
+    },
+    "ports": {
+      "type": "object",
+      "additionalProperties": {
+        "enum": [
+          "GRAPH",
+          "IMAGE",
+          "AUDIO",
+          "LATENT",
+          "CURVE",
+          "DATA",
+          "CONDITIONING",
+          "CONDITIONING[]",
+          "MODEL",
+          "GUIDER",
+          "SAMPLER",
+          "SIGMAS",
+          "NOISE"
+        ]
+      }
+    },
+    "parameters_schema": {
+      "type": "object"
+    },
+    "clocks": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "clock": {
+            "enum": [
+              "clip_time",
+              "frame_range",
+              "mask_time",
+              "audio_time",
+              "denoising_progress",
+              "block_depth",
+              "reference_media_time",
+              "out_of_canvas_position"
+            ]
+          },
+          "kept_policy": {
+            "type": "string",
+            "minLength": 1
+          },
+          "unsampled_policy": {
+            "type": "string",
+            "minLength": 1
+          },
+          "space": {
+            "enum": [
+              "frames",
+              "latent"
+            ]
+          }
+        },
+        "required": [
+          "clock",
+          "kept_policy",
+          "unsampled_policy"
+        ]
+      }
+    },
+    "footprint": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "writes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "surface": {
+                "type": "string",
+                "pattern": "^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$"
+              },
+              "mode": {
+                "enum": [
+                  "exclusive",
+                  "additive",
+                  "chain",
+                  "single"
+                ]
+              },
+              "scope": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "surface",
+              "mode"
+            ]
+          },
+          "uniqueItems": true
+        },
+        "requirements": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "refuses": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "cost": {
+          "oneOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "number",
+                "minimum": 0
+              }
+            }
+          ]
+        },
+        "cost_limit": {
+          "oneOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "number",
+                "minimum": 0
+              }
+            }
+          ]
+        },
+        "runtime_hooks": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "self_clocking": {
+          "type": "boolean"
+        },
+        "node_classes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "module_patches": {
+          "const": false
+        },
+        "class_patches": {
+          "const": false
+        },
+        "outside_scratch": {
+          "const": false
+        },
+        "http_dependency": {
+          "const": false
+        },
+        "environment_reads": {
+          "const": false
+        },
+        "user_folder_reads": {
+          "const": false
+        },
+        "noise_mask": {
+          "const": false
+        }
+      },
+      "required": [
+        "writes",
+        "requirements",
+        "refuses"
+      ]
+    },
+    "dependencies": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9_-]*\\.[a-z][a-z0-9_-]*$"
+      },
+      "uniqueItems": true
+    },
+    "capabilities": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9_-]*\\.[a-z][a-z0-9_-]*$"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "family": {
+            "enum": [
+              "Output",
+              "Context",
+              "Process"
+            ]
+          },
+          "shared_fields": {
+            "type": "object"
+          },
+          "params": {
+            "type": "object"
+          },
+          "limits": {
+            "type": "object"
+          },
+          "conflicts": {
+            "type": "array"
+          },
+          "node_requirements": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "repository": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "commit": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{40}$"
+                },
+                "classes": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "uniqueItems": true
+                }
+              },
+              "required": [
+                "repository",
+                "commit",
+                "classes"
+              ]
+            },
+            "uniqueItems": true
+          },
+          "status": {
+            "enum": [
+              "compiles",
+              "unavailable",
+              "live-tested"
+            ]
+          },
+          "source_kind": {
+            "enum": [
+              "node_schema",
+              "model_card",
+              "astrid_rule"
+            ]
+          },
+          "source_ref": {
+            "type": "string",
+            "minLength": 1
+          },
+          "footprint": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "writes": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "surface": {
+                      "type": "string",
+                      "pattern": "^(wrapper:[^/]+/.+|object_patch:.+|patch_replace:.+|weights:.+|denoise_mask_fn|forward_hook:.+)$"
+                    },
+                    "mode": {
+                      "enum": [
+                        "exclusive",
+                        "additive",
+                        "chain",
+                        "single"
+                      ]
+                    },
+                    "scope": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  },
+                  "required": [
+                    "surface",
+                    "mode"
+                  ]
+                },
+                "uniqueItems": true
+              },
+              "requirements": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "uniqueItems": true
+              },
+              "refuses": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "uniqueItems": true
+              },
+              "cost": {
+                "oneOf": [
+                  {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "number",
+                      "minimum": 0
+                    }
+                  }
+                ]
+              },
+              "cost_limit": {
+                "oneOf": [
+                  {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "number",
+                      "minimum": 0
+                    }
+                  }
+                ]
+              },
+              "runtime_hooks": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "uniqueItems": true
+              },
+              "self_clocking": {
+                "type": "boolean"
+              },
+              "node_classes": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "uniqueItems": true
+              },
+              "module_patches": {
+                "const": false
+              },
+              "class_patches": {
+                "const": false
+              },
+              "outside_scratch": {
+                "const": false
+              },
+              "http_dependency": {
+                "const": false
+              },
+              "environment_reads": {
+                "const": false
+              },
+              "user_folder_reads": {
+                "const": false
+              },
+              "noise_mask": {
+                "const": false
+              }
+            },
+            "required": [
+              "writes",
+              "requirements",
+              "refuses"
+            ]
+          }
+        },
+        "required": [
+          "family",
+          "shared_fields",
+          "params",
+          "limits",
+          "conflicts",
+          "node_requirements",
+          "status",
+          "source_kind",
+          "source_ref",
+          "footprint"
+        ]
+      }
+    },
+    "actions": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9_-]*\\.[a-z][a-z0-9_-]*$"
+      },
+      "uniqueItems": true
+    },
+    "admit": {
+      "type": "string",
+      "minLength": 1
+    },
+    "intent": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "line": {
+          "type": "string",
+          "minLength": 1
+        },
+        "choose_when": {
+          "type": "string",
+          "minLength": 1
+        },
+        "gives_up": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "line",
+        "choose_when",
+        "gives_up"
+      ]
+    },
+    "templates": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true
+    },
+    "skill_section": {
+      "type": "string",
+      "minLength": 1
+    },
+    "data_points": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "asset": {
+            "type": "string",
+            "minLength": 1
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "license": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "asset",
+          "sha256",
+          "license"
+        ]
+      },
+      "uniqueItems": true
+    },
+    "loop": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "length",
+        "time_map",
+        "arrangement"
+      ],
+      "properties": {
+        "length": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "time_map": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "arrangement": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "media": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "wire_type",
+        "at",
+        "time_map",
+        "exactness"
+      ],
+      "properties": {
+        "wire_type": {
+          "enum": [
+            "IMAGE",
+            "AUDIO",
+            "LATENT"
+          ]
+        },
+        "at": {
+          "enum": [
+            "init",
+            "after_decode"
+          ]
+        },
+        "time_map": {
+          "enum": [
+            "emits",
+            "inverts",
+            "preserves"
+          ]
+        },
+        "exactness": {
+          "enum": [
+            "exact",
+            "soft"
+          ]
+        }
+      }
+    },
+    "models": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "repository",
+          "revision",
+          "path",
+          "sha256"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "repository": {
+            "type": "string",
+            "minLength": 1
+          },
+          "path": {
+            "type": "string",
+            "minLength": 1
+          },
+          "revision": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$"
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      },
+      "uniqueItems": true
+    }
+  },
+  "required": [
+    "sockets",
+    "nodes",
+    "ports",
+    "parameters_schema",
+    "clocks",
+    "footprint",
+    "dependencies",
+    "capabilities",
+    "actions",
+    "intent",
+    "templates",
+    "skill_section"
+  ],
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "H3 provider contribution fields v1",
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "sockets": {
+            "contains": {
+              "const": "loop"
+            }
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "loop"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "sockets": {
+            "contains": {
+              "const": "media"
+            }
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "media"
+        ]
+      }
+    }
+  ]
+}
