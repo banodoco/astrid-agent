@@ -296,3 +296,43 @@ def test_native_shot_pool_pure_output(tmp_path):
     path = tmp_path / 'pure-command-output.json'
     path.write_text(json.dumps(output, sort_keys=True))
     assert document_from_bundle(bundle_from_document(json.loads(path.read_text()))) == output
+
+
+@pytest.mark.parametrize('operation', ['timeline.init', 'occurrence.fork', 'occurrence.place-shared', 'producer.guard', 'text-binding.set'])
+def test_native_additional_pure_writers(operation, tmp_path):
+    from astrid.sdk.timeline.commands import execute
+    from astrid.sdk.timeline.commit import bundle_from_document, document_from_bundle
+
+    if operation == 'timeline.init':
+        from tests.editing_conformance.test_pristine_initialize import CURRENT, batch, empty_document
+        original = bundle_from_document(empty_document())
+        plan = execute(original, batch(original))
+        assert plan.records == CURRENT['records']
+    elif operation in ('occurrence.fork', 'occurrence.place-shared'):
+        from tests.editing_conformance.test_recipe_occurrence_fork import fork, fork_document
+        original = bundle_from_document(fork_document())
+        if operation == 'occurrence.fork':
+            command = fork(original)
+        else:
+            from tests.editing_conformance.test_occurrence_shared_d20 import shared
+            command = shared(original)
+        plan = execute(original, [command])
+        assert plan.records[0]['created']
+    elif operation == 'producer.guard':
+        from astrid.sdk.timeline import build_producer_batch
+        from tests.editing_conformance.test_producer_guard import source_bundle
+        from tests.editing_conformance.test_settled_proposal_contract import golden, settled_proposal
+        original = source_bundle()
+        plan = execute(original, build_producer_batch(settled_proposal())['commands'])
+        assert plan.records[0]['dependencies'] == [golden()['dependency']]
+        assert plan.records[0]['writes'] == []
+    else:
+        from tests.editing_conformance.test_recipe_text_binding_native import _attach_authenticated_source, apply, bundle, payload
+        original = bundle(shared=False)
+        payload(original)['text_bindings'] = []
+        plan = apply(_attach_authenticated_source(original))
+        assert plan.commands[0]['op'] == operation
+        assert plan.records[0]['writes']
+    path = tmp_path / 'pure-bundle.json'
+    path.write_text(json.dumps(plan.bundle, sort_keys=True))
+    assert json.loads(path.read_text()) == plan.bundle
