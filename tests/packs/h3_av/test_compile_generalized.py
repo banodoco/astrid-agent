@@ -402,5 +402,7 @@ def test_compile_job_first_frame_branch_emits_bound_graph(tmp_path):
     assert "last_frame" not in values
     row = describe_capabilities()["reference"]["encoders"]["FirstFrame"]
     assert row["node"] == target["class_type"]
-    assert row["source_kind"] == "captured_workflow"
+    assert row["source_kind"] in {"node_schema", "model_card", "astrid_rule"}
+    assert row["source_ref"] == "Plan 66 CC-15"
+    assert "schema marked unresolved" in row["node_provenance"]
     assert "unverified" in row["verification"]
