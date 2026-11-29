@@ -60,6 +60,19 @@ def test_exact_installed_pair_passes_real_origin_and_child_checks(installed_pair
     assert all(Path(origin).is_relative_to(site) for origin in origins.values())
     closure = source_checkout_closure(site)
     assert {"runtime_protocol", "astrid_runtime"} <= {row["component"] for row in closure["components"]}
+    # Measure through both independent implementations in the selected child.
+    parity = subprocess.run(
+        [python, "-I", "-B", "-c",
+         "import sys; from pathlib import Path; "
+         "from astrid.core.source_identity import source_checkout_closure as agent; "
+         "a = agent(Path(sys.argv[1])); "
+         "assert not {'runtime_protocol', 'astrid_runtime'} & sys.modules.keys(); "
+         "from runtime_protocol.verified_host_launch import source_checkout_closure as runtime; "
+         "assert a == runtime(Path(sys.argv[1])); print(a['digest'])", str(site)],
+        cwd=neutral, env=env, text=True, capture_output=True, timeout=30,
+    )
+    assert parity.returncode == 0, parity.stderr
+    assert parity.stdout.strip() == closure["digest"]
     child = _host_import(installed_pair, closure["digest"])
     assert child.returncode == 0, child.stderr
     assert "astrid-generic-host" in child.stdout
@@ -70,6 +83,57 @@ def test_exact_installed_pair_passes_real_origin_and_child_checks(installed_pair
     )
     assert actual.returncode == 0, actual.stderr
     assert Path(actual.stdout.strip()) == site / "runtime_protocol/platform.py"
+
+
+def test_installed_startup_guard_measures_before_runtime_import(installed_pair):
+    site, python, neutral, env = installed_pair
+    digest = source_checkout_closure(site)["digest"]
+    # Exercise the startup gate itself, without importing execution/__init__.
+    # The existing real -m tests separately check the actual entrypoint.
+    code = """
+import sys
+from astrid.core.source_identity import verify_installed_host_startup
+sys.orig_argv = [sys.executable, "-I", "-B", "-m", "astrid.core.execution.generic_host"]
+sys.argv = ["-m", "--source-checkout", sys.argv[1], "--source-closure-digest", sys.argv[2]]
+assert not {"runtime_protocol", "astrid_runtime"} & sys.modules.keys()
+verify_installed_host_startup()
+assert not {"runtime_protocol", "astrid_runtime"} & sys.modules.keys()
+"""
+    child = subprocess.run(
+        [python, "-I", "-B", "-c", code, str(site), digest],
+        cwd=neutral, env=env, text=True, capture_output=True, timeout=30,
+    )
+    assert child.returncode == 0, child.stderr
+
+
+@pytest.mark.parametrize("mutation", ["missing", "changed", "symlink"])
+def test_host_refuses_definition_mutation_before_runtime_import(installed_pair, mutation):
+    site, _, neutral, _ = installed_pair
+    marker = neutral / "runtime-imported"
+    # Measure the marker-bearing initializers before mutation, so the
+    # definition is the sole change between measurement and startup.
+    for package in ("runtime_protocol", "astrid_runtime"):
+        with (site / package / "__init__.py").open("a") as stream:
+            stream.write(f"\nfrom pathlib import Path\nPath({str(marker)!r}).touch()\n")
+    digest = source_checkout_closure(site)["digest"]
+    definition = site / "astrid/core/execution/host-source-closure-v1.json"
+    if mutation == "missing":
+        definition.unlink()
+    elif mutation == "changed":
+        definition.write_bytes(definition.read_bytes() + b" ")
+    else:
+        target = neutral / "foreign-definition.json"
+        definition.rename(target)
+        definition.symlink_to(target)
+    child = _host_import(installed_pair, digest)
+    assert child.returncode != 0
+    expected = {
+        "missing": "source closure definition is unavailable or invalid",
+        "changed": "source closure mismatch",
+        "symlink": "symlink",
+    }
+    assert expected[mutation] in child.stderr
+    assert not marker.exists()
 
 
 @pytest.mark.parametrize("package", ["runtime_protocol", "astrid_runtime"])
