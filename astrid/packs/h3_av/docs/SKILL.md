@@ -28,7 +28,10 @@ start with [Recast and re-voice](recast-scene/SKILL.md).
 Use the source as a ladder: place footage when a gesture or cut must stay; use
 it as a reference when its look, motion or sound should influence a new shot.
 The same asset can do both. A reference does not promise likeness or performance,
-so inspect the take against your intention.
+so inspect the take against your intention. A precise bridge that keeps two
+placed clips at its endpoints, or a later insert, is not supported in one H3
+job. You can generate a separate transition influenced by references and edit
+it between the clips, but references do not preserve either endpoint.
 
 ## Time, regions and kinds
 
@@ -54,9 +57,10 @@ guides are not available yet; use references for whole-shot influence.
 
 White in a mask permits video change; black protects. A still mask holds its
 shape, while a video mask can follow movement. Build and inspect masks with
-`astrid media mask`. Different edit references, times or seeds may require
-separate passes; heed the plan's refusal. Fixed replacement audio must match
-its edit span in length. A generated audio edit instead creates new sound.
+`astrid media mask`. Edits with different reference sets or seeds cannot share
+a pass; use separate sequential passes. Heed other refusals in the plan. Fixed
+replacement audio must match its edit span in length. A generated audio edit
+instead creates new sound.
 See [reference](reference.md) for limits and operational details.
 
 ## Choose a recipe
