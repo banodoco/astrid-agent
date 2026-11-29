@@ -53,6 +53,14 @@ def network_and_preflight(monkeypatch):
     monkeypatch.setenv('NODE_OPTIONS', (os.environ.get('NODE_OPTIONS', '') + ' --require=' + str(guard / 'node-guard.cjs')).strip())
 
 
+def fixture_stored(media, source):
+    from astrid.sdk.media_transcript import transcript_document_id
+    stored = _stored(media, source, [(0, 0.5, 'fixture')])
+    stored['document_id'] = transcript_document_id('p', media, source)
+    stored['project_id'] = 'p'
+    return stored
+
+
 def open_bundle(path):
     env = dict(os.environ, TSX_TSCONFIG_PATH=str(APP / 'tsconfig.json'))
     return subprocess.run([str(APP / 'node_modules/.bin/tsx'), str(BRIDGE), str(path)],
@@ -109,7 +117,7 @@ def test_recipe_saved_provider_has_three_media(tmp_path, monkeypatch):
     checkout.save(quiet=True)
     source = words.default_source_order()[0]
     media = checkout.bundle['parent']['registry']['assets']['audio']['media_id']
-    stored = {media: {source: _stored(media, source, [(0, 0.5, 'fixture')])}}
+    stored = {media: {source: fixture_stored(media, source)}}
     monkeypatch.setattr(Checkout, 'open', classmethod(lambda cls, project, ref, client: checkout))
     monkeypatch.setattr(cli_working, 'working_copy', lambda parsed, create: (checkout, True))
     monkeypatch.setattr(words, 'load_timeline_transcripts', lambda *args, **kwargs: stored)
@@ -686,7 +694,7 @@ def test_refresh_default_saved_three_media_app_loader(tmp_path, monkeypatch):
     monkeypatch.setattr(Checkout, 'open', classmethod(lambda cls, project, ref, client: checkout))
     monkeypatch.setattr(cli_working, 'working_copy', lambda parsed, create: (checkout, True))
     monkeypatch.setattr(words, 'load_timeline_transcripts', lambda *args, **kwargs: {
-        media: {source: _stored(media, source, [(0, 0.5, 'fixture')])}})
+        media: {source: fixture_stored(media, source)}})
     args = Namespace(client=object(), project='p', ref='cut', shot=None, run_missing=False,
                      placement=None, dry_run=False, draft=None, use_source=None, use_document=None)
     assert cli_working._cmd_transcripts_refresh(args) == 0
@@ -1010,7 +1018,7 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     monkeypatch.setattr(Checkout, 'open', classmethod(lambda cls, project, ref, client: checkout))
     monkeypatch.setattr(cli_working, 'working_copy', lambda parsed, create: (checkout, True))
     monkeypatch.setattr(words, 'load_timeline_transcripts', lambda *args, **kwargs: {
-        media: {source: _stored(media, source, [(0, 0.5, 'fixture')])}})
+        media: {source: fixture_stored(media, source)}})
     args = Namespace(client=object(), project='p', ref='cut', shot=None, run_missing=False,
                      placement=None, dry_run=False, draft=None, use_source=source, use_document=None)
     assert cli_working._cmd_transcripts_refresh(args) == 0
