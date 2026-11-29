@@ -521,3 +521,48 @@ def test_installed_template_occurrence_dry_run_and_replay(tmp_path, monkeypatch,
     assert replay['status'] == 'ready' and len(observed) == 2
     assert observed[0] == observed[1]
     assert json.loads(written.read_text()) == request
+
+
+def test_skill_recipe_links_resolve_to_installed_templates():
+    """The guide names real recipes and carries no embedded request examples."""
+    import re
+    from astrid.core.generation.templates import find
+
+    text = SKILL.read_text()
+    links = re.findall(r'\[([^]]+)\]\(recipes/([^/)]+)\.json\)', text)
+    assert links
+    for label, name in links:
+        assert label == name
+        assert (SKILL.parent / 'recipes' / f'{name}.json').is_file()
+        assert find(f'h3:{name}')['template']['name'] == name
+    assert not re.search(r'```(?:json|ya?ml)\s*\n', text, re.I)
+
+
+def test_skill_kind_table_matches_describe_and_schema():
+    """Available kinds and documented request fields track the public contract."""
+    import re
+    from astrid.core.generation.entries import describe_entry
+
+    text = SKILL.read_text()
+    rows = re.findall(r'^\| (\w+) \| (.+?) \| .+? \|$', text, re.M)
+    kinds = {name.lower(): fields for name, fields in rows}
+    capabilities = describe_entry('h3')['capabilities']
+    available = {name for name, facts in capabilities.items() if facts.get('status') != 'unavailable'}
+    # Adapter is a settings choice rather than a separate capability row.
+    assert available <= kinds.keys()
+    schema = json.loads((SKILL.parent.parent / 'schemas/request.v2.json').read_text())
+    definitions = schema['$defs']
+    properties = {'place': definitions['media']['properties'],
+                  'reference': definitions['media']['properties'],
+                  'edit': definitions['edit']['properties'],
+                  'settings': schema['properties'],
+                  'adapter': definitions['settings']['properties'],
+                  'prompt': schema['properties']}
+    for kind, fields in kinds.items():
+        if kind not in properties:
+            continue
+        for field in re.findall(r'`([^`]+)`', fields):
+            if field.startswith('role: '):
+                assert field.split(': ', 1)[1] in definitions['media']['properties']['role']['enum']
+            else:
+                assert field.split('.')[-1] in properties[kind], (kind, field)
