@@ -1,0 +1,520 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import jsonschema
+import pytest
+
+from astrid.packs.h3_av.shared.generation import LIMITS
+from astrid.packs.h3_av.shared.request import H3RequestError, normalize_request
+
+SCHEMA = json.loads((Path(__file__).resolve().parents[3] / "astrid/packs/h3_av/schemas/request.v2.json").read_text())
+
+
+def _request():
+    return {"version": 2, "prompt": "A scene.", "duration": 5,
+            "media": [{"asset": "image.png", "role": "reference", "modality": "image"}],
+            "settings": {}}
+
+
+def test_control_is_structural_but_unavailable():
+    request = _request()
+    request["media"][0]["role"] = "control"
+    jsonschema.validate(request, SCHEMA)
+    assert LIMITS["control"]["status"] == "unavailable"
+    with pytest.raises(H3RequestError, match=r"media\[0\]\.role control is unavailable"):
+        normalize_request(request)
+
+
+def test_adapter_phase_is_structural_but_unavailable():
+    request = _request()
+    request["settings"]["adapter"] = {"id": LIMITS["LoRA"]["adapters"][0], "phase": "late"}
+    jsonschema.validate(request, SCHEMA)
+    assert LIMITS["LoRA"]["shared_fields"]["phase"]["status"] == "unavailable"
+    with pytest.raises(H3RequestError, match=r"settings\.adapter\.phase is unavailable"):
+        normalize_request(request)
+
+
+def test_unknown_adapter_is_structural_but_rejected_by_table():
+    request = _request()
+    request["settings"]["adapter"] = {"id": "unknown"}
+    jsonschema.validate(request, SCHEMA)
+    assert "unknown" not in LIMITS["LoRA"]["adapters"]
+    with pytest.raises(H3RequestError, match=r"settings\.adapter\.id"):
+        normalize_request(request)
+
+
+def test_description_projects_table_with_worker_pins():
+    from astrid.packs.h3_av.shared.engine_facts import facts
+    from astrid.packs.h3_av.shared.generation import describe_capabilities
+
+    description = describe_capabilities()
+    pins = facts().custom_node_sources()
+    assert description.keys() == LIMITS.keys()
+    for kind, row in LIMITS.items():
+        projected = description[kind]
+        for key in row.keys() - {"node_requirements"}:
+            assert projected[key] == row[key]
+        for expected, actual in zip(row["node_requirements"], projected["node_requirements"], strict=True):
+            pin = pins[expected["source"]]
+            assert actual == {**expected, "repository": pin.repository, "commit": pin.revision}
+    json.dumps(description)
+
+
+def test_adapter_continuation_conflict_names_both_features_and_fix():
+    request = _request()
+    request["settings"]["adapter"] = {"id": "character_swap_v1"}
+    request["continuation"] = True
+    request["media"].append({"asset": "reference.mp4", "role": "reference", "modality": "video"})
+    conflict = LIMITS["LoRA"]["conflicts"][0]
+    with pytest.raises(H3RequestError) as exc:
+        normalize_request(request)
+    for feature in conflict["features"]:
+        assert feature in str(exc.value)
+    assert conflict["fix"] in str(exc.value)
+
+
+def test_continuation_prefix_edit_is_refused_with_two_job_fix():
+    request = _request()
+    request.update(duration=5, continuation=True)
+    request["media"] = [{"asset": "clip.mp4", "role": "timeline", "modality": "video",
+                         "at": {"frame": 0}, "range": [0, 3],
+                         "edit": [{"stream": "video", "during": [1, 2],
+                                   "mask": {"rectangle": [0, 0, 20, 20]}}]}]
+    conflict = LIMITS["place"]["conflicts"][0]
+    with pytest.raises(H3RequestError) as exc:
+        normalize_request(request)
+    assert "continuation=true" in str(exc.value)
+    assert "media[0].edit[0]" in str(exc.value)
+    assert conflict["fix"] in str(exc.value)
+
+
+def test_prefix_check_uses_half_open_intervals_and_requires_continuation():
+    from astrid.packs.h3_av.shared.request_v2 import continuation_prefix_conflict
+
+    media = [{"role": "timeline", "modality": "video", "resolved_at": {"value": 0},
+              "resolved_range": [0, 72], "edit": [{"stream": "video", "action": "generate",
+                  "resolved": {"range": [72, 96]}}]}]
+    assert continuation_prefix_conflict(media, True) is None
+    media[0]["edit"][0]["resolved"]["range"] = [71, 96]
+    assert continuation_prefix_conflict(media, True) is not None
+    assert continuation_prefix_conflict(media, False) is None
+
+
+def test_unmeasured_prefix_is_checked_when_its_range_is_resolved():
+    from astrid.packs.h3_av.shared.request_v2 import continuation_prefix_conflict
+
+    media = [{"role": "timeline", "modality": "video", "resolved_at": {"value": 0},
+              "edit": [{"stream": "video", "action": "generate", "resolved": {"range": [1, 2]}}]}]
+    assert continuation_prefix_conflict(media, True) is None
+    media[0]["resolved_range"] = [0, 48]
+    assert "media[0].edit[0]" in continuation_prefix_conflict(media, True)
+
+
+def test_adapter_model_conflict_names_both_features_and_fix():
+    request = _request()
+    request["settings"] = {"model": "other-model", "turbo": {"enabled": False}, "adapter": {"id": "character_swap_v1"}}
+    conflict = LIMITS["LoRA"]["conflicts"][1]
+    with pytest.raises(H3RequestError) as exc:
+        normalize_request(request)
+    for feature in conflict["features"]:
+        assert feature in str(exc.value)
+    assert conflict["fix"] in str(exc.value)
+
+
+@pytest.mark.parametrize("with_video", [False, True])
+def test_builtin_description_matches_generated_graph_requirements(with_video):
+    from astrid.packs.h3_av.shared.generation import build_generation_workflow, describe_capabilities, generation_inputs_from_bindings
+
+    inputs = generation_inputs_from_bindings(
+        references=["reference.png"], prompt="A scene", frames=24,
+        model="minimax_h3_ref2va_pruned_int8_convrot.safetensors", steps=8, seed=1,
+        video_references=[{"binding": "video", "audio": False}] if with_video else [],
+    )
+    graph = build_generation_workflow(inputs)
+    actual = {row["slug"]: row for row in graph.requirements.custom_node_refs}
+    expected = {}
+    active = {"generated_builder"} | ({"video_reference"} if with_video else set())
+    for kind in describe_capabilities().values():
+        for requirement in kind["node_requirements"]:
+            if requirement["when"] in active:
+                entry = expected.setdefault(requirement["source"], {"classes": set(),
+                    "url": requirement["repository"], "commit": requirement["commit"]})
+                entry["classes"].update(requirement["classes"])
+    assert set(actual) == set(expected)
+    for name, row in expected.items():
+        assert set(actual[name]["classes"]) == row["classes"]
+        assert actual[name]["url"] == row["url"]
+        assert actual[name]["commit"] == row["commit"]
+
+
+@pytest.mark.parametrize("workflow", ["native_h3_continuation", "native_h3_continuation_refs"])
+def test_builtin_description_matches_continuation_requirements(workflow):
+    import ast
+    from astrid.packs.h3_av.shared.generation import describe_capabilities
+
+    path = Path(__file__).resolve().parents[3] / "astrid/packs/h3_av/workflows" / workflow / "workflow.py"
+    tree = ast.parse(path.read_text())
+    keyword = next(node for node in ast.walk(tree)
+                   if isinstance(node, ast.keyword) and node.arg == "custom_node_packs")
+    actual = ast.literal_eval(keyword.value)
+    expected = {row["source"]: row for row in describe_capabilities()["place"]["node_requirements"]
+                if row["when"] == "continuation"}
+    assert set(actual) == set(expected)
+    for name, row in expected.items():
+        assert set(actual[name]["classes_used"]) == set(row["classes"])
+        assert actual[name]["url"] == row["repository"]
+        assert actual[name]["commit"] == row["commit"]
+
+
+@pytest.mark.parametrize("audio_mask", [False, True])
+def test_builtin_description_matches_masked_graph_requirements(audio_mask):
+    from dataclasses import replace
+    from astrid.packs.h3_av.shared.generation import build_generation_workflow, describe_capabilities, generation_inputs_from_bindings
+
+    inputs = generation_inputs_from_bindings(
+        references=[], prompt="A scene", frames=25,
+        model="minimax_h3_ref2va_pruned_int8_convrot.safetensors", steps=8, seed=1,
+        masked_edit={"source_binding": "source", "mask_binding": "mask", "mask_channel": "red",
+                     "mask_kind": "video", "frame_load_cap": 24, "start_time": 0, "strength": 1},
+    )
+    if audio_mask:
+        inputs = replace(inputs, placed=({**inputs.placed[0], "audio_mask_binding": "audio_mask"},))
+    actual = {row["slug"]: row for row in build_generation_workflow(inputs).requirements.custom_node_refs}
+    active = {"generated_builder", "masked_edit"} | ({"masked_edit_audio_mask"} if audio_mask else set())
+    expected = {}
+    for kind in describe_capabilities().values():
+        for row in kind["node_requirements"]:
+            if row["when"] in active:
+                expected.setdefault(row["source"], set()).update(row["classes"])
+    assert set(actual) == set(expected)
+    for name, classes in expected.items():
+        assert set(actual[name]["classes"]) == classes
+
+
+def test_canvas_limit_and_one_step_past():
+    row = LIMITS["settings"]["limits"]["canvas_dimension"]
+    limits = row["value"]
+    for dimension in (limits["min"], limits["max"]):
+        request = _request()
+        request["output"] = {"size": [dimension, dimension]}
+        assert normalize_request(request).value["canvas"]["width"] == dimension, row["source_ref"]
+    for dimension in (limits["min"] - limits["multiple"], limits["max"] + limits["multiple"]):
+        request = _request()
+        request["output"] = {"size": [dimension, dimension]}
+        with pytest.raises(H3RequestError, match="output.size") as exc:
+            normalize_request(request)
+        assert str(exc.value), row["source_ref"]
+
+
+def test_job_length_grid_limit_and_next_frame():
+    from fractions import Fraction
+    from astrid.packs.h3_av.shared.generation import generation_timing
+
+    row = LIMITS["settings"]["limits"]["job_length_frames"]
+    grid = row["value"]
+    highest = grid["min"] + ((grid["max"] - grid["min"]) // grid["stride"]) * grid["stride"]
+    for frames in (grid["min"], highest):
+        assert generation_timing(Fraction(frames, 24))["raw_frames"] == frames, row["source_ref"]
+    for frames in (grid["min"] - 1, highest + 1):
+        with pytest.raises(ValueError) as exc:
+            generation_timing(Fraction(frames, 24))
+        assert str(exc.value), row["source_ref"]
+
+
+@pytest.mark.parametrize("modality", ["image", "video", "audio"])
+def test_reference_slot_limit_and_one_past(modality):
+    from astrid.packs.h3_av.shared.generation import build_generation_workflow, generation_inputs_from_bindings
+
+    row = LIMITS["reference"]["limits"]["builder_slots"]
+    limit = row["value"][modality]
+
+    def build(count):
+        kwargs = {"references": [], "video_references": [], "audio_references": []}
+        key = {"image": "references", "video": "video_references", "audio": "audio_references"}[modality]
+        kwargs[key] = ([f"image-{n}" for n in range(count)] if modality == "image"
+                       else [{"binding": f"{modality}-{n}"} for n in range(count)])
+        return build_generation_workflow(generation_inputs_from_bindings(
+            **kwargs, prompt="A scene", frames=24,
+            model="minimax_h3_ref2va_pruned_int8_convrot.safetensors", steps=8, seed=1))
+
+    assert build(limit) is not None, row["source_ref"]
+    with pytest.raises(ValueError) as exc:
+        build(limit + 1)
+    assert str(exc.value), row["source_ref"]
+
+
+@pytest.mark.parametrize("stream", ["audio", "video"])
+def test_grant_strength_limit_and_one_past(stream):
+    row = LIMITS["edit"]["limits"][f"{stream}_grant_strength"]
+    low, high = row["value"]
+    def request_with(strength):
+        request = _request()
+        request["media"] = [{"asset": "source.mp4", "role": "timeline", "modality": "video",
+                             "at": {"frame": 0}, "range": [0, 5],
+                             "edit": [{"stream": stream, "during": [0, 1], "strength": strength}]}]
+        return request
+    for strength in (low, high):
+        assert normalize_request(request_with(strength)).value["media"][0]["edit"][0]["strength"] == strength, row["source_ref"]
+    for strength in (low - 0.1, high + 0.1):
+        with pytest.raises(H3RequestError) as exc:
+            normalize_request(request_with(strength))
+        assert str(exc.value), row["source_ref"]
+
+
+@pytest.mark.parametrize("index,timeline", [
+    (2, [{"asset": "audio.wav", "role": "timeline", "modality": "audio", "at": {"frame": 0}}]),
+    (3, [{"asset": "image.png", "role": "timeline", "modality": "image", "at": {"frame": 0}}]),
+    (4, [{"asset": f"source-{n}.mp4", "role": "timeline", "modality": "video", "at": {"frame": 0}, "range": [0, 2]} for n in range(2)]),
+])
+def test_adapter_timeline_conflicts_name_features_and_fix(index, timeline):
+    request = _request()
+    request["settings"] = {"adapter": {"id": "character_swap_v1"}}
+    request["media"] += [{"asset": "reference.mp4", "role": "reference", "modality": "video"}, *timeline]
+    conflict = LIMITS["LoRA"]["conflicts"][index]
+    with pytest.raises(H3RequestError) as exc:
+        normalize_request(request)
+    for feature in conflict["features"]:
+        assert feature in str(exc.value)
+    assert conflict["fix"] in str(exc.value)
+
+
+
+@pytest.mark.parametrize("kind,rule,accepted,refused", [
+    ("LoRA", "legacy_adapter", {"strength": 1}, {"seed": 1}),
+    ("LoRA", "sealed_adapter", {"strength": 1, "seed_authored": False}, {"strength": 1, "seed_authored": True}),
+    ("place", "legacy_continuation", {}, {"strength": 1}),
+    ("place", "sealed_continuation", {"strength_authored": False}, {"strength_authored": True}),
+])
+def test_authored_control_rule_reports_its_original_boundary(kind, rule, accepted, refused):
+    from astrid.packs.h3_av.shared.generation import authored_control_refusal, describe_capabilities
+
+    row = describe_capabilities()[kind]["control_rules"][rule]
+    assert row["boundary"]
+    assert authored_control_refusal(kind, rule, [accepted]) is None
+    assert authored_control_refusal(kind, rule, [refused]) == row["message"]
+
+
+def test_adapter_minimum_reference_counts():
+    row = LIMITS["LoRA"]["limits"]["character_swap_references"]
+    request = _request()
+    request["settings"] = {"adapter": {"id": "character_swap_v1"}}
+    request["media"] += [{"asset": "ref.mp4", "role": "reference", "modality": "video"}]
+    assert normalize_request(request), row["source_ref"]
+    for missing in ("image", "video"):
+        reduced = {**request, "media": [item for item in request["media"] if item["modality"] != missing]}
+        with pytest.raises(H3RequestError) as exc:
+            normalize_request(reduced)
+        assert str(exc.value), row["source_ref"]
+
+
+def test_continuation_reference_limits_and_one_past():
+    from astrid.packs.h3_av.shared.prepare import PreparationError, _admit_conditioning
+
+    row = LIMITS["place"]["limits"]["continuation_references"]
+    for modality in ("image", "video", "audio"):
+        limit = row["value"][modality]
+        def request_with(count):
+            request = _request()
+            request["continuation"] = True
+            request["media"] = [{"asset": f"ref-{n}", "role": "reference", "modality": modality} for n in range(count)]
+            return normalize_request(request)
+        assert len(_admit_conditioning(request_with(limit), [])) == limit, row["source_ref"]
+        with pytest.raises(PreparationError, match="continuation references") as exc:
+            _admit_conditioning(request_with(limit + 1), [])
+        assert str(exc.value), row["source_ref"]
+
+
+def test_conditioning_file_limit_and_one_past():
+    from astrid.packs.h3_av.shared.prepare import PreparationError, _admit_conditioning
+
+    row = LIMITS["reference"]["limits"]["conditioning_files"]
+    request = _request()
+    request["media"] = [{"asset": f"image-{n}", "role": "reference", "modality": "image"} for n in range(9)]
+    request["media"] += [{"asset": f"audio-{n}", "role": "reference", "modality": "audio"} for n in range(3)]
+    warnings = []
+    assert len(_admit_conditioning(normalize_request(request), [], warnings)) == row["value"], row["source_ref"]
+    assert any(warning["limit"] == "conditioning_files" for warning in warnings), row["source_ref"]
+    request["media"].append({"asset": "video", "role": "reference", "modality": "video"})
+    with pytest.raises(PreparationError, match="conditioning files") as exc:
+        _admit_conditioning(normalize_request(request), [])
+    assert str(exc.value), row["source_ref"]
+
+
+def test_conditioning_duration_limits_and_one_sample_past(monkeypatch):
+    from astrid.packs.h3_av.shared import prepare
+
+    monkeypatch.setattr(prepare, "_probe_conditioning", lambda path: {"streams": [
+        {"codec_type": "audio", "duration": "20", "sample_rate": "48000", "channels": 1}]})
+    def admit(spans):
+        request = _request()
+        request["media"] = [{"asset": f"audio-{n}", "role": "reference", "modality": "audio",
+                             "range": [0, span]} for n, span in enumerate(spans)]
+        assets = [{"asset": f"audio-{n}", "status": "resolved", "path": f"/fixture/{n}"}
+                  for n in range(len(spans))]
+        return prepare._admit_conditioning(normalize_request(request), assets)
+
+    from fractions import Fraction
+    clip = LIMITS["reference"]["limits"]["clip_seconds"]
+    for seconds in clip["value"]:
+        assert admit([seconds]), clip["source_ref"]
+    for seconds in (Fraction(clip["value"][0]) - Fraction(1, 48000), Fraction(clip["value"][1]) + Fraction(1, 48000)):
+        with pytest.raises(prepare.PreparationError, match="conditioning clip") as exc:
+            admit([seconds])
+        assert str(exc.value), clip["source_ref"]
+    total = LIMITS["reference"]["limits"]["modality_seconds"]
+    assert len(admit([7, total["value"] - 7])) == 2, total["source_ref"]
+    with pytest.raises(prepare.PreparationError, match="per modality total") as exc:
+        admit([7, Fraction(total["value"] - 7) + Fraction(1, 48000)])
+    assert str(exc.value), total["source_ref"]
+
+
+def test_continuation_canvas_and_timeline_image_frame_limits():
+    from astrid.packs.h3_av.shared.request_v2 import timeline_image_limit_error
+
+    canvas = LIMITS["place"]["limits"]["continuation_canvas"]
+    request = _request()
+    request.update(continuation=True, output={"size": canvas["value"]})
+    assert normalize_request(request), canvas["source_ref"]
+    request["output"] = {"size": [canvas["value"][0] + 32, canvas["value"][1]]}
+    with pytest.raises(H3RequestError, match="continuation_canvas") as exc:
+        normalize_request(request)
+    assert str(exc.value), canvas["source_ref"]
+
+    row = LIMITS["place"]["limits"]["timeline_image_frame"]
+    request = _request()
+    request["media"] = [{"asset": "still.png", "role": "timeline", "modality": "image", "at": {"frame": row["value"]}}]
+    assert timeline_image_limit_error(normalize_request(request).value) is None, row["source_ref"]
+    request["media"][0]["at"]["frame"] += 1
+    assert timeline_image_limit_error(normalize_request(request).value), row["source_ref"]
+
+
+def test_advisory_job_duration_edges_and_one_frame_past():
+    from fractions import Fraction
+    from astrid.packs.h3_av.shared.prepare import prepare_request
+
+    row = LIMITS["settings"]["limits"]["job_duration_seconds"]
+    def warnings(frames):
+        request = {"version": 2, "prompt": "A scene", "duration": Fraction(frames, 24), "media": []}
+        return prepare_request(normalize_request(request))["warnings"]
+    for frames in (124, 362):
+        assert not any(item["limit"] == "job_duration_seconds" for item in warnings(frames)), row["source_ref"]
+    for frames in (123, 363):
+        assert any(item["limit"] == "job_duration_seconds" for item in warnings(frames)), row["source_ref"]
+
+
+@pytest.mark.parametrize("vary", ["seeds", "reference_sets"])
+def test_regions_per_pass_limit_and_one_past(vary):
+    from astrid.packs.h3_av.shared.prepare import _GrantConflictError, _resolved_job
+
+    row = LIMITS["edit"]["limits"]["regions_per_pass"]
+    request = _request()
+    request["media"] = [
+        {"id": "source", "asset": "source.mp4", "role": "timeline", "modality": "video",
+         "at": {"frame": 0}, "range": [0, 5], "edit": [
+             {"stream": "video", "during": [0, 1], "seed": 1, "guides": ["first"]},
+             {"stream": "video", "during": [1, 2], "seed": 1, "guides": ["first"]}]},
+        {"id": "first", "asset": "first.png", "role": "reference", "modality": "image"},
+        {"id": "second", "asset": "second.png", "role": "reference", "modality": "image"},
+    ]
+    normalized = normalize_request(request)
+    assert _resolved_job(normalized, normalized, [], {}, None), row["source_ref"]
+    if vary == "seeds":
+        request["media"][0]["edit"][1]["seed"] = 2
+    else:
+        request["media"][0]["edit"][1]["guides"] = ["second"]
+    normalized = normalize_request(request)
+    with pytest.raises(_GrantConflictError) as exc:
+        _resolved_job(normalized, normalized, [], {}, None)
+    assert str(exc.value), row["source_ref"]
+
+
+@pytest.mark.parametrize("field", ["steps", "seed"])
+def test_settings_integer_limits_and_one_past(field):
+    row = LIMITS["settings"]["limits"][field]
+    lower, upper = row["value"]
+    for value in (lower, upper):
+        request = _request()
+        request["settings"][field] = value
+        assert normalize_request(request).value["settings"][field] == value, row["source_ref"]
+    for value in (lower - 1, upper + 1):
+        request = _request()
+        request["settings"][field] = value
+        with pytest.raises(H3RequestError) as exc:
+            normalize_request(request)
+        assert str(exc.value), row["source_ref"]
+
+
+def test_adapter_strength_limit_and_one_past():
+    row = LIMITS["LoRA"]["limits"]["adapter_strength"]
+    lower, upper = row["value"]
+    def request_with(strength):
+        request = _request()
+        request["settings"]["adapter"] = {"id": "character_swap_v1", "strength": strength}
+        request["media"].append({"asset": "ref.mp4", "role": "reference", "modality": "video"})
+        return request
+    for value in (lower, upper):
+        assert normalize_request(request_with(value)).value["settings"]["adapter"]["strength"] == value, row["source_ref"]
+    for value in (lower - 0.1, upper + 0.1):
+        with pytest.raises(H3RequestError) as exc:
+            normalize_request(request_with(value))
+        assert str(exc.value), row["source_ref"]
+
+
+
+@pytest.mark.parametrize("settings", [
+    {"cfg": 2}, {"sampler": "unknown"}, {"sampler": "euler_cfg_pp"},
+    {"scheduler": "unknown"}, {"turbo": {"lora": "lightx2v_8step"}},
+])
+def test_settings_refusals_name_request_field_without_node_classes(settings):
+    request = _request()
+    request["settings"] = settings
+    with pytest.raises(H3RequestError) as exc:
+        normalize_request(request)
+    message = str(exc.value)
+    assert "settings." in message
+    assert not any(name in message for name in ("BasicGuider", "KSamplerSelect", "BasicScheduler", "native route"))
+
+
+def test_each_builtin_kind_has_discoverable_contract_metadata():
+    assert set(LIMITS) == {"place", "edit", "guide", "reference", "prompt", "LoRA", "control", "settings"}
+    for kind, row in LIMITS.items():
+        assert row["family"] in {"Output", "Context", "Process"}, kind
+        assert row["status"] in {"compiles", "live-tested", "unavailable"}, kind
+        assert {"shared_fields", "params", "limits", "conflicts", "node_requirements", "source_kind", "source_ref"} <= row.keys(), kind
+        assert row["source_kind"] in {"node_schema", "model_card", "astrid_rule"} and row["source_ref"], kind
+        if row["status"] == "live-tested":
+            assert row.get("run_reference") and row.get("date"), kind
+        for limit in row["limits"].values():
+            assert limit["source_kind"] in {"node_schema", "model_card", "astrid_rule"} and limit["source_ref"], kind
+
+
+def test_fixed_cfg_limit_and_values_on_each_side():
+    row = LIMITS["settings"]["limits"]["cfg"]
+    request = _request()
+    request["settings"]["cfg"] = row["value"][0]
+    assert normalize_request(request), row["source_ref"]
+    for value in (row["value"][0] - 1, row["value"][1] + 1):
+        request["settings"]["cfg"] = value
+        with pytest.raises(H3RequestError) as exc:
+            normalize_request(request)
+        assert str(exc.value), row["source_ref"]
+
+
+@pytest.mark.parametrize("field", ["video_shift", "audio_shift", "turbo_strength"])
+def test_nonnegative_settings_limit_and_one_past(field):
+    key = "turbo_strength" if field == "turbo_strength" else "shift"
+    row = LIMITS["settings"]["limits"][key]
+    for value, admitted in ((row["value"]["min"], True), (row["value"]["min"] - 0.1, False)):
+        request = _request()
+        if field == "turbo_strength":
+            request["settings"]["turbo"] = {"strength": value}
+        else:
+            request["settings"][field] = value
+        if admitted:
+            assert normalize_request(request), row["source_ref"]
+        else:
+            with pytest.raises(H3RequestError) as exc:
+                normalize_request(request)
+            assert str(exc.value), row["source_ref"]

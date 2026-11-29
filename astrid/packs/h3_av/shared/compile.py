@@ -996,12 +996,13 @@ def _compile_native_masked_edit(
     adapter = settings.get("adapter")
     if adapter:
         from .generation import character_swap_asset_sha256
-        if adapter.get("id") != CHARACTER_SWAP_ID or settings["model"] != REF2VA_MODEL:
+        if (adapter.get("id") not in LIMITS["LoRA"]["adapters"]
+                or settings["model"] not in LIMITS["LoRA"]["adapter_models"].get(adapter.get("id"), [])):
             raise CompilationError("Character Swap adapter requires the Ref2VA base model")
         for item in request.value["media"]:
             for edit in item.get("edit", []):
                 rectangle = edit.get("mask", {}).get("rectangle")
-                rectangle_limit = LIMITS["character_swap_mask_rectangle"]["value"]
+                rectangle_limit = LIMITS["LoRA"]["limits"]["character_swap_mask_rectangle"]["value"]
                 if rectangle is not None and rectangle_limit == "integer pixel coordinates" and any(not float(value).is_integer() for value in rectangle):
                     raise CompilationError(f"Character Swap mask rectangle requires {rectangle_limit}")
         adapter_sha256 = character_swap_asset_sha256()
@@ -1058,7 +1059,7 @@ def _compile_native_masked_edit(
         selected = tuple(item.occurrence_id for item in references if item.occurrence_id is not None)
         conditioning, reference_bindings = _conditioning_rows(request, assets, selected=selected)
         if adapter:
-            required = LIMITS["character_swap_references"]["value"]
+            required = LIMITS["LoRA"]["limits"]["character_swap_references"]["value"]
             if (
                 sum(row["modality"] == "image" for row in conditioning) < required["image"]
                 or sum(row["modality"] == "video" for row in conditioning) < required["video"]
@@ -1213,7 +1214,7 @@ def _publish_masked(graph: Any, request: H3Request, destination: Path, *,
             "references": len(conditioning) if conditioning is not None else len(references),
             "reference_order": ([next(item["asset"] for item in request.value["media"] if item["occurrence_id"] == row["occurrence"]) for row in conditioning] if conditioning is not None else [item.asset for item in references]),
             **({"conditioning": conditioning, **_conditioning_summary(conditioning)} if conditioning is not None else {}),
-            **({"reference_capacity": LIMITS["builder_slots"]["value"]["image"]} if conditioning else {}),
+            **({"reference_capacity": LIMITS["reference"]["limits"]["builder_slots"]["value"]["image"]} if conditioning else {}),
             "sampler_mask_precision": "8-bit" if len(grant_masks) > 1 and not static_union else "native",
             "edit_binding": {"during_frames": list(during), "frame_load_cap": frame_load_cap,
                              "strength": operation.strength, "seed": seed, "refs": list(operation.refs)},
@@ -1269,6 +1270,7 @@ def _compile_character_swap_v2(
         CHARACTER_SWAP_REPOSITORY,
         CHARACTER_SWAP_REVISION,
         LIMITS,
+        authored_control_refusal,
         PIKA_REF2VA_FILENAME,
         build_generation_workflow,
         character_swap_asset_sha256,
@@ -1296,8 +1298,9 @@ def _compile_character_swap_v2(
         if item["role"] != "timeline":
             continue
         for edit_index, edit in enumerate(item.get("edit", [])):
-            if not controls_resolved and (edit.get("strength", 1) != 1 or "seed" in edit):
-                raise CompilationError("character_swap_v1 does not bind per-operation strength or seed")
+            refusal = authored_control_refusal("LoRA", "legacy_adapter", [edit]) if not controls_resolved else None
+            if refusal:
+                raise CompilationError(refusal)
             if edit.get("stream") == "video":
                 mask = edit.get("mask", {})
                 if mask.get("full_frame") is not True and not (
@@ -1331,7 +1334,7 @@ def _compile_character_swap_v2(
         raise CompilationError("regions per pass: grants with different reference sets require separate sequential passes, which this lowering cannot execute")
     selected = guide_sets[0] if guide_sets else None
     conditioning, bindings = _conditioning_rows(request, assets, selected=selected)
-    minimum = LIMITS["character_swap_references"]["value"]
+    minimum = LIMITS["LoRA"]["limits"]["character_swap_references"]["value"]
     if (
         sum(row["modality"] == "image" for row in conditioning) < minimum["image"]
         or sum(row["modality"] == "video" for row in conditioning) < minimum["video"]
@@ -1569,6 +1572,7 @@ def _compile_legacy_native_v2(
     preparation: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Bind native-v2 media semantics to existing declared Vibe inputs."""
+    from .generation import authored_control_refusal
     branch = branch_for(request)
     settings = effective_settings(request)
     if settings.get("adapter", {}).get("id") == CHARACTER_SWAP_ID:
@@ -1577,10 +1581,11 @@ def _compile_legacy_native_v2(
                               and edit.get("action") != "preserve" and edit.get("strength", 1) > 0]
         if len({edit.get("seed", settings["seed"]) for edit in active_video_edits}) > 1:
             raise CompilationError("regions per pass: grants with different seeds require separate sequential passes, which this lowering cannot execute")
-        if any(edit.get("strength", 1) != 1 or "seed" in edit
-               for item in request.value["media"] if item["role"] == "timeline"
-               for edit in item.get("edit", [])):
-            raise CompilationError("character_swap_v1 does not bind per-operation strength or seed")
+        refusal = authored_control_refusal("LoRA", "legacy_adapter", (
+            edit for item in request.value["media"] if item["role"] == "timeline"
+            for edit in item.get("edit", [])))
+        if refusal:
+            raise CompilationError(refusal)
         regional = any(edit.get("stream") == "video" and (
                            edit.get("mask", {}).get("full_frame") is not True
                            or edit.get("strength", 1) != 1 or "seed" in edit)
@@ -1611,11 +1616,12 @@ def _compile_legacy_native_v2(
 def _compile_continuation_context(request: H3Request, assets: Mapping[str, Path], destination: Path,
                                   *, settings: Mapping[str, Any]) -> dict[str, Any]:
     """Lower a measured unchanged prefix and its uncovered suffix."""
-    from .generation import LIMITS
+    from .generation import LIMITS, authored_control_refusal
     branch = "extension_context"
-    if any("strength" in edit or "seed" in edit for item in request.value["media"]
-           for edit in item.get("edit", [])):
-        raise CompilationError("native-v2 continuation has no per-operation strength or seed binding")
+    refusal = authored_control_refusal("place", "legacy_continuation", (
+        edit for item in request.value["media"] for edit in item.get("edit", [])))
+    if refusal:
+        raise CompilationError(refusal)
     for item in request.value["media"]:
         if item.get("role") != "timeline":
             continue
@@ -1644,7 +1650,7 @@ def _compile_continuation_context(request: H3Request, assets: Mapping[str, Path]
 
     timelines = [item for item in request.value["media"] if item["role"] == "timeline"]
     references = [item for item in request.value["media"] if item["role"] == "reference"]
-    continuation_limits = LIMITS["continuation_references"]["value"]
+    continuation_limits = LIMITS["place"]["limits"]["continuation_references"]["value"]
     if len(references) > continuation_limits["image"]:
         raise CompilationError(f"continuation references {continuation_limits}: image-reference slots exceeded")
     if any(item.get("modality") != "image" for item in references):
@@ -1936,13 +1942,14 @@ def _job_lowering_inputs(job: Mapping[str, Any], bindings: Mapping[str, Any], *,
 
 def _lower_job_model(state: dict[str, Any]) -> None:
     """Resolve model/adapters into the shared builder input, once per pass."""
-    from .generation import GenerationInputs, PIKA_REF2VA_FILENAME, character_swap_asset_sha256, generation_timing
+    from .generation import GenerationInputs, LIMITS, PIKA_REF2VA_FILENAME, character_swap_asset_sha256, generation_timing
 
     job, settings = state["job"], state["request"].value["settings"]
     adapter = settings.get("adapter")
     adapter_sha256 = None
     if adapter:
-        if adapter.get("id") != CHARACTER_SWAP_ID or settings["model"] != REF2VA_MODEL:
+        if (adapter.get("id") not in LIMITS["LoRA"]["adapters"]
+                or settings["model"] not in LIMITS["LoRA"]["adapter_models"].get(adapter.get("id"), [])):
             raise CompilationError("Character Swap adapter requires the Ref2VA base model")
         try:
             adapter_sha256 = character_swap_asset_sha256()
@@ -1981,7 +1988,7 @@ def _lower_job_references(state: dict[str, Any]) -> None:
             except (OSError, ValueError) as exc:
                 raise CompilationError(f"{binding} must be a decodable still image") from exc
     if state["settings"].get("adapter"):
-        minimum = LIMITS["character_swap_references"]["value"]
+        minimum = LIMITS["LoRA"]["limits"]["character_swap_references"]["value"]
         if any(sum(row["modality"] == kind for row in conditioning) < minimum[kind] for kind in ("image", "video")):
             raise CompilationError("Character Swap effective references: lowering requires at least one video and one image reference")
     state.update(conditioning=conditioning, paths=paths)
@@ -2016,7 +2023,7 @@ def _lower_job_masks(state: dict[str, Any]) -> None:
         for grant in state["job"]["grants"]:
             rectangle = (grant.get("region") or {}).get("rectangle")
             if rectangle and any(not float(value).is_integer() for value in rectangle):
-                raise CompilationError(f"Character Swap mask rectangle requires {LIMITS['character_swap_mask_rectangle']['value']}")
+                raise CompilationError(f"Character Swap mask rectangle requires {LIMITS['LoRA']['limits']['character_swap_mask_rectangle']['value']}")
     size = (state["job"]["canvas"]["width"], state["job"]["canvas"]["height"])
     contribution = _prepare_source_grants(request, assets, destination, spec=spec, passes=passes,
         video_passes=video, audio_passes=audio, operation=operation, frame_load_cap=frames,
@@ -2153,9 +2160,10 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
     placed_prefix = (len(video_owners) == 1 and video_owners[0].get("modality") == "video"
                     and video_owners[0]["interval"][0] == 0
                     and video_owners[0]["interval"][1] < job["canvas"]["frames"])
-    if placed_prefix and any(grant.get("seed_authored") or grant.get("strength_authored")
-                             for grant in job["grants"]):
-        raise CompilationError("native-v2 continuation has no per-operation strength or seed binding")
+    from .generation import authored_control_refusal
+    refusal = authored_control_refusal("place", "sealed_continuation", job["grants"]) if placed_prefix else None
+    if refusal:
+        raise CompilationError(refusal)
     continuation = placed_prefix and not video_grants
     adapters = job["model"].get("adapters", [])
     source_latent = bool(video_owners and (not adapters or regional or audio_grants))
@@ -2168,8 +2176,9 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
     if adapters:
         # Preserve the admitted adapter's authored-control refusals before any
         # output artifact is built. Effective per-pass controls remain sealed.
-        if any(grant.get("seed_authored") or grant["strength"] != 1 for grant in job["grants"]):
-            raise CompilationError("character_swap_v1 does not bind per-operation strength or seed")
+        refusal = authored_control_refusal("LoRA", "sealed_adapter", job["grants"])
+        if refusal:
+            raise CompilationError(refusal)
         for grant in job["grants"]:
             if grant["stream"] == "audio" and grant.get("channels", "all") != "all":
                 raise CompilationError(f"character_swap_v1 grant {grant['id']} requests channel-specific audio; "
