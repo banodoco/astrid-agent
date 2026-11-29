@@ -198,3 +198,103 @@ def projection_chain_errors(before: dict, saved: dict, rollback: dict, reupdate:
     except (TypeError, ValueError, KeyError) as exc:
         errors.append(f'projection edit expectation invalid: {exc}')
     return errors
+
+# Complete offline receipt contract. Collectors are responsible for capturing
+# observations independently; these checks do not turn claims into observations.
+STAGES = ('admission', 'fixture', 'before_projection', 'update', 'candidate_save',
+          'candidate_projection', 'baseline', 'failure', 'rollback',
+          'rollback_projection', 'old_edit', 'reupdate', 'final_projection')
+
+
+def receipt_errors(receipt: dict) -> list[str]:
+    """Validate all ordered evidence in a v1 journey receipt; never accept partial data."""
+    import json
+    import tempfile
+    from pathlib import Path
+    if __package__:
+        from .journey_r16_start import admit_served_manifest
+        from .journey_r16_projection import load_snapshot, compare
+    else:
+        from journey_r16_start import admit_served_manifest
+        from journey_r16_projection import load_snapshot, compare
+    if not isinstance(receipt, dict) or receipt.get('format') != 'astrid-r16-journey/v1':
+        return ['missing or unsupported journey receipt']
+    stages = receipt.get('stages')
+    if not isinstance(stages, list) or [s.get('stage') if isinstance(s, dict) else None for s in stages] != list(STAGES):
+        return ['every journey stage must be present in order']
+    s = {item['stage']: item for item in stages}
+    errors = []
+    try:
+        candidate = receipt['candidate']
+        if not isinstance(candidate, dict) or not re.fullmatch(r'[0-9a-f]{40}', candidate['app']):
+            raise ValueError('candidate App identity missing')
+        admission = s['admission']
+        admitted = admit_served_manifest(admission['manifest'].encode('utf-8'), served_app_sha=admission['served_app_sha'])
+        if admission['installed'] != admitted:
+            raise ValueError('installed R15 identity differs from served admission')
+        fixture = s['fixture']
+        if (not fixture['project'] or not fixture['timeline'] or set(fixture['media']) != {'image', 'video', 'audio'}
+                or not fixture['revision'] or not fixture['digest']):
+            raise ValueError('three-media saved fixture incomplete')
+        initial = s['update']
+        errors.extend('initial update: ' + e for e in hosted_reupdate_errors(initial['record'], candidate, initial['installed'], ''))
+        for name, old_revision, position, identity in (
+            ('candidate_save', fixture['revision'], 2, candidate),
+            ('old_edit', s['candidate_save']['revision'], 3, admitted),
+        ):
+            item = s[name]
+            if (item['project'] != fixture['project'] or item['timeline'] != fixture['timeline']
+                    or item['previous_revision'] != old_revision or not item['revision']
+                    or item['revision'] == old_revision or not item['digest']
+                    or item['clip'] != 'video' or type(item['position']) is not int or item['position'] != position
+                    or item['runtime'] != identity['runtime']):
+                raise ValueError(f'{name} save or Runtime identity mismatch')
+        baseline = s['baseline']
+        if baseline['project_revision'] != s['candidate_save']['revision']:
+            raise ValueError('R15 baseline does not preserve candidate-saved revision')
+        failed = s['failure']
+        journal = failed['journal']
+        errors.extend('failed attempt: ' + e for e in failed_hosted_attempt_errors(failed['record'], journal, candidate, failed['staged']))
+        fault = failed['fault']
+        if (fault['operation_id'] != failed['record']['request']['operation_id'] or not fault['mechanism']
+                or fault['armed'] is not True or fault['health_failed'] is not True or fault['cleaned'] is not True
+                or not fault['evidence']):
+            raise ValueError('forced health failure and cleanup not established')
+        rollback = s['rollback']
+        errors.extend('rollback: ' + e for e in rollback_errors(request=failed['record']['request'], job=rollback['job'],
+                      journal=journal, before=baseline['installed'], after=rollback['installed']))
+        for observation in (baseline['installed'], rollback['installed']):
+            if observation['manifest_sha256'] != admitted['manifest_sha256'] or observation['served_app_sha'] != admitted['app']:
+                raise ValueError('restored App or manifest differs from admitted R15')
+        if rollback['opened_project'] != fixture['project'] or rollback['opened_revision'] != s['candidate_save']['revision']:
+            raise ValueError('old Runtime did not open candidate-saved project')
+        reupdate = s['reupdate']
+        errors.extend('re-update: ' + e for e in hosted_reupdate_errors(reupdate['record'], candidate, reupdate['installed'],
+                      failed['record']['request']['operation_id']))
+        ops = [initial['record']['request']['operation_id'], failed['record']['request']['operation_id'], reupdate['record']['request']['operation_id']]
+        if len(set(ops)) != 3:
+            raise ValueError('hosted operations must be distinct')
+        if initial['served_app_sha'] != candidate['app'] or reupdate['served_app_sha'] != candidate['app'] or failed['staged']['served_app_sha'] != candidate['app']:
+            raise ValueError('candidate served App identity mismatch')
+        snapshots = []
+        with tempfile.TemporaryDirectory() as directory:
+            for stage, snapshot, identity, revision in (
+                ('before_projection', 'before-update', admitted, fixture['revision']),
+                ('candidate_projection', 'after-rollback', candidate, s['candidate_save']['revision']),
+                ('rollback_projection', 'after-rollback', admitted, s['candidate_save']['revision']),
+                ('final_projection', 'after-re-update', candidate, s['old_edit']['revision']),
+            ):
+                item = s[stage]
+                if item['revision'] != revision:
+                    raise ValueError(f'{stage} revision mismatch')
+                seed, output = Path(directory) / 'seed.json', Path(directory) / 'snapshot.json'
+                seed.write_text(json.dumps(item['seed']), encoding='utf-8')
+                output.write_text(json.dumps(item['snapshot']), encoding='utf-8')
+                snapshots.append(load_snapshot(output, snapshot=snapshot, agent_sha=identity['agent'], app_sha=identity['app'], seed=seed))
+        errors.extend(projection_chain_errors(*snapshots, candidate=candidate))
+        comparison = compare([snapshots[0], snapshots[2], snapshots[3]], expected=receipt['expected'], candidate_saved=snapshots[1]['projection'])
+        if not comparison['ok']:
+            errors.append('projection differs from independently captured expected state')
+    except (KeyError, TypeError, ValueError, AttributeError, OSError, json.JSONDecodeError) as exc:
+        errors.append(f'incomplete or invalid journey evidence: {exc}')
+    return errors

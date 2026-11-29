@@ -1,0 +1,95 @@
+import copy
+import hashlib
+import json
+
+import pytest
+
+from scripts.journey_r16_receipts import STAGES, receipt_errors
+from scripts.journey_r16_start import R15
+from tests.test_journey_r16_receipts import evidence, failed_attempt_evidence, projection_evidence, reupdate_evidence
+
+
+def complete_receipt():
+    manifest = json.dumps({'release': 15, 'agent': {'sha': R15['agent']}, 'runtime': {'sha': R15['runtime']}})
+    admitted = {**R15, 'release': 15, 'manifest_sha256': hashlib.sha256(manifest.encode()).hexdigest()}
+    failed = failed_attempt_evidence()
+    candidate = failed['candidate']
+    rollback = evidence()
+    rollback['journal']['candidate']['identity'] = {'release': 16}
+    for item in (rollback['before'], rollback['after']):
+        item['manifest_sha256'] = admitted['manifest_sha256']
+        item['served_app_sha'] = R15['app']
+    initial = reupdate_evidence()
+    final = reupdate_evidence()
+    initial['record']['request']['operation_id'] = '1' * 32
+    initial['record']['final']['operation_id'] = '1' * 32
+    projections = projection_evidence()
+    projections['candidate'].update(candidate)
+    projections['saved']['agent_sha'], projections['saved']['app_sha'] = candidate['agent'], candidate['app']
+    projections['reupdate']['agent_sha'], projections['reupdate']['app_sha'] = candidate['agent'], candidate['app']
+    seed = {'config': {'x': 1}, 'registry': {'x': 1}, 'bundle': {'x': 1}}
+    digest = hashlib.sha256(b'{"x":1}').hexdigest()
+    def projection(name, revision):
+        snap = copy.deepcopy(projections[name])
+        snap.update(source_bundle_sha256=digest, excluded_fields=[])
+        return {'revision': revision, 'seed': seed, 'snapshot': snap}
+    records = {
+        'admission': {'manifest': manifest, 'served_app_sha': R15['app'], 'installed': admitted},
+        'fixture': {'project': 'p', 'timeline': 't', 'media': ['image', 'video', 'audio'], 'revision': 'r1', 'digest': 'd1'},
+        'before_projection': projection('before', 'r1'),
+        'update': {'record': initial['record'], 'installed': initial['final'], 'served_app_sha': candidate['app']},
+        'candidate_save': {'project': 'p', 'timeline': 't', 'previous_revision': 'r1', 'revision': 'r2', 'digest': 'd2', 'clip': 'video', 'position': 2, 'runtime': candidate['runtime']},
+        'candidate_projection': projection('saved', 'r2'),
+        'baseline': {'project_revision': 'r2', 'installed': rollback['before']},
+        'failure': {'record': failed['record'], 'staged': {**failed['staged'], 'served_app_sha': candidate['app']}, 'journal': rollback['journal'], 'fault': {'operation_id': 'a' * 32, 'mechanism': 'injected', 'armed': True, 'health_failed': True, 'cleaned': True, 'evidence': 'health log'}},
+        'rollback': {'job': rollback['job'], 'installed': rollback['after'], 'opened_project': 'p', 'opened_revision': 'r2'},
+        'rollback_projection': projection('rollback', 'r2'),
+        'old_edit': {'project': 'p', 'timeline': 't', 'previous_revision': 'r2', 'revision': 'r3', 'digest': 'd3', 'clip': 'video', 'position': 3, 'runtime': R15['runtime']},
+        'reupdate': {'record': final['record'], 'installed': final['final'], 'served_app_sha': candidate['app']},
+        'final_projection': projection('reupdate', 'r3'),
+    }
+    return {'format': 'astrid-r16-journey/v1', 'candidate': candidate,
+            'stages': [{'stage': k, **records[k]} for k in STAGES],
+            'expected': {'before-update': projections['before']['projection'], 'after-rollback': projections['rollback']['projection'], 'after-re-update': projections['reupdate']['projection']}}
+
+
+def test_complete_receipt():
+    assert receipt_errors(complete_receipt()) == []
+
+
+@pytest.mark.parametrize('stage', STAGES)
+def test_missing_or_partial_stage_fails(stage):
+    data = complete_receipt()
+    index = STAGES.index(stage)
+    del data['stages'][index]
+    assert receipt_errors(data)
+    data = complete_receipt()
+    data['stages'][index] = {'stage': stage}
+    assert receipt_errors(data)
+
+
+@pytest.mark.parametrize('stage,key,value', [
+    ('admission', 'served_app_sha', '0' * 40), ('fixture', 'media', ['video']),
+    ('update', 'served_app_sha', '0' * 40), ('candidate_save', 'runtime', '0' * 40),
+    ('baseline', 'project_revision', 'wrong'), ('rollback', 'opened_revision', 'wrong'),
+    ('old_edit', 'position', 4), ('reupdate', 'served_app_sha', '0' * 40),
+])
+def test_mismatched_stage_fails(stage, key, value):
+    data = complete_receipt()
+    data['stages'][STAGES.index(stage)][key] = value
+    assert receipt_errors(data)
+
+
+def test_unexplained_projection_difference_fails():
+    data = complete_receipt()
+    data['stages'][STAGES.index('rollback_projection')]['snapshot']['projection']['clips'][0]['at'] = 9
+    assert receipt_errors(data)
+
+
+def test_forced_failure_and_projection_provenance_required():
+    data = complete_receipt()
+    data['stages'][STAGES.index('failure')]['fault']['cleaned'] = False
+    assert receipt_errors(data)
+    data = complete_receipt()
+    data['stages'][STAGES.index('final_projection')]['seed']['bundle'] = {'changed': True}
+    assert receipt_errors(data)
