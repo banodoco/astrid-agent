@@ -57,8 +57,9 @@ guides are not available yet; use references for whole-shot influence.
 
 White in a mask permits video change; black protects. A still mask holds its
 shape, while a video mask can follow movement. Build and inspect masks with
-`astrid media mask`. Edits with different reference sets or seeds cannot share
-a pass; use separate sequential passes. Heed other refusals in the plan. Fixed
+`astrid media mask`. Active generated edits must share a seed in one pass;
+active generated video edits must also share a reference set. Use separate
+sequential passes when these differ. Heed other refusals in the plan. Fixed
 replacement audio must match its edit span in length. A generated audio edit
 instead creates new sound.
 See [reference](reference.md) for limits and operational details.
