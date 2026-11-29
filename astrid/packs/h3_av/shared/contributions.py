@@ -142,6 +142,11 @@ def assemble_snapshot(
         for kind, row in rows.items()
     }
     kinds: dict[str, str] = {k: f'h3_av.{k.lower()}' for k in rows}
+    seen = set(inventory)
+    for provider in sorted(providers, key=lambda value: value.id):
+        if provider.id in seen:
+            _refuse(provider.id, provider.id, 'duplicate contribution id')
+        seen.add(provider.id)
     for p in sorted(providers, key=lambda p: p.id):
         if not QUALIFIED.fullmatch(p.id):
             raise ValueError(f'{p.id}: expected a qualified provider id')

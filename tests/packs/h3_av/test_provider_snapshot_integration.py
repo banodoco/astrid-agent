@@ -14,12 +14,12 @@ from astrid.packs.h3_av.shared.contributions import ProviderContribution, Provid
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def _provider():
-    fixture_root = ROOT / 'tests/fixtures/h3_provider'
+def _provider(fixture_root=None):
+    fixture_root = fixture_root or ROOT / 'tests/fixtures/h3_provider/fixture'
     point = parse_point(ROOT / 'astrid/packs/h3_av/extensions/points/provider.yaml', owner='h3_av')
     path = fixture_root / 'extensions/h3_av.provider/palette.yaml'
     manifest = parse_contribution(path, pack='fixture', pack_root=fixture_root, scope='installed', point=point,
-                                  text=(fixture_root / 'palette.yaml').read_text())
+                                  text=path.read_text())
     return ProviderContribution(manifest.id, manifest.api,
         {'pack': manifest.pack, 'version': manifest.version, 'digest': manifest.digest}, manifest.fields)
 
@@ -27,7 +27,7 @@ def _provider():
 def _inputs(**changes):
     provider = _provider()
     values = dict(contributions=(provider,), selected=(provider.id,),
-                  admitted_actions=('fixture.make_palette',), available_requirements=('fixture.palette-data',))
+                  admitted_actions=('fixture.make_palette',), available_requirements=('fixture.make_palette.image',))
     return ProviderInputs(**{**values, **changes})
 
 
@@ -89,7 +89,7 @@ def test_public_hooks_preserve_single_snapshot_through_compile_reload_and_view(t
     assert plan['resolved_job']['contribution_snapshot']['document'] == snapshot.as_dict()
     assert 'fixture.palette' in snapshot.document['selected']
     assert 'h3_av.reference' in snapshot.document['selected']
-    assert snapshot.document['requirements'] == ('fixture.palette-data',)
+    assert snapshot.document['requirements'] == ('fixture.make_palette.image',)
     selected = {row['id']: row for row in plan['providers']}
     assert selected['fixture.palette']['provenance'] == dict(_provider().provenance)
     assert plan['provider_requirements'] == snapshot.as_dict()['node_requirements']
@@ -347,3 +347,75 @@ def test_native_model_selection_reads_only_explicit_inputs(monkeypatch):
     monkeypatch.setattr(Path, 'read_bytes', lambda *a, **k: pytest.fail('pure selection read a file'))
     _, pins = generation.select_native_model_pins(locks, {'model': {'adapters': []}, 'sampling': {'turbo': {'enabled': False}}})
     assert len(pins) == 4
+
+
+def test_ordinary_preprocessing_action_is_host_admitted_then_bound_to_h3(tmp_path, monkeypatch):
+    import shutil
+    import sys
+    from dataclasses import replace
+    from PIL import Image
+    from astrid.core.pack.canonical import validate_canonical_pack
+    from astrid.core.execution.generic_host import GenericPackHost
+    from tests.core.execution.test_generic_host_actions_v3 import FakeRuntime
+
+    monkeypatch.setenv('ASTRID_SOURCE_STATE', str(tmp_path / 'absent-state.json'))
+    monkeypatch.delenv('ASTRID_PACKS_PATH', raising=False)
+    root = tmp_path / 'fixture'
+    shutil.copytree(ROOT / 'tests/fixtures/h3_provider/fixture', root)
+    canonical = validate_canonical_pack(root)
+    assert canonical.definition.id == 'fixture'
+    assert canonical.definition.actions['make_palette']['invocation']['path'] == 'actions/make_palette.py'
+    host = GenericPackHost(pack_roots=[root], client=FakeRuntime())
+    records = host.discover()
+    assert [row.id for row in records] == ['fixture.make_palette']
+    definition, admission = host.admit(capability_kind='executor', capability_id=records[0].id)
+    provider = _provider(root)
+    assert tuple(provider.fields['actions']) == (definition['id'],)
+    assert admission['source_digest']
+    attempt = tmp_path / 'palette-attempt'
+    result = host.invoke_capability(capability_kind='executor', capability_id=definition['id'],
+        request={'inputs': {}, 'out': str(attempt / 'outputs'), 'project': 'demo',
+                 'project_was_auto_resolved': True, 'python_exec': sys.executable,
+                 'verbose': True, 'dry_run': False, 'invocation': 'runtime'},
+        attempt=attempt, definition=definition, admission=admission)
+    assert result.ok
+    assert len(result.outputs) == 1
+    assert result.outputs[0]['name'] == 'image'
+    image = Path(result.outputs[0]['path'])
+    assert image == attempt / 'outputs/palette.png'
+    assert image.is_file()
+    with Image.open(image) as pixels:
+        assert pixels.size == (64, 64)
+        assert pixels.getpixel((0, 0)) == (30, 130, 140)
+    # The IDs are derived from actual host discovery/admission, never invented
+    # by H3. Bind source identity and the ordinary action result explicitly.
+    provider = replace(provider, provenance={**provider.provenance, 'source_digest': admission['source_digest']})
+    inputs = ProviderInputs(contributions=(provider,), selected=(provider.id,),
+        admitted_actions=(definition['id'],),
+        available_requirements=tuple(definition['id'] + '.' + row['name'] for row in result.outputs))
+    path = tmp_path / 'request.json'
+    _document(path)
+    hooks = _hooks()
+    built = hooks.build({'request': str(path), 'asset_map': {'palette.png': str(image)}}, {},
+                        tmp_path / 'h3-after-action', engine=_engine(inputs))
+    selected = next(row for row in built['plan']['providers'] if row['id'] == provider.id)
+    assert selected['provenance']['source_digest'] == admission['source_digest']
+    assert built['plan']['resolved_job']['conditioning'][0]['asset'] == 'palette.png'
+    state = json.loads((tmp_path / 'h3-after-action/h3/build-state.json').read_text())
+    assert state['preparation']['occurrence_bindings'][0]['sha256'] == result.outputs[0]['content_hash'].removeprefix('sha256:')
+    assert 'reference_0' in built['bindings']
+    snapshot = built['plan']['resolved_job']['contribution_snapshot']['document']
+    assert snapshot['requirements'] == ['fixture.make_palette.image']
+    assert all(node.get('repository') != 'https://example.org/fixture/comfy-nodes.git'
+               for node in snapshot['node_requirements'])
+
+    from astrid.packs.h3_av.shared.contributions import thaw
+    dangling = thaw(provider.fields)
+    dangling['actions'] = ['fixture.missing_action']
+    bad_inputs = replace(inputs, contributions=(replace(provider, fields=dangling),))
+    monkeypatch.setattr(hooks._shared('compile'), 'compile_preparation',
+                        lambda *a, **k: pytest.fail('dangling real-host action reference reached compilation'))
+    with pytest.raises(ValueError, match='fixture.palette and fixture.missing_action.*absent or unadmitted'):
+        hooks.build({'request': str(path), 'asset_map': {'palette.png': str(image)}}, {},
+                    tmp_path / 'missing-host-action', engine=_engine(bad_inputs))
+    assert not list((tmp_path / 'missing-host-action').rglob('workflow.py'))

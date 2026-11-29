@@ -1,0 +1,6 @@
+{
+  "version": 2,
+  "prompt": "Use the palette in <Picture 1>.",
+  "duration": 1,
+  "media": [{"asset": "palette.png", "role": "reference", "modality": "image"}]
+}

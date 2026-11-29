@@ -149,3 +149,12 @@ model identity. Its executable graph is unchanged; emitted model metadata now
 contains the size. The source-validated T9 synthetic override carries its own
 validated fixture size. An unbacked structural test digest remains unknown-size;
 the production size is never assigned to it.
+
+The independent fixture pack declares its ordinary `fixture.make_palette`
+action in its canonical schema-3 `pack.yaml`, with implementation at
+`actions/make_palette.py`. The existing host admits its real capability and
+executes it in a child process, validates its PNG receipt, and supplies the
+admitted action ID and output availability to H3. The PNG enters a normal
+reference binding with the same content hash. H3 neither discovers this pack nor
+loads its action implementation. The fixture's provider manifest remains
+metadata-only and declares no lowering.

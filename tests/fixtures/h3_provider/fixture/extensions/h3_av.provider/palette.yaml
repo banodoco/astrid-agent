@@ -10,7 +10,7 @@ parameters_schema: {type: object, additionalProperties: false}
 clocks: {}
 footprint:
   writes: []
-  requirements: [fixture.palette-data]
+  requirements: [fixture.make_palette.image]
   refuses: []
   cost: 0
 dependencies: []

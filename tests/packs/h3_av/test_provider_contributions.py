@@ -308,3 +308,16 @@ def test_branch_scopes_must_name_real_branches_and_keep_exclusive_writes_local()
     assert admit([left, right], selected=[left.id, right.id], job_facts=facts).document['selected'] == (right.id, left.id)
     with pytest.raises(ValueError, match='fixture.tint and left.*branch is absent'):
         admit([left], selected=[left.id])
+
+
+def test_duplicate_ids_have_the_same_priority_for_different_api_orderings():
+    from dataclasses import replace
+
+    provider = fixture()
+    incompatible = replace(provider, api=2)
+    errors = []
+    for order in ((provider, incompatible), (incompatible, provider)):
+        with pytest.raises(ValueError) as error:
+            admit(order)
+        errors.append(str(error.value))
+    assert errors == ['fixture.tint and fixture.tint: duplicate contribution id; remove one contribution or change the request.'] * 2
