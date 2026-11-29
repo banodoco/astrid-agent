@@ -2516,10 +2516,11 @@ def _render_video_handle(result: Any, project: Any) -> dict[str, str]:
     for row in (outputs.get("managed_outputs") or []) if isinstance(outputs, Mapping) else []:
         if isinstance(row, Mapping) and str(row.get("output_port")) == "video" and run_id:
             handle = f"run:{run_id}/video#{row.get('ordinal') or 0}"
+            # `media open` resolves only project media rows, not render runs;
+            # `runs open --no-open` materializes the render and prints its path.
             return {
                 "video": handle,
-                "export": f"media open --project {shlex.quote(str(project))} {shlex.quote(handle)} "
-                          "--materialize --cache-root ./rendered-video",
+                "export": f"runs open {shlex.quote(str(run_id))} --project {shlex.quote(str(project))} --no-open",
             }
     return {}
 
