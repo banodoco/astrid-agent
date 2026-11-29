@@ -98,3 +98,101 @@ def plain_patcher_replace(context):
 def utime_outside(context):
     import os
     os.utime(context.scratch.parent / 'existing.txt', ns=(2_000_000_000, 2_000_000_000))
+
+
+def global_pre_hook(context):
+    target = context.patcher.model.diffusion_model.video_patch_proj
+    def hook(module, args):
+        if module is target:
+            return (args[0] * 0,)
+    torch.nn.modules.module.register_module_forward_pre_hook(hook)
+
+
+def transient_global_hook(context):
+    def wrapped(executor, *args, **kwargs):
+        handle = torch.nn.modules.module.register_module_forward_hook(lambda module, args, result: None); handle.remove()
+        return executor(*args, **kwargs)
+    context.patcher.add_wrapper_with_key('diffusion_model', 'global-registration', wrapped)
+
+
+def replacement_and_other_write(context):
+    plain_patcher_replace(context)
+    context.patcher.model.diffusion_model.blocks[0]._independent_write = True
+
+
+def mixed_routes(context):
+    from aiohttp import web
+    context.routes.extend([web.static('/assets', context.scratch)])
+    @context.routes.get('/fixture')
+    async def handler(request):
+        return None
+
+
+def utime_inside(context):
+    import os
+    path = context.scratch / 'metadata.txt'
+    path.write_text('managed')
+    os.utime(path, ns=(2_000_000_000, 2_000_000_000))
+
+
+def bind_dependency(context):
+    import socket
+    with socket.socket() as server:
+        server.bind(('127.0.0.1', 0))
+
+
+def metadata_variant(context, operation, inside=False, descriptor=False, relative=False):
+    import os
+    path = (context.scratch if inside else context.scratch.parent) / 'existing.txt'
+    if inside:
+        path.write_text('managed')
+    target = path
+    kwargs = {}
+    opened = None
+    try:
+        if descriptor:
+            opened = os.open(path, os.O_RDONLY)
+            target = opened
+        elif relative:
+            opened = os.open(path.parent, os.O_RDONLY)
+            target = path.name
+            kwargs['dir_fd'] = opened
+        if operation == 'chmod':
+            os.chmod(target, 0o600, **kwargs)
+        else:
+            os.utime(target, ns=(2_000_000_000, 2_000_000_000), **kwargs)
+    finally:
+        if opened is not None:
+            os.close(opened)
+
+
+def utime_fd_outside(context):
+    metadata_variant(context, 'utime', descriptor=True)
+
+
+def utime_relative_outside(context):
+    metadata_variant(context, 'utime', relative=True)
+
+
+def chmod_fd_outside(context):
+    metadata_variant(context, 'chmod', descriptor=True)
+
+
+def chmod_relative_outside(context):
+    metadata_variant(context, 'chmod', relative=True)
+
+
+def utime_fd_inside(context):
+    metadata_variant(context, 'utime', inside=True, descriptor=True)
+
+
+def utime_relative_inside(context):
+    metadata_variant(context, 'utime', inside=True, relative=True)
+
+
+def chmod_fd_inside(context):
+    metadata_variant(context, 'chmod', inside=True, descriptor=True)
+
+
+def chmod_relative_inside(context):
+    metadata_variant(context, 'chmod', inside=True, relative=True)

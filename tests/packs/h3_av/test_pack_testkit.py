@@ -202,3 +202,60 @@ def test_review_postponed_annotation_dataclass(tmp_path):
     assert result['status'] == 'verified compiles', result
     assert result['observed']['model_calls'] == 1
     assert result['observed']['surfaces'] == []
+
+
+@pytest.mark.parametrize(('builder', 'surfaces', 'finding'), [
+    ('global_pre_hook', [], 'unsupported global forward hook'),
+    ('transient_global_hook', ['wrapper:diffusion_model/global-registration'], 'unsupported global forward hook'),
+    ('replacement_and_other_write', ['object_patch:diffusion_model.video_patch_proj'],
+     'undeclared surface: object_patch:diffusion_model.blocks.0._independent_write'),
+    ('bind_dependency', [], 'forbidden external effect: socket.bind'),
+])
+def test_review_effects_cannot_hide_behind_replacement_or_lifetime(tmp_path, builder, surfaces, finding):
+    adapter = ADAPTER.with_name('review_regressions.py')
+    receipt = tmp_path / 'receipt.json'
+    result = measure(snapshot(surfaces), {'fixture.measurement': f'{adapter}:{builder}'},
+        engine=Path(os.environ['ASTRID_H3_TESTKIT_ENGINE']), scratch=tmp_path / 'scratch', receipt=receipt)
+    assert result['status'] == 'refused', result
+    assert finding in result['findings']
+    assert not receipt.exists()
+
+
+@pytest.mark.parametrize('builder', ['mixed_routes', 'utime_inside'])
+def test_review_supplied_registry_and_scratch_controls(tmp_path, builder):
+    adapter = ADAPTER.with_name('review_regressions.py')
+    result = measure(snapshot(), {'fixture.measurement': f'{adapter}:{builder}'},
+        engine=Path(os.environ['ASTRID_H3_TESTKIT_ENGINE']), scratch=tmp_path / 'scratch')
+    assert result['status'] == 'verified compiles', result
+    if builder == 'mixed_routes':
+        assert result['observed']['http_routes'] == ['GET /fixture', 'STATIC /assets']
+    assert result['observed']['worker_routes_reachable'] is False
+
+
+@pytest.mark.parametrize('builder', ['utime_fd_outside', 'utime_relative_outside',
+                                     'chmod_fd_outside', 'chmod_relative_outside'])
+def test_review_metadata_descriptor_and_relative_writes_refused(tmp_path, builder):
+    target = tmp_path / 'existing.txt'
+    target.write_text('preserve')
+    target.chmod(0o644)
+    os.utime(target, ns=(1_000_000_000, 1_000_000_000))
+    before = target.stat()
+    adapter = ADAPTER.with_name('review_regressions.py')
+    receipt = tmp_path / 'receipt.json'
+    result = measure(snapshot(), {'fixture.measurement': f'{adapter}:{builder}'},
+        engine=Path(os.environ['ASTRID_H3_TESTKIT_ENGINE']), scratch=tmp_path / 'scratch', receipt=receipt)
+    assert result['status'] == 'refused', result
+    assert f'write outside managed scratch: {target}' in result['findings']
+    assert target.stat().st_mtime_ns == before.st_mtime_ns
+    assert target.stat().st_mode == before.st_mode
+    assert not receipt.exists()
+
+
+@pytest.mark.parametrize('builder', ['utime_fd_inside', 'utime_relative_inside',
+                                     'chmod_fd_inside', 'chmod_relative_inside'])
+def test_review_metadata_descriptor_and_relative_scratch_controls(tmp_path, builder):
+    adapter = ADAPTER.with_name('review_regressions.py')
+    result = measure(snapshot(), {'fixture.measurement': f'{adapter}:{builder}'},
+        engine=Path(os.environ['ASTRID_H3_TESTKIT_ENGINE']), scratch=tmp_path / 'scratch')
+    assert result['status'] == 'verified compiles', result
+    assert result['observed']['surfaces'] == []

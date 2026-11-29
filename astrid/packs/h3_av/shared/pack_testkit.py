@@ -186,13 +186,21 @@ class _Observer:
                 for name, obj in objects.items()}
 
     def _instances(self):
-        return {name: {key: _fingerprint(v) for key, v in vars(module).copy().items()
-                       if key not in ('_parameters', '_buffers', '_modules', '_forward_hooks', '_forward_pre_hooks')}
+        # Identity and type are part of the observation: equal state_dicts do
+        # not imply equal computation. Include private and base-model methods.
+        return {name: (id(module), id(type(module)),
+                       {key: _fingerprint(v) for key, v in vars(module).copy().items()
+                        if key not in ('_parameters', '_buffers', '_modules',
+                                       '_forward_hooks', '_forward_pre_hooks')})
                 for name, module in self.context.patcher.model.named_modules()}
 
     def _hooks(self):
-        return {name: (set(module._forward_hooks), set(module._forward_pre_hooks))
-                for name, module in self.context.patcher.model.named_modules()}
+        import torch.nn.modules.module as module_api
+        hooks = {name: (_fingerprint(module._forward_hooks), _fingerprint(module._forward_pre_hooks))
+                 for name, module in self.context.patcher.model.named_modules()}
+        hooks['<global>'] = (_fingerprint(module_api._global_forward_hooks),
+                             _fingerprint(module_api._global_forward_pre_hooks))
+        return hooks
 
     def capture(self):
         if self.busy:
@@ -227,8 +235,11 @@ class _Observer:
                     self.surfaces.add(f'weights:{key}')
             current_hooks = self._hooks()
             for module, hooks in current_hooks.items():
-                if hooks != self.hooks.get(module, (set(), set())):
-                    self.surfaces.add(f'forward_hook:{module}')
+                if hooks != self.hooks.get(module, ((), ())):
+                    if module == '<global>':
+                        self.findings.add('unsupported global forward hook')
+                    else:
+                        self.surfaces.add(f'forward_hook:{module}')
             current = self._globals()
             for owner in set(current) | set(self.globals):
                 old, new = self.globals.get(owner, {}), current.get(owner, {})
@@ -236,13 +247,38 @@ class _Observer:
                     if old.get(key) != new.get(key):
                         self.findings.add(f'global patch: {owner}.{key}')
             instances = self._instances()
-            for name, attrs in instances.items():
-                old = self.instance.get(name, {})
+            changed_modules = set()
+            for name in set(instances) | set(self.instance):
+                old, new = self.instance.get(name), instances.get(name)
+                if old is None or new is None or old[:2] != new[:2]:
+                    changed_modules.add(name)
+            # A replacement owns its subtree, including fresh engine lifecycle
+            # defaults. It does not own changes to any other model path.
+            replacements = {name for name in changed_modules
+                            if not any(name.startswith(parent + '.') for parent in changed_modules)}
+            for name in replacements:
+                self.surfaces.add(f'object_patch:{name or "<model>"}')
+            lifecycle = {'current_patcher', 'current_weight_patches_uuid', 'device',
+                         'model_loaded_weight_memory', 'model_offload_buffer_memory',
+                         'model_lowvram', 'lowvram_patch_counter'}
+            for name, (_, _, attrs) in instances.items():
+                if any(name == parent or name.startswith(parent + '.') for parent in replacements):
+                    continue
+                old = self.instance.get(name, (None, None, {}))[2]
                 for key in set(old) | set(attrs):
-                    # Engine lifecycle fields are not instance patches. Methods
-                    # and new public attributes on diffusion modules are.
-                    if name.startswith('diffusion_model') and not key.startswith('_') and old.get(key) != attrs.get(key):
-                        self.surfaces.add(f'object_patch:{name}.{key}')
+                    if not name and key in lifecycle:
+                        continue
+                    if old.get(key) != attrs.get(key):
+                        path = f'{name}.{key}' if name else key
+                        self.surfaces.add(f'object_patch:{path}')
+            from aiohttp.web_routedef import RouteDef, StaticDef
+            for route in self.context.routes:
+                if isinstance(route, StaticDef):
+                    self.routes.add(f'STATIC {route.prefix}')
+                elif isinstance(route, RouteDef):
+                    self.routes.add(f'{route.method} {route.path}')
+                else:
+                    self.findings.add(f'unsupported HTTP registration: {type(route).__name__}')
             if 'noise_mask' in self.context.latent:
                 self.findings.add('forbidden latent write: noise_mask')
             if self.phase == 'step':
@@ -274,7 +310,8 @@ class _Observer:
             writing = (isinstance(mode, str) and any(c in mode for c in 'wax+')) or bool(flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC))
         elif event in ('os.listdir', 'os.scandir'):
             path = arguments[0]
-        elif event in ('os.remove', 'os.rmdir', 'os.mkdir', 'os.rename', 'os.link', 'os.symlink', 'os.chmod', 'os.truncate'):
+        elif event in ('os.remove', 'os.rmdir', 'os.mkdir', 'os.rename', 'os.link', 'os.symlink', 'os.chmod', 'os.truncate',
+                       'os.utime', 'os.chown', 'os.setxattr', 'os.removexattr'):
             path, writing = arguments[0], True
             if event in ('os.rename', 'os.link', 'os.symlink'):
                 for other in arguments[:2]:
@@ -297,10 +334,9 @@ class _Observer:
         import os as os_module
 
         import comfy.patcher_extension as extension
-        from aiohttp.web_routedef import RouteTableDef
+        import torch.nn.modules.module as module_api
         original_wrappers = extension.get_all_wrappers
         original_getitem = os_module._Environ.__getitem__
-        original_route = RouteTableDef.route
         observer = self
 
         def getenv(env, key):
@@ -315,10 +351,6 @@ class _Observer:
                     frame = frame.f_back
             return original_getitem(env, key)
 
-        def route(table, method, path, **kwargs):
-            observer.routes.add(f'{method} {path}')
-            return original_route(table, method, path, **kwargs)
-
         def wrappers(kind, options, is_model_options=False):
             if options is not None and all(options is not old for old in observer.options):
                 observer.options.append(options)
@@ -327,7 +359,17 @@ class _Observer:
 
         extension.get_all_wrappers = wrappers
         os_module._Environ.__getitem__ = getenv
-        RouteTableDef.route = route
+        def observe_global_registration(original):
+            def register(*args, **kwargs):
+                if observer.active:
+                    observer.findings.add('unsupported global forward hook')
+                return original(*args, **kwargs)
+            return register
+
+        # Registration observation retains even hooks removed on the same
+        # adapter line, or installed transiently during the real sample step.
+        for name in ('register_module_forward_hook', 'register_module_forward_pre_hook'):
+            setattr(module_api, name, observe_global_registration(getattr(module_api, name)))
         sys.addaudithook(self.audit)
         sys.settrace(self.trace)
         self.active = True
@@ -357,9 +399,10 @@ def _run(request):
     shapes = None
     try:
         for owner, (filename, symbol) in entries.items():
-            spec = importlib.util.spec_from_file_location('_h3_kit_' + owner.replace('.', '_'), filename)
+            spec = importlib.util.spec_from_file_location('_h3_kit_' + owner.encode().hex(), filename)
             sys.path.insert(0, str(Path(filename).parent))
             module = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = module
             spec.loader.exec_module(module)
             getattr(module, symbol)(context)
             observer.capture()
