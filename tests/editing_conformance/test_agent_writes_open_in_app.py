@@ -994,7 +994,7 @@ def test_native_params_saved_child_loader(tmp_path):
     assert clip['params'] == expected
 
 
-@pytest.mark.parametrize('operation', ['doc.patch', 'timeline.duplicate', 'shot.set', 'text-binding.set', 'timeline.inverse', 'timeline.restore', 'occurrence.create', 'occurrence.delete', 'occurrence.duplicate',
+@pytest.mark.parametrize('operation', ['doc.patch', 'timeline.assembled-target', 'timeline.duplicate', 'shot.set', 'text-binding.set', 'timeline.inverse', 'timeline.restore', 'occurrence.create', 'occurrence.delete', 'occurrence.duplicate',
                                        'occurrence.fork', 'occurrence.place-shared', 'clip.anchor', 'occurrence.add-media', 'occurrence.swap-media', 'shot.pool', 'placement.create', 'placement.unplace', 'placement.move', 'clip.move', 'clip.trim', 'clip.split', 'clip.set', 'clip.set-params',
                                        'clip.add', 'clip.add-media', 'clip.swap-media', 'clip.duplicate-media', 'clip.delete', 'track.create', 'track.set'])
 def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
@@ -1078,6 +1078,11 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         command = capture_text_binding_set(original, 'occurrence:occ-A',
                                            {'kind': 'voiceover_script', 'slot': None},
                                            text=text_pin, verified_text=verified)
+    elif operation == 'timeline.assembled-target':
+        from astrid.sdk.timeline._command_state import State
+        members = ['parent/clip:' + row['id'] for row in State(original).collection('parent', 'clip')]
+        command = {'schema_version': 1, 'op': 'timeline.assembled-target', 'version': '1',
+                   'select': ref, 'args': {'replace_clips': members}}
     elif operation == 'doc.patch':
         from astrid.sdk.timeline._command_state import ABSENT
         from tests.editing_conformance.test_doc_patch_v2 import change, patch
@@ -1188,6 +1193,8 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     else:
         command = capture_track_set(original, 'parent/track:picture', values={'label': 'Qualified'})
     plan = execute(original, [command], verified_media=verified, inverse_records=inverse_records, closures=closures, resolve_inputs=resolver)
+    if operation == 'timeline.assembled-target':
+        assert plan.records[0]['writes'] == []
     (tmp_path / 'native-command-output.json').write_text(json.dumps(plan.bundle, sort_keys=True))
     authored = copy.deepcopy(plan.bundle['parent']['config'])
     edited = Checkout(plan.bundle, path=tmp_path / 'native-draft.json')
