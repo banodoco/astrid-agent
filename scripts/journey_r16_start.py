@@ -34,6 +34,8 @@ def admit_candidate(manifest: dict, candidate: dict, raw: bytes) -> None:
         raise ValueError('candidate must be newer than Release 15')
     if hashlib.sha256(raw).hexdigest() != candidate.get('manifest_sha256'):
         raise ValueError('candidate manifest hash mismatch')
+    if json.loads(raw) != manifest:
+        raise ValueError('candidate manifest document differs from hashed bytes')
     for name in ('agent', 'runtime'):
         if not isinstance(manifest.get(name), dict) or manifest[name].get('sha') != candidate[name]:
             raise ValueError(f'candidate {name} pin mismatch')
