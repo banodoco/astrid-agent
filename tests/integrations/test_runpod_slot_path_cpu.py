@@ -330,6 +330,8 @@ def _drive(slot, tmp_path, monkeypatch, real_runtime, tuple_sources, extra_class
                     "output_rows": [{key: row.get(key) for key in ("name", "role", "output_port")}
                                     for row in result.get("outputs", []) if isinstance(row, dict)],
                 }
+                (tmp_path / "public-local-job-result-summary.json").write_text(
+                    json.dumps(provider.actual_job_result, sort_keys=True))
                 result_summary = {"status": "succeeded", "manifest": "out/manifest.json"}
             provider.actual_job_cleanup = not Path(temporary).exists()
             return result_summary, tree
@@ -581,6 +583,12 @@ def test_h3_av_through_the_runpod_machine(tmp_path, monkeypatch, real_runtime, t
     with _drive(("video", "h3"), tmp_path, monkeypatch, real_runtime, tuple_sources,
                 extra_classes=h3_classes, call=call, machine_identity=True, execute_uploaded_job=True,
                 pinned_install=pinned_h3_managed_install) as (client, project_id, provider, result):
+        (tmp_path / "public-facade-result-summary.json").write_text(json.dumps({
+            "ok": result.ok, "task_id": result.task_id, "kernel_attempt_id": result.kernel_attempt_id,
+            "run_dir": result.run_dir, "image_paths": result.image_paths,
+            "manifest_keys": sorted(result.manifest) if isinstance(result.manifest, dict) else None,
+            "manifest_outputs": (result.manifest or {}).get("outputs") if isinstance(result.manifest, dict) else None,
+        }, sort_keys=True, default=str))
         assert result.ok, json.dumps(result.to_dict(), default=str)[:4000]
         delivered = deliver_generation(result, client=client, out=tmp_path / "delivered", project=project_id)
         assert delivered, "nothing was delivered"
