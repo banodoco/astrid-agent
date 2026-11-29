@@ -365,3 +365,45 @@ def test_native_word_anchor_pure(tmp_path):
     path = tmp_path / 'pure-bundle.json'
     path.write_text(json.dumps(plan.bundle, sort_keys=True))
     assert json.loads(path.read_text()) == plan.bundle
+
+
+@pytest.mark.parametrize('operation', ['clip.swap-media', 'clip.duplicate-media'])
+def test_native_parent_media_pure(operation, tmp_path):
+    from astrid.sdk.timeline._command_state import State
+    from astrid.sdk.timeline.commands import execute
+
+    if operation == 'clip.swap-media':
+        from astrid.sdk.timeline.native_occurrence_media_commands import capture_parent_swap_media
+        from tests.editing_conformance.test_recipe_parent_media import TARGET, parent_input
+        bundle, old, new, verified = parent_input()
+        command = capture_parent_swap_media(bundle, TARGET, old, new, verified_media=verified)
+        ref = TARGET
+    else:
+        from tests.editing_conformance.test_prepared_video_birth import capture, case
+        bundle, old, new, verified = case()
+        command = capture(bundle, old, new, verified)
+        ref = 'parent/clip:born'
+    plan = execute(bundle, [command], verified_media=verified)
+    assert State(plan.bundle).entity(ref)['asset'] == new['asset']
+    path = tmp_path / 'pure-bundle.json'
+    path.write_text(json.dumps(plan.bundle, sort_keys=True))
+    assert json.loads(path.read_text()) == plan.bundle
+
+
+def test_native_media_admission_dependency_only(tmp_path):
+    from astrid.sdk.timeline.commands import execute
+    from tests.editing_conformance.test_doc_patch_v2 import bundle
+
+    from tests.sdk.test_timeline_commit_provider_document import MEDIA
+    media = MEDIA
+    pin = {'media_id': media, 'content_digest': media}
+    command = {'schema_version': 1, 'op': 'media.admit', 'version': '1', 'select': None,
+               'args': {'inputs': [{'pin': pin}]}}
+    original = bundle()
+    plan = execute(original, [command], verified_media=[{'object_id': media, 'pin': pin}])
+    assert plan.bundle == original
+    assert plan.records[0]['writes'] == []
+    assert plan.records[0]['dependencies'][0]['pin'] == pin
+    path = tmp_path / 'pure-guard-record.json'
+    path.write_text(json.dumps(plan.records, sort_keys=True))
+    assert json.loads(path.read_text()) == plan.records
