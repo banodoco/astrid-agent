@@ -37,7 +37,10 @@ source time. Times are seconds unless explicitly expressed in frames or samples;
 negative values count back from the relevant end and `end` names that end.
 H3 works on a 24 fps frame grid. Use exact fractions where necessary. A timeline
 still holds one or four frames; the remaining time can be generated. The dry
-run shows resolved boundaries and refusals; inspect it before submitting.
+run shows requested intent, effective boundaries and delivered coverage; compare
+them and resolve named refusals before submitting. `describe` lists kinds, fields,
+limits and availability: use only currently supported combinations. Soft timed
+guides are not available yet; use references for whole-shot influence.
 
 | Kind | Where it lives | What it does |
 | --- | --- | --- |
@@ -86,6 +89,6 @@ Use `astrid generate video --entry h3 --template h3:NAME` with the required
 fills and `--dry-run`. Supply assets through the entry's input contract; see
 `astrid generate video --entry h3 --help`. Inspect the selected occurrence,
 resolved assets, boundaries and warnings. `--write FILE` saves a filled request;
-submit the checked request through the same entry without `--dry-run` when
-ready. A dry run proves admission, not visual or voice quality. H3 inference
+reopen it through normal request admission with the same asset map before
+submitting through the same entry without `--dry-run` when ready. A dry run proves admission, not visual or voice quality. H3 inference
 requires a qualified RunPod worker; see [compute profiles](../../../../docs/reference/compute-profiles.md).

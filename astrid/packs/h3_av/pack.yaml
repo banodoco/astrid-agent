@@ -46,7 +46,8 @@ agent:
   - generate video --entry h3
   required_context:
   - docs/SKILL.md
-  - schemas/request.v2.json
+  - docs/reference.md
+  - astrid generate templates list
 documentation:
   kind: skill
   path: docs/SKILL.md

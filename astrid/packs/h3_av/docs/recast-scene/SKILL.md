@@ -25,3 +25,12 @@ across time and listen across cuts. Keep a shot in progress until its planned
 changes are covered; the owner judges and approves the take. Assemble approved
 shots, inspect the cut boundaries and render when asked. Use the timeline
 skills for shot planning, transcripts and review.
+
+For a silent reaction, a prompt or an ordinary audio reference does not force
+silence. Until an admitted recipe covers the case, make a 24 fps source clip
+from the still with a silent audio track, then use a source-backed video edit
+that keeps its first four frames and a fixed silent audio replacement over the
+remaining matching span. Supply the silent WAV as the replacement, not merely
+as a voice reference. Check the delivered audio level and the picture; a
+lossy source clip does not preserve the original still bit for bit. This
+workaround requires authoring a v2 request and dry-running it.
