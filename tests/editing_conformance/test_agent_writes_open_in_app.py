@@ -753,3 +753,60 @@ def test_saved_edit_all_millisecond_fields_are_integers(tmp_path):
                 walk(item, f'{path}[{index}]')
     walk(document)
     assert checked, 'fixture must contain millisecond fields'
+
+
+def test_native_clip_delete_saved_app_loader(tmp_path):
+    from astrid.sdk.timeline.commands import execute
+    from tests.editing_conformance.fixture_loader import load_fixture
+
+    golden = load_fixture(Path(__file__).parent / 'fixtures' / 'recipe_clip_delete.json')
+    original = golden['bundle']
+    original['parent']['config']['bundle'] = {'schema_version': 1, 'itemsBySchemaRef': {}}
+    plan = execute(original, [golden['command']])
+    selected = golden['command']['select'].split('/clip:')[-1]
+    checkout = Checkout(plan.bundle, path=tmp_path / 'draft.json')
+    checkout.save(quiet=True)
+    parent = Checkout.load(checkout.path).bundle['parent']
+    seed = tmp_path / 'provider.json'
+    seed.write_text(json.dumps({'config': parent['config'], 'registry': parent['registry'],
+                                'bundle': parent['config']['bundle']}))
+    result = open_bundle(seed)
+    assert result.returncode == 0, result.stderr
+    loaded = json.loads(result.stdout)
+    assert selected not in {action['id'] for row in loaded['rows'] for action in row['actions']}
+    assert sum(len(row['actions']) for row in loaded['rows']) > 0
+
+
+@pytest.mark.parametrize('fixture', ['recipe_m2_clip_split.json', 'recipe_m2_clip_trim.json',
+                                    'recipe_m2_clip_add.json', 'recipe_m2_parent_media.json'])
+def test_native_golden_saved_app_loader(fixture, tmp_path):
+    import copy
+    from astrid.sdk.timeline.commands import execute
+    from astrid.sdk.timeline.commit import _digest, bundle_from_document
+    from tests.editing_conformance.fixture_loader import load_fixture
+
+    golden = load_fixture(Path(__file__).parent / 'fixtures' / fixture)
+    source = golden['input']
+    payload = source['parent_revision']['payload']
+    payload['config']['bundle'] = {'schema_version': 1, 'itemsBySchemaRef': {}}
+    source['parent_revision']['content_digest'] = _digest(payload)
+    plan = execute(bundle_from_document(source), golden['commands'], verified_media=golden.get('verified_media', ()))
+    authored_clips = copy.deepcopy(plan.bundle['parent']['config']['clips'])
+    checkout = Checkout(plan.bundle, path=tmp_path / 'draft.json')
+    checkout.save(quiet=True)
+    parent = Checkout.load(checkout.path).bundle['parent']
+    path = tmp_path / 'provider.json'
+    path.write_text(json.dumps({'config': parent['config'], 'registry': parent.get('registry', {'assets': {}}),
+                                'bundle': parent['config']['bundle']}))
+    result = open_bundle(path)
+    assert result.returncode == 0, result.stderr
+    loaded = json.loads(result.stdout)
+    for track in parent['config'].get('tracks', []):
+        expected = [clip['id'] for clip in parent['config']['clips'] if clip['track'] == track['id']]
+        assert loaded['clipOrder'][track['id']] == expected
+    assert any(loaded['clipOrder'].values())
+    fields = ('id', 'track', 'at', 'from', 'to', 'hold')
+    authored = [{key: clip[key] for key in fields if key in clip}
+                for clip in authored_clips]
+    opened = [{key: clip[key] for key in fields if key in clip} for clip in loaded['config']['clips']]
+    assert opened == authored
