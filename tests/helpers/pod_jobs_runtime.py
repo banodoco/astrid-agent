@@ -60,8 +60,10 @@ elif args[:2] == ["engines", "status"]:
 elif args[:2] == ["action", "run"]:
     request = json.loads(pathlib.Path(option("--request")).read_text())
     assets = json.loads(pathlib.Path(option("--asset-map")).read_text())
+    assert request["version"] == 2
+    assert {row["asset"] for row in request["media"]} <= assets.keys()
     assert assets and all(pathlib.Path(value).is_file() for value in assets.values())
-    seconds = request["output"]["duration"]
+    seconds = request["duration"]
     record("h3:" + str(seconds))
     prompt = {"1":{"class_type":"VHS_VideoCombine", "inputs":{"save_output":True, "seconds":seconds}}}
     base = os.environ["POD_JOBS_COMFY_URL"]
@@ -80,7 +82,7 @@ elif args[:2] == ["action", "run"]:
     receipt.write_text(json.dumps({"states":{"final_composition_publication":{"status":"verified", "evidence":{"publication":{"object_id":"sha256:" + hashlib.sha256(video).hexdigest()}}}}, "publication_contract":{"final_composition_publication":"verified"}}))
     manifest = out / "05-compose/retrieved/composition-manifest.json"
     manifest.parent.mkdir(parents=True)
-    manifest.write_text(json.dumps({"fixture":"fake-comfy-cpu", "prompt":request["content"]["prompt"], "duration":seconds}))
+    manifest.write_text(json.dumps({"fixture":"fake-comfy-cpu", "prompt":request["prompt"], "duration":seconds}))
     print(json.dumps({"ok":True, "out":str(out), "receipt":str(receipt), "manifest":str(manifest)}))
 else:
     raise SystemExit("unexpected fixture action " + repr(args))

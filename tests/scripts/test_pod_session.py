@@ -27,11 +27,11 @@ sys.modules[spec.name] = ps
 spec.loader.exec_module(ps)
 
 REQUEST = {
-    "version": 1, "operation": "generate", "source": None, "output": {"duration": 9},
-    "content": {"prompt": "A short shot."}, "changes": {"video": [], "audio": []},
-    "references": [{"asset": "img1", "purpose": "appearance"}, {"asset": "img2", "purpose": "style"}],
-    "overrides": {},
+    "version": 2, "duration": 9, "prompt": "A short shot.",
+    "media": [{"id": "img1", "asset": "img1", "role": "reference", "modality": "image"},
+              {"id": "img2", "asset": "img2", "role": "reference", "modality": "image"}],
 }
+
 TOKEN_HOLDER = {}
 
 
@@ -999,11 +999,11 @@ def test_clip_and_s0_requests_are_derived(tmp_path):
     clip, smoke = ps.derive_requests(path)
     assert clip == path.read_bytes()
     clip_json, smoke_json = json.loads(clip), json.loads(smoke)
-    assert clip_json["output"]["duration"] == 9 and smoke_json["output"]["duration"] == 1
-    assert smoke_json | {"output": clip_json["output"]} == clip_json
+    assert clip_json["duration"] == 9 and smoke_json["duration"] == 1
+    assert smoke_json | {"duration": clip_json["duration"]} == clip_json
     assert list(smoke_json) == list(clip_json)
     for bad in (1, 8, 9.5, "9", None):
-        path.write_text(json.dumps(REQUEST | {"output": {"duration": bad}}))
+        path.write_text(json.dumps(REQUEST | {"duration": bad}))
         with pytest.raises(ps.SessionError):
             ps.derive_requests(path)
 
@@ -1011,8 +1011,8 @@ def test_clip_and_s0_requests_are_derived(tmp_path):
 def test_uploaded_requests_and_asset_map(tmp_path, video):
     session, pod, code, _ = run_session(tmp_path, video)
     assert code == 0
-    assert json.loads(pod.puts[f"{ps.CLIP_DIR}/request.json"])["output"]["duration"] == 9
-    assert json.loads(pod.puts[f"{ps.CLIP_DIR}/smoke-request.json"])["output"]["duration"] == 1
+    assert json.loads(pod.puts[f"{ps.CLIP_DIR}/request.json"])["duration"] == 9
+    assert json.loads(pod.puts[f"{ps.CLIP_DIR}/smoke-request.json"])["duration"] == 1
     amap = json.loads(pod.puts[f"{ps.CLIP_DIR}/asset-map.json"])
     assert amap == {"img1": "/root/clip/inputs/img1.png", "img2": "/root/clip/inputs/img2.png"}
     assert all(path in pod.puts for path in amap.values())
@@ -1030,6 +1030,30 @@ def test_asset_map_must_cover_the_request(tmp_path):
     (tmp_path / "m.json").write_text(json.dumps({"img1": str(tmp_path / "a.png")}))
     with pytest.raises(ps.SessionError, match="img2"):
         ps.remote_asset_map(tmp_path / "m.json", REQUEST)
+
+
+@pytest.mark.parametrize("role,modality", [("timeline", "video"), ("timeline", "audio"),
+                                          ("reference", "image"), ("speaker", "audio")])
+def test_v2_asset_map_covers_every_media_binding(tmp_path, role, modality):
+    request = REQUEST | {"media": [{"id": "bound", "asset": "bound", "role": role,
+                                    "modality": modality}]}
+    asset = tmp_path / "bound.bin"
+    asset.write_bytes(b"preserve asset bytes")
+    mapping = tmp_path / "map.json"
+    mapping.write_text(json.dumps({"different": str(asset)}))
+    with pytest.raises(ps.SessionError, match="bound"):
+        ps.remote_asset_map(mapping, request)
+    mapping.write_text(json.dumps({"bound": str(asset)}))
+    remote, uploads = ps.remote_asset_map(mapping, request)
+    assert remote == {"bound": "/root/clip/inputs/bound.bin"}
+    assert uploads == {remote["bound"]: asset}
+
+
+def test_v1_clip_refuses_before_derivation(tmp_path):
+    path = tmp_path / "request.json"
+    path.write_text(json.dumps({"version": 1, "output": {"duration": 9}}))
+    with pytest.raises(ps.SessionError, match="version 2"):
+        ps.derive_requests(path)
 
 
 # ---- (e) sanity command and the remote scripts ---------------------------------------------------

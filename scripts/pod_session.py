@@ -202,13 +202,10 @@ def load_jobs(path: Path) -> list[dict]:
                 raise SessionError(f"job {jid}: unsafe asset id")
             job["assets"] = {a: local_file(p) for a, p in assets.items()}
             request = json.loads(job["request"].read_bytes())
-            needed = {r.get("asset") for r in request.get("references", []) if isinstance(r, dict)}
-            source = request.get("source")
-            if isinstance(source, dict) and source.get("asset"):
-                needed.add(source["asset"])
+            needed = request_assets(request)
             if needed - job["assets"].keys():
                 raise SessionError(f"job {jid}: missing assets {sorted(needed - job['assets'].keys())}")
-            job.setdefault("prompt", (request.get("content") or {}).get("prompt", ""))
+            job.setdefault("prompt", request.get("prompt", ""))
         else:
             command = job.get("command")
             if isinstance(command, list) and command and all(isinstance(a, str) for a in command):
@@ -310,15 +307,23 @@ class JobBudget:
 # ---------------------------------------------------------------------------------------------
 
 def derive_requests(clip_path: Path) -> tuple[bytes, bytes]:
-    """Return (clip request bytes unchanged, S0 request bytes with output.duration 1)."""
+    """Return (clip request bytes unchanged, S0 request bytes with duration 1)."""
     raw = Path(clip_path).read_bytes()
     clip = json.loads(raw)
-    duration = (clip.get("output") or {}).get("duration") if isinstance(clip, dict) else None
+    duration = clip.get("duration") if isinstance(clip, dict) else None
+    if not isinstance(clip, dict) or clip.get("version") != 2:
+        raise SessionError("the clip request must be public H3 version 2")
     if duration != CLIP_SECONDS or isinstance(duration, bool):
-        raise SessionError(f"the clip request must have output.duration {CLIP_SECONDS}, found {duration!r}")
+        raise SessionError(f"the clip request must have duration {CLIP_SECONDS}, found {duration!r}")
     smoke = copy.deepcopy(clip)
-    smoke["output"]["duration"] = SMOKE_SECONDS
+    smoke["duration"] = SMOKE_SECONDS
     return raw, (json.dumps(smoke, indent=2, ensure_ascii=False) + "\n").encode()
+
+
+def request_assets(request: dict) -> set[str]:
+    """All v2 media bindings, including timeline, speaker and reference assets."""
+    return {row["asset"] for row in request.get("media", [])
+            if isinstance(row, dict) and isinstance(row.get("asset"), str)}
 
 
 def remote_asset_map(local_map: Path, request: dict) -> tuple[dict[str, str], dict[str, Path]]:
@@ -326,7 +331,7 @@ def remote_asset_map(local_map: Path, request: dict) -> tuple[dict[str, str], di
     mapping = json.loads(Path(local_map).read_text(encoding="utf-8"))
     if not isinstance(mapping, dict) or not mapping:
         raise SessionError("the asset map must be a non-empty JSON object")
-    needed = {r.get("asset") for r in request.get("references", []) if isinstance(r, dict)}
+    needed = request_assets(request)
     missing = sorted(a for a in needed if a not in mapping)
     if missing:
         raise SessionError(f"the asset map lacks assets the request references: {', '.join(map(str, missing))}")
@@ -2496,7 +2501,8 @@ class JobListSession(Session):
                           if p.suffix.lower() in (".mp4", ".png", ".jpg", ".jpeg", ".webp")]
             if references:
                 reference = references[0]
-                source = json.loads(job["request"].read_bytes()).get("source")
+                source = next((row for row in json.loads(job["request"].read_bytes()).get("media", [])
+                               if row.get("role") == "timeline" and row.get("modality") == "video"), None)
                 if isinstance(source, dict) and source.get("asset") in job["assets"]:
                     asset = source["asset"]
                     candidate = job["packet"] / "inputs" / "assets" / (asset + job["assets"][asset].suffix)
