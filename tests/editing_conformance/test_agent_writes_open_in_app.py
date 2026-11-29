@@ -155,3 +155,22 @@ def test_native_nested_golden(fixture, case, tmp_path):
     path = tmp_path / 'pure-command-output.json'
     path.write_text(json.dumps(output, sort_keys=True))
     assert document_from_bundle(bundle_from_document(json.loads(path.read_text()))) == output
+
+
+def test_detached_cli_edit_saved_app_loader(tmp_path):
+    from astrid.packs.timeline import cli as timeline_cli
+    from tests.editing_conformance.app_open.fixture_recipe import build
+
+    checkout = build(tmp_path)
+    checkout.save(quiet=True)
+    parsed = timeline_cli.build_parser(None).parse_args([
+        'edit', '--file', str(checkout.path), '--clip', 'video', '--at', '2'])
+    assert parsed.handler(parsed) == 0
+    parent = Checkout.load(checkout.path).bundle['parent']
+    path = tmp_path / 'provider.json'
+    path.write_text(json.dumps({'config': parent['config'], 'registry': parent['registry'],
+                                'bundle': parent['config']['bundle']}))
+    result = open_bundle(path)
+    assert result.returncode == 0, result.stderr
+    loaded = json.loads(result.stdout)
+    assert next(action for row in loaded['rows'] for action in row['actions'] if action['id'] == 'video')['start'] == 2
