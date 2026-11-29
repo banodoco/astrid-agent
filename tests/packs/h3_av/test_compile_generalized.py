@@ -215,6 +215,29 @@ def _prepared(
     return prepare_request(request, asset_map=asset_map)
 
 
+def _prepared_v2(tmp_path: Path, document):
+    from PIL import Image
+    from tests.packs.h3_av.test_native_v2_contract import _av
+
+    source = tmp_path / "source.mkv"
+    _av(source, frames=96, color="blue", frequency=440)
+    mask = tmp_path / "mask.png"
+    Image.new("L", (1024, 576), 255).save(mask)
+    reference = tmp_path / "reference.png"
+    Image.new("RGB", (32, 32), "blue").save(reference)
+    return prepare_request(normalize_request(document), asset_map={
+        "source.mp4": str(source), "mask.png": str(mask), "reference.png": str(reference),
+    })
+
+
+def _native_edit_document(*, during):
+    return {"version": 2, "prompt": "Keep the shot and replace the spoken line.", "duration": 4,
+            "media": [{"id": "source", "asset": "source.mp4", "role": "timeline", "modality": "video",
+                       "at": {"frame": 0}, "range": [0, 4],
+                       "edit": [{"stream": "video", "during": during, "mask": {"asset": "mask.png"}}]}],
+            "settings": {"steps": 12, "seed": 7}}
+
+
 def test_audio_regeneration_fails_closed_without_legacy_edit_dispatch(tmp_path: Path) -> None:
     with pytest.raises(CompilationError, match="Advanced legacy changes are outside SPEC-MIN"):
         compile_preparation(_prepared(tmp_path, _request()), out_dir=tmp_path / "compiled")
@@ -223,11 +246,9 @@ def test_audio_regeneration_fails_closed_without_legacy_edit_dispatch(tmp_path: 
 def test_imported_v1_regional_change_binds_native_red_mask(tmp_path: Path) -> None:
     from vibecomfy.cli_loader import load_workflow_any
 
-    request = _request(changes={
-        "video": [{"during": [1, 3], "area": {"rectangle": [0, 0, 100, 100]},
-                   "mask_asset": "mask.png", "action": "generate"}], "audio": [],
-    })
-    compiled = compile_preparation(_prepared(tmp_path, request, masks=True), out_dir=tmp_path / "compiled")
+    compiled = compile_preparation(
+        _prepared_v2(tmp_path, _native_edit_document(during=[1, 3])), out_dir=tmp_path / "compiled",
+    )
     workflow = load_workflow_any(compiled["workflow"]["workflow.py"]["path"])
     api = workflow.compile("api", run_inputs=compiled["workflow_inputs"])
     mask = next(node for node in api.values() if node["class_type"] == "ImageToMask")
@@ -240,11 +261,9 @@ def test_imported_v1_regional_change_binds_native_red_mask(tmp_path: Path) -> No
 
 
 def test_native_masked_edit_source_binding_matches_worker_contract(tmp_path: Path) -> None:
-    request = _request(changes={
-        "video": [{"during": [0, 4], "area": {"rectangle": [0, 0, 100, 100]},
-                   "mask_asset": "mask.png", "action": "generate"}], "audio": [],
-    })
-    compiled = compile_preparation(_prepared(tmp_path, request, masks=True), out_dir=tmp_path / "compiled")
+    compiled = compile_preparation(
+        _prepared_v2(tmp_path, _native_edit_document(during=[0, 4])), out_dir=tmp_path / "compiled",
+    )
     workflow_path = compiled["workflow"]["workflow.py"]["path"]
     kwargs = {"run_inputs": compiled["workflow_inputs"], "expected_source_node": "99", "expected_source_field": "video"}
 
@@ -259,19 +278,16 @@ def test_native_masked_edit_source_binding_matches_worker_contract(tmp_path: Pat
 
 @pytest.mark.parametrize("count", [0, 1, 2])
 def test_native_continuation_binds_zero_one_or_two_actual_reference_slots(tmp_path: Path, count: int) -> None:
-    request = normalize_request(
-        {
-            "version": 1,
-            "operation": "continue",
-            "source": {"asset": "source.mp4", "range": [0, 4]},
-            "output": {"duration": 7},
-            "content": {"prompt": "Continue the action without a reset."},
-            "changes": {"video": [{"during": [4, 7], "area": {"full_frame": True}, "action": "generate"}], "audio": [{"during": [4, 7], "action": "generate"}]},
-            "references": [{"asset": "reference.png", "purpose": "appearance"} for _ in range(count)],
-            "overrides": {"seed": 9},
-        }
-    )
-    compiled = compile_preparation(_prepared(tmp_path, request, references=True), out_dir=tmp_path / f"compiled-{count}")
+    document = {
+        "version": 2, "prompt": "Continue the action without a reset.", "duration": 7,
+        "continuation": True,
+        "media": [{"id": "source", "asset": "source.mp4", "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0, 4]},
+                  *[{"asset": "reference.png", "role": "reference", "modality": "image"}
+                    for _ in range(count)]],
+        "settings": {"seed": 9},
+    }
+    compiled = compile_preparation(_prepared_v2(tmp_path, document), out_dir=tmp_path / f"compiled-{count}")
     inputs = compiled["workflow_inputs"]
     assert inputs["prompt"] == "Continue the action without a reset."
     assert inputs["duration"] == 124 / 24
