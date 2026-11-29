@@ -1,0 +1,54 @@
+import json
+
+import pytest
+
+from scripts import journey_r16_live as live
+from scripts.journey_r16_start import R15
+
+
+def test_live_install_uses_served_bytes_and_checks_installed_identity(tmp_path, monkeypatch):
+    raw = json.dumps({'release': 15, 'agent': {'sha': R15['agent']},
+                      'runtime': {'sha': R15['runtime']}}).encode()
+    fetched = []
+    def get(url):
+        fetched.append(url)
+        return json.dumps({'app': R15['app']}).encode() if url.endswith('build.json') else raw
+    monkeypatch.setattr(live, '_get', get)
+    def export(app, source, *, served_app_sha):
+        assert served_app_sha == R15['app']
+        source.mkdir()
+        manifest = source / 'install-manifest.json'
+        manifest.write_bytes(raw)
+        return manifest, {'source': 'pinned'}
+    monkeypatch.setattr(live, 'export_release15', export)
+    calls = []
+    monkeypatch.setattr(live.journey, 'bootstrap', lambda *args: calls.append(args))
+    version_root = tmp_path / 'version'
+    version_root.mkdir()
+    (version_root / 'manifest.json').write_bytes(raw)
+    monkeypatch.setattr(live.journey, 'installation', lambda root, data: (version_root / 'version.json', data, {'root': str(version_root)}))
+    monkeypatch.setattr(live.journey, 'healthy', lambda data: {'runtime_instance_id': 'live'})
+    evidence = tmp_path / 'evidence'
+    args = dict(app=tmp_path / 'app', root=tmp_path / 'root', data=tmp_path / 'data',
+                evidence=evidence, origin='https://astrid.haus')
+    result = live.install_release15(**args)
+    assert fetched == ['https://astrid.haus/build.json', 'https://astrid.haus/install-manifest.json']
+    assert calls[0][2:4] == ('bash', 'install')
+    assert result['installed']['app'] == R15['app']
+    assert (evidence / 'served-manifest.json').read_bytes() == raw
+    assert (evidence / 'installed-manifest.json').read_bytes() == raw
+
+
+def test_foreign_origin_is_rejected_before_network(tmp_path):
+    with pytest.raises(ValueError, match='origin'):
+        live.install_release15(app=tmp_path, root=tmp_path, data=tmp_path,
+                               evidence=tmp_path, origin='https://example.com')
+
+
+def test_wrong_served_build_stops_before_install(tmp_path, monkeypatch):
+    monkeypatch.setattr(live, '_get', lambda url: b'{"app":"wrong"}' if url.endswith('build.json') else b'{}')
+    monkeypatch.setattr(live.journey, 'bootstrap', lambda *args: pytest.fail('must not install'))
+    with pytest.raises(ValueError, match='identity'):
+        live.install_release15(app=tmp_path, root=tmp_path, data=tmp_path,
+                               evidence=tmp_path / 'evidence', origin='https://astrid.haus')
+    assert (tmp_path / 'evidence' / 'served-build.json').exists()

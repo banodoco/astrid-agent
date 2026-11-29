@@ -1,0 +1,49 @@
+"""Live Release-15 installation primitive for the R16 staged journey.
+
+The caller owns the run root and service cleanup. The served App must already
+be available at the supplied URL through the journey's HTTPS intercept.
+"""
+import json
+from pathlib import Path
+import urllib.request
+
+from . import ci_journey as journey
+from .journey_r16_start import admit_served_manifest, export_release15
+
+
+def _get(url):
+    request = urllib.request.Request(url, headers={'Cache-Control': 'no-cache'})
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=30) as response:
+        return response.read()
+
+
+def install_release15(*, app: Path, root: Path, data: Path, evidence: Path, origin: str):
+    """Read served bytes, install their pinned R15 source, and verify selected bytes.
+
+    The URL must refer to the currently active journey-controlled hosted App;
+    its intercept is owned by the caller and must be cleaned up independently.
+    """
+    if origin != 'https://astrid.haus':
+        raise ValueError('served identity must use the hosted App origin')
+    evidence.mkdir(parents=True, exist_ok=True)
+    build = _get(origin + '/build.json')
+    (evidence / 'served-build.json').write_bytes(build)
+    raw = _get(origin + '/install-manifest.json')
+    (evidence / 'served-manifest.json').write_bytes(raw)
+    served_app_sha = json.loads(build)['app']
+    admitted = admit_served_manifest(raw, served_app_sha=served_app_sha)
+    source = evidence / 'release15-source'
+    manifest, exported = export_release15(app, source, served_app_sha=served_app_sha)
+    if manifest.read_bytes() != raw:
+        raise ValueError('served manifest differs from pinned Release 15 App bytes')
+    journey.bootstrap(source, manifest, 'bash', 'install', evidence, root, data)
+    version_path, _, version = journey.installation(root, data)
+    installed_raw = (Path(version['root']) / 'manifest.json').read_bytes()
+    (evidence / 'installed-manifest.json').write_bytes(installed_raw)
+    installed = admit_served_manifest(installed_raw, served_app_sha=served_app_sha)
+    if installed != admitted:
+        raise ValueError('installed manifest differs from served Release 15 bytes')
+    discovery = journey.healthy(data)
+    return {'manifest': raw.decode('utf-8'), 'served_app_sha': served_app_sha,
+            'installed': installed, 'source': exported, 'version_path': str(version_path),
+            'discovery': discovery}
