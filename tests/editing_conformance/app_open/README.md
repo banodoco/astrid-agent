@@ -1,15 +1,18 @@
-# Preliminary App parser/loader probe
+# Agent writes and App-open conformance (interim)
 
-This is **incomplete**, not the Release 16 qualification harness or row 3 projection. It tests only a saved transcript refresh association and two parser mutations. The loader is seeded with its default empty config and registry, so this does not demonstrate that any clip opens. Other routes, native operations, deterministic media fixture, projection, timing and composition checks, network guard, and dependency negative preflights are not implemented.
+The tests in `../test_agent_writes_open_in_app.py` use a versioned fixture recipe, real Agent writers, local checkout save/reload, and the real App `parseTimelineBundle`, `InMemoryDataProvider` and `loadTimelineJsonFromProvider`. Selected detached checkout, edit, apply, undo, redo and transcript refresh paths load three media clips. Native command outputs marked pure-only are serialized test artifacts, not persisted drafts or Runtime publications. Current coverage and failures are recorded outside the checkout in `/home/user/codex/q5/out/coverage.json` and logs; this is not a qualification pass.
 
-From sibling checkouts, install App dependencies using `npm ci --legacy-peer-deps`, set up Agent with `bash scripts/worker-env/agent-setup.sh`, then run:
+`fixture_recipe.py` builds one 16x16 red PNG, one 16x16 blue FFV1 30-fps one-second MKV and one mono 8-kHz one-second silent PCM WAV with local ffmpeg; recipe v1 writes exact invocation, hashes and byte counts to `manifest.json`. The test builds twice and compares hashes. This host uses ffmpeg 6.1.1-3ubuntu5, Node 22.23.5 (App `.nvmrc` says 20.19.4), Python 3.13.18. The fixture is not yet a valid publishable candidate: its CLI diagnostic says `candidate.source_mapping must be an object`.
+
+Prerequisites are explicit failures: App checkout, node_modules, Node, tsx, tsconfig, parser, composition parser, provider and loader. Default App path is the sibling `astrid-app`; `ASTRID_APP_ROOT` can override in direct runs, but `scripts/worker-env/agent-pytest.sh` uses `env -i` and does not forward it. Do not edit that wrapper. App imports use `.mts`, App `tsx`, and `TSX_TSCONFIG_PATH` set to the App tsconfig. Tests deny Python IP socket and DNS calls, set `sitecustomize` for Python children, and preload the Node socket/DNS guard for children; entrypoints also import the Node guard. Unix-domain IPC remains available. This defense is in addition to the required network namespace, not a substitute for it. Negative preflights construct scratch checkouts and assert failures; no real App files are modified.
 
 ```sh
 cd /home/user/codex/q5/astrid-agent
 unshare -rn -- bash scripts/worker-env/agent-pytest.sh -q -rA tests/editing_conformance/test_agent_writes_open_in_app.py
+unshare -rn -- bash scripts/worker-env/agent-pytest.sh -q -rA tests/sdk/test_timeline_sync.py tests/packs/timeline/test_cli_commit_move.py tests/editing_conformance/test_recipe_occurrence_create.py tests/packs/timeline/test_cli_media.py
 ```
 
-The `.mts` bridge takes a path to a JSON object containing a `bundle` property and optionally App provider `config` and `registry` seeds. It calls the App's actual `parseTimelineBundle`, `InMemoryDataProvider`, and `loadTimelineJsonFromProvider`, printing loader JSON. The test uses the sibling `astrid-app` path: the worker pytest wrapper clears `ASTRID_APP_ROOT`. The bridge uses the App's `tsx` and `TSX_TSCONFIG_PATH` for aliases. The process must be isolated externally; this probe has no internal network guard. The output is not the versioned row 3 projection and must not be used for journey comparison.
+The bridge accepts a JSON object with a saved `bundle` and optional `config`, `registry`, and `composition`. It calls the direct bundle parser and, when present, `parseShotComposition`, then calls the provider and loader. The two mutation tests remove `assetId` and `schema_version` from an actual saved refresh bundle. The one-frame tests independently check integer ms for 30 and 30000/1001 fps. The composition parser test uses the App's own fixture, not an Agent-produced composition.
 
 ## Row 3 snapshot projection (v1)
 
