@@ -810,3 +810,33 @@ def test_native_golden_saved_app_loader(fixture, tmp_path):
                 for clip in authored_clips]
     opened = [{key: clip[key] for key in fields if key in clip} for clip in loaded['config']['clips']]
     assert opened == authored
+
+
+@pytest.mark.parametrize('fixture', ['recipe_parent_media.json', 'recipe_m2_app_clip_scalar_fields.json',
+                                    'recipe_m2_occurrence_delete.json', 'recipe_m2_occurrence_duplicate.json'])
+def test_native_bundle_saved_app_loader(fixture, tmp_path):
+    import copy
+    from astrid.sdk.timeline.commands import execute
+    from tests.editing_conformance.fixture_loader import load_fixture
+
+    golden = load_fixture(Path(__file__).parent / 'fixtures' / fixture)
+    original = golden['bundle']
+    original['parent']['config']['bundle'] = {'schema_version': 1, 'itemsBySchemaRef': {}}
+    commands = golden.get('commands', [golden.get('command')])
+    plan = execute(original, commands, verified_media=golden.get('verified_media', ()))
+    authored = copy.deepcopy(plan.bundle['parent']['config']['clips'])
+    checkout = Checkout(plan.bundle, path=tmp_path / 'draft.json')
+    checkout.save(quiet=True)
+    parent = Checkout.load(checkout.path).bundle['parent']
+    path = tmp_path / 'provider.json'
+    path.write_text(json.dumps({'config': parent['config'], 'registry': parent['registry'],
+                                'bundle': parent['config']['bundle']}))
+    result = open_bundle(path)
+    assert result.returncode == 0, result.stderr
+    loaded = json.loads(result.stdout)
+    fields = ('id', 'track', 'at', 'from', 'to', 'hold')
+    assert [{k: c[k] for k in fields if k in c} for c in loaded['config']['clips']] == [
+        {k: c[k] for k in fields if k in c} for c in authored]
+    for track in parent['config'].get('tracks', []):
+        assert loaded['clipOrder'][track['id']] == [c['id'] for c in authored if c['track'] == track['id']]
+    assert any(loaded['clipOrder'].values())
