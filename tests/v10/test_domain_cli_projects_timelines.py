@@ -815,8 +815,8 @@ def test_a_completed_render_prints_its_video_handle(capsys) -> None:
     assert rc == 0
     data = json.loads(capsys.readouterr().out)["data"]
     assert data["video"] == "run:R-1/video#0"
-    # Plan 59 emits a shell-quoted materialization command (33ac96188).
-    assert data["export"] == "media open --project demo 'run:R-1/video#0' --materialize --cache-root ./rendered-video"
+    # The export hint names the render run, which `runs open` resolves.
+    assert data["export"] == "runs open R-1 --project demo --no-open"
 
 
 def test_timelines_render_detach_is_explicit_and_truthfully_labeled(capsys) -> None:

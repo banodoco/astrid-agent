@@ -171,8 +171,18 @@ def test_render_export_suggestion_uses_media_open_materialization_flags():
         outputs={"managed_outputs": [{"output_port": "video", "ordinal": 0}]},
     )
     suggestion = _render_video_handle(result, "demo")["export"]
-    assert suggestion == (
-        "media open --project demo 'run:run-123/video#0' --materialize --cache-root ./rendered-video"
+    assert suggestion == "runs open run-123 --project demo --no-open"
+
+    # The hint must parse with the real `runs` parser, not just match text.
+    import shlex
+
+    from astrid.core.cli.domain_runs import build_parser
+
+    tokens = shlex.split(suggestion)
+    assert tokens[0] == "runs"
+    parsed = build_parser(None).parse_args(tokens[1:])
+    assert (parsed.command, parsed.run_id, parsed.project, parsed.no_open) == (
+        "open", "run-123", "demo", True,
     )
 
 
