@@ -51,12 +51,17 @@ def test_rejects_non_object_inputs():
 
 
 def reupdate_evidence():
+    import hashlib
+    import json
+    from scripts.journey_r16_start import installed_manifest_bytes
     data = evidence()
     request = {**data['request'], 'operation_id': 'e' * 32}
-    candidate = {'release': 16, 'agent': 'f' * 40, 'runtime': '9' * 40, 'manifest_sha256': '8' * 64}
+    raw = json.dumps({'release': 16, 'agent': {'sha': 'f' * 40}, 'runtime': {'sha': '9' * 40}})
+    candidate = {'release': 16, 'agent': 'f' * 40, 'runtime': '9' * 40,
+                 'manifest': raw, 'manifest_sha256': hashlib.sha256(raw.encode()).hexdigest()}
     record = {'request': request, 'final': {'state': 'terminal', 'operation_id': 'e' * 32, 'outcome': 'updated'},
               'served': {'/install': 1, '/install-manifest.json': 1}, 'intercept_reverted': True}
-    final = {'tuple': {'release': 16, 'agent': 'f' * 40, 'runtime': '9' * 40}, 'manifest_sha256': '8' * 64,
+    final = {'tuple': {'release': 16, 'agent': 'f' * 40, 'runtime': '9' * 40}, 'manifest_sha256': hashlib.sha256(installed_manifest_bytes(raw.encode())).hexdigest(),
              'health': {'status': 'ok', 'identity': {'release': 16}}}
     return dict(record=record, candidate=candidate, final=final, first_operation='a' * 32)
 
@@ -64,6 +69,18 @@ def reupdate_evidence():
 def test_reupdate_binds_new_hosted_operation_and_candidate():
     from scripts.journey_r16_receipts import hosted_reupdate_errors
     assert hosted_reupdate_errors(**reupdate_evidence()) == []
+
+
+def test_raw_manifest_must_bind_both_hash_and_candidate_pins():
+    from scripts.journey_r16_receipts import hosted_reupdate_errors
+    data = reupdate_evidence()
+    assert data['candidate']['manifest_sha256'] != data['final']['manifest_sha256']
+    data['candidate']['manifest'] += ' '
+    assert hosted_reupdate_errors(**data)
+    data = reupdate_evidence()
+    data['candidate']['agent'] = 'a' * 40
+    data['final']['tuple']['agent'] = 'a' * 40
+    assert hosted_reupdate_errors(**data)
 
 
 @pytest.mark.parametrize('field', ['same-operation', 'wrong-outcome', 'wrong-terminal-operation', 'manifest-not-served',

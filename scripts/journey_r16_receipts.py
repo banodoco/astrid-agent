@@ -17,6 +17,26 @@ else:
 OPERATION = re.compile(r'^[0-9a-f]{32}$')
 
 
+def installed_hash(candidate: dict) -> str | None:
+    """Bind served raw bytes to the frozen tuple before hashing installer serialization."""
+    import hashlib
+    import json
+    if __package__:
+        from .journey_r16_start import installed_manifest_bytes
+    else:
+        from journey_r16_start import installed_manifest_bytes
+    try:
+        raw = candidate['manifest'].encode('utf-8')
+        manifest = json.loads(raw)
+        if (hashlib.sha256(raw).hexdigest() != candidate['manifest_sha256']
+                or manifest['release'] != candidate['release']
+                or any(manifest[k]['sha'] != candidate[k] for k in ('agent', 'runtime'))):
+            return None
+        return hashlib.sha256(installed_manifest_bytes(raw)).hexdigest()
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+
+
 def failed_hosted_attempt_errors(record: dict, journal: dict, candidate: dict, staged: dict) -> list[str]:
     """Bind the failed request, staged manifest and transaction to the same candidate.
 
@@ -59,7 +79,7 @@ def failed_hosted_attempt_errors(record: dict, journal: dict, candidate: dict, s
             or not isinstance(candidate.get('app'), str) or re.fullmatch(r'[0-9a-f]{40}', candidate['app']) is None
             or not isinstance(candidate.get('manifest_sha256'), str)
             or re.fullmatch(r'[0-9a-f]{64}', candidate['manifest_sha256']) is None
-            or staged.get('manifest_sha256') != candidate['manifest_sha256']
+            or installed_hash(candidate) is None or staged.get('manifest_sha256') != installed_hash(candidate)
             or not isinstance(health, dict) or health.get('status') != 'ok'
             or not isinstance(health_identity, dict) or health_identity.get('release') != candidate['release']
             or not isinstance(staged.get('runtime_instance_id'), str) or not staged['runtime_instance_id']):
@@ -150,7 +170,7 @@ def hosted_reupdate_errors(record: dict, candidate: dict, final: dict, first_ope
             or candidate['release'] <= 15 or installed.get('release') != candidate['release']
             or any(installed.get(key) != candidate.get(key) or not isinstance(candidate.get(key), str)
                    or re.fullmatch(r'[0-9a-f]{40}', candidate[key]) is None for key in ('agent', 'runtime'))
-            or final.get('manifest_sha256') != candidate.get('manifest_sha256')
+            or installed_hash(candidate) is None or final.get('manifest_sha256') != installed_hash(candidate)
             or not isinstance(candidate.get('manifest_sha256'), str)
             or re.fullmatch(r'[0-9a-f]{64}', candidate['manifest_sha256']) is None
             or not isinstance(health, dict) or health.get('status') != 'ok'
@@ -213,10 +233,10 @@ def receipt_errors(receipt: dict) -> list[str]:
     import subprocess
     from pathlib import Path
     if __package__:
-        from .journey_r16_start import admit_served_manifest
+        from .journey_r16_start import admit_served_manifest, installed_manifest_bytes
         from .journey_r16_projection import load_snapshot, compare
     else:
-        from journey_r16_start import admit_served_manifest
+        from journey_r16_start import admit_served_manifest, installed_manifest_bytes
         from journey_r16_projection import load_snapshot, compare
     if not isinstance(receipt, dict) or receipt.get('format') != 'astrid-r16-journey/v1':
         return ['missing or unsupported journey receipt']
@@ -264,8 +284,10 @@ def receipt_errors(receipt: dict) -> list[str]:
         rollback = s['rollback']
         errors.extend('rollback: ' + e for e in rollback_errors(request=failed['record']['request'], job=rollback['job'],
                       journal=journal, before=baseline['installed'], after=rollback['installed']))
+        import hashlib
+        r15_installed_hash = hashlib.sha256(installed_manifest_bytes(admission['manifest'].encode('utf-8'))).hexdigest()
         for observation in (baseline['installed'], rollback['installed']):
-            if observation['manifest_sha256'] != admitted['manifest_sha256'] or observation['served_app_sha'] != admitted['app']:
+            if observation['manifest_sha256'] != r15_installed_hash or observation['served_app_sha'] != admitted['app']:
                 raise ValueError('restored App or manifest differs from admitted R15')
         if rollback['opened_project'] != fixture['project'] or rollback['opened_revision'] != s['candidate_save']['revision']:
             raise ValueError('old Runtime did not open candidate-saved project')

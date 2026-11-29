@@ -17,7 +17,8 @@ def complete_receipt():
     rollback = evidence()
     rollback['journal']['candidate']['identity'] = {'release': 16}
     for item in (rollback['before'], rollback['after']):
-        item['manifest_sha256'] = admitted['manifest_sha256']
+        from scripts.journey_r16_start import installed_manifest_bytes
+        item['manifest_sha256'] = hashlib.sha256(installed_manifest_bytes(manifest.encode())).hexdigest()
         item['served_app_sha'] = R15['app']
     initial = reupdate_evidence()
     final = reupdate_evidence()
