@@ -54,8 +54,9 @@ def network_and_preflight(monkeypatch):
 
 
 def fixture_stored(media, source):
-    from astrid.sdk.media_transcript import transcript_document_id
+    from astrid.sdk.media_transcript import build_transcript, transcript_document_id
     stored = _stored(media, source, [(0, 0.5, 'fixture')])
+    stored['content'] = build_transcript(media, 'seg', 'fixture', [(0, 0.5, 'fixture')], source_id=source)
     stored['document_id'] = transcript_document_id('p', media, source)
     stored['project_id'] = 'p'
     return stored
@@ -994,7 +995,7 @@ def test_native_params_saved_child_loader(tmp_path):
 
 
 @pytest.mark.parametrize('operation', ['doc.patch', 'timeline.inverse', 'timeline.restore', 'occurrence.create', 'occurrence.delete', 'occurrence.duplicate',
-                                       'occurrence.fork', 'occurrence.place-shared', 'occurrence.add-media', 'occurrence.swap-media', 'shot.pool', 'placement.create', 'placement.unplace', 'placement.move', 'clip.move', 'clip.trim', 'clip.split', 'clip.set', 'clip.set-params',
+                                       'occurrence.fork', 'occurrence.place-shared', 'clip.anchor', 'occurrence.add-media', 'occurrence.swap-media', 'shot.pool', 'placement.create', 'placement.unplace', 'placement.move', 'clip.move', 'clip.trim', 'clip.split', 'clip.set', 'clip.set-params',
                                        'clip.add', 'clip.add-media', 'clip.swap-media', 'clip.duplicate-media', 'clip.delete', 'track.create', 'track.set'])
 def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     import copy
@@ -1098,6 +1099,17 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     elif operation == 'placement.move':
         from astrid.sdk.timeline.native_placement_commands import capture_placement
         command = capture_placement(original, 'parent', 'video', 2, ownership='parent')
+    elif operation == 'clip.anchor':
+        from astrid.sdk.timeline.commit import _digest
+        from astrid.sdk.timeline.native_word_anchor import capture_anchor
+        stored = fixture_stored(media, source)
+        pin = {'document_id': stored['document_id'], 'version': stored['version'],
+               'content_digest': _digest(stored['content'])}
+        document = {**stored, 'kind': 'media.transcript', 'content_digest': pin['content_digest']}
+        original['source_mapping'].setdefault('pinned_documents', []).append({'pin': pin, 'document': document})
+        choice = {'source': 'occurrence:occ-A/clip:a-music', 'document': pin,
+                  'word_ids': [stored['content']['segments'][0]['words'][0]['id']]}
+        command = capture_anchor(original, ref, 'on', 'fixture', choice)
     elif operation == 'clip.move':
         command = capture_move(original, ref, 2)
     elif operation == 'clip.trim':
@@ -1209,6 +1221,9 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     assert loaded['transcriptReferences']['associations']
     if operation == 'doc.patch':
         assert loaded['config']['qualifier'] == {'value': 1}
+    if operation == 'clip.anchor':
+        clip = next(c for c in loaded['config']['clips'] if c['id'] == 'video')
+        assert clip['app']['astrid']['word_anchors']['on']['word_ids']
     if operation == 'timeline.inverse':
         assert next(c for c in loaded['config']['clips'] if c['id'] == 'video')['at'] == 1
     if operation == 'timeline.restore':
