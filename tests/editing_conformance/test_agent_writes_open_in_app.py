@@ -986,7 +986,7 @@ def test_native_params_saved_child_loader(tmp_path):
 
 
 @pytest.mark.parametrize('operation', ['doc.patch', 'occurrence.create', 'occurrence.delete', 'occurrence.duplicate',
-                                       'occurrence.fork', 'occurrence.place-shared', 'placement.move', 'clip.move', 'clip.trim', 'clip.split', 'clip.set', 'clip.set-params',
+                                       'occurrence.fork', 'occurrence.place-shared', 'placement.create', 'placement.unplace', 'placement.move', 'clip.move', 'clip.trim', 'clip.split', 'clip.set', 'clip.set-params',
                                        'clip.add', 'clip.add-media', 'clip.delete', 'track.create', 'track.set'])
 def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     import copy
@@ -1000,7 +1000,9 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     from astrid.sdk.timeline.native_parent_media_commands import capture_clip_add_media
     from tests.editing_conformance.app_open.fixture_recipe import build
 
-    checkout = build(tmp_path, no_child_intent=operation == 'clip.delete')
+    placement_case = operation in ('placement.create', 'placement.unplace')
+    checkout = build(tmp_path, no_child_intent=operation == 'clip.delete' or placement_case,
+                     placement_ready=placement_case)
     checkout.save(quiet=True)
     source = words.default_source_order()[0]
     media = checkout.bundle['parent']['registry']['assets']['audio']['media_id']
@@ -1036,6 +1038,20 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     elif operation == 'occurrence.place-shared':
         from astrid.sdk.timeline.native_occurrence_shared import capture_occurrence_place_shared
         command = capture_occurrence_place_shared(original, 'occurrence:occ-A', 'shared-occ', on=8)
+    elif placement_case:
+        from astrid.sdk.timeline.native_placement_commands import capture_placement_create, capture_placement_unplace
+        pin = {'asset': 'placed-image', 'generation_id': 'fixture-generation', 'variant_id': 'fixture-variant',
+               'object_id': original['parent']['registry']['assets']['image']['media_id'],
+               'catalog_digest': 'sha256:' + 'b' * 64}
+        verified = [{'selection': pin, 'media_type': 'image/png', 'size': (tmp_path / 'image.png').stat().st_size}]
+        created = capture_placement_create(original, 'occurrence:occ-A', 'placed-image', pin, 1, 1,
+                                           ownership='occurrence', verified_media=verified)
+        if operation == 'placement.unplace':
+            original = execute(original, [created], verified_media=verified).bundle
+            command = capture_placement_unplace(original, 'occurrence:occ-A', 'placed-image', ownership='occurrence')
+            verified = ()
+        else:
+            command = created
     elif operation == 'placement.move':
         from astrid.sdk.timeline.native_placement_commands import capture_placement
         command = capture_placement(original, 'parent', 'video', 2, ownership='parent')
@@ -1094,6 +1110,16 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     elif operation == 'occurrence.fork':
         assert any(row['shot_id'] == 'fork-shot' for row in saved['placements'])
     parent = saved['parent']
+    if placement_case:
+        from astrid.sdk.timeline._command_state import State
+        shot_id = State(saved).occurrence('occurrence:occ-A')['shot_id']
+        child = saved['shots'][shot_id]['internal_timeline']
+        child_path = tmp_path / 'child-provider.json'
+        child_path.write_text(json.dumps({'config': child, 'registry': child['registry'], 'bundle': child['bundle']}))
+        child_result = open_bundle(child_path)
+        assert child_result.returncode == 0, child_result.stderr
+        ids = [clip['id'] for clip in json.loads(child_result.stdout)['config']['clips']]
+        assert ('placed-image' in ids) == (operation == 'placement.create')
     path = tmp_path / 'provider.json'
     path.write_text(json.dumps({'config': parent['config'], 'registry': parent['registry'],
                                 'bundle': parent['config']['bundle']}))

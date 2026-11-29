@@ -15,7 +15,7 @@ from tests.editing_conformance.fixture_loader import load_fixture
 ROOT = Path(__file__).resolve().parents[2] / 'fixtures' / 'timeline_editing'
 
 
-def build(directory: Path, *, no_child_intent: bool = False) -> Checkout:
+def build(directory: Path, *, no_child_intent: bool = False, placement_ready: bool = False) -> Checkout:
     directory.mkdir(parents=True, exist_ok=True)
     # A single deterministic frame, a silent PCM stream, and a lossless video.
     commands = [
@@ -48,6 +48,13 @@ def build(directory: Path, *, no_child_intent: bool = False) -> Checkout:
     raw['parent']['registry'] = registry
     raw['parent']['config'].update({'tracks': tracks, 'clips': clips, 'output': {'fps': 30, 'resolution': '16x16', 'file': 'out.mp4'},
                                     'bundle': {'schema_version': 1, 'itemsBySchemaRef': {}}})
+    if placement_ready:
+        for placement in raw['placements']:
+            placement.setdefault('placement', {})['track'] = 'picture'
+        for shot in raw['shots'].values():
+            internal = shot['internal_timeline']
+            internal['tracks'].append({'id': 'picture', 'kind': 'visual'})
+            internal['bundle'] = {'schema_version': 1, 'itemsBySchemaRef': {}}
     # The delete recipe refuses any declared timeline relation anywhere in the
     # closure. Its deliberately relation-free variant is still three-media.
     if no_child_intent:
