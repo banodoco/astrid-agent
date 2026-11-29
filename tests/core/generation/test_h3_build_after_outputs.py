@@ -135,15 +135,42 @@ def test_h3_builds_the_same_request_from_the_kinds_plain_inputs(tmp_path):
     document, assets = hooks._plain_request({"prompt": "a kite", "frames": 72, "seed": 7}, {"image_ref": "/x/look.png"}, Facts)
     assert assets == {"image_ref": "/x/look.png"}
     value = request_module.normalize_request(document).value
-    assert value["operation"] == "generate" and value["output"]["duration"] == 3.0 and value["overrides"] == {"seed": 7}
-    assert value["references"] == [{"asset": "image_ref", "purpose": "appearance"}]
+    expected = {"version": 2, "prompt": "a kite", "duration": 3.0, "settings": {"seed": 7},
+                "media": [{"id": "look", "asset": "image_ref", "role": "reference", "modality": "image"}]}
+    assert request_module.normalize_request(document).canonical == request_module.normalize_request(expected).canonical
 
     document, assets = hooks._plain_request({"prompt": "as water"}, {"video_ref": "/x/clip.mp4"}, Facts)
     assert assets == {"video_ref": "/x/clip.mp4"}
     value = request_module.normalize_request(document).value
-    assert value["operation"] == "edit" and value["source"] == {"asset": "video_ref", "range": [0.0, 2.5]}
-    assert value["output"]["duration"] == 2.5
+    expected = {"version": 2, "prompt": "as water", "duration": 2.5, "settings": {},
+                "media": [{"id": "source", "asset": "video_ref", "role": "timeline", "modality": "video",
+                           "at": {"frame": 0}, "range": [0.0, 2.5], "edit": [
+                               {"stream": "video", "during": [0.0, 2.5], "mask": {"full_frame": True}}]}]}
+    assert request_module.normalize_request(document).canonical == request_module.normalize_request(expected).canonical
 
     for bad in ({}, {"prompt": "x"}, {"prompt": "x", "image_ref": "a.png", "video_ref": "b.mp4"}, {"image_ref": "a.png"}):
         with pytest.raises(ValueError, match="request.*or a prompt with exactly one of"):
             hooks._plain_request(bad, {}, Facts)
+
+
+@pytest.mark.parametrize("change", ["request", "asset"])
+def test_h3_rebuild_refuses_different_input_without_overwriting_custody(tmp_path, change):
+    entry = entries.find_entry("h3")
+    source = _video(tmp_path / "source.mp4", frames=57)
+    request = json.loads(REQUEST.read_text())
+    asset_map = {request["media"][0]["asset"]["id"]: str(source), "source": str(source)}
+    inputs = {"request": str(REQUEST), "asset_map": asset_map}
+    job = tmp_path / "job"
+    entries.build_entry(entry, inputs, job)
+    state_path = job / "h3" / "build-state.json"
+    before = state_path.read_bytes()
+    if change == "asset":
+        source.write_bytes(source.read_bytes() + b"changed")
+    else:
+        request["prompt"] = "A different request"
+        changed_request = tmp_path / "changed.json"
+        changed_request.write_text(json.dumps(request))
+        inputs["request"] = str(changed_request)
+    with pytest.raises(ValueError, match="output directory already exists"):
+        entries.build_entry(entry, inputs, job)
+    assert state_path.read_bytes() == before
