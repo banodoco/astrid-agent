@@ -133,6 +133,14 @@ def validate_pair_provenance(rows: Mapping[str, Any]) -> None:
         for pair in pairs:
             if not isinstance(pair, Mapping):
                 raise ValueError(f'{kind}: refusal pair must be an object')
+            labels = pair.get('features')
+            if (not isinstance(labels, (list, tuple)) or len(labels) != 2
+                    or any(not isinstance(label, str) or not label.strip() or label != label.strip()
+                           or not label.isprintable() for label in labels)
+                    or len(set(labels)) != 2):
+                raise ValueError(f'{kind}: conflict features must be exactly two distinct nonempty literal labels')
+            if any(not isinstance(pair.get(field), str) or not pair[field].strip() for field in ('reason', 'fix')):
+                raise ValueError(f'{kind}: conflict reason and fix must be nonempty strings')
             classification = pair.get('pair_kind')
             if classification not in ('model_failure', 'arrangement_limit', 'capability_limit', 'request_validation'):
                 raise ValueError(f'{kind}: refusal pair needs an explicit provenance kind')
@@ -198,7 +206,8 @@ def assemble_snapshot(
             _local_schema(p.fields['parameters_schema'], p.id)
             jsonschema.Draft202012Validator.check_schema(thaw(p.fields['parameters_schema']))
         except (jsonschema.ValidationError, jsonschema.SchemaError) as exc:
-            raise ValueError(f'{p.id}: invalid H3 contribution: {exc.message}') from None
+            location = '.'.join(str(part) for part in exc.path)
+            raise ValueError(f'{p.id}: invalid H3 contribution at {location}: {exc.message}') from None
         sockets = p.fields.get('sockets', ())
         if len(set(sockets)) != len(sockets) or any(s not in SOCKETS for s in sockets):
             raise ValueError(f'{p.id}: invalid sockets')
@@ -234,6 +243,14 @@ def assemble_snapshot(
     effective = {}
     features = (set(facts.get('features', ())) | requested | set(used_kinds)
                 | {f'kind={kind}' for kind in used_kinds})
+    external_ids = {provider.id for provider in providers}
+    for kind in sorted(set(used_kinds)):
+        if kinds[kind] not in external_ids:
+            continue  # Native validation retains its existing order and messages.
+        for pair in sorted(rows[kind].get('conflicts', ()), key=lambda item: tuple(sorted(item['features']))):
+            first, second = sorted(pair['features'])
+            if first in features and second in features:
+                raise ValueError(f"{first} and {second}: {pair['reason']}; {pair['fix']}")
     for p in active:
         f = p.fields
         for dependency in f.get('dependencies', ()):

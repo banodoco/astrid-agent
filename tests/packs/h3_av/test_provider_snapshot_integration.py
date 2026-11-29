@@ -137,7 +137,7 @@ def test_preparation_snapshot_rejects_corruption_before_graph_artifacts(tmp_path
     assert not (tmp_path / 'compile').exists()
 
 
-@pytest.mark.parametrize('failure', ['duplicate', 'version', 'absence', 'conflict', 'requirement', 'admit', 'action', 'feature', 'cost'])
+@pytest.mark.parametrize('failure', ['duplicate', 'version', 'absence', 'conflict', 'requirement', 'admit', 'action', 'feature', 'cost', 'declared_pair'])
 def test_injected_provider_refusals_precede_public_graph_compilation(tmp_path, monkeypatch, failure):
     from dataclasses import replace
     from astrid.core.generation import entries
@@ -171,6 +171,17 @@ def test_injected_provider_refusals_precede_public_graph_compilation(tmp_path, m
         fields = {**dict(provider.fields), 'footprint': {**dict(provider.fields['footprint']), 'refuses': ['kind=reference']}}
         injected = replace(injected, contributions=(replace(provider, fields=fields),))
         expected = 'declared footprint refusal'
+    elif failure == 'declared_pair':
+        from tests.packs.h3_av.test_provider_conflicts import _pair
+        from tests.packs.h3_av.test_provider_contributions import fixture
+        from astrid.packs.h3_av.shared.contributions import thaw
+        contribution = fixture()
+        fields = thaw(contribution.fields)
+        fields['capabilities']['fixture.tint']['conflicts'] = [_pair(['kind=prompt', 'kind=fixture.tint'])]
+        contribution = replace(contribution, fields=fields)
+        injected = ProviderInputs(contributions=(contribution,), used_kinds=('fixture.tint',),
+            admitted_actions=('fixture.palette',), available_requirements=('fixture.palette',))
+        expected = 'kind=fixture.tint and kind=prompt: fixture combinations are incompatible'
     elif failure == 'cost':
         from tests.packs.h3_av.test_provider_contributions import fixture
         from astrid.packs.h3_av.shared.contributions import thaw

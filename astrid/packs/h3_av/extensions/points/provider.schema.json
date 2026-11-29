@@ -291,7 +291,73 @@
             "type": "object"
           },
           "conflicts": {
-            "type": "array"
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "pair_kind",
+                "features",
+                "reason",
+                "fix"
+              ],
+              "properties": {
+                "pair_kind": {
+                  "enum": [
+                    "model_failure",
+                    "arrangement_limit",
+                    "capability_limit",
+                    "request_validation"
+                  ]
+                },
+                "features": {
+                  "type": "array",
+                  "minItems": 2,
+                  "maxItems": 2,
+                  "uniqueItems": true,
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^\\S(?:.*\\S)?$"
+                  }
+                },
+                "reason": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "fix": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "source_kind": {
+                  "enum": [
+                    "node_schema",
+                    "model_card",
+                    "astrid_rule"
+                  ]
+                },
+                "source_ref": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "message": {
+                  "type": "string"
+                },
+                "evidence": {
+                  "type": "object",
+                  "properties": {
+                    "run_reference": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "date": {
+                      "type": "string",
+                      "format": "date"
+                    }
+                  }
+                }
+              }
+            }
           },
           "node_requirements": {
             "type": "array",

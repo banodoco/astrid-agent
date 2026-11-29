@@ -183,3 +183,15 @@ Parameter schemas may use local fragments only. `$ref`, `$dynamicRef`,
 the base to another resource. The validator also uses a registry that cannot
 retrieve any resource, so metadata cannot cause network or filesystem resolution
 if a different reference keyword reaches the validator.
+
+Selected provider capability-row `conflicts` are enforced admission rules. A
+pair contains exactly two distinct, nonempty, printable literal feature labels,
+a reason and a fix. The selected feature set includes selected provider IDs,
+used kind IDs, their `kind=<id>` labels and explicit immutable job-fact feature
+labels. Matching uses exact set membership; it adds no expression or pattern
+language. Both labels must be present, and the owning capability row must be
+selected. Missing features or an unused row do not trigger its rule. Pair and
+provider input order cannot change the refusal; the refusal names both labels
+and gives the declared reason and fix. Model-failure pairs still require their
+observed evidence. Malformed feature declarations fail closed. Native rule
+accessors, evaluation order and messages remain unchanged.
