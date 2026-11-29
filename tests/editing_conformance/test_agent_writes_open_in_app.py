@@ -449,3 +449,27 @@ def test_detached_cli_apply_sheet_app_loader(tmp_path, monkeypatch):
     assert result.returncode == 0, result.stderr
     loaded = json.loads(result.stdout)
     assert next(action for row in loaded['rows'] for action in row['actions'] if action['id'] == 'video')['start'] == 2
+
+
+def test_cli_checkout_saved_app_loader(tmp_path, monkeypatch):
+    import copy
+    from astrid.packs.timeline import cli as timeline_cli
+    from astrid.sdk.timeline import store
+    from tests.editing_conformance.app_open.fixture_recipe import build
+
+    fixture = build(tmp_path / 'fixture')
+    monkeypatch.setattr(store, 'drafts_root', lambda: tmp_path / 'drafts')
+    monkeypatch.setattr(store, 'resolve_ids', lambda project, timeline, client=None: ('p', 't', 'rev-0'))
+    monkeypatch.setattr(store, 'fetch_bundle', lambda project, timeline, revision_id=None, client=None: copy.deepcopy(fixture.bundle))
+    parsed = timeline_cli.build_parser(None).parse_args(['checkout', 't', '--project', 'p'])
+    assert parsed.handler(parsed) == 0
+    path = store.draft_path('p', 't')
+    parent = Checkout.load(path).bundle['parent']
+    seed = tmp_path / 'provider.json'
+    seed.write_text(json.dumps({'config': parent['config'], 'registry': parent['registry'],
+                                'bundle': parent['config']['bundle']}))
+    result = open_bundle(seed)
+    assert result.returncode == 0, result.stderr
+    loaded = json.loads(result.stdout)
+    assert loaded['clipOrder']['picture'] == ['image', 'video']
+    assert loaded['clipOrder']['sound'] == ['audio']
