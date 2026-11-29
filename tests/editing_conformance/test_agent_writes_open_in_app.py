@@ -983,3 +983,68 @@ def test_native_params_saved_child_loader(tmp_path):
     assert result.returncode == 0, result.stderr
     clip = next(c for c in json.loads(result.stdout)['config']['clips'] if c['id'] == clip_id)
     assert clip['params'] == expected
+
+
+@pytest.mark.parametrize('operation', ['clip.move', 'clip.trim', 'clip.set', 'clip.set-params',
+                                       'clip.add', 'clip.delete', 'track.create', 'track.set'])
+def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
+    import copy
+    from astrid.sdk.timeline._clip_commands import capture_clip_add
+    from astrid.sdk.timeline._clip_scalar_commands import capture_clip_set
+    from astrid.sdk.timeline._scalar_commands import capture_clip_set_params, capture_track_set
+    from astrid.sdk.timeline._trim_commands import capture_clip_trim
+    from astrid.sdk.timeline.capture import capture_clip_delete, capture_move, capture_track_create
+    from astrid.sdk.timeline.commands import execute
+    from tests.editing_conformance.app_open.fixture_recipe import build
+
+    checkout = build(tmp_path)
+    checkout.save(quiet=True)
+    source = words.default_source_order()[0]
+    media = checkout.bundle['parent']['registry']['assets']['audio']['media_id']
+    monkeypatch.setattr(Checkout, 'open', classmethod(lambda cls, project, ref, client: checkout))
+    monkeypatch.setattr(cli_working, 'working_copy', lambda parsed, create: (checkout, True))
+    monkeypatch.setattr(words, 'load_timeline_transcripts', lambda *args, **kwargs: {
+        media: {source: _stored(media, source, [(0, 0.5, 'fixture')])}})
+    args = Namespace(client=object(), project='p', ref='cut', shot=None, run_missing=False,
+                     placement=None, dry_run=False, draft=None, use_source=source, use_document=None)
+    assert cli_working._cmd_transcripts_refresh(args) == 0
+    original = Checkout.load(checkout.path).bundle
+    ref = 'parent/clip:video'
+    row = {'id': 'extra-image', 'clipType': 'text', 'track': 'picture',
+           'at': 3, 'hold': 1, 'params': {'text': 'fixture'}}
+    if operation == 'clip.move':
+        command = capture_move(original, ref, 2)
+    elif operation == 'clip.trim':
+        command = capture_clip_trim(original, ref, in_s=0.2, out_s=0.8)
+    elif operation == 'clip.set':
+        command = capture_clip_set(original, ref, values={'hold': 0.5})
+    elif operation == 'clip.set-params':
+        command = capture_clip_set_params(original, ref, values={'fixture': 1})
+    elif operation == 'clip.add':
+        command = capture_clip_add(original, 'parent', row)
+    elif operation == 'clip.delete':
+        original = execute(original, [capture_clip_add(original, 'parent', row)]).bundle
+        command = capture_clip_delete(original, 'parent/clip:extra-image')
+    elif operation == 'track.create':
+        command = capture_track_create(original, 'parent', {'id': 'extra', 'kind': 'visual'})
+    else:
+        command = capture_track_set(original, 'parent/track:picture', values={'label': 'Qualified'})
+    plan = execute(original, [command])
+    (tmp_path / 'native-command-output.json').write_text(json.dumps(plan.bundle, sort_keys=True))
+    authored = copy.deepcopy(plan.bundle['parent']['config'])
+    edited = Checkout(plan.bundle, path=tmp_path / 'native-draft.json')
+    edited.save(quiet=True)
+    parent = Checkout.load(edited.path).bundle['parent']
+    path = tmp_path / 'provider.json'
+    path.write_text(json.dumps({'config': parent['config'], 'registry': parent['registry'],
+                                'bundle': parent['config']['bundle']}))
+    result = open_bundle(path)
+    assert result.returncode == 0, result.stderr
+    loaded = json.loads(result.stdout)
+    assert {'image', 'video', 'audio'}.issubset({clip['id'] for clip in loaded['config']['clips']})
+    assert loaded['transcriptReferences']['associations']
+    fields = ('id', 'track', 'asset', 'at', 'from', 'to', 'hold', 'volume', 'opacity', 'params')
+    assert [{k: c[k] for k in fields if k in c} for c in loaded['config']['clips']] == [
+        {k: c[k] for k in fields if k in c} for c in authored['clips']]
+    assert [(t['id'], t.get('label')) for t in loaded['tracks']] == [
+        (t['id'], t.get('label')) for t in authored['tracks']]
