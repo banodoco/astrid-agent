@@ -730,8 +730,12 @@ def test_occurrence_delivery_uses_each_trim_and_exact_stereo_clock(tmp_path: Pat
 
     source = tmp_path / "source.mkv"
     voice = tmp_path / "stereo.wav"
-    samples = array("h", ((index * 97 + channel * 12001) % 30001 - 15000
-                           for index in range(24000) for channel in range(2)))
+    samples = array("h", [0]) * (24000 * 2)
+    for origin in (2000, 14000):
+        for relative, left, right in ((0, -30000, 12001), (1, 0, -27003),
+                                      (17, 31001, 0), (1999, -7001, 22003)):
+            samples[(origin + relative) * 2] = left
+            samples[(origin + relative) * 2 + 1] = right
     with wave.open(str(voice), "wb") as wav:
         wav.setnchannels(2)
         wav.setsampwidth(2)
