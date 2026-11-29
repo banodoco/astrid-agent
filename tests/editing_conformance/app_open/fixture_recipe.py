@@ -30,6 +30,7 @@ def build(directory: Path) -> Checkout:
     # Consume both checked-in seeds so fixture changes are visible to this recipe.
     raw = load_fixture(ROOT / 'tiny.json')
     publishable = load_fixture(ROOT / 'tiny_publishable.json')
+    raw['schema_version'] = 1
     raw['base_parent'] = publishable['base_parent']
     tracks = [{'id': 'picture', 'kind': 'visual'}, {'id': 'sound', 'kind': 'audio'}]
     clips = [
@@ -44,4 +45,5 @@ def build(directory: Path) -> Checkout:
     raw['parent']['registry'] = registry
     raw['parent']['config'].update({'tracks': tracks, 'clips': clips, 'output': {'fps': 30, 'resolution': '16x16', 'file': 'out.mp4'},
                                     'bundle': {'schema_version': 1, 'itemsBySchemaRef': {}}})
+    Checkout._pin_initial_base(raw)
     return Checkout(raw, path=directory / 'draft.json')

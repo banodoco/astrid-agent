@@ -210,3 +210,28 @@ def test_row3_projection_and_path_diff(tmp_path):
     result = subprocess.run([sys.executable, str(diff), *map(str, files)], text=True, capture_output=True)
     assert result.returncode == 1
     assert json.loads(result.stdout)['differences_from_before_update']['after-rollback'][0]['path'] == '$.clips[1].at'
+
+
+def test_detached_cli_undo_redo_app_loader(tmp_path, monkeypatch):
+    from astrid.packs.timeline import cli as timeline_cli
+    from tests.editing_conformance.app_open.fixture_recipe import build
+
+    from astrid.sdk.timeline import store
+    monkeypatch.setattr(store, 'drafts_root', lambda: tmp_path)
+    checkout = build(tmp_path)
+    checkout.save(quiet=True)
+    parser = timeline_cli.build_parser(None)
+    edit = parser.parse_args(['edit', '--file', str(checkout.path), '--clip', 'video', '--at', '2'])
+    assert edit.handler(edit) == 0
+    monkeypatch.setattr(timeline_cli, '_edit_checkout', lambda parsed: Checkout.load(checkout.path))
+    for verb, start in [('undo', 1), ('redo', 2)]:
+        parsed = parser.parse_args([verb, '--project', 'p', 'cut'])
+        assert parsed.handler(parsed) == 0
+        parent = Checkout.load(checkout.path).bundle['parent']
+        path = tmp_path / f'{verb}.json'
+        path.write_text(json.dumps({'config': parent['config'], 'registry': parent['registry'],
+                                    'bundle': parent['config']['bundle']}))
+        result = open_bundle(path)
+        assert result.returncode == 0, result.stderr
+        loaded = json.loads(result.stdout)
+        assert next(action for row in loaded['rows'] for action in row['actions'] if action['id'] == 'video')['start'] == start
