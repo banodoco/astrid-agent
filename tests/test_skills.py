@@ -914,7 +914,9 @@ def test_timeline_main_skill_stays_under_budget_and_covers_first_run():
     assert "same Python that runs Astrid" in " ".join(body.split())
     assert "timelines create" in body and "t.add(path, at=at" in body
     assert 'Timeline.open("<project>", "<timeline>")' in body
-    assert "timelines visualize" in body and 'r[\"data\"][\"editor_url\"]' in body
+    assert "timelines visualize" in body and "editor_url" not in body
+    assert "/tools/video-editor?project=<project-id>&timeline=<timeline>" in body
+    assert "imports or reuses media by digest" in body
     assert "`timeline-series`" in body
     assert "astrid-timeline-series" not in body
     assert "Not possible yet" not in body
