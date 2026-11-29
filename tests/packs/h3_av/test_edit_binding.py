@@ -240,7 +240,7 @@ def test_per_operation_controls_fail_closed_on_other_native_routes(tmp_path, con
         raw["media"][0]["edit"][0]["during"] = [4, 5]
         raw["media"][0]["edit"][0][control] = value
         preparation = prepare_request(normalize_request(raw), asset_map=_assets(tmp_path))
-        message = "native-v2 continuation has no per-operation strength or seed binding"
+        message = r"^continuation=true does not support media\[\]\.edit\[\]\.strength or media\[\]\.edit\[\]\.seed; remove those controls or use separate jobs\.$"
     with pytest.raises(CompilationError, match=message):
         compile_preparation(preparation, out_dir=tmp_path / "rejected")
 
