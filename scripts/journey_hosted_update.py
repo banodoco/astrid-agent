@@ -865,7 +865,11 @@ def run_hosted_update(*, python: str | os.PathLike, app: Path, manifest: bytes, 
                     terminal_at = time.time()
                     if opened:
                         # The page that sent Update now, still open and never reloaded by the journey.
-                        record["page"]["live_result"] = live_result(opened.pop(), terminal_at)
+                        if expected_outcome == 'updated':
+                            record["page"]["live_result"] = live_result(opened.pop(), terminal_at)
+                        else:
+                            opened.pop().close()
+                            record["page"]["closed_after_rollback"] = True
                 except RuntimeError:
                     if tick is not None:
                         tick(None, final=True)  # Keep the last observation of the wait before the failure.
@@ -887,6 +891,9 @@ def run_hosted_update(*, python: str | os.PathLike, app: Path, manifest: bytes, 
         for live in opened:
             live.close()
         record["intercept_reverted"] = bool(stand_in.reverted.get("clean"))
+        evidence.mkdir(parents=True, exist_ok=True)
+        (evidence / "hosted-update-partial.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n",
+                                                              encoding="utf-8")
         capture_update_evidence(root, evidence, failed=failed or expected_outcome == 'rolled_back')
     return record
 

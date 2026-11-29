@@ -13,6 +13,7 @@ def evidence():
     journal = {'format': 'astrid-install-update/v1', 'operation_id': 'b' * 32, 'step': 'rolled_back',
                'update_job': {'operation_id': 'a' * 32}, 'old': {'root': '/program/versions/old'},
                'candidate': {'root': '/program/versions/new'}}
+    job['old_version'] = copy.deepcopy(journal['old'])
     health = {'status': 'ok', 'identity': {'release': 15, 'managed_by': None},
               'schema_digest': 'schema', 'protocol': 'workspace.v1'}
     before = {'version_id': 'old', 'identity': {'release': 15}, 'manifest_sha256': 'c' * 64,
@@ -32,6 +33,7 @@ def test_exact_hosted_operation_and_restored_tuple_pass():
     ('request', 'content_length', 1), ('request', 'authorization', True), ('request', 'cookie', True),
     ('request', 'status', 200), ('request', 'operation_id', 'bad'),
     ('job', 'operation_id', 'd' * 32), ('job', 'transaction_id', 'd' * 32), ('job', 'state', 'failed'),
+    ('job', 'old_version', {'root': '/program/versions/other'}),
     ('journal', 'format', 'other'), ('journal', 'step', 'complete'), ('journal', 'operation_id', 'bad'),
     ('journal', 'update_job', {}), ('journal', 'old', {}), ('journal', 'candidate', {}),
     ('after', 'version_id', 'new'), ('after', 'identity', {}), ('after', 'manifest_sha256', 'd' * 64),

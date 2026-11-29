@@ -118,6 +118,8 @@ def rollback_errors(*, request: dict, job: dict, journal: dict, before: dict, af
         errors.append('restored release, Agent and Runtime are not the admitted R15 tuple')
     old = journal.get('old')
     candidate = journal.get('candidate')
+    if not isinstance(old, dict) or job.get('old_version') != old:
+        errors.append('worker accepted old version does not match the rollback transaction')
     if (not isinstance(old, dict) or not isinstance(candidate, dict)
             or not isinstance(old.get('root'), str) or not old['root']
             or not isinstance(candidate.get('root'), str) or not candidate['root']
@@ -283,6 +285,15 @@ def receipt_errors(receipt: dict) -> list[str]:
                 or not fault['evidence']):
             raise ValueError('forced health failure and cleanup not established')
         rollback = s['rollback']
+        if __package__:
+            from .journey_r16_fault_evidence import proof_errors
+        else:
+            from journey_r16_fault_evidence import proof_errors
+        proof = fault['proof']
+        errors.extend('fault proof: ' + e for e in proof_errors(
+            job=rollback['job'], journal=journal, phases=proof['phases'], witness=proof['witness'],
+            installer_log=proof['installer_log'], last_run=proof['last_run'], port=proof['port'],
+            candidate_instance=failed['staged']['runtime_instance_id'], candidate_release=candidate['release']))
         errors.extend('rollback: ' + e for e in rollback_errors(request=failed['record']['request'], job=rollback['job'],
                       journal=journal, before=baseline['installed'], after=rollback['installed']))
         import hashlib
