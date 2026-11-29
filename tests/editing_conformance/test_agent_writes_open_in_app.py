@@ -53,12 +53,12 @@ def network_and_preflight(monkeypatch):
     monkeypatch.setenv('NODE_OPTIONS', (os.environ.get('NODE_OPTIONS', '') + ' --require=' + str(guard / 'node-guard.cjs')).strip())
 
 
-def fixture_stored(media, source):
+def fixture_stored(media, source, project="p"):
     from astrid.sdk.media_transcript import build_transcript, transcript_document_id
     stored = _stored(media, source, [(0, 0.5, 'fixture')])
     stored['content'] = build_transcript(media, 'seg', 'fixture', [(0, 0.5, 'fixture')], source_id=source)
-    stored['document_id'] = transcript_document_id('p', media, source)
-    stored['project_id'] = 'p'
+    stored['document_id'] = transcript_document_id(project, media, source)
+    stored['project_id'] = project
     return stored
 
 
@@ -996,7 +996,7 @@ def test_native_params_saved_child_loader(tmp_path):
 
 @pytest.mark.parametrize('operation', ['doc.patch', 'producer.guard', 'timeline.init', 'timeline.assembled-target', 'timeline.duplicate', 'shot.set', 'text-binding.set', 'timeline.inverse', 'timeline.restore', 'occurrence.create', 'occurrence.delete', 'occurrence.duplicate',
                                        'occurrence.fork', 'occurrence.place-shared', 'clip.anchor', 'occurrence.add-media', 'occurrence.swap-media', 'shot.pool', 'placement.create', 'placement.unplace', 'placement.move', 'clip.move', 'clip.trim', 'clip.split', 'clip.set', 'clip.set-params',
-                                       'clip.add', 'clip.add-media', 'clip.swap-media', 'clip.duplicate-media', 'clip.delete', 'track.create', 'track.set'])
+                                       'clip.add', 'clip.set-element', 'clip.add-media', 'clip.swap-media', 'clip.duplicate-media', 'clip.delete', 'track.create', 'track.set'])
 def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     import copy
     from astrid.sdk.timeline._clip_commands import capture_clip_add
@@ -1010,17 +1010,19 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     from tests.editing_conformance.app_open.fixture_recipe import build
 
     placement_case = operation in ('placement.create', 'placement.unplace', 'occurrence.add-media', 'occurrence.swap-media', 'shot.pool')
+    fixture_project = 'project-1' if operation == 'clip.set-element' else 'p'
     checkout = build(tmp_path, no_child_intent=operation == 'clip.delete' or placement_case,
                      placement_ready=placement_case,
-                     no_video_file=operation in ('clip.swap-media', 'clip.duplicate-media'))
+                     no_video_file=operation in ('clip.swap-media', 'clip.duplicate-media'),
+                     project_id=fixture_project, video_effect=operation == 'clip.set-element')
     checkout.save(quiet=True)
     source = words.default_source_order()[0]
     media = checkout.bundle['parent']['registry']['assets']['audio']['media_id']
     monkeypatch.setattr(Checkout, 'open', classmethod(lambda cls, project, ref, client: checkout))
     monkeypatch.setattr(cli_working, 'working_copy', lambda parsed, create: (checkout, True))
     monkeypatch.setattr(words, 'load_timeline_transcripts', lambda *args, **kwargs: {
-        media: {source: fixture_stored(media, source)}})
-    args = Namespace(client=object(), project='p', ref='cut', shot=None, run_missing=False,
+        media: {source: fixture_stored(media, source, fixture_project)}})
+    args = Namespace(client=object(), project=fixture_project, ref='cut', shot=None, run_missing=False,
                      placement=None, dry_run=False, draft=None, use_source=source, use_document=None)
     assert cli_working._cmd_transcripts_refresh(args) == 0
     original = Checkout.load(checkout.path).bundle
@@ -1031,6 +1033,8 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     inverse_records = ()
     extra_commands = []
     closures = None
+    schema_inputs = ()
+    realm_id = None
     resolver = None
     if operation == 'producer.guard':
         from tests.editing_conformance.test_settled_proposal_contract import golden
@@ -1199,6 +1203,13 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         command = capture_clip_set_params(original, ref, values={'fixture': 1})
     elif operation == 'clip.add':
         command = capture_clip_add(original, 'parent', row)
+    elif operation == 'clip.set-element':
+        from astrid.sdk.timeline._clip_scalar_commands import capture_clip_set_element
+        from tests.editing_conformance.test_recipe_clip_set_element import ADMITTED, PIN, INPUTS
+        schema_inputs = INPUTS['schema_inputs']
+        realm_id = INPUTS['realm_id']
+        command = capture_clip_set_element(original, ref, element=ADMITTED, schema_source=PIN,
+                                            schema_inputs=schema_inputs, realm_id=realm_id)
     elif operation == 'clip.add-media':
         pin = {'asset': 'extra-video', 'generation_id': 'fixture-generation', 'variant_id': 'fixture-variant',
                'object_id': original['parent']['registry']['assets']['video']['media_id'],
@@ -1230,7 +1241,7 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         command = capture_track_create(original, 'parent', {'id': 'extra', 'kind': 'visual'})
     else:
         command = capture_track_set(original, 'parent/track:picture', values={'label': 'Qualified'})
-    plan = execute(original, [command, *extra_commands], verified_media=verified, inverse_records=inverse_records, closures=closures, resolve_inputs=resolver)
+    plan = execute(original, [command, *extra_commands], verified_media=verified, inverse_records=inverse_records, closures=closures, resolve_inputs=resolver, schema_inputs=schema_inputs, realm_id=realm_id)
     if operation == 'timeline.assembled-target':
         assert plan.records[0]['writes'] == []
     if operation == 'producer.guard':
@@ -1318,6 +1329,8 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         assert next(c for c in loaded['config']['clips'] if c['id'] == 'video')['at'] == 1
     if operation == 'timeline.restore':
         assert next(c for c in loaded['config']['clips'] if c['id'] == 'video')['at'] == 1
+    if operation == 'clip.set-element':
+        assert next(c for c in loaded['config']['clips'] if c['id'] == 'video')['elementRef'] == ADMITTED
     if operation == 'clip.swap-media':
         assert next(c for c in loaded['config']['clips'] if c['id'] == 'video')['asset'] == 'replacement-video'
     if operation == 'clip.duplicate-media':

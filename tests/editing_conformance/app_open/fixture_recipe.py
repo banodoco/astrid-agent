@@ -15,7 +15,8 @@ from tests.editing_conformance.fixture_loader import load_fixture
 ROOT = Path(__file__).resolve().parents[2] / 'fixtures' / 'timeline_editing'
 
 
-def build(directory: Path, *, no_child_intent: bool = False, placement_ready: bool = False, no_video_file: bool = False) -> Checkout:
+def build(directory: Path, *, no_child_intent: bool = False, placement_ready: bool = False, no_video_file: bool = False,
+          project_id: str = "p", video_effect: bool = False) -> Checkout:
     directory.mkdir(parents=True, exist_ok=True)
     # A single deterministic frame, a silent PCM stream, and a lossless video.
     commands = [
@@ -32,6 +33,7 @@ def build(directory: Path, *, no_child_intent: bool = False, placement_ready: bo
     (directory / 'manifest.json').write_text(json.dumps({'recipe_version': 1, 'media': media, 'commands': commands}, indent=2) + '\n')
     # Consume both checked-in seeds so fixture changes are visible to this recipe.
     raw = load_fixture(ROOT / 'tiny.json')
+    raw['project_id'] = project_id
     publishable = load_fixture(ROOT / 'tiny_publishable.json')
     raw['schema_version'] = 1
     raw['base_parent'] = publishable['base_parent']
@@ -41,6 +43,8 @@ def build(directory: Path, *, no_child_intent: bool = False, placement_ready: bo
         {'id': 'video', 'clipType': 'media', 'track': 'picture', 'asset': 'video', 'at': 1, 'from': 0, 'to': 1},
         {'id': 'audio', 'clipType': 'media', 'track': 'sound', 'asset': 'audio', 'at': 0, 'from': 0, 'to': 1},
     ]
+    if video_effect:
+        clips[1]['elementRef'] = {'id': 'reveal', 'kind': 'effect', 'revision': 'draft-reveal'}
     registry = {'assets': {key: {'file': filename, 'type': kind, 'media_id': 'sha256:' + media[filename]['sha256'], 'duration': 1}
                            for key, filename, kind in [('image', 'image.png', 'image'), ('video', 'video.mkv', 'video'), ('audio', 'audio.wav', 'audio')]}}
     if no_video_file:
