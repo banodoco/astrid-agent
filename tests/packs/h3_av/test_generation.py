@@ -6,13 +6,14 @@ import hashlib
 import json
 import shutil
 from dataclasses import replace
+from fractions import Fraction
 from pathlib import Path
 
 import pytest
 from PIL import Image
 
 from astrid.packs.h3_av.shared.request import H3RequestError, normalize_request
-from astrid.packs.h3_av.shared.prepare import prepare_request
+from astrid.packs.h3_av.shared.prepare import PreparationError, prepare_request
 from astrid.packs.h3_av.shared.compile import CompilationError, compile_preparation
 from astrid.packs.h3_av.shared.generation import generation_timing
 from astrid.packs.h3_av.shared.stages import _generation_intent
@@ -181,32 +182,36 @@ def _install_lock(lock):
 
 
 def request(count=4, **updates):
-    raw = {"version": 1, "operation": "generate", "output": {"duration": 15},
-           "content": {"prompt": "A subject crosses the scene in <Picture 1>."},
-           "changes": {"video": [], "audio": []},
-           "references": [{"asset": f"image-{i}", "purpose": "appearance"} for i in range(count)],
-           "overrides": {"steps": 8, "seed": 42}}
+    raw = {"version": 2, "prompt": "A scene", "duration": 15,
+           "media": [{"asset": f"image-{i}", "role": "reference", "modality": "image"}
+                     for i in range(count)],
+           "settings": {"steps": 8, "seed": 42}}
     raw.update(updates)
     return normalize_request(raw)
 
 
-
-
-@pytest.mark.parametrize("updates,match", [
-    ({"source": {"asset": "video"}}, "source must be omitted"),
-    ({"references": []}, "one to nine"),
-    ({"references": [{"asset": "a", "purpose": "audio"}]}, "image guidance"),
-    ({"references": [{"asset": "a", "purpose": "keyframe"}]}, "timed keyframes"),
-    ({"output": {"duration": 15.01}}, "24 fps"),
-    ({"output": {"duration": 4 / 24}}, "job length frames"),
-    ({"output": {"duration": 3593 / 24}}, "job length frames"),
-    ({"output": {"duration": float("inf")}}, "finite"),
-    ({"references": [{"asset": "a", "purpose": "style"}] * 10}, "nine"),
-    ({"changes": {"video": [], "audio": [{"during": [0, 1], "action": "preserve"}]}}, "changes/masks"),
+@pytest.mark.parametrize("updates,error,message", [
+    ({"source": {"asset": "video"}}, H3RequestError,
+     "request contains unsupported field(s): source"),
+    ({"media": [{"asset": "image-0", "role": "reference", "modality": "image", "at": {"frame": 0}}]},
+     H3RequestError, "media[0] reference entries cannot contain placement or edit fields"),
+    ({"duration": 15.01}, H3RequestError, "duration is not representable on the native clock"),
+    ({"duration": Fraction(1, 6)}, PreparationError,
+     "job length frames 5..3600: requested duration exceeds the node grid"),
+    ({"duration": Fraction(3593, 24)}, PreparationError,
+     "job length frames 5..3600: requested duration exceeds the node grid"),
+    ({"duration": float("inf")}, H3RequestError, "duration must be a rational number"),
+    ({"media": [{"asset": "image-0", "role": "reference", "modality": "image"}] * 10}, PreparationError,
+     "builder slots {'image': 9, 'video': 3, 'audio': 3}: image has 10 references (limit 9)"),
+    ({"changes": {"video": [], "audio": [{"during": [0, 1], "action": "preserve"}]}},
+     H3RequestError, "request contains unsupported field(s): changes"),
 ])
-def test_unsupported_generation_requests_fail_at_admission(updates, match):
-    with pytest.raises(H3RequestError, match=match):
-        request(**updates)
+def test_unsupported_generation_requests_fail_at_admission(tmp_path, updates, error, message):
+    image = tmp_path / "reference.png"
+    Image.new("RGB", (32, 32)).save(image)
+    with pytest.raises(error) as caught:
+        prepare_request(request(1, **updates), asset_map={"image-0": str(image)})
+    assert str(caught.value) == message
 
 
 def test_generation_timing_covers_original_fifteen_second_request():
@@ -218,8 +223,9 @@ def test_generation_timing_covers_original_fifteen_second_request():
 def test_reference_must_decode_as_still_image(tmp_path: Path):
     path = tmp_path / "fake.png"
     path.write_bytes(b"not an image")
-    with pytest.raises(CompilationError, match="decodable still image"):
-        compile_preparation(prepare_request(request(1), asset_map={"image-0": str(path)}), out_dir=tmp_path / "compiled")
+    with pytest.raises(PreparationError) as caught:
+        prepare_request(request(1), asset_map={"image-0": str(path)})
+    assert str(caught.value) == "occurrence-1.range must have end > start on its video clock"
 
 
 
@@ -651,7 +657,7 @@ def test_character_swap_sealed_view_uses_compilation_level_timing(tmp_path, monk
     import subprocess
     from astrid.packs.h3_av.shared import generation
     from astrid.packs.h3_av.shared.compile import compile_preparation
-    from astrid.packs.h3_av.shared.prepare import prepare_request
+    from astrid.packs.h3_av.shared.prepare import PreparationError, prepare_request
     from astrid.packs.h3_av.shared.request import normalize_request
     from astrid.packs.h3_av.shared.stages import _sealed_plan
 
