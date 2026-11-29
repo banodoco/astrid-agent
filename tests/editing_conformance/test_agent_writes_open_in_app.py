@@ -926,3 +926,32 @@ def test_native_parent_move_or_track_saved_loader(fixture, tmp_path):
     assert [(t['id'], t.get('label')) for t in loaded['tracks']] == [
         (t['id'], t.get('label')) for t in authored['tracks']]
     assert any(loaded['clipOrder'].values())
+
+
+def test_native_occurrence_move_saved_child_loader(tmp_path):
+    import copy
+    from astrid.sdk.timeline._command_state import State
+    from astrid.sdk.timeline.commands import execute
+    from tests.editing_conformance.fixture_loader import load_fixture
+
+    golden = load_fixture(Path(__file__).parent / 'fixtures' / 'recipe_m1_occurrence.json')
+    original = golden['bundle']
+    for shot in original['shots'].values():
+        shot['internal_timeline']['bundle'] = {'schema_version': 1, 'itemsBySchemaRef': {}}
+        shot['internal_timeline']['registry'] = {'assets': {}}
+    plan = execute(original, [golden['command']])
+    ref = golden['command']['select']
+    owner = ref.split('/clip:')[0]
+    shot_id = State(plan.bundle).occurrence(owner)['shot_id']
+    expected = copy.deepcopy(plan.bundle['shots'][shot_id]['internal_timeline']['clips'])
+    checkout = Checkout(plan.bundle, path=tmp_path / 'draft.json')
+    checkout.save(quiet=True)
+    child = Checkout.load(checkout.path).bundle['shots'][shot_id]['internal_timeline']
+    path = tmp_path / 'provider.json'
+    path.write_text(json.dumps({'config': child, 'registry': child['registry'], 'bundle': child['bundle']}))
+    result = open_bundle(path)
+    assert result.returncode == 0, result.stderr
+    loaded = json.loads(result.stdout)
+    assert [(clip['id'], clip['at']) for clip in loaded['config']['clips']] == [
+        (clip['id'], clip['at']) for clip in expected]
+    assert any(loaded['clipOrder'].values())
