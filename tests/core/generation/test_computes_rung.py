@@ -254,3 +254,30 @@ def test_compute_never_saves_or_probes_other_owners(selected, kwargs, tmp_path, 
         _compute(**kwargs)
     assert selected["runs"] == []
     assert (snapshot(tmp_path), generation_settings_store.documents) == before
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_landed_transfer_gate_consumes_real_f_observation(selected, fails, tmp_path):
+    from types import SimpleNamespace
+
+    from astrid.core.generation import asset_gaps
+
+    settings.set_placement(URL)
+    if fails:
+        selected["changes"] = {
+            "ok": False, "operations": {}, "error": failed(message="out of memory"),
+        }
+    before = snapshot(tmp_path)
+    client = SimpleNamespace(target=SimpleNamespace(kind="attached"))
+    plan = {"target": URL, "entry": "test-entry", "mode": "test-mode"}
+    request = {"entry": plan["entry"], "mode": plan["mode"], "device": "cuda:1",
+               "backend": "cuda", "required_operations": OPS}
+    if fails:
+        with pytest.raises(asset_gaps.AttachedDownloadRefused) as caught:
+            asset_gaps._compute_gate(client, plan, compute_request=request)
+        assert caught.value.code == "compute_failed"
+        assert "Nothing was downloaded." in str(caught.value)
+    else:
+        asset_gaps._compute_gate(client, plan, compute_request=request)
+    assert len(selected["runs"]) == 1
+    assert snapshot(tmp_path) == before
