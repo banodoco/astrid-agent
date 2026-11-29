@@ -141,8 +141,15 @@ def test_cost_at_limit_and_past_limit_uses_job_steps_and_sum():
     f['capabilities'] = {}
     f['footprint']['cost'] = [1, 1]
     other = ProviderContribution('other.tint', 1, {**p.provenance, 'pack': 'other'}, {**f, 'actions': []})
-    with pytest.raises(ValueError, match='other.tint.*fixture.tint.*cost limit'):
-        admit([at, other], used_kinds=['fixture.tint'], selected=[other.id], job_facts={'steps': 2})
+    # A different contributor is outside this parent's aggregate limit.
+    assert admit([at, other], used_kinds=['fixture.tint'], selected=[other.id], job_facts={'steps': 2}).document['cost'] == (2.0, 3.0)
+    same_parent = thaw(at.fields)
+    extra = thaw(at.fields['capabilities']['fixture.tint'])
+    extra['footprint'] = {'writes': [], 'requirements': [], 'refuses': [], 'cost': [1, 1]}
+    same_parent['capabilities']['fixture.extra'] = extra
+    with pytest.raises(ValueError, match='fixture.tint and fixture.tint.footprint.aggregate_cost_limit'):
+        admit([ProviderContribution(at.id, 1, at.provenance, same_parent)],
+              used_kinds=['fixture.tint', 'fixture.extra'], job_facts={'steps': 2})
     # No limit is imposed by native prompt; high provider cost remains admitted.
     assert admit([over], used_kinds=['prompt'], selected=[over.id], job_facts={'steps': 2}).document['cost'] == (1.0, 3.0)
 
@@ -321,3 +328,140 @@ def test_duplicate_ids_have_the_same_priority_for_different_api_orderings():
             admit(order)
         errors.append(str(error.value))
     assert errors == ['fixture.tint and fixture.tint: duplicate contribution id; remove one contribution or change the request.'] * 2
+
+
+@pytest.mark.parametrize('keyword', ['$ref', '$dynamicRef', '$recursiveRef', '$schema', '$id'])
+@pytest.mark.parametrize('reference', ['https://example.org/schema.json', 'file:///tmp/provider-schema.json', 'other-schema.json'])
+def test_all_external_schema_reference_forms_refuse_without_retrieval(monkeypatch, keyword, reference):
+    import urllib.request
+
+    attempts = []
+    def blocked(request, *args, **kwargs):
+        attempts.append(request)
+        raise AssertionError('schema attempted network retrieval')
+    monkeypatch.setattr(urllib.request, 'urlopen', blocked)
+    provider = fixture(parameters_schema={'type': 'object', 'properties': {'value': {keyword: reference}}})
+    with pytest.raises(ValueError) as error:
+        admit([provider], selected=[provider.id])
+    assert str(error.value) == 'fixture.tint: parameter schema references must stay inside the manifest'
+    assert attempts == []
+
+
+def test_local_fragment_parameter_reference_still_admits_and_checks_values(monkeypatch):
+    import urllib.request
+
+    monkeypatch.setattr(urllib.request, 'urlopen', lambda *a, **k: pytest.fail('local fragment fetched a schema'))
+    provider = fixture(parameters_schema={'type': 'object', '$defs': {'level': {'type': 'integer', 'minimum': 0}},
+        'properties': {'level': {'$ref': '#/$defs/level'}}, 'additionalProperties': False})
+    assert admit([provider], selected=[provider.id], job_facts={'parameters': {provider.id: {'level': 1}}})
+    with pytest.raises(ValueError, match='fixture.tint and job parameters'):
+        admit([provider], selected=[provider.id], job_facts={'parameters': {provider.id: {'level': -1}}})
+
+
+def test_validator_cannot_retrieve_even_if_reference_keyword_guard_is_bypassed(monkeypatch):
+    import urllib.request
+    from astrid.packs.h3_av.shared import contributions
+
+    monkeypatch.setattr(contributions, '_local_schema', lambda *args: None)
+    monkeypatch.setattr(urllib.request, 'urlopen', lambda *a, **k: pytest.fail('validator fetched a schema'))
+    provider = fixture(parameters_schema={'$dynamicRef': 'https://example.org/provider-schema.json'})
+    with pytest.raises(ValueError) as error:
+        admit([provider], selected=[provider.id])
+    assert str(error.value) == ('fixture.tint and job parameters: parameter schema reference cannot be resolved inside the manifest: '
+        'Unresolvable: https://example.org/provider-schema.json; remove one contribution or change the request.')
+
+
+def _row_provider(footprint, *, parent=None):
+    from dataclasses import replace
+    provider = fixture()
+    fields = thaw(provider.fields)
+    fields['footprint'] = parent or {'writes': [], 'requirements': [], 'refuses': [], 'cost': 0}
+    fields['capabilities']['fixture.tint']['footprint'] = footprint
+    return replace(provider, fields=fields)
+
+
+def test_selected_row_missing_requirement_is_enforced_with_empty_parent():
+    provider = _row_provider({'writes': [], 'requirements': ['missing.row_requirement'], 'refuses': []})
+    with pytest.raises(ValueError) as error:
+        admit([provider], used_kinds=['fixture.tint'])
+    assert str(error.value) == 'fixture.tint and missing.row_requirement: requirement is missing; remove one contribution or change the request.'
+
+
+def test_selected_row_refused_native_feature_is_enforced_with_empty_parent():
+    provider = _row_provider({'writes': [], 'requirements': [], 'refuses': ['kind=prompt']})
+    with pytest.raises(ValueError) as error:
+        admit([provider], used_kinds=['fixture.tint'], job_facts={'features': ['kind=prompt']})
+    assert str(error.value) == 'fixture.tint and kind=prompt: declared footprint refusal; remove one contribution or change the request.'
+
+
+def test_selected_row_weight_write_conflicts_with_other_contributor():
+    first = _row_provider({'writes': [{'surface': 'weights:measured', 'mode': 'exclusive'}], 'requirements': [], 'refuses': []})
+    second = ProviderContribution('fixture.second', 1, first.provenance,
+        {**thaw(first.fields), 'capabilities': {}, 'footprint': {'writes': [{'surface': 'weights:measured', 'mode': 'chain'}], 'requirements': [], 'refuses': []}})
+    with pytest.raises(ValueError) as error:
+        admit([first, second], used_kinds=['fixture.tint'], selected=[second.id])
+    assert str(error.value) == ('fixture.tint and fixture.second: fixture.tint and fixture.second have incompatible writes to '
+        'weights:measured and weights:measured; remove one contribution or change the request.')
+
+
+@pytest.mark.parametrize('site', ['row', 'parent'])
+def test_own_cost_limit_at_and_over_names_exact_scope(site):
+    common = {'writes': [], 'requirements': [], 'refuses': []}
+    scoped = {**common, 'cost': [1, 2], 'cost_limit': [1, 2]}
+    provider = _row_provider(scoped if site == 'row' else common, parent=scoped if site == 'parent' else common)
+    assert admit([provider], used_kinds=['fixture.tint'], job_facts={'steps': 2}).document['cost'] == (1.0, 2.0)
+    scoped['cost'] = [1, 3]
+    provider = _row_provider(scoped if site == 'row' else common, parent=scoped if site == 'parent' else common)
+    with pytest.raises(ValueError) as error:
+        admit([provider], used_kinds=['fixture.tint'], job_facts={'steps': 2})
+    assert str(error.value) == ('fixture.tint and fixture.tint.footprint.cost_limit: evaluations per step exceed footprint cost limit; '
+                               'remove one contribution or change the request.')
+
+
+@pytest.mark.parametrize('site', ['row', 'parent'])
+def test_aggregate_cost_limit_at_and_over_names_exact_scope(site):
+    parent = {'writes': [], 'requirements': [], 'refuses': [], 'cost': 1}
+    row = {'writes': [], 'requirements': [], 'refuses': [], 'cost': 2}
+    limited = row if site == 'row' else parent
+    limited['aggregate_cost_limit'] = 3
+    assert admit([_row_provider(row, parent=parent)], used_kinds=['fixture.tint']).document['cost'] == (3.0,)
+    limited['aggregate_cost_limit'] = 2
+    with pytest.raises(ValueError) as error:
+        admit([_row_provider(row, parent=parent)], used_kinds=['fixture.tint'])
+    assert str(error.value) == ('fixture.tint and fixture.tint.footprint.aggregate_cost_limit: evaluations per step exceed aggregate cost limit; '
+                               'remove one contribution or change the request.')
+
+
+def test_parent_row_union_deduplicates_writes_requirements_and_selected_rows():
+    common = {'writes': [{'surface': 'weights:shared', 'mode': 'exclusive'}], 'requirements': ['fixture.palette'], 'refuses': []}
+    row = {**common, 'cost': [1, 2]}
+    parent = {**common, 'cost': [2, 0]}
+    provider = _row_provider(row, parent=parent)
+    snapshot = admit([provider], used_kinds=['fixture.tint', 'fixture.tint'], job_facts={'steps': 2})
+    assert snapshot.document['cost'] == (3.0, 2.0)
+    assert snapshot.document['requirements'] == ('fixture.palette',)
+    assert snapshot.as_dict()['footprints'][provider.id]['writes'] == [{'surface': 'weights:shared', 'mode': 'exclusive', 'scope': 'global'}]
+
+
+def test_unused_row_has_no_write_refusal_requirement_or_cost_effect():
+    provider = _row_provider({'writes': [{'surface': 'weights:hidden', 'mode': 'exclusive'}],
+        'requirements': ['missing'], 'refuses': ['kind=prompt'], 'cost': 10, 'cost_limit': 1})
+    snapshot = admit([provider], selected=[provider.id], used_kinds=['prompt'], job_facts={'features': ['kind=prompt']})
+    assert snapshot.document['cost'] == (0.0,)
+    assert snapshot.document['requirements'] == ()
+    assert snapshot.as_dict()['footprints'][provider.id]['writes'] == []
+
+
+def test_original_row_underdeclaration_control_now_refuses_exactly():
+    provider = _row_provider({'writes': [{'surface': 'weights:test_key', 'mode': 'exclusive'}],
+        'requirements': ['missing.row_requirement'], 'refuses': ['kind=prompt'], 'cost': 2, 'cost_limit': 1})
+    with pytest.raises(ValueError) as error:
+        admit([provider], used_kinds=['fixture.tint'], job_facts={'features': ['kind=prompt']})
+    assert str(error.value) == 'fixture.tint and kind=prompt: declared footprint refusal; remove one contribution or change the request.'
+
+
+def test_row_refusal_uses_selected_native_kind_without_duplicate_host_feature():
+    provider = _row_provider({'writes': [], 'requirements': [], 'refuses': ['kind=prompt']})
+    with pytest.raises(ValueError) as error:
+        admit([provider], used_kinds=['prompt', 'fixture.tint'])
+    assert str(error.value) == 'fixture.tint and kind=prompt: declared footprint refusal; remove one contribution or change the request.'

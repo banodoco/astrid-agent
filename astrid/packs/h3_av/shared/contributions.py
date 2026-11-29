@@ -9,11 +9,14 @@ import hashlib
 import json
 import math
 import re
+from datetime import date
 from dataclasses import dataclass
 from types import MappingProxyType
 from pathlib import Path
 
 import jsonschema
+from referencing import Registry
+from referencing.exceptions import NoSuchResource, Unresolvable
 from typing import Any, Callable, Mapping, Sequence
 
 API_VERSION = 1
@@ -92,11 +95,19 @@ def surfaces_overlap(first: str, second: str) -> bool:
         and (first == 'weights:*' or second == 'weights:*'))
 
 
+def _deny_schema_retrieval(uri: str) -> Any:
+    raise NoSuchResource(ref=uri)
+
+
+_LOCAL_SCHEMA_REGISTRY = Registry(retrieve=_deny_schema_retrieval)
+
+
 def _local_schema(value: Any, owner: str) -> None:
     """A manifest must never cause admission to retrieve an external schema."""
     if isinstance(value, Mapping):
-        if '$ref' in value and (not isinstance(value['$ref'], str) or not value['$ref'].startswith('#')):
-            raise ValueError(f'{owner}: parameter schema references must stay inside the manifest')
+        for keyword in ('$ref', '$dynamicRef', '$recursiveRef', '$schema', '$id'):
+            if keyword in value and (not isinstance(value[keyword], str) or not value[keyword].startswith('#')):
+                raise ValueError(f'{owner}: parameter schema references must stay inside the manifest')
         for child in value.values():
             _local_schema(child, owner)
     elif isinstance(value, (tuple, list)):
@@ -113,6 +124,26 @@ def _cost(value: Any, steps: int, owner: str) -> tuple[float, ...]:
     if len(values) != steps or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0 for v in values):
         raise ValueError(f'{owner}: cost must be nonnegative evaluations per step, with one value per declared step')
     return tuple(values)
+
+
+def validate_pair_provenance(rows: Mapping[str, Any]) -> None:
+    """Named model failures require observations; native API limits are rules."""
+    for kind, row in rows.items():
+        pairs = [*row.get('conflicts', ()), *row.get('control_rules', {}).values()]
+        for pair in pairs:
+            if not isinstance(pair, Mapping):
+                raise ValueError(f'{kind}: refusal pair must be an object')
+            classification = pair.get('pair_kind')
+            if classification not in ('model_failure', 'arrangement_limit', 'capability_limit', 'request_validation'):
+                raise ValueError(f'{kind}: refusal pair needs an explicit provenance kind')
+            if classification == 'model_failure':
+                evidence = pair.get('evidence', {})
+                try:
+                    if not isinstance(evidence.get('run_reference'), str) or not evidence['run_reference'].strip():
+                        raise ValueError('missing run')
+                    date.fromisoformat(evidence['date'])
+                except (AttributeError, KeyError, TypeError, ValueError):
+                    raise ValueError(f'{kind}: model_failure pair requires observed evidence with run_reference and date') from None
 
 
 def assemble_snapshot(
@@ -137,7 +168,8 @@ def assemble_snapshot(
     inventory: dict[str, ProviderContribution] = {
         f'h3_av.{kind.lower()}': ProviderContribution(f'h3_av.{kind.lower()}', API_VERSION,
             {'pack': 'h3_av', 'version': '1', 'digest': hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()},
-            {'sockets': [], 'footprint': row['footprint'], 'capabilities': {kind: row},
+            {'sockets': [], 'footprint': {'writes': [], 'requirements': [], 'refuses': [], 'cost': 0},
+             'capabilities': {kind: row},
              **({'models': native_models} if kind == 'settings' else {})})
         for kind, row in rows.items()
     }
@@ -163,10 +195,10 @@ def assemble_snapshot(
             raise ValueError(f'{p.id}: provenance must match its pack and carry a string version and SHA256 digest (registry 12 hex or full 64 hex)')
         try:
             jsonschema.Draft202012Validator(schema, format_checker=jsonschema.FormatChecker()).validate(thaw(p.fields))
+            _local_schema(p.fields['parameters_schema'], p.id)
             jsonschema.Draft202012Validator.check_schema(thaw(p.fields['parameters_schema']))
         except (jsonschema.ValidationError, jsonschema.SchemaError) as exc:
             raise ValueError(f'{p.id}: invalid H3 contribution: {exc.message}') from None
-        _local_schema(p.fields['parameters_schema'], p.id)
         sockets = p.fields.get('sockets', ())
         if len(set(sockets)) != len(sockets) or any(s not in SOCKETS for s in sockets):
             raise ValueError(f'{p.id}: invalid sockets')
@@ -183,6 +215,7 @@ def assemble_snapshot(
             kinds[kind] = p.id
             rows[kind] = thaw(row)
         inventory[p.id] = p
+    validate_pair_provenance(rows)
     requested = set(selected)
     for kind in used_kinds:
         if kind not in rows:
@@ -194,66 +227,97 @@ def assemble_snapshot(
         if identifier not in inventory:
             _refuse(identifier, 'provider inventory', 'provider is absent')
     active = [inventory[i] for i in sorted(requested)]
-    writes: dict[str, list[tuple[str, str, str]]] = {}
+    writes: dict[str, list[tuple[str, str, str, str]]] = {}
     sockets_used: dict[str, str] = {}
     requirements: set[str] = set()
     total = [0.0] * steps
+    effective = {}
+    features = (set(facts.get('features', ())) | requested | set(used_kinds)
+                | {f'kind={kind}' for kind in used_kinds})
     for p in active:
         f = p.fields
-        footprint = f.get('footprint')
-        if not isinstance(footprint, Mapping):
-            raise ValueError(f'{p.id}: footprint required')
-        for banned in ('module_patches', 'class_patches', 'outside_scratch', 'http_dependency', 'environment_reads', 'user_folder_reads', 'noise_mask'):
-            if footprint.get(banned):
-                _refuse(p.id, banned, 'H3 forbids this patch or dependency')
         for dependency in f.get('dependencies', ()):
             if dependency not in requested:
                 _refuse(p.id, dependency, 'required contribution is absent')
-        for feature in footprint.get('refuses', ()):
-            if feature in requested or feature in facts.get('features', ()):
-                _refuse(p.id, feature, 'declared footprint refusal')
-        for requirement in footprint.get('requirements', ()):
-            if requirement not in available_requirements:
-                _refuse(p.id, requirement, 'requirement is missing')
-            requirements.add(requirement)
         for socket in f.get('sockets', ()):
             if socket in EXCLUSIVE_SOCKETS:
                 if socket in sockets_used:
                     _refuse(p.id, sockets_used[socket], f'two {socket} writers in one pass')
                 sockets_used[socket] = p.id
-        for write in footprint.get('writes', ()):
-            surface, mode, scope = write['surface'], write['mode'], write.get('scope', 'global')
-            if not SURFACE.fullmatch(surface) or mode not in ('exclusive', 'additive', 'chain', 'single'):
-                raise ValueError(f'{p.id}: invalid footprint write {surface}')
-            if scope != 'global' and scope not in {branch['id'] for branch in facts.get('branches', ())}:
-                _refuse(p.id, scope, 'footprint branch is absent from the job')
-            for other_surface, claims in writes.items():
-                if not surfaces_overlap(surface, other_surface):
+        contexts = [(p.id, f.get('footprint'))]
+        contexts.extend((kind, rows[kind].get('footprint')) for kind in sorted(set(used_kinds)) if kinds[kind] == p.id)
+        provider_cost = [0.0] * steps
+        owned_writes = set()
+        owned_requirements, owned_refusals, hooks, classes = set(), set(), set(), set()
+        self_clocking = False
+        aggregate_limits = []
+        for origin, footprint in contexts:
+            if not isinstance(footprint, Mapping):
+                raise ValueError(f'{origin}: footprint required')
+            for banned in ('module_patches', 'class_patches', 'outside_scratch', 'http_dependency', 'environment_reads', 'user_folder_reads', 'noise_mask'):
+                if footprint.get(banned):
+                    _refuse(origin, banned, 'H3 forbids this patch or dependency')
+            for feature in footprint.get('refuses', ()):
+                if feature in features:
+                    _refuse(origin, feature, 'declared footprint refusal')
+                owned_refusals.add(feature)
+            for requirement in footprint.get('requirements', ()):
+                if requirement not in available_requirements:
+                    _refuse(origin, requirement, 'requirement is missing')
+                requirements.add(requirement)
+                owned_requirements.add(requirement)
+            for write in footprint.get('writes', ()):
+                surface, mode, scope = write['surface'], write['mode'], write.get('scope', 'global')
+                if not SURFACE.fullmatch(surface) or mode not in ('exclusive', 'additive', 'chain', 'single'):
+                    raise ValueError(f'{origin}: invalid footprint write {surface}')
+                if scope != 'global' and scope not in {branch['id'] for branch in facts.get('branches', ())}:
+                    _refuse(origin, scope, 'footprint branch is absent from the job')
+                identity = (surface, mode, scope)
+                if identity in owned_writes:
                     continue
-                for owner, other_mode, other_scope in claims:
-                    if (scope == 'global' or other_scope == 'global' or scope == other_scope) and (mode != other_mode or mode in ('exclusive', 'single')):
-                        _refuse(p.id, owner, f'incompatible writes to {surface} and {other_surface}')
-            writes.setdefault(surface, []).append((p.id, mode, scope))
+                for other_surface, claims in writes.items():
+                    if not surfaces_overlap(surface, other_surface):
+                        continue
+                    for owner, other_origin, other_mode, other_scope in claims:
+                        if owner == p.id:
+                            continue
+                        if (scope == 'global' or other_scope == 'global' or scope == other_scope) and (mode != other_mode or mode in ('exclusive', 'single')):
+                            _refuse(p.id, owner, f'{origin} and {other_origin} have incompatible writes to {surface} and {other_surface}')
+                writes.setdefault(surface, []).append((p.id, origin, mode, scope))
+                owned_writes.add(identity)
+            cost = _cost(footprint.get('cost', 0), steps, origin)
+            own_limit = footprint.get('cost_limit')
+            if own_limit is not None and any(a > b for a, b in zip(cost, _cost(own_limit, steps, origin))):
+                _refuse(origin, f'{origin}.footprint.cost_limit', 'evaluations per step exceed footprint cost limit')
+            if footprint.get('aggregate_cost_limit') is not None:
+                aggregate_limits.append((origin, _cost(footprint['aggregate_cost_limit'], steps, origin)))
+            provider_cost = [a + b for a, b in zip(provider_cost, cost)]
+            hooks.update(footprint.get('runtime_hooks', ()))
+            classes.update(footprint.get('node_classes', ()))
+            self_clocking = self_clocking or footprint.get('self_clocking', False)
+        for origin, ceiling in aggregate_limits:
+            if any(a > b for a, b in zip(provider_cost, ceiling)):
+                _refuse(p.id, f'{origin}.footprint.aggregate_cost_limit', 'evaluations per step exceed aggregate cost limit')
         parameters = facts.get('parameters', {}).get(p.id, {})
         try:
-            jsonschema.Draft202012Validator(thaw(f.get('parameters_schema', {}))).validate(thaw(parameters))
+            jsonschema.Draft202012Validator(thaw(f.get('parameters_schema', {})),
+                registry=_LOCAL_SCHEMA_REGISTRY).validate(thaw(parameters))
         except jsonschema.ValidationError as exc:
             _refuse(p.id, 'job parameters', exc.message)
+        except Unresolvable as exc:
+            _refuse(p.id, 'job parameters', f'parameter schema reference cannot be resolved inside the manifest: {exc}')
         if f.get('admit') and p.admit is None:
             _refuse(p.id, f['admit'], 'host has not resolved declared admit function')
         if p.admit is not None:
             reason = p.admit(facts)
             if reason is not None:
                 _refuse(p.id, 'job', f'admit refused: {reason}')
-        cost = _cost(footprint.get('cost', 0), steps, p.id)
-        total = [a + b for a, b in zip(total, cost)]
-    for kind in sorted(set(used_kinds)):
-        row = rows[kind]
-        limit = row.get('footprint', {}).get('cost_limit')
-        if limit is not None:
-            ceiling = _cost(limit, steps, kind)
-            if any(a > b for a, b in zip(total, ceiling)):
-                _refuse(', '.join(p.id for p in active), kind, 'evaluations per step exceed capability cost limit')
+        total = [a + b for a, b in zip(total, provider_cost)]
+        effective[p.id] = {'writes': [{'surface': surface, 'mode': mode, 'scope': scope}
+                                     for surface, mode, scope in sorted(owned_writes)],
+                           'requirements': sorted(owned_requirements), 'refuses': sorted(owned_refusals),
+                           'cost': provider_cost, 'runtime_hooks': sorted(hooks),
+                           'node_classes': sorted(classes), 'self_clocking': self_clocking}
     # Native node rows retain pins and conditions, rather than conflating discovery
     # with requirements of an actual emitted graph.
     nodes = [thaw(node) for p in active for node in p.fields.get('nodes', ())]
@@ -268,7 +332,7 @@ def assemble_snapshot(
         'job_facts': facts, 'requirement_conditions': sorted(set(requirement_conditions)),
         'requirements': sorted(requirements), 'node_requirements': sorted(nodes, key=lambda r: json.dumps(r, sort_keys=True)),
         'model_requirements': [model for p in active for model in p.fields.get('models', ())],
-        'cost': total, 'combination_status': 'untested'})
+        'cost': total, 'footprints': effective, 'combination_status': 'untested'})
     encoded = json.dumps(thaw(document), sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
     return ContributionSnapshot(document, hashlib.sha256(encoded).hexdigest())
 

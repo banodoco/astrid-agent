@@ -180,7 +180,7 @@ def test_injected_provider_refusals_precede_public_graph_compilation(tmp_path, m
         contribution = replace(contribution, fields=fields)
         injected = ProviderInputs(contributions=(contribution,), used_kinds=('fixture.tint',),
             admitted_actions=('fixture.palette',), available_requirements=('fixture.palette',))
-        expected = 'evaluations per step exceed capability cost limit'
+        expected = 'evaluations per step exceed aggregate cost limit'
     else:
         injected = replace(injected, admitted_actions=())
         expected = 'preprocessing action is absent or unadmitted'

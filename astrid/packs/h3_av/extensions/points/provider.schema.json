@@ -232,6 +232,22 @@
         },
         "noise_mask": {
           "const": false
+        },
+        "aggregate_cost_limit": {
+          "oneOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "number",
+                "minimum": 0
+              }
+            }
+          ]
         }
       },
       "required": [
@@ -447,6 +463,22 @@
               },
               "noise_mask": {
                 "const": false
+              },
+              "aggregate_cost_limit": {
+                "oneOf": [
+                  {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "number",
+                      "minimum": 0
+                    }
+                  }
+                ]
               }
             },
             "required": [

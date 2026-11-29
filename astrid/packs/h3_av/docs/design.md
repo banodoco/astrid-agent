@@ -68,12 +68,23 @@ The schema refuses declarations of them; the test kit measures hidden behavior.
 A passing metadata admission is not a verified combination receipt. Combinations
 remain `untested` until test-kit receipts justify `verified`.
 
+Parent and selected capability-row footprints compose by union and sum. A row
+never replaces or refines its parent. Writes and requirements are deduplicated
+by identity; a contributor never conflicts with its own writes. Exclusive write
+conflicts require distinct contributors. Row refusals, requirements, banned
+patches and branch scopes are enforced even when the parent footprint is empty.
+The snapshot records the effective footprints used in this admission.
+
 Cost is declared as evaluations per denoising step: a nonnegative scalar or one
-value per job step. Contributions' values are summed at each step. A used capability
-row can declare `footprint.cost_limit` in the same form. Admission permits equality
-and refuses an excess, naming the contributions and limiting row. Rows without a
-limit impose none; no global ceiling or required budget is invented. Decision 65
-leaves the real ceiling and this aggregation policy open to RS1b/Lead review.
+value per declared job step. The parent's own cost plus each selected row's cost
+is counted once; duplicate selection of a row adds nothing. `footprint.cost_limit`
+bounds only the cost declared in that footprint. The optional
+`footprint.aggregate_cost_limit` bounds the parent and all selected rows of that
+contributor, including when the limit is declared on a selected row. Other
+contributors are outside that aggregate scope. Equality is permitted; an excess
+names the contributor or row and the limiting field. Missing limits impose none.
+There is no invented global ceiling or required budget. Decisions 122 and 126
+make these scopes explicit; a real release ceiling remains an RS1b/Lead question.
 
 Action references name admitted ordinary pack-owned preprocessing actions, never
 fake lever kinds or another lowering mechanism. Their output enters normal request
@@ -158,3 +169,17 @@ admitted action ID and output availability to H3. The PNG enters a normal
 reference binding with the same content hash. H3 neither discovers this pack nor
 loads its action implementation. The fixture's provider manifest remains
 metadata-only and declares no lowering.
+
+
+Native refusal pairs retain their existing accessors, order, messages and
+behaviour. `pair_kind` distinguishes arrangement limits, capability limits and
+ordinary request validation from an observed `model_failure`. Shared seed,
+reference-set and authored-control checks remain request validation. A
+`model_failure` declaration requires observed evidence containing a run reference
+and date. Existing Astrid-rule pairs make no model-failure observation claim.
+
+Parameter schemas may use local fragments only. `$ref`, `$dynamicRef`,
+`$recursiveRef`, `$schema` and `$id` cannot point outside their document or change
+the base to another resource. The validator also uses a registry that cannot
+retrieve any resource, so metadata cannot cause network or filesystem resolution
+if a different reference keyword reaches the validator.

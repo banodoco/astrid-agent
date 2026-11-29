@@ -40,7 +40,7 @@ capabilities:
       writes: []
       requirements: []
       refuses: []
-      cost_limit: 2
+      aggregate_cost_limit: 2
 actions: [fixture.palette]
 intent:
   line: Tint conditioning with a pinned palette.

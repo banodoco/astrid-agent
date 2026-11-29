@@ -629,3 +629,25 @@ def test_native_rows_have_the_same_immutable_snapshot_as_provider_inventory():
         assert 'footprint' in row
     with pytest.raises(TypeError):
         snapshot.capabilities['prompt']['footprint']['writes'] = []
+
+
+def test_native_refusal_pair_provenance_distinguishes_limits_from_observations():
+    from copy import deepcopy
+    from astrid.packs.h3_av.shared.contributions import validate_pair_provenance
+
+    assert LIMITS['place']['conflicts'][0]['pair_kind'] == 'arrangement_limit'
+    assert all(row['pair_kind'] == 'capability_limit' for row in LIMITS['LoRA']['conflicts'])
+    assert all(row['pair_kind'] == 'request_validation' for row in LIMITS['edit']['conflicts'])
+    assert all(rule['pair_kind'] == 'request_validation' for row in LIMITS.values()
+               for rule in row.get('control_rules', {}).values())
+    validate_pair_provenance(LIMITS)
+    changed = deepcopy(LIMITS)
+    pair = changed['LoRA']['conflicts'][0]
+    pair['pair_kind'] = 'model_failure'
+    with pytest.raises(ValueError, match='model_failure pair requires observed evidence'):
+        validate_pair_provenance(changed)
+    pair['evidence'] = {'run_reference': 'runs/observed-fixture', 'date': '2026-11-29'}
+    validate_pair_provenance(changed)
+    pair['evidence']['date'] = 'yesterday'
+    with pytest.raises(ValueError, match='model_failure pair requires observed evidence'):
+        validate_pair_provenance(changed)
