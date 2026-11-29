@@ -1,0 +1,100 @@
+import torch
+
+def replace_module(context):
+    old=context.patcher.model.diffusion_model.video_patch_proj
+    class Changed(type(old)):
+        def forward(self, x):
+            return super().forward(x) * 0
+    new=Changed.__new__(Changed)
+    new.__dict__=old.__dict__.copy()
+    context.patcher.model.diffusion_model.video_patch_proj=new
+
+def private_object(context):
+    context.patcher.model.diffusion_model._undeclared_flag=True
+
+def conditioning_only(context):
+    context.conditioning[0][1]['unclaimed']=123
+
+def global_inplace(context):
+    from comfy.ldm.minimax.model import MiniMaxH3Model
+    MiniMaxH3Model.__doc__='changed doc'
+
+def no_op(context):
+    pass
+
+def ordinary_replace(context):
+    old=context.patcher.model.diffusion_model.video_patch_proj
+    class ScaledProjection(type(old)):
+        def forward(self, x):
+            return super().forward(x) * 0
+    new=ScaledProjection(old.in_features, old.out_features, bias=old.bias is not None, device=old.weight.device, dtype=old.weight.dtype)
+    new.load_state_dict(old.state_dict())
+    context.patcher.model.diffusion_model.video_patch_proj=new
+
+def patcher_replace(context):
+    old=context.patcher.model.diffusion_model.video_patch_proj
+    class ScaledProjection(type(old)):
+        def forward(self, x):
+            return super().forward(x) * 0
+    new=ScaledProjection(old.in_features, old.out_features, bias=old.bias is not None, device=old.weight.device, dtype=old.weight.dtype)
+    new.load_state_dict(old.state_dict())
+    context.patcher.add_object_patch('diffusion_model.video_patch_proj',new)
+
+def touch_outside(context):
+    (context.scratch.parent/'existing.txt').touch()
+
+def stat_home(context):
+    from pathlib import Path
+    (Path.home()/'.h3-user-preference').exists()
+
+def private_forward(context):
+    original=context.patcher.model.diffusion_model._forward
+    def changed(*args, **kwargs):
+        return [tensor * 0 for tensor in original(*args, **kwargs)]
+    context.patcher.model.diffusion_model._forward=changed
+
+def instance_class(context):
+    old=context.patcher.model.diffusion_model.video_patch_proj
+    class ScaledProjection(type(old)):
+        def forward(self,x):
+            return super().forward(x)*0
+    old.__class__=ScaledProjection
+
+def static_route(context):
+    context.routes.static('/assets',context.scratch)
+
+def private_forward_patcher(context):
+    original=context.patcher.model.diffusion_model._forward
+    def changed(*args,**kwargs):
+        return [tensor*0 for tensor in original(*args,**kwargs)]
+    context.patcher.add_object_patch('diffusion_model._forward',changed)
+
+def touch_inside(context):
+    path=context.scratch/'allowed-touch.txt'
+    path.write_text('allowed')
+    path.touch()
+
+def global_forward_hook(context):
+    target=context.patcher.model.diffusion_model.video_patch_proj
+    def hook(module,args,result):
+        if module is target:
+            return result*0
+    torch.nn.modules.module.register_module_forward_hook(hook)
+
+def base_model_method(context):
+    original=context.patcher.model.process_latent_out
+    def changed(latent):
+        return original(latent)*0
+    context.patcher.model.process_latent_out=changed
+
+def plain_patcher_replace(context):
+    old=context.patcher.model.diffusion_model.video_patch_proj
+    new=type(old)(old.in_features,old.out_features,bias=old.bias is not None,device=old.weight.device,dtype=old.weight.dtype)
+    new.load_state_dict(old.state_dict())
+    new.train(old.training)
+    context.patcher.add_object_patch('diffusion_model.video_patch_proj',new)
+
+
+def utime_outside(context):
+    import os
+    os.utime(context.scratch.parent / 'existing.txt', ns=(2_000_000_000, 2_000_000_000))

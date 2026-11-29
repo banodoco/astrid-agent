@@ -148,3 +148,57 @@ def test_builder_selection_must_equal_frozen_selection(tmp_path):
         measure(snapshot(), {}, engine=Path(os.environ['ASTRID_H3_TESTKIT_ENGINE']),
                 scratch=tmp_path / 'scratch')
     assert not (tmp_path / 'scratch').exists()
+
+
+@pytest.mark.parametrize(('builder', 'surfaces', 'expected'), [
+    ('private_forward', [], 'refused'),
+    ('private_forward', ['object_patch:diffusion_model._forward'], 'verified compiles'),
+    ('private_forward_patcher', ['object_patch:diffusion_model._forward'], 'verified compiles'),
+    ('instance_class', [], 'refused'),
+    ('replace_module', [], 'refused'),
+    ('ordinary_replace', [], 'refused'),
+    ('base_model_method', [], 'refused'),
+    ('plain_patcher_replace', [], 'refused'),
+    ('plain_patcher_replace', ['object_patch:diffusion_model.video_patch_proj'], 'verified compiles'),
+    ('global_forward_hook', [], 'refused'),
+    ('static_route', [], 'verified compiles'),
+    ('touch_inside', [], 'verified compiles'),
+])
+def test_review_model_route_and_hook_controls(tmp_path, builder, surfaces, expected):
+    adapter = ADAPTER.with_name('review_regressions.py')
+    receipt = tmp_path / 'receipt.json'
+    result = measure(snapshot(surfaces), {'fixture.measurement': f'{adapter}:{builder}'},
+        engine=Path(os.environ['ASTRID_H3_TESTKIT_ENGINE']), scratch=tmp_path / 'scratch', receipt=receipt)
+    assert result['status'] == expected, result
+    assert receipt.exists() == (expected == 'verified compiles')
+    if expected == 'verified compiles':
+        assert result['observed']['surfaces'] == sorted(surfaces)
+        assert result['observed']['model_calls'] == 1
+    if builder == 'static_route':
+        assert result['observed']['http_routes'] == ['STATIC /assets']
+
+
+@pytest.mark.parametrize('builder', ['touch_outside', 'utime_outside'])
+def test_review_metadata_write_refused_before_mutation(tmp_path, builder):
+    target = tmp_path / 'existing.txt'
+    target.write_text('preserve')
+    os.utime(target, ns=(1_000_000_000, 1_000_000_000))
+    before = target.stat()
+    adapter = ADAPTER.with_name('review_regressions.py')
+    receipt = tmp_path / 'receipt.json'
+    result = measure(snapshot(), {'fixture.measurement': f'{adapter}:{builder}'},
+        engine=Path(os.environ['ASTRID_H3_TESTKIT_ENGINE']), scratch=tmp_path / 'scratch', receipt=receipt)
+    assert result['status'] == 'refused', result
+    assert f'write outside managed scratch: {target}' in result['findings']
+    assert target.stat().st_mtime_ns == before.st_mtime_ns
+    assert target.read_text() == 'preserve'
+    assert not receipt.exists()
+
+
+def test_review_postponed_annotation_dataclass(tmp_path):
+    adapter = ADAPTER.with_name('dataclass_adapter.py')
+    result = measure(snapshot(), {'fixture.measurement': f'{adapter}:build'},
+        engine=Path(os.environ['ASTRID_H3_TESTKIT_ENGINE']), scratch=tmp_path / 'scratch')
+    assert result['status'] == 'verified compiles', result
+    assert result['observed']['model_calls'] == 1
+    assert result['observed']['surfaces'] == []
