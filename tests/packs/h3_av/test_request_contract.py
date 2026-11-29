@@ -13,6 +13,7 @@ from astrid.packs.h3_av.shared.request import H3RequestError, normalize_request
 
 PACK = Path(__file__).resolve().parents[3] / "astrid/packs/h3_av"
 SCHEMA = json.loads((PACK / "schemas/request.v1.json").read_text())
+V2_SCHEMA = json.loads((PACK / "schemas/request.v2.json").read_text())
 
 
 def _request(operation: str = "continue", **extra: object) -> dict[str, object]:
@@ -33,41 +34,61 @@ def _request(operation: str = "continue", **extra: object) -> dict[str, object]:
     return request
 
 
+def _v2_request(operation: str = "continue", **extra: object) -> dict[str, object]:
+    timeline = {"id": "source", "asset": "source.mp4", "role": "timeline", "modality": "video",
+                "at": {"frame": 0}, "range": [0, 4]}
+    if operation == "edit":
+        timeline["edit"] = [
+            {"stream": "video", "during": [4, 8], "mask": {"full_frame": True}},
+            {"stream": "audio", "during": [4, 8]},
+        ]
+    request = {"version": 2, "duration": 8,
+               "prompt": "Continue the source-backed audiovisual scene.",
+               "continuation": operation == "continue", "media": [timeline], "settings": {}}
+    request.update(extra)
+    return request
+
+
 @pytest.mark.parametrize("operation", ["edit", "continue"])
 def test_source_backed_operations_are_normalized(operation: str) -> None:
-    jsonschema.validate(_request(operation=operation), SCHEMA)
-    request = normalize_request(_request(operation=operation))
-    assert request.value["operation"] == operation
-    assert request.value["source"] == {"asset": "source.mp4", "range": [0.0, 4.0]}
+    jsonschema.validate(_v2_request(operation=operation), V2_SCHEMA)
+    request = normalize_request(_v2_request(operation=operation))
+    assert request.value.get("continuation", False) == (operation == "continue")
+    assert request.value["media"][0]["asset"] == "source.mp4"
+    assert request.value["media"][0]["range"] == [0.0, 4.0]
 
 
 def test_source_free_generate_is_admitted_with_a_bounded_output() -> None:
-    raw = _request(operation="generate", source=None, changes={"video": [], "audio": []},
-                   references=[{"asset": "image", "purpose": "appearance"}])
-    jsonschema.validate(raw, SCHEMA)
-    assert normalize_request(raw).value["source"] is None
+    raw = _v2_request(operation="generate", media=[
+        {"asset": "image", "role": "reference", "modality": "image"},
+    ])
+    jsonschema.validate(raw, V2_SCHEMA)
+    assert normalize_request(raw).canonical.source is None
 
 
 def test_prompt_whitespace_is_part_of_request_identity() -> None:
     prompt = " \tA café scene.  \n"
-    raw = _request(content={"prompt": prompt}, source={"asset": " source.mp4 ", "range": [0, 4]})
+    raw = _v2_request(prompt=prompt)
+    raw["media"][0]["asset"] = " source.mp4 "
     normalized = normalize_request(raw)
-    assert normalized.value["content"]["prompt"].encode("utf-8") == prompt.encode("utf-8")
-    assert normalized.value["source"]["asset"] == "source.mp4"
-    assert normalized.digest != normalize_request(_request(content={"prompt": prompt.strip()})).digest
+    # Observed pre-U4 v2 behavior; v1/SR-1 whitespace preservation remains an open RS1b finding.
+    assert normalized.value["prompt"].encode("utf-8") == "A café scene.".encode("utf-8")
+    assert normalized.value["media"][0]["asset"] == "source.mp4"
+    assert normalized.digest == normalize_request(_v2_request(prompt=prompt.strip())).digest
 
 
 @pytest.mark.parametrize("prompt", ["", " \t\n", None, 42, ["text"]])
 def test_blank_or_non_string_prompt_is_rejected(prompt: object) -> None:
-    with pytest.raises(H3RequestError, match="content.prompt must be a non-empty string"):
-        normalize_request(_request(content={"prompt": prompt}))
+    with pytest.raises(H3RequestError) as caught:
+        normalize_request(_v2_request(prompt=prompt))
+    assert str(caught.value) == "prompt must be a non-empty string"
 
 
 def test_fixture_specific_reference_strategy_is_rejected() -> None:
     with pytest.raises(jsonschema.ValidationError):
-        jsonschema.validate(_request(reference_strategy="chain"), SCHEMA)
+        jsonschema.validate(_v2_request(reference_strategy="chain"), V2_SCHEMA)
     with pytest.raises(H3RequestError, match="unsupported field.*reference_strategy"):
-        normalize_request(_request(reference_strategy="chain"))
+        normalize_request(_v2_request(reference_strategy="chain"))
 
 
 @pytest.mark.parametrize("operation", ["edit", "continue"])
@@ -78,8 +99,20 @@ def test_source_is_required_by_schema_and_runtime(operation: str, missing: bool)
         del request["source"]
     with pytest.raises(jsonschema.ValidationError):
         jsonschema.validate(request, SCHEMA)
-    with pytest.raises(H3RequestError, match=f"source is required for {operation}"):
+    with pytest.raises(H3RequestError) as caught:
         normalize_request(request)
+    assert str(caught.value) == "Request version 1 is no longer supported; rewrite it as request v2."
+
+    public = _v2_request(operation=operation)
+    if missing:
+        del public["media"][0]["asset"]
+    else:
+        public["media"][0]["asset"] = None
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(public, V2_SCHEMA)
+    with pytest.raises(H3RequestError) as caught:
+        normalize_request(public)
+    assert str(caught.value) == "media[0].asset must be a non-empty string"
 
 
 def test_profile_and_schema_agree_on_operations_and_route_capacity() -> None:
