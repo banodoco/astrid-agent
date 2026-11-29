@@ -119,6 +119,24 @@ def test_classify_compute(raw, kwargs, cause, fragments):
         assert "12.8" in result["works"]
 
 
+def test_sm_120_kernel_failure_recommends_manual_recovery():
+    raw = report(ok=False, arch_list=["sm_50", "sm_90"],
+                 operations={"matmul_fp32": False}, numeric_outputs={},
+                 error=failed("matmul_fp32", "CUDA error: no kernel image is available"))
+    result = classify(raw)
+    assert result["ok"] is False
+    assert result["cause"] == "wheel_arch_mismatch"
+    assert "no usable kernels" in result["message"]
+    assert "sm_120" in result["message"]
+    assert result["selected_device"] == DEVICE
+    assert result["operations"] == {"matmul_fp32": False}
+    assert result["numeric_outputs"] == {}
+    assert result["works"] == (
+        "Manually configure the selected ComfyUI environment with a PyTorch build "
+        "for CUDA 12.8 or newer that supports this GPU."
+    )
+
+
 @pytest.mark.parametrize("raw", [None, [], 1, "garbage", {}, {"schema": gpu.COMPUTE_SCHEMA,
     "devices": [None, {"name": [], "capability": [{}, []]}],
     "arch_list": [{}], "operations": {"matmul_fp32": []}, "error": [],

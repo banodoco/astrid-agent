@@ -182,6 +182,44 @@ def test_unknown_origin_or_mps_remains_compatible(scenario, monkeypatch, os_name
     assert payload["next_action"]["alternative"] is None
 
 
+def test_sm_120_public_action_recommends_manual_recovery(selected):
+    selected["changes"] = {
+        "ok": False,
+        "devices": [{"index": 1, "name": "NVIDIA RTX 5070 Ti", "capability": [12, 0]}],
+        "arch_list": ["sm_50", "sm_90"],
+        "operations": {"matmul_fp32": False},
+        "numeric_outputs": {},
+        "error": failed("matmul_fp32", "CUDA error: no kernel image is available"),
+    }
+    payload = _compute()
+    assert payload["status"] == "blocked"
+    assert payload["ladder"]["stopped_at"] == "computes"
+    rung = payload["ladder"]["rungs"][4]
+    assert rung["state"] == "failed" and rung["reason"] == "wheel_arch_mismatch"
+    evidence = rung["observation"]
+    assert evidence["ok"] is False
+    assert "no usable kernels" in evidence["message"] and "sm_120" in evidence["message"]
+    assert evidence["selected_device"] == selected["changes"]["devices"][0]
+    assert evidence["operations"] == {"matmul_fp32": False}
+    assert evidence["numeric_outputs"] == {}
+    action = payload["next_action"]
+    assert action["who"] == "person"
+    assert action["argv"] is None
+    assert action["alternative"] is None
+    assert action["step"] == (
+        "Manually configure the selected ComfyUI environment with a PyTorch build "
+        "for CUDA 12.8 or newer that supports this GPU. Keep the same selected target when rechecking."
+    )
+    assert action["then_argv"] == [
+        "astrid", "generate", "targets", "--placement", "auto",
+        "--through", "computes", "--compute-backend", "cuda",
+        "--compute-device", "cuda:1", "--required-operation", OPS[0],
+        "--required-operation", OPS[1], "--json",
+    ]
+    assert all(r["state"] == "unchecked" for r in payload["ladder"]["rungs"][5:])
+    assert len(selected["runs"]) == 1
+
+
 def test_compute_summary_is_bounded_to_observed_rung(selected):
     payload = _compute()
     assert "passed the 2 required compute checks" in payload["summary"]
