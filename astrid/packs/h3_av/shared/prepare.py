@@ -293,6 +293,14 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
             # sampler's effective seed rather than imposing a second default.
             grant["seed"] = None if grant["references"] else pass_seed
     owners = _remaining_ownership(placed, grants)
+    replacement_occurrences = {row["occurrence"] for row in conditioning if row["use"] == "replacement"}
+    for grant in grants:
+        if (grant["stream"] == "audio" and grant["action"] == "generate" and grant["strength"] > 0
+                and any(ref["occurrence"] in replacement_occurrences for ref in grant["references"])):
+            # Supplied PCM replaces the released source but remains an exact
+            # ownership claim, unlike an ordinary generation permission.
+            owners.append(({"stream": "audio", "occurrence": grant["id"],
+                            "id": f"{grant['id']} replacement audio"}, grant["interval"]))
     for index, (row, span) in enumerate(owners):
         for other, previous in owners[:index]:
             if (other["stream"] == row["stream"] and other["occurrence"] != row["occurrence"]

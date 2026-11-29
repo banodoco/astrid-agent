@@ -272,6 +272,62 @@ def test_other_occurrence_audio_grant_cannot_release_timeline_owner(tmp_path: Pa
         prepare_request(normalize_request(unreleased), asset_map={"A": str(source_a), "B": str(source_b)})
 
 
+
+@pytest.mark.parametrize("mode", ["fixed-conflict", "generated-owner", "fixed-only"])
+def test_fixed_replacement_audio_counts_as_an_exact_owner(tmp_path: Path, mode: str) -> None:
+    from astrid.packs.h3_av.shared.compose import _decode_exact_pcm, compose_candidate
+
+    source, generated = tmp_path / "A.mkv", tmp_path / "generated.mkv"
+    for path, color, tone in ((source, "blue", 440), (generated, "green", 880)):
+        subprocess.run([
+            "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+            f"color=c={color}:size=64x64:rate=24:duration=2", "-f", "lavfi", "-i",
+            f"sine=frequency={tone}:sample_rate=48000:duration=2", "-c:v", "ffv1",
+            "-c:a", "pcm_s16le", str(path),
+        ], check=True, capture_output=True, timeout=60)
+    clips = {}
+    for name, value in (("B", 3210), ("C", -4321)):
+        path = tmp_path / f"{name}.wav"
+        with wave.open(str(path), "wb") as output:
+            output.setnchannels(1)
+            output.setsampwidth(2)
+            output.setframerate(48000)
+            output.writeframes(array("h", [value] * 48000).tobytes())
+        clips[name] = path
+    audio_edit = {"stream": "audio", "during": [1, 2]}
+    if mode != "generated-owner":
+        audio_edit["guides"] = ["C"]
+    media = [{
+        "id": "A", "asset": "A", "role": "timeline", "modality": "video",
+        "at": {"frame": 0}, "range": [0, 2], "edit": [audio_edit,
+            {"stream": "video", "during": [0, 2], "mask": {"full_frame": True}}],
+    }]
+    if mode != "fixed-only":
+        media.append({"id": "B", "asset": "B", "role": "timeline", "modality": "audio",
+                      "at": {"frame": 24}, "range": [0, 1]})
+    if mode != "generated-owner":
+        media.append({"id": "C", "asset": "C", "role": "reference", "modality": "audio",
+                      "range": [0, 1]})
+    request = normalize_request({
+        "version": 2, "duration": 2, "prompt": "Respect exact audio ownership.",
+        "output": {"size": [64, 64]}, "media": media,
+    })
+    asset_map = {"A": str(source), **{key: str(path) for key, path in clips.items()}}
+    if mode == "fixed-conflict":
+        with pytest.raises(PreparationError, match=r"exact audio owners .*B.*A\.edit\[0\].* overlap"):
+            prepare_request(request, asset_map=asset_map)
+        return
+    prepared = prepare_request(request, asset_map=asset_map)
+    result = compose_candidate(preparation=prepared, generated=generated, source=source,
+                               out_dir=tmp_path / "composed")
+    delivered, channels = _decode_exact_pcm(Path(result["candidate"]["path"]))
+    expected, expected_channels = _decode_exact_pcm(clips["B" if mode == "generated-owner" else "C"])
+    original, original_channels = _decode_exact_pcm(source)
+    assert channels == expected_channels == original_channels == 1
+    assert delivered[:48000 * 2] == original[:48000 * 2]
+    assert delivered[48000 * 2:96000 * 2] == expected
+
+
 def test_spatial_video_release_does_not_steal_silent_video_owner(tmp_path: Path) -> None:
     from astrid.packs.h3_av.shared.prepare import schedule_from_job
 
