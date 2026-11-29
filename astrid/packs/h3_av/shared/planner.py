@@ -8,6 +8,7 @@ as blocking diagnostics; planning does not add new executable routes.
 from __future__ import annotations
 
 import hashlib
+from copy import deepcopy
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Mapping
@@ -175,6 +176,28 @@ def plan_request(
             fix="Map every declared asset to an existing local file",
         )
     assets = {row["asset"]: row["path"] for row in preparation["assets"]}
+    # Derived views retain host-approved use classifications for inspection;
+    # the original joint request alone determines compilation and eligibility.
+    pass_views = []
+    if request.value["version"] == 2 and len(passes) > 1 and not joint_still:
+        for index, sampling_pass in enumerate(passes):
+            derived = sampling_request(request, index, previous_verified_output=index > 0)
+            directory = root / "passes" / f"{index + 1:02d}"
+            directory.mkdir(parents=True, exist_ok=True)
+            derived_preparation = deepcopy(preparation)
+            derived_preparation["request"] = derived.value
+            derived_preparation["request_digest"] = derived.digest
+            derived_preparation["kind"] = "h3_av_derived_pass_view"
+            derived_preparation["status"] = "inspection_only"
+            derived_preparation["runtime_submission"] = "blocked_inspection_only"
+            derived_preparation["joint_preparation"] = {
+                "path": str(root / "preparation.json"), "request_digest": request.digest,
+                "reason": "Only the joint request is admitted and compiled for execution",
+            }
+            path = write_preparation(directory / "preparation.json", derived_preparation)
+            pass_views.append({**asdict(sampling_pass), "request_digest": derived.digest,
+                               "preparation_path": str(path),
+                               "source_binding": "original_source" if index == 0 else "deferred_until_previous_verified"})
     regions, previews = [], []
     for index, region in enumerate(spec.regions):
         media = preparation["media"]

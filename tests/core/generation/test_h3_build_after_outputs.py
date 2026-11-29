@@ -135,14 +135,18 @@ def test_h3_builds_the_same_request_from_the_kinds_plain_inputs(tmp_path):
     document, assets = hooks._plain_request({"prompt": "a kite", "frames": 72, "seed": 7}, {"image_ref": "/x/look.png"}, Facts)
     assert assets == {"image_ref": "/x/look.png"}
     value = request_module.normalize_request(document).value
-    assert value["operation"] == "generate" and value["output"]["duration"] == 3.0 and value["overrides"] == {"seed": 7}
-    assert value["references"] == [{"asset": "image_ref", "purpose": "appearance"}]
+    expected = {"version": 2, "prompt": "a kite", "duration": 3.0, "settings": {"seed": 7},
+                "media": [{"id": "look", "asset": "image_ref", "role": "reference", "modality": "image"}]}
+    assert request_module.normalize_request(document).canonical == request_module.normalize_request(expected).canonical
 
     document, assets = hooks._plain_request({"prompt": "as water"}, {"video_ref": "/x/clip.mp4"}, Facts)
     assert assets == {"video_ref": "/x/clip.mp4"}
     value = request_module.normalize_request(document).value
-    assert value["operation"] == "edit" and value["source"] == {"asset": "video_ref", "range": [0.0, 2.5]}
-    assert value["output"]["duration"] == 2.5
+    expected = {"version": 2, "prompt": "as water", "duration": 2.5, "settings": {},
+                "media": [{"id": "source", "asset": "video_ref", "role": "timeline", "modality": "video",
+                           "at": {"frame": 0}, "range": [0.0, 2.5], "edit": [
+                               {"stream": "video", "during": [0.0, 2.5], "mask": {"full_frame": True}}]}]}
+    assert request_module.normalize_request(document).canonical == request_module.normalize_request(expected).canonical
 
     for bad in ({}, {"prompt": "x"}, {"prompt": "x", "image_ref": "a.png", "video_ref": "b.mp4"}, {"image_ref": "a.png"}):
         with pytest.raises(ValueError, match="request.*or a prompt with exactly one of"):

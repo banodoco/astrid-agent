@@ -635,7 +635,7 @@ def test_planner_persists_and_reloads_classified_uses_for_each_pass(tmp_path):
         {"id": "speaker", "asset": "voice", "role": "reference", "modality": "audio", "range": [2, 4]},
     ]}
     result = plan_request(normalize_request(raw), asset_map={"scene": str(source), "voice": str(voice)}, out_dir=tmp_path / "plan")
-    assert result["pass_count"] == 3
+    assert result["pass_count"] == 1
     from astrid.packs.h3_av.shared.compose import CompositionError, compose_candidate
     joint = json.loads(Path(result["preparation_path"]).read_text())
     assert joint["status"] == "prepared"

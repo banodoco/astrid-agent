@@ -647,13 +647,13 @@ def test_multi_pass_planner_preserves_requested_canvas(tmp_path):
                        {"stream": "video", "during": [0, 1], "mask": {"rectangle": [0, 0, 256, 144]}},
                        {"stream": "video", "during": [0, 1], "mask": {"rectangle": [512, 288, 256, 144]}}]}]})
     plan = plan_request(request, asset_map={"source": str(source)}, out_dir=tmp_path / "plan")
-    assert plan["pass_count"] == 2
+    assert plan["pass_count"] == 1
     # Owner ruling 21 Nov: 3badab4d6, 461c4d91f, Plan 64 R1.1.
     assert request.value["canvas"] == {"width": 512, "height": 288}
     assert plan["compilation"]["status"] == "compiled"
     assert plan["compilation"]["size"] == {"width": 512, "height": 288}
-    for item in plan["passes"]:
-        child = json.loads(Path(item["preparation_path"]).read_text())
+    for index in (1, 2):
+        child = json.loads((tmp_path / "plan" / "passes" / f"{index:02d}" / "preparation.json").read_text())
         assert child["request"]["canvas"] == {"width": 512, "height": 288}
         assert child["runtime_submission"] == "blocked_inspection_only"
 
