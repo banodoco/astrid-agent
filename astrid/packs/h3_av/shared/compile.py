@@ -1627,6 +1627,12 @@ def _compile_continuation_context(request: H3Request, assets: Mapping[str, Path]
             if edit.get("stream") != "audio" or edit.get("action") != "generate" or edit.get("strength", 1) == 0:
                 continue
             first, last = edit["resolved"]["range"]
+            # Preserve the base's admitted whole-timeline mix release without
+            # changing the captured graph's source-audio policy or masks.
+            whole_timeline = (first == 0 and last == int(Fraction(request.value["duration"]) * 48000)
+                              and edit.get("channels", "all") == "all" and not edit.get("guides"))
+            if whole_timeline:
+                continue
             if edit.get("guides") or max(0, first) < min(prefix_samples, last):
                 name = f"{item.get('id', item['occurrence_id'])}.edit[{index}]"
                 raise CompilationError(
