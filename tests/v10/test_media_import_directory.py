@@ -73,3 +73,22 @@ def test_directory_nonrecursive_skips_subfolders(tmp_path: Path) -> None:
     result = _import(runtime, tmp_path, recursive=False)
     assert result.ok
     assert len(runtime.keys) == 1
+
+
+def test_directory_plain_unique_name_keeps_legacy_key(tmp_path: Path) -> None:
+    (tmp_path / "plain.mp4").write_bytes(b"one")
+    (tmp_path / "My Clip.mp4").write_bytes(b"two")
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    (tmp_path / "a" / "x.mp4").write_bytes(b"three")
+    (tmp_path / "b" / "x.mp4").write_bytes(b"four")
+    runtime = _Runtime()
+    assert _import(runtime, tmp_path).ok
+    assert "import-plain.mp4" in runtime.keys
+    assert "import-x.mp4" not in runtime.keys
+    assert "import-My Clip.mp4" not in runtime.keys
+    assert len(set(runtime.keys)) == 4
+
+    custom = _Runtime()
+    assert _import(custom, tmp_path, idempotency_key="batch").ok
+    assert "batch-plain.mp4" in custom.keys

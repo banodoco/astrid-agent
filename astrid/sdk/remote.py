@@ -32,7 +32,13 @@ from .pagination import page_pair, paged_rows
 from .workspace_client import WorkspaceClient, WorkspaceClientError
 
 
-def _import_key(prefix: str, relative: str) -> str:
+_IMPORT_KEY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._~-]{0,255}")
+
+
+def _import_key(prefix: str, relative: str, *, unique_name: bool = False) -> str:
+    legacy = f"{prefix}-{Path(relative).name}"
+    if unique_name and _IMPORT_KEY_RE.fullmatch(legacy):
+        return legacy
     safe_prefix = re.sub(r"[^A-Za-z0-9._~-]", "_", prefix)
     if not safe_prefix or not safe_prefix[0].isalnum():
         safe_prefix = "import"
@@ -1945,12 +1951,20 @@ class RemoteMedia(_RemoteFamily):
                     for pattern in include
                 )
             ]
+        name_counts: dict[str, int] = {}
+        for path in paths:
+            name_counts[path.name] = name_counts.get(path.name, 0) + 1
+        def key_for(path: Path) -> str:
+            return _import_key(
+                idempotency_key or "import", path.relative_to(directory).as_posix(),
+                unique_name=name_counts[path.name] == 1,
+            )
         if dry_run:
             return DomainResult.success(
                 [
                     {
                         "path": path.relative_to(directory).as_posix(),
-                        "idempotency_key": _import_key(idempotency_key or "import", path.relative_to(directory).as_posix()),
+                        "idempotency_key": key_for(path),
                         "dry_run": True,
                     }
                     for path in paths
@@ -1959,8 +1973,7 @@ class RemoteMedia(_RemoteFamily):
             )
         items = []
         for path in paths:
-            relative = path.relative_to(directory).as_posix()
-            result = self.import_file(project=project, path=path, realm=realm, idempotency_key=_import_key(idempotency_key or "import", relative))
+            result = self.import_file(project=project, path=path, realm=realm, idempotency_key=key_for(path))
             if not result.ok: return result
             items.append(result.data)
         return DomainResult.success(items, idempotency_key=idempotency_key or "")
