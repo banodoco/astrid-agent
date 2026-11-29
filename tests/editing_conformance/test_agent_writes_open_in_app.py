@@ -670,3 +670,30 @@ def test_native_timeline_duplicate_pure_with_source_fixture(tmp_path):
     path = tmp_path / 'pure-bundle.json'
     path.write_text(json.dumps(plan.bundle, sort_keys=True))
     assert json.loads(path.read_text()) == plan.bundle
+
+
+def test_refresh_default_saved_three_media_app_loader(tmp_path, monkeypatch):
+    from tests.editing_conformance.app_open.fixture_recipe import build
+
+    checkout = build(tmp_path)
+    checkout.save(quiet=True)
+    source = words.default_source_order()[0]
+    media = checkout.bundle['parent']['registry']['assets']['audio']['media_id']
+    monkeypatch.setattr(Checkout, 'open', classmethod(lambda cls, project, ref, client: checkout))
+    monkeypatch.setattr(cli_working, 'working_copy', lambda parsed, create: (checkout, True))
+    monkeypatch.setattr(words, 'load_timeline_transcripts', lambda *args, **kwargs: {
+        media: {source: _stored(media, source, [(0, 0.5, 'fixture')])}})
+    args = Namespace(client=object(), project='p', ref='cut', shot=None, run_missing=False,
+                     placement=None, dry_run=False, draft=None, use_source=None, use_document=None)
+    assert cli_working._cmd_transcripts_refresh(args) == 0
+    parent = Checkout.load(checkout.path).bundle['parent']
+    associations = parent['config']['bundle']['transcriptReferences']['associations']
+    assert any(row['assetId'] == 'audio' for row in associations)
+    seed = tmp_path / 'provider.json'
+    seed.write_text(json.dumps({'config': parent['config'], 'registry': parent['registry'],
+                                'bundle': parent['config']['bundle']}))
+    result = open_bundle(seed)
+    assert result.returncode == 0, result.stderr
+    loaded = json.loads(result.stdout)
+    assert loaded['clipOrder']['picture'] == ['image', 'video']
+    assert loaded['clipOrder']['sound'] == ['audio']
