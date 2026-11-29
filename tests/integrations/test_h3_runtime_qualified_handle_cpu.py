@@ -34,15 +34,16 @@ def _av_source(path: Path) -> Path:
 
 def _request(path: Path, handle: str) -> Path:
     document = {
-        "version": 1,
-        "operation": "edit",
-        "source": {"asset": handle, "range": [0.5, 2.5]},
-        "output": {"duration": 2},
-        "content": {"prompt": "Preserve the selected source interval."},
-        "changes": {"video": [{"during": [0.25, 0.5], "area": {"full_frame": True},
-                                "action": "generate"}], "audio": []},
-        "references": [],
-        "overrides": {},
+        "version": 2,
+        "prompt": "Preserve the selected source interval.",
+        "duration": 2,
+        "media": [{
+            "asset": handle, "role": "timeline", "modality": "video",
+            "at": {"frame": 0}, "range": [0.5, 2.5],
+            "edit": [{"stream": "video", "during": [0.25, 0.5],
+                      "mask": {"full_frame": True}, "action": "generate"}],
+        }],
+        "settings": {},
     }
     path.write_text(json.dumps(document), encoding="utf-8")
     return path
@@ -96,10 +97,9 @@ def test_qualified_prior_run_handle_admits_h3_without_asset_map(
         assert output_digest == source_digest, output
         handle = output_handle(output)
         assert handle and handle.startswith("run:")
-        request_path.write_text(json.dumps({
-            **json.loads(request_path.read_text(encoding="utf-8")),
-            "source": {"asset": handle, "range": [0.5, 2.5]},
-        }), encoding="utf-8")
+        document = json.loads(request_path.read_text(encoding="utf-8"))
+        document["media"][0]["asset"] = handle
+        request_path.write_text(json.dumps(document), encoding="utf-8")
         observed["handle"] = handle
         observed["prior_run_id"] = output["run_id"]
         observed["prior_task_id"] = prior.task_id
