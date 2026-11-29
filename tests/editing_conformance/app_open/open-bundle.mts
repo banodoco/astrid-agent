@@ -1,0 +1,13 @@
+// Preliminary direct parser/provider/loader probe. Input is a saved provider seed.
+import { readFileSync } from 'node:fs';
+import { parseTimelineBundle } from '@/tools/video-editor/data/typed/timelineBundle.ts';
+import { InMemoryDataProvider } from '@/tools/video-editor/testing/InMemoryDataProvider.ts';
+import { loadTimelineJsonFromProvider } from '@/tools/video-editor/lib/timeline-data.ts';
+async function main() {
+  const seed = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+  const bundle = parseTimelineBundle(seed.bundle);
+  const provider = new InMemoryDataProvider({fixture: {...seed, bundle}});
+  const loaded = await loadTimelineJsonFromProvider(provider, 'fixture');
+  process.stdout.write(JSON.stringify(loaded) + '\n');
+}
+main().catch((error) => { console.error(error); process.exitCode = 1; });
