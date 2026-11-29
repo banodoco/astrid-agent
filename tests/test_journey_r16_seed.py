@@ -24,6 +24,7 @@ def test_export_same_revision(tmp_path):
     output = tmp_path / 'seed.json'
     result = export_provider_seed(client, 'project', 'timeline', output)
     assert result['revision_id'] == 'r1' and result['publication_id'] == 'p1'
+    assert json.loads((tmp_path / 'revision.json').read_text()) == client.revision
     assert json.loads(output.read_text()) == {'config': client.revision['payload']['config'],
                                               'registry': {'assets': {}}, 'bundle': {'schema_version': 1}}
 
@@ -43,3 +44,12 @@ def test_export_rejects_missing_or_changed_authority(tmp_path, mutation):
     with pytest.raises(ValueError):
         export_provider_seed(client, 'project', 'timeline', output)
     assert not output.exists()
+
+
+def test_failed_seed_preserves_actual_saved_revision(tmp_path):
+    client = Client()
+    client.revision['payload'] = {'config': {'clips': []}, 'registry': {}, 'clips': [], 'occurrences': []}
+    with pytest.raises(ValueError, match='saved revision lacks'):
+        export_provider_seed(client, 'project', 'timeline', tmp_path / 'seed.json')
+    assert json.loads((tmp_path / 'revision.json').read_text()) == client.revision
+    assert not (tmp_path / 'seed.json').exists()
