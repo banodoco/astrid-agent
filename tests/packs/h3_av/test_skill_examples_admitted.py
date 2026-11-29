@@ -578,12 +578,16 @@ def _guard_skill_prose_fields(text, schema):
 
 def test_skill_recipe_links_resolve_to_installed_templates():
     """The guide names installed recipes and carries no request examples."""
-    from astrid.core.generation.templates import installed
+    import re
+    from astrid.core.generation.templates import find, installed
 
     rows = {name.removeprefix('h3:'): path for name, path, _ in installed()
             if name.startswith('h3:')}
-    _guard_skill_recipes_and_requests(SKILL.read_text(), set(rows))
+    text = SKILL.read_text()
+    _guard_skill_recipes_and_requests(text, set(rows))
     assert all(path.is_file() for path in rows.values())
+    for name in re.findall(r'\[[^]]+\]\(recipes/([^/)]+)\.json\)', text):
+        assert find(f'h3:{name}')['template']['name'] == name
 
 
 def test_skill_guards_reject_bad_prose():
