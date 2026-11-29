@@ -380,7 +380,8 @@ def download_peak_bytes(files, partial_bytes=None) -> int:
         size = f['bytes']
         partial = min(size, max(0, partial_bytes.get((f['folder'], f['file']), 0)))
         peak = max(peak, completed + 2 * size - partial)
-        completed += size
+        # The retained part already occupied space at the start of the plan.
+        completed += size - partial
     return peak
 
 
