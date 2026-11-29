@@ -730,7 +730,7 @@ def test_occurrence_delivery_uses_each_trim_and_exact_stereo_clock(tmp_path: Pat
 
     source = tmp_path / "source.mkv"
     voice = tmp_path / "stereo.wav"
-    samples = array("h", [0]) * (32000 * 2)
+    samples = array("h", [0]) * (24000 * 2)
     for origin in (2000, 14000):
         for relative, left, right in ((0, -30000, 12001), (1, 0, -27003),
                                       (17, 31001, 0), (1999, -7001, 22003)):
@@ -742,7 +742,7 @@ def test_occurrence_delivery_uses_each_trim_and_exact_stereo_clock(tmp_path: Pat
         wav.setframerate(48000)
         wav.writeframes(samples.tobytes())
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
-                    "testsrc=size=1024x576:rate=24", "-i", str(voice), "-frames:v", "16",
+                    "testsrc=size=1024x576:rate=24", "-i", str(voice), "-frames:v", "12",
                     "-c:v", "ffv1", "-pix_fmt", "gbrp", "-c:a", "pcm_s16le", str(source)], check=True)
     generated = tmp_path / "generated.mkv"
     tick_samples = round(frames * 2000 / 1200) * 1200
@@ -827,6 +827,21 @@ def test_occurrence_delivery_uses_each_trim_and_exact_stereo_clock(tmp_path: Pat
                                    out_dir=tmp_path / "contiguous")
     assert verify_candidate(preparation=contiguous_prepared, composition=contiguous,
                             source=source)["preservation"]["exact_delivery"]["status"] == "byte_identical"
+    if frames == 7:
+        short_audio = tmp_path / "one-sample-short.wav"
+        with wave.open(str(short_audio), "wb") as wav:
+            wav.setnchannels(2)
+            wav.setsampwidth(2)
+            wav.setframerate(48000)
+            wav.writeframes(original[:-4])
+        short_source = tmp_path / "one-sample-short.mkv"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(source), "-i", str(short_audio),
+                        "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "pcm_s16le",
+                        str(short_source)], check=True)
+        short_pcm, short_channels = compose_module._decode_exact_pcm(short_source)
+        assert short_channels == 2 and len(short_pcm) == 23999 * 4
+        with pytest.raises(ValueError, match=r"second\.range\[1\].*measured end"):
+            prepare_request(contiguous_request, asset_map={"clip": str(short_source)})
     # An off-by-one shift in either channel is not a similarity claim.
     corrupted = tmp_path / "shifted.wav"
     shifted = bytearray(delivered)

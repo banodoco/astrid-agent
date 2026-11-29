@@ -1513,18 +1513,41 @@ def prepare_request(
             from .compose import CompositionError, _decode_exact_pcm, _probe
             paths = {str(row["asset"]): Path(str(row["path"])) for row in assets
                      if row.get("status") == "resolved" and row.get("path")}
+            decoded_pcm = {}
             for item in request.value["media"]:
                 if item.get("role") != "timeline" or item.get("modality") != "video":
                     continue
                 path = paths.get(str(item["asset"]))
                 if path is None or _probe(path) is None:
                     continue  # unresolved or non-media fixture
+                streams = item.get("resolved_streams", {})
+                if streams and "audio" not in streams:
+                    continue  # This occurrence owns picture, not PCM.
+                selected = streams.get("audio", {}).get("range")
+                conformed = item["asset"] == source_binding_asset
+                if selected is not None and not conformed:
+                    offset, selected_end = map(int, selected)
+                    count = selected_end - offset
+                else:
+                    first, last = item.get("resolved_range", [0, 0])
+                    offset, count = int(first) * 2000, int(last - first) * 2000
+                destination = int(item["resolved_at"]["value"]) * 2000
+                end = min(target_timing["requested_frames"] * 2000, destination + count)
+                kept = [[destination, end]] if destination < end else []
+                for edit in item.get("edit", []):
+                    if (edit.get("stream") == "audio" and edit.get("action") == "generate"
+                            and edit.get("strength", 1) > 0):
+                        kept = _subtract_owned_interval(kept, edit["resolved"]["range"])
+                if not kept:
+                    continue
                 try:
-                    pcm, channels = _decode_exact_pcm(path)
-                    offset = int(item.get("resolved_range", [0, 0])[0]) / 24
-                    end = max(float(span[1]) for span in audio_schedule["protected_intervals"])
-                    if len(pcm) < round((offset + end) * 48000) * channels * 2:
-                        raise CompositionError(f"{path.name}: source audio does not cover kept samples")
+                    if path not in decoded_pcm:
+                        decoded_pcm[path] = _decode_exact_pcm(path)
+                    pcm, channels = decoded_pcm[path]
+                    required = max(offset + last - destination for _, last in kept)
+                    if len(pcm) < required * channels * 2:
+                        name = item.get("id", item["occurrence_id"])
+                        raise CompositionError(f"{name} ({path.name}): source audio does not cover kept samples")
                 except CompositionError as exc:
                     raise PreparationError(f"source-owned audio rejected before submission: {exc}") from exc
         guide_occurrences = {
