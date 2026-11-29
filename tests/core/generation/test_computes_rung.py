@@ -12,6 +12,7 @@ from tests.core.generation.environment_states import snapshot
 from tests.core.generation.test_desktop_rungs import installation_for
 from tests.core.generation.test_generate_targets_desktop import scenario, URL, OTHER
 from tests.core.generation.test_gpu_compute_probe import report, OTHER as SECOND_GPU, failed
+from tests.core.generation.test_gpu_compute_probe import r11_import_environment
 
 
 OPS = ["matmul_fp32", "matmul_fp16"]
@@ -35,7 +36,7 @@ def selected(monkeypatch, tmp_path, scenario):
     python.chmod(0o755)
     app = root / "main.py"
     app.write_bytes(b"selected app")
-    argv = (str(python), str(app), "--port", "8000")
+    argv = (str(python), "-I", str(app), "--port", "8000")
     targets.save_target(targets.TargetRecord(
         layout="git", endpoint=URL, root=str(root), python=str(python),
         facts={"launch_app": str(app), "launch_argv": list(argv)}))
@@ -65,8 +66,9 @@ def selected(monkeypatch, tmp_path, scenario):
                         if path == "/system_stats" else {"ExampleNode": {}})
     real_probe = gpu.probe_compute
 
-    def probe(executable, *, device, backend, required_operations, environ):
+    def probe(executable, *, device, backend, required_operations, environ, cwd):
         assert executable == str(python) and device == "cuda:1" and backend == "cuda"
+        assert cwd == str(root)
         assert list(required_operations) == OPS
         assert environ["CUDA_VISIBLE_DEVICES"] == "2,3"
         assert environ["CUDA_DEVICE_ORDER"] == "PCI_BUS_ID"
@@ -83,7 +85,7 @@ def selected(monkeypatch, tmp_path, scenario):
             return subprocess.CompletedProcess([], 0, json.dumps(raw), "")
 
         return real_probe(executable, device=device, backend=backend,
-                          required_operations=required_operations, environ=environ, run=run)
+                          required_operations=required_operations, environ=environ, cwd=cwd, run=run)
 
     monkeypatch.setattr(gpu, "probe_compute", probe)
     return state
@@ -281,3 +283,136 @@ def test_landed_transfer_gate_consumes_real_f_observation(selected, fails, tmp_p
         asset_gaps._compute_gate(client, plan, compute_request=request)
     assert len(selected["runs"]) == 1
     assert snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("python_flags,app_flags", [
+    ((), ()), (("-s",), ()), (("-E",), ()), (("-s", "-E"), ()),
+    ((), ("-I",)),  # An application argument is not Python isolation.
+])
+def test_r11_nonisolated_native_imports_never_become_observed(selected, python_flags, app_flags):
+    record = targets.read_target()
+    argv = (record.python, *python_flags, record.facts["launch_app"], "--port", "8000", *app_flags)
+    targets.save_target(replace(record, facts={**record.facts, "launch_argv": list(argv)}))
+    selected["listener"] = replace(selected["listener"], argv=argv)
+    payload = _compute()
+    rung = payload["ladder"]["rungs"][4]
+    assert payload["status"] == "blocked"
+    assert [row["state"] for row in payload["ladder"]["rungs"][:4]] == ["observed"] * 4
+    assert rung["state"] == "unchecked" and rung["reason"] == "interpreter_binding_unverified"
+    assert rung["observation"] is None
+    assert "isolated (-I) import mode" in rung["message"]
+    action = payload["next_action"]
+    assert action["who"] == "person" and action["argv"] is None
+    assert "Keep the endpoint" in action["step"] and "manually" in action["step"]
+    assert action["alternative"] is None and action["then_argv"] is None
+    assert selected["runs"] == []
+
+
+def test_r11_saved_isolation_does_not_replace_native_argv(selected):
+    process = selected["listener"]
+    selected["listener"] = replace(process, argv=tuple(arg for arg in process.argv if arg != "-I"))
+    payload = _compute()
+    rung = payload["ladder"]["rungs"][4]
+    assert rung["state"] == "unchecked" and rung["reason"] == "interpreter_binding_unverified"
+    assert rung["observation"] is None and selected["runs"] == []
+
+
+def test_r11_isolation_with_redundant_and_io_flags_retains_numeric_checks(selected):
+    record = targets.read_target()
+    argv = (record.python, "-s", "-I", "-E", "-u", "-B", record.facts["launch_app"],
+            "--port", "8000")
+    targets.save_target(replace(record, facts={**record.facts, "launch_argv": list(argv)}))
+    selected["listener"] = replace(selected["listener"], argv=argv)
+    payload = _compute()
+    evidence = payload["ladder"]["rungs"][4]["observation"]
+    assert payload["status"] == "ready" and evidence["ok"] is True
+    assert evidence["operations"] == dict.fromkeys(OPS, True)
+    assert evidence["numeric_outputs"] == {name: [[2., 7.], [6., 15.]] for name in OPS}
+    assert len(selected["runs"]) == 1
+
+
+@pytest.fixture
+def r11_selected_import_environment(monkeypatch, scenario, r11_import_environment):
+    """Real import/compute children; native and HTTP observations stay CPU fixtures."""
+    from types import SimpleNamespace
+
+    environment = r11_import_environment
+    scenario[0]["installations"] = []
+    monkeypatch.setattr(preflight, "_platform", lambda: "linux")
+    state = {"process": None, "calls": []}
+
+    def select(*flags):
+        argv = (str(environment.python), *flags, str(environment.app), "--port", "8000")
+        targets.save_target(targets.TargetRecord(
+            layout="git", endpoint=URL, root=str(environment.root), python=str(environment.python),
+            facts={"launch_app": str(environment.app), "launch_argv": list(argv)}))
+        state["process"] = target_launch.ProcessObservation(
+            123, "r11:1", argv, str(environment.root.resolve()), str(environment.python.resolve()))
+        settings.set_placement(URL)
+
+    class Observer:
+        def listeners(self, endpoint, *, deadline):
+            assert endpoint == URL
+            return (state["process"],)
+
+        def process(self, pid, *, deadline):
+            assert pid == 123
+            return state["process"]
+
+        def _read(self, path, limit):
+            assert str(path) == "/proc/123/environ"
+            return b"".join(f"{key}={value}\0".encode() for key, value in environment.environment.items())
+
+    monkeypatch.setattr(target_launch, "ProcLaunchObserver", Observer)
+    monkeypatch.setattr(preflight, "_comfy_get_json", lambda url, path:
+                        {"system": {"comfyui_version": "0.3"},
+                         "devices": [{"type": "cuda", "index": 0}]}
+                        if path == "/system_stats" else {"ExampleNode": {}})
+    real_probe = gpu.probe_compute
+
+    def probe(*args, **kwargs):
+        state["calls"].append((args, kwargs))
+        return real_probe(*args, **kwargs)
+
+    monkeypatch.setattr(gpu, "probe_compute", probe)
+    select()
+    return SimpleNamespace(environment=environment, state=state, select=select)
+
+
+def test_r11_real_ordinary_import_cannot_borrow_isolated_success(r11_selected_import_environment):
+    selected = r11_selected_import_environment
+    environment = selected.environment
+    assert environment.ordinary["origin"] != environment.isolated["origin"]
+    assert environment.ordinary["torch"] == environment.isolated["torch"]
+    assert "no kernel image" in environment.ordinary["error"]
+    assert environment.isolated["numeric"] == [[2., 7.], [6., 15.]]
+    before = snapshot(environment.root)
+    payload = GenerationFacade().targets(
+        through="computes", compute_device="cuda:0", required_operations=["matmul_fp32"])
+    rung = payload["ladder"]["rungs"][4]
+    assert payload["status"] == "blocked" and payload["ladder"]["stopped_at"] == "computes"
+    assert rung["state"] == "unchecked" and rung["observation"] is None
+    assert "Torch may differ" in payload["next_action"]["step"]
+    assert selected.state["calls"] == []
+    assert snapshot(environment.root) == before
+
+
+def test_r11_real_isolated_import_is_a_valid_positive_control(r11_selected_import_environment):
+    selected = r11_selected_import_environment
+    selected.select("-I")
+    record = targets.read_target()
+    placement = settings.placement_default()
+    payload = GenerationFacade().targets(
+        through="computes", compute_device="cuda:0", required_operations=["matmul_fp32"])
+    rung = payload["ladder"]["rungs"][4]
+    assert payload["status"] == "ready" and payload["next_action"] is None
+    assert rung["state"] == "observed" and rung["observation"]["ok"] is True
+    assert rung["observation"]["torch"] == selected.environment.isolated["torch"]
+    assert rung["observation"]["numeric_outputs"] == {
+        "matmul_fp32": selected.environment.isolated["numeric"]}
+    assert rung["observation"]["operations"] == {"matmul_fp32": True}
+    assert all(row["state"] == "unchecked" for row in payload["ladder"]["rungs"][5:])
+    assert len(selected.state["calls"]) == 1
+    assert selected.state["calls"][0][1]["cwd"] == str(selected.environment.root)
+    assert selected.state["calls"][0][1]["environ"] == selected.environment.environment
+    assert targets.read_target() == record and settings.placement_default() == placement

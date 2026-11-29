@@ -751,6 +751,19 @@ def _compute_binding(plan, observer, device):
     process = _match_process(plan, listeners[0])
     if plan.previous_process and plan.previous_process != (process.pid, process.birth_id):
         raise LaunchVerificationError("the selected process birth changed")
+    # The numerical child uses -I: neither user site-packages nor the script
+    # directory participates in its imports. Matching an ordinary executable
+    # and environment is not import equivalence, even with no PYTHON* overrides.
+    # Only an actual Python option, before main.py, establishes this mode.
+    python_options = []
+    for arg in process.argv[1:]:
+        if arg not in {"-s", "-E", "-I", "-u", "-B"}:
+            break
+        python_options.append(arg)
+    if "-I" not in python_options:
+        raise LaunchVerificationError(
+            "the selected ComfyUI does not use Python's isolated (-I) import mode; "
+            "its Torch may differ from the isolated compute probe")
     # The existing observer is Linux-only. Read the exact child's bounded
     # exec environment, not Agent Python's CUDA visibility/library settings.
     raw = observer._read(Path("/proc") / str(process.pid) / "environ", 1024 * 1024)
@@ -846,6 +859,10 @@ def observe_compute_rung(ladder, selection, *, device, backend, required_operati
         observer = ProcLaunchObserver()
         before = _compute_binding(plan, observer, device)
         _revalidate(plan, record)
+    except LaunchVerificationError as exc:
+        return unknown("interpreter_binding_unverified",
+                       f"Compute has not been checked: {exc}. Keep the endpoint and "
+                       "check this ComfyUI's Python import environment and device manually.")
     except (OSError, ValueError, RuntimeError, IndexError):
         return unknown("interpreter_binding_unverified",
                        "The responder's exact Python and CUDA device could not be verified. Keep the endpoint; check its selected environment.")
@@ -855,6 +872,7 @@ def observe_compute_rung(ladder, selection, *, device, backend, required_operati
     evidence = gpu_environment.probe_compute(
         plan.python, device=device, backend=backend,
         required_operations=request["required_operations"], environ=before[1],
+        cwd=plan.root,
     )
     try:
         _revalidate(plan, record)

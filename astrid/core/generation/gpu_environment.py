@@ -574,20 +574,29 @@ def classify_compute(
 def probe_compute(
     python, *, device=None, backend="cuda", required_operations=None,
     run=subprocess.run, timeout=120.0, environ: Mapping[str, str] | None = None,
+    cwd: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
     """Probe the explicitly selected local interpreter/device, not a fallback.
 
-    Pass the selected engine's environment when its visibility or library
-    setup differs from the caller's. Non-CUDA paths remain with their owner.
+    Pass the selected engine's environment and working directory when its
+    visibility, libraries or startup imports differ from the caller's. This
+    child always uses -I; callers attesting a live engine must establish the
+    same import mode independently. Non-CUDA paths remain with their owner.
     """
     context = dict(python=python, device=device, backend=backend,
                    required_operations=required_operations)
     request, _, _ = _compute_request(python, device, backend, required_operations)
     if request is None:
         return classify_compute(None, **context)
+    # VIRTUAL_ENV does not select Python's interpreter, but selected startup
+    # hooks can read it. Retain it for an explicit engine environment; only
+    # an ambient caller's activation is discarded.
+    excluded = {"PYTHONPATH", "PYTHONHOME"}
+    if environ is None:
+        excluded.add("VIRTUAL_ENV")
     environment = {
         key: value for key, value in (os.environ if environ is None else environ).items()
-        if key.upper() not in {"PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"}
+        if key.upper() not in excluded
     }
     context["environ"] = environment
     try:
@@ -595,6 +604,7 @@ def probe_compute(
             [request["interpreter"], "-I", "-c", COMPUTE_PROBE_SOURCE, json.dumps(request)],
             stdin=subprocess.DEVNULL, capture_output=True, text=True,
             check=False, timeout=timeout, env=environment, encoding="utf-8", errors="replace",
+            **({"cwd": cwd} if cwd is not None else {}),
         )
     except subprocess.TimeoutExpired:
         return classify_compute(None, timed_out=True, **context)
