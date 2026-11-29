@@ -92,10 +92,11 @@ def _assets(tmp_path: Path, frames: int, *, start: float, moving_mask: bool):
     """Create and decode synthetic AV fixtures at the requested source range."""
     source = tmp_path / "source.mkv"
     total_duration = start + frames / 24
+    source_rate = 48000 if (frames, start, moving_mask) == (39, 0.0, False) else 44100
     subprocess.run([
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
         "-f", "lavfi", "-i", f"testsrc2=s=1024x576:r=24:d={total_duration}",
-        "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=44100:duration={total_duration}",
+        "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate={source_rate}:duration={total_duration}",
         "-c:v", "ffv1", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", str(source),
     ], check=True, capture_output=True, timeout=30)
     look = tmp_path / "look.png"
