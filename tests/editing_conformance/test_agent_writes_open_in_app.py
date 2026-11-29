@@ -986,7 +986,7 @@ def test_native_params_saved_child_loader(tmp_path):
 
 
 @pytest.mark.parametrize('operation', ['doc.patch', 'occurrence.create', 'occurrence.delete', 'occurrence.duplicate',
-                                       'occurrence.fork', 'occurrence.place-shared', 'placement.create', 'placement.unplace', 'placement.move', 'clip.move', 'clip.trim', 'clip.split', 'clip.set', 'clip.set-params',
+                                       'occurrence.fork', 'occurrence.place-shared', 'occurrence.add-media', 'shot.pool', 'placement.create', 'placement.unplace', 'placement.move', 'clip.move', 'clip.trim', 'clip.split', 'clip.set', 'clip.set-params',
                                        'clip.add', 'clip.add-media', 'clip.delete', 'track.create', 'track.set'])
 def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     import copy
@@ -1000,7 +1000,7 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     from astrid.sdk.timeline.native_parent_media_commands import capture_clip_add_media
     from tests.editing_conformance.app_open.fixture_recipe import build
 
-    placement_case = operation in ('placement.create', 'placement.unplace')
+    placement_case = operation in ('placement.create', 'placement.unplace', 'occurrence.add-media', 'shot.pool')
     checkout = build(tmp_path, no_child_intent=operation == 'clip.delete' or placement_case,
                      placement_ready=placement_case)
     checkout.save(quiet=True)
@@ -1044,14 +1044,23 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
                'object_id': original['parent']['registry']['assets']['image']['media_id'],
                'catalog_digest': 'sha256:' + 'b' * 64}
         verified = [{'selection': pin, 'media_type': 'image/png', 'size': (tmp_path / 'image.png').stat().st_size}]
-        created = capture_placement_create(original, 'occurrence:occ-A', 'placed-image', pin, 1, 1,
-                                           ownership='occurrence', verified_media=verified)
+        if operation == 'occurrence.add-media':
+            from astrid.sdk.timeline.native_occurrence_media_commands import capture_occurrence_add_media
+            child_row = {'id': 'placed-image', 'clipType': 'image', 'asset': pin['asset'],
+                         'track': 'picture', 'at': 1, 'hold': 1}
+            command = capture_occurrence_add_media(original, 'occurrence:occ-A', child_row, pin, verified_media=verified)
+        elif operation == 'shot.pool':
+            from astrid.sdk.timeline.native_shot_pool_commands import capture_shot_pool
+            command = capture_shot_pool(original, 'occurrence:occ-A', 'add', pin,
+                                        ownership='occurrence', verified_media=verified)
+        else:
+            command = capture_placement_create(original, 'occurrence:occ-A', 'placed-image', pin, 1, 1,
+                                               ownership='occurrence', verified_media=verified)
         if operation == 'placement.unplace':
+            created = command
             original = execute(original, [created], verified_media=verified).bundle
             command = capture_placement_unplace(original, 'occurrence:occ-A', 'placed-image', ownership='occurrence')
             verified = ()
-        else:
-            command = created
     elif operation == 'placement.move':
         from astrid.sdk.timeline.native_placement_commands import capture_placement
         command = capture_placement(original, 'parent', 'video', 2, ownership='parent')
@@ -1119,7 +1128,12 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         child_result = open_bundle(child_path)
         assert child_result.returncode == 0, child_result.stderr
         ids = [clip['id'] for clip in json.loads(child_result.stdout)['config']['clips']]
-        assert ('placed-image' in ids) == (operation == 'placement.create')
+        if operation in ('placement.create', 'placement.unplace'):
+            assert ('placed-image' in ids) == (operation == 'placement.create')
+        elif operation == 'occurrence.add-media':
+            assert 'placed-image' in ids
+        if operation == 'shot.pool':
+            assert json.loads(child_result.stdout)['config']['app']['astrid']['pool']
     path = tmp_path / 'provider.json'
     path.write_text(json.dumps({'config': parent['config'], 'registry': parent['registry'],
                                 'bundle': parent['config']['bundle']}))
