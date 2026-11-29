@@ -6,11 +6,13 @@ from pathlib import Path
 import pytest
 
 from astrid.core.generation import cli, desktop_install, placement, preflight, settings, targets
+from astrid.core.generation.backends.comfy_target import ComfyTargetClient
 from astrid.packs.vibecomfy import local
 from astrid.sdk.generation import GenerationFacade, GenerationInputError
 from tests.core.generation.test_desktop_rungs import (
     INSTALLATION_DENIAL_CASES, denied_installation_for, installation_for,
 )
+from tests.test_ladder_skill_wiring import MIRROR, SETUP, setup_first_image_argv
 
 
 URL = "http://127.0.0.1:8000"
@@ -291,3 +293,93 @@ def test_inspect_and_execution_agree_on_precedence(
     check("auto", "repo", "http://127.0.0.1:18002")
     (repo / "vibecomfy.toml").unlink()
     check("auto", "global", "http://127.0.0.1:18001")
+
+
+@pytest.mark.parametrize("case,default_kind,default_endpoint", [
+    ("manual_open", "local", None),
+    ("linux_choice", "attached", OTHER),
+])
+def test_setup_first_image_uses_rechecked_endpoint(
+    case, default_kind, default_endpoint, scenario, monkeypatch, tmp_path,
+    generation_settings_store,
+):
+    state, calls = scenario
+    facade = GenerationFacade()
+
+    def fallback_probe(self, path, *args, **kwargs):
+        assert self.target.url == OTHER and path == "/system_stats"
+        if case == "manual_open":
+            raise ConnectionRefusedError("8188 is closed")
+        return {"system": {"comfyui_version": "0.8"}, "devices": []}
+
+    monkeypatch.setattr(ComfyTargetClient, "request_json", fallback_probe)
+    if case == "manual_open":
+        state["installations"] = [installation_for("closed")]
+        first = facade.targets()
+        assert first["next_action"]["who"] == "person"
+        assert first["next_action"]["then_argv"] == [
+            "astrid", "generate", "targets", "--placement", URL,
+        ]
+        state["installations"] = [installation_for("running")]
+        selector = first["next_action"]["then_argv"][-1]
+    else:
+        monkeypatch.setattr(preflight, "_platform", lambda: "linux")
+        state["installations"] = []
+        state["servers"] = [{"url": endpoint} for endpoint in (URL, OTHER)]
+
+        def probe(url, path):
+            calls.append((url, path))
+            assert url == URL
+            if path == "/system_stats":
+                return {"system": {"comfyui_version": "0.8"}, "devices": []}
+            assert path == "/object_info"
+            return {"ExampleNode": {}}
+
+        monkeypatch.setattr(preflight, "_comfy_get_json", probe)
+        first = facade.targets()
+        action = first["next_action"]
+        assert action["who"] == "person"
+        assert {choice["endpoint"] for choice in action["choices"]} == {URL, OTHER}
+        selector = next(choice["endpoint"] for choice in action["choices"]
+                        if choice["endpoint"] == URL)
+
+    checked = facade.targets(placement=selector)
+    assert checked["target"]["endpoint"] == URL
+    assert checked["status"] == "ready" and checked["next_action"] is None
+    assert checked["placement"]["source"] == "request"
+    assert calls and all(url == URL for url, _ in calls)
+    assert_no_writes(generation_settings_store, tmp_path)
+
+    # The old guide omitted --placement: witness the actual wrong default.
+    default = placement.resolve_placement()
+    assert (default.kind, default.endpoint) == (default_kind, default_endpoint)
+    for guide in (SETUP, MIRROR):
+        parsed = cli._parser().parse_args(
+            setup_first_image_argv(guide, checked["target"]["endpoint"]))
+        assert parsed.modality == "image"
+        resolved = placement.resolve_placement(placement.request_from_selector(parsed.placement))
+        assert (resolved.kind, resolved.endpoint) == ("attached", URL)
+        assert placement.resolve_placement() == default
+        assert_no_writes(generation_settings_store, tmp_path)
+    assert generation_settings_store.receipts == {}
+
+
+def test_setup_declined_attachment_keeps_execution_default(
+    scenario, monkeypatch, generation_settings_store, tmp_path,
+):
+    def absent(self, path, *args, **kwargs):
+        assert self.target.url == OTHER and path == "/system_stats"
+        raise ConnectionRefusedError("8188 is closed")
+
+    monkeypatch.setattr(ComfyTargetClient, "request_json", absent)
+    before = placement.resolve_placement()
+    assert (before.kind, before.endpoint) == ("local", None)
+    facade = GenerationFacade()
+    proposed = facade.targets()
+    assert proposed["target"]["endpoint"] == URL
+    assert proposed["next_action"]["requires_consent"] == "attach_existing"
+    # Decline: do not execute the offered writer, or generate on another route.
+    assert facade.targets() == proposed
+    assert placement.resolve_placement() == before
+    assert_no_writes(generation_settings_store, tmp_path)
+    assert generation_settings_store.receipts == {}

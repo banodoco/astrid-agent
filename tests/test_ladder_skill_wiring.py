@@ -82,3 +82,33 @@ def test_setup_mirror_is_generated():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     assert MIRROR.read_bytes() == module.render(SETUP.read_bytes())
+
+
+def setup_first_image_argv(document, endpoint):
+    """Use the actual fenced guide command, replacing only its endpoint placeholder."""
+    commands = [argv for argv in _generate_commands(document.read_text(encoding="utf-8"))
+                if argv[0] == "image"]
+    assert len(commands) == 1, commands
+    return [endpoint if arg == "URL" else arg for arg in commands[0]]
+
+
+def test_setup_first_image_carries_checked_endpoint_without_saving():
+    endpoint = "http://127.0.0.1:8000"
+    for document in (SETUP, MIRROR):
+        body = normalized(document.read_text(encoding="utf-8").split(
+            "## 4. Set up generation\n", 1)[1].split("\n## ", 1)[0])
+        parsed = cli._parser().parse_args(setup_first_image_argv(document, endpoint))
+        assert parsed.placement == endpoint
+        assert "take `URL` from that response's `target.endpoint`" in body
+        assert "use the ready recheck's endpoint" in body
+        assert "Stop this route on refusal." in body
+        assert "An explicit URL recheck with no attach action is transient: do not save it." in body
+        assert "A yes to the first image is not consent to save placement" in body
+        assert "persistent placement change needs its own fresh consent" in body
+        assert "yes to the first image at that exact checked URL" in body
+        assert "keeping the same `--placement URL` for the first image" in body
+        commands = list(_generate_commands(document.read_text(encoding="utf-8")))
+        downloads = [argv for argv in commands if argv[0] == "fetch-models"]
+        assert len(downloads) == 2
+        assert all(argv[argv.index("--comfy-url") + 1] == "URL" for argv in downloads)
+        assert sum(argv[:3] == ["settings", "set", "placement"] for argv in commands) == 1
