@@ -851,7 +851,7 @@ def test_resolved_job_retains_authored_continuation_strength(tmp_path):
     raw = {"version": 2, "prompt": "Continue", "duration": 2, "continuation": True,
            "media": [{"asset": "source", "role": "timeline", "modality": "video",
                       "at": {"frame": 0}, "range": [0, 1.75],
-                      "edit": [{"stream": "audio", "during": [0, 1]}]}]}
+                      "edit": [{"stream": "audio", "during": [1.75, 2]}]}]}
     ordinary = prepare_request(normalize_request(raw), asset_map={"source": str(source)})
     raw["media"][0]["edit"][0]["strength"] = 1
     explicit = prepare_request(normalize_request(raw), asset_map={"source": str(source)})
@@ -863,6 +863,16 @@ def test_resolved_job_retains_authored_continuation_strength(tmp_path):
         compile_job(explicit["job"], bindings, tmp_path / "explicit")
     result = compile_job(ordinary["job"], {key: ordinary[key] for key in bindings}, tmp_path / "ordinary")
     assert result["capabilities"]["native_v2_branch"] == "extension_context"
+    from vibecomfy.cli_loader import load_workflow_any
+    graph = load_workflow_any(result["workflow"]["workflow.py"]["path"]).compile("api", run_inputs=result["workflow_inputs"])
+    context_id, context = next((key, row) for key, row in graph.items()
+                               if row["class_type"] == "MiniMaxH3StartMaskedContext")
+    timing = result["continuation_timing"]
+    assert context["inputs"]["context_length"] == timing["context_frames"] == 39
+    assert context["inputs"]["audio_feather_ticks"] == 8
+    assert (timing["source_frames"], timing["requested_new_frames"], timing["raw_extension_frames"]) == (42, 6, 56)
+    assert any(row["class_type"] == "SamplerCustomAdvanced"
+               and row["inputs"]["latent_image"] == [context_id, 0] for row in graph.values())
 
 
 @pytest.mark.ffmpeg

@@ -7,7 +7,7 @@ import json
 import re
 import shutil
 import subprocess
-from dataclasses import asdict, dataclass, is_dataclass
+from dataclasses import asdict, dataclass, is_dataclass, replace
 from fractions import Fraction
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping
@@ -722,81 +722,19 @@ def _resample_audio_mask(values: list[float], ticks: int) -> list[float]:
     return result
 
 
-def _compile_native_masked_edit(
-    request: H3Request, assets: Mapping[str, Path], destination: Path, *, branch: str,
-    preparation: Mapping[str, Any] | None = None,
-    controls_resolved: bool = False,
-) -> dict[str, Any]:
-    """Compile a regional source-backed edit to native H3 nodes (no LanPaint).
-
-    The source window is encoded by H3V2VGranularFractionalDenoise in spatial
-    mode (selected inside strength, outside=0, audio_strength=0, crop disabled)
-    between the target latent and the sampler. Bounded mask frames encode the
-    edit interval; composition still owns preservation and exact tail trimming.
-    """
-    from vibecomfy.model_assets import resolve_referenced_assets
-    from vibecomfy.security.provenance import Provenance
-    from vibecomfy.workflow_bundle import emit_bundle
-
+def _prepare_source_grants(request: H3Request, assets: Mapping[str, Path], destination: Path, *,
+                           spec: Any, passes: Any, video_passes: list[Any], audio_passes: list[Any],
+                           operation: Any, frame_load_cap: int, canvas_size: tuple[int, int],
+                           preparation: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Materialize only source context and grant artifacts; never build or sample."""
     from .compose import CompositionError, probe_mask
-    from .generation import (
-        CHARACTER_SWAP_SHA256,
-        LIMITS,
-        build_generation_workflow,
-        generation_inputs_from_bindings,
-        generation_timing,
-    )
-    from .spec import Region, canonical_spec
+    from .generation import generation_timing
+    from .spec import Region
     from .static_regions import resolve_static_region
 
-    try:
-        spec = canonical_spec(request)
-    except H3RequestError as exc:
-        raise CompilationError(str(exc)) from exc
-    settings = spec.settings
-    from .generation import DEFAULT_SIZE
-    request_canvas = request.value.get("canvas") or {}
-    canvas_size = (request_canvas.get("width", DEFAULT_SIZE[0]), request_canvas.get("height", DEFAULT_SIZE[1]))
-    adapter = settings.get("adapter")
-    if adapter:
-        from .generation import character_swap_asset_sha256
-        if adapter.get("id") != CHARACTER_SWAP_ID or settings["model"] != REF2VA_MODEL:
-            raise CompilationError("Character Swap adapter requires the Ref2VA base model")
-        for item in request.value["media"]:
-            for edit in item.get("edit", []):
-                rectangle = edit.get("mask", {}).get("rectangle")
-                rectangle_limit = LIMITS["character_swap_mask_rectangle"]["value"]
-                if rectangle is not None and rectangle_limit == "integer pixel coordinates" and any(not float(value).is_integer() for value in rectangle):
-                    raise CompilationError(f"Character Swap mask rectangle requires {rectangle_limit}")
-        adapter_sha256 = character_swap_asset_sha256()
-    passes = spec.sampling_passes()
-    if request.value.get("version") != 2 and len(passes) != 1:
-        raise CompilationError("native masked edit requires exactly one modifying video operation")
-    video_passes = [p for p in passes if p.operation.stream == "video"]
-    audio_passes = [p for p in passes if p.operation.stream == "audio" and p.operation.strength > 0]
-    references_by_name = {item.name: item for item in spec.refs}
-    active_passes = [p for p in video_passes if p.operation.strength > 0]
-    if not controls_resolved and len(active_passes) > 1:
-        seeds = {p.operation.seed if p.operation.seed is not None else settings["seed"] for p in active_passes}
-        reference_sets = {_reference_port_order(tuple(p.operation.refs),
-                                                {name: ref.modality for name, ref in references_by_name.items()})
-                          for p in active_passes}
-        if len(seeds) > 1:
-            raise CompilationError("regions per pass: grants with different seeds require separate sequential passes, which this lowering cannot execute")
-        if len(reference_sets) > 1:
-            raise CompilationError("regions per pass: grants with different reference sets require separate sequential passes, which this lowering cannot execute")
-    if not video_passes or any(p.operation.op != "regenerate" or p.operation.stream not in {"video", "audio"} for p in passes):
-        raise CompilationError("native masked edit requires modifying video operations")
-    operation = (active_passes or video_passes)[0].operation
     source = spec.source
-    if source is None:
-        raise CompilationError("native masked edit requires one bounded timeline video")
     source_id = source.asset
-    if source_id not in assets:
-        raise CompilationError(f"native masked edit asset {source_id!r} is missing from preparation")
-    frame_load_cap = round((source.range[1] - source.range[0]) * 24)
-    if frame_load_cap != round(spec.duration * 24):
-        raise CompilationError("native masked edit source window must match output duration")
+    references_by_name = {item.name: item for item in spec.refs}
     # Resolve each static grant once at the request canvas for both consumers.
     regions = {region.name: region for region in spec.regions}
     destination.mkdir(parents=True, exist_ok=True)
@@ -1002,6 +940,118 @@ def _compile_native_masked_edit(
         except (OSError, subprocess.SubprocessError) as exc:
             raise CompilationError(f"could not prepare silent timeline source: {exc}") from exc
         bindings["source_video"] = model_source
+    return {
+        "grant_masks": grant_masks,
+        "during": during,
+        "static_union": static_union,
+        "sampler_strength": sampler_strength,
+        "mask_path": mask_path,
+        "mask_kind": mask_kind,
+        "mask_binding": mask_binding,
+        "bindings": bindings,
+        "requested_audio_grants": requested_audio_grants,
+        "scheduled": scheduled,
+        "expected_audio_spans": expected_audio_spans,
+        "audio_mask_values": audio_mask_values,
+        "replacement_audio": replacement_audio,
+        "implicit_still_grant": implicit_still_grant,
+    }
+
+
+def _compile_native_masked_edit(
+    request: H3Request, assets: Mapping[str, Path], destination: Path, *, branch: str,
+    preparation: Mapping[str, Any] | None = None,
+    controls_resolved: bool = False,
+) -> dict[str, Any]:
+    """Compile a regional source-backed edit to native H3 nodes (no LanPaint).
+
+    The source window is encoded by H3V2VGranularFractionalDenoise in spatial
+    mode (selected inside strength, outside=0, audio_strength=0, crop disabled)
+    between the target latent and the sampler. Bounded mask frames encode the
+    edit interval; composition still owns preservation and exact tail trimming.
+    """
+    from vibecomfy.model_assets import resolve_referenced_assets
+    from vibecomfy.security.provenance import Provenance
+    from vibecomfy.workflow_bundle import emit_bundle
+
+    from .compose import CompositionError, probe_mask
+    from .generation import (
+        CHARACTER_SWAP_SHA256,
+        LIMITS,
+        build_generation_workflow,
+        generation_inputs_from_bindings,
+        generation_timing,
+    )
+    from .spec import Region, canonical_spec
+    from .static_regions import resolve_static_region
+
+    try:
+        spec = canonical_spec(request)
+    except H3RequestError as exc:
+        raise CompilationError(str(exc)) from exc
+    settings = spec.settings
+    from .generation import DEFAULT_SIZE
+    request_canvas = request.value.get("canvas") or {}
+    canvas_size = (request_canvas.get("width", DEFAULT_SIZE[0]), request_canvas.get("height", DEFAULT_SIZE[1]))
+    adapter = settings.get("adapter")
+    if adapter:
+        from .generation import character_swap_asset_sha256
+        if adapter.get("id") != CHARACTER_SWAP_ID or settings["model"] != REF2VA_MODEL:
+            raise CompilationError("Character Swap adapter requires the Ref2VA base model")
+        for item in request.value["media"]:
+            for edit in item.get("edit", []):
+                rectangle = edit.get("mask", {}).get("rectangle")
+                rectangle_limit = LIMITS["character_swap_mask_rectangle"]["value"]
+                if rectangle is not None and rectangle_limit == "integer pixel coordinates" and any(not float(value).is_integer() for value in rectangle):
+                    raise CompilationError(f"Character Swap mask rectangle requires {rectangle_limit}")
+        adapter_sha256 = character_swap_asset_sha256()
+    passes = spec.sampling_passes()
+    if request.value.get("version") != 2 and len(passes) != 1:
+        raise CompilationError("native masked edit requires exactly one modifying video operation")
+    video_passes = [p for p in passes if p.operation.stream == "video"]
+    audio_passes = [p for p in passes if p.operation.stream == "audio" and p.operation.strength > 0]
+    references_by_name = {item.name: item for item in spec.refs}
+    active_passes = [p for p in video_passes if p.operation.strength > 0]
+    if not controls_resolved and len(active_passes) > 1:
+        seeds = {p.operation.seed if p.operation.seed is not None else settings["seed"] for p in active_passes}
+        reference_sets = {_reference_port_order(tuple(p.operation.refs),
+                                                {name: ref.modality for name, ref in references_by_name.items()})
+                          for p in active_passes}
+        if len(seeds) > 1:
+            raise CompilationError("regions per pass: grants with different seeds require separate sequential passes, which this lowering cannot execute")
+        if len(reference_sets) > 1:
+            raise CompilationError("regions per pass: grants with different reference sets require separate sequential passes, which this lowering cannot execute")
+    if not video_passes or any(p.operation.op != "regenerate" or p.operation.stream not in {"video", "audio"} for p in passes):
+        raise CompilationError("native masked edit requires modifying video operations")
+    operation = (active_passes or video_passes)[0].operation
+    source = spec.source
+    if source is None:
+        raise CompilationError("native masked edit requires one bounded timeline video")
+    source_id = source.asset
+    if source_id not in assets:
+        raise CompilationError(f"native masked edit asset {source_id!r} is missing from preparation")
+    frame_load_cap = round((source.range[1] - source.range[0]) * 24)
+    if frame_load_cap != round(spec.duration * 24):
+        raise CompilationError("native masked edit source window must match output duration")
+    contribution = _prepare_source_grants(
+        request, assets, destination, spec=spec, passes=passes, video_passes=video_passes,
+        audio_passes=audio_passes, operation=operation, frame_load_cap=frame_load_cap,
+        canvas_size=canvas_size, preparation=preparation,
+    )
+    grant_masks = contribution["grant_masks"]
+    during = contribution["during"]
+    static_union = contribution["static_union"]
+    sampler_strength = contribution["sampler_strength"]
+    mask_path = contribution["mask_path"]
+    mask_kind = contribution["mask_kind"]
+    mask_binding = contribution["mask_binding"]
+    bindings = contribution["bindings"]
+    requested_audio_grants = contribution["requested_audio_grants"]
+    scheduled = contribution["scheduled"]
+    expected_audio_spans = contribution["expected_audio_spans"]
+    audio_mask_values = contribution["audio_mask_values"]
+    replacement_audio = contribution["replacement_audio"]
+    implicit_still_grant = contribution["implicit_still_grant"]
     references = [references_by_name[name] for name in operation.refs]
     conditioning = None
     if request.value.get("version") == 2:
@@ -1064,9 +1114,63 @@ def _compile_native_masked_edit(
                        for item in inputs.placed)
         inputs = replace(inputs, grants=tuple(grant_records), placed=placed)
     graph = build_generation_workflow(inputs)
-    active_assets, unresolved = resolve_referenced_assets(graph)
-    if unresolved:
-        raise CompilationError(f"H3 model requirements are unresolved: {unresolved!r}")
+    return _publish_masked(graph, request, destination, context={
+        "settings": settings,
+        "seed": seed,
+        "prompt": prompt,
+        "bindings": bindings,
+        "grant_masks": grant_masks,
+        "implicit_still_grant": implicit_still_grant,
+        "branch": branch,
+        "static_union": static_union,
+        "mask_kind": mask_kind,
+        "conditioning": conditioning,
+        "references": references,
+        "during": during,
+        "frame_load_cap": frame_load_cap,
+        "operation": operation,
+        "timing": timing,
+        "replacement_audio": replacement_audio,
+        "requested_audio_grants": requested_audio_grants,
+        "scheduled": scheduled,
+        "expected_audio_spans": expected_audio_spans,
+        "audio_mask_values": audio_mask_values,
+    })
+
+
+def _publish_masked(graph: Any, request: H3Request, destination: Path, *,
+                    context: Mapping[str, Any], active_assets: list[Any] | None = None) -> dict[str, Any]:
+    """Publish source/grant evidence for an already sampled graph."""
+    from vibecomfy.model_assets import resolve_referenced_assets
+    from vibecomfy.security.provenance import Provenance
+    from vibecomfy.workflow_bundle import emit_bundle
+    from .generation import LIMITS
+
+    settings = context["settings"]
+    seed = context["seed"]
+    prompt = context["prompt"]
+    bindings = context["bindings"]
+    grant_masks = context["grant_masks"]
+    implicit_still_grant = context["implicit_still_grant"]
+    branch = context["branch"]
+    static_union = context["static_union"]
+    mask_kind = context["mask_kind"]
+    conditioning = context["conditioning"]
+    references = context["references"]
+    during = context["during"]
+    frame_load_cap = context["frame_load_cap"]
+    operation = context["operation"]
+    timing = context["timing"]
+    replacement_audio = context["replacement_audio"]
+    requested_audio_grants = context["requested_audio_grants"]
+    scheduled = context["scheduled"]
+    expected_audio_spans = context["expected_audio_spans"]
+    audio_mask_values = context["audio_mask_values"]
+    turbo = settings["turbo"]
+    if active_assets is None:
+        active_assets, unresolved = resolve_referenced_assets(graph)
+        if unresolved:
+            raise CompilationError(f"H3 model requirements are unresolved: {unresolved!r}")
     members = _member_by_binding(facts().build_asset_manifest(bindings))
     active_index = 0
     for permission_path, kind, _, strength, _ in grant_masks:
@@ -1139,6 +1243,8 @@ def _compile_native_masked_edit(
         profile_id="h3_av.native.v2" if request.value.get("version") == 2 else _PROFILE_ID,
         extra_manifest={"branch": branch, "effective_settings": settings},
     )
+
+
 
 
 def _compile_character_swap_v2(
@@ -1268,13 +1374,35 @@ def _compile_character_swap_v2(
     inputs = _with_v2_intent(replace(inputs, conditioning=tuple(conditioning)), request)
     graph = build_generation_workflow(inputs)
 
+    return _publish_character_swap(graph, request, bindings, destination, settings=settings,
+                                   conditioning=conditioning, timing=timing, branch=branch,
+                                   adapter_sha256=adapter_sha256)
+
+
+def _publish_character_swap(graph: Any, request: H3Request, bindings: Mapping[str, Path],
+                            destination: Path, *, settings: Mapping[str, Any],
+                            conditioning: list[dict[str, Any]], timing: Mapping[str, Any],
+                            branch: str, adapter_sha256: str,
+                            active_assets: list[Any] | None = None) -> dict[str, Any]:
+    """Publish and verify an already assembled graph; no lowering or sampling."""
+    from vibecomfy.security.provenance import Provenance
+    from vibecomfy.workflow_bundle import emit_bundle
+    from .generation import (CHARACTER_SWAP_FILENAME, CHARACTER_SWAP_REPOSITORY,
+                             CHARACTER_SWAP_REVISION, DEFAULT_SIZE, PIKA_REF2VA_FILENAME)
+
+    value = request.value
+    prompt = value["prompt"]
+    turbo, adapter = settings["turbo"], settings["adapter"]
+    images = [row for row in conditioning if row["modality"] == "image"]
+    videos = [row for row in conditioning if row["modality"] == "video"]
     # Reconcile the declaration against connected loaders. This prevents a
     # disabled Turbo node from leaving a stale model download requirement.
     from vibecomfy.model_assets import resolve_referenced_assets
 
-    active_assets, unresolved = resolve_referenced_assets(graph)
-    if unresolved:
-        raise CompilationError(f"H3 model requirements are unresolved: {unresolved!r}")
+    if active_assets is None:
+        active_assets, unresolved = resolve_referenced_assets(graph)
+        if unresolved:
+            raise CompilationError(f"H3 model requirements are unresolved: {unresolved!r}")
     declared_rows = graph.metadata.get("model_assets", [])
     declared_names = {
         str(row["name"]) for row in declared_rows if isinstance(row, Mapping) and isinstance(row.get("name"), str)
@@ -1396,6 +1524,8 @@ def _compile_character_swap_v2(
     return manifest
 
 
+
+
 def _continuation_bundle(source: Path, destination: Path, settings: Mapping[str, Any]) -> Path:
     """Emit a request-specific copy of the captured continuation graph."""
     import shutil
@@ -1483,6 +1613,24 @@ def _compile_continuation_context(request: H3Request, assets: Mapping[str, Path]
     """Lower a measured unchanged prefix and its uncovered suffix."""
     from .generation import LIMITS
     branch = "extension_context"
+    for item in request.value["media"]:
+        if item.get("role") != "timeline":
+            continue
+        prefix = item.get("resolved_range")
+        if item.get("modality") != "video" or not isinstance(prefix, list):
+            continue
+        prefix_samples = (prefix[1] - prefix[0]) * 2000
+        for index, edit in enumerate(item.get("edit", [])):
+            if edit.get("stream") != "audio" or edit.get("action") != "generate" or edit.get("strength", 1) == 0:
+                continue
+            first, last = edit["resolved"]["range"]
+            if edit.get("guides") or max(0, first) < min(prefix_samples, last):
+                name = f"{item.get('id', item['occurrence_id'])}.edit[{index}]"
+                raise CompilationError(
+                    f"{name}: audio edits in a continuation prefix and fixed audio replacements "
+                    "cannot use the preserved context masks. Edit the prefix in one job, verify "
+                    "it, then continue that result in a second job."
+                )
     destination.mkdir(parents=True, exist_ok=True)
 
     timelines = [item for item in request.value["media"] if item["role"] == "timeline"]
@@ -1606,46 +1754,6 @@ class _LegacyCompileJob:
 
     request: H3Request
     preparation: Mapping[str, Any] | None = None
-
-
-@dataclass(frozen=True)
-class _Lowering:
-    name: str
-    feeds: tuple[str, ...]
-    depends: tuple[str, ...]
-    artifacts: tuple[str, ...] = ()
-    conflicts: tuple[str, ...] = ()
-
-
-_MODEL = _Lowering("model", ("model",), ())
-_REFERENCES = _Lowering("references", ("conditioning", "paired_latent"), ("model",))
-_SOURCE = _Lowering("source", ("source_latent", "video_mask", "audio_mask"),
-                    ("model", "paired_latent"), ("source",), ("continuation_context",))
-_ADAPTER = _Lowering("character_swap", ("adapted_model",), ("model",))
-_CONTEXT = _Lowering("continuation_context", ("source_latent", "video_mask", "audio_mask"),
-                     ("model", "paired_latent"), ("source",), ("source",))
-_SAMPLE = _Lowering("sample", ("sampled_av",), ("model", "conditioning", "paired_latent"))
-
-
-def _resolve_lowerings(lowerings: list[_Lowering], available_artifacts: set[str]) -> None:
-    """Check the selected mechanisms and their artifact dependencies once."""
-    mechanisms: set[str] = set()
-    names: set[str] = set()
-    selected = {lowering.name for lowering in lowerings}
-    for lowering in lowerings:
-        if lowering.name in names:
-            raise CompilationError(f"duplicate lowering {lowering.name}")
-        missing = set(lowering.depends) - mechanisms
-        if missing:
-            raise CompilationError(f"lowering {lowering.name} requires mechanisms {sorted(missing)}")
-        missing_artifacts = set(lowering.artifacts) - available_artifacts
-        if missing_artifacts:
-            raise CompilationError(f"lowering {lowering.name} requires artifacts {sorted(missing_artifacts)}")
-        conflicts = set(lowering.conflicts) & selected
-        if conflicts:
-            raise CompilationError(f"lowering {lowering.name} conflicts with {sorted(conflicts)}")
-        names.add(lowering.name)
-        mechanisms.update(lowering.feeds)
 
 
 def _validate_job_pass_controls(job: Mapping[str, Any]) -> None:
@@ -1804,6 +1912,180 @@ def _job_lowering_inputs(job: Mapping[str, Any], bindings: Mapping[str, Any], *,
     return request, assets, {"request": value, "assets": records, "mask_schedule": schedule}
 
 
+def _lower_job_model(state: dict[str, Any]) -> None:
+    """Resolve model/adapters into the shared builder input, once per pass."""
+    from .generation import GenerationInputs, PIKA_REF2VA_FILENAME, character_swap_asset_sha256, generation_timing
+
+    job, settings = state["job"], state["request"].value["settings"]
+    adapter = settings.get("adapter")
+    adapter_sha256 = None
+    if adapter:
+        if adapter.get("id") != CHARACTER_SWAP_ID or settings["model"] != REF2VA_MODEL:
+            raise CompilationError("Character Swap adapter requires the Ref2VA base model")
+        try:
+            adapter_sha256 = character_swap_asset_sha256()
+        except ValueError as exc:
+            raise CompilationError(str(exc)) from exc
+    timing = generation_timing(Fraction(job["canvas"]["frames"], 24))
+    state.update(settings=settings, timing=timing, adapter_sha256=adapter_sha256)
+    state["inputs"] = GenerationInputs(
+        canvas={**job["canvas"], "frames": timing["raw_frames"]}, placed=(), grants=(), conditioning=(),
+        prompt=job["prompt"],
+        model={"base": job["model"]["base"], "turbo_filename": PIKA_REF2VA_FILENAME,
+               "adapter": ({**adapter, "sha256": adapter_sha256} if adapter else None)},
+        sampling={**job["sampling"], "guidance": settings["turbo"]["strength"],
+                  "turbo_enabled": settings["turbo"]["enabled"]},
+    )
+
+
+def _lower_job_references(state: dict[str, Any]) -> None:
+    """Bind the effective reference slots independently of source and adapter."""
+    from PIL import Image
+    from .generation import LIMITS
+
+    job, request = state["job"], state["request"]
+    active = [grant for grant in job["grants"] if grant["stream"] == "video"
+              and grant["action"] == "generate" and grant["strength"] > 0]
+    video = [grant for grant in job["grants"] if grant["stream"] == "video" and grant["action"] == "generate"]
+    selected = tuple(row["occurrence"] for row in (active or video)[0]["references"]) if (active or video) else None
+    conditioning, paths = _conditioning_rows(request, state["assets"], selected=selected)
+    for binding, path in paths.items():
+        if binding.startswith("reference_"):
+            try:
+                with Image.open(path) as image:
+                    if getattr(image, "n_frames", 1) != 1:
+                        raise CompilationError(f"{binding} must be a still image")
+                    image.verify()
+            except (OSError, ValueError) as exc:
+                raise CompilationError(f"{binding} must be a decodable still image") from exc
+    if state["settings"].get("adapter"):
+        minimum = LIMITS["character_swap_references"]["value"]
+        if any(sum(row["modality"] == kind for row in conditioning) < minimum[kind] for kind in ("image", "video")):
+            raise CompilationError("Character Swap effective references: lowering requires at least one video and one image reference")
+    state.update(conditioning=conditioning, paths=paths)
+    state["inputs"] = _with_v2_intent(replace(state["inputs"], conditioning=tuple(conditioning)), request)
+
+
+def _lower_job_masks(state: dict[str, Any]) -> None:
+    """Add source context, permission/strength rasters and fixed PCM artifacts."""
+    if not state["source_latent"]:
+        return
+    from .spec import canonical_spec
+    from .generation import LIMITS
+
+    request, assets, destination = state["request"], state["assets"], state["destination"]
+    try:
+        spec = canonical_spec(request)
+    except H3RequestError as exc:
+        raise CompilationError(str(exc)) from exc
+    passes = spec.sampling_passes()
+    video = [item for item in passes if item.operation.stream == "video"]
+    audio = [item for item in passes if item.operation.stream == "audio" and item.operation.strength > 0]
+    if not video or any(item.operation.op != "regenerate" for item in passes):
+        raise CompilationError("native masked edit requires modifying video operations")
+    operation = next((item.operation for item in video if item.operation.strength > 0), video[0].operation)
+    source = spec.source
+    if source is None:
+        raise CompilationError("native masked edit requires one bounded timeline video")
+    frames = round((source.range[1] - source.range[0]) * 24)
+    if frames != state["job"]["canvas"]["frames"]:
+        raise CompilationError("native masked edit source window must match output duration")
+    if state["settings"].get("adapter"):
+        for grant in state["job"]["grants"]:
+            rectangle = (grant.get("region") or {}).get("rectangle")
+            if rectangle and any(not float(value).is_integer() for value in rectangle):
+                raise CompilationError(f"Character Swap mask rectangle requires {LIMITS['character_swap_mask_rectangle']['value']}")
+    size = (state["job"]["canvas"]["width"], state["job"]["canvas"]["height"])
+    contribution = _prepare_source_grants(request, assets, destination, spec=spec, passes=passes,
+        video_passes=video, audio_passes=audio, operation=operation, frame_load_cap=frames,
+        canvas_size=size, preparation=state["preparation"])
+    state["paths"].update(contribution["bindings"])
+    inputs = state["inputs"]
+    grants = [dict(grant) for grant in inputs.grants]
+    for grant, raster in zip((grant for grant in grants if grant["stream"] == "video"),
+                              contribution["grant_masks"], strict=True):
+        grant["region_raster"] = {"path": str(raster[0]), "kind": raster[1],
+            "sampler_kind": contribution["mask_kind"], "input_binding": contribution["mask_binding"],
+            "channel": _MASK_CHANNEL, "sampler_strength": contribution["sampler_strength"]}
+    placed = tuple({**item, "input_binding": "source_video", "start_time": float(source.range[0]),
+                    "frame_count": frames,
+                    **({"audio_input_binding": "source_audio_prepared"} if "source_audio_prepared" in state["paths"] else {}),
+                    **({"audio_mask_binding": "audio_time_mask"} if "audio_time_mask" in state["paths"] else {})}
+                   if item.get("occurrence_id") == source.occurrence_id else item for item in inputs.placed)
+    state["inputs"] = replace(inputs, grants=tuple(grants), placed=placed)
+    contribution.update(settings=state["settings"], seed=state["job"]["sampling"]["seed"],
+        prompt=state["job"]["prompt"], bindings=state["paths"], branch=state["branch"],
+        conditioning=state["conditioning"], references=spec.refs, frame_load_cap=frames,
+        operation=operation, timing=state["timing"])
+    state["mask_evidence"] = contribution
+
+
+def _lower_job_sample(state: dict[str, Any]) -> None:
+    """Assemble the same executable graph contributions for every feature set."""
+    from .generation import build_generation_workflow
+    from vibecomfy.model_assets import resolve_referenced_assets
+
+    try:
+        graph = build_generation_workflow(state["inputs"])
+    except ValueError as exc:
+        raise CompilationError(str(exc)) from exc
+    active, unresolved = resolve_referenced_assets(graph)
+    if unresolved:
+        raise CompilationError(f"H3 model requirements are unresolved: {unresolved!r}")
+    declared = {str(row["name"]) for row in graph.metadata.get("model_assets", [])}
+    required = {str(row["name"]) for row in graph.requirements.models}
+    connected = {str(row["name"]) for row in active}
+    if declared != connected or required != connected:
+        raise CompilationError("H3 workflow model requirements do not match the connected model chain")
+    if len(graph.outputs) != 1 or graph.outputs[0].expected_cardinality != "one":
+        raise CompilationError("generation adapter must expose exactly one output")
+    state.update(graph=graph, active_assets=active)
+
+
+def _lower_job_compose(state: dict[str, Any]) -> dict[str, Any]:
+    """Seal sampled output plus exact-placement evidence for the composer."""
+    from .generation import IMAGE_REFERENCE_CAPACITY
+    from vibecomfy.security.provenance import Provenance
+    from vibecomfy.workflow_bundle import emit_bundle
+
+    graph, request, destination = state["graph"], state["request"], state["destination"]
+    if "mask_evidence" in state:
+        return _publish_masked(graph, request, destination, context=state["mask_evidence"], active_assets=state["active_assets"])
+    settings, conditioning = state["settings"], state["conditioning"]
+    if settings.get("adapter"):
+        return _publish_character_swap(graph, request, state["paths"], destination,
+            settings=settings, conditioning=conditioning, timing=state["timing"],
+            branch=state["branch"], adapter_sha256=state["adapter_sha256"], active_assets=state["active_assets"])
+    paths = state["paths"]
+    members = _member_by_binding(facts().build_asset_manifest(paths)) if paths else {}
+    resource = destination / "generation-bundle"
+    emit_bundle(graph, resource / "workflow.py", provenance=Provenance.AGENT_AUTHORED)
+    (resource / "source.json").write_text(json.dumps({"kind": "authored_h3_reference_adapter",
+        "node": "MiniMaxH3ReferenceToVideo", "comfy_commit": facts().comfy_commit()}, sort_keys=True) + "\n")
+    media = {item["occurrence_id"]: item for item in request.value["media"]}
+    images = [row for row in conditioning if row["modality"] == "image"]
+    audio = [row for row in conditioning if row["modality"] == "audio"]
+    workflow_inputs = {key: settings[key] for key in ("model", "steps", "seed", "sampler", "scheduler")}
+    workflow_inputs.update(prompt=request.value["prompt"], **members)
+    if settings["turbo"]["enabled"]:
+        workflow_inputs["guidance"] = settings["turbo"]["strength"]
+    return _compile_manifest(request=request, destination=destination, resource_root=resource,
+        workflow_inputs=workflow_inputs, asset_bindings=paths, profile_id="h3_av.native.v2",
+        capabilities={"operation": "transform", "native_v2_branch": state["branch"],
+            "reference_capacity": IMAGE_REFERENCE_CAPACITY, "references": len(images),
+            "reference_order": [media[row["occurrence"]]["asset"] for row in images],
+            "reference_binding": "ordered image conditioning; Picture 1..N",
+            "audio_references": len(audio), "audio_reference_order": [media[row["occurrence"]]["asset"] for row in audio],
+            "audio_reference_binding": "ordered standalone audio conditioning; tags follow paired video soundtracks",
+            "reference_count_modality": "image", "conditioning": conditioning, **_conditioning_summary(conditioning),
+            "generation_timing": state["timing"], "output_contract": "muxed_av_full_timeline",
+            "public_generation": {"modality": "video", "selectors": [{"selector": "main-0", "ordinal": 0,
+                "variant_key": "original", "required": True}], "internal_outputs": []},
+            "validation": "CPU structural; live GPU acceptance pending"},
+        limitations=["no timed keyframes or source-free masks", "single pass, up to 3592 frames at 24 fps; outside 124–362 frames is untested"],
+        extra_manifest={"effective_settings": settings, "branch": state["branch"]})
+
+
 def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> dict[str, Any]:
     """Compile a frozen resolved job and verified occurrence file bindings.
 
@@ -1847,18 +2129,8 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
                     and video_owners[0]["interval"][1] < job["canvas"]["frames"]
                     and not video_grants)
     adapters = job["model"].get("adapters", [])
-    lowerings = [_MODEL]
-    if adapters:
-        lowerings.append(_ADAPTER)
-    lowerings.append(_Lowering(_REFERENCES.name, _REFERENCES.feeds, _REFERENCES.depends,
-                               ("references",) if job["conditioning"] else ()))
     source_latent = bool(video_owners and (not adapters or regional or audio_grants))
-    if continuation or source_latent:
-        lowerings.append(_CONTEXT if continuation else _SOURCE)
-    lowerings.append(_SAMPLE)
     request, assets, preparation = _job_lowering_inputs(job, bindings, continuation=continuation)
-    available = ({"source"} if video_owners else set()) | ({"references"} if job["conditioning"] else set())
-    _resolve_lowerings(lowerings, available)
     if job["placed"] and not video_owners:
         raise CompilationError("the current paired latent initializer has no timeline-audio input")
     destination.mkdir(parents=True, exist_ok=True)
@@ -1873,16 +2145,14 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
             if grant["stream"] == "audio" and grant.get("channels", "all") != "all":
                 raise CompilationError(f"character_swap_v1 grant {grant['id']} requests channel-specific audio; "
                                        "the current composer supports whole-stream audio intervals only")
-        if not source_latent:
-            return _compile_character_swap_v2(request, assets, destination,
-                                               branch="source_backed_v2v" if video_owners else "source_free",
-                                               controls_resolved=True)
-    if video_owners:
-        return _compile_native_masked_edit(request, assets, destination,
-                                           branch="source_backed_v2v", preparation=preparation,
-                                           controls_resolved=True)
-    return _compile_generation(request, assets, destination, profile_id="h3_av.native.v2",
-                               native_v2_branch="source_free", native_settings=request.value["settings"])
+    state = {"job": job, "request": request, "assets": assets, "preparation": preparation,
+             "destination": destination, "source_latent": source_latent,
+             "branch": "source_backed_v2v" if video_owners else "source_free"}
+    _lower_job_model(state)
+    _lower_job_references(state)
+    _lower_job_masks(state)
+    _lower_job_sample(state)
+    return _lower_job_compose(state)
 
 
 def _compile_native_v2(request: H3Request, assets: Mapping[str, Path], destination: Path,
