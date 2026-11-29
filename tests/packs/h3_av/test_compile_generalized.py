@@ -354,7 +354,7 @@ def test_v1_sequential_operations_remain_fail_closed(tmp_path, valid_h3_av_sourc
         {"during": [0, 2], "area": {"full_frame": True}, "action": "generate"},
         {"during": [2, 4], "area": {"full_frame": True}, "action": "generate"},
     ], "audio": []})
-    with pytest.raises(CompilationError, match="exactly one modifying video operation"):
+    with pytest.raises(CompilationError, match=r"^Ordered version 1 requests must be planned before compilation\.$"):
         compile_preparation(
             _prepared(tmp_path, request, source_path=valid_h3_av_source),
             out_dir=tmp_path / "compiled",
