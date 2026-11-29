@@ -5,18 +5,18 @@ description: Design and generate H3 audiovisual shots with placed media, edits a
 
 # Design an H3 shot
 
-Start with the moment you want on screen. What must remain from the footage?
-What should happen where nothing is placed? What picture, performance or voice
-should influence the result? H3 makes a short video with sound at 24 fps. A
-request sets `duration` in seconds. For a whole scene, start with [Recast and
-re-voice](recast-scene/SKILL.md).
+Picture the moment on screen: perhaps a speaker turns toward someone off
+camera, or a captured gesture carries into a new beat. Decide what must stay,
+what must be generated, and what should steer the result. H3 makes a short
+video with sound at 24 fps; set `duration` in seconds. For a whole scene,
+start with [Recast and re-voice](recast-scene/SKILL.md).
 
 ## Three families of choices
 
-- **Output:** timeline media is placed material. Its picture and available sound
-  are kept except where an edit permits change. Uncovered time is generated.
-  An edit opens a span, optionally a region, for change. When changing a mouth,
-  consider its sound too; listen and check sync.
+- **Output:** place material on the timeline to keep its picture and available
+  sound. Uncovered time is generated. Open an edit over the time, and optionally
+  the region, you want to change. When changing a mouth, consider its sound
+  too; listen and check sync.
 - **Context:** the prompt and reference media influence generation; they are
   not exact copies. Refer to reference media in the prompt as `<Picture 1>`,
   `<Video 1>`, or `<Audio 1>`, numbered separately by modality in listing
@@ -25,10 +25,10 @@ re-voice](recast-scene/SKILL.md).
   the Character Swap adapter; `settings.turbo`, seed and steps are other
   choices. Consult `astrid generate describe --entry h3` for current support.
 
-Think of a source as a ladder: place it on the timeline when the material must
-be kept; use it as a reference when it should influence the shot. The same
-asset can serve both purposes. A reference is not a promise of likeness or
-performance. Inspect the generated result.
+Use the source as a ladder: place footage when a gesture or cut must stay; use
+it as a reference when its look, motion or sound should influence a new shot.
+The same asset can do both. A reference does not promise likeness or performance,
+so inspect the take against your intention.
 
 ## Time, regions and kinds
 
@@ -86,8 +86,9 @@ A recipe path can replace its qualified name. For shot-sourced holes supply
 The refusal names a missing hole and its source. Choose the voice slice and
 make the mask deliberately; do not infer them from another shot.
 
-Use `astrid generate video --entry h3 --template h3:NAME` with the required
-fills and `--dry-run`. Supply assets through the entry's input contract; see
+Choose the recipe that fits the shot. Use `astrid generate video --entry h3 --template h3:NAME`
+with the required fills and `--dry-run`. Supply assets through the entry's
+input contract; see
 `astrid generate video --entry h3 --help`. Inspect the selected occurrence,
 resolved assets, boundaries and warnings. `--write FILE` saves a filled request;
 reopen it through normal request admission with the same asset map before

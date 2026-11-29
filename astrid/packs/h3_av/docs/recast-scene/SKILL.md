@@ -7,10 +7,10 @@ description: Plan and review a scene with replaced characters or dialogue, shot 
 
 Start with the [scene brief](brief.md): identify what stays, what changes and
 which shots carry each line. Inspect the source, script, references and actual
-shot occurrences. Plan each shot before generating: preserve footage where it
-serves the story; choose generation, continuation or a regional edit where it
-does not. Record the chosen references, mask, voice slice and intended result
-in the shot plan. Keep editorial decisions with the creator.
+shot occurrences. Plan each shot before generating: keep the gesture or framing
+that serves the story, generate a new beat, extend a take, or open a region for
+change. Record the chosen references, mask, voice slice and intended result in
+the shot plan. Keep editorial decisions with the creator.
 
 Use the [H3 shot guide](../SKILL.md) to select and fill a recipe, dry-run it,
 and inspect each take. For a redub, choose and listen to the voice slice, mask
