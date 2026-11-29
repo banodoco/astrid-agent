@@ -76,3 +76,21 @@ def test_fixture_script_publishes_recipe_bundle(monkeypatch, capsys):
     assert calls == [('R16 row 4 bundle', {'idempotency_key': 'r16-row4-bundle'},
                       {'bundle': {'schema_version': 1, 'itemsBySchemaRef': {}}})]
     assert json.loads(capsys.readouterr().out)['receipt']['new_head'] == 'revision'
+
+
+def test_move_uses_its_own_idempotency_key_without_republishing_fixture(monkeypatch, capsys):
+    import sys
+    import types
+
+    calls = []
+    class Timeline:
+        @staticmethod
+        def open(*args):
+            return types.SimpleNamespace(commit=lambda callback, **kwargs: calls.append(kwargs) or {'new_head': 'r2'})
+    module = types.ModuleType('astrid.sdk.timeline.api')
+    module.Timeline = Timeline
+    monkeypatch.setitem(sys.modules, 'astrid.sdk.timeline.api', module)
+    monkeypatch.setattr(sys, 'argv', ['move', 'p', 't', 'video', '2', 'candidate-move'])
+    exec(fixture.MOVE_CLIP, {})
+    assert calls == [{'label': 'R16 move video', 'idempotency_key': 'candidate-move'}]
+    assert json.loads(capsys.readouterr().out)['receipt']['new_head'] == 'r2'

@@ -69,13 +69,7 @@ from astrid.sdk.timeline.api import Timeline
 project, timeline, clip, start, key = sys.argv[1:]
 r = Timeline.open(project, timeline).commit(lambda t: t.clip(clip).on(float(start)),
                                              label="R16 move video", idempotency_key=key)
-# Seed the exact data-lane envelope from the row-4 recipe on the saved
-# authoring checkout, then publish through the installed SDK's guarded path.
-from astrid.sdk.timeline_checkout import Checkout
-tl = Checkout.open(project, timeline)
-tl.bundle['parent']['config']['bundle'] = {'schema_version': 1, 'itemsBySchemaRef': {}}
-receipt = tl.publish("R16 row 4 bundle", idempotency_key="r16-row4-bundle")
-print(json.dumps({"committed": True, "receipt": receipt}, default=str))
+print(json.dumps({"committed": True, "receipt": r}, default=str))
 '''
 
 
