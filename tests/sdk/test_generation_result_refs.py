@@ -120,17 +120,35 @@ def test_opted_in_workflow_evidence_is_read_only_from_authenticated_settled_mani
     association = {"output_port": "result_manifest", "object_id": "sha256:" + manifest_digest}
     settled_manifest = {"managed_generation_result": managed,
                         "producer_hook_evidence_required": contract}
+    primary = {"output_port": "vibecomfy_run", "ordinal": 0, "role": "artifact",
+               "sha256": "a" * 64, "task_id": "task-1", "attempt_id": "attempt-1"}
+    association.update(task_id="task-1", attempt_id="attempt-1")
     result = InvocationResult("vibecomfy.run", "executor", "command", True,
-        kernel_task_id="task-1", raw_result={"task": {"task_id": "task-1", "state": "succeeded",
+        kernel_task_id="task-1", kernel_attempt_id="attempt-1", raw_result={"task": {
+            "task_id": "task-1", "attempt_id": "attempt-1", "state": "succeeded",
             "result": {"result_manifest": association,
                        "payload": {"manifest": settled_manifest}}},
-            "managed_outputs": [association]})
+            "managed_outputs": [association, primary]})
 
     reconstructed = _reconstruct_generation_result(result)
     carried = reconstructed.manifest["_producer_hook_evidence"]
     assert carried["authority"] == authority
     assert carried["value"] == {"view": {"request_digest": "b" * 64}}
     assert carried["sha256"] == evidence["sha256"]
+
+    original_task = result.raw_result["task"]["task_id"]
+    result.raw_result["task"]["task_id"] = "other-task"
+    with pytest.raises(Exception, match="task or attempt"):
+        _reconstruct_generation_result(result)
+    result.raw_result["task"]["task_id"] = original_task
+    result.raw_result["task"]["attempt_id"] = "other-attempt"
+    with pytest.raises(Exception, match="task or attempt"):
+        _reconstruct_generation_result(result)
+    result.raw_result["task"]["attempt_id"] = "attempt-1"
+    result.raw_result["managed_outputs"][1]["sha256"] = "f" * 64
+    with pytest.raises(Exception, match="primary output is not associated"):
+        _reconstruct_generation_result(result)
+    result.raw_result["managed_outputs"][1]["sha256"] = "a" * 64
 
     managed["evidence"]["producer"]["workflow_hook_evidence"]["value"]["view"]["request_digest"] = "c" * 64
     result.raw_result["task"]["result"]["payload"]["manifest"]["managed_generation_result"] = managed
@@ -154,7 +172,8 @@ def test_nested_task_manifest_with_missing_opted_in_evidence_fails_closed():
                             ensure_ascii=False).encode()).hexdigest()
     association = {"output_port": "result_manifest", "object_id": "sha256:" + digest}
     result = InvocationResult("vibecomfy.run", "executor", "command", True,
-        kernel_task_id="task-1", raw_result={"task": {"task_id": "task-1", "state": "succeeded",
+        kernel_task_id="task-1", kernel_attempt_id="attempt-1", raw_result={"task": {
+            "task_id": "task-1", "attempt_id": "attempt-1", "state": "succeeded",
             "result": {"result_manifest": association,
                        "payload": {"manifest": {"managed_generation_result": managed,
                                                   "producer_hook_evidence_required": contract}}}}})

@@ -160,15 +160,22 @@ def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_rem
     from astrid.sdk.results import InvocationResult, _reconstruct_generation_result
     from tests.test_producer_evidence_f06 import _managed_payload, _write_production
 
-    prompt = "A kite; reference https://example.com/a?q=1"
+    prompt = "A kite with <Image 1>; reference https://example.com/a?q=1"
     entry = entries.find_entry("h3")
     source = _video(tmp_path / "source.mp4", frames=57)
     request = json.loads(REQUEST.read_text())
     request["prompt"] = prompt
+    request["media"].append({"id": "reference", "asset": {"id": "reference", "modality": "image"},
+                             "role": "reference", "modality": "image"})
+    image = tmp_path / "reference.png"
+    subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+                    "-i", "color=c=red:s=64x64", "-frames:v", "1", str(image)],
+                   check=True, timeout=120)
     request_path = tmp_path / "request.json"
     request_path.write_text(json.dumps(request))
     inputs = {"request": str(request_path),
-              "asset_map": {request["media"][0]["asset"]["id"]: str(source), "source": str(source)}}
+              "asset_map": {request["media"][0]["asset"]["id"]: str(source), "source": str(source),
+                            "reference": str(image)}}
     job_dir = tmp_path / "job"
     built = entries.build_entry(entry, inputs, job_dir)
     job = entries.entry_job(entry, inputs, job_dir, hooks={})
@@ -192,16 +199,27 @@ def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_rem
     managed = manifest["managed_generation_result"]
     assert "secret" not in managed["evidence"]["producer"]
     association = next(row for row in manifest["outputs"] if row["output_port"] == "result_manifest")
-    envelope_digest = hashlib.sha256(json.dumps(
-        managed, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+    stored_envelope = (host_root / "outputs" / "managed-generation-result.json").read_bytes()
+    envelope_digest = hashlib.sha256(stored_envelope).hexdigest()
     assert association["content_hash"] == f"sha256:{envelope_digest}"
+    # Model the Runtime CAS boundary: read back the exact bytes by the settled
+    # object digest after local scratch is gone, then parse those stored bytes.
+    cas = {association["content_hash"]: stored_envelope}
+    stored_manifest = json.loads(cas[association["content_hash"]])
     shutil.rmtree(job_dir)
-    raw = {"task": {"task_id": "task-1", "state": "succeeded", "result": {
-        "payload": {"manifest": manifest},
-        "result_manifest": {"output_port": "result_manifest", "object_id": f"sha256:{envelope_digest}"},
-    }}}
+    primary_output = next(row for row in stored_manifest["outputs"] if row.get("ordinal") == 0)
+    primary_association = {"output_port": "vibecomfy_run", "ordinal": 0, "role": "artifact",
+                           "content_hash": f"sha256:{primary_output['sha256']}", "task_id": "task-1",
+                           "attempt_id": "attempt-1"}
+    manifest_association = {"output_port": "result_manifest", "object_id": f"sha256:{envelope_digest}",
+                            "task_id": "task-1", "attempt_id": "attempt-1"}
+    raw = {"task": {"task_id": "task-1", "attempt_id": "attempt-1", "state": "succeeded", "result": {
+        "payload": {"manifest": {"managed_generation_result": stored_manifest,
+                                     "producer_hook_evidence_required": manifest["producer_hook_evidence_required"]}},
+        "result_manifest": manifest_association,
+    }}, "managed_outputs": [primary_association, manifest_association]}
     result = InvocationResult("vibecomfy.run", "executor", "command", True,
-                              kernel_task_id="task-1", raw_result=raw)
+                              kernel_task_id="task-1", kernel_attempt_id="attempt-1", raw_result=raw)
     reconstructed = _reconstruct_generation_result(result)
     evidence = reconstructed.manifest["_producer_hook_evidence"]
     view = evidence["value"]["view"]

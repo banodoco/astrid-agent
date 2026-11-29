@@ -621,7 +621,7 @@ def _reconstruct_generation_result(result: InvocationResult) -> Any:
         raise CapabilityRuntimeError("generation executor returned a non-mapping raw_result")
 
     managed_outputs = _managed_generation_output_rows(raw_result)
-    hook_evidence = _producer_hook_evidence(raw_result)
+    hook_evidence = _producer_hook_evidence(result)
     payload_candidates: list[Mapping[str, Any]] = []
     task = raw_result.get("task")
     task = task if isinstance(task, Mapping) else {}
@@ -697,8 +697,11 @@ def _reconstruct_generation_result(result: InvocationResult) -> Any:
     return reconstructed
 
 
-def _producer_hook_evidence(raw_result: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Validate opted-in workflow evidence against the settled result's CAS authority."""
+def _producer_hook_evidence(result: InvocationResult) -> dict[str, Any] | None:
+    """Validate opted-in workflow evidence against invocation and settled CAS authority."""
+    raw_result = result.raw_result
+    if not isinstance(raw_result, Mapping):
+        return None
     from astrid.core.generation.workflows import validate_hook_evidence
 
     task = raw_result.get("task")
@@ -724,6 +727,16 @@ def _producer_hook_evidence(raw_result: Mapping[str, Any]) -> dict[str, Any] | N
         if declared:
             raise CapabilityRuntimeError("settled workflow producer evidence is unavailable")
         return None
+    # The embedded envelope is content addressed, but its task identifiers must
+    # also agree with the Runtime invocation that returned it.
+    outer_task_id = task.get("task_id") or result.kernel_task_id
+    outer_attempt_id = task.get("attempt_id") or task.get("kernel_attempt_id") or result.kernel_attempt_id
+    if (not outer_task_id or not outer_attempt_id
+            or managed.get("task_id") != outer_task_id
+            or managed.get("attempt_id") != outer_attempt_id
+            or (result.kernel_task_id and result.kernel_task_id != outer_task_id)
+            or (result.kernel_attempt_id and result.kernel_attempt_id != outer_attempt_id)):
+        raise CapabilityRuntimeError("settled workflow producer evidence task or attempt differs from invocation")
     evidence_root = managed.get("evidence")
     producer = evidence_root.get("producer", {}) if isinstance(evidence_root, Mapping) else {}
     producer = producer if isinstance(producer, Mapping) else {}
@@ -751,6 +764,20 @@ def _producer_hook_evidence(raw_result: Mapping[str, Any]) -> dict[str, Any] | N
     if not isinstance(association, Mapping):
         raise CapabilityRuntimeError("settled workflow producer evidence has no authenticated result manifest")
     expected = association.get("object_id") or association.get("digest")
+    settled_outputs = raw_result.get("managed_outputs") or result.outputs.get("managed_outputs") or settled.get("outputs") or []
+    primary_association = next((row for row in settled_outputs if isinstance(row, Mapping)
+                                and row.get("role") not in {"log", "thumbnail"}
+                                and (row.get("is_primary") is True or row.get("ordinal") == 0)
+                                and (row.get("sha256") or str(row.get("digest") or row.get("content_hash") or "").removeprefix("sha256:"))
+                                    == primary.get("sha256")), None)
+    if primary_association is None:
+        raise CapabilityRuntimeError("settled workflow producer evidence primary output is not associated")
+    for row in (association, primary_association):
+        row_task = row.get("task_id")
+        row_attempt = row.get("attempt_id")
+        if ((row_task is not None and row_task != outer_task_id)
+                or (row_attempt is not None and row_attempt != outer_attempt_id)):
+            raise CapabilityRuntimeError("settled workflow producer output association differs from invocation")
     try:
         digest = hashlib.sha256(json.dumps(managed, sort_keys=True, separators=(",", ":"),
                                           ensure_ascii=False).encode("utf-8")).hexdigest()
