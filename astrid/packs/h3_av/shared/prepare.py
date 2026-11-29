@@ -23,7 +23,7 @@ from .masks import (
     merge_intervals,
 )
 from .request import H3Request, H3RequestError, _asset_ids
-from .request_v2 import branch_for, timeline_image_limit_error
+from .request_v2 import timeline_image_limit_error
 
 
 _MEASURED_SOURCE_PROBES: ContextVar[Mapping[str, Mapping[str, Any]]] = ContextVar(
@@ -905,7 +905,6 @@ SOURCE_AV_CONFORM_HINT = "H3 could not prepare the requested audiovisual source"
 _SOURCE_AV_RATE = Fraction(24, 1)
 # One output frame at 24 fps, the same bound compose.py applies to continuation audio coverage.
 _SOURCE_AV_TOLERANCE_SECONDS = 1.0 / 24.0
-_SOURCE_AV_BRANCHES = frozenset({"source_backed_v2v", "extension_context"})
 
 
 def _rate_fraction(text: Any) -> Fraction | None:
@@ -1031,7 +1030,8 @@ def _check_source_av_rates(request: H3Request, assets: list[dict[str, Any]], mea
     """Probe each resolved source-backed video input; source-free and audio-only requests are not probed."""
     value = request.value
     if value.get("version") == 2:
-        if branch_for(request) not in _SOURCE_AV_BRANCHES:
+        if not any(item.get("role") == "timeline" and item.get("modality") == "video"
+                   for item in value["media"]):
             return
         targets = [
             str(item["asset"])
@@ -1085,7 +1085,6 @@ def _v2_mask_schedule(
 
     value = request.value
     duration = float(value["duration"])
-    branch = branch_for(request)
     baselines: dict[str, list[list[float]]] = {"video": [], "audio": []}
     changes: dict[str, list[dict[str, Any]]] = {"video": [], "audio": []}
 
@@ -1142,8 +1141,7 @@ def _v2_mask_schedule(
         "schema_version": 2,
         "request_digest": request.digest,
         "profile": value.get("profile"),
-        "branch": branch,
-        "operation": "generate" if branch == "source_free" else "transform",
+        "operation": "transform" if any(item["role"] == "timeline" for item in value["media"]) else "generate",
         "duration": duration,
         "requires_resolution": [],
         "status": "ready",
@@ -1430,21 +1428,25 @@ def prepare_request(
             conditioning_measurements = _admit_conditioning(request, assets, warnings)
         finally:
             _MEASURED_CONDITIONING_INPUTS.reset(token)
-        if branch_for(request) == "source_free" and not request.value["media"]:
+        timelines = [item for item in request.value["media"] if item["role"] == "timeline"]
+        has_video = any(item.get("modality") == "video" for item in timelines)
+        audio_only = bool(timelines) and all(item.get("modality") == "audio" for item in timelines)
+        continuation = bool(request.value.get("continuation") and has_video and not audio_only)
+        if not request.value["media"]:
             warnings.append({"limit": "text_only_documented_use", "message": "Text-only generation is outside the documented use of the Ref2VA checkpoint."})
-        if branch_for(request) == "source_backed_v2v":
+        if timelines and not audio_only and not continuation:
             for row in conditioning_measurements:
                 row.update({"slot": None, "tag": None, "binding_status": "provisional_until_lowering"})
                 row.pop("audio_tag", None)
         from .generation import generation_timing
-        if branch_for(request) in {"source_free", "source_backed_v2v"}:
+        if not audio_only and not continuation:
             try:
                 target_timing = generation_timing(float(request.value["duration"]))
             except ValueError as exc:
                 raise PreparationError(str(exc)) from exc
         else:
             target_timing = {"requested_frames": round(float(request.value["duration"]) * 24), "raw_frames": None}
-            if branch_for(request) == "extension_context":
+            if continuation:
                 from .timing import ContinuationTimingError, plan_continuation
                 timeline = next((item for item in request.value["media"] if item.get("role") == "timeline" and item.get("modality") == "video"), None)
                 selected = timeline.get("resolved_range") if timeline else None
@@ -1487,7 +1489,7 @@ def prepare_request(
         # those prerequisites before runtime, but leave unowned model context
         # free to use the compositor's optional resampling path.
         audio_schedule = schedule.get("audio")
-        if branch_for(request) == "source_backed_v2v" and not (
+        if timelines and not audio_only and not continuation and not (
             isinstance(audio_schedule, Mapping)
             and isinstance(audio_schedule.get("protected_intervals"), list)
             and isinstance(audio_schedule.get("generated_intervals"), list)
@@ -1509,7 +1511,7 @@ def prepare_request(
             for item in request.value["media"] if item.get("role") == "timeline"
             for edit in item.get("edit", [])
         )
-        if (branch_for(request) != "extension_context" and isinstance(audio_schedule, Mapping)
+        if (not continuation and isinstance(audio_schedule, Mapping)
                 and audio_schedule.get("protected_intervals")
                 and (audio_schedule.get("generated_intervals") or active_audio_edits)):
             from .compose import CompositionError, _decode_exact_pcm, _probe

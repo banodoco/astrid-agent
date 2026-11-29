@@ -882,7 +882,7 @@ def test_v2_continuation_composes_shorter_source_and_generated_suffix(tmp_path):
     request = normalize_request({"version": 2, "prompt": "Continue", "duration": 2, "continuation": True,
         "media": [{"asset": "source", "role": "timeline", "modality": "video", "at": {"frame": 0}, "range": [0, 1.75]}]})
     preparation = prepare_request(request, asset_map={"source": str(source)})
-    assert preparation["mask_schedule"]["branch"] == "extension_context"
+    assert preparation["request"]["continuation"] is True
     assert preparation["mask_schedule"]["audio"]["protected_intervals"] == [[0.0, 1.75]]
     assert preparation["mask_schedule"]["audio"]["generated_intervals"] == [[1.75, 2.0]]
     manifest = compile_preparation(preparation, out_dir=tmp_path / "compiled")

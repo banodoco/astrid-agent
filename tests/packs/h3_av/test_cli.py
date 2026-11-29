@@ -67,7 +67,7 @@ def test_edit_rejects_invalid_spec_before_writing(tmp_path) -> None:
     assert not path.exists()
 
 
-def test_edit_updates_v1_without_changing_other_request_fields(tmp_path) -> None:
+def test_edit_updates_v1_without_changing_other_request_fields(tmp_path, capsys) -> None:
     document = {
         "version": 1, "operation": "generate", "source": None,
         "content": {"prompt": "A quiet cafe."}, "output": {"duration": 5},
@@ -79,11 +79,9 @@ def test_edit_updates_v1_without_changing_other_request_fields(tmp_path) -> None
     out = tmp_path / "edited.json"
     prompt = " \tA busy café.  \n"
     assert cli.main(["edit", "--spec", str(source), "--prompt", prompt,
-                         "--duration", "6", "--out", str(out)]) == 0
-    document["content"]["prompt"] = prompt
-    document["output"]["duration"] = 6
-    assert json.loads(out.read_text()) == document
-    assert canonical_spec(load_request(out)) == canonical_spec(normalize_request(document))
+                         "--duration", "6", "--out", str(out)]) != 0
+    assert "Request version 1 is no longer supported; rewrite it as request v2." in capsys.readouterr().err
+    assert not out.exists()
 
 
 @pytest.mark.parametrize(("container", "flag"), [("content", "--prompt"), ("output", "--duration")])

@@ -95,17 +95,14 @@ def test_h3_digest_handle_reaches_real_build_state_and_composition(tmp_path: Pat
     digest = "sha256:" + hashlib.sha256(source_bytes).hexdigest()
     client = SimpleNamespace(media=_ProjectMedia(digest, source))
     request_document = {
-        "version": 1,
-        "operation": "edit",
-        "source": {"asset": digest, "range": [0.5, 2.5]},
-        "output": {"duration": 2},
-        "content": {"prompt": "Keep the source outside the short generated interval."},
-        "changes": {
-            "video": [{"during": [0.25, 0.5], "area": {"full_frame": True}, "action": "generate"}],
-            "audio": [],
-        },
-        "references": [],
-        "overrides": {},
+        "version": 2,
+        "prompt": "Keep the source outside the short generated interval.",
+        "duration": 2,
+        "media": [{"asset": digest, "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0.5, 2.5],
+                   "edit": [{"stream": "video", "during": [0.25, 0.5],
+                             "mask": {"full_frame": True}}]}],
+        "settings": {},
     }
     request_path = tmp_path / "request.json"
     request_path.write_text(json.dumps(request_document), encoding="utf-8")
@@ -143,7 +140,7 @@ def test_h3_digest_handle_reaches_real_build_state_and_composition(tmp_path: Pat
         assert prepared_source.is_file()
         conform = state["preparation"]["source_conform"]
         assert conform["source"]["sha256"] == digest[7:]
-        assert conform["source"]["range_seconds"] == ["0.5", "2.5"]
+        assert conform["source"]["range_seconds"] == ["1/2", "5/2"]
         assert built["bindings"]["source_video"]
         graph_source = Path(built["assets"]["source_video"])
         assert graph_source.is_file()

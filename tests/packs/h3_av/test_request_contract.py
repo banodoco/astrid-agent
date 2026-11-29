@@ -101,3 +101,41 @@ def test_compile_rejects_source_free_masks_before_assets(tmp_path: Path) -> None
             out_dir=tmp_path / "compiled",
         )
     assert not (tmp_path / "compiled").exists()
+
+
+@pytest.mark.parametrize("changes", [
+    {"video": [], "audio": []},
+    {"video": [{"during": [1, 2], "area": {"full_frame": True}, "action": "generate"}], "audio": []},
+])
+def test_public_loader_refuses_v1_without_ordered_passes(tmp_path: Path, changes) -> None:
+    from astrid.packs.h3_av.shared.request import load_request_document
+
+    raw = _request(operation="edit", output={"duration": 4}, changes=changes)
+    path = tmp_path / "request.json"
+    path.write_text(json.dumps(raw))
+    with pytest.raises(H3RequestError) as caught:
+        load_request_document(path)
+    assert str(caught.value) == "Request version 1 is no longer supported; rewrite it as request v2."
+
+
+def test_public_loader_retains_only_ordered_v1_root(tmp_path: Path) -> None:
+    from astrid.packs.h3_av.shared.request import load_request_document
+    from astrid.packs.h3_av.shared.spec import canonical_spec
+
+    raw = _request(operation="edit", output={"duration": 4}, changes={"video": [
+        {"during": [1, 2], "area": {"full_frame": True}, "action": "generate"},
+        {"during": [2, 3], "area": {"full_frame": True}, "action": "generate"},
+    ], "audio": []})
+    path = tmp_path / "ordered.json"
+    path.write_text(json.dumps(raw))
+    assert load_request_document(path) == raw
+    assert len(canonical_spec(normalize_request(raw)).sampling_passes()) == 2
+
+
+def test_lifecycle_direct_normalization_refuses_single_pass_v1() -> None:
+    raw = _request(operation="edit", output={"duration": 4}, changes={"video": [
+        {"during": [1, 2], "area": {"full_frame": True}, "action": "generate"},
+    ], "audio": []})
+    with pytest.raises(H3RequestError) as caught:
+        normalize_request(raw)
+    assert str(caught.value) == "Request version 1 is no longer supported; rewrite it as request v2."

@@ -124,6 +124,8 @@ def plan_request(
         )
     joint_still = spec.source is not None and spec.source.modality == "image"
     if len(passes) > 1 and not joint_still and request.value["version"] == 1:
+        # Retained v1 ordered path: Lead #7253564917; Plan 107 replaces this
+        # with v2 ordering, then removes the v1 planner and its dependencies.
         # Every pass uses the existing single-operation planner/compiler. Later
         # compilation here is an inspectable preview: execution must replace its
         # source binding with the preceding composed and verified candidate.
@@ -245,8 +247,6 @@ def plan_request(
                 "profile", "compilation_digest", "manifest_path", "workflow_inputs", "capabilities", "limitations", "size"
             )
         }}
-        if "branch" in compiled:
-            compilation["branch"] = compiled["branch"]
         if "effective_settings" in compiled:
             compilation["effective_settings"] = compiled["effective_settings"]
     preparation_path = write_preparation(root / "preparation.json", preparation)
