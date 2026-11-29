@@ -77,16 +77,19 @@ def test_saved_refresh_parser_mutations(monkeypatch, tmp_path):
     seed = {'bundle': bundle}
     path = tmp_path / 'seed.json'
     path.write_text(json.dumps(seed))
+    (tmp_path / 'good.json').write_text(json.dumps(seed))
     result = open_bundle(path)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)['transcriptReferences'] == bundle['transcriptReferences']
     del bundle['transcriptReferences']['associations'][0]['assetId']
+    (tmp_path / 'missing-asset.json').write_text(json.dumps(seed))
     path.write_text(json.dumps(seed))
     result = open_bundle(path)
     assert result.returncode != 0 and 'assetId' in result.stderr
     print('assetId mutation diagnostic:', result.stderr)
     bundle['transcriptReferences']['associations'][0]['assetId'] = 'a'
     del bundle['schema_version']
+    (tmp_path / 'missing-schema.json').write_text(json.dumps(seed))
     path.write_text(json.dumps(seed))
     result = open_bundle(path)
     assert result.returncode != 0 and 'schema_version' in result.stderr
