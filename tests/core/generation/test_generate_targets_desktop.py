@@ -1,12 +1,16 @@
 """R93-C: actual public CLI and SDK producer payloads, with no implicit writes."""
 import copy
 import json
+import threading
+from contextlib import ExitStack
 from pathlib import Path
+from urllib.error import URLError
 
 import pytest
 
 from astrid.core.generation import cli, desktop_install, placement, preflight, settings, targets
 from astrid.core.generation.backends.comfy_target import ComfyTargetClient
+from astrid.core.generation.backends import comfy_target
 from astrid.packs.vibecomfy import local
 from astrid.sdk.generation import GenerationFacade, GenerationInputError
 from tests.core.generation.test_desktop_rungs import (
@@ -14,6 +18,10 @@ from tests.core.generation.test_desktop_rungs import (
     inconclusive_installation_for, installation_for,
 )
 from tests.test_ladder_skill_wiring import MIRROR, SETUP, setup_first_image_argv
+from tests.packs.test_vibecomfy_local import (
+    loopback_observation_server, record_real_connections, refusing_loopback_endpoint,
+    set_loopback_environment_proxy,
+)
 
 
 URL = "http://127.0.0.1:8000"
@@ -45,6 +53,8 @@ def scenario(monkeypatch, tmp_path, generation_settings_store):
 
     monkeypatch.setattr(local, "scan", scan)
     monkeypatch.setattr(local, "_get_json", absent)
+    # The bounded original-endpoint observation now uses the audited opener.
+    monkeypatch.setattr("astrid.core.generation.backends.comfy_target.open_comfy_http", absent)
     monkeypatch.setattr(desktop_install, "observe_installations",
                         lambda **kw: copy.deepcopy(state["installations"]))
     monkeypatch.setattr(preflight, "_comfy_get_json", probe)
@@ -124,6 +134,158 @@ def test_installation_denial_public_payload_and_no_writes(
     assert calls == []
     assert (generation_settings_store.documents, generation_settings_store.receipts) == before
     assert_no_writes(generation_settings_store, tmp_path, before[0])
+
+
+@pytest.fixture
+def empty_discovery_http(monkeypatch, tmp_path, generation_settings_store):
+    """Inject only the earlier empty scan/Comfy checks; Pinokio uses real HTTP."""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    monkeypatch.delenv("VIBECOMFY_COMFYUI_URL", raising=False)
+    monkeypatch.setattr(preflight, "_platform", lambda: "win32")
+    state = {"installations": [], "servers": [], "errors": [],
+             "pinokio": {"available": False, "home": None}}
+
+    def scan(ports):
+        assert ports == [8188, 8000]
+        return copy.deepcopy(state)
+
+    def refused(url, path):
+        assert url in (URL, OTHER) and path == "/system_stats"
+        raise ConnectionRefusedError("earlier Comfy observation")
+
+    monkeypatch.setattr(local, "scan", scan)
+    monkeypatch.setattr(desktop_install, "observe_installations", lambda **kwargs: [])
+    monkeypatch.setattr(preflight, "_comfy_get_json", refused)
+    return state
+
+
+def _assert_pinokio_incomplete(payload, store, tmp_path):
+    assert payload["status"] == "blocked"
+    assert payload["issues"][0]["details"]["reason"] == "discovery_incomplete"
+    assert payload["ladder"]["stopped_at"] == "installed"
+    assert payload["ladder"]["rungs"][0]["state"] == "unchecked"
+    assert len(payload["issues"]) == len(payload["fixes"]) == 1
+    assert payload["next_action"]["alternative"] is None
+    assert "requires_consent" not in payload["next_action"]
+    assert store.receipts == {}
+    assert_no_writes(store, tmp_path)
+
+
+@pytest.mark.parametrize("destination", ["refusing", "responding"])
+def test_empty_discovery_redirect_is_incomplete_without_destination_request(
+    destination, empty_discovery_http, monkeypatch, generation_settings_store, tmp_path, capsys,
+):
+    with ExitStack() as stack:
+        target = stack.enter_context(refusing_loopback_endpoint() if destination == "refusing"
+                                     else loopback_observation_server(payload={"home": "/other"}))
+        source = stack.enter_context(loopback_observation_server(redirect_to=target.url))
+        monkeypatch.setattr(local, "_PINOKIO_INFO_URL", source.url + "/pinokio/info")
+        connections = record_real_connections(monkeypatch)
+        payload = GenerationFacade().targets()
+        _assert_pinokio_incomplete(payload, generation_settings_store, tmp_path)
+        assert cli.main(["targets", "--json"]) == 0
+        assert json.loads(capsys.readouterr().out) == payload
+        with pytest.raises(GenerationInputError, match="explicit target"):
+            GenerationFacade().targets(save=True)
+        assert_no_writes(generation_settings_store, tmp_path)
+        assert source.requests == ["/pinokio/info"] * 2
+        assert target.requests == []
+        assert connections == [("127.0.0.1", source.port)] * 2
+
+
+def test_empty_discovery_direct_refusal_ignores_proxy_and_retains_no_write_offer(
+    empty_discovery_http, monkeypatch, generation_settings_store, tmp_path,
+):
+    with refusing_loopback_endpoint() as original, loopback_observation_server(payload={}) as proxy:
+        set_loopback_environment_proxy(monkeypatch, proxy.url)
+        monkeypatch.setattr(local, "_PINOKIO_INFO_URL", original.url + "/pinokio/info")
+        connections = record_real_connections(monkeypatch)
+        payload = GenerationFacade().targets()
+        assert payload["issues"][0]["details"]["reason"] == "no_install_found"
+        assert payload["next_action"]["alternative"]["owner"] == "plan-94"
+        assert payload["next_action"]["alternative"]["available"] is False
+        assert proxy.requests == []
+        assert connections == [("127.0.0.1", original.port)]
+        assert_no_writes(generation_settings_store, tmp_path)
+
+
+@pytest.mark.parametrize("drip", ["headers", "body"])
+def test_empty_discovery_slow_transport_respects_pinokio_budget(
+    drip, empty_discovery_http, monkeypatch, generation_settings_store, tmp_path,
+):
+    with loopback_observation_server(drip=drip) as source:
+        monkeypatch.setattr(local, "_PINOKIO_INFO_URL", source.url + "/pinokio/info")
+        result, done = {}, threading.Event()
+
+        def inspect():
+            try:
+                result["payload"] = GenerationFacade().targets()
+            finally:
+                done.set()
+
+        caller = threading.Thread(target=inspect, daemon=True)
+        caller.start()
+        try:
+            assert source.started.wait(2)
+            assert done.wait(local._PINOKIO_SCAN_BUDGET_SECONDS + 0.3)
+            assert not source.release.is_set()
+            _assert_pinokio_incomplete(result["payload"], generation_settings_store, tmp_path)
+            assert source.requests == ["/pinokio/info"]
+        finally:
+            source.release.set()
+            caller.join(timeout=2)
+            assert not caller.is_alive()
+    assert local._PINOKIO_SCAN_LOCK.acquire(timeout=2)
+    local._PINOKIO_SCAN_LOCK.release()
+
+
+def test_empty_discovery_does_not_retry_while_scan_worker_is_outstanding(
+    empty_discovery_http, monkeypatch, generation_settings_store, tmp_path,
+):
+    with loopback_observation_server(drip="body") as source:
+        monkeypatch.setattr(local, "_PINOKIO_INFO_URL", source.url + "/pinokio/info")
+        assert local._bounded_pinokio_discovery(set()) == (None, {}, [], [])
+        assert source.started.is_set() and local._PINOKIO_SCAN_LOCK.locked()
+        done, payloads = threading.Event(), []
+
+        def inspect():
+            try:
+                for _ in range(5):
+                    payloads.append(GenerationFacade().targets())
+            finally:
+                done.set()
+
+        caller = threading.Thread(target=inspect, daemon=True)
+        caller.start()
+        try:
+            assert done.wait(local._PINOKIO_SCAN_BUDGET_SECONDS)
+            assert len(payloads) == 5
+            for payload in payloads:
+                _assert_pinokio_incomplete(payload, generation_settings_store, tmp_path)
+            assert source.requests == ["/pinokio/info"]
+            assert not source.release.is_set() and local._PINOKIO_SCAN_LOCK.locked()
+        finally:
+            source.release.set()
+            caller.join(timeout=2)
+            assert not caller.is_alive()
+    assert local._PINOKIO_SCAN_LOCK.acquire(timeout=2)
+    local._PINOKIO_SCAN_LOCK.release()
+
+
+@pytest.mark.parametrize("error", [
+    TimeoutError("timeout"), PermissionError("denied"), OSError("unknown"),
+    URLError(TimeoutError("timeout")), URLError(PermissionError("denied")),
+    URLError(OSError("unknown")),
+])
+def test_empty_discovery_optional_failure_preserves_incomplete_and_no_writes(
+    error, empty_discovery_http, monkeypatch, generation_settings_store, tmp_path,
+):
+    def fail(request, *, timeout):
+        raise error
+
+    monkeypatch.setattr(comfy_target, "open_comfy_http", fail)
+    _assert_pinokio_incomplete(GenerationFacade().targets(), generation_settings_store, tmp_path)
 
 
 def test_unbound_attach_proposal_repeated_decline_and_explicit_yes(

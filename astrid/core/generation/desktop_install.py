@@ -201,9 +201,10 @@ def _folder_base(folders):
 
 
 def _default_get_json(port, path):
-    from astrid.packs.vibecomfy.local import _get_json
+    from .backends.comfy_target import ComfyTarget, ComfyTargetClient
 
-    return _get_json(f"http://127.0.0.1:{port}{path}", timeout=1.0)
+    client = ComfyTargetClient(ComfyTarget(f"http://127.0.0.1:{port}", "attached"))
+    return client.request_json(path, timeout=1.0)
 
 
 def probe_ports(ports, *, get_json=None):
@@ -227,12 +228,19 @@ def probe_ports(ports, *, get_json=None):
                 timed_out = True
             if isinstance(current, ConnectionRefusedError):
                 refused = True
-            pending.extend((getattr(current, "reason", None), current.__cause__))
+            chained = current.__cause__
+            if chained is None and not current.__suppress_context__:
+                chained = current.__context__
+            pending.extend((getattr(current, "reason", None), chained))
         if timed_out:
             return "inconclusive"
-        if isinstance(exc, ValueError):
+        if refused:
+            return "none"
+        # request_json wraps network failures in ValueError. Only an unchained
+        # response/validation error establishes an answering wrong responder.
+        if isinstance(exc, ValueError) and len(seen) == 1:
             return "other"
-        return "none" if refused else "inconclusive"
+        return "inconclusive"
 
     get_json = _default_get_json if get_json is None else get_json
     responders = {}
