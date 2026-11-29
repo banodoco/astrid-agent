@@ -544,8 +544,8 @@ def test_skill_kind_table_matches_describe_and_schema():
     from astrid.core.generation.entries import describe_entry
 
     text = SKILL.read_text()
-    rows = re.findall(r'^\| (\w+) \| (.+?) \| .+? \|$', text, re.M)
-    kinds = {name.lower(): fields for name, fields in rows}
+    rows = re.findall(r'^\| (\w+) \| (.+?) \| (.+?) \|$', text, re.M)
+    kinds = {name.lower(): left + ' ' + right for name, left, right in rows}
     capabilities = describe_entry('h3')['capabilities']
     available = {name for name, facts in capabilities.items() if facts.get('status') != 'unavailable'}
     # Adapter is a settings choice rather than a separate capability row.
@@ -555,7 +555,7 @@ def test_skill_kind_table_matches_describe_and_schema():
     properties = {'place': definitions['media']['properties'],
                   'reference': definitions['media']['properties'],
                   'edit': definitions['edit']['properties'],
-                  'settings': schema['properties'],
+                  'settings': {**schema['properties'], **definitions['settings']['properties']},
                   'adapter': definitions['settings']['properties'],
                   'prompt': schema['properties']}
     for kind, fields in kinds.items():
