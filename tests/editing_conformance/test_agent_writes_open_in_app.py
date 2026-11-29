@@ -985,7 +985,7 @@ def test_native_params_saved_child_loader(tmp_path):
     assert clip['params'] == expected
 
 
-@pytest.mark.parametrize('operation', ['clip.move', 'clip.trim', 'clip.split', 'clip.set', 'clip.set-params',
+@pytest.mark.parametrize('operation', ['doc.patch', 'clip.move', 'clip.trim', 'clip.split', 'clip.set', 'clip.set-params',
                                        'clip.add', 'clip.add-media', 'clip.delete', 'track.create', 'track.set'])
 def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     import copy
@@ -1015,7 +1015,11 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     row = {'id': 'extra-image', 'clipType': 'text', 'track': 'picture',
            'at': 3, 'hold': 1, 'params': {'text': 'fixture'}}
     verified = ()
-    if operation == 'clip.move':
+    if operation == 'doc.patch':
+        from astrid.sdk.timeline._command_state import ABSENT
+        from tests.editing_conformance.test_doc_patch_v2 import change, patch
+        command = patch(change(['config', 'qualifier'], ABSENT, {'value': 1}))
+    elif operation == 'clip.move':
         command = capture_move(original, ref, 2)
     elif operation == 'clip.trim':
         command = capture_clip_trim(original, ref, in_s=0.2, out_s=0.8)
@@ -1069,6 +1073,8 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     loaded = json.loads(result.stdout)
     assert {'image', 'video', 'audio'}.issubset({clip['id'] for clip in loaded['config']['clips']})
     assert loaded['transcriptReferences']['associations']
+    if operation == 'doc.patch':
+        assert loaded['config']['qualifier'] == {'value': 1}
     fields = ('id', 'track', 'asset', 'at', 'from', 'to', 'hold', 'volume', 'opacity', 'params')
     assert [{k: c[k] for k in fields if k in c} for c in loaded['config']['clips']] == [
         {k: c[k] for k in fields if k in c} for c in authored['clips']]
