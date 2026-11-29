@@ -98,3 +98,99 @@ def test_rs18_reload_refuses_derived_permission_replacement_with_matching_metada
     _write(root, state)
     with pytest.raises(ValueError):
         stages.load_build_state(root)
+
+
+def test_rs19_reload_refuses_coordinated_mutable_manifest_state_and_masks(admitted_build):
+    """Rehashing every mutable view cannot replace independent host authority."""
+    from astrid.packs.h3_av.shared import compile as compiler
+
+    root, state = admitted_build
+    preparation = state["preparation"]
+    original_job = preparation["job_digest"]
+    record = next(row for row in preparation["assets"]
+                  if row.get("binding", "").startswith("permission_mask_"))
+    Image.new("L", (64, 64), 255).save(record["path"])
+    data = Path(record["path"]).read_bytes()
+    record.update(sha256=hashlib.sha256(data).hexdigest(), size=len(data))
+    schedule = preparation["mask_schedule"]
+    schedule["video"]["changes"][0]["area"] = {"full_frame": True}
+    schedule["digest"] = hashlib.sha256(json.dumps(
+        {key: value for key, value in schedule.items() if key != "digest"},
+        sort_keys=True, separators=(",", ":"),
+    ).encode()).hexdigest()
+    # The transparent estimate is also mutable independently of the sealed job.
+    assert preparation["resource_estimate"]["target_raw_rgb_bytes"] > 1
+    preparation["resource_estimate"]["target_raw_rgb_bytes"] = 1
+    state["plan"]["resource_estimate"] = preparation["resource_estimate"]
+    manifest_path = root.parent / "compile" / "compilation.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["workflow_inputs"]["seed"] += 1
+    manifest["resource_estimate"] = preparation["resource_estimate"]
+    payload = {key: value for key, value in manifest.items()
+               if key not in {"workflow", "managed_assets", "compilation_digest", "manifest_path"}}
+    payload["workflow"] = {name: {"sha256": row["sha256"]} for name, row in manifest["workflow"].items()}
+    if "managed_assets" in manifest:
+        managed = manifest["managed_assets"]
+        payload["managed_assets"] = {"sha256": managed["sha256"], "manifest": managed["manifest"]}
+    manifest["compilation_digest"] = hashlib.sha256(compiler._canonical_bytes(payload)).hexdigest()
+    manifest_path.write_text(json.dumps(manifest))
+    state["plan"]["compilation_digest"] = manifest["compilation_digest"]
+    state["plan"]["workflow_inputs_sha256"] = stages.stable_digest(manifest["workflow_inputs"])
+    assert preparation["job_digest"] == original_job
+    _write(root, state)
+    with pytest.raises(ValueError):
+        stages.load_build_state(root)
+
+
+def test_rs19_frozen_remote_snapshot_restores_without_provider_readmission(admitted_build, tmp_path, monkeypatch):
+    """CPU envelope round trip only; no claim of remote host settlement proof."""
+    from astrid.packs.h3_av.shared import contributions
+
+    root, state = admitted_build
+    preparation = state["preparation"]
+    source = Path(state["source"])
+    conform = preparation["source_conform"]
+    digest = conform["output"]["sha256"]
+    envelope = {
+        "version": 2, "request_digest": state["request_digest"], "asset": "source",
+        "conform": conform, "contribution_snapshot": preparation["job"]["contribution_snapshot"],
+        "managed_source": {"digest": "sha256:" + digest, "sha256": digest,
+                           "bytes": source.stat().st_size, "filename": source.name},
+    }
+    def readmission(*_args, **_kwargs):
+        pytest.fail("remote worker re-admitted providers")
+    monkeypatch.setattr(contributions, "snapshot_for_job", readmission)
+    request = normalize_request(state["request"])
+    restored = prepare_request(request, asset_map={"source": str(source)},
+                               frozen_source=envelope, out_dir=tmp_path / "worker-prepare")
+    assert restored["job"]["contribution_snapshot"] == envelope["contribution_snapshot"]
+    compilation = compile_preparation(restored, out_dir=tmp_path / "worker-compile")
+    worker_root = tmp_path / "worker-state"
+    stages.save_build_state(worker_root, request=request, document=state["request"],
+                            preparation=restored, source=str(source),
+                            plan=stages._sealed_plan(compilation, preparation=restored))
+    loaded = stages.load_build_state(worker_root)
+    assert loaded["preparation"]["job"]["contribution_snapshot"] == envelope["contribution_snapshot"]
+    assert loaded["request_object"].digest == state["request_digest"]
+
+
+@pytest.mark.parametrize("change", ["missing", "locator", "selector", "occurrence", "index"])
+def test_rs18_reload_refuses_derived_permission_locator_or_association_substitution(admitted_build, change):
+    root, state = admitted_build
+    original_job = state["preparation"]["job_digest"]
+    record = next(row for row in state["preparation"]["assets"]
+                  if row.get("binding", "").startswith("permission_mask_"))
+    if change == "missing":
+        Path(record["path"]).unlink()
+    elif change == "locator":
+        substitute = root / "substituted.png"
+        Image.new("L", (64, 64), 255).save(substitute)
+        data = substitute.read_bytes()
+        record.update(path=str(substitute), sha256=hashlib.sha256(data).hexdigest(), size=len(data))
+    else:
+        key = {"selector": "selector", "occurrence": "occurrence_id", "index": "index"}[change]
+        record["derivation"][key] = {"full_frame": True} if change == "selector" else "another-grant"
+    assert state["preparation"]["job_digest"] == original_job
+    _write(root, state)
+    with pytest.raises(ValueError):
+        stages.load_build_state(root)
