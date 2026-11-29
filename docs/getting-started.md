@@ -82,6 +82,9 @@ browser local-network permission is needed. astrid.haus remains available on
 the same computer. Once dependencies are installed, the local editor can open
 offline; online models and providers still need internet.
 
+To run the Runtime, agent and editor all from git checkouts, follow
+[Run Astrid from source](setup/run-from-source.md).
+
 The `astrid-app` clone is your editor's code. Edit it while the server runs to
 see changes. Start later with `npm run dev:local` in that folder. Stop with
 Ctrl+C; an already running installed Runtime keeps running. To update, follow the
