@@ -300,7 +300,11 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
                 f"{[row['id'] for row in first['references']]} versus {[row['id'] for row in second['references']]}: "
                 "different reference sets require separate sequential passes"
             )
-    pass_seed = active_video[0]["seed"] if active_video else settings["seed"]
+    generated_video = [grant for grant in grants
+                       if grant["stream"] == "video" and grant["action"] == "generate"]
+    # A zero-only pass keeps its source, but its exposed inert sampler binding
+    # still follows the first generated-video operation, as the public adapter did.
+    pass_seed = (active_video or generated_video)[0]["seed"] if (active_video or generated_video) else settings["seed"]
     for grant in grants:
         if grant["action"] != "generate" or grant["strength"] == 0:
             grant["seed"] = None

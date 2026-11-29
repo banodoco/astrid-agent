@@ -114,6 +114,33 @@ def test_continuation_refuses_prefix_audio_grants_before_artifacts(tmp_path, fix
     assert not list((tmp_path / "compiled").rglob("*"))
 
 
+def test_zero_only_grant_order_seals_the_inert_sampler_seed(tmp_path):
+    import copy
+    from tests.packs.h3_av.test_character_swap import _files, _request
+    from vibecomfy.cli_loader import load_workflow_any
+    from astrid.packs.h3_av.shared.compile import compile_job
+
+    files = _files(tmp_path, source=True)
+    jobs = []
+    for first, second in ((0, 17), (17, 0)):
+        raw = _request(source=True, adapter=False)
+        raw["settings"]["seed"] = 99
+        edit = raw["media"][0]["edit"][0]
+        edit.update(mask={"rectangle": [0, 0, 64, 64]}, strength=0, seed=first)
+        raw["media"][0]["edit"].append({**copy.deepcopy(edit), "seed": second})
+        prepared = prepare_request(normalize_request(raw), asset_map={key: str(path) for key, path in files.items()})
+        job = prepared["job"]
+        assert all(grant["seed"] is None for grant in job["grants"])
+        assert job["sampling"]["seed"] == first
+        compiled = compile_job(job, {key: prepared[key] for key in
+                    ("assets", "occurrence_bindings", "request_digest")}, tmp_path / f"compiled-{first}")
+        graph = load_workflow_any(compiled["workflow"]["workflow.py"]["path"]).compile("api", run_inputs=compiled["workflow_inputs"])
+        assert next(row["inputs"]["noise_seed"] for row in graph.values() if row["class_type"] == "RandomNoise") == first
+        jobs.append(job)
+    assert jobs[0]["grants"] == jobs[1]["grants"]
+    assert jobs[0] != jobs[1]
+
+
 def test_compile_job_uses_frozen_job_without_request_or_route_selection(tmp_path, monkeypatch):
     from PIL import Image
     from vibecomfy.cli_loader import load_workflow_any

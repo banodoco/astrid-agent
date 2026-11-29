@@ -1613,6 +1613,9 @@ def _compile_continuation_context(request: H3Request, assets: Mapping[str, Path]
     """Lower a measured unchanged prefix and its uncovered suffix."""
     from .generation import LIMITS
     branch = "extension_context"
+    if any("strength" in edit or "seed" in edit for item in request.value["media"]
+           for edit in item.get("edit", [])):
+        raise CompilationError("native-v2 continuation has no per-operation strength or seed binding")
     for item in request.value["media"]:
         if item.get("role") != "timeline":
             continue
@@ -1664,8 +1667,6 @@ def _compile_continuation_context(request: H3Request, assets: Mapping[str, Path]
 
     for item in request.value["media"]:
         for edit in item.get("edit", []):
-            if "strength" in edit or "seed" in edit:
-                raise CompilationError("native-v2 continuation has no per-operation strength or seed binding")
             if edit.get("stream") == "video":
                 mask = edit.get("mask", {})
                 if not isinstance(mask, Mapping) or mask.get("full_frame") is not True:
@@ -2124,10 +2125,13 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
     regional = any(not (grant.get("region") or {}).get("full_frame") for grant in video_grants)
     audio_grants = [row for row in job["grants"] if row["stream"] == "audio"
                     and row["action"] == "generate" and row["strength"] > 0]
-    continuation = (len(video_owners) == 1 and video_owners[0].get("modality") == "video"
+    placed_prefix = (len(video_owners) == 1 and video_owners[0].get("modality") == "video"
                     and video_owners[0]["interval"][0] == 0
-                    and video_owners[0]["interval"][1] < job["canvas"]["frames"]
-                    and not video_grants)
+                    and video_owners[0]["interval"][1] < job["canvas"]["frames"])
+    if placed_prefix and any(grant.get("seed_authored") or grant.get("strength_authored")
+                             for grant in job["grants"]):
+        raise CompilationError("native-v2 continuation has no per-operation strength or seed binding")
+    continuation = placed_prefix and not video_grants
     adapters = job["model"].get("adapters", [])
     source_latent = bool(video_owners and (not adapters or regional or audio_grants))
     request, assets, preparation = _job_lowering_inputs(job, bindings, continuation=continuation)
