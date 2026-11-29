@@ -523,19 +523,86 @@ def test_installed_template_occurrence_dry_run_and_replay(tmp_path, monkeypatch,
     assert json.loads(written.read_text()) == request
 
 
-def test_skill_recipe_links_resolve_to_installed_templates():
-    """The guide names real recipes and carries no embedded request examples."""
+def _guard_skill_recipes_and_requests(text, names):
+    """Check linked and qualified recipe names and reject request text anywhere."""
     import re
-    from astrid.core.generation.templates import find
 
-    text = SKILL.read_text()
-    links = re.findall(r'\[([^]]+)\]\(recipes/([^/)]+)\.json\)', text)
-    assert links
-    for label, name in links:
-        assert label == name
-        assert (SKILL.parent / 'recipes' / f'{name}.json').is_file()
-        assert find(f'h3:{name}')['template']['name'] == name
+    linked = re.findall(r'\[([^]]+)\]\(recipes/([^/)]+)\.json\)', text)
+    assert linked
+    for label, name in linked:
+        assert label == name and name in names, name
+    # Qualified names are meaningful even outside links and code spans. NAME is
+    # the documented metavariable used in command examples.
+    for name in re.findall(r'\bh3:([A-Za-z0-9_-]+)', text):
+        assert name == 'NAME' or name in names, name
+    for name in re.findall(r'\brecipes/([A-Za-z0-9_-]+)\.json\b', text):
+        assert name in names, name
     assert not re.search(r'```(?:json|ya?ml)\s*\n', text, re.I)
+    # A hole marker is documentation of the fill protocol, not a request.
+    without_holes = re.sub(r'\{\s*["\']\$hole["\']\s*:\s*["\'][^"\']+["\']\s*\}', '', text)
+    assert not re.search(r'["\'](?:version|prompt|media|settings|duration|continuation|output)["\']\s*:', without_holes), 'inline request text'
+    assert not re.search(r'(?<![A-Za-z_])(?:version|prompt|media|settings|duration|continuation|output)\s*:\s*(?=[\[\{0-9\"\'])', without_holes), 'request text'
+
+
+def _guard_skill_prose_fields(text, schema):
+    """Check field notation throughout prose; commands and markup aren't fields."""
+    import re
+
+    defs = schema['$defs']
+    roots = {'settings': defs['settings']['properties'],
+             'output': schema['properties']['output']['properties'],
+             'media': defs['media']['properties'], 'edit': defs['edit']['properties']}
+    for path in re.findall(r'(?<![\w/-])(?:settings|output|media|edit)(?:\.[A-Za-z_][A-Za-z_0-9]*)+', text):
+        root, *parts = path.split('.')
+        props = roots[root]
+        for part in parts:
+            assert part in props, path
+            node = props[part]
+            if '$ref' in node:
+                node = defs[node['$ref'].rsplit('/', 1)[-1]]
+            props = node.get('properties', {})
+    fields = set(schema['properties'])
+    for props in roots.values():
+        fields.update(props)
+    # Backticked bare identifiers in prose are field notation except these
+    # explicitly documented non-fields. Unknown identifiers cannot silently
+    # become invented request fields.
+    nonfields = {'describe', 'end', 'template', 'request'}
+    for token in re.findall(r'`([^`]+)`', text):
+        if re.fullmatch(r'[a-z_][a-z_0-9]*', token):
+            assert token in fields or token in nonfields, token
+        match = re.fullmatch(r'role:\s*([a-z_]+)', token)
+        if match:
+            assert match.group(1) in defs['media']['properties']['role']['enum'], token
+
+
+def test_skill_recipe_links_resolve_to_installed_templates():
+    """The guide names installed recipes and carries no request examples."""
+    from astrid.core.generation.templates import installed
+
+    rows = {name.removeprefix('h3:'): path for name, path, _ in installed()
+            if name.startswith('h3:')}
+    _guard_skill_recipes_and_requests(SKILL.read_text(), set(rows))
+    assert all(path.is_file() for path in rows.values())
+
+
+def test_skill_guards_reject_bad_prose():
+    """Negative controls exercise forms outside the kind table and links."""
+    text = SKILL.read_text()
+    from astrid.core.generation.templates import installed
+    names = {name.removeprefix('h3:') for name, _, _ in installed() if name.startswith('h3:')}
+    schema = json.loads((SKILL.parent.parent / 'schemas/request.v2.json').read_text())
+    _guard_skill_prose_fields(text, schema)
+    for bad in (' Inline request: `{"version": 2, "prompt": "x"}`.',
+                ' Inline version: 2 and prompt: x.',
+                '\nversion: 2\nprompt: x\n',
+                ' Try h3:imaginary-recipe for this shot.'):
+        with pytest.raises(AssertionError):
+            _guard_skill_recipes_and_requests(text + bad, names)
+    for bad in (' Set settings.imaginary to 1.', ' Set settings.turbo.imaginary to 1.', ' Set `imaginary_field` to 1.',
+                ' Use `role: imaginary`.'):
+        with pytest.raises(AssertionError):
+            _guard_skill_prose_fields(text + bad, schema)
 
 
 def test_skill_kind_table_matches_describe_and_schema():
@@ -551,6 +618,7 @@ def test_skill_kind_table_matches_describe_and_schema():
     assert available <= kinds.keys()
     schema = json.loads((SKILL.parent.parent / 'schemas/request.v2.json').read_text())
     definitions = schema['$defs']
+    _guard_skill_prose_fields(text, schema)
     properties = {'place': {**schema['properties'], **definitions['media']['properties']},
                   'reference': {**schema['properties'], **definitions['media']['properties']},
                   'edit': {**definitions['media']['properties'], **definitions['edit']['properties']},
