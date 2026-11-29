@@ -549,7 +549,8 @@ def classify_compute(
         cause = "wheel_arch_mismatch"
         target = f"{gpu_name} ({architecture})" if architecture else gpu_name
         message = f"This PyTorch ({version}) has no usable kernels for your GPU ({target})."
-        works = ("Use a PyTorch built for CUDA 12.8 or newer; Astrid's separate ComfyUI install includes one."
+        works = ("Manually configure the selected ComfyUI environment with a PyTorch build for CUDA 12.8 or newer"
+                 " that supports this GPU."
                  if architecture == "sm_120" else "Use a PyTorch build that includes kernels for your GPU architecture.")
     else:
         cause = "operation_failed"
