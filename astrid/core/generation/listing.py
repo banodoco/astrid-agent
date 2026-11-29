@@ -14,6 +14,7 @@ from astrid.core.generation.availability import (
     template_availability,
 )
 from astrid.core.generation.backends.comfy_target import (
+    LOCAL_HTTP_SECONDS,
     MAX_JSON_BYTES,
     ComfyModelMissing,
     ComfyTarget,
@@ -164,7 +165,11 @@ def _targets() -> list[tuple[ComfyTarget, dict[str, Any] | None]]:
         if target.url in targets:
             continue
         try:
-            schema = ComfyTargetClient(target).request_json("/object_info", timeout=2, response_limit=MAX_JSON_BYTES)
+            # Full schema generation can be slow; use the client's existing bounded
+            # object_info deadline rather than treating a slow inventory as absent.
+            schema = ComfyTargetClient(target).request_json(
+                "/object_info", timeout=LOCAL_HTTP_SECONDS, response_limit=MAX_JSON_BYTES,
+            )
             if not isinstance(schema, dict):
                 schema = None
         except Exception:  # Untrusted endpoint failures are data, never diagnostics.
