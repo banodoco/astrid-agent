@@ -13,6 +13,7 @@ description: Render media, text overlays, and one canvas-sized transparent PNG o
 capabilities:
   clip_types:
     - media
+    - audio
     - text
   track_types:
     - visual
