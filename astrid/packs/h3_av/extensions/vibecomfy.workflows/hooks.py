@@ -101,6 +101,8 @@ def _plain_request(inputs: Mapping[str, Any], files: Mapping[str, Any], facts: A
     if image:
         raw_frames = (inputs or {}).get("frames")
         frames = 120 if raw_frames is None else int(raw_frames)
+        if frames < 5:
+            raise ValueError("h3 frames must be at least 5")
         return ({**base, "duration": f"{frames}/24", "media": [
             {"id": "look", "asset": "image_ref", "role": "reference", "modality": "image"}]},
             {"image_ref": str(image)})
@@ -112,7 +114,7 @@ def _plain_request(inputs: Mapping[str, Any], files: Mapping[str, Any], facts: A
         duration_frames = int(facts.measure_source_av(video)["video_frames"])
     except ValueError:
         from fractions import Fraction
-        probe = _shared("conform")._probe(Path(str(video)))
+        probe = facts.probe_streams(Path(str(video)))
         stream = next((s for s in probe.get("streams", []) if s.get("codec_type") == "video"), None)
         try:
             duration_frames = int(Fraction(str(stream["duration"])) * 24)
