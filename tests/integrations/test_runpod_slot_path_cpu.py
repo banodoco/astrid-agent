@@ -361,7 +361,11 @@ def test_h3_av_through_the_runpod_machine(tmp_path, monkeypatch, real_runtime, t
                        if isinstance(output_result.data, dict) else output_result.data)
         if isinstance(output_rows, list) and len(output_rows) == 2 and isinstance(output_rows[0], list):
             output_rows = output_rows[0]
-        association = next(row for row in output_rows if row.get("output_port") == "result_manifest")
+        association = next((row for row in output_rows
+                            if isinstance(row, dict) and row.get("output_port") == "result_manifest"), None)
+        assert association, [{key: row.get(key) for key in
+                              ("output_port", "role", "name", "filename", "digest", "object_id", "content_hash")}
+                             for row in output_rows if isinstance(row, dict)]
         manifest_ref = association["object_id"]
         stored = client.get_object(manifest_ref)
         assert stored.ok and isinstance(stored.data, bytes)
