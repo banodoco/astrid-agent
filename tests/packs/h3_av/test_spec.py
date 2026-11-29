@@ -148,12 +148,15 @@ def test_versioned_schema_bytes_and_legacy_fixture_validation(version: int) -> N
         jsonschema.validate(case[f"v{version}"], schema)
 
 
-def test_canonical_view_normalizes_v2_prompt_and_preserves_digest() -> None:
+def test_canonical_view_preserves_v2_prompt_bytes_and_digest() -> None:
     raw = copy.deepcopy(CASES[0]["v2"])
     raw["prompt"] = " \tA café scene.  \n"
     request = normalize_request(raw)
     digest = request.digest
-    assert request.canonical.prompt == "A café scene."
+    assert request.canonical.prompt.encode("utf-8") == raw["prompt"].encode("utf-8")
+    trimmed = copy.deepcopy(raw)
+    trimmed["prompt"] = raw["prompt"].strip()
+    assert request.digest != normalize_request(trimmed).digest
     assert request.digest == digest
     assert request.digest != normalize_request(CASES[0]["v2"]).digest
 
