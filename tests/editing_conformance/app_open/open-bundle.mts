@@ -1,4 +1,5 @@
 // Preliminary direct parser/provider/loader probe. Input is a saved provider seed.
+import './node-guard.cjs';
 import { readFileSync } from 'node:fs';
 import { parseShotComposition } from '@/tools/video-editor/data/shotComposition.ts';
 import { parseTimelineBundle } from '@/tools/video-editor/data/typed/timelineBundle.ts';

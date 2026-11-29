@@ -1,4 +1,5 @@
 // Offline row-3 projection from a saved provider seed, using the actual App loader.
+import './node-guard.cjs';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { parseTimelineBundle } from '@/tools/video-editor/data/typed/timelineBundle.ts';
