@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 
 from astrid.sdk.timeline_checkout import Checkout
+from astrid.sdk import timeline_intent
 from astrid.sdk.timeline.commit import _digest, _manifest, bundle_from_document
 from tests.editing_conformance.fixture_loader import load_fixture
 
@@ -47,6 +48,8 @@ def build(directory: Path) -> Checkout:
     raw['parent']['registry'] = registry
     raw['parent']['config'].update({'tracks': tracks, 'clips': clips, 'output': {'fps': 30, 'resolution': '16x16', 'file': 'out.mp4'},
                                     'bundle': {'schema_version': 1, 'itemsBySchemaRef': {}}})
+    # Normalize tiny's legacy intent before recording its source baseline.
+    timeline_intent.migrate(raw)
     # Build a real pinned source document, then use the Agent's own adapter.
     # The tiny fixtures provide the authored rows; local media replaces their
     # non-content-addressed example IDs so the candidate can be validated.

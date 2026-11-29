@@ -985,7 +985,8 @@ def test_native_params_saved_child_loader(tmp_path):
     assert clip['params'] == expected
 
 
-@pytest.mark.parametrize('operation', ['doc.patch', 'occurrence.create', 'clip.move', 'clip.trim', 'clip.split', 'clip.set', 'clip.set-params',
+@pytest.mark.parametrize('operation', ['doc.patch', 'occurrence.create', 'occurrence.delete', 'occurrence.duplicate',
+                                       'occurrence.fork', 'occurrence.place-shared', 'clip.move', 'clip.trim', 'clip.split', 'clip.set', 'clip.set-params',
                                        'clip.add', 'clip.add-media', 'clip.delete', 'track.create', 'track.set'])
 def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     import copy
@@ -1023,6 +1024,18 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         from astrid.sdk.timeline.native_occurrence_create import capture_occurrence_create
         command = capture_occurrence_create(original, 'fixture-born-occ', 'fixture-born-shot',
                                             name='Fixture born', track='picture', on=4, duration=1)
+    elif operation == 'occurrence.delete':
+        from astrid.sdk.timeline.native_occurrence_delete import capture_occurrence_delete
+        command = capture_occurrence_delete(original, 'occurrence:occ-B')
+    elif operation == 'occurrence.duplicate':
+        from astrid.sdk.timeline.native_occurrence_duplicate import capture_occurrence_duplicate
+        command = capture_occurrence_duplicate(original, 'occurrence:occ-A', 'copy-occ', 'copy-shot')
+    elif operation == 'occurrence.fork':
+        from astrid.sdk.timeline.native_occurrence_fork import capture_occurrence_fork
+        command = capture_occurrence_fork(original, 'occurrence:occ-A', 'fork-shot')
+    elif operation == 'occurrence.place-shared':
+        from astrid.sdk.timeline.native_occurrence_shared import capture_occurrence_place_shared
+        command = capture_occurrence_place_shared(original, 'occurrence:occ-A', 'shared-occ', on=8)
     elif operation == 'clip.move':
         command = capture_move(original, ref, 2)
     elif operation == 'clip.trim':
@@ -1070,6 +1083,13 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     check_ms(saved)
     if operation == 'occurrence.create':
         assert any(row['occurrence_id'] == 'fixture-born-occ' for row in saved['placements'])
+    elif operation == 'occurrence.delete':
+        assert all(row['occurrence_id'] != 'occ-B' for row in saved['placements'])
+    elif operation in ('occurrence.duplicate', 'occurrence.place-shared'):
+        expected_id = 'copy-occ' if operation == 'occurrence.duplicate' else 'shared-occ'
+        assert any(row['occurrence_id'] == expected_id for row in saved['placements'])
+    elif operation == 'occurrence.fork':
+        assert any(row['shot_id'] == 'fork-shot' for row in saved['placements'])
     parent = saved['parent']
     path = tmp_path / 'provider.json'
     path.write_text(json.dumps({'config': parent['config'], 'registry': parent['registry'],
