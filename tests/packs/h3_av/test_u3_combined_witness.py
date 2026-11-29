@@ -102,3 +102,36 @@ def test_public_plan_combines_region_audio_and_references_in_one_sampler(tmp_pat
     assert inside == bytes([255]) * 12 + bytes(12)
     assert outside == bytes(24)
     assert audio_values[:24] == bytes(6) + bytes([255]) * 12 + bytes(6)
+
+
+def test_two_nonoverlapping_regions_share_one_sampler(tmp_path):
+    from astrid.packs.h3_av.shared.planner import plan_request
+    from tests.packs.h3_av.test_moving_masks import _fixtures
+    from vibecomfy.cli_loader import load_workflow_any
+
+    source, _ = _fixtures(tmp_path)
+    request = normalize_request({"version": 2, "prompt": "Edit both regions", "duration": 1,
+        "media": [{"asset": "source", "role": "timeline", "modality": "video", "at": {"frame": 0},
+                   "range": [0, 1], "edit": [
+                       {"stream": "video", "during": [0, 1], "mask": {"rectangle": [0, 0, 256, 256]}},
+                       {"stream": "video", "during": [0, 1], "mask": {"rectangle": [768, 320, 256, 256]}}]}]})
+    plan = plan_request(request, asset_map={"source": str(source)}, out_dir=tmp_path / "plan")
+    assert plan["pass_count"] == 1
+    assert plan["compilation"]["status"] == "compiled"
+    manifest = json.loads(Path(plan["compilation"]["manifest_path"]).read_text())
+    inputs = plan["compilation"]["workflow_inputs"]
+    graph = load_workflow_any(manifest["workflow"]["workflow.py"]["path"]).compile("api", run_inputs=inputs)
+    assert sum(row["class_type"] == "SamplerCustomAdvanced" for row in graph.values()) == 1
+    masked = next(row for row in graph.values() if row["class_type"] == "H3V2VGranularFractionalDenoise")
+    mask = graph[masked["inputs"]["source_mask"][0]]
+    assert mask["class_type"] == "LoadImageMask"
+    assert mask["inputs"]["image"] == inputs["mask_0"]
+    asset = next(row for row in manifest["managed_assets"]["manifest"]["assets"] if row["binding"] == "mask_0")
+    with zipfile.ZipFile(manifest["managed_assets"]["path"]) as archive:
+        path = tmp_path / "mask.png"
+        path.write_bytes(archive.read(asset["member"]))
+    with Image.open(path) as raster:
+        raster = raster.convert("L")
+        assert raster.getpixel((100, 100)) == 255
+        assert raster.getpixel((850, 400)) == 255
+        assert raster.getpixel((500, 300)) == 0
