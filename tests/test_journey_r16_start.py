@@ -43,6 +43,8 @@ def test_candidate_requires_newer_release_and_exact_manifest():
             admit_candidate(bad, candidate, raw)
     with pytest.raises(ValueError):
         admit_candidate(manifest, candidate, raw + b' ')
+    with pytest.raises(ValueError, match='differs from hashed bytes'):
+        admit_candidate({**manifest, 'other': 'different'}, candidate, raw)
     with pytest.raises(ValueError):
         admit_candidate(manifest, {**candidate, 'app': 'bad'}, raw)
 
