@@ -994,7 +994,7 @@ def test_native_params_saved_child_loader(tmp_path):
     assert clip['params'] == expected
 
 
-@pytest.mark.parametrize('operation', ['doc.patch', 'timeline.assembled-target', 'timeline.duplicate', 'shot.set', 'text-binding.set', 'timeline.inverse', 'timeline.restore', 'occurrence.create', 'occurrence.delete', 'occurrence.duplicate',
+@pytest.mark.parametrize('operation', ['doc.patch', 'timeline.init', 'timeline.assembled-target', 'timeline.duplicate', 'shot.set', 'text-binding.set', 'timeline.inverse', 'timeline.restore', 'occurrence.create', 'occurrence.delete', 'occurrence.duplicate',
                                        'occurrence.fork', 'occurrence.place-shared', 'clip.anchor', 'occurrence.add-media', 'occurrence.swap-media', 'shot.pool', 'placement.create', 'placement.unplace', 'placement.move', 'clip.move', 'clip.trim', 'clip.split', 'clip.set', 'clip.set-params',
                                        'clip.add', 'clip.add-media', 'clip.swap-media', 'clip.duplicate-media', 'clip.delete', 'track.create', 'track.set'])
 def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
@@ -1031,7 +1031,40 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     inverse_records = ()
     closures = None
     resolver = None
-    if operation == 'timeline.duplicate':
+    if operation == 'timeline.init':
+        from astrid.sdk.timeline._command_state import ABSENT
+        from astrid.sdk.timeline.commit import bundle_from_document
+        from astrid.sdk.timeline.native_initialize import capture_initialize
+        from tests.editing_conformance.test_doc_patch_v2 import change, patch
+        from tests.editing_conformance.test_pristine_initialize import GOLDEN, empty_document
+        source_bundle = original
+        bootstrap = empty_document()
+        bootstrap.update(project_id='p', timeline_id='fixture-init')
+        original = bundle_from_document(bootstrap)
+        init = capture_initialize(original, name='Fixture init', slug='fixture-init',
+                                  output=GOLDEN['app_parent']['config']['output'])
+        initial_plan = execute(original, [init])
+        assert initial_plan.commands[0]['op'] == 'timeline.init'
+        original = initial_plan.bundle
+        for track in ({'id': 'picture', 'kind': 'visual'}, {'id': 'sound', 'kind': 'audio'}):
+            original = execute(original, [capture_track_create(original, 'parent', track)]).bundle
+        for identity, kind, filename, mime, track, at in (
+                ('image', 'image', 'image.png', 'image/png', 'picture', 0),
+                ('video', 'video', 'video.mkv', 'video/x-matroska', 'picture', 1),
+                ('audio', 'audio', 'audio.wav', 'audio/wav', 'sound', 0)):
+            media_id = source_bundle['parent']['registry']['assets'][identity]['media_id']
+            pin = {'asset': identity, 'generation_id': 'fixture-' + identity, 'variant_id': 'fixture-' + identity,
+                   'object_id': media_id, 'catalog_digest': 'sha256:' + {'image': 'a', 'video': 'b', 'audio': 'c'}[identity] * 64}
+            item = {'selection': pin, 'media_type': mime, 'size': (tmp_path / filename).stat().st_size}
+            if kind != 'image':
+                item['duration_seconds'] = 1
+            media_row = {'id': identity, 'clipType': kind, 'track': track, 'asset': identity, 'at': at, 'hold': 1}
+            if kind != 'image':
+                media_row.update({'from': 0, 'to': 1})
+            call = capture_clip_add_media(original, media_row, pin, verified_media=[item])
+            original = execute(original, [call], verified_media=[item]).bundle
+        command = patch(change(['config', 'bundle'], ABSENT, source_bundle['parent']['config']['bundle']))
+    elif operation == 'timeline.duplicate':
         from astrid.sdk.timeline.commit import bundle_from_document, document_from_bundle
         from tests.editing_conformance.test_pristine_initialize import empty_document
         source_doc = document_from_bundle(original)
