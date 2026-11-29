@@ -84,3 +84,36 @@ def test_reupdate_rejects_unproven_state(field):
     if field == 'hash': final['manifest_sha256'] = 'a' * 64
     if field == 'health': final['health']['status'] = 'failed'
     assert hosted_reupdate_errors(**data)
+
+
+def projection_evidence():
+    from scripts.journey_r16_projection import expected_move
+    initial = {'clips': [{'id': 'video', 'at': 1}],
+               'rows': [{'id': 'v', 'actions': [{'id': 'video', 'start': 1, 'end': 2}]}]}
+    edit1 = expected_move(initial, clip_id='video', old_start=1, new_start=2)
+    edit2 = expected_move(edit1, clip_id='video', old_start=2, new_start=3)
+    candidate = {'app': 'a' * 40, 'agent': 'b' * 40}
+    def snap(name, agent, app, projection):
+        return {'format_version': 1, 'snapshot': name, 'agent_sha': agent, 'app_sha': app, 'projection': projection}
+    return {'before': snap('before-update', R15['agent'], R15['app'], initial),
+            'saved': snap('after-rollback', candidate['agent'], candidate['app'], edit1),
+            'rollback': snap('after-rollback', R15['agent'], R15['app'], copy.deepcopy(edit1)),
+            'reupdate': snap('after-re-update', candidate['agent'], candidate['app'], edit2),
+            'candidate': candidate}
+
+
+def test_projection_chain_checks_the_two_documented_moves():
+    from scripts.journey_r16_receipts import projection_chain_errors
+    assert projection_chain_errors(**projection_evidence()) == []
+
+
+@pytest.mark.parametrize('field', ['identity', 'candidate-edit', 'rollback-edit', 'reupdate-edit', 'missing'])
+def test_projection_chain_rejects_unexplained_changes(field):
+    from scripts.journey_r16_receipts import projection_chain_errors
+    data = projection_evidence()
+    if field == 'identity': data['rollback']['app_sha'] = 'f' * 40
+    if field == 'candidate-edit': data['saved']['projection']['clips'][0]['at'] = 5
+    if field == 'rollback-edit': data['rollback']['projection']['clips'][0]['at'] = 5
+    if field == 'reupdate-edit': data['reupdate']['projection']['rows'][0]['actions'][0]['end'] = 8
+    if field == 'missing': data['saved'] = {}
+    assert projection_chain_errors(**data)

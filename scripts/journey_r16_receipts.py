@@ -107,3 +107,44 @@ def hosted_reupdate_errors(record: dict, candidate: dict, final: dict, first_ope
             or not isinstance(identity, dict) or identity.get('release') != candidate['release']):
         errors.append('final installed candidate tuple, manifest or healthy Runtime does not match')
     return errors
+
+
+def projection_chain_errors(before: dict, saved: dict, rollback: dict, reupdate: dict, *, candidate: dict) -> list[str]:
+    """Check the saved candidate view, old Runtime reopen and the two explicit moves.
+
+    Call only with snapshots individually validated against their captured seeds
+    by journey_r16_projection.load_snapshot; this check cannot prove provenance.
+    """
+    if __package__:
+        from .journey_r16_projection import differences, expected_move
+    else:
+        from journey_r16_projection import differences, expected_move
+    if not all(isinstance(value, dict) for value in (before, saved, rollback, reupdate, candidate)):
+        return ['four projection snapshots and candidate are required']
+    errors = []
+    for name, snap, agent, app in (
+            ('before-update', before, R15['agent'], R15['app']),
+            ('after-rollback', saved, candidate.get('agent'), candidate.get('app')),
+            ('after-rollback', rollback, R15['agent'], R15['app']),
+            ('after-re-update', reupdate, candidate.get('agent'), candidate.get('app'))):
+        if (type(snap.get('format_version')) is not int or snap['format_version'] != 1
+                or snap.get('snapshot') != name or snap.get('agent_sha') != agent or snap.get('app_sha') != app
+                or not isinstance(agent, str) or re.fullmatch(r'[0-9a-f]{40}', agent) is None
+                or not isinstance(app, str) or re.fullmatch(r'[0-9a-f]{40}', app) is None
+                or not isinstance(snap.get('projection'), dict) or not snap['projection']):
+            errors.append(f'{name} projection has invalid source identity or content')
+    if errors:
+        return errors
+    try:
+        initial = before['projection']
+        after_candidate_edit = expected_move(initial, clip_id='video', old_start=1, new_start=2)
+        after_old_edit = expected_move(after_candidate_edit, clip_id='video', old_start=2, new_start=3)
+        for name, expected, actual in (
+                ('candidate save', after_candidate_edit, saved['projection']),
+                ('rollback reopen', saved['projection'], rollback['projection']),
+                ('re-update', after_old_edit, reupdate['projection'])):
+            changes = differences(expected, actual)
+            errors.extend(f'{name}: unexpected change {path}' for path in changes)
+    except (TypeError, ValueError, KeyError) as exc:
+        errors.append(f'projection edit expectation invalid: {exc}')
+    return errors
