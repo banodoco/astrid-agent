@@ -15,7 +15,7 @@ from tests.editing_conformance.fixture_loader import load_fixture
 ROOT = Path(__file__).resolve().parents[2] / 'fixtures' / 'timeline_editing'
 
 
-def build(directory: Path, *, no_child_intent: bool = False, placement_ready: bool = False) -> Checkout:
+def build(directory: Path, *, no_child_intent: bool = False, placement_ready: bool = False, no_video_file: bool = False) -> Checkout:
     directory.mkdir(parents=True, exist_ok=True)
     # A single deterministic frame, a silent PCM stream, and a lossless video.
     commands = [
@@ -43,6 +43,8 @@ def build(directory: Path, *, no_child_intent: bool = False, placement_ready: bo
     ]
     registry = {'assets': {key: {'file': filename, 'type': kind, 'media_id': 'sha256:' + media[filename]['sha256'], 'duration': 1}
                            for key, filename, kind in [('image', 'image.png', 'image'), ('video', 'video.mkv', 'video'), ('audio', 'audio.wav', 'audio')]}}
+    if no_video_file:
+        registry['assets']['video'].pop('file')
     raw['parent']['tracks'] = tracks
     raw['parent']['clips'] = clips
     raw['parent']['registry'] = registry

@@ -987,7 +987,7 @@ def test_native_params_saved_child_loader(tmp_path):
 
 @pytest.mark.parametrize('operation', ['doc.patch', 'occurrence.create', 'occurrence.delete', 'occurrence.duplicate',
                                        'occurrence.fork', 'occurrence.place-shared', 'occurrence.add-media', 'occurrence.swap-media', 'shot.pool', 'placement.create', 'placement.unplace', 'placement.move', 'clip.move', 'clip.trim', 'clip.split', 'clip.set', 'clip.set-params',
-                                       'clip.add', 'clip.add-media', 'clip.delete', 'track.create', 'track.set'])
+                                       'clip.add', 'clip.add-media', 'clip.swap-media', 'clip.duplicate-media', 'clip.delete', 'track.create', 'track.set'])
 def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     import copy
     from astrid.sdk.timeline._clip_commands import capture_clip_add
@@ -1002,7 +1002,8 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
 
     placement_case = operation in ('placement.create', 'placement.unplace', 'occurrence.add-media', 'occurrence.swap-media', 'shot.pool')
     checkout = build(tmp_path, no_child_intent=operation == 'clip.delete' or placement_case,
-                     placement_ready=placement_case)
+                     placement_ready=placement_case,
+                     no_video_file=operation in ('clip.swap-media', 'clip.duplicate-media'))
     checkout.save(quiet=True)
     source = words.default_source_order()[0]
     media = checkout.bundle['parent']['registry']['assets']['audio']['media_id']
@@ -1094,6 +1095,21 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         media_row = {'id': 'extra-video', 'clipType': 'video', 'track': 'picture',
                      'asset': pin['asset'], 'at': 3, 'from': 0, 'to': 1, 'hold': 1}
         command = capture_clip_add_media(original, media_row, pin, verified_media=verified)
+    elif operation in ('clip.swap-media', 'clip.duplicate-media'):
+        from astrid.sdk.timeline.native_occurrence_media_commands import capture_parent_swap_media
+        from astrid.sdk.timeline.native_parent_media_commands import capture_clip_duplicate_media
+        video_id = original['parent']['registry']['assets']['video']['media_id']
+        old_pin = {'asset': 'video', 'generation_id': 'fixture-old', 'variant_id': 'fixture-old',
+                   'object_id': video_id, 'catalog_digest': 'sha256:' + 'a' * 64}
+        new_pin = {'asset': 'replacement-video', 'generation_id': 'fixture-new', 'variant_id': 'fixture-new',
+                   'object_id': video_id, 'catalog_digest': 'sha256:' + 'b' * 64}
+        verified = [{'selection': pin, 'media_type': 'video/x-matroska',
+                     'size': (tmp_path / 'video.mkv').stat().st_size, 'duration_seconds': 1}
+                    for pin in (old_pin, new_pin)]
+        if operation == 'clip.swap-media':
+            command = capture_parent_swap_media(original, ref, old_pin, new_pin, verified_media=verified)
+        else:
+            command = capture_clip_duplicate_media(original, ref, 'video-copy', old_pin, new_pin, verified_media=verified)
     elif operation == 'clip.delete':
         original = execute(original, [capture_clip_add(original, 'parent', row)]).bundle
         command = capture_clip_delete(original, 'parent/clip:extra-image')
@@ -1157,6 +1173,10 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     assert loaded['transcriptReferences']['associations']
     if operation == 'doc.patch':
         assert loaded['config']['qualifier'] == {'value': 1}
+    if operation == 'clip.swap-media':
+        assert next(c for c in loaded['config']['clips'] if c['id'] == 'video')['asset'] == 'replacement-video'
+    if operation == 'clip.duplicate-media':
+        assert any(c['id'] == 'video-copy' and c['asset'] == 'replacement-video' for c in loaded['config']['clips'])
     fields = ('id', 'track', 'asset', 'at', 'from', 'to', 'hold', 'volume', 'opacity', 'params')
     assert [{k: c[k] for k in fields if k in c} for c in loaded['config']['clips']] == [
         {k: c[k] for k in fields if k in c} for c in authored['clips']]
