@@ -717,3 +717,16 @@ def test_cli_pending_drop_changes_outbox_not_bundle(tmp_path, monkeypatch):
     assert saved['pending_changes'][identity]['state'] == 'dropped'
     assert saved['pending_changes'][identity]['parts'] == record['parts']
     assert 'bundle' not in saved
+
+
+def test_restructure_pure_transform_only(tmp_path):
+    from astrid.sdk.timeline_restructure import assert_equivalent, split
+    from tests.sdk.test_timeline_restructure import flat_film
+
+    original = flat_film()
+    transformed = split(original)
+    assert_equivalent(original, transformed)
+    assert len(transformed['placements']) == 3
+    path = tmp_path / 'pure-transform.json'
+    path.write_text(json.dumps(transformed, sort_keys=True))
+    assert json.loads(path.read_text()) == transformed
