@@ -607,7 +607,7 @@ jobs:
         if: matrix.leg == 'release15-then-update-now'
         shell: bash
         run: |
-          echo 'Release 15 journey cannot run: live installer, hosted request, Runtime and projection adapters, R15 baseline restoration, and verified health-fault injection are missing' >&2
+          echo 'Release 15 journey cannot run: live installer, hosted request, Runtime and projection adapters, R15 baseline restoration, verified health-fault injection and cleanup, and stage-by-stage evidence gates are missing' >&2
           exit 1
       - name: Check out the pinned Release 9 App for the Release 9 and R0 handoff legs
         if: matrix.leg == 'release9-then-install' || matrix.leg == 'r0-handoff-then-update'

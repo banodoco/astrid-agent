@@ -1400,7 +1400,7 @@ def test_journey_workflow_selects_five_direct_rows_and_keeps_full_gate(tmp_path)
                         shell="sh", os="linux", leg="release15-then-update-now")]
     guard = workflow.split("      - name: Refuse incomplete Release 15 journey\n", 1)[1].split("      - name:", 1)[0]
     assert "matrix.leg == 'release15-then-update-now'" in guard and "exit 1" in guard
-    assert "live installer, hosted request, Runtime and projection adapters, R15 baseline restoration, and verified health-fault injection are missing" in guard
+    assert "live installer, hosted request, Runtime and projection adapters, R15 baseline restoration, verified health-fault injection and cleanup, and stage-by-stage evidence gates are missing" in guard
     expected_direct = {
         ("direct-linux", "direct", "ubuntu-24.04", "r0-handoff-then-update"),
         ("direct-macos", "direct", "macos-15", "r0-handoff-then-update"),
