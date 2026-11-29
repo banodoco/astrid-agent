@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, cast
 
 from astrid.core.env_vars import ASTRID_REMOTION_PROJECT_DIR
+from astrid.core.rendering.routing import remotion_routing_reasons
 from astrid.pack_api import load_default_registry
 from astrid.core.execution.executor.runner import ExecutorRunRequest, run_executor
 from astrid.pack_api import require_runtime_materialized_file
@@ -316,22 +317,6 @@ def _pack_revision_warnings(output: Path) -> list[str]:
     if not rows and cast(Mapping[str, Any], fragment).get("editor_revision_status") == "editor revision not supplied":
         warnings.append("editor revision not supplied")
     return warnings
-
-
-def remotion_routing_reasons(config: Mapping[str, Any]) -> list[str]:
-    """Why ``config`` cannot be rendered by ``rendering.ffmpeg``; empty means FFmpeg.
-
-    The single routing rule: FFmpeg exactly when the FFmpeg backend's own
-    structural check accepts the timeline, Remotion otherwise.  Only the
-    structural check is consulted here.  The probe-dependent half of
-    ``support()`` (missing assets, stream layout, PNG overlays) is a property
-    of the media rather than of the timeline's shape; a failure there is
-    reported by the backend with its own reasons instead of silently
-    re-routing a film to a far slower engine.
-    """
-    from astrid.packs.rendering.rendering.renderers.ffmpeg.support import structural_reasons
-
-    return structural_reasons(config, allow_audio_reactive=False)
 
 
 class RenderExportTaskAdapter:

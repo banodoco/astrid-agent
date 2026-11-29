@@ -30,6 +30,7 @@ import importlib.util
 import inspect
 import io
 import json
+import os
 import logging
 import mimetypes as mimetypes
 import queue
@@ -1869,6 +1870,31 @@ def _renderer_selection(record: "CapabilityRecord", task_data: Mapping[str, Any]
             )
         )
     return {"selector": selector, "chosen_by": chosen_by, "remotion_ok": remotion_ok, "remotion_reason": reason}
+
+
+def _route_omitted_selector(selection: dict[str, Any], timeline: Any) -> None:
+    """Refine a host-chosen selection with the timeline content, in place.
+
+    Admission only knows whether this host can run Remotion; the config arrives
+    with the materialized inputs. FFmpeg when its structural check accepts the
+    timeline, Remotion (when runnable) otherwise. An unreadable timeline keeps
+    the availability default.
+    """
+    if selection.get("chosen_by") != "host" or not isinstance(timeline, (str, os.PathLike)):
+        return
+    try:
+        config = json.loads(Path(timeline).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(config, Mapping):
+        return
+    from astrid.core.rendering.routing import choose_renderer
+
+    selector, reason = choose_renderer(config, remotion_ok=bool(selection.get("remotion_ok")))
+    selection["selector"] = selector
+    selection["chosen_by"] = "content" if reason else "host"
+    if reason:
+        selection["selector_reason"] = reason
 
 
 def _gated_remotion_faults(records: Any) -> dict[str, str]:
@@ -13208,6 +13234,9 @@ class GenericPackHost:
                     process_census=lambda: bool(self._active_processes),
                 )
             if renderer_selection is not None and not inputs.get("selector"):
+                # The timeline exists only now (admission carries a snapshot ref),
+                # so an omitted selector is decided by content here, before the child.
+                _route_omitted_selector(renderer_selection, inputs.get("timeline"))
                 # The child never relies on its own default renderer.
                 inputs["selector"] = renderer_selection["selector"]
             _iteration_video_discovery(
