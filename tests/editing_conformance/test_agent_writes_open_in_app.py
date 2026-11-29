@@ -407,3 +407,19 @@ def test_native_media_admission_dependency_only(tmp_path):
     path = tmp_path / 'pure-guard-record.json'
     path.write_text(json.dumps(plan.records, sort_keys=True))
     assert json.loads(path.read_text()) == plan.records
+
+
+def test_native_restore_pure_record(tmp_path):
+    from astrid.sdk.timeline.commands import execute
+    from tests.editing_conformance.test_doc_patch_v2 import bundle
+
+    original = bundle()
+    pin = original['base_parent']
+    command = {'schema_version': 1, 'op': 'timeline.restore', 'version': '1', 'select': None,
+               'args': {key: pin[key] for key in ('revision_id', 'content_digest')}}
+    plan = execute(original, [command], closures={pin['revision_id']: original})
+    assert plan.records[0]['command']['op'] == 'timeline.restore'
+    assert plan.records[0]['writes']
+    path = tmp_path / 'restore-record.json'
+    path.write_text(json.dumps(plan.records, sort_keys=True))
+    assert json.loads(path.read_text()) == plan.records
