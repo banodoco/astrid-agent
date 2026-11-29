@@ -26,6 +26,15 @@ def test_download_peak_bytes():
     assert asset_gaps.download_peak_bytes([second, first]) == 350
 
 
+def test_download_peak_bytes_credits_earlier_retained_parts():
+    first = {"folder": "a", "file": "one", "bytes": 100}
+    second = {"folder": "b", "file": "two", "bytes": 100}
+    first_key, second_key = ("a", "one"), ("b", "two")
+    assert asset_gaps.download_peak_bytes([first, second], {first_key: 99}) == 201
+    assert asset_gaps.download_peak_bytes([first, second], {first_key: 99, second_key: 50}) == 151
+    assert asset_gaps.download_peak_bytes([first, second], {first_key: 100, second_key: 100}) == 100
+
+
 @pytest.fixture
 def machine(tmp_path, monkeypatch):
     gaps, sources = [], {}
@@ -83,6 +92,30 @@ def test_partial_reduces_peak_without_changing_digest(machine, monkeypatch):
     assert plan["peak_bytes"] == 325
     assert plan["space_ok"] is True
     assert plan["plan_sha256"] == original["plan_sha256"]
+    assert snapshot(machine.root) == before
+
+
+def test_earlier_partial_reduces_later_peak_without_changing_consent(machine, monkeypatch):
+    original = machine.plan()
+    (machine.root / "a" / ".one.astrid-resume").write_bytes(b"x" * 99)
+    before = snapshot(machine.root)
+    monkeypatch.setattr(asset_gaps, "_hard_links_supported",
+                        lambda *a: pytest.fail("preview/refusal probed"))
+    monkeypatch.setattr(asset_gaps, "_fetch_into_folder",
+                        lambda *a, **k: pytest.fail("refusal fetched"))
+    machine.disk.free = 301 + asset_gaps.DOWNLOAD_MARGIN_BYTES
+    plan = machine.plan()
+    assert plan["partial_bytes"] == [{"file": "one", "bytes": 99}]
+    assert plan["peak_bytes"] == 301
+    assert plan["total_bytes"] == original["total_bytes"]
+    assert plan["space_ok"] is True
+    assert plan["plan_sha256"] == original["plan_sha256"]
+    machine.disk.free -= 1
+    assert machine.plan()["space_ok"] is False
+    with pytest.raises(asset_gaps.AttachedDownloadRefused) as caught:
+        machine.apply(original["plan_sha256"])
+    assert caught.value.code == "insufficient_space"
+    assert str(caught.value).endswith("Nothing was written.")
     assert snapshot(machine.root) == before
 
 
