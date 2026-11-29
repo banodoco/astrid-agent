@@ -27,3 +27,17 @@ there is a race with the Runtime service launch. Neither a targeted override nor
 such a barrier is implemented or validated here. A hosted experiment must also
 prove the exact failure was health verification and that rollback belongs to
 the same operation, rather than treating an arbitrary worker failure as proof.
+
+Another candidate design is a short-lived, uniquely named nftables rule on the
+isolated runner that rejects loopback health traffic **only from the exact
+transient worker cgroup**, leaving the Runtime service and harness outside that
+cgroup so the candidate can start and the save can complete. Install the rule
+before activation and remove it as soon as rollback begins, before the worker
+verifies the restored Runtime; otherwise it would also break rollback health.
+The harness would need a bounded watcher, independent cleanup on every exit,
+proof of the cgroup and effective rule, evidence that the fault specifically
+caused candidate verification to time out, and proof that the restored Runtime
+and manager have no residual rule. A race between rule removal and rollback
+verification must be eliminated, not assumed away. This is another design, not
+an implemented or proven injection; nftables cgroup matching, subprocess
+inheritance and hosted-runner support remain to be tested.
