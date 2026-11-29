@@ -91,6 +91,22 @@ def test_continuation_prefix_edit_is_refused_with_two_job_fix():
     assert normalize_request(request)
 
 
+@pytest.mark.parametrize("control,value", [("strength", 0.5), ("seed", 17)])
+def test_continuation_prefix_edit_with_control_refuses_before_build(control, value):
+    request = _request()
+    request.update(duration=5, continuation=True)
+    request["media"] = [{"asset": "clip.mp4", "role": "timeline", "modality": "video",
+                         "at": {"frame": 0}, "range": [2, 6],
+                         "edit": [{"stream": "video", "during": [0, 4],
+                                   "mask": {"full_frame": True}, control: value}]}]
+    conflict = LIMITS["place"]["conflicts"][0]
+    with pytest.raises(H3RequestError) as exc:
+        normalize_request(request)
+    assert "continuation=true" in str(exc.value)
+    assert "media[0].edit[0]" in str(exc.value)
+    assert conflict["fix"] in str(exc.value)
+
+
 def test_prefix_check_uses_half_open_intervals_and_requires_continuation():
     from astrid.packs.h3_av.shared.request_v2 import continuation_prefix_conflict
 
