@@ -522,15 +522,16 @@ def _empty_discovery(scan):
     Its optional Pinokio phase can also run out of budget. Recheck those
     boundaries without changing its public servers/errors/Pinokio semantics.
     """
-    from .desktop_install import DESKTOP_CANDIDATE_PORTS
     from astrid.packs.vibecomfy import local
+
+    from .desktop_install import DESKTOP_CANDIDATE_PORTS
 
     default = "http://127.0.0.1:8188"
     for port in DESKTOP_CANDIDATE_PORTS:
         url = f"http://127.0.0.1:{port}"
         try:
             stats = _comfy_get_json(url, "/system_stats")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - only positive refusal permits absence
             if _connection_refused(exc):
                 continue
             reason = _failure_kind(exc)
@@ -550,7 +551,7 @@ def _empty_discovery(scan):
     # Pinokio being unavailable is not itself evidence of a refused connection.
     try:
         local._get_json(local._PINOKIO_INFO_URL, timeout=local._PINOKIO_REQUEST_TIMEOUT_SECONDS)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - an unknown Pinokio failure leaves discovery incomplete
         if _connection_refused(exc):
             # On Windows an absent APPDATA prevents a complete config read.
             import os
@@ -568,9 +569,10 @@ def inspect_existing_selection(selection):
     A discovered record is still unbound; only an explicit later placement
     command can change the user's selected job identity. No writer is called.
     """
+    from astrid.packs.vibecomfy import local
+
     from . import desktop_install
     from .targets import TargetRecord, TargetSelection
-    from astrid.packs.vibecomfy import local
 
     record = selection.record
     url = record.endpoint
