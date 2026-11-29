@@ -985,7 +985,7 @@ def test_native_params_saved_child_loader(tmp_path):
     assert clip['params'] == expected
 
 
-@pytest.mark.parametrize('operation', ['doc.patch', 'timeline.inverse', 'occurrence.create', 'occurrence.delete', 'occurrence.duplicate',
+@pytest.mark.parametrize('operation', ['doc.patch', 'timeline.inverse', 'timeline.restore', 'occurrence.create', 'occurrence.delete', 'occurrence.duplicate',
                                        'occurrence.fork', 'occurrence.place-shared', 'occurrence.add-media', 'occurrence.swap-media', 'shot.pool', 'placement.create', 'placement.unplace', 'placement.move', 'clip.move', 'clip.trim', 'clip.split', 'clip.set', 'clip.set-params',
                                        'clip.add', 'clip.add-media', 'clip.swap-media', 'clip.duplicate-media', 'clip.delete', 'track.create', 'track.set'])
 def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
@@ -1020,7 +1020,15 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
            'at': 3, 'hold': 1, 'params': {'text': 'fixture'}}
     verified = ()
     inverse_records = ()
-    if operation == 'timeline.inverse':
+    closures = None
+    if operation == 'timeline.restore':
+        pin = original['base_parent']
+        closures = {pin['revision_id']: original}
+        moved = execute(original, [capture_move(original, ref, 2)])
+        original = moved.bundle
+        command = {'schema_version': 1, 'op': 'timeline.restore', 'version': '1',
+                   'select': None, 'args': {key: pin[key] for key in ('revision_id', 'content_digest')}}
+    elif operation == 'timeline.inverse':
         moved = execute(original, [capture_move(original, ref, 2)])
         original, inverse_records = moved.bundle, moved.records
         command = {'schema_version': 1, 'op': 'timeline.inverse', 'version': '1',
@@ -1123,7 +1131,7 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         command = capture_track_create(original, 'parent', {'id': 'extra', 'kind': 'visual'})
     else:
         command = capture_track_set(original, 'parent/track:picture', values={'label': 'Qualified'})
-    plan = execute(original, [command], verified_media=verified, inverse_records=inverse_records)
+    plan = execute(original, [command], verified_media=verified, inverse_records=inverse_records, closures=closures)
     (tmp_path / 'native-command-output.json').write_text(json.dumps(plan.bundle, sort_keys=True))
     authored = copy.deepcopy(plan.bundle['parent']['config'])
     edited = Checkout(plan.bundle, path=tmp_path / 'native-draft.json')
@@ -1192,6 +1200,8 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     if operation == 'doc.patch':
         assert loaded['config']['qualifier'] == {'value': 1}
     if operation == 'timeline.inverse':
+        assert next(c for c in loaded['config']['clips'] if c['id'] == 'video')['at'] == 1
+    if operation == 'timeline.restore':
         assert next(c for c in loaded['config']['clips'] if c['id'] == 'video')['at'] == 1
     if operation == 'clip.swap-media':
         assert next(c for c in loaded['config']['clips'] if c['id'] == 'video')['asset'] == 'replacement-video'
