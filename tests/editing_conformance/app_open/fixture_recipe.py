@@ -50,6 +50,8 @@ def build(directory: Path, *, no_child_intent: bool = False, placement_ready: bo
     raw['parent']['registry'] = registry
     raw['parent']['config'].update({'tracks': tracks, 'clips': clips, 'output': {'fps': 30, 'resolution': '16x16', 'file': 'out.mp4'},
                                     'bundle': {'schema_version': 1, 'itemsBySchemaRef': {}}})
+    for shot in raw['shots'].values():
+        shot['internal_timeline']['bundle'] = {'schema_version': 1, 'itemsBySchemaRef': {}}
     if placement_ready:
         for placement in raw['placements']:
             placement.setdefault('placement', {})['track'] = 'picture'

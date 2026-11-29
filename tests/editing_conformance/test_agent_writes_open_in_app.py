@@ -1144,6 +1144,18 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     elif operation == 'occurrence.fork':
         assert any(row['shot_id'] == 'fork-shot' for row in saved['placements'])
     parent = saved['parent']
+    if operation in ('occurrence.delete', 'occurrence.duplicate', 'occurrence.fork', 'occurrence.place-shared'):
+        for shot_id, shot in saved['shots'].items():
+            child = shot['internal_timeline']
+            child_path = tmp_path / f'child-{shot_id}.json'
+            child_path.write_text(json.dumps({'config': child, 'registry': child['registry'], 'bundle': child['bundle']}))
+            child_result = open_bundle(child_path)
+            assert child_result.returncode == 0, f'{shot_id}: {child_result.stderr}'
+            assert len(json.loads(child_result.stdout)['config']['clips']) == len(child['clips'])
+            loaded_child = json.loads(child_result.stdout)
+            assert [c['id'] for c in loaded_child['config']['clips']] == [c['id'] for c in child['clips']]
+            for track in child['tracks']:
+                assert loaded_child['clipOrder'][track['id']] == [c['id'] for c in child['clips'] if c['track'] == track['id']]
     if placement_case:
         from astrid.sdk.timeline._command_state import State
         shot_id = State(saved).occurrence('occurrence:occ-A')['shot_id']
