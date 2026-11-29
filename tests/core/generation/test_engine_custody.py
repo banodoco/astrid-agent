@@ -1017,7 +1017,12 @@ def cpu_h3_install(session, monkeypatch, request):
         # validates those pins before resolving the local, hash-checked bytes.
         for model in model_lock["models"]:
             pinned = pinned_models[model["destination"]]
-            model.update(repository=pinned.repository, revision=pinned.revision, path=pinned.path, url=pinned.url)
+            model.update(repository=pinned.repository, revision=pinned.revision, path=pinned.path, url=pinned.url,
+                         bytes=pinned.bytes, sha256=pinned.sha256)
+        results_by_name = {row["name"]: row for row in model_lock["models"]}
+        model_results = [replace(result, bytes=results_by_name[result.model]["bytes"],
+                                 sha256=results_by_name[result.model]["sha256"])
+                         for result in model_results]
     model_bytes = _json(model_lock).encode()
     (fixture / "models.json").write_bytes(model_bytes)
     source = root / "runtime/vibecomfy"
