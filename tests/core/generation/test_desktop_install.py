@@ -606,3 +606,114 @@ def test_default_probe_uses_loopback_and_one_second_timeout(monkeypatch):
         for port in (8000, 8188)
         for path in ("/system_stats", "/internal/folder_paths")
     ]
+
+
+# R1.2: run the real classifier with only the HTTP observation seam replaced.
+INCONCLUSIVE_PROBE_CASES = ("timeout", "wrapped_timeout", "chained_timeout", "unknown", "wrapped_unknown")
+
+
+def inconclusive_probe_error(case):
+    if case == "timeout":
+        return TimeoutError("private timeout detail")
+    if case == "wrapped_timeout":
+        return URLError(TimeoutError("private timeout detail"))
+    if case == "chained_timeout":
+        exc = RuntimeError("private wrapper detail")
+        exc.__cause__ = TimeoutError("private timeout detail")
+        return exc
+    if case == "unknown":
+        return OSError("private transport detail")
+    if case == "wrapped_unknown":
+        return URLError(OSError("private transport detail"))
+    raise AssertionError(case)
+
+
+@pytest.mark.parametrize("case", INCONCLUSIVE_PROBE_CASES)
+@pytest.mark.parametrize("port", [8000, 8188])
+def test_inconclusive_probe_is_not_closed_even_on_alternate_port(case, port):
+    fixture = load("closed")
+    underlying = get_json_for(fixture)
+
+    def get_json(candidate, path):
+        assert path == "/system_stats"
+        if candidate == port:
+            raise inconclusive_probe_error(case)
+        return underlying(candidate, path)
+
+    responders = desktop.probe_ports([8000, 8188], get_json=get_json)
+    assert responders[port]["kind"] == "inconclusive"
+    assert responders[8188 if port == 8000 else 8000]["kind"] == "none"
+    result = _observe(fixture, get_json=get_json)
+    assert result["state"] == "ambiguous"
+    assert result["endpoint"] == "http://127.0.0.1:8000"
+    assert result["files"] == {"executable": True, "data_dir": True}
+    assert result["responder"] == {
+        "kind": "inconclusive", "port": port, "base_dir": None, "matches_install": None,
+    }
+    assert desktop.select_candidate([result], []) == {
+        "outcome": "none", "choices": [], "not_running": [result],
+    }
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_only_positive_refusal_keeps_closed(wrapped):
+    def get_json(port, path):
+        assert path == "/system_stats"
+        refused = ConnectionRefusedError("refused")
+        raise URLError(refused) if wrapped else refused
+
+    result = _observe(load("closed"), get_json=get_json)
+    assert result["state"] == "closed"
+    assert result["responder"] == {
+        "kind": "none", "port": None, "base_dir": None, "matches_install": None,
+    }
+
+
+@pytest.mark.parametrize("case", ["timeout", "unknown"])
+def test_alternate_comfy_without_identity_after_transport_failure_is_inconclusive(case):
+    fixture = load("running")
+    fixture["responders"]["8188"] = fixture["responders"].pop("8000")
+    underlying = get_json_for(fixture)
+
+    def get_json(port, path):
+        if port == 8188 and path == "/internal/folder_paths":
+            raise inconclusive_probe_error(case)
+        return underlying(port, path)
+
+    result = _observe(fixture, get_json=get_json)
+    assert result["state"] == "ambiguous"
+    assert result["responder"]["kind"] == "inconclusive"
+    assert result["responder"]["port"] == 8188
+    assert result["responder"]["matches_install"] is None
+
+
+def test_inconclusive_recorded_port_does_not_hide_verified_changed_port():
+    fixture = load("running")
+    fixture["responders"]["8188"] = fixture["responders"].pop("8000")
+    underlying = get_json_for(fixture)
+
+    def get_json(port, path):
+        if port == 8000:
+            raise TimeoutError("timeout")
+        return underlying(port, path)
+
+    result = _observe(fixture, get_json=get_json)
+    assert result["state"] == "running"
+    assert result["endpoint"] == "http://127.0.0.1:8188"
+    assert result["responder"]["matches_install"] is True
+
+
+@pytest.mark.parametrize("case,expected_kind", [("denied", "denied"), ("wrong_responder", "other")])
+def test_recorded_port_positive_denial_or_wrong_responder_survives_other_timeout(case, expected_kind):
+    fixture = load("running" if case == "denied" else case)
+    underlying = get_json_for(fixture, denied_ports=(8000,) if case == "denied" else ())
+
+    def get_json(port, path):
+        if port == 8188:
+            raise TimeoutError("timeout")
+        return underlying(port, path)
+
+    result = _observe(fixture, get_json=get_json)
+    assert result["state"] == case
+    assert result["responder"]["kind"] == expected_kind
+    assert result["responder"]["port"] == 8000

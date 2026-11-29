@@ -378,9 +378,9 @@ def _platform():
     return sys.platform
 
 
-def _stop_existing(ladder, rung, reason, url, *, state="failed"):
+def _stop_existing(ladder, rung, reason, url, *, state="failed", message=None):
     result = with_rung(ladder, rung, state, reason=reason,
-                       message=LADDER_TEXT[reason]["message"].format(url=url))
+                       message=message if message is not None else LADDER_TEXT[reason]["message"].format(url=url))
     for later in LADDER_RUNGS[LADDER_RUNGS.index(rung) + 1:]:
         result = with_rung(result, later, "unchecked", reason="not_reached")
     return result
@@ -427,6 +427,14 @@ def _observe_desktop_rungs(installation, url, probe):
         return _stop_existing(ladder, "reachable", "closed", url)
     if state == "denied":
         return _stop_existing(ladder, "reachable", "access_denied", url)
+    if state == "ambiguous" and responder["kind"] == "inconclusive":
+        # The registered files were verified; only the responder check is
+        # incomplete. Keep the existing unidentified-target save guard.
+        return _stop_existing(
+            ladder, "reachable", "discovery_incomplete", url, state="unchecked",
+            message="I found your ComfyUI Desktop files, but the responder check was inconclusive. "
+                    "I cannot tell whether Desktop is running.",
+        )
     if state == "ambiguous" and responder["kind"] not in ("comfyui", "other"):
         # Incomplete registry/config with no responder is not reachable.
         return _stop_existing(new_ladder("compatible"), "installed",
@@ -672,6 +680,8 @@ def ladder_next_action(ladder, *, url=None, installation=None, choices=None, bou
             requires_consent="attach_existing",
         )
     command = ["astrid", "generate", "targets", "--placement", url or "auto"]
+    if stop["reason"] == "discovery_incomplete" and stop["rung"] == "reachable":
+        return make_next_action("person", "Ask me to retry the Desktop check.", then_argv=command)
     if stop["reason"] == "closed" and installation is not None:
         command[-1] = installation["endpoint"]
     if stop["reason"] in ("stale_registration", "no_install_found", "discovery_incomplete",

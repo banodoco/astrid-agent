@@ -10,7 +10,8 @@ from astrid.core.generation.backends.comfy_target import ComfyTargetClient
 from astrid.packs.vibecomfy import local
 from astrid.sdk.generation import GenerationFacade, GenerationInputError
 from tests.core.generation.test_desktop_rungs import (
-    INSTALLATION_DENIAL_CASES, denied_installation_for, installation_for,
+    INSTALLATION_DENIAL_CASES, INCONCLUSIVE_PROBE_CASES, denied_installation_for,
+    inconclusive_installation_for, installation_for,
 )
 from tests.test_ladder_skill_wiring import MIRROR, SETUP, setup_first_image_argv
 
@@ -383,3 +384,52 @@ def test_setup_declined_attachment_keeps_execution_default(
     assert placement.resolve_placement() == before
     assert_no_writes(generation_settings_store, tmp_path)
     assert generation_settings_store.receipts == {}
+
+
+@pytest.mark.parametrize("case", INCONCLUSIVE_PROBE_CASES)
+@pytest.mark.parametrize("selector", ["auto", URL])
+def test_inconclusive_desktop_public_retry_and_unchanged_placement(
+    case, selector, scenario, monkeypatch, tmp_path, generation_settings_store, capsys,
+):
+    state, calls = scenario
+    state["installations"] = [inconclusive_installation_for(case)]
+
+    def absent(self, path, *args, **kwargs):
+        assert self.target.url == OTHER and path == "/system_stats"
+        raise ConnectionRefusedError("8188 is closed")
+
+    monkeypatch.setattr(ComfyTargetClient, "request_json", absent)
+    # Explicit inspection must also leave a previously selected default alone.
+    if selector == URL:
+        settings.set_placement(OTHER)
+    default = placement.resolve_placement()
+    assert (default.kind, default.endpoint) == (
+        ("attached", OTHER) if selector == URL else ("local", None)
+    )
+    before = copy.deepcopy((generation_settings_store.documents, generation_settings_store.receipts))
+    facade = GenerationFacade()
+    payload = facade.targets(placement=selector)
+    assert cli.main(["targets", "--placement", selector, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == payload
+    assert payload["target"]["endpoint"] == URL
+    assert payload["placement"]["source"] == ("discovery" if selector == "auto" else "request")
+    assert payload["status"] == "blocked"
+    assert payload["ladder"]["stopped_at"] == "reachable"
+    assert len(payload["issues"]) == len(payload["fixes"]) == 1
+    assert payload["issues"][0]["details"]["reason"] == "discovery_incomplete"
+    assert "inconclusive" in payload["summary"]
+    assert "closed" not in payload["summary"].lower()
+    action = payload["next_action"]
+    assert action == {
+        "who": "person", "step": "Ask me to retry the Desktop check.",
+        "argv": None, "then_argv": ["astrid", "generate", "targets", "--placement", URL],
+        "alternative": None, "choices": None,
+    }
+    assert facade.targets(placement=action["then_argv"][-1])["next_action"] == action
+    message = "explicit target" if selector == "auto" else "discovery_incomplete"
+    with pytest.raises(GenerationInputError, match=message):
+        facade.targets(placement=selector, save=True)
+    assert calls == []
+    assert placement.resolve_placement() == default
+    assert (generation_settings_store.documents, generation_settings_store.receipts) == before
+    assert_no_writes(generation_settings_store, tmp_path, before[0])

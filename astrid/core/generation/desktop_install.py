@@ -206,6 +206,33 @@ def _default_get_json(port, path):
 
 
 def probe_ports(ports, *, get_json=None):
+    def failure_kind(exc):
+        if _permission_denied(exc):
+            return "denied"
+        # A refused connection is positive evidence, unlike a timeout or an
+        # unclassified transport failure. urllib wraps the OS error in reason.
+        pending = [exc]
+        seen = set()
+        refused = False
+        timed_out = False
+        while pending:
+            current = pending.pop()
+            if not isinstance(current, BaseException) or id(current) in seen:
+                continue
+            seen.add(id(current))
+            if isinstance(getattr(current, "code", None), int):
+                return "other"
+            if isinstance(current, TimeoutError):
+                timed_out = True
+            if isinstance(current, ConnectionRefusedError):
+                refused = True
+            pending.extend((getattr(current, "reason", None), current.__cause__))
+        if timed_out:
+            return "inconclusive"
+        if isinstance(exc, ValueError):
+            return "other"
+        return "none" if refused else "inconclusive"
+
     get_json = _default_get_json if get_json is None else get_json
     responders = {}
     for port in dict.fromkeys(ports):
@@ -214,10 +241,7 @@ def probe_ports(ports, *, get_json=None):
         try:
             stats = get_json(port, "/system_stats")
         except Exception as exc:
-            if _permission_denied(exc):
-                responder["kind"] = "denied"
-            elif isinstance(getattr(exc, "code", None), int) or isinstance(exc, ValueError):
-                responder["kind"] = "other"
+            responder["kind"] = failure_kind(exc)
             continue
         if not (
             isinstance(stats, dict)
@@ -285,10 +309,22 @@ def classify(registration, *, files, responders):
         if not responder.get("base_dir"):
             return observation("ambiguous", expected, responder)
         return observation("wrong_responder", expected, responder, False)
+    if kind == "inconclusive":
+        return observation("ambiguous", expected, responder)
     for port in ordered:
         responder = responders.get(port, {})
         if responder.get("kind") == "denied":
             return observation("denied", port, responder)
+    # A different candidate port could belong to the registered Desktop.
+    # An inconclusive check there cannot establish that Desktop is closed.
+    for port in ordered:
+        responder = responders.get(port, {})
+        if responder.get("kind") == "inconclusive":
+            return observation("ambiguous", port, responder)
+        if responder.get("kind") == "comfyui" and not responder.get("base_dir"):
+            return observation("ambiguous", port, {**responder, "kind": "inconclusive"})
+    if kind != "none":
+        return observation("ambiguous")
     return observation("closed")
 
 
