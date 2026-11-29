@@ -723,7 +723,9 @@ def test_continuation_compose_rejects_missing_generated_dimensions(
 
 @pytest.mark.ffmpeg
 @pytest.mark.parametrize("frames", [5, 7])
-def test_occurrence_delivery_uses_each_trim_and_exact_stereo_clock(tmp_path: Path, frames: int) -> None:
+def test_occurrence_delivery_uses_each_trim_and_exact_stereo_clock(
+    tmp_path: Path, frames: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Both directions of 40 Hz rounding leave exact owners untouched."""
     import wave
     from array import array
@@ -842,6 +844,22 @@ def test_occurrence_delivery_uses_each_trim_and_exact_stereo_clock(tmp_path: Pat
         assert short_channels == 2 and len(short_pcm) == 23999 * 4
         with pytest.raises(ValueError, match=r"second\.range\[1\].*measured end"):
             prepare_request(contiguous_request, asset_map={"clip": str(short_source)})
+        # Exercise the decoded-PCM boundary independently of range measurement.
+        # The physical short file above is rejected before this boundary; its
+        # actual PCM must also fail if measurement had promised the final tick.
+        assert short_pcm == original[:-4]
+        real_decode = compose_module._decode_exact_pcm
+        with monkeypatch.context() as patch:
+            def short_at_preflight(path, **kwargs):
+                if Path(path) == source:
+                    return short_pcm, short_channels
+                return real_decode(path, **kwargs)
+            patch.setattr(compose_module, "_decode_exact_pcm", short_at_preflight)
+            with pytest.raises(PreparationError, match=(
+                r"source-owned audio rejected before submission: second .*"
+                r"source audio does not cover kept samples"
+            )):
+                prepare_request(contiguous_request, asset_map={"clip": str(source)})
     # An off-by-one shift in either channel is not a similarity claim.
     corrupted = tmp_path / "shifted.wav"
     shifted = bytearray(delivered)
