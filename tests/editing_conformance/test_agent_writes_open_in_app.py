@@ -986,7 +986,7 @@ def test_native_params_saved_child_loader(tmp_path):
 
 
 @pytest.mark.parametrize('operation', ['doc.patch', 'occurrence.create', 'occurrence.delete', 'occurrence.duplicate',
-                                       'occurrence.fork', 'occurrence.place-shared', 'clip.move', 'clip.trim', 'clip.split', 'clip.set', 'clip.set-params',
+                                       'occurrence.fork', 'occurrence.place-shared', 'placement.move', 'clip.move', 'clip.trim', 'clip.split', 'clip.set', 'clip.set-params',
                                        'clip.add', 'clip.add-media', 'clip.delete', 'track.create', 'track.set'])
 def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     import copy
@@ -1036,6 +1036,9 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     elif operation == 'occurrence.place-shared':
         from astrid.sdk.timeline.native_occurrence_shared import capture_occurrence_place_shared
         command = capture_occurrence_place_shared(original, 'occurrence:occ-A', 'shared-occ', on=8)
+    elif operation == 'placement.move':
+        from astrid.sdk.timeline.native_placement_commands import capture_placement
+        command = capture_placement(original, 'parent', 'video', 2, ownership='parent')
     elif operation == 'clip.move':
         command = capture_move(original, ref, 2)
     elif operation == 'clip.trim':
