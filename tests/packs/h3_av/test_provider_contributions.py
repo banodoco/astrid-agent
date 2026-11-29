@@ -94,7 +94,7 @@ def test_duplicate_and_unsupported_api_are_refused_deterministically():
 def test_duplicate_capability_is_not_shadowed():
     p = fixture()
     with pytest.raises(ValueError, match='fixture.tint.*duplicate capability'):
-        admit([p, ProviderContribution('other.tint', 1, p.provenance, p.fields)])
+        admit([p, ProviderContribution('other.tint', 1, {**p.provenance, 'pack': 'other'}, p.fields)])
 
 
 @pytest.mark.parametrize('mode', ['exclusive', 'single'])
@@ -104,7 +104,7 @@ def test_exclusive_patch_writers_name_both(mode):
     f['capabilities'] = {}
     f['footprint']['writes'][0]['mode'] = mode
     first = ProviderContribution(p.id, 1, p.provenance, f)
-    other = ProviderContribution('other.tint', 1, p.provenance, f)
+    other = ProviderContribution('other.tint', 1, {**p.provenance, 'pack': 'other'}, f)
     with pytest.raises(ValueError, match=r'other.tint and fixture.tint.*object_patch:fixture.tint'):
         admit([other, first], selected=[other.id, first.id])
 
@@ -112,7 +112,7 @@ def test_exclusive_patch_writers_name_both(mode):
 @pytest.mark.parametrize('socket', ['guider', 'loop'])
 def test_exclusive_socket_even_without_patch_writes(socket):
     p = fixture(sockets=[socket], capabilities={})
-    other = ProviderContribution('other.tint', 1, p.provenance, p.fields)
+    other = ProviderContribution('other.tint', 1, {**p.provenance, 'pack': 'other'}, p.fields)
     with pytest.raises(ValueError, match=f'two {socket} writers'):
         admit([p, other], selected=[p.id, other.id])
 
@@ -140,7 +140,7 @@ def test_cost_at_limit_and_past_limit_uses_job_steps_and_sum():
         admit([over], used_kinds=['fixture.tint'], job_facts={'steps': 2})
     f['capabilities'] = {}
     f['footprint']['cost'] = [1, 1]
-    other = ProviderContribution('other.tint', 1, p.provenance, f)
+    other = ProviderContribution('other.tint', 1, {**p.provenance, 'pack': 'other'}, f)
     with pytest.raises(ValueError, match='other.tint.*fixture.tint.*cost limit'):
         admit([at, other], used_kinds=['fixture.tint'], selected=[other.id], job_facts={'steps': 2})
     # No limit is imposed by native prompt; high provider cost remains admitted.
@@ -235,3 +235,51 @@ def test_native_weight_wildcard_overlaps_every_measured_key(key):
             admitted_actions=['fixture.palette'], available_requirements=['fixture.palette'])
     # The same native adapter alone remains admitted, with no second writer.
     assert assemble_snapshot(LIMITS, used_kinds=['LoRA']).document['selected'] == ('h3_av.lora',)
+
+
+def test_direct_snapshot_construction_freezes_and_validates_identity():
+    from astrid.packs.h3_av.shared.contributions import ContributionSnapshot
+
+    original = admit(used_kinds=['prompt'])
+    mutable = original.as_dict()
+    direct = ContributionSnapshot(mutable, original.digest)
+    mutable['capabilities']['prompt']['status'] = 'unavailable'
+    assert direct.capabilities['prompt']['status'] == 'compiles'
+    with pytest.raises(TypeError):
+        direct.document['capabilities']['prompt']['status'] = 'unavailable'
+    with pytest.raises(ValueError, match='snapshot digest'):
+        ContributionSnapshot(original.as_dict(), 'arbitrary')
+
+
+@pytest.mark.parametrize('provenance', [
+    {'pack': 'other', 'version': '1', 'digest': 'a' * 12},
+    {'pack': 'fixture', 'version': 1, 'digest': 'a' * 12},
+    {'pack': 'fixture', 'version': '', 'digest': 'a' * 12},
+    {'pack': 'fixture', 'version': '1', 'digest': 'not-a-digest'},
+    {'pack': 'fixture', 'version': '1', 'digest': 'a' * 40},
+])
+def test_provenance_refuses_mismatched_pack_and_invalid_registry_identity(provenance):
+    p = fixture()
+    with pytest.raises(ValueError, match='provenance must match'):
+        admit([ProviderContribution(p.id, 1, provenance, p.fields)])
+
+
+@pytest.mark.parametrize('missing', ['run_reference', 'date'])
+def test_live_tested_provider_requires_same_evidence_as_native_rows(missing):
+    p = fixture()
+    fields = thaw(p.fields)
+    row = fields['capabilities']['fixture.tint']
+    row.update(status='live-tested', run_reference='runs/fixture-render', date='2026-11-29')
+    assert admit([ProviderContribution(p.id, 1, p.provenance, fields)]).capabilities['fixture.tint']['status'] == 'live-tested'
+    del row[missing]
+    with pytest.raises(ValueError, match=f'{missing}.*required'):
+        admit([ProviderContribution(p.id, 1, p.provenance, fields)])
+
+
+def test_live_tested_date_must_be_a_calendar_date():
+    p = fixture()
+    fields = thaw(p.fields)
+    fields['capabilities']['fixture.tint'].update(
+        status='live-tested', run_reference='runs/fixture-render', date='yesterday')
+    with pytest.raises(ValueError, match='not a.*date'):
+        admit([ProviderContribution(p.id, 1, p.provenance, fields)])

@@ -64,16 +64,21 @@ class ContributionSnapshot:
     document: Mapping[str, Any]
     digest: str
 
+    def __post_init__(self):
+        if not isinstance(self.document, Mapping):
+            raise ValueError('H3 contribution snapshot document must be a mapping')
+        frozen = freeze(self.document)
+        encoded = json.dumps(thaw(frozen), sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
+        if hashlib.sha256(encoded).hexdigest() != self.digest or type(frozen.get('api')) is not int or frozen['api'] != API_VERSION:
+            raise ValueError('H3 contribution snapshot digest or API mismatch')
+        object.__setattr__(self, 'document', frozen)
+
     def as_dict(self) -> dict[str, Any]:
         return thaw(self.document)
 
     @classmethod
     def restore(cls, document: Mapping[str, Any], digest: str) -> 'ContributionSnapshot':
-        frozen = freeze(document)
-        encoded = json.dumps(thaw(frozen), sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
-        if hashlib.sha256(encoded).hexdigest() != digest or frozen.get('api') != API_VERSION:
-            raise ValueError('H3 contribution snapshot digest or API mismatch')
-        return cls(frozen, digest)
+        return cls(document, digest)
 
     @property
     def capabilities(self) -> Mapping[str, Any]:
@@ -143,10 +148,15 @@ def assemble_snapshot(
             _refuse(p.id, p.id, 'duplicate contribution id')
         if type(p.api) is not int or p.api != API_VERSION:
             raise ValueError(f'{p.id}: unsupported H3 contribution API {p.api}; use {API_VERSION}')
-        if not p.provenance or not all(p.provenance.get(k) for k in ('pack', 'version', 'digest')):
-            raise ValueError(f'{p.id}: pinned pack, version and digest provenance required')
+        provenance = p.provenance
+        if (not isinstance(provenance, Mapping)
+                or provenance.get('pack') != p.id.split('.', 1)[0]
+                or not isinstance(provenance.get('version'), str) or not provenance['version'].strip()
+                or not isinstance(provenance.get('digest'), str)
+                or re.fullmatch(r'(?:[0-9a-f]{12}|[0-9a-f]{64})', provenance['digest']) is None):
+            raise ValueError(f'{p.id}: provenance must match its pack and carry a string version and SHA256 digest (registry 12 hex or full 64 hex)')
         try:
-            jsonschema.Draft202012Validator(schema).validate(thaw(p.fields))
+            jsonschema.Draft202012Validator(schema, format_checker=jsonschema.FormatChecker()).validate(thaw(p.fields))
             jsonschema.Draft202012Validator.check_schema(thaw(p.fields['parameters_schema']))
         except (jsonschema.ValidationError, jsonschema.SchemaError) as exc:
             raise ValueError(f'{p.id}: invalid H3 contribution: {exc.message}') from None

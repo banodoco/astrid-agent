@@ -454,6 +454,14 @@
               "requirements",
               "refuses"
             ]
+          },
+          "run_reference": {
+            "type": "string",
+            "minLength": 1
+          },
+          "date": {
+            "type": "string",
+            "format": "date"
           }
         },
         "required": [
@@ -467,6 +475,23 @@
           "source_kind",
           "source_ref",
           "footprint"
+        ],
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "status": {
+                  "const": "live-tested"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "run_reference",
+                "date"
+              ]
+            }
+          }
         ]
       }
     },

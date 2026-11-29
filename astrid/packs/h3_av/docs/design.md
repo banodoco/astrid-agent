@@ -88,3 +88,11 @@ every measured `weights:<key>` in either direction and uses the normal mode and
 scope compatibility rules. Today's single native adapter remains admitted.
 Open CC-14 follow-up: replace this wildcard with measured keys per model when
 the pack test kit can supply them. Until then, no invented tensor key is used.
+
+Provider identity must match the qualified ID's pack component. Versions remain
+strings, as emitted by the existing registry; no new semantic-version restriction
+is imposed. Manifest identities accept the registry's 12 hexadecimal SHA256 prefix
+or the full 64 hexadecimal SHA256. The host remains responsible for supplying
+admitted provenance: H3 cannot authenticate source bytes from a digest string
+alone. `live-tested` capability rows require a run reference and calendar date,
+using the same `run_reference` and `date` fields as native rows.
