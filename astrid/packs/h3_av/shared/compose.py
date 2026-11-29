@@ -1052,6 +1052,12 @@ def _compose_media(
         video_format = "gbrp"
     else:
         video_format = None
+
+    def video_trim(first: float, last: float) -> str:
+        if video_fps is not None:
+            return f"trim=start_frame={round(first * video_fps)}:end_frame={round(last * video_fps)}"
+        return f"trim=start={first}:end={last}"
+
     for stream_type, segments, label in (("video", video_segments, "v"), ("audio", audio_segments, "a")):
         if stream_type == "audio" and exact_audio_path is not None:
             filters.append(f"[{exact_audio_index}:a:0]asetpts=PTS-STARTPTS[aout]")
@@ -1106,10 +1112,10 @@ def _compose_media(
                         current_label = merged_label
                     mask_filters.append(f"[{current_label}]null[{mask_label}]")
                     filters.extend([
-                        f"[0:v:0]trim=start={source_offset + start}:end={source_offset + end},"
+                        f"[0:v:0]{video_trim(source_offset + start, source_offset + end)},"
                         f"scale={output_width}:{output_height}:flags=lanczos,setsar=1,fps={mask_fps},"
                         f"format=gbrp,setpts=PTS-STARTPTS[{base}]",
-                        f"[1:v:0]trim=start={start}:end={end},"
+                        f"[1:v:0]{video_trim(start, end)},"
                         f"scale={output_width}:{output_height}:flags=lanczos,setsar=1,fps={mask_fps},"
                         f"format=gbrp,setpts=PTS-STARTPTS[{overlay}]",
                         *mask_filters,
@@ -1118,7 +1124,7 @@ def _compose_media(
                     ])
                 else:
                     filters.append(
-                        f"[{input_index}:v:0]trim=start={trim_start}:end={trim_end},"
+                        f"[{input_index}:v:0]{video_trim(trim_start, trim_end)},"
                         f"scale={output_width}:{output_height}:flags=lanczos,setsar=1,"
                         f"{f'format={video_format},' if video_format else ''}setpts=PTS-STARTPTS[{piece}]"
                     )
@@ -2035,7 +2041,7 @@ def compose_candidate(
                     generated_video=list(schedule["video"]["generated_intervals"]),
                     generated_audio=list(schedule["audio"]["generated_intervals"]),
                     source_offset=_source_offset(preparation),
-                    video_fps=24.0 if schedule.get("branch") == "source_backed_v2v" else None,
+                    video_fps=24.0 if preparation.get("job") or schedule.get("branch") == "source_backed_v2v" else None,
                     spatial_video_masks=spatial_video_masks,
                     exact_audio_path=exact_audio[0] if exact_audio is not None else None,
                     preserve_rgb=bool(preparation.get("job", {}).get("placed")),
