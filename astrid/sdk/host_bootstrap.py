@@ -703,7 +703,13 @@ def _registered_host_status(state: Mapping[str, Any]) -> str:
         raise PackHostBootstrapError("process census unavailable; field=registered_host") from exc
     if info is None:
         return "gone"
-    if str(info.birth) != birth:
+    if sys.platform.startswith("linux"):
+        match = platform.process_birth_matches(birth, info.birth)
+        if match is None:
+            raise PackHostBootstrapError("registered host birth scopes are incomparable; retirement blocked")
+        if not match:
+            return "reused"
+    elif str(info.birth) != birth:
         return "reused"
     if not _host_pid_alive(pid):
         return "gone"  # our registered leader, already dead and awaiting its parent

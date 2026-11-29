@@ -185,7 +185,8 @@ def _census_complete(snapshot: Mapping[int, _ProcessInfo]) -> bool:
     return bool(snapshot) and getattr(snapshot, "status", "complete") == "complete" and not getattr(snapshot, "failure", None)
 
 
-def _linux_parent_edge(parent: int, parent_birth: str, child: int, child_birth: str) -> None:
+def _linux_parent_edge(parent: int, parent_birth: str, child: int, child_birth: str, *,
+                       parent_uid: int | None = None, child_uid: int | None = None) -> None:
     """Bracket a proposed edge with fresh, fully scoped parent observations.
 
     This is observation, not a handle. The caller must already retain the
@@ -200,15 +201,15 @@ def _linux_parent_edge(parent: int, parent_birth: str, child: int, child_birth: 
     if (before is None or after is None or current is None
             or before["birth_id"] != parent_birth or after["birth_id"] != parent_birth
             or before["uid"] != after["uid"]
+            or (parent_uid is not None and before["uid"] != parent_uid)
+            or (child_uid is not None and current["uid"] != child_uid)
             or current["birth_id"] != child_birth or current["parent_pid"] != parent):
         raise CleanupUncertainError("owned parent or child identity changed after census")
 
 
 def _parse_census(stdout: str) -> _Census:
-    # Linux does not consume the non-atomic ps table; its birth and topology
-    # must come from the same producer observation.
-    if sys.platform.startswith("linux"):
-        return _linux_process_snapshot()
+    # The Linux product path does not consume ps. For the diagnostic parity
+    # reader, never splice stale ps topology onto a new native birth.
     entries = _Census()
     for line in stdout.splitlines():
         fields = line.strip().split(None, 3)
@@ -218,7 +219,17 @@ def _parse_census(stdout: str) -> _Census:
             pid, ppid, pgid = (int(value) for value in fields[:3])
         except ValueError:
             continue
-        entries[pid] = _ProcessInfo(pid, ppid, pgid, "ps-lstart:" + fields[3])
+        if sys.platform.startswith("linux"):
+            try:
+                identity = scoped_linux_identity(pid)
+            except OSError:
+                continue
+            if identity is None or identity["parent_pid"] != ppid or identity["process_group"] != pgid:
+                continue
+            birth = identity["birth_id"]
+        else:
+            birth = "ps-lstart:" + fields[3]
+        entries[pid] = _ProcessInfo(pid, ppid, pgid, birth)
     return entries
 
 
@@ -284,7 +295,13 @@ def read_cleanup_latch(path: Path) -> dict[str, Any] | None:
         if not _census_complete(census):
             return {**record, "liveness": "unverified: incomplete census"}
         return None
-    if record.get("process_birth_id") not in (None, info.birth):
+    if sys.platform.startswith("linux"):
+        match = platform.process_birth_matches(record["process_birth_id"], info.birth)
+        if match is None:
+            return {**record, "liveness": "unverified: incomparable birth scopes"}
+        if not match:
+            return None
+    elif record.get("process_birth_id") not in (None, info.birth):
         return None
     return {**record, "liveness": "verified" if record.get("process_birth_id") else "unverified: birth unknown"}
 
@@ -587,7 +604,8 @@ def _tree_members(
                 if sys.platform.startswith("linux") and isinstance(snapshot, _Census):
                     if info.pid in snapshot.unverified_parents:
                         raise CleanupUncertainError("unverified child edge of owned parent")
-                    _linux_parent_edge(parent, expected_birth, info.pid, info.birth)
+                    _linux_parent_edge(parent, expected_birth, info.pid, info.birth,
+                                       parent_uid=current.uid, child_uid=info.uid)
                 known[info.pid] = info.birth
             pending.append(info.pid)
     return {
@@ -947,11 +965,17 @@ def _signal_valid_tree_members(
     *, strict: bool = False, cleanup_deadline: float | None = None,
 ) -> None:
     snapshot = _process_snapshot() if snapshot is None else snapshot
-    if strict and not snapshot:
+    if strict and (not snapshot or getattr(snapshot, "status", "complete") == "unavailable"):
         raise CleanupUncertainError(_census_message("owned signal census unavailable", snapshot))
     for pid, birth in reversed(tuple(members.items())):
         info = snapshot.get(pid)
         if info is None:
+            if strict and not _census_complete(snapshot) and not (
+                getattr(snapshot, "exited", {}).get(pid) == birth
+                or _retained_incarnation_exited(process, pid, birth)
+                or (pid == process.pid and process.returncode is not None)
+            ):
+                raise CleanupUncertainError(_census_message("owned signal identity unobserved", snapshot))
             continue
         if info.birth != birth:
             if strict:
@@ -966,10 +990,12 @@ def _signal_valid_tree_members(
                 # handles. Where the census claims an owned parent edge, bracket
                 # it again immediately before the retained signal operation.
                 parent_entry = getattr(custody, "_handles", {}).get(info.ppid)
-                if parent_entry is not None and info.ppid in snapshot:
-                    if info.pid in snapshot.unverified_parents:
+                if parent_entry is not None:
+                    parent_row = snapshot.get(info.ppid)
+                    if parent_row is None or info.pid in snapshot.unverified_parents:
                         raise CleanupUncertainError("owned signal parent edge unverified")
-                    _linux_parent_edge(info.ppid, parent_entry[0], pid, birth)
+                    _linux_parent_edge(info.ppid, parent_entry[0], pid, birth,
+                                       parent_uid=parent_row.uid, child_uid=info.uid)
             if isinstance(custody, ProcessCustody) and cleanup_deadline is not None:
                 custody.signal(pid, birth, sig, cleanup_deadline=cleanup_deadline)
             else:

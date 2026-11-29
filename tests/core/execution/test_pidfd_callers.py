@@ -352,7 +352,12 @@ def test_sandbox_signal_to_an_exited_descendant_is_not_an_error(tmp_path, monkey
 
     monkeypatch.setattr(platform, "signal_process", changed)
     owner.signal(456, "proc-start-ticks:77;boot:boot;pidns:1234", platform.TERM)  # exited (pid maybe reused): nothing of ours to signal
+    # A tick-only observation cannot establish that the scoped target exited.
     current["value"] = {"pid": 456, "uid": 1000, "birth_id": "proc-start-ticks:500"}
+    owner.release_pidfds(only_exited=True)
+    assert owner._handles[456][1].identity == identity
+    # A later fully scoped incarnation of that PID is the genuine exit witness.
+    current["value"] = {"pid": 456, "uid": 1000, "birth_id": "proc-start-ticks:500;boot:boot;pidns:1234"}
     owner.release_pidfds(only_exited=True)
     assert owner._handles[456][1] is custody._PIDFD_RELEASED
 
@@ -413,3 +418,33 @@ def test_sandbox_descendant_with_another_start_time_is_not_admitted(tmp_path, mo
     owner = custody.ProcessCustody(scope_root=tmp_path)
     owner.register(456, "proc-start-ticks:77;boot:boot;pidns:1234")
     assert 456 not in owner._handles
+
+
+def test_parent_replacement_during_capture_closes_unadmitted_pidfd(tmp_path, monkeypatch, runtime_pidfd_provider):
+    provider = runtime_pidfd_provider
+    owner = custody.ProcessCustody(scope_root=tmp_path)
+    parent_birth = "proc-start-ticks:100;boot:boot;pidns:1234"
+    child_birth = "proc-start-ticks:200;boot:boot;pidns:1234"
+    replacement = "proc-start-ticks:300;boot:boot;pidns:1234"
+    parent_handle = object()
+    owner._handles[100] = (parent_birth, parent_handle)
+    census = {100: {"pid": 100, "birth_id": parent_birth, "uid": 1000, "parent_pid": 1},
+              200: {"pid": 200, "birth_id": child_birth, "uid": 1000, "parent_pid": 100}}
+
+    def identity(pid):
+        row = dict(census[pid])
+        if pid == 100 and provider.pidfd_open.called:
+            row["birth_id"] = replacement
+        return row
+
+    monkeypatch.setattr(platform, "process_identity", identity)
+    monkeypatch.setattr(custody.os, "set_inheritable", Mock())
+    closed = Mock()
+    monkeypatch.setattr(custody.os, "close", closed)
+    with pytest.raises(custody.CustodyError, match="parent or child identity changed"):
+        owner.observe_census({100: parent_birth, 200: child_birth}, census=census, fresh_census=lambda: census)
+    assert owner._handles == {100: (parent_birth, parent_handle)}
+    provider.pidfd_open.assert_called_once_with(200)
+    closed.assert_called_once_with(73)
+    provider.pidfd_send_signal.assert_not_called()
+    assert owner._uncertain is not None

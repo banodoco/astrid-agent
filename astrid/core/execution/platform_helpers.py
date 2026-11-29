@@ -118,8 +118,8 @@ def signal_observed_group(pgid: int, signum: int, *, leader_birth: str | None) -
 
     Each member is revalidated by Runtime while binding its kernel signal
     handle. A reused leader invalidates the entire observation. On Linux the
-    walk is Runtime's (one identity, and its sandbox fallback); the leader
-    check stays here because the journalled birth is in the agent's format.
+    observation is the Runtime census; each signal uses Runtime's checked
+    native operation. A legacy or unscoped journal is not a birth anchor.
     """
     from .process_group import _process_snapshot
 
@@ -141,8 +141,7 @@ def signal_observed_group(pgid: int, signum: int, *, leader_birth: str | None) -
         identity = platform.process_identity(pid)
         if identity is None:
             continue
-        # Compare against a second agent census; its persisted birth format is
-        # intentionally different from Runtime's Linux identity format.
+        # Preserve the non-Linux comparison against a fresh census.
         current = _process_snapshot().get(pid)
         if current is None or current.birth != info.birth or current.pgid != pgid:
             raise ProcessLookupError("process group member changed")
@@ -178,7 +177,8 @@ def _signal_linux_observed_group(pgid: int, signum: int, leader_birth: str) -> N
     for pid, row in sorted(members.items(), key=lambda item: item[0] == pgid):
         verify_leader()
         identity = scoped_linux_identity(pid)
-        if identity is None or identity["birth_id"] != row.birth or identity["process_group"] != pgid:
+        if (identity is None or identity["birth_id"] != row.birth or identity["process_group"] != pgid
+                or identity["uid"] != row.uid):
             raise OSError("process group member changed")
         verify_leader()
         platform.signal_process(identity, signum)

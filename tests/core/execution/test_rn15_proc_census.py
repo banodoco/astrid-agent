@@ -41,7 +41,7 @@ def test_proc_record_keeps_topology_birth_and_effective_uid_with_tricky_comm(tmp
     root = _proc_tree(tmp_path, monkeypatch)
     row = _row(root, 100, comm=comm, pgid=81, session=71)
     birth = _birth(row, 500)
-    uid = row.stat().st_uid
+    uid = 123  # producer reads effective UID from status, never proc-directory ownership
     monkeypatch.setattr(groups.subprocess, "run", lambda *_a, **_k: pytest.fail("census spawned ps"))
 
     snapshot = groups._process_snapshot()
@@ -63,6 +63,12 @@ def test_proc_census_keeps_only_exact_zombie_witnesses(tmp_path, monkeypatch):
     assert snapshot.exited == {200: _birth(zombie, 501)}
     assert snapshot.status == "partial"
     assert {300, 400} <= set(snapshot.unknown)
+    # A clean follow-up retains the exact same zombie evidence, never a fake exit.
+    import shutil
+    shutil.rmtree(root / "300")
+    shutil.rmtree(root / "400")
+    complete = groups._process_snapshot()
+    assert complete.failure is None and complete.exited == snapshot.exited
 
 
 def test_proc_census_refreshes_a_child_reparented_during_enumeration(tmp_path, monkeypatch):
@@ -86,6 +92,9 @@ def test_proc_census_refreshes_a_child_reparented_during_enumeration(tmp_path, m
     assert 300 not in snapshot and 300 in snapshot.unknown
     assert snapshot.status == "partial"
     assert calls == 2
+    fresh = groups._process_snapshot()
+    assert fresh[300].ppid == 100
+    assert fresh[300].birth == _birth(root / "300", 500)
 
 
 def test_proc_census_never_splices_reused_child_birth_and_parent(tmp_path, monkeypatch):
@@ -104,14 +113,16 @@ def test_proc_census_never_splices_reused_child_birth_and_parent(tmp_path, monke
     assert 300 not in groups._process_snapshot()
 
 
-@pytest.mark.parametrize("failure", ["stat", "uid", "boot", "permission"])
+@pytest.mark.parametrize("failure", ["stat", "uid", "boot", "permission", "namespace"])
 def test_proc_census_read_errors_are_unavailable_not_absence(tmp_path, monkeypatch, failure):
     root = _proc_tree(tmp_path, monkeypatch)
     path = _row(root, 100)
     if failure == "stat":
         (path / "stat").write_text("malformed")
     elif failure == "uid":
-        (path / "ns/pid").unlink()  # scope unavailable is not absence
+        (path / "status").write_text("Uid: unknown")
+    elif failure == "namespace":
+        (path / "ns/pid").unlink()
     elif failure == "boot":
         (root / "sys/kernel/random/boot_id").write_text("")
     else:
