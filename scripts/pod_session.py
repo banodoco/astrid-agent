@@ -364,7 +364,7 @@ def timeline_video_asset(request: dict, assets: dict[str, Path]) -> str | None:
         if not modality:
             mime = mimetypes.guess_type(str(assets[asset]))[0]
             modality = mime.split("/", 1)[0] if mime else None
-        if not modality:
+        if modality not in {"image", "video", "audio"}:
             try:
                 modality = "video" if probe_video(assets[asset])["frames"] > 1 else "image"
             except SessionError:

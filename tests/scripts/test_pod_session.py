@@ -2063,3 +2063,18 @@ def test_review_video_infers_local_modality_without_authored_metadata(tmp_path, 
     from astrid.packs.h3_av.shared.request_v2 import normalize_v2
     normalize_v2(request)
     assert ps.timeline_video_asset(request, {"image": image, "clip": source}) == "clip"
+
+
+def test_review_video_probes_generic_binary_object_asset(tmp_path):
+    if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+        pytest.skip("ffmpeg/ffprobe not available")
+    source = tmp_path / "source.bin"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                    "color=c=blue:s=32x24:r=24:d=1", "-c:v", "libx264",
+                    "-preset", "ultrafast", "-f", "mp4", str(source)], check=True)
+    assert ps.probe_video(source)["frames"] == 24
+    request = {"version": 2, "duration": 9, "prompt": "Keep the shot.", "media": [
+        {"asset": {"id": "source"}, "role": "timeline", "at": 0}]}
+    from astrid.packs.h3_av.shared.request_v2 import normalize_v2
+    normalize_v2(request)
+    assert ps.timeline_video_asset(request, {"source": source}) == "source"
