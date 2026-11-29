@@ -796,7 +796,7 @@ def test_resolved_job_seals_lowering_discriminators_and_reloads(field):
     resolved = _resolve_v2_job_times(intent, assets, measurements)
     assert _resolved_job(intent, resolved, assets, measurements, None)["job"] == sealed[0]["job"]
 
-    # An older sealed row remains readable without injecting a new default.
+    # A sealed row without its discriminator must not acquire an invented default.
     from astrid.packs.h3_av.shared.stages import stable_digest
     legacy = copy.deepcopy(sealed[0])
     rows = legacy["job"]["grants"] if field == "channels" else (
@@ -806,7 +806,11 @@ def test_resolved_job_seals_lowering_discriminators_and_reloads(field):
     legacy["job_digest"] = stable_digest({key: legacy[key] for key in
         ("job", "occurrence_bindings", "measurements", "intent", "intent_digest")})
     before = copy.deepcopy(legacy)
-    validate_resolved_job(legacy)
+    with pytest.raises(PreparationError, match=f"missing required field {field}"):
+        validate_resolved_job(legacy)
+    from astrid.packs.h3_av.shared.compile import compile_job
+    with pytest.raises(CompilationError, match=f"missing required field {field}"):
+        compile_job(legacy["job"], {"assets": assets}, "unused-incomplete-job")
     assert legacy == before
 
     tampered = copy.deepcopy(sealed[0])
@@ -830,7 +834,7 @@ def test_resolved_job_retains_authored_seed_equal_to_global(tmp_path):
     raw["media"][0]["edit"][0]["seed"] = ordinary["job"]["sampling"]["seed"]
     explicit = prepare_request(normalize_request(raw), asset_map={key: str(path) for key, path in files.items()})
     assert explicit["job"]["grants"][0]["seed"] == ordinary["job"]["grants"][0]["seed"]
-    assert "seed_authored" not in ordinary["job"]["grants"][0]
+    assert ordinary["job"]["grants"][0]["seed_authored"] is False
     assert explicit["job"]["grants"][0]["seed_authored"] is True
     assert explicit["job"] != ordinary["job"]
     bindings = {key: explicit[key] for key in ("assets", "occurrence_bindings", "request_digest")}
@@ -855,7 +859,7 @@ def test_resolved_job_retains_authored_continuation_strength(tmp_path):
     ordinary = prepare_request(normalize_request(raw), asset_map={"source": str(source)})
     raw["media"][0]["edit"][0]["strength"] = 1
     explicit = prepare_request(normalize_request(raw), asset_map={"source": str(source)})
-    assert "strength_authored" not in ordinary["job"]["grants"][0]
+    assert ordinary["job"]["grants"][0]["strength_authored"] is False
     assert explicit["job"]["grants"][0]["strength_authored"] is True
     assert explicit["job"] != ordinary["job"]
     bindings = {key: explicit[key] for key in ("assets", "occurrence_bindings", "request_digest")}

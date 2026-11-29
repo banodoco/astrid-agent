@@ -272,8 +272,8 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
                      "action": edit["action"], "region": edit.get("mask"),
                      **({"channels": edit["channels"]} if "channels" in edit else {}),
                      "strength": edit.get("strength", 1), "seed": edit.get("seed", settings.get("seed")),
-                     **({"seed_authored": True} if "seed" in edit else {}),
-                     **({"strength_authored": True} if "strength" in edit else {}),
+                     "seed_authored": "seed" in edit,
+                     "strength_authored": "strength" in edit,
                      "references": [{"id": guide, "occurrence": by_name[guide]} for guide in guides]}
             mask_id = (grant.get("region") or {}).get("asset")
             if mask_id is not None:
@@ -367,18 +367,52 @@ def _remaining_ownership(placed, grants):
     return owners
 
 
+def require_resolved_job_fields(job: Mapping[str, Any], *, error_type: type[Exception] = PreparationError) -> None:
+    """Refuse incomplete sealed rows instead of inventing missing semantics."""
+    def require(row: Mapping[str, Any], path: str, fields: tuple[str, ...]) -> None:
+        if not isinstance(row, Mapping):
+            raise error_type(f"resolved job {path} must be an object")
+        for field in fields:
+            if field not in row:
+                raise error_type(f"resolved job {path} is missing required field {field}")
+
+    require(job, "record", ("canvas", "placed", "grants", "conditioning", "prompt", "model", "sampling"))
+    for index, row in enumerate(job["placed"]):
+        require(row, f"placed[{index}]", ("modality", "hard"))
+    for index, row in enumerate(job["conditioning"]):
+        if row.get("modality") == "video":
+            require(row, f"conditioning[{index}]", ("audio",))
+    for index, row in enumerate(job["grants"]):
+        path = f"grants[{index}]"
+        require(row, path, ("seed_authored", "strength_authored"))
+        for field in ("seed_authored", "strength_authored"):
+            if type(row[field]) is not bool:
+                raise error_type(f"resolved job {path}.{field} must be a boolean")
+        if row["stream"] == "audio":
+            require(row, path, ("channels",))
+        if (row.get("region") or {}).get("asset") is not None:
+            require(row, path, ("region_sha256",))
+
+
+def has_resolved_job_envelope(preparation: Mapping[str, Any]) -> bool:
+    """Recognize a sealed envelope even if one of its required members is absent."""
+    return any(key in preparation for key in ("job", "job_digest", "occurrence_bindings", "intent_digest"))
+
+
 def validate_resolved_job(preparation: Mapping[str, Any]) -> None:
     """Validate the frozen job independently of its legacy compile adapter."""
-    if "job" not in preparation:
-        return  # Sealed records from before the job contract remain readable.
+    if not has_resolved_job_envelope(preparation):
+        return  # Legacy inputs without a resolved-job envelope use their adapter.
     from .stages import stable_digest
     from .request_v2 import read_prepared_request
     keys = ("job", "occurrence_bindings", "measurements", "intent", "intent_digest")
-    if any(key not in preparation for key in keys):
-        raise PreparationError("resolved job envelope is incomplete")
+    for key in keys:
+        if key not in preparation:
+            raise PreparationError(f"resolved job envelope is incomplete: missing required field {key}")
     envelope = {key: preparation[key] for key in keys}
     if stable_digest(envelope) != preparation.get("job_digest"):
         raise PreparationError("resolved job or occurrence bindings digest mismatch")
+    require_resolved_job_fields(preparation["job"])
     read_prepared_request(preparation["intent"], preparation["intent_digest"], require_normalized_v2=True)
     occurrences = [row["occurrence"] for row in preparation["occurrence_bindings"]]
     expected = [row["occurrence_id"] for row in preparation["intent"]["media"]]
@@ -393,8 +427,8 @@ def validate_resolved_job(preparation: Mapping[str, Any]) -> None:
             raise PreparationError(f"{binding['occurrence']}: conform transform does not match frozen binding")
     for grant in preparation["job"]["grants"]:
         mask_id = (grant.get("region") or {}).get("asset")
-        if mask_id is None or "region_sha256" not in grant:
-            continue  # Older sealed records remain readable without resealing.
+        if mask_id is None:
+            continue
         asset = assets.get(mask_id, {})
         expected = grant["region_sha256"]
         if expected is None and asset.get("status") != "resolved":

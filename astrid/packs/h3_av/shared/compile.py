@@ -2097,6 +2097,11 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
     destination = Path(out_dir).expanduser().resolve()
     if isinstance(job, _LegacyCompileJob):
         request = job.request
+        from .prepare import has_resolved_job_envelope, validate_resolved_job
+        if job.preparation is not None and has_resolved_job_envelope(job.preparation):
+            validate_resolved_job(job.preparation)
+            return compile_job(job.preparation["job"], {key: job.preparation[key] for key in
+                ("assets", "occurrence_bindings", "request_digest")}, destination)
         assets = bindings["asset_paths"]
         destination.mkdir(parents=True, exist_ok=True)
         if request.value.get("version") == 2:
@@ -2113,9 +2118,8 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
         job = asdict(job)
     if not isinstance(job, Mapping):
         raise CompilationError("compile_job requires a resolved GenerationInputs job")
-    for field in ("canvas", "placed", "grants", "conditioning", "prompt", "model", "sampling"):
-        if field not in job:
-            raise CompilationError(f"resolved job is missing {field}")
+    from .prepare import require_resolved_job_fields
+    require_resolved_job_fields(job, error_type=CompilationError)
     _validate_job_pass_controls(job)
     video_owners = [row for row in job["placed"] if row["stream"] == "video"]
     video_occurrences = {row["occurrence"] for row in video_owners}
@@ -2170,23 +2174,12 @@ def compile_preparation(preparation: Mapping[str, Any], *, out_dir: str | Path) 
     request = _resolved_request(preparation)
     destination = Path(out_dir).expanduser().resolve()
     destination.mkdir(parents=True, exist_ok=True)
-    if "job" in preparation:
-        from .prepare import validate_resolved_job
+    from .prepare import has_resolved_job_envelope, validate_resolved_job
+    if has_resolved_job_envelope(preparation):
         validate_resolved_job(preparation)
         job = preparation["job"]
-        legacy_rows = (any("modality" not in row or "hard" not in row for row in job["placed"])
-                       or any(row.get("modality") == "video" and "audio" not in row for row in job["conditioning"])
-                       or any(row["stream"] == "audio" and "channels" not in row for row in job["grants"])
-                       or any((row.get("region") or {}).get("asset") and "region_sha256" not in row
-                              for row in job["grants"]))
-        if legacy_rows:
-            # Previously sealed rows remain byte-identical. Their old compiler
-            # adapter supplies fields that were not yet in the job contract.
-            result = compile_job(_LegacyCompileJob(request, preparation),
-                                 {"asset_paths": _asset_paths(preparation)}, destination)
-        else:
-            result = compile_job(job, {key: preparation[key] for key in
-                ("assets", "occurrence_bindings", "request_digest")}, destination)
+        result = compile_job(job, {key: preparation[key] for key in
+            ("assets", "occurrence_bindings", "request_digest")}, destination)
     else:
         assets = _asset_paths(preparation)
         result = compile_job(_LegacyCompileJob(request, preparation), {"asset_paths": assets}, destination)
