@@ -17,7 +17,7 @@ from typing import Any, Mapping
 
 from .errors import PreparationError
 from .request import H3Request, _asset_ids, normalize_request
-from .request_v2 import branch_for, json_times, read_prepared_request
+from .request_v2 import json_times, read_prepared_request
 
 STATE_NAME = "build-state.json"
 _OUTPUT_CONTRACTS = {"muxed_av_full_timeline", "separate_av_full_timeline"}
@@ -39,9 +39,6 @@ def _authoritative_source_asset_id(request: Any) -> str | None:
     if value.get("version") != 2:
         source = value["source"]
         return None if source is None else str(source["asset"])
-    branch = branch_for(request)
-    if branch in {"source_free", "audio_only"}:
-        return None
     videos = [
         item
         for item in value["media"]

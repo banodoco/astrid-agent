@@ -177,6 +177,23 @@ def _audio_coverage(path: Path) -> dict[str, Any]:
     }
 
 
+def _has_continuation_video(preparation: Mapping[str, Any]) -> bool:
+    request = preparation.get("request", {})
+    return (isinstance(request, Mapping) and request.get("version") == 2
+            and bool(request.get("continuation"))
+            and any(item.get("role") == "timeline" and item.get("modality") == "video"
+                    for item in request.get("media", [])))
+
+
+def _has_editable_timeline(preparation: Mapping[str, Any]) -> bool:
+    request = preparation.get("request", {})
+    if not isinstance(request, Mapping) or request.get("version") != 2:
+        return False
+    timelines = [item for item in request.get("media", []) if item.get("role") == "timeline"]
+    return (bool(timelines) and not all(item.get("modality") == "audio" for item in timelines)
+            and not _has_continuation_video(preparation))
+
+
 def _continuation_timing(preparation: Mapping[str, Any]) -> ContinuationTiming | None:
     try:
         timing = plan_from_preparation(preparation)
@@ -188,7 +205,7 @@ def _continuation_timing(preparation: Mapping[str, Any]) -> ContinuationTiming |
             not isinstance(request, Mapping)
             or request.get("version") != 2
             or not isinstance(schedule, Mapping)
-            or schedule.get("branch") != "extension_context"
+            or not _has_continuation_video(preparation)
         ):
             return None
         videos = [
@@ -225,7 +242,8 @@ def _is_source_free_generation(preparation: Mapping[str, Any]) -> bool:
     return (
         request.get("version") == 2
         and isinstance(schedule, Mapping)
-        and schedule.get("branch") == "source_free"
+        and "media" in request
+        and not any(item.get("role") == "timeline" for item in request["media"])
     )
 
 
@@ -278,7 +296,7 @@ def _validate_generated_coverage(
     timing = _continuation_timing(preparation)
     if timing is None:
         schedule = preparation.get("mask_schedule")
-        if isinstance(schedule, Mapping) and schedule.get("branch") == "source_backed_v2v":
+        if isinstance(schedule, Mapping) and _has_editable_timeline(preparation):
             video = _video_coverage(generated_video)
             _validate_video_size(preparation, video, role="generated")
             return {"video": video}
@@ -335,7 +353,7 @@ def _validate_candidate_coverage(
         if not isinstance(schedule, Mapping):
             raise CompositionError("preparation is missing mask_schedule")
         requested_duration = float(schedule["duration"])
-        if schedule.get("branch") == "source_backed_v2v":
+        if _has_editable_timeline(preparation):
             native_fps = 24.0
             if abs(video["fps"] - native_fps) > 1e-6:
                 raise CompositionError(
@@ -1405,7 +1423,7 @@ def _exact_audio_for_request(preparation: Mapping[str, Any], *, source: Path, ge
     mask_schedule = preparation.get("mask_schedule", {})
     # Continuations already have an established suffix composition path; their
     # source is intentionally shorter than the output timeline.
-    if mask_schedule.get("branch") == "extension_context":
+    if _has_continuation_video(preparation):
         return None
     schedule = mask_schedule.get("audio", {})
     scheduled_generated = schedule.get("generated_intervals") if isinstance(schedule, Mapping) else None
@@ -2117,7 +2135,7 @@ def compose_candidate(
                     generated_video=list(schedule["video"]["generated_intervals"]),
                     generated_audio=list(schedule["audio"]["generated_intervals"]),
                     source_offset=_source_offset(preparation),
-                    video_fps=24.0 if preparation.get("job") or schedule.get("branch") == "source_backed_v2v" else None,
+                    video_fps=24.0 if preparation.get("job") or _has_editable_timeline(preparation) else None,
                     spatial_video_masks=spatial_video_masks,
                     exact_audio_path=exact_audio[0] if exact_audio is not None else None,
                     preserve_rgb=bool(preparation.get("job", {}).get("placed")),

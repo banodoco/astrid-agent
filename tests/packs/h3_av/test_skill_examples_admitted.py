@@ -13,8 +13,7 @@ from PIL import Image
 
 from astrid.core.generation import entries
 from astrid.core.generation.preflight import GenerationReadinessError
-from astrid.packs.h3_av.shared.request import normalize_request
-from astrid.packs.h3_av.shared.spec import H3SpecError, canonical_spec
+from astrid.packs.h3_av.shared.request import H3RequestError, normalize_request
 from astrid.sdk.generation import generate
 
 pytestmark = pytest.mark.ffmpeg
@@ -101,15 +100,66 @@ def test_skill_example_is_admitted(name, examples, assets, tmp_path, monkeypatch
 
 
 def test_skill_edit_audio_generation_is_rejected(examples, assets, tmp_path):
-    document = copy.deepcopy(examples["temporal-edit"])
-    document["changes"]["audio"] = [{"during": [1.5, 3.0], "action": "generate"}]
-    with pytest.raises(H3SpecError, match="Only video regeneration is supported") as pack_error:
-        canonical_spec(normalize_request(document))
-    assert pack_error.value.code == "h3.spec.unsupported_op"
-    with pytest.raises(GenerationReadinessError, match="Only video regeneration is supported") as public_error:
+    document = {
+        "version": 1, "operation": "edit",
+        "source": {"asset": "bike.mp4", "range": [0.0, 3.0]},
+        "output": {"duration": 3.0},
+        "content": {"prompt": examples["temporal-edit"]["prompt"]},
+        "changes": {
+            "video": [{"during": [1.5, 3.0], "area": {"full_frame": True}, "action": "generate"}],
+            "audio": [{"during": [1.5, 3.0], "action": "generate"}],
+        },
+        "overrides": {"steps": 8, "seed": 42},
+    }
+    message = "Request version 1 is no longer supported; rewrite it as request v2."
+    with pytest.raises(H3RequestError) as pack_error:
+        normalize_request(document)
+    assert str(pack_error.value) == message
+    with pytest.raises(GenerationReadinessError) as public_error:
         generate.video(entry="h3", mode="video-edit", placement="runpod", dry_run=True,
                        request=_request_file(tmp_path, document), asset_map=assets)
-    assert public_error.value.code == "input_rejected"
+    assert message in str(public_error.value)
+    assert public_error.value.code == "h3.request.invalid"
+
+
+def test_skill_v2_joint_audio_video_generation_is_admitted(examples, assets, tmp_path, monkeypatch):
+    document = copy.deepcopy(examples["temporal-edit"])
+    document["media"][0]["edit"].append({"stream": "audio", "during": [1.5, 3.0], "action": "generate"})
+    source = tmp_path / "bike-48000.mp4"
+    _ffmpeg("-i", assets["bike.mp4"], "-c:v", "copy", "-ar", "48000", source)
+    local_assets = {**assets, "bike.mp4": str(source)}
+    observed = {}
+    real_build = entries.build_entry
+
+    def capture_build(*args, **kwargs):
+        built = real_build(*args, **kwargs)
+        observed["graph"] = built["workflow"].compile("api", run_inputs=built["bindings"])
+        observed["grants"] = built["plan"]["resolved_job"]["grants"]
+        observed["audio_mask"] = _ffmpeg(
+            "-i", built["assets"]["audio_time_mask"], "-t", "3", "-vf", "scale=1:1",
+            "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1")
+        return built
+
+    monkeypatch.setattr(entries, "build_entry", capture_build)
+    result = generate.video(entry="h3", mode="video-edit", placement="runpod", dry_run=True,
+                            request=_request_file(tmp_path, document), asset_map=local_assets)
+    assert result["status"] == "ready" and result["issues"] == [] and result["fixes"] == [], result
+    assert {(row["stream"], tuple(row["interval"])) for row in observed["grants"]} == {
+        ("video", (36, 72)), ("audio", (72000, 144000))}
+    graph = observed["graph"]
+    native = [node for node in graph.values() if node["class_type"] == "H3V2VGranularFractionalDenoise"]
+    assert len(native) == 1
+    inputs = native[0]["inputs"]
+    assert inputs["mode"] == "spatial" and inputs["crop"] == "disabled"
+    assert inputs["audio_strength"] == 0 and inputs["outside_strength"] == 0 and inputs["inside_strength"] == 1
+    samplers = [node for node in graph.values() if node["class_type"] == "SamplerCustomAdvanced"]
+    assert len(samplers) == 1
+    av_mask = graph[samplers[0]["inputs"]["latent_image"][0]]
+    assert av_mask["class_type"] == "MiniMaxH3SetAVNoiseMask"
+    audio_mask = graph[av_mask["inputs"]["audio_mask"][0]]
+    assert audio_mask["class_type"] == "CropMask"
+    assert audio_mask["inputs"]["width"] == 1 and audio_mask["inputs"]["height"] == 1
+    assert observed["audio_mask"] == bytes(36) + bytes([255]) * 36
 
 
 @pytest.mark.parametrize(("filename", "size", "asset"), [

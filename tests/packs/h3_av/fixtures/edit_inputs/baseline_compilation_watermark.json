@@ -1,5 +1,4 @@
 {
-  "branch": "source_backed_v2v",
   "capabilities": {
     "audio_binding": "source_audio_from_source_video, audio_strength=0",
     "conditioning": [],
@@ -23,6 +22,15 @@
     "effective_audio_tags": [],
     "effective_reference_count": 0,
     "effective_reference_order": [],
+    "expected_delivered_audio_spans": [
+      {
+        "samples": [
+          0,
+          576000
+        ],
+        "source": "source"
+      }
+    ],
     "generation_timing": {
       "duration": 12.0,
       "fps": 24,
@@ -31,7 +39,6 @@
       "trim_tail_frames": 6
     },
     "mask_binding": "mask_0 (static image, spatial, crop disabled, channel red)",
-    "native_v2_branch": "source_backed_v2v",
     "operation": "transform",
     "output_contract": "muxed_av_full_timeline",
     "overrides": [
@@ -65,6 +72,7 @@
     },
     "reference_order": [],
     "references": 0,
+    "requested_audio_grants": [],
     "sampler_mask_precision": "native",
     "source_binding": "source_video",
     "source_frame_fit": {
@@ -75,7 +83,7 @@
       "video_tail": "repeat_last_selected_frame"
     }
   },
-  "compilation_digest": "154b7ac926c3d5f8f0b8cffe2f2b4bbd9ba3c597b33178b9e6e0ec55eace53e6",
+  "compilation_digest": "dc0e516fd3f349eea24f96eb3083e98d9d6a2d69c54f10f29454bd9fffb3d268",
   "effective_settings": {
     "audio_shift": 3.0,
     "cfg": 1.0,
@@ -127,13 +135,13 @@
         {
           "binding": "source_video",
           "lineage": {
-            "filename": "clip.bin",
+            "filename": "clip.mkv",
             "kind": "source_bytes",
-            "sha256": "sha256:6452a4d95cf66cfc67c48919fd2a2f75318d94d84977899984edc1b35de3da23"
+            "sha256": "sha256:29cb7a9ff5d3217fbb124fd8fdf819c214423efa52ba4f16ed57e2853819580b"
           },
-          "member": "assets/6452a4d95cf66cfc-clip.bin",
-          "sha256": "6452a4d95cf66cfc67c48919fd2a2f75318d94d84977899984edc1b35de3da23",
-          "size": 12
+          "member": "assets/29cb7a9ff5d3217f-clip.mkv",
+          "sha256": "29cb7a9ff5d3217fbb124fd8fdf819c214423efa52ba4f16ed57e2853819580b",
+          "size": 2318005
         }
       ],
       "kind": "vibecomfy_managed_assets",
@@ -146,12 +154,12 @@
         "sampler": "res_multistep",
         "scheduler": "simple",
         "seed": 123456789,
-        "source_video": "6452a4d95cf66cfc-clip.bin",
+        "source_video": "29cb7a9ff5d3217f-clip.mkv",
         "steps": 8
       }
     },
     "path": "<D>/out/managed-assets.zip",
-    "sha256": "3c0678d135bdf92ad4136ef7ea503996db3f3b8d58ea3b9eec4760ec12c2cce8"
+    "sha256": "422fe6e373624ba280b4df8d24474b9de159be5628b12a1d19d67cc264d79dcf"
   },
   "profile": "h3_av.native.v2",
   "request_digest": "23887bff97f61cf2a4937883ccb3f1c04d9554a8d7e1e47ab32f2c7385649fbc",
@@ -183,7 +191,7 @@
     "sampler": "res_multistep",
     "scheduler": "simple",
     "seed": 123456789,
-    "source_video": "6452a4d95cf66cfc-clip.bin",
+    "source_video": "29cb7a9ff5d3217f-clip.mkv",
     "steps": 8
   }
 }

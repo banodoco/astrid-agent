@@ -1,5 +1,4 @@
 {
-  "branch": "source_backed_v2v",
   "capabilities": {
     "audio_binding": "source_audio_from_source_video, audio_strength=0",
     "conditioning": [
@@ -38,6 +37,15 @@
     "effective_reference_order": [
       "occurrence-2"
     ],
+    "expected_delivered_audio_spans": [
+      {
+        "samples": [
+          0,
+          240000
+        ],
+        "source": "source"
+      }
+    ],
     "generation_timing": {
       "duration": 5.0,
       "fps": 24,
@@ -46,7 +54,6 @@
       "trim_tail_frames": 4
     },
     "mask_binding": "per-frame video mask",
-    "native_v2_branch": "source_backed_v2v",
     "operation": "transform",
     "output_contract": "muxed_av_full_timeline",
     "overrides": [
@@ -83,6 +90,7 @@
       "blue-pill-ref"
     ],
     "references": 1,
+    "requested_audio_grants": [],
     "sampler_mask_precision": "native",
     "source_binding": "source_video",
     "source_frame_fit": {
@@ -93,7 +101,7 @@
       "video_tail": "repeat_last_selected_frame"
     }
   },
-  "compilation_digest": "72a0556f4e57e94dea67f7813c9498857596d5bbee1a84f264ace669fa05820d",
+  "compilation_digest": "dd38ff2d20f1118ff8cdfbb3b62cb32f20b8cb4fdfb21ba2f37d6873767719ea",
   "effective_settings": {
     "audio_shift": 3.0,
     "cfg": 1.0,
@@ -134,24 +142,24 @@
         {
           "binding": "reference_0",
           "lineage": {
-            "filename": "blue-pill-ref.bin",
+            "filename": "blue-pill-ref.png",
             "kind": "source_bytes",
-            "sha256": "sha256:86a1212ffe3b7d6f22b4d62f64b9ebdd678eec0d2f478f3a18c6451626b02c48"
+            "sha256": "sha256:aa32099c9a542b5c8b936ad48cd181c170585c24f927a0aca87fa2fbddd16dcd"
           },
-          "member": "assets/86a1212ffe3b7d6f-blue-pill-ref.bin",
-          "sha256": "86a1212ffe3b7d6f22b4d62f64b9ebdd678eec0d2f478f3a18c6451626b02c48",
-          "size": 21
+          "member": "assets/aa32099c9a542b5c-blue-pill-ref.png",
+          "sha256": "aa32099c9a542b5c8b936ad48cd181c170585c24f927a0aca87fa2fbddd16dcd",
+          "size": 361
         },
         {
           "binding": "source_video",
           "lineage": {
-            "filename": "matrix-clip.bin",
+            "filename": "matrix-clip.mkv",
             "kind": "source_bytes",
-            "sha256": "sha256:f9b33f46ae72cfb4a28455f227a5063f346ee619bbfc60ac04eb9c56e2425456"
+            "sha256": "sha256:cb48f65f1b2bfbd2df9be261526729ad47276f9a6b2ddf93e20180bafe70f014"
           },
-          "member": "assets/f9b33f46ae72cfb4-matrix-clip.bin",
-          "sha256": "f9b33f46ae72cfb4a28455f227a5063f346ee619bbfc60ac04eb9c56e2425456",
-          "size": 19
+          "member": "assets/cb48f65f1b2bfbd2-matrix-clip.mkv",
+          "sha256": "cb48f65f1b2bfbd2df9be261526729ad47276f9a6b2ddf93e20180bafe70f014",
+          "size": 18331724
         },
         {
           "binding": "video_mask_0",
@@ -171,17 +179,17 @@
         "guidance": 1.0,
         "model": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
         "prompt": "The pill in the open palm is deep blue, not red; keep hand, lighting and motion identical.",
-        "reference_0": "86a1212ffe3b7d6f-blue-pill-ref.bin",
+        "reference_0": "aa32099c9a542b5c-blue-pill-ref.png",
         "sampler": "res_multistep",
         "scheduler": "simple",
         "seed": 123456789,
-        "source_video": "f9b33f46ae72cfb4-matrix-clip.bin",
+        "source_video": "cb48f65f1b2bfbd2-matrix-clip.mkv",
         "steps": 8,
         "video_mask_0": "3413ad030aebbae5-bounded-mask.mkv"
       }
     },
     "path": "<D>/out/managed-assets.zip",
-    "sha256": "2105ac85028c4e69ce1ea023b7861cadf000b5eeb1d9dbd558bba56503443f21"
+    "sha256": "2683c92dfad8822091b3fa110cf1443f867015d914d251611ae66440d848b6ef"
   },
   "profile": "h3_av.native.v2",
   "request_digest": "275d494eae2b9bc049b149d1c3047ea350c23480df91bd13fcde8d02c054d80d",
@@ -209,11 +217,11 @@
     "guidance": 1.0,
     "model": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
     "prompt": "The pill in the open palm is deep blue, not red; keep hand, lighting and motion identical.",
-    "reference_0": "86a1212ffe3b7d6f-blue-pill-ref.bin",
+    "reference_0": "aa32099c9a542b5c-blue-pill-ref.png",
     "sampler": "res_multistep",
     "scheduler": "simple",
     "seed": 123456789,
-    "source_video": "f9b33f46ae72cfb4-matrix-clip.bin",
+    "source_video": "cb48f65f1b2bfbd2-matrix-clip.mkv",
     "steps": 8,
     "video_mask_0": "3413ad030aebbae5-bounded-mask.mkv"
   }

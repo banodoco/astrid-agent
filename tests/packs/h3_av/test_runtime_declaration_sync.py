@@ -95,10 +95,9 @@ def test_active_h3_runtime_declarations_match_the_shared_recipe_and_lock(tmp_pat
     reference.parent.mkdir(parents=True)
     Image.new("RGB", (16, 16), color=(32, 64, 128)).save(reference)
     v1_request = normalize_request({
-        "version": 1, "operation": "generate", "output": {"duration": 1},
-        "content": {"prompt": "A scene."}, "changes": {"video": [], "audio": []},
-        "references": [{"asset": "reference.png", "purpose": "appearance"}],
-        "overrides": {"steps": 8, "seed": 1},
+        "version": 2, "duration": 1, "prompt": "A scene.",
+        "media": [{"asset": "reference.png", "role": "reference", "modality": "image"}],
+        "settings": {"steps": 8, "seed": 1},
     })
     v1_preparation = prepare_request(v1_request, asset_map={"reference.png": str(reference)})
     v1_compiled = compile_preparation(v1_preparation, out_dir=tmp_path / "generated/compiled")

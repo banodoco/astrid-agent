@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import hashlib
 import json
+import subprocess
 from fractions import Fraction
 from pathlib import Path
 
@@ -11,7 +11,7 @@ from PIL import Image
 from astrid.packs.h3_av.shared.compile import compile_preparation
 from astrid.packs.h3_av.shared.request import H3RequestError, normalize_request
 from astrid.packs.h3_av.shared.request_v2 import read_prepared_request
-from astrid.packs.h3_av.shared.prepare import write_preparation
+from astrid.packs.h3_av.shared.prepare import prepare_request, write_preparation
 
 
 TIME_CASES = [
@@ -56,29 +56,27 @@ def _request(mode: str, time: object) -> dict:
 
 def _prepared(raw: dict, tmp_path: Path) -> dict:
     request = normalize_request(raw)
-    assets = []
+    assets = {}
     for media in raw["media"]:
         asset = media["asset"]
-        path = tmp_path / f"{asset}.bin"
-        if asset.endswith(".png"):
+        path = tmp_path / asset
+        if media["modality"] == "image":
             Image.new("RGB", (128, 128), color=(32, 64, 128)).save(path, format="PNG")
         else:
-            path.write_bytes(f"fixture {asset}".encode())
-        assets.append({
-            "asset": asset,
-            "status": "resolved",
-            "path": str(path),
-            "size": path.stat().st_size,
-            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-        })
-    return {
-        "kind": "h3_av_preparation",
-        "status": "prepared",
-        "runtime_submission": "eligible",
-        "request": request.value,
-        "request_digest": request.digest,
-        "assets": assets,
-    }
+            # The selected source interval must be covered on the native clock.
+            end = Fraction(media["range"][1])
+            frames = int(end * 24)
+            subprocess.run(
+                ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                 "color=c=blue:s=1024x576:r=24", "-f", "lavfi", "-i",
+                 "anullsrc=r=48000:cl=stereo", "-frames:v", str(frames),
+                 "-t", str(float(end)), "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                 "-c:a", "aac", str(path)],
+                check=True, capture_output=True,
+            )
+        assets[asset] = str(path)
+    return prepare_request(request, asset_map=assets)
+
 
 
 @pytest.mark.parametrize("mode", ["i2v", "v2v", "video-edit"])

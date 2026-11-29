@@ -48,24 +48,16 @@ def _request(*, adapter: bool = True, turbo: bool = True, source: bool = False) 
 
 
 def _preparation(raw: dict, files: dict[str, Path]) -> dict:
-    request = normalize_request(raw)
-    assets = []
-    for asset, path in files.items():
-        assets.append({
-            "asset": asset,
-            "status": "resolved",
-            "path": str(path.resolve()),
-            "size": path.stat().st_size,
-            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-        })
-    return {
-        "kind": "h3_av_preparation",
-        "status": "prepared",
-        "runtime_submission": "eligible",
-        "request": request.value,
-        "request_digest": request.digest,
-        "assets": assets,
-    }
+    from astrid.packs.h3_av.shared.prepare import prepare_request
+
+    return prepare_request(normalize_request(raw), asset_map={asset: str(path) for asset, path in files.items()})
+
+
+def _compile_admitted_request(request, files: dict[str, Path], destination: Path) -> dict:
+    from astrid.packs.h3_av.shared.prepare import prepare_request
+
+    preparation = prepare_request(request, asset_map={name: str(path) for name, path in files.items()})
+    return compile_preparation(preparation, out_dir=destination)
 
 
 def _files(tmp_path: Path, *, source: bool = False) -> dict[str, Path]:
@@ -85,6 +77,31 @@ def _files(tmp_path: Path, *, source: bool = False) -> dict[str, Path]:
                         "-i", "sine=frequency=440:sample_rate=48000:duration=1", "-map", "0:v:0",
                         "-map", "1:a:0", "-c:v", "libx264", "-pix_fmt", "yuv420p",
                         "-c:a", "aac", "-shortest", str(files["baseline.mp4"])], check=True, capture_output=True)
+    return files
+
+
+def _real_adapter_files(raw: dict, tmp_path: Path) -> dict[str, Path]:
+    files = _files(tmp_path, source=True)
+    if any(item.get("audio") is True for item in raw["media"] if item["role"] == "reference"):
+        subprocess.run([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "color=c=green:s=64x64:r=24:d=4",
+            "-f", "lavfi", "-i", "sine=frequency=330:sample_rate=48000:duration=4",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2",
+            str(files["performance.mp4"]),
+        ], check=True, capture_output=True)
+    assets = {item["asset"] for item in raw["media"]}
+    if "unused.png" in assets:
+        from PIL import Image
+        files["unused.png"] = tmp_path / "unused.png"
+        Image.new("RGB", (64, 64), "blue").save(files["unused.png"])
+    if "voice.wav" in assets:
+        files["voice.wav"] = tmp_path / "voice.wav"
+        subprocess.run([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2",
+            "-c:a", "pcm_s16le", "-ac", "2", str(files["voice.wav"]),
+        ], check=True, capture_output=True)
     return files
 
 
@@ -289,7 +306,10 @@ def test_native_v2_compile_binds_exact_references_and_connected_lora_chain(
     files = _files(tmp_path, source=source)
     prepared = _preparation(raw, files)
     compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
-    assert compiled["branch"] == ("source_backed_v2v" if source else "source_free")
+    assert compiled["capabilities"]["character_swap"]["id"] == "character_swap_v1"
+    normalized = normalize_request(raw)
+    assert [item["asset"] for item in normalized.value["media"] if item["role"] == "timeline"] == (["baseline.mp4"] if source else [])
+    assert compiled["request_digest"] == normalized.digest
     assert compiled["workflow_inputs"]["scheduler"] == "karras"
     assert {key: compiled["workflow_inputs"][key] for key in ("steps", "seed", "sampler")} == {
         "steps": 13, "seed": 731, "sampler": "heun",
@@ -464,7 +484,7 @@ def test_character_swap_compilation_accepts_resolved_image_mask_asset(tmp_path: 
         out_dir=tmp_path / "regional-mask-asset",
     )
 
-    assert compiled["branch"] == "source_backed_v2v"
+    assert compiled["capabilities"]["source_binding"] == "source_video"
     assert compiled["workflow_inputs"]["reference_0"]
 
 
@@ -522,18 +542,13 @@ def test_character_swap_inspection_requires_available_probe(monkeypatch, tmp_pat
 
 def test_masked_route_binds_mixed_reference_occurrences(tmp_path):
     from vibecomfy.cli_loader import load_workflow_any
-    from astrid.packs.h3_av.shared.compile import _compile_native_v2
     raw = _request(adapter=False, source=True)
     raw["prompt"] = "Use <Picture 1>, <Video 1>, <Audio 1>, and <Audio 2>."
     raw["media"][1]["audio"] = True
     raw["media"].append({"id": "voice", "asset": "voice.wav", "role": "reference", "modality": "audio"})
     request = normalize_request(raw)
-    files = {}
-    for item in raw["media"]:
-        path = tmp_path / item["asset"]
-        path.write_bytes(b"reference fixture")
-        files[item["asset"]] = path
-    compiled = _compile_native_v2(request, files, tmp_path / "out")
+    files = _real_adapter_files(raw, tmp_path)
+    compiled = _compile_admitted_request(request, files, tmp_path / "out")
     rows = compiled["capabilities"]["conditioning"]
     assert [(row["occurrence"], row["tag"]) for row in rows] == [
         (request.value["media"][2]["occurrence_id"], "<Picture 1>"),
@@ -549,37 +564,53 @@ def test_masked_route_binds_mixed_reference_occurrences(tmp_path):
                                       ("ref_videos.ref_video_0", "VHS_LoadVideoFFmpeg", "video_reference_0", "video"),
                                       ("ref_audios.ref_audio_0", "LoadAudio", "audio_reference_0", "audio")):
         loader = api[target["inputs"][port][0]]
+        if cls == "LoadAudio":
+            assert loader["class_type"] == "TrimAudioDuration"
+            assert loader["inputs"]["start_index"] == 0.0
+            assert loader["inputs"]["duration"] == 2.0
+            loader = api[loader["inputs"]["audio"][0]]
         assert loader["class_type"] == cls
         assert loader["inputs"][field] == compiled["workflow_inputs"][binding]
     assert target["inputs"]["prompt"] == raw["prompt"]
 
 
-def test_masked_route_missing_reference_fails_closed(tmp_path):
-    from astrid.packs.h3_av.shared.compile import _compile_native_v2
+def test_masked_route_missing_reference_fails_closed(tmp_path, valid_h3_av_source):
+    from astrid.packs.h3_av.shared.compile import compile_job
+    from astrid.packs.h3_av.shared.prepare import prepare_request
+
     request = normalize_request(_request(adapter=False, source=True))
-    with pytest.raises(CompilationError, match="missing from preparation"):
-        _compile_native_v2(request, {"baseline.mp4": tmp_path / "source"}, tmp_path)
+    public = prepare_request(request, asset_map={"baseline.mp4": str(valid_h3_av_source)})
+    with pytest.raises(CompilationError) as public_error:
+        compile_preparation(public, out_dir=tmp_path / "public")
+    assert str(public_error.value) == "preparation is not eligible for runtime submission"
+
+    files = _files(tmp_path, source=True)
+    prepared = prepare_request(request, asset_map={name: str(path) for name, path in files.items()})
+    prepared["assets"] = [row for row in prepared["assets"] if row["asset"] != "performance.mp4"]
+    bindings = {key: prepared[key] for key in ("assets", "occurrence_bindings", "request_digest")}
+    for compile_call in (
+        lambda: compile_preparation(prepared, out_dir=tmp_path / "prepared-defence"),
+        lambda: compile_job(prepared["job"], bindings, tmp_path / "job-defence"),
+    ):
+        with pytest.raises(CompilationError) as compiler_error:
+            compile_call()
+        assert str(compiler_error.value) == "occurrence 'occurrence-2' prepared asset is unresolved"
 
 
 def test_character_swap_with_pixel_rectangle_binds_adapter_and_mask(tmp_path, monkeypatch):
     from vibecomfy.cli_loader import load_workflow_any
     from astrid.packs.h3_av.shared import generation
-    from astrid.packs.h3_av.shared.compile import _compile_native_v2
     raw = _request(source=True)
     raw["media"][0]["edit"][0]["mask"] = {"rectangle": [0, 0, 128, 128]}
     request = normalize_request(raw)
-    files = {}
-    for item in raw["media"]:
-        path = tmp_path / item["asset"]
-        path.write_bytes(b"asset fixture")
-        files[item["asset"]] = path
+    files = _real_adapter_files(raw, tmp_path)
     seen = []
     original = generation.build_generation_workflow
     def capture(inputs):
         seen.append(inputs)
         return original(inputs)
     monkeypatch.setattr(generation, "build_generation_workflow", capture)
-    compiled = _compile_native_v2(request, files, tmp_path / "out")
+    compiled = _compile_admitted_request(request, files, tmp_path / "out")
     job = seen[0]
     assert job.model["adapter"]["id"] == "character_swap_v1"
     assert job.model["adapter"]["strength"] == 1
@@ -602,17 +633,12 @@ def test_character_swap_with_pixel_rectangle_binds_adapter_and_mask(tmp_path, mo
 
 def test_full_frame_character_swap_uses_only_selected_guides(tmp_path):
     from vibecomfy.cli_loader import load_workflow_any
-    from astrid.packs.h3_av.shared.compile import _compile_native_v2
     raw = _request(source=True)
     raw["media"][0]["edit"][0]["guides"] = ["performance", "replacement"]
     raw["media"].append({"id": "unused", "asset": "unused.png", "role": "reference", "modality": "image"})
     request = normalize_request(raw)
-    assets = {}
-    for item in raw["media"]:
-        path = tmp_path / item["asset"]
-        path.write_bytes(b"asset fixture")
-        assets[item["asset"]] = path
-    compiled = _compile_native_v2(request, assets, tmp_path / "out")
+    assets = _real_adapter_files(raw, tmp_path)
+    compiled = _compile_admitted_request(request, assets, tmp_path / "out")
     caps = compiled["capabilities"]
     assert caps["references"] == 2
     assert caps["reference_modality_counts"] == {"image": 1, "video": 1, "audio": 0}
@@ -627,68 +653,51 @@ def test_full_frame_character_swap_uses_only_selected_guides(tmp_path):
 
 
 def test_character_swap_refuses_differing_full_frame_guide_sets(tmp_path):
-    from astrid.packs.h3_av.shared.compile import _compile_native_v2
     raw = _request(source=True)
     raw["media"][0]["edit"][0]["guides"] = ["performance", "replacement"]
     raw["media"].append({"id": "unused", "asset": "unused.png", "role": "reference", "modality": "image"})
     raw["media"][0]["edit"].append({"stream": "video", "during": [0, 1], "mask": {"full_frame": True}, "guides": ["performance", "unused"]})
     request = normalize_request(raw)
     with pytest.raises(CompilationError, match="different reference sets"):
-        _compile_native_v2(request, {"baseline.mp4": tmp_path / "source"}, tmp_path / "out")
+        _compile_admitted_request(request, _real_adapter_files(raw, tmp_path), tmp_path / "out")
 
 
 def test_masked_character_swap_requires_bound_video_not_merely_declared(tmp_path):
-    from astrid.packs.h3_av.shared.compile import _compile_native_v2
     raw = _request(source=True)
     raw["media"][0]["edit"][0].update(mask={"rectangle": [0, 0, 128, 128]}, guides=["replacement"])
     raw["prompt"] = "Replace the character using <Picture 1>."
     request = normalize_request(raw)
-    assets = {}
-    for item in raw["media"]:
-        path = tmp_path / item["asset"]
-        path.write_bytes(b"asset fixture")
-        assets[item["asset"]] = path
+    assets = _real_adapter_files(raw, tmp_path)
     with pytest.raises(CompilationError, match="effective references.*video.*image"):
-        _compile_native_v2(request, assets, tmp_path / "out")
+        _compile_admitted_request(request, assets, tmp_path / "out")
 
 
 def test_character_swap_refuses_differing_full_frame_grant_seeds(tmp_path):
-    from astrid.packs.h3_av.shared.compile import _compile_native_v2
     raw = _request(source=True)
     raw["media"][0]["edit"][0]["seed"] = 1
     raw["media"][0]["edit"].append({"stream": "video", "during": [0, 1], "mask": {"full_frame": True}, "seed": 2})
     request = normalize_request(raw)
     with pytest.raises(CompilationError, match="different seeds"):
-        _compile_native_v2(request, {"baseline.mp4": tmp_path / "source"}, tmp_path / "out")
+        _compile_admitted_request(request, _real_adapter_files(raw, tmp_path), tmp_path / "out")
 
 
 def test_character_swap_explicit_default_strength_preserves_default_graph(tmp_path):
-    from astrid.packs.h3_av.shared.compile import _compile_native_v2
     raw = _request(source=True)
-    assets = {}
-    for item in raw["media"]:
-        path = tmp_path / item["asset"]
-        path.write_bytes(b"asset fixture")
-        assets[item["asset"]] = path
-    omitted = _compile_native_v2(normalize_request(raw), assets, tmp_path / "omitted")
+    assets = _real_adapter_files(raw, tmp_path)
+    omitted = _compile_admitted_request(normalize_request(raw), assets, tmp_path / "omitted")
     raw["media"][0]["edit"][0]["strength"] = 1
-    explicit = _compile_native_v2(normalize_request(raw), assets, tmp_path / "explicit")
+    explicit = _compile_admitted_request(normalize_request(raw), assets, tmp_path / "explicit")
     assert omitted["workflow"]["workflow.py"]["sha256"] == explicit["workflow"]["workflow.py"]["sha256"]
     assert omitted["workflow_inputs"] == explicit["workflow_inputs"]
 
 
 def test_masked_character_swap_refuses_prompt_tag_for_unselected_video(tmp_path):
-    from astrid.packs.h3_av.shared.compile import _compile_native_v2
     raw = _request(source=True)
     raw["media"][0]["edit"][0].update(mask={"rectangle": [0, 0, 128, 128]}, guides=["replacement"])
     request = normalize_request(raw)
-    assets = {}
-    for item in raw["media"]:
-        path = tmp_path / item["asset"]
-        path.write_bytes(b"asset fixture")
-        assets[item["asset"]] = path
+    assets = _real_adapter_files(raw, tmp_path)
     with pytest.raises(CompilationError, match="prompt reference tag <Video 1> has no effective binding"):
-        _compile_native_v2(request, assets, tmp_path / "out")
+        _compile_admitted_request(request, assets, tmp_path / "out")
 
 @pytest.mark.parametrize("size", [(1024, 576), (512, 288), (768, 448)])
 def test_character_swap_canvas_is_emitted(tmp_path, size):
@@ -728,13 +737,25 @@ def test_source_backed_selected_guide_order_is_provisional_until_compiled(tmp_pa
 
 
 def test_character_swap_unresolved_reference_modality_fails_with_compilation_error(tmp_path):
-    from astrid.packs.h3_av.shared.compile import _compile_native_v2
+    from astrid.packs.h3_av.shared.compile import compile_job
+    from astrid.packs.h3_av.shared.errors import PreparationError
+    from astrid.packs.h3_av.shared.prepare import prepare_request
 
     raw = _request(source=True)
     raw["media"].append({"id": "unknown", "asset": "unknown", "role": "reference"})
     request = normalize_request(raw)
-    with pytest.raises(CompilationError, match="unresolved modality"):
-        _compile_native_v2(request, {}, tmp_path / "out")
+    with pytest.raises(PreparationError, match="unresolved modality") as public_error:
+        _compile_admitted_request(request, {}, tmp_path / "public")
+    assert str(public_error.value) == "conditioning occurrence 'occurrence-4' has unresolved modality; declare image, video, or audio"
+
+    files = _files(tmp_path, source=True)
+    prepared = prepare_request(normalize_request(_request(source=True)),
+                               asset_map={name: str(path) for name, path in files.items()})
+    prepared["job"]["conditioning"][0]["modality"] = None
+    bindings = {key: prepared[key] for key in ("assets", "occurrence_bindings", "request_digest")}
+    with pytest.raises(CompilationError) as compiler_error:
+        compile_job(prepared["job"], bindings, tmp_path / "compiler-defence")
+    assert str(compiler_error.value) == "occurrence 'occurrence-2' has no resolved modality"
 
 
 @pytest.mark.parametrize("field", ["channels", "hard", "audio", "modality"])
@@ -870,10 +891,10 @@ def test_resolved_job_retains_authored_continuation_strength(tmp_path):
     assert explicit["job"]["grants"][0]["strength_authored"] is True
     assert explicit["job"] != ordinary["job"]
     bindings = {key: explicit[key] for key in ("assets", "occurrence_bindings", "request_digest")}
-    with pytest.raises(CompilationError, match="no per-operation strength or seed binding"):
+    with pytest.raises(CompilationError, match=r"continuation=true does not support media\[\]\.edit\[\]\.strength or media\[\]\.edit\[\]\.seed; remove those controls or use separate jobs\."):
         compile_job(explicit["job"], bindings, tmp_path / "explicit")
     result = compile_job(ordinary["job"], {key: ordinary[key] for key in bindings}, tmp_path / "ordinary")
-    assert result["capabilities"]["native_v2_branch"] == "extension_context"
+    assert result["capabilities"]["source_binding"] == "source_video"
     from vibecomfy.cli_loader import load_workflow_any
     graph = load_workflow_any(result["workflow"]["workflow.py"]["path"]).compile("api", run_inputs=result["workflow_inputs"])
     context_id, context = next((key, row) for key, row in graph.items()

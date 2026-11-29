@@ -280,15 +280,18 @@ source audio throughout.
 
 ```yaml
 # example: temporal-edit
-version: 1
-operation: edit
-source: {asset: bike.mp4, range: [0.0, 3.0]}
-output: {duration: 3.0}
-content: {prompt: "End state: the same bicycle and wall at dusk, long warm shadows, a street lamp flickers on. Quiet evening ambience."}
-changes:
-  video: [{during: [1.5, 3.0], area: {full_frame: true}, action: generate}]
-  audio: []
-overrides: {steps: 8, seed: 42}
+version: 2
+prompt: "End state: the same bicycle and wall at dusk, long warm shadows, a street lamp flickers on. Quiet evening ambience."
+duration: 3.0
+media:
+  - asset: bike.mp4
+    role: timeline
+    modality: video
+    at: {frame: 0}
+    range: [0.0, 3.0]
+    edit:
+      - {stream: video, during: [1.5, 3.0], mask: {full_frame: true}, action: generate}
+settings: {steps: 8, seed: 42}
 ```
 
 First frame via still: keep the first four frames of `bike-still.mp4`, permit
@@ -323,15 +326,18 @@ outside-mask pixels.
 
 ```yaml
 # example: regional-mask
-version: 1
-operation: edit
-source: {asset: bike.mp4, range: [0.0, 3.0]}
-output: {duration: 3.0}
-content: {prompt: "The bicycle frame is deep cobalt blue. Everything else is unchanged."}
-changes:
-  video: [{during: [0.0, 3.0], area: {mask_asset: frame-mask.png}, action: generate}]
-  audio: []
-overrides: {steps: 8, seed: 42}
+version: 2
+prompt: "The bicycle frame is deep cobalt blue. Everything else is unchanged."
+duration: 3.0
+media:
+  - asset: bike.mp4
+    role: timeline
+    modality: video
+    at: {frame: 0}
+    range: [0.0, 3.0]
+    edit:
+      - {stream: video, during: [0.0, 3.0], mask: {asset: frame-mask.png}, action: generate}
+settings: {steps: 8, seed: 42}
 ```
 
 ## Edit inputs: reference images and replacement audio
