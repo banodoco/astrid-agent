@@ -697,3 +697,23 @@ def test_refresh_default_saved_three_media_app_loader(tmp_path, monkeypatch):
     loaded = json.loads(result.stdout)
     assert loaded['clipOrder']['picture'] == ['image', 'video']
     assert loaded['clipOrder']['sound'] == ['audio']
+
+
+def test_cli_pending_drop_changes_outbox_not_bundle(tmp_path, monkeypatch):
+    from astrid.packs.timeline import cli as timeline_cli, cli_pending
+    from tests.sdk.test_timeline_pending_records import _scope, _session, _timeline
+
+    session = _session(tmp_path / 'outbox.json')
+    identity = 'pc_0123456789ab'
+    record = {'id': identity, 'state': 'pending', 'rev': 2, 'key': 'recut',
+              'parts': [{'commands': [{'op': 'clip.move', 'select': 'clip:a', 'args': {'on': 3}}]}]}
+    session.outbox.write({'scope': _scope(), 'pending': [], 'flight': None,
+                          'pending_changes': {identity: record}})
+    monkeypatch.setattr(cli_pending, '_open', lambda parsed: _timeline(session))
+    parsed = timeline_cli.build_parser(None).parse_args([
+        'pending', 'drop', 'timeline', identity, '--project', 'project', '--reason', 'qualifier', '--json'])
+    assert parsed.handler(parsed) == 0
+    saved = json.loads(session.outbox.path.read_text())
+    assert saved['pending_changes'][identity]['state'] == 'dropped'
+    assert saved['pending_changes'][identity]['parts'] == record['parts']
+    assert 'bundle' not in saved
