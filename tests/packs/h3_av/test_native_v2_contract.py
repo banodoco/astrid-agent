@@ -88,7 +88,7 @@ def test_native_v2_schema_profile_and_supported_branch_bindings(tmp_path: Path) 
             "generated_intervals", "protected_intervals"
         }
         if branch == "audio_only":
-            with pytest.raises(CompilationError, match="VHS_LoadVideoFFmpeg.*no timeline-audio input"):
+            with pytest.raises(CompilationError, match=r"media timeline audio requires a paired video input; supply a video timeline or remove the audio placement\."):
                 compile_preparation(prepared, out_dir=tmp_path / branch)
             continue
         compiled = compile_preparation(prepared, out_dir=tmp_path / branch)
@@ -365,7 +365,7 @@ def test_canonical_v2_source_free_reaches_real_compose_and_verify_boundary(
     assert schedule["video"]["protected_intervals"] == []
     assert schedule["audio"]["protected_intervals"] == []
     compilation = compile_preparation(preparation, out_dir=tmp_path / "compiled")
-    assert compilation["branch"] == "source_free"
+    assert compilation["capabilities"]["references"] == 1
 
     generated = tmp_path / "generated.mkv"
     timing = generation_timing(1)
@@ -535,7 +535,7 @@ def test_v2_audio_only_fails_before_graph_composition_on_actual_video_port(
     assert loader["inputs"]["video"] == "source.mp4"
     with pytest.raises(
         CompilationError,
-        match="source_video port is video-semantic.*VHS_LoadVideoFFmpeg.*no timeline-audio input",
+        match=r"media timeline audio requires a paired video input; supply a video timeline or remove the audio placement\.",
     ):
         compile_preparation(preparation, out_dir=tmp_path / "compiled")
 

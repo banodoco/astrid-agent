@@ -18,20 +18,20 @@ def _image(path: Path, *, size: tuple[int, int] = (1024, 576), color=(255, 255, 
 
 def _generate(*, duration: float = 5, prompt: str = "A quiet field at dawn."):
     return normalize_request({
-        "version": 1, "operation": "generate", "output": {"duration": duration},
-        "content": {"prompt": prompt}, "changes": {"video": [], "audio": []},
-        "references": [{"asset": "look.png", "purpose": "appearance"}], "overrides": {},
+        "version": 2, "prompt": prompt, "duration": duration,
+        "media": [{"asset": "look.png", "role": "reference", "modality": "image"}],
     })
 
 
 def _continue(*, output_duration: float = 7, prompt: str = "Continue the shot.", overrides=None):
+    settings = {key: value for key, value in (overrides or {}).items() if key != "guidance"}
+    if overrides and "guidance" in overrides:
+        settings["turbo"] = {"strength": overrides["guidance"]}
     return normalize_request({
-        "version": 1, "operation": "continue", "source": {"asset": "source.mp4", "range": [0, 4]},
-        "output": {"duration": output_duration}, "content": {"prompt": prompt},
-        "changes": {
-            "video": [{"during": [4, output_duration], "area": {"full_frame": True}, "action": "generate"}],
-            "audio": [{"during": [4, output_duration], "action": "generate"}],
-        }, "references": [], "overrides": overrides or {},
+        "version": 2, "prompt": prompt, "duration": output_duration, "continuation": True,
+        "media": [{"asset": "source.mp4", "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0, 4]}],
+        "settings": settings,
     })
 
 

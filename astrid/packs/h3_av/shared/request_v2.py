@@ -292,6 +292,7 @@ def _mask(value: Any, path: str, modalities: Mapping[str, str] | None) -> dict[s
 
 
 def v1_native_settings(overrides: Mapping[str, Any]) -> dict[str, Any]:
+    """Retained ordered-v1 settings decoder; Plan 107 removes it (Lead #7253564917)."""
     """Translate the v1 spelling into the canonical settings vocabulary."""
     raw = dict(overrides)
     choice = raw.pop("turbo_lora", None)
@@ -712,14 +713,5 @@ def timeline_image_limit_error(value: Mapping[str, Any]) -> str | None:
     return None
 
 
-def branch_for(request: H3Request) -> str:
-    if request.value.get("version") != 2: raise H3RequestError("native-v2 branch selection requires a v2 request")
-    media = request.value["media"]
-    timelines = [item for item in media if item["role"] == "timeline"]
-    if not timelines: return "source_free"
-    if all(item.get("modality") == "audio" for item in timelines): return "audio_only"
-    if request.value.get("continuation") and any(item.get("modality") == "video" for item in timelines): return "extension_context"
-    return "source_backed_v2v"
 
-
-__all__ = ["PROFILE", "SAMPLE_RATE", "FPS", "branch_for", "normalize_v2", "read_prepared_request"]
+__all__ = ["PROFILE", "SAMPLE_RATE", "FPS", "normalize_v2", "read_prepared_request"]

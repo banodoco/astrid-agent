@@ -154,7 +154,9 @@ def test_compile_job_uses_frozen_job_without_request_or_route_selection(tmp_path
     }), asset_map={"subject": str(reference)})
     bindings = {key: preparation[key] for key in ("assets", "occurrence_bindings", "request_digest")}
     preparation["request"]["prompt"] = "This unsealed request must never be consulted."
-    monkeypatch.setattr(compiler, "branch_for", lambda *_: pytest.fail("compile_job selected a request route"))
+    from astrid.packs.h3_av.shared import request_v2
+    assert not hasattr(compiler, "branch_for")
+    assert not hasattr(request_v2, "branch_for")
     result = compiler.compile_job(preparation["job"], bindings, tmp_path / "compiled")
     graph = load_workflow_any(result["workflow"]["workflow.py"]["path"]).compile("api", run_inputs=result["workflow_inputs"])
     target = next(row for row in graph.values() if row["class_type"] == "MiniMaxH3ReferenceToVideo")

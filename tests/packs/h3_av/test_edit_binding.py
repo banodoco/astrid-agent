@@ -60,10 +60,7 @@ def _node(api: dict, class_type: str) -> dict:
 def test_imported_v1_and_v2_use_the_same_native_lowering(case, tmp_path, monkeypatch):
     compiler = importlib.import_module("astrid.packs.h3_av.shared.compile")
 
-    def legacy_route(*args, **kwargs):
-        pytest.fail("an edit reached the legacy compiler")
-
-    monkeypatch.setattr(compiler, "_compile_lanpaint", legacy_route)
+    assert not hasattr(compiler, "_compile_lanpaint")
     assets = _assets(tmp_path)
     assert normalize_request(case["v1"]).canonical == normalize_request(case["v2"]).canonical
     compiled = [_compile(case[f"v{version}"], tmp_path, assets, f"v{version}") for version in (1, 2)]
@@ -184,7 +181,7 @@ def test_unsupported_operation_controls_fail_closed(control, value):
 @pytest.mark.parametrize("mutation", ["multiple", "polygon", "preserve-control"])
 def test_unsupported_edits_fail_before_any_legacy_route(tmp_path, monkeypatch, mutation):
     compiler = importlib.import_module("astrid.packs.h3_av.shared.compile")
-    monkeypatch.setattr(compiler, "_compile_lanpaint", lambda *a, **kw: pytest.fail("legacy route reached"))
+    assert not hasattr(compiler, "_compile_lanpaint")
     raw = copy.deepcopy(CASES[2]["v2"])
     edits = raw["media"][0]["edit"]
     if mutation == "multiple":
@@ -200,7 +197,7 @@ def test_unsupported_edits_fail_before_any_legacy_route(tmp_path, monkeypatch, m
 
 def test_audio_edit_binds_time_mask_to_native_v2v(tmp_path, monkeypatch):
     compiler = importlib.import_module("astrid.packs.h3_av.shared.compile")
-    monkeypatch.setattr(compiler, "_compile_lanpaint", lambda *a, **kw: pytest.fail("legacy route reached"))
+    assert not hasattr(compiler, "_compile_lanpaint")
     raw = copy.deepcopy(CASES[2]["v2"])
     raw["media"][0]["edit"].append({"stream": "audio", "during": [0, 4]})
     assets = _assets(tmp_path)

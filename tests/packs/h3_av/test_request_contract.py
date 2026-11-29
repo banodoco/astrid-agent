@@ -118,7 +118,7 @@ def test_public_loader_refuses_v1_without_ordered_passes(tmp_path: Path, changes
     assert str(caught.value) == "Request version 1 is no longer supported; rewrite it as request v2."
 
 
-def test_public_loader_retains_only_ordered_v1_root(tmp_path: Path) -> None:
+def test_public_loader_retains_only_ordered_v1_root(tmp_path: Path, valid_h3_av_source: Path) -> None:
     from astrid.packs.h3_av.shared.request import load_request_document
     from astrid.packs.h3_av.shared.spec import canonical_spec
 
@@ -130,6 +130,13 @@ def test_public_loader_retains_only_ordered_v1_root(tmp_path: Path) -> None:
     path.write_text(json.dumps(raw))
     assert load_request_document(path) == raw
     assert len(canonical_spec(normalize_request(raw)).sampling_passes()) == 2
+    from astrid.packs.h3_av.shared.planner import plan_request
+    from astrid.packs.h3_av.shared.request import load_request
+    source = valid_h3_av_source
+    plan = plan_request(load_request(path), asset_map={"source.mp4": str(source)}, out_dir=tmp_path / "plan")
+    assert plan["pass_count"] == 2
+    assert [item["reads"] for item in plan["passes"]] == ["source", "previous_verified_output"]
+    assert plan["runtime_submission"] == "eligible"
 
 
 def test_lifecycle_direct_normalization_refuses_single_pass_v1() -> None:
