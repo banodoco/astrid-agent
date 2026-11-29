@@ -652,6 +652,11 @@ def test_multi_pass_planner_preserves_requested_canvas(tmp_path):
     assert request.value["canvas"] == {"width": 512, "height": 288}
     assert plan["compilation"]["status"] == "compiled"
     assert plan["compilation"]["size"] == {"width": 512, "height": 288}
+    from vibecomfy.cli_loader import load_workflow_any
+    manifest = json.loads(Path(plan["compilation"]["manifest_path"]).read_text())
+    workflow = load_workflow_any(manifest["workflow"]["workflow.py"]["path"])
+    graph = workflow.compile("api", run_inputs=plan["compilation"]["workflow_inputs"])
+    assert sum(node["class_type"] == "SamplerCustomAdvanced" for node in graph.values()) == 1
     for index in (1, 2):
         child = json.loads((tmp_path / "plan" / "passes" / f"{index:02d}" / "preparation.json").read_text())
         assert child["request"]["canvas"] == {"width": 512, "height": 288}
