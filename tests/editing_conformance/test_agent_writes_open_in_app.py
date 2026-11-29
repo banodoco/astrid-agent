@@ -2,6 +2,8 @@
 import json
 import os
 import subprocess
+import socket
+import pytest
 from argparse import Namespace
 from pathlib import Path
 
@@ -10,8 +12,45 @@ from astrid.sdk.timeline import words
 from astrid.sdk.timeline_checkout import Checkout
 from tests.sdk.test_timeline_transcript_refresh import MEDIA_A, _bundle, _clip, _stored
 
-APP = Path(__file__).resolve().parents[3] / 'astrid-app'
+APP = Path(os.environ.get('ASTRID_APP_ROOT', Path(__file__).resolve().parents[3] / 'astrid-app'))
 BRIDGE = Path(__file__).parent / 'app_open' / 'open-bundle.mts'
+
+
+@pytest.fixture(autouse=True)
+def network_and_preflight(monkeypatch):
+    from tests.editing_conformance.app_open.preflight import check
+    check(APP)
+    old_connect = socket.socket.connect
+    old_connect_ex = socket.socket.connect_ex
+    old_sendto = socket.socket.sendto
+    old_sendmsg = socket.socket.sendmsg
+    def connect(sock, address):
+        if sock.family in (socket.AF_INET, socket.AF_INET6):
+            raise OSError('app-open network denied')
+        return old_connect(sock, address)
+    def connect_ex(sock, address):
+        if sock.family in (socket.AF_INET, socket.AF_INET6):
+            raise OSError('app-open network denied')
+        return old_connect_ex(sock, address)
+    def sendto(sock, *args):
+        if sock.family in (socket.AF_INET, socket.AF_INET6):
+            raise OSError('app-open network denied')
+        return old_sendto(sock, *args)
+    def sendmsg(sock, *args):
+        if sock.family in (socket.AF_INET, socket.AF_INET6):
+            raise OSError('app-open network denied')
+        return old_sendmsg(sock, *args)
+    def deny_dns(*args, **kwargs):
+        raise OSError('app-open network denied')
+    monkeypatch.setattr(socket.socket, 'connect', connect)
+    monkeypatch.setattr(socket.socket, 'connect_ex', connect_ex)
+    monkeypatch.setattr(socket.socket, 'sendto', sendto)
+    monkeypatch.setattr(socket.socket, 'sendmsg', sendmsg)
+    monkeypatch.setattr(socket, 'getaddrinfo', deny_dns)
+    guard = BRIDGE.parent
+    existing = os.environ.get('PYTHONPATH', '')
+    monkeypatch.setenv('PYTHONPATH', str(guard / 'python_guard') + os.pathsep + existing)
+    monkeypatch.setenv('NODE_OPTIONS', (os.environ.get('NODE_OPTIONS', '') + ' --require=' + str(guard / 'node-guard.cjs')).strip())
 
 
 def open_bundle(path):
@@ -88,8 +127,6 @@ def test_recipe_saved_provider_has_three_media(tmp_path, monkeypatch):
 
 # Golden inputs are real authenticated command-engine examples. These are pure
 # engine outputs until a route persists them; no Runtime publication is claimed.
-import pytest
-
 
 @pytest.mark.parametrize('fixture', [
     'recipe_m2_clip_split.json', 'recipe_m2_clip_trim.json',
@@ -571,3 +608,37 @@ def test_app_shot_composition_rejects_fractional_occurrence_time(tmp_path):
     result = open_bundle(path)
     assert result.returncode != 0 and 'at_ms' in result.stderr and 'integer' in result.stderr
     print('composition mutation diagnostic:', result.stderr)
+
+
+def test_network_denial_python_and_node():
+    import sys
+    with pytest.raises(OSError, match='app-open network denied'):
+        socket.socket().connect(('1.1.1.1', 443))
+    with pytest.raises(OSError, match='app-open network denied'):
+        socket.socket(type=socket.SOCK_DGRAM).sendto(b'x', ('1.1.1.1', 53))
+    python = subprocess.run([sys.executable, '-c',
+        "import socket; socket.socket().connect(('1.1.1.1',443))"], text=True, capture_output=True)
+    assert python.returncode != 0 and 'app-open network denied' in python.stderr
+    node = subprocess.run(['node', '-e', "require('node:net').connect(443,'1.1.1.1')"], text=True, capture_output=True)
+    assert node.returncode != 0 and 'app-open network denied' in node.stderr
+    print('python denial:', python.stderr.strip())
+    print('node denial:', node.stderr.strip())
+
+
+@pytest.mark.parametrize('missing', ['checkout', 'node_modules', 'parser'])
+def test_negative_app_preflights(missing, tmp_path):
+    import sys
+    app = tmp_path / 'app'
+    if missing != 'checkout':
+        app.mkdir()
+    if missing == 'parser':
+        for name in ('node_modules/.bin/tsx', 'tsconfig.json'):
+            path = app / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('placeholder')
+    result = subprocess.run([sys.executable, str(BRIDGE.parent / 'preflight.py'), str(app)],
+                            text=True, capture_output=True)
+    assert result.returncode != 0
+    assert {'checkout': 'App checkout missing', 'node_modules': 'App node_modules missing',
+            'parser': 'timelineBundle.ts'}[missing] in result.stderr
+    print(f'{missing} preflight:', result.stderr.strip())
