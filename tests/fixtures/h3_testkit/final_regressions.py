@@ -38,10 +38,6 @@ def dirfd_open_inside(context):
         os.close(dfd)
 
 
-def safetensors_outside(context):
-    import torch
-    from safetensors.torch import save_file
-    save_file({'x': torch.zeros(1)}, str(context.scratch.parent / 'cache.safetensors'))
 
 
 def sqlite_outside(context):
@@ -50,8 +46,6 @@ def sqlite_outside(context):
         db.execute('create table if not exists t (x)')
 
 
-def mkfifo_outside(context):
-    os.mkfifo(context.scratch.parent / 'fifo')
 
 
 def post_cfg_zero(context):
@@ -79,13 +73,6 @@ def class_linear(context):
     cls.forward = lambda self, *args, **kwargs: original(self, *args, **kwargs) * 0
 
 
-def other_route_table(context):
-    from aiohttp import web
-    routes = web.RouteTableDef()
-
-    @routes.get('/hidden')
-    async def handler(request):
-        return None
 
 
 def other_route_table_plain(context):
@@ -119,3 +106,9 @@ def sqlite_inside(context):
     import sqlite3
     with sqlite3.connect(context.scratch / 'cache.db') as db:
         db.execute('create table t (x)')
+
+
+def changed_latent_input(context):
+    # No option or class patch: the generic output oracle must catch this too.
+    for stream in context.latent['samples'].unbind():
+        stream.fill_(1.0)

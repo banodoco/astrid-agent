@@ -304,7 +304,7 @@ def final_run(tmp_path, builder):
 
 
 @pytest.mark.parametrize('builder', ['post_cfg_zero', 'cfg_function_identity', 'sigma_shift_option',
-                                     'class_base_model', 'class_linear'])
+                                     'class_base_model', 'class_linear', 'changed_latent_input'])
 def test_empty_footprint_with_changed_step_output_is_refused(tmp_path, builder):
     result, receipt = final_run(tmp_path, builder)
     assert result['status'] == 'refused', result
