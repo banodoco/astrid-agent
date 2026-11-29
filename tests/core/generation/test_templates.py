@@ -118,3 +118,43 @@ def test_template_route_refuses_reserved_features_before_build(feature, label, t
     assert cli.main(['video', '--entry', 'h3', '--template', str(path), '--set', 'line="test"',
                      '--placement', 'local', '--json', '--dry-run']) == 2
     assert label in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(('kind', 'raw'), [('array', '[{"$hole":"unfilled"}]'),
+                                          ('object', '{"nested":{"$hole":"unfilled"}}')])
+def test_supplied_nested_markers_are_refused(kind, raw):
+    document = {'template': {'holes': [{'name': 'value', 'type': kind, 'help': 'value',
+                                       'source': {'set': 'value'}}]},
+                'request': {'value': {'$hole': 'value'}}}
+    with pytest.raises(ValueError, match=r"leftover marker 'unfilled'.*hole 'value'.*set"):
+        templates.fill(document, ['value=' + raw])
+
+
+def test_occurrence_canonical_millisecond_clip_fields():
+    shot = {'internal_timeline': {'tracks': [{'id': 'plate', 'kind': 'visual'}],
+            'clips': [{'id': 'clip', 'clip_type': 'media', 'track': 'plate', 'asset_id': 'a',
+                       'at_ms': 1000, 'from_ms': 0, 'to_ms': 5000}],
+            'registry': {'assets': {'a': {'media_id': 'media-1'}}}}}
+    occurrence = {'occurrence_id': 'o', 'source_offset': 1000, 'duration_ms': 3000}
+    with pytest.raises(ValueError, match='does not start at the shot origin'):
+        templates.occurrence_media(shot, occurrence)
+    clip = shot['internal_timeline']['clips'][0]
+    clip.pop('at_ms')
+    clip['at'] = 1
+    with pytest.raises(ValueError, match='does not start at the shot origin'):
+        templates.occurrence_media(shot, occurrence)
+    clip['at'] = 0
+    assert templates.occurrence_media(shot, occurrence)['range'] == [1, 4]
+    clip['from_ms'] = 2000
+    clip['to_ms'] = 10000
+    assert templates.occurrence_media(shot, occurrence)['range'] == [3, 6]
+
+
+def test_write_refuses_marker_in_supplied_array(tmp_path):
+    from astrid.core.generation.preflight import GenerationReadinessError
+
+    path = tmp_path / 'request.json'
+    with pytest.raises(GenerationReadinessError, match=r"leftover marker 'unknown'.*references.*set"):
+        cli.main(['video', '--entry', 'h3', '--template', 'h3:references', '--set', 'duration=1',
+                  '--set', 'prompt="hello"', '--set', 'references=[{"$hole":"unknown"}]', '--write', str(path)])
+    assert not path.exists()

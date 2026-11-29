@@ -98,6 +98,17 @@ def fill(document, assignments=(), shot=None):
         good = {'string': lambda v: isinstance(v, str), 'number': lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v), 'integer': lambda v: isinstance(v, int) and not isinstance(v, bool), 'boolean': lambda v: isinstance(v, bool), 'object': lambda v: isinstance(v, dict), 'array': lambda v: isinstance(v, list)}[typ](value)
         if not good:
             raise ValueError(f'{label(name)} requires {typ}')
+    def reject_nested_markers(value, name):
+        if isinstance(value, dict):
+            if '$hole' in value:
+                raise ValueError(f"leftover marker {value['$hole']!r} in {label(name)}")
+            for child in value.values():
+                reject_nested_markers(child, name)
+        elif isinstance(value, list):
+            for child in value:
+                reject_nested_markers(child, name)
+    for name, value in values.items():
+        reject_nested_markers(value, name)
     used = set()
     def substitute(value):
         if isinstance(value, dict):
@@ -124,16 +135,17 @@ def occurrence_media(shot, occurrence):
     from astrid.core.timeline.shot_composition_projection import (
         _placement_speed,
         _source_offset_seconds,
+        _timeline_clip,
     )
 
     internal = shot.get('internal_timeline') or shot.get('base_internal_timeline') or {}
     tracks = {row.get('id'): row.get('kind') for row in internal.get('tracks', [])}
     clips = [row for row in internal.get('clips', [])
-             if row.get('asset') and tracks.get(row.get('track')) not in ('audio', 'voice', 'voiceover', 'vo', 'music', 'sound', 'sfx')]
+             if (row.get('asset') or row.get('asset_id')) and tracks.get(row.get('track')) not in ('audio', 'voice', 'voiceover', 'vo', 'music', 'sound', 'sfx')]
     if len(clips) != 1:
         choices = ', '.join(str(row.get('id') or row.get('asset')) for row in clips) or 'none'
         raise ValueError(f'occurrence {occurrence.get("occurrence_id")!r} needs one visual media clip; choices: {choices}')
-    clip = clips[0]
+    clip = _timeline_clip(clips[0], path='occurrence.clip')
     if clip.get('clipType', clip.get('type', 'media')) != 'media':
         raise ValueError(f'occurrence {occurrence.get("occurrence_id")!r} clip {clip.get("id")!r} is not plain media')
     if _placement_speed(occurrence.get('speed', 1), path='occurrence') != 1 or clip.get('speed', 1) != 1:
@@ -141,7 +153,9 @@ def occurrence_media(shot, occurrence):
     offset = _source_offset_seconds(occurrence, path='occurrence')
     duration = occurrence.get('duration_ms', 0) / 1000
     clip_at = clip.get('at', 0)
-    start = clip.get('from', 0) + offset - clip_at
+    if clip_at != 0:
+        raise ValueError(f'occurrence {occurrence.get("occurrence_id")!r} clip {clip.get("id")!r} does not start at the shot origin')
+    start = clip.get('from', 0) + offset
     end = start + duration
     if start < clip.get('from', 0) or not duration or 'to' not in clip or end > clip['to']:
         raise ValueError(f'occurrence {occurrence.get("occurrence_id")!r} is not covered by clip {clip.get("id")!r}')
