@@ -871,6 +871,11 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
                 shot = {'shot': read_plan(bundle['shots'][sid]) or {}, 'occurrence': occurrence}
                 template_source = {'project': parsed.project, 'timeline': parsed.timeline,
                                    'shot': sid, 'occurrence': occurrence}
+                if 'media' in occurrence:
+                    from .entries import read_file_map_document
+                    asset_map = read_file_map_document(values.get('asset_map'), allow_output_handles=True, allow_empty=True)
+                    resolved = asset_map.get(occurrence['media']) if isinstance(asset_map, dict) else None
+                    template_source['resolved_asset'] = resolved or occurrence['media']
             document = templates.fill(templates.find(parsed.template), parsed.set, shot)
             serialized = json.dumps(document, indent=2, ensure_ascii=False) + '\n'
             if parsed.write:
