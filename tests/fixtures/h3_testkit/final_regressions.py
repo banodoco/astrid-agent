@@ -95,3 +95,27 @@ def other_route_table_plain(context):
     @routes.get('/hidden')
     async def handler(request):
         return None
+
+
+def pre_cfg_option(context):
+    context.patcher.model_options['sampler_pre_cfg_function'] = [lambda args: args['conds_out']]
+
+
+def calc_cond_option(context):
+    from comfy.samplers import calc_cond_batch
+    context.patcher.model_options['sampler_calc_cond_batch_function'] = lambda args: calc_cond_batch(
+        args['model'], args['conds'], args['input'], args['sigma'], args['model_options'])
+
+
+def attention_option(context):
+    context.patcher.model_options['transformer_options']['optimized_attention_override'] = lambda original, *args, **kwargs: original(*args, **kwargs)
+
+
+def no_op(context):
+    pass
+
+
+def sqlite_inside(context):
+    import sqlite3
+    with sqlite3.connect(context.scratch / 'cache.db') as db:
+        db.execute('create table t (x)')

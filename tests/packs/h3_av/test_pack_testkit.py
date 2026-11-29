@@ -348,3 +348,27 @@ def test_sqlite_connect_outside_scratch_is_refused(tmp_path):
     assert f'write outside managed scratch: {tmp_path / "cache.db"}' in result['findings']
     assert not (tmp_path / 'cache.db').exists()
     assert not receipt.exists()
+
+
+@pytest.mark.parametrize(('builder', 'key'), [
+    ('post_cfg_zero', 'sampler_post_cfg_function'),
+    ('cfg_function_identity', 'sampler_cfg_function'),
+    ('sigma_shift_option', 'minimax_h3_sigma_shift_audio'),
+    ('pre_cfg_option', 'sampler_pre_cfg_function'),
+    ('calc_cond_option', 'sampler_calc_cond_batch_function'),
+    ('attention_option', 'optimized_attention_override'),
+])
+def test_unsupported_sampler_options_are_named(tmp_path, builder, key):
+    result, receipt = final_run(tmp_path, builder)
+    assert result['status'] == 'refused', result
+    assert f'unsupported model option: {key}' in result['findings']
+    assert not receipt.exists()
+
+
+@pytest.mark.parametrize('builder', ['no_op', 'sqlite_inside'])
+def test_empty_footprint_baseline_and_scratch_controls(tmp_path, builder):
+    result, receipt = final_run(tmp_path, builder)
+    assert result['status'] == 'verified compiles', result
+    assert result['observed']['output_matches_baseline'] is True
+    assert result['observed']['model_calls'] == result['observed']['baseline_model_calls'] == 1
+    assert receipt.exists()
