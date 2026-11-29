@@ -166,6 +166,38 @@ def pinned_cpu_install(session, monkeypatch, tmp_path, comfy_source, *, include_
 
 
 @contextlib.contextmanager
+def independent_pinned_cpu_install(tmp_path, comfy_source, *, canonical_sources,
+                                  include_custom_sources=False,
+                                  include_h3_model_inventory=False):
+    """Run the same real CPU installation fixture in an independent root.
+
+    This is for public worker simulations that need a valid path-bound install
+    receipt separate from the controller's host engine root.
+    """
+    import pytest
+    from dataclasses import replace
+    from tests.core.generation.test_engine_custody import session as session_fixture
+
+    isolated_monkeypatch = pytest.MonkeyPatch()
+    session_generator = session_fixture.__wrapped__(tmp_path, isolated_monkeypatch)
+    session = next(session_generator)
+    try:
+        session = (*session[:2], replace(session[2], sources=tuple(canonical_sources)), *session[3:])
+        with pinned_cpu_install(
+            session, isolated_monkeypatch, tmp_path, comfy_source,
+            include_custom_sources=include_custom_sources,
+            include_h3_model_inventory=include_h3_model_inventory,
+        ) as installed:
+            yield installed
+    finally:
+        try:
+            next(session_generator)
+        except StopIteration:
+            pass
+        isolated_monkeypatch.undo()
+
+
+@contextlib.contextmanager
 def owned_cpu_peer(provider, pinned_install, monkeypatch, *, extra_files=()):
     """Serve the slot schemas through the real pinned engine supervisor on CPU."""
     client_engine, _payload, recipe, root, _started, _bootstrap = pinned_install

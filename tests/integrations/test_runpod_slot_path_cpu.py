@@ -62,6 +62,19 @@ def pinned_h3_managed_install(session, monkeypatch, tmp_path, pinned_comfy_sourc
                             include_custom_sources=True, include_h3_model_inventory=True) as installed:
         yield installed
 
+
+@pytest.fixture
+def pinned_worker_h3_managed_install(tmp_path, pinned_comfy_source):
+    """Second real CPU install for the simulated worker's path-bound receipt."""
+    from tests.integrations._pinned_source import independent_pinned_cpu_install
+
+    with independent_pinned_cpu_install(
+        tmp_path / "worker-install-session", pinned_comfy_source,
+        canonical_sources=_PRODUCT_LOAD_RECIPE("comfyui", "linux-x86_64-cu130").sources,
+        include_custom_sources=True, include_h3_model_inventory=True,
+    ) as installed:
+        yield installed
+
 SLOTS = sorted(SLOT_DEFAULTS)
 PROMPTS = {("image", "t2i"): {"prompt": "A red cube on a white tabletop."},
            ("image", "edit"): {"prompt": "Make the cube blue."},
@@ -524,7 +537,7 @@ H3_REQUEST = Path(__file__).resolve().parents[1] / "fixtures" / "h3_cpu" / "requ
 # Slow on purpose: measured about 327 s on hosted Lanes; the suite default is 120 s.
 @pytest.mark.timeout(600)
 def test_h3_av_through_the_runpod_machine(tmp_path, monkeypatch, real_runtime, tuple_sources,
-                                          pinned_h3_managed_install):
+                                          pinned_h3_managed_install, pinned_worker_h3_managed_install):
     """The Matrix continuation request (57 frames, 24 fps, 1024x576 source) through the host bind."""
     import hashlib
     import subprocess
@@ -585,7 +598,7 @@ def test_h3_av_through_the_runpod_machine(tmp_path, monkeypatch, real_runtime, t
     monkeypatch.setattr(GenericPackHost, "_typed_outputs", observe_typed_outputs)
     with _drive(("video", "h3"), tmp_path, monkeypatch, real_runtime, tuple_sources,
                 extra_classes=h3_classes, call=call, machine_identity=True, execute_uploaded_job=True,
-                pinned_install=pinned_h3_managed_install) as (client, project_id, provider, result):
+                pinned_install=pinned_worker_h3_managed_install) as (client, project_id, provider, result):
         (tmp_path / "public-facade-result-summary.json").write_text(json.dumps({
             "ok": result.ok, "task_id": result.task_id, "kernel_attempt_id": result.kernel_attempt_id,
             "run_dir": result.run_dir, "image_paths": result.image_paths,
