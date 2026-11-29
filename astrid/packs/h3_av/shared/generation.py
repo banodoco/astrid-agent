@@ -103,8 +103,9 @@ LIMITS = {
                 "image_port": "first_frame",
                 "status": "compiles",
                 "verification": "Graph compilation only; live node compatibility is unverified.",
-                "source_kind": "captured_workflow",
-                "source_ref": "astrid/packs/h3_av/workflows/lanpaint_h3_av_generalized/workflow.py#105::104 (schema marked unresolved)",
+                "source_kind": "astrid_rule",
+                "source_ref": "Plan 66 CC-15",
+                "node_provenance": "astrid/packs/h3_av/workflows/lanpaint_h3_av_generalized/workflow.py#105::104 (schema marked unresolved)",
             },
         },
         "limits": {
