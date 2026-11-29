@@ -153,6 +153,23 @@ optional `hf_revision` fields. Provider-declared model requirements retain their
 schema-validated repository/revision identity. Both are selected-only requirements,
 covered by the same snapshot digest. Compilation refuses native lock drift.
 
+The native settings fields also bind `runtime` (the existing worker contract),
+`workflow_sources` (relative source names and SHA256 of the native builder/compiler
+and any selected captured bundle), and `host_lock_identity`. The latter is a
+separate selected-only provenance view keyed by graph-selected model destination,
+carrying the host lock repository, revision, path, SHA256, byte size and optional
+URL. It never fills in the graph's missing SHA or size: captured continuation
+assets retain their original null fields. A selected model absent from the host
+lock has null host provenance and continues to admit when still absent; this is
+an explicit limit, not proof of its asset bytes. Unused host models are excluded.
+
+Before graph emission, compilation compares these frozen identities with current
+host facts and selected source bytes, then reconciles actual graph node references,
+used class names, model inventory and worker contract. Captured graphs are checked
+again before their snapshot claims are sealed. Refusals name the claimed and actual
+values and require preparation again. Remote envelope v2 restores this same snapshot
+and applies the same checks without importing or re-admitting providers.
+
 The Character Swap production asset carries size **155110320**, verified from
 the pinned Hugging Face resolve response: `x-linked-etag` matches its existing
 SHA256 and `x-repo-commit` matches the pinned revision. This completes its managed

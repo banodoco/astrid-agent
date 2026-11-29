@@ -160,6 +160,8 @@ def assemble_snapshot(
     job_facts: Mapping[str, Any] | None = None,
     available_requirements: Sequence[str] = (), admitted_actions: Sequence[str] = (),
     requirement_conditions: Sequence[str] = (), native_models: Sequence[Mapping[str, Any]] = (),
+    native_host_lock_identity: Mapping[str, Any] | None = None,
+    native_runtime: Mapping[str, Any] | None = None, native_workflow_sources: Mapping[str, str] | None = None,
 ) -> ContributionSnapshot:
     """Admit once before claim; unused providers add no job requirements or cost.
 
@@ -178,7 +180,7 @@ def assemble_snapshot(
             {'pack': 'h3_av', 'version': '1', 'digest': hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()},
             {'sockets': [], 'footprint': {'writes': [], 'requirements': [], 'refuses': [], 'cost': 0},
              'capabilities': {kind: row},
-             **({'models': native_models} if kind == 'settings' else {})})
+             **({'models': native_models, 'runtime': native_runtime or {}, 'host_lock_identity': native_host_lock_identity or {}, 'workflow_sources': native_workflow_sources or {}} if kind == 'settings' else {})})
         for kind, row in rows.items()
     }
     kinds: dict[str, str] = {k: f'h3_av.{k.lower()}' for k in rows}
@@ -247,7 +249,8 @@ def assemble_snapshot(
     for kind in sorted(set(used_kinds)):
         if kinds[kind] not in external_ids:
             continue  # Native validation retains its existing order and messages.
-        for pair in sorted(rows[kind].get('conflicts', ()), key=lambda item: tuple(sorted(item['features']))):
+        for pair in sorted(rows[kind].get('conflicts', ()), key=lambda item: (tuple(sorted(item['features'])),
+                json.dumps({**thaw(item), 'features': sorted(item['features'])}, sort_keys=True))):
             first, second = sorted(pair['features'])
             if first in features and second in features:
                 raise ValueError(f"{first} and {second}: {pair['reason']}; {pair['fix']}")
@@ -440,14 +443,19 @@ def job_snapshot_facts(job: Mapping[str, Any]) -> tuple[dict[str, Any], list[str
 
 
 def snapshot_for_job(limits: Mapping[str, Any], job: Mapping[str, Any], inputs: ProviderInputs | None = None, *,
-                     native_models: Sequence[Mapping[str, Any]] = ()) -> ContributionSnapshot:
+                     native_models: Sequence[Mapping[str, Any]] = (),
+                     native_host_lock_identity: Mapping[str, Any] | None = None,
+                     native_runtime: Mapping[str, Any] | None = None,
+                     native_workflow_sources: Mapping[str, str] | None = None) -> ContributionSnapshot:
     inputs = inputs or ProviderInputs()
     facts, kinds, conditions = job_snapshot_facts(job)
     facts['parameters'] = inputs.parameters
     return assemble_snapshot(limits, inputs.contributions, selected=inputs.selected,
         used_kinds=[*kinds, *inputs.used_kinds], job_facts=facts,
         available_requirements=inputs.available_requirements, admitted_actions=inputs.admitted_actions,
-        requirement_conditions=conditions, native_models=native_models)
+        requirement_conditions=conditions, native_models=native_models,
+        native_host_lock_identity=native_host_lock_identity,
+        native_runtime=native_runtime, native_workflow_sources=native_workflow_sources)
 
 
 def snapshot_from_job(job: Mapping[str, Any], *, validate_facts: bool = True) -> ContributionSnapshot:

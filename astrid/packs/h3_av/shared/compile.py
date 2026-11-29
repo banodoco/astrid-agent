@@ -1478,8 +1478,71 @@ def _lower_job_compose(state: dict[str, Any]) -> dict[str, Any]:
         extra_manifest={"effective_settings": settings})
 
 
+def _identity_equal(kind: str, claimed: Any, actual: Any) -> None:
+    if claimed != actual:
+        raise CompilationError(f"H3 admitted {kind} drift: claimed {json.dumps(claimed, sort_keys=True)}; actual {json.dumps(actual, sort_keys=True)}; prepare the request again")
+
+
+def _node_identities(rows: Any) -> list[dict[str, Any]]:
+    grouped = {}
+    for row in rows:
+        key = (row.get('repository', row.get('url')), row['commit'])
+        grouped.setdefault(key, set()).update(row.get('classes', row.get('classes_used', [])))
+    return [{'repository': repository, 'commit': commit, 'classes': sorted(classes)}
+            for (repository, commit), classes in sorted(grouped.items())]
+
+
+def _validate_snapshot_host(snapshot: Any, job: Mapping[str, Any]) -> None:
+    """Reconcile admitted identities with the maintained host and captured source."""
+    from .engine_facts import facts
+    from .prepare import _native_host_lock_identity, _native_model_pins, _native_workflow_sources
+    document = snapshot.as_dict()
+    native = next(row['fields'] for row in document['providers'] if row['id'] == 'h3_av.settings')
+    from .generation import native_runtime_requirements
+    _identity_equal('worker pins', native['runtime'], native_runtime_requirements())
+    _identity_equal('workflow sources', native['workflow_sources'], _native_workflow_sources(job))
+    _identity_equal('host lock identity', native['host_lock_identity'], _native_host_lock_identity(native['models']))
+    try:
+        models = _native_model_pins(job)
+    except (ValueError, KeyError, FileNotFoundError) as exc:
+        models = {'unavailable': str(exc)}
+    _identity_equal('model pins', native['models'], models)
+    sources = facts().custom_node_sources()
+    for row in _node_identities(document['node_requirements']):
+        # Native requirements retain their host source key. External requirements
+        # carry an explicit repository and must be supplied by that same host.
+        names = sorted({item['source'] for item in document['node_requirements']
+                        if item.get('repository') == row['repository'] and 'source' in item})
+        pins = ([sources.get(name) for name in names] if names else
+                [pin for pin in sources.values() if pin.repository == row['repository']])
+        actual = [{'repository': pin.repository, 'commit': pin.revision} if pin else None for pin in pins]
+        expected = [{'repository': row['repository'], 'commit': row['commit']} for _ in pins]
+        if not pins:
+            expected = [{'repository': row['repository'], 'commit': row['commit']}]
+        _identity_equal('custom node sources', expected, actual)
+
+
+def _validate_snapshot_graph(snapshot: Any, graph: Any) -> None:
+    document = snapshot.as_dict()
+    nodes = graph.requirements.custom_node_refs or graph.metadata['requirements'].get('custom_node_refs')
+    if nodes is None:
+        nodes = graph.metadata.get('custom_node_packs', {}).values()
+    _identity_equal('native node references', _node_identities(document['node_requirements']), _node_identities(nodes))
+    claimed_classes = sorted({name for row in document['node_requirements'] for name in row['classes']})
+    actual_classes = {node.class_type for node in graph.nodes.values()}
+    _identity_equal('native node usage', claimed_classes, sorted(actual_classes.intersection(claimed_classes)))
+    declared = sorted(document['model_requirements'], key=lambda row: row.get('name', row.get('id', '')))
+    for models in (graph.requirements.models, graph.metadata['model_assets'], graph.metadata['requirements']['models']):
+        _identity_equal('graph model pins', declared, sorted(models, key=lambda row: row.get('name', row.get('id', ''))))
+    native = next(row['fields'] for row in document['providers'] if row['id'] == 'h3_av.settings')
+    _identity_equal('graph worker pins', native['runtime'], graph.requirements.runtime.to_dict())
+    _identity_equal('graph worker pins', native['runtime'], graph.metadata['requirements']['runtime'])
+
+
 def _seal_contribution_snapshot(manifest: dict[str, Any], snapshot: Any) -> dict[str, Any]:
     """Bind the existing admitted snapshot to every native compiler result."""
+    from vibecomfy.cli_loader import load_workflow_any
+    _validate_snapshot_graph(snapshot, load_workflow_any(manifest['workflow']['workflow.py']['path']))
     document = snapshot.as_dict()
     manifest['contribution_snapshot_digest'] = snapshot.digest
     from .contributions import selected_provider_metadata
@@ -1539,6 +1602,7 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
     request, assets, preparation = _job_lowering_inputs(job, bindings, continuation=continuation)
     try:
         validate_snapshot_job(snapshot, job)
+        _validate_snapshot_host(snapshot, job)
     except (ValueError, KeyError, TypeError) as exc:
         raise CompilationError(str(exc)) from exc
     if job["placed"] and not video_owners:
@@ -1563,6 +1627,7 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
     _lower_job_references(state)
     _lower_job_masks(state)
     _lower_job_sample(state)
+    _validate_snapshot_graph(snapshot, state["graph"])
     return _seal_contribution_snapshot(_lower_job_compose(state), snapshot)
 
 
@@ -1570,7 +1635,6 @@ def compile_preparation(preparation: Mapping[str, Any], *, out_dir: str | Path) 
     """Compile one prepared request into immutable runtime bindings and assets."""
     request = _resolved_request(preparation)
     destination = Path(out_dir).expanduser().resolve()
-    destination.mkdir(parents=True, exist_ok=True)
     from .prepare import has_resolved_job_envelope, validate_resolved_job
     if has_resolved_job_envelope(preparation):
         validate_resolved_job(preparation)

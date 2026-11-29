@@ -415,7 +415,11 @@ def test_compile_job_first_frame_branch_emits_bound_graph(tmp_path):
     from astrid.packs.h3_av.shared.contributions import snapshot_for_job
     from astrid.packs.h3_av.shared.generation import LIMITS
     from astrid.packs.h3_av.shared.prepare import _native_model_pins
-    snapshot = snapshot_for_job(LIMITS, job, native_models=_native_model_pins(job))
+    from astrid.packs.h3_av.shared.prepare import _native_workflow_sources, _native_host_lock_identity
+    from astrid.packs.h3_av.shared.generation import native_runtime_requirements
+    snapshot = snapshot_for_job(LIMITS, job, native_models=_native_model_pins(job),
+        native_runtime=native_runtime_requirements(), native_workflow_sources=_native_workflow_sources(job),
+        native_host_lock_identity=_native_host_lock_identity(_native_model_pins(job)))
     job["contribution_snapshot"] = {"document": snapshot.as_dict(), "digest": snapshot.digest}
     bindings = {key: prepared[key] for key in ("assets", "occurrence_bindings", "request_digest")}
     result = compile_job(job, bindings, tmp_path / "compiled")

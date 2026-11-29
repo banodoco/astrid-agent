@@ -233,6 +233,36 @@ def _native_model_pins(job: Mapping[str, Any]) -> list[dict[str, Any]]:
     return list(rows.values())
 
 
+def _native_host_lock_identity(models: list[Mapping[str, Any]]) -> dict[str, Any]:
+    """Selected host provenance; captured graph assets retain their own identity."""
+    from .engine_facts import facts
+    locks = facts().locked_models()
+    result = {}
+    for model in models:
+        destination = f"{model['subdir']}/{model['name']}"
+        pin = locks.get(destination)
+        result[destination] = ({key: getattr(pin, key) for key in
+            ('repository', 'revision', 'path', 'sha256', 'bytes', 'url')} if pin is not None else None)
+    return result
+
+
+def _native_workflow_sources(job: Mapping[str, Any]) -> dict[str, Any]:
+    """Identity of the maintained native builder and selected captured sources."""
+    from .contributions import job_snapshot_facts
+    root = Path(__file__).resolve().parents[1]
+    names = ['shared/generation.py', 'shared/compile.py']
+    if 'continuation' in job_snapshot_facts(job)[2]:
+        folder = 'native_h3_continuation_refs' if job['conditioning'] else 'native_h3_continuation'
+        names.extend(f'workflows/{folder}/{name}' for name in ('workflow.py', 'workflow.vibe.json', 'source.json'))
+    result = {}
+    for name in names:
+        try:
+            result[name] = hashlib.sha256((root / name).read_bytes()).hexdigest()
+        except FileNotFoundError:
+            result[name] = None
+    return result
+
+
 def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str, Any]],
                   measurements: Mapping[str, Any], source_conform: Any,
                   source_binding_asset: str | None = None,
@@ -365,7 +395,11 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
     job = json.loads(json.dumps(json_times(job)))
     from .contributions import snapshot_for_job, snapshot_from_job
     if admitted_snapshot is None:
-        snapshot = snapshot_for_job(LIMITS, job, provider_inputs, native_models=_native_model_pins(job))
+        from .generation import native_runtime_requirements
+        native_models = _native_model_pins(job)
+        snapshot = snapshot_for_job(LIMITS, job, provider_inputs, native_models=native_models,
+            native_host_lock_identity=_native_host_lock_identity(native_models),
+            native_runtime=native_runtime_requirements(), native_workflow_sources=_native_workflow_sources(job))
         job['contribution_snapshot'] = {'document': snapshot.as_dict(), 'digest': snapshot.digest}
     else:
         job['contribution_snapshot'] = admitted_snapshot

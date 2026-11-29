@@ -304,3 +304,40 @@ def test_remote_snapshot_version_missing_changed_and_digest_refuse_before_compil
             entries.build_entry(entries.find_entry('h3'), handoff['inputs'], tmp_path / f'refused-worker-{index}')
         assert str(error.value) == message
         assert not list((tmp_path / f'refused-worker-{index}').rglob('workflow.py'))
+
+
+@pytest.mark.parametrize('field', ['repository', 'revision'])
+def test_restored_controller_snapshot_refuses_different_worker_node_identity(tmp_path, monkeypatch, field):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from astrid.core.generation import engine_facts as host_facts
+    from tests.packs.h3_av.test_provider_snapshot_integration import _engine
+
+    controller = _engine()
+    monkeypatch.setattr(host_facts, 'comfyui_facts', lambda: controller)
+    plan, _, _, _, _ = _controller_plan(tmp_path, monkeypatch)
+    transport = tmp_path / 'identity-transport'
+    transport.mkdir()
+    handoff = _h3_remote_handoff(plan, transport)
+    archive = tmp_path / 'identity-inputs.zip'
+    write_archive(archive, handoff['inputs'], [
+        {'name': 'request', 'type': 'file', 'required': False},
+        {'name': 'asset_map', 'type': 'file_map', 'required': False},
+    ])
+    restored = read_archive(archive, tmp_path / 'identity-worker-inputs')
+    sources = dict(controller.custom_node_sources())
+    key = 'ComfyUI-H3-Motion-Context-MultiRef'
+    claimed = sources[key]
+    sources[key] = replace(claimed, **{field: '1' * 40 if field == 'revision' else 'https://example.org/worker.git'})
+    worker = SimpleNamespace(**{**vars(controller), 'custom_node_sources': lambda: sources, 'extension_facts': {}})
+    monkeypatch.setattr(host_facts, 'comfyui_facts', lambda: worker)
+    hook = entries.entry_hooks(entries.find_entry('h3'))['build']
+    contributions = hook.__globals__['_shared']('contributions')
+    monkeypatch.setattr(contributions, 'assemble_snapshot', lambda *a, **k: pytest.fail('worker re-admitted providers'))
+    with pytest.raises(ValueError) as error:
+        entries.build_entry(entries.find_entry('h3'), restored, tmp_path / 'different-worker')
+    expected = [{'repository': claimed.repository, 'commit': claimed.revision}]
+    actual = [{'repository': sources[key].repository, 'commit': sources[key].revision}]
+    assert str(error.value) == (f'H3 admitted custom node sources drift: claimed {json.dumps(expected, sort_keys=True)}; '
+                                f'actual {json.dumps(actual, sort_keys=True)}; prepare the request again')
+    assert not list((tmp_path / 'different-worker').rglob('compilation.json'))

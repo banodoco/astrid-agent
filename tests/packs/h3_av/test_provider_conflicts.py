@@ -101,3 +101,16 @@ def test_invalid_observation_provenance_never_becomes_an_admitted_rule(evidence,
     first, _ = _providers(pair)
     with pytest.raises(ValueError):
         admit([first], used_kinds=['fixture.tint'] if selected else ['prompt'])
+
+
+@pytest.mark.parametrize('pair_kind', ['model_failure', 'arrangement_limit', 'capability_limit', 'request_validation'])
+@pytest.mark.parametrize('reverse', [False, True])
+def test_duplicate_feature_pair_diagnostics_have_a_complete_stable_order(pair_kind, reverse):
+    first, _ = _providers(_pair(['kind=prompt', 'kind=fixture.tint'], pair_kind))
+    fields = thaw(first.fields)
+    pairs = [{**_pair(['kind=prompt', 'kind=fixture.tint'], pair_kind), 'reason': 'reason A', 'fix': 'fix A'},
+             {**_pair(['kind=fixture.tint', 'kind=prompt'], pair_kind), 'reason': 'reason B', 'fix': 'fix B'}]
+    fields['capabilities']['fixture.tint']['conflicts'] = list(reversed(pairs)) if reverse else pairs
+    with pytest.raises(ValueError) as error:
+        admit([replace(first, fields=fields)], used_kinds=['prompt', 'fixture.tint'])
+    assert str(error.value) == 'kind=fixture.tint and kind=prompt: reason A; fix A'

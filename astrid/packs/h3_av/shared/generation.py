@@ -600,6 +600,16 @@ def select_native_model_pins(locked_models: Mapping[str, Any], job: Mapping[str,
     return names, {key: _model_asset_record(asset) for key, asset in model_assets.items()}
 
 
+def native_runtime_requirements() -> dict[str, Any]:
+    """The existing worker contract, shared by admission and graph emission."""
+    return {
+        "comfy_commit": facts().comfy_commit(),
+        "comfy_version": "==0.36.0",
+        "packages": {"torch": "==2.10.0+cu130", "comfy-kitchen": "==0.2.35", "comfy-aimdo": "==0.5.5"},
+        "launch_flags": ["--use-ck-attention", "--disable-comfy-compiler"],
+    }
+
+
 def build_generation_workflow(inputs: GenerationInputs):
     """Build ordinary H3 nodes and one muxed sink, ready for canonical emission.
 
@@ -704,12 +714,7 @@ def build_generation_workflow(inputs: GenerationInputs):
         capability="video", template_id="h3_av_reference_generation",
         models=model_assets,
         requirements={
-            "runtime": {
-                "comfy_commit": facts().comfy_commit(),
-                "comfy_version": "==0.36.0",
-                "packages": {"torch": "==2.10.0+cu130", "comfy-kitchen": "==0.2.35", "comfy-aimdo": "==0.5.5"},
-                "launch_flags": ["--use-ck-attention", "--disable-comfy-compiler"],
-            },
+            "runtime": native_runtime_requirements(),
             "custom_node_refs": [
                 {"slug": "ComfyUI-H3-Motion-Context-MultiRef", "source": "git",
                  "url": motion.repository,
