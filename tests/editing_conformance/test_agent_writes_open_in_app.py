@@ -1034,7 +1034,19 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     authored = copy.deepcopy(plan.bundle['parent']['config'])
     edited = Checkout(plan.bundle, path=tmp_path / 'native-draft.json')
     edited.save(quiet=True)
-    parent = Checkout.load(edited.path).bundle['parent']
+    saved = Checkout.load(edited.path).bundle
+    def check_ms(value, path='$'):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                current = f'{path}.{key}'
+                if key.endswith('_ms') and item is not None:
+                    assert type(item) is int, f'{current}={item!r}'
+                check_ms(item, current)
+        elif isinstance(value, list):
+            for index, item in enumerate(value):
+                check_ms(item, f'{path}[{index}]')
+    check_ms(saved)
+    parent = saved['parent']
     path = tmp_path / 'provider.json'
     path.write_text(json.dumps({'config': parent['config'], 'registry': parent['registry'],
                                 'bundle': parent['config']['bundle']}))
