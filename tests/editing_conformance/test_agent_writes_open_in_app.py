@@ -642,3 +642,31 @@ def test_negative_app_preflights(missing, tmp_path):
     assert {'checkout': 'App checkout missing', 'node_modules': 'App node_modules missing',
             'parser': 'timelineBundle.ts'}[missing] in result.stderr
     print(f'{missing} preflight:', result.stderr.strip())
+
+
+def test_native_timeline_duplicate_pure_with_source_fixture(tmp_path):
+    from astrid.sdk.timeline.commands import execute
+    from astrid.sdk.timeline.commit import bundle_from_document
+    from tests.sdk.test_timeline_commit_provider_document import document_fixture
+    from tests.editing_conformance.test_pristine_initialize import empty_document
+
+    source_doc = document_fixture(shared=False)
+    source = bundle_from_document(source_doc)
+    target_doc = empty_document()
+    target_doc['timeline_id'] = 'destination'
+    target = bundle_from_document(target_doc)
+    parent = source_doc['parent_revision']
+    source_ref = {'project_id': source_doc['project_id'], 'timeline_id': source_doc['timeline_id'],
+                  'revision_id': parent['revision_id'], 'content_digest': parent['content_digest'],
+                  'publication_id': 'fixture-publication'}
+    command = {'schema_version': 1, 'op': 'timeline.duplicate', 'version': '1', 'select': 'parent',
+               'args': {'source_ref': source_ref, 'shots': {'chapter-shot': 'copied-shot'},
+                        'occurrences': {'occ-a': 'copied-occurrence'}}}
+    def fixture_source(ctx):
+        ctx.source_copy = source
+        return []
+    plan = execute(target, [command], resolve_inputs=fixture_source)
+    assert plan.bundle['placements'][0]['occurrence_id'] == 'copied-occurrence'
+    path = tmp_path / 'pure-bundle.json'
+    path.write_text(json.dumps(plan.bundle, sort_keys=True))
+    assert json.loads(path.read_text()) == plan.bundle
