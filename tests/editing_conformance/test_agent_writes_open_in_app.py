@@ -985,7 +985,7 @@ def test_native_params_saved_child_loader(tmp_path):
     assert clip['params'] == expected
 
 
-@pytest.mark.parametrize('operation', ['doc.patch', 'clip.move', 'clip.trim', 'clip.split', 'clip.set', 'clip.set-params',
+@pytest.mark.parametrize('operation', ['doc.patch', 'occurrence.create', 'clip.move', 'clip.trim', 'clip.split', 'clip.set', 'clip.set-params',
                                        'clip.add', 'clip.add-media', 'clip.delete', 'track.create', 'track.set'])
 def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     import copy
@@ -1019,6 +1019,10 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         from astrid.sdk.timeline._command_state import ABSENT
         from tests.editing_conformance.test_doc_patch_v2 import change, patch
         command = patch(change(['config', 'qualifier'], ABSENT, {'value': 1}))
+    elif operation == 'occurrence.create':
+        from astrid.sdk.timeline.native_occurrence_create import capture_occurrence_create
+        command = capture_occurrence_create(original, 'fixture-born-occ', 'fixture-born-shot',
+                                            name='Fixture born', track='picture', on=4, duration=1)
     elif operation == 'clip.move':
         command = capture_move(original, ref, 2)
     elif operation == 'clip.trim':
@@ -1064,6 +1068,8 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
             for index, item in enumerate(value):
                 check_ms(item, f'{path}[{index}]')
     check_ms(saved)
+    if operation == 'occurrence.create':
+        assert any(row['occurrence_id'] == 'fixture-born-occ' for row in saved['placements'])
     parent = saved['parent']
     path = tmp_path / 'provider.json'
     path.write_text(json.dumps({'config': parent['config'], 'registry': parent['registry'],
