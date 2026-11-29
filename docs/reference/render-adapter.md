@@ -148,7 +148,12 @@ adapter; it is not an alternate setup path for normal Astrid users:
    **10.8.2**; `.node-version` records the pin)
 2. Running `python3 scripts/reshape/remotion_gate.py install` from the repo
    root. This runs `npm ci` against `remotion/package-lock.json`, with a
-   2-GiB free-space safety floor, and never uses `npx`.
+   2-GiB free-space safety floor, and never uses `npx`. It does not download
+   the render browser: run `node remotion/scripts/fetch-shared-browser.mjs`
+   from `remotion/` once (the Astrid installer does this for you), or point
+   `ASTRID_REMOTION_BROWSER_EXECUTABLE` at an existing browser. The shared
+   copy lives under `~/Library/Caches` (macOS), `$XDG_CACHE_HOME` or
+   `~/.cache` (Linux), or `%LOCALAPPDATA%` (Windows), in `astrid-remotion-browser/`.
 3. Invoking `rendering.render` with `ASTRID_NODE_EXECUTABLE` set to that
    absolute Node path (the gate exports this for its test process)
 
