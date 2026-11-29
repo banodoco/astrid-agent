@@ -59,15 +59,10 @@ class _Client:
 
 def _inputs(tmp_path: Path, source: str, mask: str, supplied: dict[str, str] | None = None) -> dict:
     request = {
-        "version": 1,
-        "operation": "edit",
-        "source": {"asset": source, "range": [0, 1]},
-        "output": {"duration": 1},
-        "content": {"prompt": "Keep the scene."},
-        "changes": {"video": [{"during": [0, 1], "area": {"full_frame": True},
-                                  "action": "generate", "mask_asset": mask}], "audio": []},
-        "references": [],
-        "overrides": {},
+        "version": 2, "duration": 1, "prompt": "Keep the scene.",
+        "media": [{"id": "source", "asset": source, "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0, 1],
+                   "edit": [{"stream": "video", "during": [0, 1], "mask": {"asset": mask}}]}],
     }
     path = tmp_path / "request.json"
     path.write_text(json.dumps(request), encoding="utf-8")
@@ -281,7 +276,7 @@ def test_selected_video_build_uses_inspected_documents(selected_video, monkeypat
 
     def change_documents(*args, **kwargs):
         edited = json.loads(expected)
-        edited["source"]["asset"] = _digest(b"outside-project")
+        edited["media"][0]["asset"] = _digest(b"outside-project")
         request.write_text(json.dumps(edited), encoding="utf-8")
         document.write_text(json.dumps({"__astrid_h3_prepared__": "replace.json"}), encoding="utf-8")
 
