@@ -1878,6 +1878,10 @@ def _exact_delivery_audio_clock(preparation: Mapping[str, Any], owners=None, *,
                           if item["asset"] == binding.get("prepared_asset", binding["asset"])), {})
             if not asset.get("path") or not Path(asset["path"]).is_file():
                 return 48000, total
+            if not binding.get("prepared_sha256") and _probe(Path(asset["path"])) is None:
+                # Metadata-only provisional inputs cannot establish a native
+                # clock yet. Known or measurable sources still authenticate.
+                return 48000, total
         audio_source, offset = _occurrence_source(preparation, row)
         streams = _streams(_probe(audio_source), "audio")
         if len(streams) == 1:
