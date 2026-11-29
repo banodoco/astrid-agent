@@ -240,7 +240,7 @@ def probe_ports(ports, *, get_json=None):
         responders[port] = responder
         try:
             stats = get_json(port, "/system_stats")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - unknown probe failures are inconclusive
             responder["kind"] = failure_kind(exc)
             continue
         if not (
@@ -254,7 +254,7 @@ def probe_ports(ports, *, get_json=None):
         responder["version"] = _string(stats["system"].get("comfyui_version"))
         try:
             responder["base_dir"] = _folder_base(get_json(port, "/internal/folder_paths"))
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - failed folder evidence cannot identify Desktop
             if _permission_denied(exc):
                 responder["kind"] = "denied"
             # Healthy ComfyUI without folder evidence remains unidentified.

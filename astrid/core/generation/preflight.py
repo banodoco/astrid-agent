@@ -530,7 +530,7 @@ def _empty_discovery(scan):
         url = f"http://127.0.0.1:{port}"
         try:
             stats = _comfy_get_json(url, "/system_stats")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - only positive refusal permits absence
             if _connection_refused(exc):
                 continue
             reason = _failure_kind(exc)
@@ -550,7 +550,7 @@ def _empty_discovery(scan):
     # Pinokio being unavailable is not itself evidence of a refused connection.
     try:
         local._get_json(local._PINOKIO_INFO_URL, timeout=local._PINOKIO_REQUEST_TIMEOUT_SECONDS)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - an unknown Pinokio failure leaves discovery incomplete
         if _connection_refused(exc):
             # On Windows an absent APPDATA prevents a complete config read.
             import os
