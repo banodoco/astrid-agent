@@ -730,7 +730,7 @@ def test_occurrence_delivery_uses_each_trim_and_exact_stereo_clock(tmp_path: Pat
 
     source = tmp_path / "source.mkv"
     voice = tmp_path / "stereo.wav"
-    samples = array("h", [0]) * (24000 * 2)
+    samples = array("h", [0]) * (32000 * 2)
     for origin in (2000, 14000):
         for relative, left, right in ((0, -30000, 12001), (1, 0, -27003),
                                       (17, 31001, 0), (1999, -7001, 22003)):
@@ -742,7 +742,7 @@ def test_occurrence_delivery_uses_each_trim_and_exact_stereo_clock(tmp_path: Pat
         wav.setframerate(48000)
         wav.writeframes(samples.tobytes())
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
-                    "testsrc=size=1024x576:rate=24", "-i", str(voice), "-frames:v", "12",
+                    "testsrc=size=1024x576:rate=24", "-i", str(voice), "-frames:v", "16",
                     "-c:v", "ffv1", "-pix_fmt", "gbrp", "-c:a", "pcm_s16le", str(source)], check=True)
     generated = tmp_path / "generated.mkv"
     tick_samples = round(frames * 2000 / 1200) * 1200
@@ -806,6 +806,27 @@ def test_occurrence_delivery_uses_each_trim_and_exact_stereo_clock(tmp_path: Pat
     restored_pcm, _ = compose_module._decode_exact_pcm(Path(restored["candidate"]["path"]))
     assert restored_pcm[:4000 * 4] == original[2000 * 4:6000 * 4]
     assert rgb(restored["candidate"]["path"])[:2 * frame_size] == original_rgb[frame_size:3 * frame_size]
+    trimmed_request = normalize_request({"version": 2, "prompt": "Deliver only the selected trim.",
+        "duration": "5/24", "media": [
+            {"id": "trim", "asset": "clip", "role": "timeline", "modality": "video",
+             "at": {"frame": 0}, "range": [{"frame": 1}, {"frame": 6}]}]})
+    trimmed_prepared = prepare_request(trimmed_request, asset_map={"clip": str(source)})
+    trimmed = compose_candidate(preparation=trimmed_prepared, generated=generated, source=source,
+                                 out_dir=tmp_path / "trimmed")
+    assert verify_candidate(preparation=trimmed_prepared, composition=trimmed,
+                            source=source)["preservation"]["exact_delivery"]["status"] == "byte_identical"
+    # Fully covered placements compare the selected bytes, not container hashes.
+    contiguous_request = normalize_request({"version": 2, "prompt": "Keep adjacent occurrences.",
+        "duration": f"{frames}/24", "media": [
+            {"id": "first", "asset": "clip", "role": "timeline", "modality": "video",
+             "at": {"frame": 0}, "range": [{"frame": 1}, {"frame": 3}]},
+            {"id": "second", "asset": "clip", "role": "timeline", "modality": "video",
+             "at": {"frame": 2}, "range": [{"frame": 7}, {"frame": 7 + frames - 2}]}]})
+    contiguous_prepared = prepare_request(contiguous_request, asset_map={"clip": str(source)})
+    contiguous = compose_candidate(preparation=contiguous_prepared, generated=generated, source=source,
+                                   out_dir=tmp_path / "contiguous")
+    assert verify_candidate(preparation=contiguous_prepared, composition=contiguous,
+                            source=source)["preservation"]["exact_delivery"]["status"] == "byte_identical"
     # An off-by-one shift in either channel is not a similarity claim.
     corrupted = tmp_path / "shifted.wav"
     shifted = bytearray(delivered)

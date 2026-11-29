@@ -1765,10 +1765,15 @@ def _occurrence_audio_baseline(preparation: Mapping[str, Any], source: Path,
     timeline = [item for item in preparation["request"].get("media", [])
                 if item.get("role") == "timeline"]
     # The ordinary one-clip baseline already has the correct coordinate system.
-    if len(timeline) == 1 and timeline[0].get("modality") == "video":
+    if (len(timeline) == 1 and timeline[0].get("modality") == "video"
+            and timeline[0].get("resolved_at", {}).get("value") == 0):
         row = next(row for row in job["placed"] if row["occurrence"] == timeline[0]["occurrence_id"])
         prepared_source, _ = _occurrence_source(preparation, row)
-        return prepared_source, False
+        needs_trim = _probe(prepared_source) is not None and (
+            _source_offset(preparation) != 0
+            or _video_coverage(prepared_source)["frames"] != job["canvas"]["frames"]
+        )
+        return prepared_source, needs_trim
     if not owners:
         return source, False
     width, height = _video_dimensions(_probe(source), role="source")

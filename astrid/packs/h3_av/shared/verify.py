@@ -384,7 +384,15 @@ def verify_candidate(
         _covers_whole(protected_video, schedule.get("duration"))
         and _covers_whole(protected_audio, schedule.get("duration"))
     )
-    if schedule.get("source_protected") or wholly_protected:
+    if (schedule.get("source_protected") or wholly_protected) and exact_delivery is not None:
+        # A selected range or several adjacent occurrences need not share a
+        # container hash with the assembled baseline. The oracle above has
+        # compared every owned frame, sample and channel in the final file.
+        preservation_status = (
+            "exact_whole_file_match" if source_path is not None and _sha256(source_path) == actual_digest
+            else "protected_sample_evidence"
+        )
+    elif schedule.get("source_protected") or wholly_protected:
         if source_path is None:
             raise VerificationError("a source is required to verify a protected request")
         if not protected_video or not protected_audio:
