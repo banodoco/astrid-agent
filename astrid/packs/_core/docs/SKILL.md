@@ -20,6 +20,7 @@ Astrid commands here run through the launcher; its path on each OS is in the [as
 On Windows, replace the Linux prefix with `& "$env:LOCALAPPDATA\Astrid\run-astrid.cmd"`,
 for example `& "$env:LOCALAPPDATA\Astrid\run-astrid.cmd" projects list --json`.
 PowerShell continues lines with a backtick, not `\`.
+From a source checkout there is no launcher: run the CLI as a Python module with `PYTHONPATH` and `ASTRID_RUNTIME_DATA_ROOT` set, as in [running from source](https://github.com/banodoco/astrid-agent/blob/main/docs/setup/run-from-source.md).
 
 Choose the route by the requested result. Read only that route's guidance:
 
@@ -88,7 +89,7 @@ synced skill. The Runtime owns all work; find it only through these commands.
 3. Start a project with `astrid projects create <slug> --name "<name>" --select`;
    create its timeline with `astrid timelines create --name "<name>"`.
 4. Read [timeline editing](../../timeline/docs/SKILL.md) to edit and look.
-5. Name the project and timeline in your reply, with the editor link.
+5. Name the project and timeline in your reply, with the editor link (build it as in the [timeline skill](../../timeline/docs/SKILL.md#look-and-report)).
 
 If the Runtime is unavailable, run the Astrid install line again.
 

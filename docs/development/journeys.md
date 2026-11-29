@@ -44,8 +44,10 @@ python -m astrid_runtime run --profile astrid --data-root "$SCRATCH_ROOT" \
   --source-manifest "$SCRATCH_ROOT/source-manifest.json" --hosted-origin off
 ```
 
-`run` stays in the foreground; press Ctrl+C to stop it. The `sandbox` process-control setting is selected during
-workspace creation, and `--hosted-origin off` leaves out the browser door.
+`run` stays in the foreground; press Ctrl+C to stop it. Its log is in the platform log directory, not under
+`$SCRATCH_ROOT`. The `sandbox` process-control setting is selected during
+workspace creation, and `--hosted-origin off` leaves out the browser door. For the full stack (Remotion rendering,
+the editor and the `python -m astrid` CLI), see [Run Astrid from source](../setup/run-from-source.md).
 
 ```sh
 python -m astrid dev journey --tier smoke \
