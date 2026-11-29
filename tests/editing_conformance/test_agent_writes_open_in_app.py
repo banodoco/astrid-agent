@@ -840,3 +840,48 @@ def test_native_bundle_saved_app_loader(fixture, tmp_path):
     for track in parent['config'].get('tracks', []):
         assert loaded['clipOrder'][track['id']] == [c['id'] for c in authored if c['track'] == track['id']]
     assert any(loaded['clipOrder'].values())
+
+
+def test_native_restructure_saved_app_loader(tmp_path):
+    import copy
+    from astrid.sdk.timeline.commands import execute
+    from astrid.sdk.timeline.commit import _digest, _manifest, bundle_from_document
+    from tests.sdk.test_timeline_restructure import flat_film
+
+    film = flat_film()
+    occurrence = copy.deepcopy(film['placements'][0])
+    occurrence['shot_revision_id'] = 'shot-r'
+    shot_source = film['shots']['film']
+    internal = copy.deepcopy(shot_source['internal_timeline'])
+    internal['bundle'] = {'schema_version': 1, 'itemsBySchemaRef': {}}
+    for index, entry in enumerate(internal['registry']['assets'].values(), start=1):
+        entry['media_id'] = 'sha256:' + str(index) * 64
+    internal_revision = {'timeline_id': 't', 'revision_id': 'internal-r', 'payload': internal,
+                         'content_digest': _digest(internal)}
+    shot_payload = copy.deepcopy(shot_source['payload'])
+    shot_payload['internal_timeline_revision_id'] = 'internal-r'
+    shot = {'shot_id': 'film', 'revision_id': 'shot-r', 'internal_timeline_revision_id': 'internal-r',
+            'payload': shot_payload, 'content_digest': _digest(shot_payload)}
+    parent = copy.deepcopy(film['parent'])
+    parent['config']['bundle'] = {'schema_version': 1, 'itemsBySchemaRef': {}}
+    parent['occurrences'] = [occurrence]
+    parent_revision = {'revision_id': 'parent-r', 'payload': parent, 'content_digest': _digest(parent)}
+    media = [{'media_id': entry['media_id'], 'content_digest': entry['media_id']}
+             for entry in internal['registry']['assets'].values()]
+    document = {'schema_version': 1, 'project_id': 'p', 'timeline_id': 't', 'parent_revision': parent_revision,
+                'shot_revisions': [shot], 'internal_timeline_revisions': [internal_revision],
+                'dependency_manifest': _manifest([shot], [internal_revision], media, [])}
+    command = {'schema_version': 1, 'op': 'timeline.restructure', 'version': '1', 'select': 'parent', 'args': {}}
+    plan = execute(bundle_from_document(document), [command])
+    assert len(plan.bundle['placements']) == 3
+    checkout = Checkout(plan.bundle, path=tmp_path / 'draft.json')
+    checkout.save(quiet=True)
+    saved = Checkout.load(checkout.path).bundle
+    child = next(iter(saved['shots'].values()))['internal_timeline']
+    saved_parent = {'config': child, 'registry': child['registry']}
+    path = tmp_path / 'provider.json'
+    path.write_text(json.dumps({'config': saved_parent['config'], 'registry': saved_parent.get('registry', {'assets': {}}),
+                                'bundle': saved_parent['config']['bundle']}))
+    result = open_bundle(path)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)['config']['clips'] == saved_parent['config']['clips']
