@@ -423,3 +423,29 @@ def test_native_restore_pure_record(tmp_path):
     path = tmp_path / 'restore-record.json'
     path.write_text(json.dumps(plan.records, sort_keys=True))
     assert json.loads(path.read_text()) == plan.records
+
+
+def test_detached_cli_apply_sheet_app_loader(tmp_path, monkeypatch):
+    from astrid.packs.timeline import cli as timeline_cli
+    from astrid.sdk.timeline_sheet import render_sheet
+    from tests.editing_conformance.app_open.fixture_recipe import build
+
+    checkout = build(tmp_path)
+    checkout.save(quiet=True)
+    sheet = render_sheet(Checkout.load(checkout.path))
+    old = '  1.00   picture  video   video       video'
+    new = '  1.00   picture  video   video       video  on c1 +2s'
+    assert old in sheet
+    sheet_path = tmp_path / 'edit.sheet'
+    sheet_path.write_text(sheet.replace(old, new))
+    monkeypatch.setattr(timeline_cli, '_edit_checkout', lambda parsed: Checkout.load(checkout.path))
+    parsed = timeline_cli.build_parser(None).parse_args(['apply', 'cut', str(sheet_path), '--project', 'p'])
+    assert parsed.handler(parsed) == 0
+    parent = Checkout.load(checkout.path).bundle['parent']
+    seed = tmp_path / 'provider.json'
+    seed.write_text(json.dumps({'config': parent['config'], 'registry': parent['registry'],
+                                'bundle': parent['config']['bundle']}))
+    result = open_bundle(seed)
+    assert result.returncode == 0, result.stderr
+    loaded = json.loads(result.stdout)
+    assert next(action for row in loaded['rows'] for action in row['actions'] if action['id'] == 'video')['start'] == 2
