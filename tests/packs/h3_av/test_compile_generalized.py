@@ -357,3 +357,52 @@ def test_v1_sequential_operations_remain_fail_closed(tmp_path, valid_h3_av_sourc
             _prepared(tmp_path, request, source_path=valid_h3_av_source),
             out_dir=tmp_path / "compiled",
         )
+
+
+def test_lower_job_model_preserves_branch_selection():
+    from types import SimpleNamespace
+    from astrid.packs.h3_av.shared.compile import _lower_job_model
+
+    branches = [{"id": "first", "encoder": "FirstFrame"}]
+    state = {
+        "job": {"canvas": {"width": 1024, "height": 576, "frames": 24},
+                "prompt": "A scene.", "model": {"base": "model"},
+                "sampling": {"steps": 8, "seed": 1}, "branches": branches},
+        "request": SimpleNamespace(value={"settings": {"adapter": None,
+            "turbo": {"strength": 0.95, "enabled": True}}}),
+    }
+    _lower_job_model(state)
+    assert state["inputs"].branches == tuple(branches)
+
+
+def test_compile_job_first_frame_branch_emits_bound_graph(tmp_path):
+    from PIL import Image
+    from vibecomfy.cli_loader import load_workflow_any
+    from astrid.packs.h3_av.shared.compile import compile_job
+    from astrid.packs.h3_av.shared.generation import describe_capabilities
+
+    reference = tmp_path / "reference.png"
+    Image.new("RGB", (64, 64), "blue").save(reference)
+    prepared = prepare_request(normalize_request({
+        "version": 2, "duration": 1, "prompt": "A subject waves.",
+        "media": [{"id": "subject", "asset": "subject", "role": "reference", "modality": "image"}],
+    }), asset_map={"subject": str(reference)})
+    job = prepared["job"]
+    job["branches"] = [{"id": "first", "encoder": "FirstFrame"}]
+    bindings = {key: prepared[key] for key in ("assets", "occurrence_bindings", "request_digest")}
+    result = compile_job(job, bindings, tmp_path / "compiled")
+    graph = load_workflow_any(result["workflow"]["workflow.py"]["path"]).compile("api", run_inputs=result["workflow_inputs"])
+    target = next(row for row in graph.values() if row["class_type"] == "MiniMaxH3ImageToVideo")
+    values = target["inputs"]
+    assert values["prompt"] == job["prompt"]
+    assert (values["width"], values["height"], values["length"]) == (1024, 576, 39)
+    assert graph[values["first_frame"][0]]["inputs"]["image"] == result["workflow_inputs"]["reference_0"]
+    assert graph[values["clip"][0]]["class_type"] == "CLIPLoader"
+    assert graph[values["vae"][0]]["class_type"] == "VAELoader"
+    assert "last_frame" not in values
+    row = describe_capabilities()["reference"]["encoders"]["FirstFrame"]
+    assert row["node"] == target["class_type"]
+    assert row["source_kind"] in {"node_schema", "model_card", "astrid_rule"}
+    assert row["source_ref"] == "Plan 66 CC-15"
+    assert "schema marked unresolved" in row["node_provenance"]
+    assert "unverified" in row["verification"]

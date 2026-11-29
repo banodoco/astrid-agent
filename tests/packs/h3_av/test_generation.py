@@ -902,3 +902,39 @@ def test_canvas_is_visible_in_dry_run_and_retained_hook_plan(tmp_path):
     shutil.copyfile(state, retained)
     shutil.rmtree(tmp_path / "work")
     assert json.loads(retained.read_text())["plan"]["size"] == expected
+
+
+def test_first_frame_branch_compiles_native_inputs_and_preserves_omni():
+    from astrid.packs.h3_av.shared.generation import build_generation_workflow
+
+    inputs = generation_inputs_from_bindings(
+        references=["portrait.png"], prompt="A scene.", frames=24,
+        model="minimax_h3_ref2va_pruned_int8_convrot.safetensors", steps=8, seed=1,
+    )
+    legacy = build_generation_workflow(inputs).compile("api", run_inputs={"reference_0": "portrait.png"})
+    omni = build_generation_workflow(replace(inputs, branches=({"id": "omni", "encoder": "Omni"},))).compile(
+        "api", run_inputs={"reference_0": "portrait.png"})
+    assert json.dumps(legacy, separators=(",", ":")) == json.dumps(omni, separators=(",", ":"))
+
+    graph = build_generation_workflow(replace(inputs, branches=({"id": "first", "encoder": "FirstFrame"},)))
+    api = graph.compile("api", run_inputs={"reference_0": "portrait.png"})
+    target = next(row for row in api.values() if row["class_type"] == "MiniMaxH3ImageToVideo")
+    values = target["inputs"]
+    assert {key: values[key] for key in ("prompt", "width", "height", "length")} == {
+        "prompt": "A scene.", "width": 1024, "height": 576, "length": 24,
+    }
+    assert api[values["first_frame"][0]]["class_type"] == "LoadImage"
+    assert api[values["clip"][0]]["class_type"] == "CLIPLoader"
+    assert api[values["vae"][0]]["class_type"] == "VAELoader"
+    assert "last_frame" not in values
+
+
+def test_first_frame_branch_rejects_incompatible_references():
+    from astrid.packs.h3_av.shared.generation import build_generation_workflow
+
+    inputs = generation_inputs_from_bindings(
+        references=[], prompt="A scene.", frames=24,
+        model="minimax_h3_ref2va_pruned_int8_convrot.safetensors", steps=8, seed=1,
+    )
+    with pytest.raises(ValueError, match="exactly one image"):
+        build_generation_workflow(replace(inputs, branches=({"encoder": "FirstFrame"},)))
