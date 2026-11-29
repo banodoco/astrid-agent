@@ -69,7 +69,7 @@ def test_h3_plain_request_has_equivalent_v2_intent(reference):
         plain,
         {reference: f"/x/{reference}"}, Facts)
     pack = Path("astrid/packs/h3_av")
-    jsonschema.validate(document, json.loads((pack / "schemas/request.v1.json").read_text()))
+    jsonschema.validate(document, json.loads((pack / "schemas/request.v2.json").read_text()))
     media = ({"id": "look", "asset": reference, "role": "reference", "modality": "image"}
              if reference == "image_ref" else
              {"id": "source", "asset": reference, "role": "timeline", "modality": "video",
