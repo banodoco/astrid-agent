@@ -226,7 +226,7 @@ def test_unknown_adapter_id_is_structural_but_refused_by_admission() -> None:
     {"guidance": 0.4, "guidance_scale": 0.4},
     {"guidance": 0.4, "turbo": {"strength": 0.4}},
     {"turbo": {"enabled": 1}},
-])
+], ids=["settings1", "settings2", "settings3", "settings4", "settings5", "settings6", "settings7", "settings8"])
 def test_invalid_adapter_and_turbo_contract_fails_in_schema_or_normalizer(settings: dict) -> None:
     raw = _request(adapter=False)
     raw["settings"] = settings
