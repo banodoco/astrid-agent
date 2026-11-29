@@ -667,8 +667,11 @@ def ladder_summary(ladder, *, url=None, installation=None):
 
 
 def _separate_copy():
+    # Release 16 has no qualified managed installer. A selected compute
+    # witness is not installer availability; never construct install argv.
     return {"kind": "separate_copy", "owner": "plan-94", "available": False,
-            "step": "Set up a separate copy of ComfyUI, with your consent."}
+            "step": "Managed ComfyUI install is not available in Release 16. "
+                    "For a separate copy, manually install and start your own ComfyUI."}
 
 
 def ladder_next_action(ladder, *, url=None, installation=None, choices=None, bound=True):
@@ -698,6 +701,13 @@ def ladder_next_action(ladder, *, url=None, installation=None, choices=None, bou
         step = f"Check the {stop['rung']} step ({stop['reason'] or 'not checked'}), then ask me to check again."
         return make_next_action("person", step, then_argv=command)
     step = wording["step"].format(url=url or "auto")
+    if stop["reason"] == "no_install_found":
+        # The person can still name an existing endpoint. If there is none,
+        # manual setup is the route, not an executable managed-install offer.
+        step += " " + alternative["step"]
+        if _platform() == "linux":
+            step += " On Linux without a GPU, use ComfyUI's CPU mode."
+        step += " Once it is running, ask me to recheck its local address."
     if wording["who"] == "agent":
         return make_next_action("agent", step, argv=command)
     return make_next_action("person", step, then_argv=command, alternative=alternative)
