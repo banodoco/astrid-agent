@@ -99,6 +99,16 @@ def test_wait_terminal_tolerates_the_restart_and_returns_on_updated(door):
     assert all(method == "GET" and path == "/api/runtime/v1/update/status" for method, path, _ in server.requests)
 
 
+def test_wait_terminal_requires_the_specified_rollback_outcome(door):
+    assert hosted.wait_terminal(door((200, terminal('rolled_back'))).url, OPERATION, timeout=30,
+                                interval=0, expected_outcome='rolled_back')['outcome'] == 'rolled_back'
+    with pytest.raises(RuntimeError):
+        hosted.wait_terminal(door((200, terminal('failed'))).url, OPERATION, timeout=30,
+                             interval=0, expected_outcome='rolled_back')
+    with pytest.raises(ValueError):
+        hosted.wait_terminal('http://unused', OPERATION, timeout=1, expected_outcome='failed')
+
+
 @pytest.mark.parametrize("outcome", ["failed", "rolled_back"])
 def test_wait_terminal_fails_on_any_other_outcome(door, outcome):
     with pytest.raises(RuntimeError, match=outcome):
@@ -208,6 +218,29 @@ class FakeIntercept:
 
     def hits(self):
         return list(self.log)
+
+
+def test_hosted_rollback_keeps_failure_evidence_and_observes_frequently(tmp_path, monkeypatch):
+    make_app(tmp_path, monkeypatch)
+    FakeIntercept.instances.clear()
+    seen = {}
+    def post(base):
+        FakeIntercept.instances[0].log += [{'path': '/install-manifest.json', 'status': 200},
+                                          {'path': '/install', 'status': 200}]
+        return {'status': 202, 'operation_id': OPERATION}
+    def wait(base, operation, **kwargs):
+        seen.update(kwargs)
+        return terminal('rolled_back')
+    monkeypatch.setattr(hosted, 'post_update', post)
+    monkeypatch.setattr(hosted, 'wait_terminal', wait)
+    monkeypatch.setattr(hosted, 'capture_update_evidence', lambda root, evidence, *, failed: seen.update(failed=failed))
+    tick = lambda status: None
+    result = hosted.run_hosted_update(python='p', app=tmp_path, manifest=b'{}', door_base='http://127.0.0.1:1/x',
+                                      root=tmp_path, evidence=tmp_path, intercept=FakeIntercept,
+                                      expected_outcome='rolled_back', tick=tick, tick_every=1)
+    assert result['final']['outcome'] == 'rolled_back'
+    assert seen['failed'] is True and seen['expected_outcome'] == 'rolled_back'
+    assert seen['tick'] is tick and seen['tick_every'] == 1
 
 
 def make_app(tmp_path, monkeypatch):
