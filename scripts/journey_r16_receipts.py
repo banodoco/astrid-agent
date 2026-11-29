@@ -17,6 +17,56 @@ else:
 OPERATION = re.compile(r'^[0-9a-f]{32}$')
 
 
+def failed_hosted_attempt_errors(record: dict, journal: dict, candidate: dict, staged: dict) -> list[str]:
+    """Bind the failed request, staged manifest and transaction to the same candidate.
+
+    This is only one part of the receipt: it does not establish why health
+    verification failed, that a candidate save occurred, or cleanup of a fault.
+    ``staged`` must be captured from the selected candidate while it is live.
+    """
+    if not all(isinstance(value, dict) for value in (record, journal, candidate, staged)):
+        return ['failed hosted attempt, journal, candidate and staged observation are required']
+    errors = []
+    request, terminal, served = record.get('request'), record.get('final'), record.get('served')
+    operation = request.get('operation_id') if isinstance(request, dict) else None
+    if (not isinstance(request, dict) or request.get('method') != 'POST'
+            or request.get('path') != '/api/runtime/v1/update' or request.get('origin') != 'https://astrid.haus'
+            or type(request.get('content_length')) is not int or request.get('content_length') != 0
+            or request.get('authorization') is not False or request.get('cookie') is not False
+            or request.get('status') != 202 or not isinstance(operation, str) or not OPERATION.fullmatch(operation)):
+        errors.append('failed attempt was not an accepted hosted Update now request')
+    if (not isinstance(terminal, dict) or terminal.get('state') != 'terminal'
+            or terminal.get('outcome') != 'rolled_back' or terminal.get('operation_id') != operation):
+        errors.append('failed attempt did not terminate as rolled back for that operation')
+    if (record.get('intercept_reverted') is not True or not isinstance(served, dict)
+            or any(type(served.get(path)) is not int or served[path] < 1
+                   for path in ('/install-manifest.json', '/install'))):
+        errors.append('failed attempt did not serve the candidate or clean up the intercept')
+    binding, version = journal.get('update_job'), journal.get('candidate')
+    identity = version.get('identity') if isinstance(version, dict) else None
+    if (not isinstance(binding, dict) or binding.get('operation_id') != operation
+            or not isinstance(version, dict) or not isinstance(identity, dict)
+            or identity.get('release') != candidate.get('release')
+            or not isinstance(version.get('root'), str) or not version['root']
+            or staged.get('version_id') != version['root'].rstrip('/').rsplit('/', 1)[-1]):
+        errors.append('staged version is not the candidate in the hosted transaction')
+    installed, health = staged.get('tuple'), staged.get('health')
+    health_identity = health.get('identity') if isinstance(health, dict) else None
+    if (type(candidate.get('release')) is not int or candidate['release'] <= 15
+            or not isinstance(installed, dict) or installed.get('release') != candidate['release']
+            or any(not isinstance(candidate.get(key), str) or re.fullmatch(r'[0-9a-f]{40}', candidate[key]) is None
+                   or installed.get(key) != candidate[key] for key in ('agent', 'runtime'))
+            or not isinstance(candidate.get('app'), str) or re.fullmatch(r'[0-9a-f]{40}', candidate['app']) is None
+            or not isinstance(candidate.get('manifest_sha256'), str)
+            or re.fullmatch(r'[0-9a-f]{64}', candidate['manifest_sha256']) is None
+            or staged.get('manifest_sha256') != candidate['manifest_sha256']
+            or not isinstance(health, dict) or health.get('status') != 'ok'
+            or not isinstance(health_identity, dict) or health_identity.get('release') != candidate['release']
+            or not isinstance(staged.get('runtime_instance_id'), str) or not staged['runtime_instance_id']):
+        errors.append('live staged candidate identity, manifest or health does not match')
+    return errors
+
+
 def rollback_errors(*, request: dict, job: dict, journal: dict, before: dict, after: dict) -> list[str]:
     """Bind an accepted hosted request to its own rolled-back transaction and R15 identity."""
     if any(not isinstance(value, dict) for value in (request, job, journal, before, after)):
