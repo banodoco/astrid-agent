@@ -1635,6 +1635,7 @@ def compile_preparation(preparation: Mapping[str, Any], *, out_dir: str | Path) 
     """Compile one prepared request into immutable runtime bindings and assets."""
     request = _resolved_request(preparation)
     destination = Path(out_dir).expanduser().resolve()
+    destination.mkdir(parents=True, exist_ok=True)
     from .prepare import has_resolved_job_envelope, validate_resolved_job
     if has_resolved_job_envelope(preparation):
         validate_resolved_job(preparation)

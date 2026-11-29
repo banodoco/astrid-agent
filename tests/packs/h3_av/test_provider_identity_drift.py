@@ -40,7 +40,8 @@ def _assert_refusal(prepared, tmp_path, kind, claimed, actual):
     assert str(error.value) == (f'H3 admitted {kind} drift: claimed {json.dumps(claimed, sort_keys=True)}; '
                                 f'actual {json.dumps(actual, sort_keys=True)}; prepare the request again')
     assert not (tmp_path / 'compiled/compilation.json').exists()
-    assert not (tmp_path / 'compiled').exists()
+    assert (tmp_path / 'compiled').is_dir()
+    assert list((tmp_path / 'compiled').iterdir()) == []
 
 
 @pytest.mark.parametrize('case', ['source-free', 'adapter', 'continuation', 'character-swap'])
