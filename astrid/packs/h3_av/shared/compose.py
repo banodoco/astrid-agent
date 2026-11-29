@@ -1858,6 +1858,48 @@ def _exact_delivery_owners(preparation: Mapping[str, Any]):
     return owners
 
 
+def _exact_delivery_audio_clock(preparation: Mapping[str, Any], owners=None, *,
+                                defer_unmeasured: bool = False) -> tuple[int, int]:
+    """Resolve the delivery clock without rounding native source endpoints."""
+    job = preparation["job"]
+    total = job["canvas"]["frames"] * 2000
+    owners = _exact_delivery_owners(preparation) if owners is None else owners
+    audio_owners = [(row, span) for row, span in owners if row["stream"] == "audio"]
+    audio_rate = 48000
+    if (len(audio_owners) == 1 and audio_owners[0][0]["modality"] == "video"
+            and audio_owners[0][1] == [0, total]
+            and not any(grant["stream"] == "audio" and grant["action"] == "generate"
+                        and grant["strength"] > 0 for grant in job["grants"])):
+        row, span = audio_owners[0]
+        if defer_unmeasured:
+            binding = next(item for item in preparation["occurrence_bindings"]
+                           if item["occurrence"] == row["occurrence"])
+            asset = next((item for item in preparation["assets"]
+                          if item["asset"] == binding.get("prepared_asset", binding["asset"])), {})
+            if not asset.get("path") or not Path(asset["path"]).is_file():
+                return 48000, total
+        audio_source, offset = _occurrence_source(preparation, row)
+        streams = _streams(_probe(audio_source), "audio")
+        if len(streams) == 1:
+            try:
+                audio_rate = int(streams[0]["sample_rate"])
+                if audio_rate <= 0:
+                    raise ValueError
+            except (KeyError, TypeError, ValueError):
+                if defer_unmeasured:
+                    return 48000, total
+                raise CompositionError("untouched source audio has no measurable native rate") from None
+        native_total = Fraction(total * audio_rate, 48000)
+        if native_total.denominator != 1:
+            raise CompositionError(f"{row['id']}: untouched native-rate audio has non-integral sample endpoints (destination end)")
+        first = offset + span[0] - row["interval"][0]
+        for name, point in (("source start", first), ("source end", first + span[1] - span[0]),
+                            ("destination start", span[0]), ("destination end", span[1])):
+            if Fraction(point * audio_rate, 48000).denominator != 1:
+                raise CompositionError(f"{row['id']}: untouched native-rate audio has non-integral sample endpoints ({name})")
+    return audio_rate, int(Fraction(total * audio_rate, 48000))
+
+
 def _verify_occurrence_delivery(preparation: Mapping[str, Any], candidate: Path,
                                 masks: Sequence[Mapping[str, Any]] = ()) -> dict[str, Any]:
     """Compare the final file to each named prepared RGB/PCM owner.
@@ -1865,6 +1907,7 @@ def _verify_occurrence_delivery(preparation: Mapping[str, Any], candidate: Path,
     Counts and bytes are exact; channel comparisons never downmix. Regional
     permission is binary and changes which pixels are compared, not tolerance.
     This oracle is shared with the publication verifier.
+    Without owners, only decoded delivery claims are checked, not content identity.
     """
     job = preparation.get("job")
     if not isinstance(job, Mapping):
@@ -1876,29 +1919,16 @@ def _verify_occurrence_delivery(preparation: Mapping[str, Any], candidate: Path,
     coverage = _video_coverage(candidate)
     if coverage["frames"] != expected_frames or coverage["fps"] != 24:
         raise CompositionError("published RGB count differs from the resolved canvas")
-    audio_rate = 48000
-    audio_owners = [(row, span) for row, span in owners if row["stream"] == "audio"]
-    if (len(audio_owners) == 1 and audio_owners[0][0]["modality"] == "video"
-            and audio_owners[0][1] == [0, expected_frames * 2000]
-            and not any(grant["stream"] == "audio" and grant["action"] == "generate"
-                        and grant["strength"] > 0 for grant in job["grants"])):
-        # Existing video-only edits may keep a whole native-rate soundtrack.
-        # Preserve its PCM representation; never round a job-clock endpoint.
-        audio_source, _ = _occurrence_source(preparation, audio_owners[0][0])
-        stream = _streams(_probe(audio_source), "audio")
-        if len(stream) == 1:
-            try:
-                audio_rate = int(stream[0]["sample_rate"])
-            except (KeyError, TypeError, ValueError):
-                raise CompositionError("untouched source audio has no measurable native rate") from None
-            if audio_rate <= 0:
-                raise CompositionError("untouched source audio has no measurable native rate")
-    native_total = Fraction(expected_frames * 2000 * audio_rate, 48000)
-    if native_total.denominator != 1:
-        raise CompositionError("untouched native-rate audio has non-integral sample endpoints")
+    audio_rate, native_total = _exact_delivery_audio_clock(preparation, owners)
     actual_pcm, channels = _decode_exact_pcm(candidate, sample_rate=audio_rate)
-    if len(actual_pcm) != int(native_total) * channels * 2:
+    if len(actual_pcm) != native_total * channels * 2:
         raise CompositionError("published PCM count differs from the resolved canvas")
+    decoded_rgb_bytes = None
+    if not owners:
+        # Generated pixels have no source-content oracle. Decode only to
+        # establish the published RGB representation and frame-byte count.
+        decoded_rgb_bytes = sum(len(frame) for frame in _decoded_rgb(
+            candidate, first=0, count=expected_frames, width=width, height=height))
     decoded_audio = {}
     results = []
     for row, span in owners:
@@ -1972,12 +2002,15 @@ def _verify_occurrence_delivery(preparation: Mapping[str, Any], candidate: Path,
                     iterator.close()
             evidence.update(protected_pixels=pixel_count, protected_rgb_sha256=digest.hexdigest())
         results.append(evidence)
-    return {"video": {"fps": 24, "frames": expected_frames, "conversion": _CANONICAL_RGB_FILTER},
+    return {"video": {"fps": 24, "frames": expected_frames,
+                      "conversion": _CANONICAL_RGB_FILTER.format(size=f"{width}:{height}"),
+                      **({"decoded_rgb_bytes": decoded_rgb_bytes} if not owners else {})},
             "audio": {"rate": audio_rate, "channels": channels, "layout": "mono" if channels == 1 else "stereo",
                       **({"job_sample_rate": 48000, "policy": "untouched-source-native-rate"}
                          if audio_rate != 48000 else {}),
                       "representation": "interleaved signed 16-bit little endian", "samples": len(actual_pcm) // (channels * 2)},
-            "occurrences": results, "status": "byte_identical"}
+            "occurrences": results, "owner_bytes_compared": bool(owners),
+            "status": "byte_identical" if owners else "decoded_delivery_claims_match"}
 
 
 def compose_candidate(

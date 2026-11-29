@@ -371,14 +371,14 @@ def verify_candidate(
                 raise VerificationError("authoritative occurrence baseline does not match composition evidence")
 
     exact_delivery = None
-    if exact_owners:
+    if "job" in preparation:
         try:
             exact_masks = _spatial_video_masks(preparation, source_path)
             exact_delivery = _verify_occurrence_delivery(preparation, candidate_path, exact_masks)
         except CompositionError as exc:
             raise VerificationError(str(exc)) from exc
         if evidence.get("exact_delivery") != exact_delivery:
-            raise VerificationError("exact occurrence delivery does not match composition evidence")
+            raise VerificationError("exact delivery does not match composition evidence")
 
     wholly_protected = (
         _covers_whole(protected_video, schedule.get("duration"))

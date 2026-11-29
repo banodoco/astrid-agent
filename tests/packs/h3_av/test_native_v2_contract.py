@@ -886,6 +886,9 @@ def test_occurrence_delivery_uses_each_trim_and_exact_stereo_clock(
 
 @pytest.mark.ffmpeg
 def test_generated_only_clock_delivers_exact_pcm_count(tmp_path: Path) -> None:
+    import copy
+    import wave
+
     request = normalize_request({"version": 2, "prompt": "Generate a short clip.",
                                  "duration": "5/24", "media": []})
     prepared = prepare_request(request)
@@ -896,28 +899,94 @@ def test_generated_only_clock_delivers_exact_pcm_count(tmp_path: Path) -> None:
     pcm, channels = compose_module._decode_exact_pcm(Path(composed["candidate"]["path"]))
     assert len(pcm) == 10000 * channels * 2
     assert composed["coverage"]["candidate"]["video"]["frames"] == 5
+    claims = composed["preservation_evidence"]["exact_delivery"]
+    assert claims["status"] == "decoded_delivery_claims_match"
+    assert claims["owner_bytes_compared"] is False and claims["occurrences"] == []
+    assert claims["video"]["decoded_rgb_bytes"] == 5 * 1024 * 576 * 3
     assert verify_candidate(preparation=prepared, composition=composed)["status"] == "verified"
+
+    for count in (9999, 10001):
+        audio = tmp_path / f"{count}.wav"
+        changed_pcm = pcm[:count * channels * 2] if count < 10000 else pcm + bytes(channels * 2)
+        with wave.open(str(audio), "wb") as wav:
+            wav.setnchannels(channels)
+            wav.setsampwidth(2)
+            wav.setframerate(48000)
+            wav.writeframes(changed_pcm)
+        published = tmp_path / f"{count}.mkv"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", composed["candidate"]["path"],
+                        "-i", str(audio), "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
+                        "-c:a", "pcm_s16le", str(published)], check=True)
+        changed = copy.deepcopy(composed)
+        changed["candidate"] = {"path": str(published), "sha256": hashlib.sha256(published.read_bytes()).hexdigest(),
+                                "size": published.stat().st_size}
+        changed["coverage"]["candidate"] = compose_module._validate_candidate_coverage(
+            preparation=prepared, candidate=published)
+        with pytest.raises(VerificationError, match="published PCM count differs"):
+            verify_candidate(preparation=prepared, composition=changed)
+
+    missing = copy.deepcopy(composed)
+    del missing["preservation_evidence"]["exact_delivery"]
+    with pytest.raises(VerificationError, match="exact delivery does not match"):
+        verify_candidate(preparation=prepared, composition=missing)
+    for stream, field, wrong in (("audio", "samples", 9999), ("audio", "rate", 44100),
+                                  ("audio", "layout", "invalid"), ("audio", "channels", channels + 1),
+                                  ("video", "frames", 4), ("video", "fps", 30),
+                                  ("video", "conversion", "format=yuv420p")):
+        changed = copy.deepcopy(composed)
+        changed["preservation_evidence"]["exact_delivery"][stream][field] = wrong
+        with pytest.raises(VerificationError, match="exact delivery does not match"):
+            verify_candidate(preparation=prepared, composition=changed)
 
 
 @pytest.mark.ffmpeg
-def test_untouched_native_rate_audio_refuses_nonintegral_sample_endpoints(tmp_path: Path) -> None:
+def test_untouched_native_rate_audio_refuses_nonintegral_sample_endpoints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from astrid.packs.h3_av.shared.prepare import PreparationError
+
+    import wave
+    from array import array
+
     source = tmp_path / "native-44100.mkv"
+    video = tmp_path / "native-video.mkv"
+    audio = tmp_path / "native-audio.wav"
+    with wave.open(str(audio), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(44100)
+        wav.writeframes(array("h", ((index * 37) % 30001 - 15000 for index in range(14700))).tobytes())
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
-                    "color=c=blue:s=1024x576:r=24", "-f", "lavfi", "-i",
-                    "sine=frequency=440:sample_rate=44100", "-t", "0.25", "-frames:v", "6",
-                    "-c:v", "ffv1", "-c:a", "pcm_s16le", str(source)], check=True)
-    whole = normalize_request({"version": 2, "duration": "6/24", "prompt": "Keep native audio.",
-        "media": [{"id": "source", "asset": "source", "role": "timeline", "modality": "video",
-                   "at": {"frame": 0}, "range": [{"frame": 0}, {"frame": 6}]}]})
-    whole_prepared = prepare_request(whole, asset_map={"source": str(source)})
-    kept = compose_candidate(preparation=whole_prepared, generated=source, source=source,
-                             out_dir=tmp_path / "whole")
-    native = kept["preservation_evidence"]["exact_delivery"]["audio"]
-    assert native["rate"] == 44100 and native["samples"] == 11025
-    assert verify_candidate(preparation=whole_prepared, composition=kept, source=source)["status"] == "verified"
-    request = normalize_request({"version": 2, "duration": "5/24", "prompt": "Keep native audio.",
-        "media": [{"id": "source", "asset": "source", "role": "timeline", "modality": "video",
-                   "at": {"frame": 0}, "range": [{"frame": 0}, {"frame": 5}]}]})
-    prepared = prepare_request(request, asset_map={"source": str(source)})
+                    "color=c=blue:s=1024x576:r=24", "-frames:v", "8", "-c:v", "ffv1", str(video)], check=True)
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(video), "-i", str(audio),
+                    "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "pcm_s16le", str(source)], check=True)
+
+    def request(frames, start):
+        return normalize_request({"version": 2, "duration": f"{frames}/24", "prompt": "Keep native audio.",
+            "media": [{"id": "source", "asset": "source", "role": "timeline", "modality": "video",
+                       "at": {"frame": 0}, "range": [{"frame": start}, {"frame": start + frames}]}]})
+
+    source_pcm, _ = compose_module._decode_exact_pcm(source, sample_rate=44100)
+    for start in (0, 2):
+        whole_prepared = prepare_request(request(6, start), asset_map={"source": str(source)})
+        kept = compose_candidate(preparation=whole_prepared, generated=source, source=source,
+                                 out_dir=tmp_path / f"integral-{start}")
+        native = kept["preservation_evidence"]["exact_delivery"]["audio"]
+        assert native["rate"] == 44100 and native["samples"] == 11025
+        delivered, _ = compose_module._decode_exact_pcm(Path(kept["candidate"]["path"]), sample_rate=44100)
+        first = start * 44100 // 24
+        assert delivered == source_pcm[first * 2:(first + 11025) * 2]
+        assert verify_candidate(preparation=whole_prepared, composition=kept, source=source)["status"] == "verified"
+    fractional_destination = request(5, 0)
+    with pytest.raises(PreparationError, match=r"non-integral sample endpoints \(destination end\)"):
+        prepare_request(fractional_destination, asset_map={"source": str(source)})
+    with pytest.raises(PreparationError, match=r"non-integral sample endpoints \(source start\)"):
+        prepare_request(request(6, 1), asset_map={"source": str(source)})
+
+    # Simulate a saved preparation made before admission enforced this clock.
+    # The unchanged defensive composition boundary must still reject it.
+    with monkeypatch.context() as patch:
+        patch.setattr(compose_module, "_exact_delivery_audio_clock", lambda *args, **kwargs: (48000, 10000))
+        old_prepared = prepare_request(fractional_destination, asset_map={"source": str(source)})
     with pytest.raises(CompositionError, match="native-rate audio has non-integral sample endpoints"):
-        compose_candidate(preparation=prepared, generated=source, source=source, out_dir=tmp_path / "out")
+        compose_candidate(preparation=old_prepared, generated=source, source=source, out_dir=tmp_path / "old-preparation")

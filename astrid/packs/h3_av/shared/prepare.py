@@ -1599,6 +1599,12 @@ def prepare_request(
             manifest.update(status="blocked_until_compilation", runtime_submission="blocked_until_compilation")
             exc.preparation = manifest
             raise
+        if manifest["status"] == "prepared":
+            from .compose import CompositionError, _exact_delivery_audio_clock
+            try:
+                _exact_delivery_audio_clock(manifest, defer_unmeasured=True)
+            except CompositionError as exc:
+                raise PreparationError(f"source-owned audio rejected before submission: {exc}") from exc
         return manifest
     try:
         schedule = build_mask_schedule(request)
