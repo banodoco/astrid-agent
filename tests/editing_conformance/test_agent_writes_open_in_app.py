@@ -282,3 +282,17 @@ def test_native_occurrence_create_and_inverse(tmp_path):
     reloaded = bundle_from_document(json.loads(path.read_text()))
     undone = inverse(reloaded, accepted(plan.records, original, reloaded))
     assert document_from_bundle(undone.bundle, source_bundles=(original, reloaded)) == document_from_bundle(original)
+
+
+def test_native_shot_pool_pure_output(tmp_path):
+    from astrid.sdk.timeline.commit import bundle_from_document, document_from_bundle
+    from tests.editing_conformance.test_recipe_m2_shot_pool import build, pool, step
+
+    _, bundle, action, pin, verified = build('add-first')
+    command, plan = step(bundle, action, pin, verified)
+    assert command['op'] == 'shot.pool'
+    assert pool(plan.bundle)
+    output = document_from_bundle(plan.bundle)
+    path = tmp_path / 'pure-command-output.json'
+    path.write_text(json.dumps(output, sort_keys=True))
+    assert document_from_bundle(bundle_from_document(json.loads(path.read_text()))) == output
