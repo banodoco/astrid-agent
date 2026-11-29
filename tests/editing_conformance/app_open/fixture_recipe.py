@@ -35,10 +35,10 @@ def build(directory: Path) -> Checkout:
     tracks = [{'id': 'picture', 'kind': 'visual'}, {'id': 'sound', 'kind': 'audio'}]
     clips = [
         {'id': 'image', 'clipType': 'image', 'track': 'picture', 'asset': 'image', 'at': 0, 'hold': 1},
-        {'id': 'video', 'clipType': 'video', 'track': 'picture', 'asset': 'video', 'at': 1, 'from': 0, 'to': 1},
+        {'id': 'video', 'clipType': 'media', 'track': 'picture', 'asset': 'video', 'at': 1, 'from': 0, 'to': 1},
         {'id': 'audio', 'clipType': 'media', 'track': 'sound', 'asset': 'audio', 'at': 0, 'from': 0, 'to': 1},
     ]
-    registry = {'assets': {key: {'file': filename, 'type': kind, 'media_id': 'sha256:' + media[filename]['sha256']}
+    registry = {'assets': {key: {'file': filename, 'type': kind, 'media_id': 'sha256:' + media[filename]['sha256'], 'duration': 1}
                            for key, filename, kind in [('image', 'image.png', 'image'), ('video', 'video.mkv', 'video'), ('audio', 'audio.wav', 'audio')]}}
     raw['parent']['tracks'] = tracks
     raw['parent']['clips'] = clips

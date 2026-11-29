@@ -433,8 +433,8 @@ def test_detached_cli_apply_sheet_app_loader(tmp_path, monkeypatch):
     checkout = build(tmp_path)
     checkout.save(quiet=True)
     sheet = render_sheet(Checkout.load(checkout.path))
-    old = '  1.00   picture  video   video       video'
-    new = '  1.00   picture  video   video       video  on c1 +2s'
+    old = '  1.00   picture  video   media       video'
+    new = '  1.00   picture  video   media       video  on c1 +2s'
     assert old in sheet
     sheet_path = tmp_path / 'edit.sheet'
     sheet_path.write_text(sheet.replace(old, new))
@@ -473,3 +473,46 @@ def test_cli_checkout_saved_app_loader(tmp_path, monkeypatch):
     loaded = json.loads(result.stdout)
     assert loaded['clipOrder']['picture'] == ['image', 'video']
     assert loaded['clipOrder']['sound'] == ['audio']
+
+
+def test_detached_cli_trim_app_loader(tmp_path):
+    from astrid.packs.timeline import cli as timeline_cli
+    from tests.editing_conformance.app_open.fixture_recipe import build
+
+    checkout = build(tmp_path)
+    checkout.save(quiet=True)
+    parsed = timeline_cli.build_parser(None).parse_args([
+        'edit', '--file', str(checkout.path), '--clip', 'video', '--trim-in', '0.2', '--trim-out', '0.8'])
+    assert parsed.handler(parsed) == 0
+    parent = Checkout.load(checkout.path).bundle['parent']
+    path = tmp_path / 'provider.json'
+    path.write_text(json.dumps({'config': parent['config'], 'registry': parent['registry'],
+                                'bundle': parent['config']['bundle']}))
+    result = open_bundle(path)
+    assert result.returncode == 0, result.stderr
+    clip = next(row for row in json.loads(result.stdout)['config']['clips'] if row['id'] == 'video')
+    assert (clip['from'], clip['to']) == pytest.approx((0.2, 0.8))
+
+
+def test_detached_cli_add_media_app_loader(tmp_path, monkeypatch):
+    from astrid.packs.timeline import cli as timeline_cli, cli_sweep
+    from tests.editing_conformance.app_open.fixture_recipe import build
+
+    checkout = build(tmp_path)
+    child = checkout.bundle['shots']['A']['internal_timeline']
+    child['tracks'].append({'id': 'sound', 'kind': 'audio'})
+    child['registry']['assets']['audio'] = checkout.bundle['parent']['registry']['assets']['audio'].copy()
+    child['bundle'] = {'schema_version': 1, 'itemsBySchemaRef': {}}
+    checkout.save(quiet=True)
+    monkeypatch.setattr(timeline_cli, '_edit_checkout', lambda parsed: Checkout.load(checkout.path))
+    monkeypatch.setattr(cli_sweep, 'touched_cuts', lambda *args: set())
+    monkeypatch.setattr(cli_sweep, 'auto_sweep_after_edit', lambda *args, **kwargs: 0)
+    parsed = timeline_cli.build_parser(None).parse_args([
+        'edit', 'cut', '--project', 'p', '--add-media', 'audio', '--track', 'sound', '--on', 'c1 +2s', '--id', 'added-audio'])
+    assert parsed.handler(parsed) == 0
+    child = Checkout.load(checkout.path).bundle['shots']['A']['internal_timeline']
+    path = tmp_path / 'provider.json'
+    path.write_text(json.dumps({'config': child, 'registry': child['registry'], 'bundle': child['bundle']}))
+    result = open_bundle(path)
+    assert result.returncode == 0, result.stderr
+    assert 'added-audio' in json.loads(result.stdout)['clipOrder']['sound']
