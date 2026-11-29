@@ -536,7 +536,8 @@
         "type": "string",
         "minLength": 1
       },
-      "uniqueItems": true
+      "uniqueItems": true,
+      "minItems": 1
     },
     "skill_section": {
       "type": "string",

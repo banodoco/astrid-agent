@@ -237,3 +237,70 @@ def test_remote_archive_reconstruction_builds_from_frozen_source_without_reconfo
     # The worker consumes the validated files from its input map; no call to
     # the raw original source is available after archive reconstruction.
     assert worker_inputs["asset_map"]["source"] != str(tmp_path / "original.mp4")
+
+
+def test_remote_provider_snapshot_roundtrip_never_reassembles_or_imports_provider(tmp_path, monkeypatch):
+    from astrid.core.generation import engine_facts as host_facts
+    from tests.packs.h3_av.test_provider_snapshot_integration import _engine
+
+    engine = _engine()
+    original_factory = host_facts.comfyui_facts
+    monkeypatch.setattr(host_facts, 'comfyui_facts', lambda: engine)
+    plan, _, _, _, _ = _controller_plan(tmp_path, monkeypatch)
+    transport = tmp_path / 'provider-transport'
+    transport.mkdir()
+    handoff = _h3_remote_handoff(plan, transport)
+    envelope = json.loads(Path(handoff['inputs']['asset_map']['__astrid_h3_prepared__']).read_text())
+    assert envelope['version'] == 2
+    assert envelope['contribution_snapshot']['document']['api'] == 1
+    controller_snapshot = envelope['contribution_snapshot']
+    assert 'fixture.palette' in controller_snapshot['document']['selected']
+    # The worker receives a frozen value and does not need the provider installed.
+    monkeypatch.setattr(host_facts, 'comfyui_facts', original_factory)
+    entry = entries.find_entry('h3')
+    hook = entries.entry_hooks(entry)['build']
+    contributions = hook.__globals__['_shared']('contributions')
+    monkeypatch.setattr(contributions, 'assemble_snapshot', lambda *a, **k: pytest.fail('worker reassembled provider snapshot'))
+    archive_path = tmp_path / 'provider-entry-inputs.zip'
+    write_archive(archive_path, handoff['inputs'], [
+        {'name': 'request', 'type': 'file', 'required': False},
+        {'name': 'asset_map', 'type': 'file_map', 'required': False},
+    ])
+    restored = read_archive(archive_path, tmp_path / 'provider-worker-inputs')
+    built = entries.build_entry(entry, restored, tmp_path / 'provider-worker')
+    assert built['plan']['resolved_job']['contribution_snapshot'] == controller_snapshot
+    assert built['plan']['contribution_snapshot_digest'] == controller_snapshot['digest']
+    assert any(row['id'] == 'fixture.palette' for row in built['plan']['providers'])
+
+
+def test_remote_snapshot_version_missing_changed_and_digest_refuse_before_compile(tmp_path, monkeypatch):
+    from copy import deepcopy
+
+    plan, _, _, _, _ = _controller_plan(tmp_path, monkeypatch)
+    transport = tmp_path / 'snapshot-transport'
+    transport.mkdir()
+    handoff = _h3_remote_handoff(plan, transport)
+    path = Path(handoff['inputs']['asset_map']['__astrid_h3_prepared__'])
+    original = json.loads(path.read_text())
+    hook = entries.entry_hooks(entries.find_entry('h3'))['build']
+    compiler = hook.__globals__['_shared']('compile')
+    monkeypatch.setattr(compiler, 'compile_preparation', lambda *a, **k: pytest.fail('bad remote snapshot reached compiler'))
+    cases = []
+    old = deepcopy(original)
+    old['version'] = 1
+    cases.append((old, 'prepared source envelope version is unsupported; re-prepare this request with updated controller and worker'))
+    missing = deepcopy(original)
+    missing.pop('contribution_snapshot')
+    cases.append((missing, 'prepared source is missing its contribution snapshot'))
+    changed = deepcopy(original)
+    changed['contribution_snapshot']['document']['selected'] = []
+    cases.append((changed, 'prepared source contribution snapshot invalid: H3 contribution snapshot digest or API mismatch'))
+    digest = deepcopy(original)
+    digest['contribution_snapshot']['digest'] = '0' * 64
+    cases.append((digest, 'prepared source contribution snapshot invalid: H3 contribution snapshot digest or API mismatch'))
+    for index, (envelope, message) in enumerate(cases):
+        path.write_text(json.dumps(envelope))
+        with pytest.raises(ValueError) as error:
+            entries.build_entry(entries.find_entry('h3'), handoff['inputs'], tmp_path / f'refused-worker-{index}')
+        assert str(error.value) == message
+        assert not list((tmp_path / f'refused-worker-{index}').rglob('workflow.py'))

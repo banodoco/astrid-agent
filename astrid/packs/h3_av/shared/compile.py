@@ -941,7 +941,8 @@ def _publish_character_swap(graph: Any, request: H3Request, bindings: Mapping[st
     return manifest
 
 
-def _continuation_bundle(source: Path, destination: Path, settings: Mapping[str, Any]) -> Path:
+def _continuation_bundle(source: Path, destination: Path, settings: Mapping[str, Any], *,
+                         admitted_models: list[Mapping[str, Any]] | None = None) -> Path:
     """Emit a request-specific copy of the captured continuation graph."""
     import shutil
 
@@ -964,14 +965,13 @@ def _continuation_bundle(source: Path, destination: Path, settings: Mapping[str,
             node.inputs["scheduler"] = settings["scheduler"]
         if node.class_type == "MiniMaxH3SigmaShift":
             node.inputs.update(shift_video=settings["video_shift"], shift_audio=settings["audio_shift"])
-    key = "loras/" + PIKA_REF2VA_FILENAME
-    locked = _h3_locked_urls()
-    asset = locked[key]
-    row = {"name": PIKA_REF2VA_FILENAME, "url": _required_locked_url(locked, key),
-           "subdir": "loras", "sha256": asset.sha256.removeprefix("sha256:"),
-           "size_bytes": asset.bytes, "hf_revision": asset.revision}
-    for inventory in (workflow.requirements.models, workflow.metadata["model_assets"], workflow.metadata["requirements"]["models"]):
-        inventory[:] = [row if item.get("name") == old_name else item for item in inventory]
+    from .generation import select_native_model_pins
+    _, selected = select_native_model_pins(_h3_locked_urls(), {'sampling': settings, 'model': {}},
+        captured_models=workflow.metadata['model_assets'], captured_turbo_name=old_name)
+    if admitted_models is not None and list(selected.values()) != admitted_models:
+        raise CompilationError('native model pins differ from the admitted contribution snapshot')
+    for inventory in (workflow.requirements.models, workflow.metadata['model_assets'], workflow.metadata['requirements']['models']):
+        inventory[:] = [dict(row) for row in selected.values()]
     destination.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(source / "workflow.vibe.json", destination / "workflow.vibe.json")
     shutil.copyfile(source / "source.json", destination / "source.json")
@@ -980,7 +980,7 @@ def _continuation_bundle(source: Path, destination: Path, settings: Mapping[str,
 
 
 def _compile_continuation_context(request: H3Request, assets: Mapping[str, Path], destination: Path,
-                                  *, settings: Mapping[str, Any]) -> dict[str, Any]:
+                                  *, settings: Mapping[str, Any], contribution_snapshot: Any = None) -> dict[str, Any]:
     """Lower a measured unchanged prefix and its uncovered suffix."""
     from .generation import LIMITS, authored_control_refusal
     refusal = authored_control_refusal("place", "legacy_continuation", (
@@ -1087,7 +1087,12 @@ def _compile_continuation_context(request: H3Request, assets: Mapping[str, Path]
     if reference_ids:
         workflow_inputs.update({"reference_0": members["reference_0"], "reference_1": members["reference_1"]})
     resource_root = _REFERENCE_WORKFLOW if reference_ids else Path("workflows/native_h3_continuation")
-    resource_root = _continuation_bundle(_pack_root() / resource_root, destination / "continuation-bundle", settings)
+    admitted_models = None
+    if contribution_snapshot is not None:
+        admitted_models = next(row['fields'].get('models', []) for row in contribution_snapshot.as_dict()['providers']
+                               if row['id'] == 'h3_av.settings')
+    resource_root = _continuation_bundle(_pack_root() / resource_root, destination / "continuation-bundle", settings,
+                                         admitted_models=admitted_models)
     return _compile_manifest(
         request=request,
         destination=destination,
@@ -1297,17 +1302,19 @@ def _job_lowering_inputs(job: Mapping[str, Any], bindings: Mapping[str, Any], *,
 
 def _lower_job_model(state: dict[str, Any]) -> None:
     """Resolve model/adapters into the shared builder input, once per pass."""
-    from .generation import GenerationInputs, LIMITS, PIKA_REF2VA_FILENAME, character_swap_asset_sha256, generation_timing
+    from .generation import GenerationInputs, LIMITS, PIKA_REF2VA_FILENAME, character_swap_asset_sha256, character_swap_asset_size_bytes, generation_timing
 
     job, settings = state["job"], state["request"].value["settings"]
     adapter = settings.get("adapter")
     adapter_sha256 = None
+    adapter_size = None
     if adapter:
         if (adapter.get("id") not in LIMITS["LoRA"]["adapters"]
                 or settings["model"] not in LIMITS["LoRA"]["adapter_models"].get(adapter.get("id"), [])):
             raise CompilationError("Character Swap adapter requires the Ref2VA base model")
         try:
             adapter_sha256 = character_swap_asset_sha256()
+            adapter_size = character_swap_asset_size_bytes(adapter_sha256)
         except ValueError as exc:
             raise CompilationError(str(exc)) from exc
     timing = generation_timing(Fraction(job["canvas"]["frames"], 24))
@@ -1315,8 +1322,9 @@ def _lower_job_model(state: dict[str, Any]) -> None:
     state["inputs"] = GenerationInputs(
         canvas={**job["canvas"], "frames": timing["raw_frames"]}, placed=(), grants=(), conditioning=(),
         prompt=job["prompt"], branches=tuple(job.get("branches", ())),
+        contribution_snapshot=job.get("contribution_snapshot"),
         model={"base": job["model"]["base"], "turbo_filename": PIKA_REF2VA_FILENAME,
-               "adapter": ({**adapter, "sha256": adapter_sha256} if adapter else None)},
+               "adapter": ({**adapter, "sha256": adapter_sha256, "size_bytes": adapter_size} if adapter else None)},
         sampling={**job["sampling"], "guidance": settings["turbo"]["strength"],
                   "turbo_enabled": settings["turbo"]["enabled"]},
     )
@@ -1470,6 +1478,26 @@ def _lower_job_compose(state: dict[str, Any]) -> dict[str, Any]:
         extra_manifest={"effective_settings": settings})
 
 
+def _seal_contribution_snapshot(manifest: dict[str, Any], snapshot: Any) -> dict[str, Any]:
+    """Bind the existing admitted snapshot to every native compiler result."""
+    document = snapshot.as_dict()
+    manifest['contribution_snapshot_digest'] = snapshot.digest
+    from .contributions import selected_provider_metadata
+    manifest['providers'] = selected_provider_metadata(snapshot)
+    manifest['provider_requirements'] = {
+        'requirements': document['requirements'], 'nodes': document['node_requirements'],
+        'models': document['model_requirements']}
+    payload = {key: value for key, value in manifest.items()
+               if key not in {'workflow', 'managed_assets', 'compilation_digest', 'manifest_path'}}
+    payload['workflow'] = {name: {'sha256': row['sha256']} for name, row in manifest['workflow'].items()}
+    if 'managed_assets' in manifest:
+        managed = manifest['managed_assets']
+        payload['managed_assets'] = {'sha256': managed['sha256'], 'manifest': managed['manifest']}
+    manifest['compilation_digest'] = hashlib.sha256(_canonical_bytes(payload)).hexdigest()
+    Path(manifest['manifest_path']).write_text(json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + '\n', encoding='utf-8')
+    return manifest
+
+
 def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> dict[str, Any]:
     """Compile a frozen resolved job and verified occurrence file bindings.
 
@@ -1485,6 +1513,11 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
     from .prepare import require_resolved_job_fields
     require_resolved_job_fields(job, error_type=CompilationError)
     _validate_job_pass_controls(job)
+    from .contributions import snapshot_from_job, validate_snapshot_job
+    try:
+        snapshot = snapshot_from_job(job, validate_facts=False)
+    except (ValueError, KeyError, TypeError) as exc:
+        raise CompilationError(str(exc)) from exc
     video_owners = [row for row in job["placed"] if row["stream"] == "video"]
     video_occurrences = {row["occurrence"] for row in video_owners}
     if len(video_occurrences) > 1:
@@ -1504,11 +1537,16 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
     adapters = job["model"].get("adapters", [])
     source_latent = bool(video_owners and (not adapters or regional or audio_grants))
     request, assets, preparation = _job_lowering_inputs(job, bindings, continuation=continuation)
+    try:
+        validate_snapshot_job(snapshot, job)
+    except (ValueError, KeyError, TypeError) as exc:
+        raise CompilationError(str(exc)) from exc
     if job["placed"] and not video_owners:
         raise CompilationError("media timeline audio requires a paired video input; supply a video timeline or remove the audio placement.")
     destination.mkdir(parents=True, exist_ok=True)
     if continuation:
-        return _compile_continuation_context(request, assets, destination, settings=request.value["settings"])
+        return _seal_contribution_snapshot(_compile_continuation_context(
+            request, assets, destination, settings=request.value["settings"], contribution_snapshot=snapshot), snapshot)
     if adapters:
         # Preserve the admitted adapter's authored-control refusals before any
         # output artifact is built. Effective per-pass controls remain sealed.
@@ -1525,7 +1563,7 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
     _lower_job_references(state)
     _lower_job_masks(state)
     _lower_job_sample(state)
-    return _lower_job_compose(state)
+    return _seal_contribution_snapshot(_lower_job_compose(state), snapshot)
 
 
 def compile_preparation(preparation: Mapping[str, Any], *, out_dir: str | Path) -> dict[str, Any]:

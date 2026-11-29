@@ -410,6 +410,13 @@ def test_compile_job_first_frame_branch_emits_bound_graph(tmp_path):
     }), asset_map={"subject": str(reference)})
     job = prepared["job"]
     job["branches"] = [{"id": "first", "encoder": "FirstFrame"}]
+    # Decision 117: this newly authored FirstFrame job is admitted before use;
+    # its preparation fixture's Omni snapshot cannot authorize changed branches.
+    from astrid.packs.h3_av.shared.contributions import snapshot_for_job
+    from astrid.packs.h3_av.shared.generation import LIMITS
+    from astrid.packs.h3_av.shared.prepare import _native_model_pins
+    snapshot = snapshot_for_job(LIMITS, job, native_models=_native_model_pins(job))
+    job["contribution_snapshot"] = {"document": snapshot.as_dict(), "digest": snapshot.digest}
     bindings = {key: prepared[key] for key in ("assets", "occurrence_bindings", "request_digest")}
     result = compile_job(job, bindings, tmp_path / "compiled")
     graph = load_workflow_any(result["workflow"]["workflow.py"]["path"]).compile("api", run_inputs=result["workflow_inputs"])

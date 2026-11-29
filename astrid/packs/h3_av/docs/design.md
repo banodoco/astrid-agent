@@ -96,3 +96,56 @@ or the full 64 hexadecimal SHA256. The host remains responsible for supplying
 admitted provenance: H3 cannot authenticate source bytes from a digest string
 alone. `live-tested` capability rows require a run reference and calendar date,
 using the same `run_reference` and `date` fields as native rows.
+
+## Job and host workflow integration
+
+The workflow host supplies an explicit `ProviderInputs` value under
+`engine.extension_facts['h3_av.provider']`; absence means no external providers.
+This is a value handoff through the existing engine-facts boundary, not a pack
+lookup. The host admits action references and supplies their IDs, available
+requirements, selected provider IDs, selected capability kinds and schema-checked
+parameter values. A provider's `admit` function receives immutable facts: declared
+steps, native feature labels, canvas, pass/branch records, sampling and model
+settings, plus provider parameters. No local asset paths are included.
+
+Preparation resolves the job, admits exactly one snapshot, then stores its
+`{document, digest}` in `job.contribution_snapshot`, covered by `job_digest`.
+Compilation verifies those facts and carries the same snapshot digest, selected
+identity/provenance and requirement projection into `compilation.json` and its
+compilation digest. The public sealed plan checks that preparation and compilation
+name the same snapshot. Reload verifies the stored value without re-running
+provider code. A metadata-only preprocessing provider leaves native graphs and
+model/node requirements unchanged; socket assembly remains CC-13b's work.
+
+`describe` projects the snapshot's lever rows. An optional
+`preprocessing_actions` index advertises admitted ordinary action references with
+their provider identity. It contains no fictitious lever or lowering.
+
+**Release note:** prepared-source transport is envelope **version 2**, with a
+mandatory `contribution_snapshot` containing the frozen document and digest.
+The snapshot API remains **1**. Controller and remote worker must be updated
+together. A version 1 envelope is refused with a re-prepare instruction; missing
+or altered version 2 snapshot data is refused before compilation. Worker rebuilds
+restore the controller's snapshot and do not import or re-admit provider code.
+The source conform identity, managed-source digest and existing lineage checks
+remain required.
+
+Native models are now admitted as pins, rather than only as filenames.
+`generation.select_native_model_pins` is the single pure selection authority for
+snapshot preparation and the native builder. It receives the selected job and
+host lock values; it performs no I/O or discovery. For continuation, preparation
+reads the existing native bundle with the existing bundle loader and supplies its
+already-pinned inventory as data to this same helper. The selected built-in
+`h3_av.settings` contribution carries those model rows in the one snapshot, using
+the emitted graph's existing `name`, `url`, `subdir`, `sha256`, `size_bytes` and
+optional `hf_revision` fields. Provider-declared model requirements retain their
+schema-validated repository/revision identity. Both are selected-only requirements,
+covered by the same snapshot digest. Compilation refuses native lock drift.
+
+The Character Swap production asset carries size **155110320**, verified from
+the pinned Hugging Face resolve response: `x-linked-etag` matches its existing
+SHA256 and `x-repo-commit` matches the pinned revision. This completes its managed
+model identity. Its executable graph is unchanged; emitted model metadata now
+contains the size. The source-validated T9 synthetic override carries its own
+validated fixture size. An unbacked structural test digest remains unknown-size;
+the production size is never assigned to it.

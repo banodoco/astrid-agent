@@ -137,7 +137,11 @@ def _state_dir(job_dir) -> Path:
 def capabilities(*, engine):
     """Expose the builtin admission table using the host's pinned engine facts."""
     _shared("engine_facts").install(engine)
-    return _shared("generation").describe_capabilities()
+    contributions = _shared('contributions')
+    injected = contributions.host_provider_inputs(engine)
+    snapshot = contributions.assemble_snapshot(_shared('generation').LIMITS, injected.contributions,
+        admitted_actions=injected.admitted_actions, available_requirements=injected.available_requirements)
+    return _shared("generation").describe_capabilities(snapshot)
 
 
 def inspect_inputs(inputs, *, host):
@@ -193,7 +197,7 @@ def build(inputs, files, out, *, engine=None, check_runtime=False, publish_sourc
         "h3.verification": "verify.json",
     }.items():
         run_logs.declare(work.parent, run_logs.LogDecl(name, "run", str(Path("h3") / relative)))
-    options = {}
+    options = {"provider_inputs": _shared("contributions").host_provider_inputs(facts)}
     if frozen_source is not None:
         options["frozen_source"] = frozen_source
     if publish_source is not None:

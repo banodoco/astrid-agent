@@ -120,7 +120,7 @@ def assemble_snapshot(
     selected: Sequence[str] = (), used_kinds: Sequence[str] = (),
     job_facts: Mapping[str, Any] | None = None,
     available_requirements: Sequence[str] = (), admitted_actions: Sequence[str] = (),
-    requirement_conditions: Sequence[str] = (),
+    requirement_conditions: Sequence[str] = (), native_models: Sequence[Mapping[str, Any]] = (),
 ) -> ContributionSnapshot:
     """Admit once before claim; unused providers add no job requirements or cost.
 
@@ -137,7 +137,8 @@ def assemble_snapshot(
     inventory: dict[str, ProviderContribution] = {
         f'h3_av.{kind.lower()}': ProviderContribution(f'h3_av.{kind.lower()}', API_VERSION,
             {'pack': 'h3_av', 'version': '1', 'digest': hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()},
-            {'sockets': [], 'footprint': row['footprint'], 'capabilities': {kind: row}})
+            {'sockets': [], 'footprint': row['footprint'], 'capabilities': {kind: row},
+             **({'models': native_models} if kind == 'settings' else {})})
         for kind, row in rows.items()
     }
     kinds: dict[str, str] = {k: f'h3_av.{k.lower()}' for k in rows}
@@ -165,6 +166,8 @@ def assemble_snapshot(
         if len(set(sockets)) != len(sockets) or any(s not in SOCKETS for s in sockets):
             raise ValueError(f'{p.id}: invalid sockets')
         for action in p.fields.get('actions', ()):
+            if action.split('.', 1)[0] != p.provenance['pack']:
+                _refuse(p.id, action, 'preprocessing action must belong to its provider pack')
             if action not in admitted_actions:
                 _refuse(p.id, action, 'preprocessing action is absent or unadmitted')
         for kind, row in p.fields.get('capabilities', {}).items():
@@ -217,6 +220,8 @@ def assemble_snapshot(
             surface, mode, scope = write['surface'], write['mode'], write.get('scope', 'global')
             if not SURFACE.fullmatch(surface) or mode not in ('exclusive', 'additive', 'chain', 'single'):
                 raise ValueError(f'{p.id}: invalid footprint write {surface}')
+            if scope != 'global' and scope not in {branch['id'] for branch in facts.get('branches', ())}:
+                _refuse(p.id, scope, 'footprint branch is absent from the job')
             for other_surface, claims in writes.items():
                 if not surfaces_overlap(surface, other_surface):
                     continue
@@ -261,3 +266,127 @@ def assemble_snapshot(
         'cost': total, 'combination_status': 'untested'})
     encoded = json.dumps(thaw(document), sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
     return ContributionSnapshot(document, hashlib.sha256(encoded).hexdigest())
+
+
+@dataclass(frozen=True)
+class ProviderInputs:
+    """Explicit admitted host values; H3 performs no registry lookup.
+
+    The existing host can supply this value under
+    ``engine.extension_facts['h3_av.provider']``. Installation/activation is
+    intentionally outside H3 and belongs to the host's provider integration.
+    """
+    contributions: tuple[ProviderContribution, ...] = ()
+    selected: tuple[str, ...] = ()
+    used_kinds: tuple[str, ...] = ()
+    available_requirements: tuple[str, ...] = ()
+    admitted_actions: tuple[str, ...] = ()
+    parameters: Mapping[str, Any] | None = None
+
+    def __post_init__(self):
+        for name in ('contributions', 'selected', 'used_kinds', 'available_requirements', 'admitted_actions'):
+            object.__setattr__(self, name, tuple(getattr(self, name)))
+        object.__setattr__(self, 'parameters', freeze(self.parameters or {}))
+
+
+def host_provider_inputs(engine: Any) -> ProviderInputs:
+    """Read an injected value only; never load or discover an installed pack."""
+    injected = getattr(engine, 'extension_facts', {})
+    if not isinstance(injected, Mapping):
+        raise ValueError('engine extension_facts must be a mapping')
+    value = injected.get('h3_av.provider')
+    if value is None:
+        return ProviderInputs()
+    # Hooks load their own pack namespace. Structural conversion avoids requiring
+    # the host and hook to have imported the identical Python module instance.
+    if not all(hasattr(value, field) for field in ProviderInputs.__dataclass_fields__):
+        raise ValueError('h3_av.provider facts must be an explicit ProviderInputs value')
+    return ProviderInputs(**{field: getattr(value, field) for field in ProviderInputs.__dataclass_fields__})
+
+
+def job_snapshot_facts(job: Mapping[str, Any]) -> tuple[dict[str, Any], list[str], list[str]]:
+    """Project measured job facts for metadata admission, without provider code."""
+    kinds = ['prompt', 'settings']
+    if job['placed']:
+        kinds.append('place')
+    if job['grants']:
+        kinds.append('edit')
+    if job['conditioning']:
+        kinds.append('reference')
+    if any(grant['references'] for grant in job['grants']):
+        kinds.append('guide')
+    if job['model'].get('adapters') or job['sampling'].get('turbo', {}).get('enabled', False):
+        kinds.append('LoRA')
+    video = [row for row in job['placed'] if row['stream'] == 'video']
+    video_grants = [row for row in job['grants'] if row['stream'] == 'video' and row['action'] == 'generate']
+    audio_grants = [row for row in job['grants'] if row['stream'] == 'audio' and row['action'] == 'generate' and row['strength'] > 0]
+    prefix = (len(video) == 1 and video[0].get('modality') == 'video'
+              and video[0]['interval'][0] == 0 and video[0]['interval'][1] < job['canvas']['frames'])
+    continuation = prefix and not video_grants
+    regional = any(not (row.get('region') or {}).get('full_frame') for row in video_grants)
+    source_latent = bool(video and (not job['model'].get('adapters') or regional or audio_grants)) and not continuation
+    conditions = ['continuation'] if continuation else ['generated_builder']
+    if source_latent:
+        conditions.append('masked_edit')
+        from .prepare import _remaining_ownership, _subtract_owned_interval
+        generated_audio = [[0, job['canvas']['frames'] * 2000]]
+        for owner, span in _remaining_ownership(job['placed'], job['grants']):
+            if owner['stream'] == 'audio':
+                generated_audio = _subtract_owned_interval(generated_audio, span)
+        for grant in audio_grants:
+            if grant['references']:
+                generated_audio = _subtract_owned_interval(generated_audio, grant['interval'])
+        if generated_audio:
+            conditions.append('masked_edit_audio_mask')
+    active_video = [row for row in video_grants if row['strength'] > 0]
+    selected_references = ({ref['occurrence'] for ref in (active_video or video_grants)[0]['references']}
+                           if video_grants else None)
+    if any(row.get('modality') == 'video' and row.get('use') != 'replacement'
+           and (selected_references is None or row['occurrence'] in selected_references)
+           for row in job['conditioning']):
+        conditions.append('video_reference')
+    features = [f'kind={kind}' for kind in kinds]
+    if continuation:
+        features.append('continuation=true')
+    return ({'steps': job['sampling']['steps'], 'features': features,
+             'canvas': job['canvas'], 'passes': job.get('passes', []), 'branches': job.get('branches', []),
+             'sampling': job['sampling'], 'model': job['model']}, kinds, conditions)
+
+
+def snapshot_for_job(limits: Mapping[str, Any], job: Mapping[str, Any], inputs: ProviderInputs | None = None, *,
+                     native_models: Sequence[Mapping[str, Any]] = ()) -> ContributionSnapshot:
+    inputs = inputs or ProviderInputs()
+    facts, kinds, conditions = job_snapshot_facts(job)
+    facts['parameters'] = inputs.parameters
+    return assemble_snapshot(limits, inputs.contributions, selected=inputs.selected,
+        used_kinds=[*kinds, *inputs.used_kinds], job_facts=facts,
+        available_requirements=inputs.available_requirements, admitted_actions=inputs.admitted_actions,
+        requirement_conditions=conditions, native_models=native_models)
+
+
+def snapshot_from_job(job: Mapping[str, Any], *, validate_facts: bool = True) -> ContributionSnapshot:
+    """Verify persistence without discovering, importing or re-admitting providers."""
+    record = job.get('contribution_snapshot')
+    if not isinstance(record, Mapping) or set(record) != {'document', 'digest'}:
+        raise ValueError('resolved job is missing its contribution snapshot; prepare the request again')
+    snapshot = ContributionSnapshot.restore(record['document'], record['digest'])
+    if validate_facts:
+        validate_snapshot_job(snapshot, job)
+    return snapshot
+
+
+def validate_snapshot_job(snapshot: ContributionSnapshot, job: Mapping[str, Any]) -> None:
+    """Check facts after malformed-binding diagnostics, before graph emission."""
+    facts, kinds, conditions = job_snapshot_facts(job)
+    facts['parameters'] = snapshot.document['job_facts'].get('parameters', {})
+    if freeze(facts) != snapshot.document['job_facts'] or set(conditions) != set(snapshot.document['requirement_conditions']):
+        raise ValueError('resolved job does not match its admitted contribution snapshot')
+    if not set(kinds).issubset(snapshot.document['used_kinds']):
+        raise ValueError('resolved job uses capabilities outside its admitted contribution snapshot')
+
+
+def selected_provider_metadata(snapshot: ContributionSnapshot) -> list[dict[str, Any]]:
+    """Detached JSON provenance projection shared by compilation and job views."""
+    document = snapshot.as_dict()
+    return [dict(id=row['id'], api=row['api'], provenance=row['provenance'])
+            for row in document['providers'] if row['id'] in document['selected']]

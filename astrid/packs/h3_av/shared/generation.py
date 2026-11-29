@@ -207,16 +207,28 @@ def authored_control_refusal(kind: str, rule_name: str, edits: Any) -> str | Non
     return None
 
 
-def describe_capabilities() -> dict[str, Any]:
+def describe_capabilities(snapshot: Any = None) -> dict[str, Any]:
     """Return the admission table after verifying its node pins against the host."""
-    rows = deepcopy(LIMITS)
+    if snapshot is None:
+        from .contributions import assemble_snapshot
+        snapshot = assemble_snapshot(LIMITS)
+    rows = snapshot.as_dict()["capabilities"]
     sources = facts().custom_node_sources()
     for row in rows.values():
         for requirement in row["node_requirements"]:
+            if "source" not in requirement:
+                continue  # Provider schema carries explicit repository/commit pins.
             pin = sources.get(requirement["source"])
             if (pin is None or pin.repository != requirement["repository"]
                     or pin.revision != requirement["commit"]):
                 raise ValueError(f"capability node requirement {requirement['source']!r} does not match the worker pins")
+    actions = {}
+    for provider in snapshot.as_dict()['providers']:
+        for action in provider['fields'].get('actions', []):
+            actions.setdefault(action, {'providers': []})['providers'].append(
+                {'id': provider['id'], 'api': provider['api'], 'provenance': provider['provenance']})
+    if actions:
+        rows['preprocessing_actions'] = actions
     return rows
 
 
@@ -226,6 +238,8 @@ CHARACTER_SWAP_REPOSITORY = "akatz-ai/MiniMax-H3-Character-Swap-LoRA"
 CHARACTER_SWAP_REVISION = "62407e0cc8089c363abd9ce4b0b27662abb237af"
 CHARACTER_SWAP_FILENAME = "h3_character_swap_pro4500_1000.safetensors"
 CHARACTER_SWAP_SHA256 = "4b2a3f420ae804c0aa3422761ff84dbd1bf52eef6900ffab6d2e66df63cb4e79"
+# Pinned Hugging Face resolve HEAD: x-linked-size, x-linked-etag, x-repo-commit.
+CHARACTER_SWAP_SIZE_BYTES = 155110320
 PIKA_REF2VA_FILENAME = "pika_h3_flex_turbo_8step_hd_ref2va.safetensors"
 TURBO_FILENAME = "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors"
 _T9_MODEL_SUBSTITUTE_MODE = "deterministic_cpu_model_boundary_v1"
@@ -252,7 +266,7 @@ def _validated_synthetic_fixture_path(substitute: Mapping[str, Any], source_file
     return path
 
 
-def character_swap_asset_sha256() -> str:
+def _character_swap_asset_identity() -> tuple[str, int]:
     """Return the production LoRA pin, or a source-bound T9 test asset digest.
 
     Production callers do not need an environment setting and always receive
@@ -263,7 +277,7 @@ def character_swap_asset_sha256() -> str:
     """
     raw_profile = os.environ.get("ASTRID_H3_T9_MODEL_SUBSTITUTE_PROFILE")
     if raw_profile is None:
-        return CHARACTER_SWAP_SHA256
+        return CHARACTER_SWAP_SHA256, CHARACTER_SWAP_SIZE_BYTES
     if not raw_profile:
         raise ValueError("T9 model substitute profile path is empty")
 
@@ -369,7 +383,24 @@ def character_swap_asset_sha256() -> str:
         or row.get("size") != actual_size
     ):
         raise ValueError("T9 synthetic LoRA does not match its profile and model-root inventory")
-    return actual_digest.removeprefix("sha256:")
+    return actual_digest.removeprefix("sha256:"), actual_size
+
+
+def character_swap_asset_sha256() -> str:
+    """Return the existing source-validated production or T9 fixture digest."""
+    return _character_swap_asset_identity()[0]
+
+
+def character_swap_asset_size_bytes(digest: str) -> int | None:
+    """A production size never describes a synthetic structural-test digest."""
+    if digest == CHARACTER_SWAP_SHA256:
+        return CHARACTER_SWAP_SIZE_BYTES
+    if os.environ.get('ASTRID_H3_T9_MODEL_SUBSTITUTE_PROFILE') is None:
+        return None  # An explicit structural test may supply only a digest.
+    validated_digest, size = _character_swap_asset_identity()
+    if digest != validated_digest:
+        raise ValueError('Character Swap size does not match the validated asset digest')
+    return size
 
 
 def _h3_locked_urls() -> dict[str, Any]:
@@ -420,6 +451,7 @@ class GenerationInputs:
     sampling: Mapping[str, Any]
     passes: tuple[Mapping[str, Any], ...] = ()
     branches: tuple[Mapping[str, Any], ...] = ()
+    contribution_snapshot: Mapping[str, Any] | None = None
 
 
 
@@ -466,7 +498,8 @@ def generation_inputs_from_bindings(*, references: list[str], prompt: str, frame
                  "sampler_strength": masked_edit.get("strength", 1)}, "strength": masked_edit.get("strength", 1),
                  "seed": seed, "references": []},) if masked_edit else (), conditioning=tuple(rows),
         prompt=prompt, model={"base": model, "turbo_filename": turbo_filename, "adapter": ({"id": CHARACTER_SWAP_ID, "strength": adapter_strength,
-                              "sha256": character_swap_sha256} if adapter_strength is not None else None)},
+                              "sha256": character_swap_sha256,
+                              "size_bytes": character_swap_asset_size_bytes(character_swap_sha256)} if adapter_strength is not None else None)},
         sampling={"steps": steps, "seed": seed, "sampler": sampler, "guidance": guidance,
                   "scheduler": scheduler, "turbo_enabled": turbo_enabled,
                   "video_shift": video_shift, "audio_shift": audio_shift},
@@ -504,6 +537,67 @@ def _generation_lowerings(callbacks: Mapping[str, Any]) -> tuple[_GraphLowering,
         _GraphLowering("sample", ("sampling_model", "sampling_latent", "target", "video_vae", "audio"), callbacks["sample"]),
         _GraphLowering("compose", ("sampled", "video_vae", "audio"), callbacks["compose"]),
     )
+
+
+def _model_asset_record(asset: Any) -> dict[str, Any]:
+    row = {'name': asset.filename, 'url': asset.url, 'subdir': asset.subdir,
+           'sha256': asset.sha256, 'size_bytes': asset.size_bytes}
+    if asset.target_path is not None:
+        row['target_path'] = asset.target_path
+    if asset.hf_revision is not None:
+        row['hf_revision'] = asset.hf_revision
+    if asset.gated:
+        row['gated'] = True
+    return row
+
+
+def select_native_model_pins(locked_models: Mapping[str, Any], job: Mapping[str, Any], *,
+                             captured_models: list[Mapping[str, Any]] | None = None,
+                             captured_turbo_name: str | None = None) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    """Pure single native selection authority for admission and graph building.
+
+    Host lock values and the selected job are explicit inputs. Captured bundle
+    inventory is supplied as data by its existing loader, never loaded here.
+    """
+    from vibecomfy.templates import ModelAsset
+    sampling, model = job['sampling'], job['model']
+    turbo_enabled = sampling.get('turbo_enabled', sampling.get('turbo', {}).get('enabled', True))
+    turbo_filename = model.get('turbo_filename', PIKA_REF2VA_FILENAME)
+    if captured_models is not None:
+        asset = locked_models['loras/' + turbo_filename]
+        row = {'name': turbo_filename, 'url': _required_locked_url(locked_models, 'loras/' + turbo_filename),
+               'subdir': 'loras', 'sha256': asset.sha256.removeprefix('sha256:'),
+               'size_bytes': asset.bytes, 'hf_revision': asset.revision}
+        return {}, {str(index): dict(row if item.get('name') == captured_turbo_name else item)
+                    for index, item in enumerate(captured_models)}
+    adapters = model.get('adapters', [model['adapter']] if model.get('adapter') else [])
+    adapter = adapters[0] if adapters else None
+    adapter_strength = adapter.get('strength', 1) if adapter else None
+    character_swap_sha256 = adapter.get('sha256', CHARACTER_SWAP_SHA256) if adapter else CHARACTER_SWAP_SHA256
+    names = {
+        "model": ("diffusion_models", "minimax_h3_ref2va_pruned_int8_convrot.safetensors"),
+        "clip": ("text_encoders", "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"),
+        "video_vae": ("vae", "minimax_h3_video_vae_int8_convrot.safetensors"),
+        "audio_vae": ("vae", "minimax_h3_audio_vae_fp32.safetensors"),
+    }
+    model_assets = {
+        key: _locked_asset(locked_models, f"{subdir}/{name}", subdir=subdir)
+        for key, (subdir, name) in names.items()
+    }
+    if turbo_enabled:
+        model_assets["turbo_lora"] = _locked_asset(
+            locked_models, f"loras/{turbo_filename}", filename=turbo_filename, subdir="loras")
+    if adapter_strength is not None:
+        model_assets["character_swap_lora"] = ModelAsset(
+            filename=CHARACTER_SWAP_FILENAME,
+            url=(f"https://huggingface.co/{CHARACTER_SWAP_REPOSITORY}/resolve/"
+                 f"{CHARACTER_SWAP_REVISION}/{CHARACTER_SWAP_FILENAME}"),
+            subdir="loras",
+            sha256=character_swap_sha256,
+            hf_revision=CHARACTER_SWAP_REVISION,
+            size_bytes=adapter.get("size_bytes", CHARACTER_SWAP_SIZE_BYTES if character_swap_sha256 == CHARACTER_SWAP_SHA256 else None),
+        )
+    return names, {key: _model_asset_record(asset) for key, asset in model_assets.items()}
 
 
 def build_generation_workflow(inputs: GenerationInputs):
@@ -594,29 +688,15 @@ def build_generation_workflow(inputs: GenerationInputs):
         raise ValueError("this adapter requires at most three video references")
     if len(audio_references) > _BUILDER_SLOT_VALUES["audio"]:
         raise ValueError("this adapter supports at most three standalone audio references")
-    locked_models = _h3_locked_urls()
-    names = {
-        "model": ("diffusion_models", "minimax_h3_ref2va_pruned_int8_convrot.safetensors"),
-        "clip": ("text_encoders", "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"),
-        "video_vae": ("vae", "minimax_h3_video_vae_int8_convrot.safetensors"),
-        "audio_vae": ("vae", "minimax_h3_audio_vae_fp32.safetensors"),
-    }
-    model_assets = {
-        key: _locked_asset(locked_models, f"{subdir}/{name}", subdir=subdir)
-        for key, (subdir, name) in names.items()
-    }
-    if turbo_enabled:
-        model_assets["turbo_lora"] = _locked_asset(
-            locked_models, f"loras/{turbo_filename}", filename=turbo_filename, subdir="loras")
-    if adapter_strength is not None:
-        model_assets["character_swap_lora"] = ModelAsset(
-            filename=CHARACTER_SWAP_FILENAME,
-            url=(f"https://huggingface.co/{CHARACTER_SWAP_REPOSITORY}/resolve/"
-                 f"{CHARACTER_SWAP_REVISION}/{CHARACTER_SWAP_FILENAME}"),
-            subdir="loras",
-            sha256=character_swap_sha256,
-            hf_revision=CHARACTER_SWAP_REVISION,
-        )
+    names, model_pins = select_native_model_pins(_h3_locked_urls(), {'model': inputs.model, 'sampling': inputs.sampling})
+    model_assets = {key: ModelAsset(filename=row['name'], **{name: value for name, value in row.items() if name != 'name'})
+                    for key, row in model_pins.items()}
+    if inputs.contribution_snapshot is not None:
+        # The caller passes the already verified snapshot record; no assembly.
+        snapshot_record = inputs.contribution_snapshot['document']
+        expected = next(row['fields'].get('models', []) for row in snapshot_record['providers'] if row['id'] == 'h3_av.settings')
+        if list(model_pins.values()) != expected:
+            raise ValueError('native model pins differ from the admitted contribution snapshot')
     sources = facts().custom_node_sources()
     motion = sources["ComfyUI-H3-Motion-Context-MultiRef"]
     video_helper = sources["ComfyUI-VideoHelperSuite"]

@@ -94,7 +94,7 @@ def test_duplicate_and_unsupported_api_are_refused_deterministically():
 def test_duplicate_capability_is_not_shadowed():
     p = fixture()
     with pytest.raises(ValueError, match='fixture.tint.*duplicate capability'):
-        admit([p, ProviderContribution('other.tint', 1, {**p.provenance, 'pack': 'other'}, p.fields)])
+        admit([p, ProviderContribution('other.tint', 1, {**p.provenance, 'pack': 'other'}, {**p.fields, 'actions': []})])
 
 
 @pytest.mark.parametrize('mode', ['exclusive', 'single'])
@@ -104,7 +104,7 @@ def test_exclusive_patch_writers_name_both(mode):
     f['capabilities'] = {}
     f['footprint']['writes'][0]['mode'] = mode
     first = ProviderContribution(p.id, 1, p.provenance, f)
-    other = ProviderContribution('other.tint', 1, {**p.provenance, 'pack': 'other'}, f)
+    other = ProviderContribution('other.tint', 1, {**p.provenance, 'pack': 'other'}, {**f, 'actions': []})
     with pytest.raises(ValueError, match=r'other.tint and fixture.tint.*object_patch:fixture.tint'):
         admit([other, first], selected=[other.id, first.id])
 
@@ -112,7 +112,7 @@ def test_exclusive_patch_writers_name_both(mode):
 @pytest.mark.parametrize('socket', ['guider', 'loop'])
 def test_exclusive_socket_even_without_patch_writes(socket):
     p = fixture(sockets=[socket], capabilities={})
-    other = ProviderContribution('other.tint', 1, {**p.provenance, 'pack': 'other'}, p.fields)
+    other = ProviderContribution('other.tint', 1, {**p.provenance, 'pack': 'other'}, {**p.fields, 'actions': []})
     with pytest.raises(ValueError, match=f'two {socket} writers'):
         admit([p, other], selected=[p.id, other.id])
 
@@ -140,7 +140,7 @@ def test_cost_at_limit_and_past_limit_uses_job_steps_and_sum():
         admit([over], used_kinds=['fixture.tint'], job_facts={'steps': 2})
     f['capabilities'] = {}
     f['footprint']['cost'] = [1, 1]
-    other = ProviderContribution('other.tint', 1, {**p.provenance, 'pack': 'other'}, f)
+    other = ProviderContribution('other.tint', 1, {**p.provenance, 'pack': 'other'}, {**f, 'actions': []})
     with pytest.raises(ValueError, match='other.tint.*fixture.tint.*cost limit'):
         admit([at, other], used_kinds=['fixture.tint'], selected=[other.id], job_facts={'steps': 2})
     # No limit is imposed by native prompt; high provider cost remains admitted.
@@ -283,3 +283,28 @@ def test_live_tested_date_must_be_a_calendar_date():
         status='live-tested', run_reference='runs/fixture-render', date='yesterday')
     with pytest.raises(ValueError, match='not a.*date'):
         admit([ProviderContribution(p.id, 1, p.provenance, fields)])
+
+
+def test_preprocessing_action_cannot_spoof_another_pack_owner():
+    provider = fixture(actions=['other.palette'])
+    with pytest.raises(ValueError, match='fixture.tint and other.palette.*belong to its provider pack'):
+        assemble_snapshot(base(), [provider], admitted_actions=['other.palette'])
+
+
+def test_each_contribution_needs_an_intent_named_template():
+    with pytest.raises(ValueError, match='invalid H3 contribution'):
+        admit([fixture(templates=[])])
+
+
+def test_branch_scopes_must_name_real_branches_and_keep_exclusive_writes_local():
+    p = fixture(capabilities={})
+    first = thaw(p.fields)
+    first['footprint']['writes'][0].update(mode='exclusive', scope='left')
+    second = thaw(p.fields)
+    second['footprint']['writes'][0].update(mode='exclusive', scope='right')
+    left = ProviderContribution(p.id, 1, p.provenance, first)
+    right = ProviderContribution('fixture.right', 1, p.provenance, second)
+    facts = {'branches': [{'id': 'left'}, {'id': 'right'}]}
+    assert admit([left, right], selected=[left.id, right.id], job_facts=facts).document['selected'] == (right.id, left.id)
+    with pytest.raises(ValueError, match='fixture.tint and left.*branch is absent'):
+        admit([left], selected=[left.id])

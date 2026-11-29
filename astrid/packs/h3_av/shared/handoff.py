@@ -20,6 +20,8 @@ def _h3_remote_handoff(plan: Mapping[str, Any], root: Path) -> dict[str, Any] | 
     if source_id is None:
         return None
     preparation = state['preparation']
+    from .contributions import snapshot_from_job
+    snapshot = snapshot_from_job(preparation['job'])
     conform = preparation.get('source_conform')
     if not isinstance(conform, Mapping) or not state.get('source'):
         raise facts().invocation_error('H3 remote source requires a frozen prepared-source handoff')
@@ -40,8 +42,9 @@ def _h3_remote_handoff(plan: Mapping[str, Any], root: Path) -> dict[str, Any] | 
                'source_range': conform['source']['range_seconds'],
                'fit': conform['output']['fit'], 'request_digest': state['request_digest']}
     conform = {**conform, 'source': {k: v for k, v in conform['source'].items() if k != 'path'}}
-    envelope = {'version': 1, 'request_digest': state['request_digest'], 'asset': source_id,
-                'managed_source': dict(descriptor), 'conform': conform}
+    envelope = {'version': 2, 'request_digest': state['request_digest'], 'asset': source_id,
+                'managed_source': dict(descriptor), 'conform': conform,
+                'contribution_snapshot': {'document': snapshot.as_dict(), 'digest': snapshot.digest}}
     handoff = root / 'h3-prepared-source.json'
     handoff.write_text(json.dumps(envelope, sort_keys=True), encoding='utf-8')
     request_file = root / 'h3-request.json'

@@ -182,7 +182,8 @@ def test_v2_conform_and_frozen_source_follow_requested_canvas(tmp_path: Path) ->
     assert (video["width"], video["height"]) == (512, 512)
     assert (record["output"]["width"], record["output"]["height"]) == (512, 512)
     digest = record["output"]["sha256"]
-    envelope = {"version": 1, "request_digest": request.digest, "asset": "source",
+    envelope = {"version": 2, "request_digest": request.digest, "asset": "source",
+                "contribution_snapshot": prepared["job"]["contribution_snapshot"],
                 "conform": record, "managed_source": {"digest": "sha256:" + digest, "sha256": digest}}
     remote = prepare_request(request, asset_map={"source": str(derivative)},
                              out_dir=tmp_path / "remote", frozen_source=envelope)
