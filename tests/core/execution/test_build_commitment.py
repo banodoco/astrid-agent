@@ -84,3 +84,14 @@ def test_retry_keeps_admission_but_refuses_previous_attempt_return():
     with pytest.raises(HostError):
         verify_output_commitments(retry, outputs(first))
     verify_output_commitments(retry, outputs(retry))
+
+
+def test_optional_build_transport_accepts_proposal_and_preserves_old_default():
+    from astrid.core.generation.workflows import BuildTransport, build_transport
+
+    assert build_transport({}) == BuildTransport()
+    assert BuildTransport().build_commitment is None
+    transport = BuildTransport(build_commitment=proposal())
+    assert build_transport({"transport": transport}) is transport
+    with pytest.raises(ValueError, match="invalid build commitment"):
+        build_transport({"transport": BuildTransport(build_commitment={"digest": "unsealed"})})
