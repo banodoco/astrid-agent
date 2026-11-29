@@ -1,5 +1,6 @@
 """Explicit dependency checks; also invoked independently for negative probes."""
-import shutil
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -9,8 +10,15 @@ def check(app: Path) -> None:
         raise RuntimeError(f'App checkout missing: {app}')
     if not (app / 'node_modules').is_dir():
         raise RuntimeError(f'App node_modules missing: {app / "node_modules"}')
-    if not shutil.which('node'):
-        raise RuntimeError('Node executable missing from PATH')
+    node = os.environ.get('ASTRID_APP_NODE', '')
+    if not node or not Path(node).is_absolute() or not Path(node).is_file():
+        raise RuntimeError('ASTRID_APP_NODE must name an absolute Node executable')
+    try:
+        version = subprocess.run([node, '--version'], capture_output=True, text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise RuntimeError(f'Cannot run ASTRID_APP_NODE: {error}') from error
+    if version != 'v20.19.4':
+        raise RuntimeError(f'Node version must be v20.19.4; got {version}')
     for path in ('node_modules/.bin/tsx', 'tsconfig.json',
                  'src/tools/video-editor/data/typed/timelineBundle.ts',
                  'src/tools/video-editor/data/shotComposition.ts',

@@ -12,7 +12,7 @@ from astrid.sdk.timeline import words
 from astrid.sdk.timeline_checkout import Checkout
 from tests.sdk.test_timeline_transcript_refresh import MEDIA_A, _bundle, _clip, _stored
 
-APP = Path(os.environ.get('ASTRID_APP_ROOT', Path(__file__).resolve().parents[3] / 'astrid-app'))
+APP = Path(os.environ.get('ASTRID_APP_ROOT') or Path(__file__).resolve().parents[3] / 'astrid-app')
 BRIDGE = Path(__file__).parent / 'app_open' / 'open-bundle.mts'
 
 
@@ -64,7 +64,7 @@ def fixture_stored(media, source, project="p"):
 
 def open_bundle(path):
     env = dict(os.environ, TSX_TSCONFIG_PATH=str(APP / 'tsconfig.json'))
-    return subprocess.run([str(APP / 'node_modules/.bin/tsx'), str(BRIDGE), str(path)],
+    return subprocess.run([os.environ['ASTRID_APP_NODE'], str(APP / 'node_modules/.bin/tsx'), str(BRIDGE), str(path)],
                           cwd=APP, env=env, text=True, capture_output=True)
 
 
@@ -241,7 +241,7 @@ def test_row3_projection_and_path_diff(tmp_path):
     env = dict(os.environ, TSX_TSCONFIG_PATH=str(APP / 'tsconfig.json'))
     files = []
     for name in ('before-update', 'after-rollback', 'after-re-update'):
-        result = subprocess.run([str(APP / 'node_modules/.bin/tsx'), str(script), str(seed), name,
+        result = subprocess.run([os.environ['ASTRID_APP_NODE'], str(APP / 'node_modules/.bin/tsx'), str(script), str(seed), name,
                                  'a' * 40, 'b' * 40, 'video', '2'],
                                 cwd=APP, env=env, text=True, capture_output=True)
         assert result.returncode == 0, result.stderr
@@ -632,7 +632,7 @@ def test_network_denial_python_and_node():
     python = subprocess.run([sys.executable, '-c',
         "import socket; socket.socket().connect(('1.1.1.1',443))"], text=True, capture_output=True)
     assert python.returncode != 0 and 'app-open network denied' in python.stderr
-    node = subprocess.run(['node', '-e', "require('node:net').connect(443,'1.1.1.1')"], text=True, capture_output=True)
+    node = subprocess.run([os.environ['ASTRID_APP_NODE'], '-e', "require('node:net').connect(443,'1.1.1.1')"], text=True, capture_output=True)
     assert node.returncode != 0 and 'app-open network denied' in node.stderr
     print('python denial:', python.stderr.strip())
     print('node denial:', node.stderr.strip())
@@ -1439,3 +1439,16 @@ def test_cli_refresh_parsing_and_saved_loader(mode, tmp_path, monkeypatch):
     result = open_bundle(path)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)['clipOrder']['sound'] == ['audio']
+
+
+def test_node_version_preflight(monkeypatch, tmp_path):
+    from tests.editing_conformance.app_open.preflight import check
+    node = tmp_path / 'node'
+    node.write_text('#!/bin/sh\nprintf "v22.23.5\\n"\n')
+    node.chmod(0o755)
+    monkeypatch.setenv('ASTRID_APP_NODE', str(node))
+    with pytest.raises(RuntimeError, match=r'Node version must be v20\.19\.4; got v22\.23\.5'):
+        check(APP)
+    monkeypatch.delenv('ASTRID_APP_NODE')
+    with pytest.raises(RuntimeError, match='ASTRID_APP_NODE must name an absolute'):
+        check(APP)
