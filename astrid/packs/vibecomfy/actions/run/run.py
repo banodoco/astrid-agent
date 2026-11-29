@@ -417,7 +417,7 @@ def _materialize_managed_generation_result(
                                         max_bytes=evidence_contract["max_bytes"], authority=authority)
         except (TypeError, ValueError) as exc:
             raise AstridValueError(f"workflow producer evidence is invalid: {exc}") from exc
-        rebased_payload["evidence"]["producer"]["workflow_hook_evidence"] = sealed
+        workflow_hook_evidence = sealed
     if source_snapshot is None and "source" not in result.inputs and workflow_path.is_file():
         original = workflow_path.with_name("source.json") if workflow_path.suffix == ".py" else workflow_path
         if original.is_file():
@@ -559,7 +559,13 @@ def _materialize_managed_generation_result(
     ]
     # Exact source/settings bytes are opaque artifacts; only observations are
     # redacted. Do not rewrite source bytes to hide facts or claim a new hash.
-    rebased_payload["evidence"] = redact_evidence(rebased_payload["evidence"])
+    redacted_evidence = redact_evidence(rebased_payload["evidence"])
+    if workflow_hook_evidence is not None:
+        producer_evidence = redacted_evidence.setdefault("producer", {})
+        if not isinstance(producer_evidence, dict):
+            raise AstridValueError("redacted producer evidence is malformed")
+        producer_evidence["workflow_hook_evidence"] = workflow_hook_evidence
+    rebased_payload["evidence"] = redacted_evidence
     staged_envelope = managed_storage_root / "managed-generation-result.json"
     staged_envelope.parent.mkdir(parents=True, exist_ok=True)
     staged_envelope.write_text(

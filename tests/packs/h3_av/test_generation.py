@@ -668,6 +668,7 @@ def test_resolved_job_view_separates_requested_latent_and_delivered_occurrences(
            "placed": [], "conditioning": [], "prompt": "<Picture 1> exact prompt",
            "contribution_snapshot": {"digest": "b" * 64}}
     preparation = {"job": job, "job_digest": "c" * 64, "intent_digest": "d" * 64,
+                   "resource_estimate": {"estimated_frames": 10, "estimated_bytes": 1024},
                    "mask_schedule": {"video": {"protected_intervals": [[0, 3 / 24], [6 / 24, 10 / 24]],
                                                    "generated_intervals": [[3 / 24, 6 / 24]]},
                                      "audio": {"protected_intervals": [[0, 100 / 48000]],
@@ -693,6 +694,7 @@ def test_resolved_job_view_separates_requested_latent_and_delivered_occurrences(
     assert view["references"][0]["purpose"] == "conditioning"
     assert view["references"][0]["mechanism"] == "reference_slot"
     assert view["prompt"] == "<Picture 1> exact prompt"
+    assert view["resource_estimate"] == preparation["resource_estimate"]
 
 
 def test_character_swap_sealed_view_uses_compilation_level_timing(tmp_path, monkeypatch):

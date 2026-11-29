@@ -84,6 +84,7 @@ def test_after_outputs_replaces_the_output_before_its_digest_is_recorded(tmp_pat
     import hashlib
     destination = tmp_path / "producer"
     payload = _managed_payload(destination)
+    payload["evidence"]["producer"]["secret"] = "SENSITIVE_SENTINEL"
     production = _write_production(destination, payload)
     settings = _evidence_reference(destination, "effective-settings.json", "effective-settings.json", b'{"seed":7}\n')
     producer_result.bind_executed_settings(
@@ -99,7 +100,9 @@ def test_after_outputs_replaces_the_output_before_its_digest_is_recorded(tmp_pat
 
     def opted_after_outputs(paths):
         produced = after_outputs(paths)
-        produced.producer_evidence = {"view": {"request_digest": "b" * 64}}
+        produced.producer_evidence = {"view": {"request_digest": "b" * 64,
+                                                "token": "public-token-field",
+                                                "secret": "public-secret-field"}}
         return produced
 
     opted_after_outputs.producer_evidence = {"capability": "fixture.view.v1", "max_bytes": 4096}
@@ -115,10 +118,13 @@ def test_after_outputs_replaces_the_output_before_its_digest_is_recorded(tmp_pat
     assert first["sha256"] == hashlib.sha256(b"composed candidate").hexdigest()
     assert first["bytes"] == len(b"composed candidate")
     producer = manifest["managed_generation_result"]["evidence"]["producer"]
+    assert "secret" not in producer
+    assert "SENSITIVE_SENTINEL" not in str(manifest)
     assert producer["workflow_hook_evidence_required"] == opted_after_outputs.producer_evidence
     assert producer["workflow_hook_evidence"]["capability"] == "fixture.view.v1"
     assert producer["workflow_hook_evidence"]["authority"]["primary_output_sha256"] == first["sha256"]
-    assert producer["workflow_hook_evidence"]["value"] == {"view": {"request_digest": "b" * 64}}
+    assert producer["workflow_hook_evidence"]["value"] == {"view": {
+        "request_digest": "b" * 64, "token": "public-token-field", "secret": "public-secret-field"}}
 
 
 def test_after_outputs_refuses_an_inventory_only_result(tmp_path):

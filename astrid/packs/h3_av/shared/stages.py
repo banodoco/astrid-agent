@@ -133,10 +133,17 @@ def _sealed_plan(compilation: Mapping[str, Any], *, preparation: Mapping[str, An
             measurements = {row.get("occurrence"): row for row in preparation.get("conditioning_measurements", [])
                             if isinstance(row, Mapping) and isinstance(row.get("occurrence"), str)}
         refs = []
+        conditioning_by_occurrence = {
+            row.get("occurrence"): row for row in preparation.get("job", {}).get("conditioning", [])
+            if isinstance(row, Mapping) and isinstance(row.get("occurrence"), str)
+        } if isinstance(preparation, Mapping) else {}
         for row in conditioning:
             if not isinstance(row, Mapping):
                 raise ValueError("H3 conditioning rows must be objects")
             reference = {key: row[key] for key in ("occurrence", "modality", "trim", "input_binding", "tag") if key in row}
+            declared = conditioning_by_occurrence.get(row.get("occurrence"), {})
+            reference["purpose"] = declared.get("use", "conditioning")
+            reference["mechanism"] = "reference_slot"
             measurement = measurements.get(row.get("occurrence"), {})
             if row.get("modality") == "video":
                 estimate = measurement.get("retained_picture_frames_estimate")
@@ -180,7 +187,12 @@ def _sealed_plan(compilation: Mapping[str, Any], *, preparation: Mapping[str, An
     if isinstance(resolved_view, dict):
         reference_projection = plan.get("reference_view")
         if isinstance(reference_projection, Mapping):
-            resolved_view["references"] = deepcopy(reference_projection.get("references", []))
+            projected = {row.get("occurrence"): row for row in reference_projection.get("references", [])
+                         if isinstance(row, Mapping) and isinstance(row.get("occurrence"), str)}
+            for reference in resolved_view.get("references", []):
+                estimate = projected.get(reference.get("occurrence"), {})
+                for key, value in estimate.items():
+                    reference.setdefault(key, deepcopy(value))
             if "audio" in reference_projection:
                 resolved_view["audio"] = deepcopy(reference_projection["audio"])
     return plan
@@ -233,7 +245,7 @@ def _resolved_job_view(preparation: Mapping[str, Any], compilation: Mapping[str,
         row["interval_units"] = "frames" if grant["stream"] == "video" else "samples"
         row["interval_semantics"] = "half_open"
         requested_grants.append(row)
-    return {
+    view = {
         "job": deepcopy(job),
         "requested_grants": requested_grants,
         "effective_video_latent_spans": video_influence,
@@ -256,6 +268,43 @@ def _resolved_job_view(preparation: Mapping[str, Any], compilation: Mapping[str,
         "provider_requirements": snapshot.as_dict()["node_requirements"],
         "provider_model_requirements": snapshot.as_dict()["model_requirements"],
     }
+    if isinstance(preparation.get("resource_estimate"), Mapping):
+        view["resource_estimate"] = deepcopy(preparation["resource_estimate"])
+    return view
+
+
+def load_compilation_manifest(directory: Path, *, expected_digest: str,
+                              expected_request_digest: str) -> dict[str, Any]:
+    """Load and authenticate the compilation inputs used to derive the settled view."""
+    path = Path(directory) / "plan" / "compile" / "compilation.json"
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError("H3 compilation manifest is missing or unreadable") from exc
+    if not isinstance(manifest, dict):
+        raise ValueError("H3 compilation manifest is malformed")
+    workflow = manifest.get("workflow")
+    if not isinstance(workflow, Mapping) or not all(
+        isinstance(row, Mapping) and isinstance(row.get("sha256"), str)
+        for row in workflow.values()
+    ):
+        raise ValueError("H3 compilation workflow identity is malformed")
+    digest_payload = {key: value for key, value in manifest.items()
+                      if key not in {"workflow", "managed_assets", "compilation_digest", "manifest_path"}}
+    digest_payload["workflow"] = {
+        name: {"sha256": row["sha256"]} for name, row in workflow.items()
+    }
+    assets = manifest.get("managed_assets")
+    if assets is not None:
+        if not isinstance(assets, Mapping) or not isinstance(assets.get("sha256"), str):
+            raise ValueError("H3 compilation managed assets identity is malformed")
+        digest_payload["managed_assets"] = {"sha256": assets["sha256"], "manifest": assets.get("manifest")}
+    from .managed_assets import _canonical_bytes
+    digest = hashlib.sha256(_canonical_bytes(digest_payload)).hexdigest()
+    if (manifest.get("compilation_digest") != expected_digest or digest != expected_digest
+            or manifest.get("request_digest") != expected_request_digest):
+        raise ValueError("H3 compilation manifest differs from its sealed build identity")
+    return manifest
 
 
 def materialize_file_map(request: H3Request, files: Mapping[str, Any], destination: Path,

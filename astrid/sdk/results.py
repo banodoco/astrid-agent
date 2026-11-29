@@ -623,10 +623,12 @@ def _reconstruct_generation_result(result: InvocationResult) -> Any:
     managed_outputs = _managed_generation_output_rows(raw_result)
     hook_evidence = _producer_hook_evidence(raw_result)
     payload_candidates: list[Mapping[str, Any]] = []
+    task = raw_result.get("task")
+    task = task if isinstance(task, Mapping) else {}
+    settled = task.get("result") or raw_result.get("result")
     payload = raw_result.get("payload")
     if isinstance(payload, Mapping):
         payload_candidates.append(payload)
-    settled = raw_result.get("result")
     if isinstance(settled, Mapping):
         payload_candidates.append(settled)
         settled_payload = settled.get("payload")
@@ -699,20 +701,34 @@ def _producer_hook_evidence(raw_result: Mapping[str, Any]) -> dict[str, Any] | N
     """Validate opted-in workflow evidence against the settled result's CAS authority."""
     from astrid.core.generation.workflows import validate_hook_evidence
 
-    settled = raw_result.get("result")
+    task = raw_result.get("task")
+    task = task if isinstance(task, Mapping) else {}
+    settled = task.get("result") or raw_result.get("result")
     settled = settled if isinstance(settled, Mapping) else {}
-    payload = raw_result.get("payload") or settled.get("payload") or {}
-    manifest = payload.get("manifest") if isinstance(payload, Mapping) else None
-    manifest = manifest if isinstance(manifest, Mapping) else settled.get("manifest")
-    managed = manifest.get("managed_generation_result") if isinstance(manifest, Mapping) else None
-    declared = manifest.get("producer_hook_evidence_required") if isinstance(manifest, Mapping) else None
+    manifests: list[Mapping[str, Any]] = []
+    for candidate in (raw_result.get("payload"), settled.get("payload"), settled):
+        manifest = candidate.get("manifest") if isinstance(candidate, Mapping) else None
+        if isinstance(manifest, Mapping):
+            manifests.append(manifest)
+    declarations = [manifest["producer_hook_evidence_required"] for manifest in manifests
+                    if "producer_hook_evidence_required" in manifest]
+    if declarations and any(value != declarations[0] for value in declarations[1:]):
+        raise CapabilityRuntimeError("settled workflow producer evidence opt-in differs across result manifests")
+    declared = declarations[0] if declarations else None
+    managed_rows = [manifest["managed_generation_result"] for manifest in manifests
+                    if isinstance(manifest.get("managed_generation_result"), Mapping)]
+    if managed_rows and any(value != managed_rows[0] for value in managed_rows[1:]):
+        raise CapabilityRuntimeError("settled workflow producer result differs across result manifests")
+    managed = managed_rows[0] if managed_rows else None
     if not isinstance(managed, Mapping):
         if declared:
             raise CapabilityRuntimeError("settled workflow producer evidence is unavailable")
         return None
-    producer = managed.get("evidence", {}).get("producer", {})
-    required = producer.get("workflow_hook_evidence_required") if isinstance(producer, Mapping) else None
-    evidence = producer.get("workflow_hook_evidence") if isinstance(producer, Mapping) else None
+    evidence_root = managed.get("evidence")
+    producer = evidence_root.get("producer", {}) if isinstance(evidence_root, Mapping) else {}
+    producer = producer if isinstance(producer, Mapping) else {}
+    required = producer.get("workflow_hook_evidence_required")
+    evidence = producer.get("workflow_hook_evidence")
     if declared and declared != required:
         raise CapabilityRuntimeError("settled workflow producer evidence opt-in differs from its result manifest")
     if evidence is None:
@@ -729,8 +745,9 @@ def _producer_hook_evidence(raw_result: Mapping[str, Any]) -> dict[str, Any] | N
                  "primary_output_sha256": primary.get("sha256")}
     association = settled.get("result_manifest")
     if not isinstance(association, Mapping):
-        association = next((row for row in raw_result.get("managed_outputs", [])
-                            if isinstance(row, Mapping) and row.get("output_port") == "result_manifest"), None)
+        rows = raw_result.get("managed_outputs") or settled.get("outputs") or []
+        association = next((row for row in rows if isinstance(row, Mapping)
+                            and row.get("output_port") == "result_manifest"), None)
     if not isinstance(association, Mapping):
         raise CapabilityRuntimeError("settled workflow producer evidence has no authenticated result manifest")
     expected = association.get("object_id") or association.get("digest")

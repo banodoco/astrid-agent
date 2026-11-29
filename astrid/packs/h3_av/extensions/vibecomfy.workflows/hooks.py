@@ -285,6 +285,15 @@ def after_outputs(job_dir, inputs, files, outputs, *, engine=None):
     work = _state_dir(job_dir)
     state = stages.load_build_state(work)
     preparation, source = state["preparation"], state["source"]
+    stored_plan = state.get("plan") if isinstance(state.get("plan"), Mapping) else {}
+    compilation = stages.load_compilation_manifest(
+        work, expected_digest=stored_plan.get("compilation_digest"),
+        expected_request_digest=state["request_digest"],
+    )
+    canonical_plan = stages._sealed_plan(compilation, preparation=preparation)
+    view = canonical_plan.get("resolved_job_view")
+    if not isinstance(view, Mapping) or stored_plan.get("resolved_job_view") != view:
+        raise ValueError("H3 settled resolved-job view differs from its authenticated preparation and compilation")
     composition = compose_candidate(preparation=preparation, generated=outputs[0], source=source,
                                     out_dir=work / "compose")
     verification = verify_candidate(preparation=preparation, composition=composition, source=source,
@@ -292,19 +301,11 @@ def after_outputs(job_dir, inputs, files, outputs, *, engine=None):
     # Keep the path-free sealed view with settled verification. The separate
     # CPU re-decode derives the VHS frame count from the exact managed bytes and
     # leaves the metadata upper-bound estimate distinct.
-    if isinstance(state.get("plan", {}).get("reference_view"), Mapping):
+    if isinstance(canonical_plan.get("reference_view"), Mapping):
         verification["reference_view"] = stages._settled_reference_view(
-            state["plan"]["reference_view"], reference_assets=state.get("reference_assets", {}), workdir=work,
+            canonical_plan["reference_view"], reference_assets=state.get("reference_assets", {}), workdir=work,
             composition=composition.get("composition") if isinstance(composition, Mapping) else None,
         )
-    view = state.get("plan", {}).get("resolved_job_view")
-    if not isinstance(view, Mapping):
-        raise ValueError("H3 settled result is missing its sealed resolved-job view")
-    if (view.get("request_digest") != state.get("request_digest")
-            or view.get("job_digest") != preparation.get("job_digest")
-            or view.get("compilation_digest") != state.get("plan", {}).get("compilation_digest")
-            or view.get("contribution_snapshot_digest") != preparation["job"].get("contribution_snapshot", {}).get("digest")):
-        raise ValueError("H3 settled resolved-job view differs from its sealed request, compilation, or provider snapshot")
     settled_view = dict(view)
     if isinstance(verification.get("reference_view"), Mapping):
         settled_view["references"] = verification["reference_view"].get("references", [])

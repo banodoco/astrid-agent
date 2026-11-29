@@ -118,11 +118,13 @@ def test_opted_in_workflow_evidence_is_read_only_from_authenticated_settled_mani
     manifest_digest = hashlib.sha256(json.dumps(managed, sort_keys=True, separators=(",", ":"),
                                                ensure_ascii=False).encode()).hexdigest()
     association = {"output_port": "result_manifest", "object_id": "sha256:" + manifest_digest}
+    settled_manifest = {"managed_generation_result": managed,
+                        "producer_hook_evidence_required": contract}
     result = InvocationResult("vibecomfy.run", "executor", "command", True,
         kernel_task_id="task-1", raw_result={"task": {"task_id": "task-1", "state": "succeeded",
-            "result": {"result_manifest": association}}, "managed_outputs": [association],
-            "payload": {"manifest": {"managed_generation_result": managed,
-                                         "producer_hook_evidence_required": contract}}})
+            "result": {"result_manifest": association,
+                       "payload": {"manifest": settled_manifest}}},
+            "managed_outputs": [association]})
 
     reconstructed = _reconstruct_generation_result(result)
     carried = reconstructed.manifest["_producer_hook_evidence"]
@@ -131,10 +133,30 @@ def test_opted_in_workflow_evidence_is_read_only_from_authenticated_settled_mani
     assert carried["sha256"] == evidence["sha256"]
 
     managed["evidence"]["producer"]["workflow_hook_evidence"]["value"]["view"]["request_digest"] = "c" * 64
-    result.raw_result["payload"]["manifest"]["managed_generation_result"] = managed
+    result.raw_result["task"]["result"]["payload"]["manifest"]["managed_generation_result"] = managed
     with pytest.raises(Exception, match="integrity|authenticated"):
         _reconstruct_generation_result(result)
 
-    result.raw_result["payload"]["manifest"] = {"producer_hook_evidence_required": contract}
+    result.raw_result["task"]["result"]["payload"]["manifest"] = {
+        "producer_hook_evidence_required": contract}
+    with pytest.raises(Exception, match="evidence is unavailable"):
+        _reconstruct_generation_result(result)
+
+
+def test_nested_task_manifest_with_missing_opted_in_evidence_fails_closed():
+    contract = {"capability": "fixture.view.v1", "max_bytes": 4096}
+    managed = {"task_id": "task-1", "attempt_id": "attempt-1", "outputs": [
+        {"ordinal": 0, "sha256": "a" * 64}], "evidence": {"producer": {
+            "workflow_hook_evidence_required": contract}}}
+    from hashlib import sha256
+    import json
+    digest = sha256(json.dumps(managed, sort_keys=True, separators=(",", ":"),
+                            ensure_ascii=False).encode()).hexdigest()
+    association = {"output_port": "result_manifest", "object_id": "sha256:" + digest}
+    result = InvocationResult("vibecomfy.run", "executor", "command", True,
+        kernel_task_id="task-1", raw_result={"task": {"task_id": "task-1", "state": "succeeded",
+            "result": {"result_manifest": association,
+                       "payload": {"manifest": {"managed_generation_result": managed,
+                                                  "producer_hook_evidence_required": contract}}}}})
     with pytest.raises(Exception, match="evidence is unavailable"):
         _reconstruct_generation_result(result)

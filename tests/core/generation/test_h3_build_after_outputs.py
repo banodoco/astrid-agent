@@ -128,6 +128,95 @@ def test_the_run_actions_after_outputs_spec_composes_the_candidate(tmp_path):
     assert run._after_outputs("{}") is None
 
 
+def test_settled_hook_refuses_same_digest_resolved_view_corruption(tmp_path):
+    import importlib
+
+    entry = entries.find_entry("h3")
+    source = _video(tmp_path / "source.mp4", frames=57)
+    request = json.loads(REQUEST.read_text())
+    inputs = {"request": str(REQUEST),
+              "asset_map": {request["media"][0]["asset"]["id"]: str(source), "source": str(source)}}
+    job_dir = tmp_path / "job"
+    entries.build_entry(entry, inputs, job_dir)
+    state_path = job_dir / "h3" / "build-state.json"
+    state = json.loads(state_path.read_text())
+    # Preserve every digest label and alter one view field the prior hook trusted.
+    state["plan"]["resolved_job_view"]["prompt"] = "altered while digests stay unchanged"
+    state_path.write_text(json.dumps(state))
+    job = entries.entry_job(entry, inputs, job_dir, hooks={})
+    spec = json.dumps({"entry": "h3", "job_dir": str(job_dir),
+                       "inputs": job["inputs"], "files": job["files"]})
+    run = importlib.import_module("astrid.packs.vibecomfy.actions.run.run")
+    generated = _video(tmp_path / "generated.mp4", seconds=4.5)
+    with pytest.raises(ValueError, match="authenticated preparation and compilation"):
+        run._after_outputs(spec)([generated])
+
+
+def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_removal(tmp_path):
+    import hashlib
+    import importlib
+    import shutil
+
+    from astrid.sdk.results import InvocationResult, _reconstruct_generation_result
+    from tests.test_producer_evidence_f06 import _managed_payload, _write_production
+
+    prompt = "A kite; reference https://example.com/a?q=1"
+    entry = entries.find_entry("h3")
+    source = _video(tmp_path / "source.mp4", frames=57)
+    request = json.loads(REQUEST.read_text())
+    request["prompt"] = prompt
+    request_path = tmp_path / "request.json"
+    request_path.write_text(json.dumps(request))
+    inputs = {"request": str(request_path),
+              "asset_map": {request["media"][0]["asset"]["id"]: str(source), "source": str(source)}}
+    job_dir = tmp_path / "job"
+    built = entries.build_entry(entry, inputs, job_dir)
+    job = entries.entry_job(entry, inputs, job_dir, hooks={})
+    spec = json.dumps({"entry": "h3", "job_dir": str(job_dir),
+                       "inputs": job["inputs"], "files": job["files"]})
+    run = importlib.import_module("astrid.packs.vibecomfy.actions.run.run")
+    after_outputs = run._after_outputs(spec)
+    generated = _video(tmp_path / "generated.mp4", seconds=4.5)
+    producer_root = tmp_path / "producer"
+    payload = _managed_payload(producer_root)
+    payload["evidence"]["producer"]["secret"] = "SENSITIVE_SENTINEL"
+    media = generated.read_bytes()
+    (producer_root / payload["outputs"][0]["path"]).write_bytes(media)
+    payload["outputs"][0].update(bytes=len(media), sha256=hashlib.sha256(media).hexdigest())
+    production = _write_production(producer_root, payload)
+    host_root = tmp_path / "host"
+    manifest = run._materialize_managed_generation_result(
+        host_root, production, task_identity="task-1", attempt_identity="attempt-1",
+        workflow_path=request_path, after_outputs=after_outputs,
+    )
+    managed = manifest["managed_generation_result"]
+    assert "secret" not in managed["evidence"]["producer"]
+    association = next(row for row in manifest["outputs"] if row["output_port"] == "result_manifest")
+    envelope_digest = hashlib.sha256(json.dumps(
+        managed, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+    assert association["content_hash"] == f"sha256:{envelope_digest}"
+    shutil.rmtree(job_dir)
+    raw = {"task": {"task_id": "task-1", "state": "succeeded", "result": {
+        "payload": {"manifest": manifest},
+        "result_manifest": {"output_port": "result_manifest", "object_id": f"sha256:{envelope_digest}"},
+    }}}
+    result = InvocationResult("vibecomfy.run", "executor", "command", True,
+                              kernel_task_id="task-1", raw_result=raw)
+    reconstructed = _reconstruct_generation_result(result)
+    evidence = reconstructed.manifest["_producer_hook_evidence"]
+    view = evidence["value"]["view"]
+    assert view["prompt"] == prompt
+    assert built["plan"]["resolved_job_view"]["prompt"] == prompt
+    assert view["resource_estimate"] == built["plan"]["resource_estimate"]
+    assert view["providers"] == built["plan"]["providers"]
+    assert len(view["references"]) == len(built["plan"]["resolved_job_view"]["references"])
+    for settled, dry_run in zip(view["references"], built["plan"]["resolved_job_view"]["references"]):
+        assert all(settled.get(key) == value for key, value in dry_run.items())
+    assert all(row["purpose"] and row["mechanism"] for row in view["references"])
+    assert "/tmp/" not in str(view)
+    assert "SENSITIVE_SENTINEL" not in str(reconstructed.to_dict())
+
+
 def test_h3_builds_the_same_request_from_the_kinds_plain_inputs(tmp_path):
     """A prompt with one media file is the request document h3 would be handed: no second path."""
     import importlib.util
