@@ -93,3 +93,9 @@ def test_forced_failure_and_projection_provenance_required():
     data = complete_receipt()
     data['stages'][STAGES.index('final_projection')]['seed']['bundle'] = {'changed': True}
     assert receipt_errors(data)
+
+
+def test_malformed_projection_seed_fails_closed():
+    data = complete_receipt()
+    data['stages'][STAGES.index('final_projection')]['seed'] = {}
+    assert receipt_errors(data)

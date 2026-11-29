@@ -210,6 +210,7 @@ def receipt_errors(receipt: dict) -> list[str]:
     """Validate all ordered evidence in a v1 journey receipt; never accept partial data."""
     import json
     import tempfile
+    import subprocess
     from pathlib import Path
     if __package__:
         from .journey_r16_start import admit_served_manifest
@@ -295,6 +296,6 @@ def receipt_errors(receipt: dict) -> list[str]:
         comparison = compare([snapshots[0], snapshots[2], snapshots[3]], expected=receipt['expected'], candidate_saved=snapshots[1]['projection'])
         if not comparison['ok']:
             errors.append('projection differs from independently captured expected state')
-    except (KeyError, TypeError, ValueError, AttributeError, OSError, json.JSONDecodeError) as exc:
+    except (KeyError, TypeError, ValueError, AttributeError, OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
         errors.append(f'incomplete or invalid journey evidence: {exc}')
     return errors
