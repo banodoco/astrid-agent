@@ -46,7 +46,8 @@ def test_h3_evidence_survives_cleanup_and_tasks_logs_lists_it(tmp_path, monkeypa
     conform = prepared["source_conform"]
     digest = conform["output"]["sha256"]
     envelope = {
-        "version": 1,
+        "version": 2,
+        "contribution_snapshot": prepared["job"]["contribution_snapshot"],
         "request_digest": normalized_request.digest,
         "asset": source_id,
         "managed_source": {

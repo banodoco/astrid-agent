@@ -614,3 +614,40 @@ def test_public_sdk_and_cli_refuse_before_build(feature, tmp_path, monkeypatch, 
     inputs.write_text(json.dumps({"request": str(path)}), encoding="utf-8")
     assert cli.main(["video", "--entry", "h3", "--placement", "local", "--inputs-json", str(inputs), "--json", "--dry-run"]) == 2
     assert label in capsys.readouterr().out
+
+
+def test_native_rows_have_the_same_immutable_snapshot_as_provider_inventory():
+    from astrid.packs.h3_av.shared.contributions import assemble_snapshot
+
+    snapshot = assemble_snapshot(LIMITS, used_kinds=['prompt'])
+    assert snapshot.as_dict()['capabilities'] == LIMITS
+    assert snapshot.document['selected'] == ('h3_av.prompt',)
+    assert snapshot.document['node_requirements'] == ()
+    assert {p['id'] for p in snapshot.document['providers']} == {
+        f'h3_av.{kind.lower()}' for kind in LIMITS}
+    for row in LIMITS.values():
+        assert 'footprint' in row
+    with pytest.raises(TypeError):
+        snapshot.capabilities['prompt']['footprint']['writes'] = []
+
+
+def test_native_refusal_pair_provenance_distinguishes_limits_from_observations():
+    from copy import deepcopy
+    from astrid.packs.h3_av.shared.contributions import validate_pair_provenance
+
+    assert LIMITS['place']['conflicts'][0]['pair_kind'] == 'arrangement_limit'
+    assert all(row['pair_kind'] == 'capability_limit' for row in LIMITS['LoRA']['conflicts'])
+    assert all(row['pair_kind'] == 'request_validation' for row in LIMITS['edit']['conflicts'])
+    assert all(rule['pair_kind'] == 'request_validation' for row in LIMITS.values()
+               for rule in row.get('control_rules', {}).values())
+    validate_pair_provenance(LIMITS)
+    changed = deepcopy(LIMITS)
+    pair = changed['LoRA']['conflicts'][0]
+    pair['pair_kind'] = 'model_failure'
+    with pytest.raises(ValueError, match='model_failure pair requires observed evidence'):
+        validate_pair_provenance(changed)
+    pair['evidence'] = {'run_reference': 'runs/observed-fixture', 'date': '2026-11-29'}
+    validate_pair_provenance(changed)
+    pair['evidence']['date'] = 'yesterday'
+    with pytest.raises(ValueError, match='model_failure pair requires observed evidence'):
+        validate_pair_provenance(changed)

@@ -106,6 +106,15 @@ def _sealed_plan(compilation: Mapping[str, Any], *, preparation: Mapping[str, An
             validate_resolved_job(preparation)
             plan["job_digest"] = preparation["job_digest"]
             plan["resolved_job"] = preparation["job"]
+            from .contributions import snapshot_from_job
+            snapshot = snapshot_from_job(preparation['job'])
+            if compilation.get('contribution_snapshot_digest') != snapshot.digest:
+                raise ValueError('H3 compilation and preparation contribution snapshots differ')
+            plan['contribution_snapshot_digest'] = snapshot.digest
+            from .contributions import selected_provider_metadata
+            plan['providers'] = selected_provider_metadata(snapshot)
+            plan['provider_requirements'] = snapshot.as_dict()['node_requirements']
+            plan['provider_model_requirements'] = snapshot.as_dict()['model_requirements']
         plan["warnings"] = [dict(row) for row in preparation.get("warnings", []) if isinstance(row, Mapping)]
         if isinstance(preparation.get("resource_estimate"), Mapping):
             plan["resource_estimate"] = dict(preparation["resource_estimate"])
@@ -201,7 +210,8 @@ def materialize_file_map(request: H3Request, files: Mapping[str, Any], destinati
 
 
 def compile_stages(request: H3Request, files: Mapping[str, Any], destination: Path, *,
-                   frozen_source: Mapping[str, Any] | None = None, publish_source: Any = None):
+                   frozen_source: Mapping[str, Any] | None = None, publish_source: Any = None,
+                   provider_inputs: Any = None):
     """Prepare and compile one request from its file map: CPU only. Returns (paths, preparation, compilation)."""
     from .compile import compile_preparation
     from .prepare import prepare_request
@@ -229,7 +239,8 @@ def compile_stages(request: H3Request, files: Mapping[str, Any], destination: Pa
             raise PreparationError("output directory already exists for a different or unsealed build") from exc
         preparation_dir = Path(tempfile.mkdtemp(prefix="preparation-", dir=destination))
     paths, identities = materialize_file_map(request, files, destination / "assets")
-    preparation = prepare_request(request, asset_map=paths, out_dir=preparation_dir, frozen_source=frozen_source)
+    preparation = prepare_request(request, asset_map=paths, out_dir=preparation_dir, frozen_source=frozen_source,
+                                  provider_inputs=provider_inputs)
     paths = {str(item["asset"]): str(item["path"]) for item in preparation["assets"]}
     preparation["input_assets"] = identities
     if publish_source is not None and frozen_source is not None:
@@ -285,6 +296,16 @@ def load_build_state(directory: Path) -> dict[str, Any]:
     preparation = state["preparation"]
     from .prepare import validate_resolved_job
     validate_resolved_job(preparation)
+    plan = state.get('plan', {})
+    if plan.get('compilation_digest'):
+        from .contributions import snapshot_from_job, selected_provider_metadata
+        snapshot = snapshot_from_job(preparation['job'])
+        if (plan.get('contribution_snapshot_digest') != snapshot.digest
+                or plan.get('providers') != selected_provider_metadata(snapshot)
+                or plan.get('resolved_job') != preparation['job']
+                or plan.get('provider_requirements') != snapshot.as_dict()['node_requirements']
+                or plan.get('provider_model_requirements') != snapshot.as_dict()['model_requirements']):
+            raise ValueError('H3 build state provider view differs from its admitted contribution snapshot')
     if preparation["request"].get("version") == 2:
         preparation["request"] = read_prepared_request(
             preparation["request"], preparation["request_digest"], require_normalized_v2=True,

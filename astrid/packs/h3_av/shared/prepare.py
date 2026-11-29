@@ -207,10 +207,67 @@ def _conform_identity(conform: Mapping[str, Any] | None) -> dict[str, Any] | Non
             "audio": conform.get("audio"), "timing": conform.get("timing")}
 
 
+def _native_model_pins(job: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Read existing host/native bundle data before the one snapshot is sealed."""
+    from .generation import (_h3_locked_urls, select_native_model_pins,
+        character_swap_asset_sha256, character_swap_asset_size_bytes)
+    from .contributions import job_snapshot_facts
+    from copy import deepcopy
+    selected = deepcopy(job)
+    adapters = selected['model'].get('adapters', [])
+    if adapters:
+        digest = character_swap_asset_sha256()
+        adapters[0].update(sha256=digest, size_bytes=character_swap_asset_size_bytes(digest))
+    _, _, conditions = job_snapshot_facts(job)
+    captured = {}
+    if 'continuation' in conditions:
+        from vibecomfy.workflow_bundle import load_bundle
+        from vibecomfy.security.provenance import Provenance
+        root = Path(__file__).resolve().parents[1]
+        folder = 'native_h3_continuation_refs' if job['conditioning'] else 'native_h3_continuation'
+        bundle = load_bundle(root / 'workflows' / folder / 'workflow.py', trust=Provenance.USER_CONFIRMED)
+        workflow = bundle.workflow
+        captured = {'captured_models': workflow.metadata['model_assets'],
+                    'captured_turbo_name': workflow.nodes['935'].inputs['lora_name']}
+    _, rows = select_native_model_pins(_h3_locked_urls(), selected, **captured)
+    return list(rows.values())
+
+
+def _native_host_lock_identity(models: list[Mapping[str, Any]]) -> dict[str, Any]:
+    """Selected host provenance; captured graph assets retain their own identity."""
+    from .engine_facts import facts
+    locks = facts().locked_models()
+    result = {}
+    for model in models:
+        destination = f"{model['subdir']}/{model['name']}"
+        pin = locks.get(destination)
+        result[destination] = ({key: getattr(pin, key) for key in
+            ('repository', 'revision', 'path', 'sha256', 'bytes', 'url')} if pin is not None else None)
+    return result
+
+
+def _native_workflow_sources(job: Mapping[str, Any]) -> dict[str, Any]:
+    """Identity of the maintained native builder and selected captured sources."""
+    from .contributions import job_snapshot_facts
+    root = Path(__file__).resolve().parents[1]
+    names = ['shared/generation.py', 'shared/compile.py']
+    if 'continuation' in job_snapshot_facts(job)[2]:
+        folder = 'native_h3_continuation_refs' if job['conditioning'] else 'native_h3_continuation'
+        names.extend(f'workflows/{folder}/{name}' for name in ('workflow.py', 'workflow.vibe.json', 'source.json'))
+    result = {}
+    for name in names:
+        try:
+            result[name] = hashlib.sha256((root / name).read_bytes()).hexdigest()
+        except FileNotFoundError:
+            result[name] = None
+    return result
+
+
 def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str, Any]],
                   measurements: Mapping[str, Any], source_conform: Any,
                   source_binding_asset: str | None = None,
-                  original_bindings: Mapping[str, str] | None = None) -> dict[str, Any]:
+                  original_bindings: Mapping[str, str] | None = None,
+                  provider_inputs: Any = None, admitted_snapshot: Any = None) -> dict[str, Any]:
     """Freeze path-free job semantics separately from prepared file bindings."""
     from .generation import GenerationInputs, LIMITS
     from .compile import _reference_port_order
@@ -336,6 +393,17 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
         sampling={**{key: val for key, val in settings.items() if key not in {"model", "adapter"}}, "seed": pass_seed},
         passes=({"id": "pass-1"},), branches=({"id": "omni", "encoder": "Omni"},)))
     job = json.loads(json.dumps(json_times(job)))
+    from .contributions import snapshot_for_job, snapshot_from_job
+    if admitted_snapshot is None:
+        from .generation import native_runtime_requirements
+        native_models = _native_model_pins(job)
+        snapshot = snapshot_for_job(LIMITS, job, provider_inputs, native_models=native_models,
+            native_host_lock_identity=_native_host_lock_identity(native_models),
+            native_runtime=native_runtime_requirements(), native_workflow_sources=_native_workflow_sources(job))
+        job['contribution_snapshot'] = {'document': snapshot.as_dict(), 'digest': snapshot.digest}
+    else:
+        job['contribution_snapshot'] = admitted_snapshot
+        snapshot_from_job(job)
     # Physical locators remain in preparation.assets, outside the sealed job.
     envelope = {"job": job, "occurrence_bindings": bindings, "measurements": {digest: {key: val for key, val in row.items() if key != "_probe"} for digest, row in measurements.items()},
                 "intent": intent.value, "intent_digest": intent.digest}
@@ -428,6 +496,11 @@ def validate_resolved_job(preparation: Mapping[str, Any]) -> None:
     if stable_digest(envelope) != preparation.get("job_digest"):
         raise PreparationError("resolved job or occurrence bindings digest mismatch")
     require_resolved_job_fields(preparation["job"])
+    from .contributions import snapshot_from_job
+    try:
+        snapshot_from_job(preparation['job'])
+    except (ValueError, KeyError, TypeError) as exc:
+        raise PreparationError(str(exc)) from exc
     read_prepared_request(preparation["intent"], preparation["intent_digest"], require_normalized_v2=True)
     occurrences = [row["occurrence"] for row in preparation["occurrence_bindings"]]
     expected = [row["occurrence_id"] for row in preparation["intent"]["media"]]
@@ -1200,7 +1273,7 @@ def _validate_frozen_source(request: H3Request, source: Mapping[str, Any], path:
                             envelope: Mapping[str, Any], *, canvas: tuple[int, int], intent_digest: str | None = None) -> dict[str, Any]:
     """Verify the controller's sealed derivative before using local coordinates."""
     record = envelope.get("conform")
-    if (envelope.get("version") != 1 or envelope.get("request_digest") != (intent_digest or request.digest)
+    if (envelope.get("version") != 2 or envelope.get("request_digest") != (intent_digest or request.digest)
             or envelope.get("asset") != source.get("asset") or not isinstance(record, Mapping)):
         raise PreparationError("prepared source identity does not match the original request")
     origin, output = record.get("source"), record.get("output")
@@ -1271,8 +1344,21 @@ def prepare_request(
     sample_rate: int = 48000,
     out_dir: str | Path | None = None,
     frozen_source: Mapping[str, Any] | None = None,
+    provider_inputs: Any = None,
 ) -> dict[str, Any]:
     """Create a deterministic preparation manifest without touching a runtime."""
+
+    if frozen_source is not None:
+        if frozen_source.get('version') != 2:
+            raise PreparationError('prepared source envelope version is unsupported; re-prepare this request with updated controller and worker')
+        from .contributions import ContributionSnapshot
+        record = frozen_source.get('contribution_snapshot')
+        if not isinstance(record, Mapping) or set(record) != {'document', 'digest'}:
+            raise PreparationError('prepared source is missing its contribution snapshot')
+        try:
+            ContributionSnapshot.restore(record['document'], record['digest'])
+        except (ValueError, KeyError, TypeError) as exc:
+            raise PreparationError(f'prepared source contribution snapshot invalid: {exc}') from exc
 
     if (width is None) != (height is None):
         raise PreparationError("width and height compatibility inputs must be supplied together")
@@ -1598,7 +1684,8 @@ def prepare_request(
         }
         try:
             manifest.update(_resolved_job(original_request, resolved_original, original_assets, measurements,
-                                          source_conform, source_binding_asset, original_bindings))
+                                          source_conform, source_binding_asset, original_bindings, provider_inputs,
+                                          (frozen_source or {}).get("contribution_snapshot")))
         except CompilationError as exc:
             manifest.update(status="blocked_until_compilation", runtime_submission="blocked_until_compilation")
             exc.preparation = manifest
