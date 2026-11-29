@@ -165,16 +165,21 @@ def test_function_local_add_and_replacement_stream_and_cached_check(tmp_path, mo
     catalog = StreamingCatalog()
     session = attach(SimpleNamespace(project_id="p"), catalog)
     timeline = Timeline(session, session_bundle(), {"revision_id": "rev-0"}, evaluating=True)
-    # The test is about local input capture and actual import, not command execution.
-    # Capture a real placement recipe and expose its row to the returned Clip.
-    monkeypatch.setattr(timeline, "_capture_free_edits", lambda: None)
-
-    def append(commands, **_kwargs):
-        timeline._parent_clips().append(copy.deepcopy(commands[-1]["args"]["row"]))
+    # Keep the native capture/transport path real; only stand in for command
+    # execution. This fixture's authoritative collection is parent.clips.
+    # _parent_clips() is a filtered read view, not an insertion target.
+    def append(commands, *, label, verified_media, capture):
+        assert label == "Add media" and capture
+        placement = commands[-1]
+        assert placement["op"] == "clip.add-media"
+        assert verified_media[-1]["selection"] == placement["args"]["media"]
+        timeline.bundle["parent"]["clips"].append(copy.deepcopy(placement["args"]["row"]))
+        timeline._command_bundle = copy.deepcopy(timeline.bundle)
 
     monkeypatch.setattr(timeline, "_append", append)
-    timeline.add(source, at=0, id="streamed")
+    added = timeline.add(source, at=0, id="streamed")
     assert timeline._parent_clips()[-1]["id"] == "streamed"
+    assert added.data is timeline.bundle["parent"]["clips"][-1]
     assert catalog.calls[0][1]["expected_digest"] == before[source][0]
 
     key = timeline._register_asset("A", replacement, replace=True)
