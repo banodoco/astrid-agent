@@ -261,10 +261,11 @@ def plan_request(
         "bindings": {"assets": preparation["assets"], "regions": regions,
                      "runtime": _runtime_bindings(compiled)},
         "timing": timing, "previews": previews,
-        "pass_count": 1 if request.value["version"] == 2 or joint_still else len(passes),
+        "pass_count": 1 if joint_still or (request.value["version"] == 2 and compiled) else len(passes),
         "passes": ([{"operations": [asdict(item.operation) for item in passes],
                      "reads": "source" if spec.source else "none"}]
-                   if request.value["version"] == 2 or joint_still else [asdict(item) for item in passes]),
+                   if joint_still or (request.value["version"] == 2 and compiled)
+                   else (pass_views or [asdict(item) for item in passes])),
         "mask_schedule": preparation["mask_schedule"],
         "warnings": warnings, "ignored_fields": _ignored_fields(request, spec, compiled) if compiled else [],
         "compilation": compilation, "preparation_path": str(preparation_path),

@@ -325,3 +325,29 @@ def test_public_plan_and_build_accept_mixed_fixed_and_generated_audio_at_44100(t
     spec.loader.exec_module(hooks)
     built = hooks.build({"request": str(request), "asset_map": assets}, {}, tmp_path / "build", engine=comfyui_facts())
     assert "source_audio_prepared" in built["bindings"]
+
+
+@pytest.mark.parametrize("conflict", ["seed", "guides"])
+def test_blocked_joint_plan_retains_inspection_pass_count(conflict, assets, tmp_path, capsys):
+    from astrid.packs.h3_av import cli
+
+    edits = [{"stream": "video", "during": [0, 1]}, {"stream": "video", "during": [1, 2]}]
+    media = [{"asset": "bike.mp4", "role": "timeline", "modality": "video",
+              "at": {"frame": 0}, "range": [0, 3], "edit": edits}]
+    if conflict == "seed":
+        edits[0]["seed"], edits[1]["seed"] = 1, 2
+    else:
+        edits[0]["guides"], edits[1]["guides"] = ["a"], ["b"]
+        media.extend({"id": name, "asset": "frame-mask.png", "role": "reference", "modality": "image"}
+                     for name in ("a", "b"))
+    request = tmp_path / "request.json"
+    request.write_text(json.dumps({"version": 2, "prompt": "Edit", "duration": 3, "media": media}))
+    mapping = tmp_path / "assets.json"
+    mapping.write_text(json.dumps(assets))
+    assert cli.main(["plan", "--spec", str(request), "--asset-map", str(mapping), "--out", str(tmp_path / "plan")]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["pass_count"] == 2
+    assert plan["compilation"]["status"] == "blocked"
+    assert plan["runtime_submission"] == "blocked_until_compilation"
+    assert all(item["source_binding"] == ("original_source" if index == 0 else "deferred_until_previous_verified")
+               for index, item in enumerate(plan["passes"]))
