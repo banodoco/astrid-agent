@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import copy
 import json
-import re
 import subprocess
 from pathlib import Path
 
@@ -23,10 +22,14 @@ EXAMPLES = ("temporal-edit", "first-frame-via-still", "regional-mask")
 
 @pytest.fixture
 def examples():
-    blocks = re.findall(r"```yaml\n# example: ([\w-]+)\n(.*?)\n```", SKILL.read_text(), re.S)
-    assert blocks, "no example found in h3 SKILL.md"
-    assert len(blocks) == len(EXAMPLES) and {name for name, _ in blocks} == set(EXAMPLES)
-    return {name: yaml.safe_load(body) for name, body in blocks}
+    from astrid.core.generation.templates import fill, find
+    prompts = {
+        "temporal-edit": "End state: the same bicycle and wall at dusk, long warm shadows, a street lamp flickers on. Quiet evening ambience.",
+        "first-frame-via-still": "The bicycle begins to roll forward along the wall.",
+        "regional-mask": "The bicycle frame is deep cobalt blue. Everything else is unchanged.",
+    }
+    return {name: fill(find(f"h3:{name}"),
+                       ["prompt=" + json.dumps(prompts[name])]) for name in EXAMPLES}
 
 
 def _ffmpeg(*args):
@@ -170,6 +173,7 @@ def test_dynamic_size_request_file_compiles(filename, size, asset, tmp_path):
     import json
 
     from PIL import Image
+
     from astrid.packs.h3_av.shared.compile import compile_preparation
     from astrid.packs.h3_av.shared.prepare import prepare_request
 
@@ -191,8 +195,10 @@ def test_dynamic_size_request_file_compiles(filename, size, asset, tmp_path):
 
 @pytest.mark.parametrize("name", ["start-still-speaker", "mouth-mask-speaker"])
 def test_speaker_request_file_is_admitted(name, tmp_path, monkeypatch, capsys):
-    request = SKILL.parent / "recipes" / f"{name}.json"
-    assert f"(recipes/{name}.json)" in SKILL.read_text()
+    from astrid.core.generation.templates import fill, find
+    document = fill(find(f"h3:{name}"), ['prompt=' + json.dumps('The woman at the window is <Subject 1> (S1). <Audio 1> is her voice reference. She says, "I saved you a seat."')])
+    request = tmp_path / "request.json"
+    request.write_text(json.dumps(document))
     start_still = name == "start-still-speaker"
     video = tmp_path / ("speaker-sample.mp4" if start_still else "window-shot.mp4")
     _ffmpeg("-f", "lavfi", "-i", "color=c=blue:s=1024x576:r=24",
@@ -316,6 +322,7 @@ def test_public_plan_accepts_moving_mask(assets, tmp_path, capsys):
 
 def test_near_limit_reference_warnings_and_resources_reach_plan_and_build(assets, tmp_path, capsys):
     import importlib.util
+
     from astrid.core.generation.engine_facts import comfyui_facts
     from astrid.packs.h3_av import cli
 
@@ -347,6 +354,7 @@ def test_near_limit_reference_warnings_and_resources_reach_plan_and_build(assets
 
 def test_public_plan_and_build_accept_mixed_fixed_and_generated_audio_at_44100(tmp_path, capsys):
     import importlib.util
+
     from astrid.core.generation.engine_facts import comfyui_facts
     from astrid.packs.h3_av import cli
 
@@ -401,3 +409,115 @@ def test_blocked_joint_plan_retains_inspection_pass_count(conflict, assets, tmp_
     assert plan["runtime_submission"] == "blocked_until_compilation"
     assert all(item["source_binding"] == ("original_source" if index == 0 else "deferred_until_previous_verified")
                for index, item in enumerate(plan["passes"]))
+
+
+@pytest.mark.parametrize('name', ['source-free', 'references', 'character-swap', 'continuation', 'fixed-audio-redub'])
+def test_installed_base_recipes_compile(name, tmp_path, monkeypatch):
+    from astrid.core.generation.templates import fill, find
+
+    video = tmp_path / 'video.mp4'
+    _ffmpeg('-f', 'lavfi', '-i', 'color=c=blue:s=1024x576:r=24:d=3',
+            '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=3',
+            '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+            '-c:a', 'aac', '-shortest', video)
+    image = tmp_path / 'image.png'
+    Image.new('RGB', (1024, 576), 'white').save(image)
+    voice = tmp_path / 'voice.wav'
+    _ffmpeg('-f', 'lavfi', '-i', 'sine=frequency=660:sample_rate=48000:duration=3', voice)
+    refs = [{'id': 'performance', 'asset': 'video', 'role': 'reference', 'modality': 'video', 'range': [0, 2]},
+            {'id': 'replacement', 'asset': 'image', 'role': 'reference', 'modality': 'image'}]
+    values = {'duration': 3, 'prompt': 'In <Video 1> the person says, "Hello." See <Picture 1>.',
+              'references': refs, 'source': 'video', 'source_range': [0, 3],
+              'during': [0, 3], 'mask': 'image', 'voice': 'voice', 'voice_range': [0, 3]}
+    if name not in ('references', 'character-swap'):
+        values['prompt'] = 'The person says, \"Hello.\"'
+    document = find(f'h3:{name}')
+    # A continuation has a shorter retained prefix than its output.
+    if name == 'continuation':
+        values['source_range'] = [0, 2]
+    assignments = [hole['name'] + '=' + json.dumps(values[hole['name']]) for hole in document['template']['holes']]
+    request = fill(document, assignments)
+    path = tmp_path / 'request.json'
+    path.write_text(json.dumps(request))
+    observed = {}
+    real_build = entries.build_entry
+
+    def capture(*args, **kwargs):
+        built = real_build(*args, **kwargs)
+        observed['graph'] = built['workflow'].compile('api', run_inputs=built['bindings'])
+        return built
+
+    monkeypatch.setattr(entries, 'build_entry', capture)
+    result = generate.video(entry='h3', placement='runpod', dry_run=True, request=str(path),
+                            asset_map={'video': str(video), 'image': str(image), 'voice': str(voice)})
+    assert result['status'] == 'ready', result
+    assert observed['graph']
+
+
+def test_installed_template_occurrence_dry_run_and_replay(tmp_path, monkeypatch, capsys):
+    import contextlib
+
+    from astrid.core.generation import cli
+    from astrid.sdk import shot_plan
+
+    source, voice, mask = tmp_path / 'source.mp4', tmp_path / 'voice.wav', tmp_path / 'mask.png'
+    _ffmpeg('-f', 'lavfi', '-i', 'color=c=blue:s=1024x576:r=24:d=4',
+            '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=4',
+            '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', source)
+    _ffmpeg('-f', 'lavfi', '-i', 'sine=frequency=660:sample_rate=48000:duration=3', voice)
+    Image.new('L', (1024, 576), 255).save(mask)
+    shot = {'payload': {'metadata': {'plan': {'line': 'She says, "Hello."',
+            'inputs': {'voice': {'media': 'voice', 'range': [0, 3]}}}}},
+            'internal_timeline': {'tracks': [{'id': 'plate', 'kind': 'visual'}],
+              'clips': [{'id': 'clip', 'clipType': 'media', 'track': 'plate', 'asset': 'a',
+                         'at': 0, 'from': 0, 'to': 4}],
+              'registry': {'assets': {'a': {'media_id': 'source'}}}}}
+    rows = [{'shot_id': 's', 'occurrence_id': 'o1', 'duration_ms': 3000, 'source_offset': 0},
+            {'shot_id': 's', 'occurrence_id': 'o2', 'duration_ms': 3000, 'source_offset': 1000}]
+    monkeypatch.setattr(cli, '_open_client', lambda: contextlib.nullcontext(None))
+    monkeypatch.setattr(shot_plan, '_open', lambda *args: {'shots': {'s': shot}, 'placements': rows})
+    assert cli.main(['templates', 'list']) == 0
+    assert 'h3:shot-fixed-audio-redub' in capsys.readouterr().out
+    assert cli.main(['templates', 'show', 'h3:shot-fixed-audio-redub']) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown['template']['name'] == 'shot-fixed-audio-redub' and shown['request']['version'] == 2
+
+    observed = []
+    real_build = entries.build_entry
+
+    def capture(*args, **kwargs):
+        built = real_build(*args, **kwargs)
+        observed.append(built['workflow'].compile('api', run_inputs=built['bindings']))
+        return built
+
+    monkeypatch.setattr(entries, 'build_entry', capture)
+    common = ['video', '--entry', 'h3', '--template', 'h3:shot-fixed-audio-redub', '--from-shot', 'o2',
+              '--project', 'p', '--timeline', 't', '--set', 'duration=3', '--set', 'during=[0,3]']
+    with pytest.raises(GenerationReadinessError, match="missing fill.*mask.*set"):
+        cli.main([*common, '--dry-run'])
+    assert not observed
+    mapping = {'source': str(source), 'voice': str(voice), 'mask': str(mask)}
+    asset_map = tmp_path / 'asset-map.json'
+    asset_map.write_text(json.dumps(mapping))
+    inputs = tmp_path / 'inputs.json'
+    inputs.write_text(json.dumps({'asset_map': str(asset_map)}))
+    filled = [*common, '--set', 'mask="mask"']
+    assert cli.main([*filled, '--inputs-json', str(inputs), '--placement', 'runpod', '--dry-run']) == 0
+    dry = json.loads(capsys.readouterr().out)
+    assert dry['status'] == 'ready'
+    occurrence = dry['template_source']['occurrence']
+    assert occurrence['occurrence_id'] == 'o2' and occurrence['media'] == 'source' and occurrence['range'] == [1, 4]
+    assert dry['template_source']['resolved_asset'] == str(source)
+    assert len(observed) == 1
+    written = tmp_path / 'written.json'
+    assert cli.main([*filled, '--write', str(written)]) == 0
+    capsys.readouterr()
+    request = json.loads(written.read_text())
+    assert request['media'][0]['asset'] == 'source' and request['media'][0]['range'] == [1, 4]
+    assert request['prompt'] == 'She says, "Hello."'
+    inputs.write_text(json.dumps({'request': str(written), 'asset_map': str(asset_map)}))
+    assert cli.main(['video', '--entry', 'h3', '--inputs-json', str(inputs), '--placement', 'runpod', '--dry-run']) == 0
+    replay = json.loads(capsys.readouterr().out)
+    assert replay['status'] == 'ready' and len(observed) == 2
+    assert observed[0] == observed[1]
+    assert json.loads(written.read_text()) == request
