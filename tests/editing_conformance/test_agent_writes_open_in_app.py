@@ -538,3 +538,22 @@ def test_detached_cli_add_layer_app_loader(tmp_path, monkeypatch):
     result = open_bundle(path)
     assert result.returncode == 0, result.stderr
     assert 'added-layer' in json.loads(result.stdout)['clipOrder']['type']
+
+
+@pytest.mark.parametrize(('fps', 'seconds'), [(30, 1 / 30), ({'numerator': 30000, 'denominator': 1001}, 1001 / 30000)])
+def test_occurrence_one_frame_integer_milliseconds(fps, seconds):
+    from astrid.sdk.timeline._command_state import State
+    from astrid.sdk.timeline.commands import execute
+    from astrid.sdk.timeline.commit import bundle_from_document, document_from_bundle
+    from tests.editing_conformance.test_recipe_occurrence_create import birth, empty_bundle
+
+    original = empty_bundle(fps=fps)
+    result = execute(original, [birth(original, on=seconds)])
+    reloaded = bundle_from_document(document_from_bundle(result.bundle))
+    occurrence = State(reloaded).occurrence('occurrence:first-occurrence')
+    value = occurrence['placement']['start_ms']
+    assert type(value) is int, f'$.placements[first-occurrence].placement.start_ms={value!r}'
+    assert value == 33, f'$.placements[first-occurrence].placement.start_ms={value!r}'
+    assert abs(value / 1000 - seconds) <= 0.0005, f'$.placements[first-occurrence].placement.start_ms={value!r}'
+    duration = occurrence['duration_ms']
+    assert type(duration) is int, f'$.placements[first-occurrence].duration_ms={duration!r}'
