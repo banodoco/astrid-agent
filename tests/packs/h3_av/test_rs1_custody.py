@@ -194,3 +194,87 @@ def test_rs18_reload_refuses_derived_permission_locator_or_association_substitut
     _write(root, state)
     with pytest.raises(ValueError):
         stages.load_build_state(root)
+
+
+def test_rs1_candidate_payload_binds_real_prepared_bytes_and_original_request(admitted_build):
+    """Payload computation is a proposal; independent host comparison is separate."""
+    import copy
+    from astrid.packs.h3_av.shared.custody_payload import build_payload, payload_digest
+
+    root, state = admitted_build
+    manifest = json.loads((root.parent / "compile" / "compilation.json").read_text())
+    payload = build_payload(state, manifest)
+    assert payload["permission_assets"][0]["derivation"]
+    assert payload["request_relationship"]["original_request_digest"] == state["request_digest"]
+    assert str(root.parent) not in json.dumps(payload)
+    expected = payload_digest(payload)
+    substituted = copy.deepcopy(state)
+    substituted["request"]["prompt"] = "Another request"
+    substituted["request_digest"] = normalize_request(substituted["request"]).digest
+    with pytest.raises(ValueError, match="original intent"):
+        build_payload(substituted, manifest)
+    substituted = copy.deepcopy(state)
+    substituted["preparation"]["resource_estimate"]["target_raw_rgb_bytes"] = 1
+    assert payload_digest(build_payload(substituted, manifest)) != expected
+    # Editing derived pixels plus editable hashes yields another proposal,
+    # never the expected admission digest. Leave the original job untouched.
+    substituted = copy.deepcopy(state)
+    record = next(row for row in substituted["preparation"]["assets"]
+                  if row.get("binding", "").startswith("permission_mask_"))
+    Image.new("L", (64, 64), 255).save(record["path"])
+    data = Path(record["path"]).read_bytes()
+    record.update(sha256=hashlib.sha256(data).hexdigest(), size=len(data))
+    assert substituted["preparation"]["job_digest"] == state["preparation"]["job_digest"]
+    assert payload_digest(build_payload(substituted, manifest)) != expected
+
+
+def test_rs1_candidate_payload_survives_physical_build_relocation(admitted_build, tmp_path):
+    import shutil
+    from astrid.packs.h3_av.shared.custody_payload import build_payload, payload_digest
+
+    root, state = admitted_build
+    original_base = root.parent
+    relocated = tmp_path / "relocated"
+    # Copy only the actual input/build artifacts; avoid recursively copying the
+    # destination into itself. File bytes remain identical across relocation.
+    relocated.mkdir()
+    for child in original_base.iterdir():
+        if child == relocated:
+            continue
+        target = relocated / child.name
+        if child.is_dir():
+            shutil.copytree(child, target)
+        else:
+            shutil.copy2(child, target)
+    manifest = json.loads((original_base / "compile" / "compilation.json").read_text())
+    expected = payload_digest(build_payload(state, manifest))
+
+    def move(value):
+        if isinstance(value, dict):
+            return {key: move(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [move(item) for item in value]
+        if isinstance(value, str) and value.startswith(str(original_base) + "/"):
+            return str(relocated) + value[len(str(original_base)):]
+        return value
+
+    assert payload_digest(build_payload(move(state), move(manifest))) == expected
+
+
+@pytest.mark.parametrize("artifact", ["permission", "workflow", "archive"])
+def test_rs1_candidate_payload_checks_actual_bytes(admitted_build, artifact):
+    from astrid.packs.h3_av.shared.custody_payload import build_payload
+
+    root, state = admitted_build
+    manifest = json.loads((root.parent / "compile" / "compilation.json").read_text())
+    build_payload(state, manifest)
+    if artifact == "permission":
+        row = next(row for row in state["preparation"]["assets"]
+                   if row.get("binding", "").startswith("permission_mask_"))
+    elif artifact == "workflow":
+        row = manifest["workflow"]["workflow.py"]
+    else:
+        row = manifest["managed_assets"]
+    Path(row["path"]).write_bytes(b"substituted bytes")
+    with pytest.raises(ValueError, match="artifact bytes"):
+        build_payload(state, manifest)
