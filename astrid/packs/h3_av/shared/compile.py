@@ -1959,7 +1959,7 @@ def _lower_job_model(state: dict[str, Any]) -> None:
     state.update(settings=settings, timing=timing, adapter_sha256=adapter_sha256)
     state["inputs"] = GenerationInputs(
         canvas={**job["canvas"], "frames": timing["raw_frames"]}, placed=(), grants=(), conditioning=(),
-        prompt=job["prompt"],
+        prompt=job["prompt"], branches=tuple(job.get("branches", ())),
         model={"base": job["model"]["base"], "turbo_filename": PIKA_REF2VA_FILENAME,
                "adapter": ({**adapter, "sha256": adapter_sha256} if adapter else None)},
         sampling={**job["sampling"], "guidance": settings["turbo"]["strength"],
