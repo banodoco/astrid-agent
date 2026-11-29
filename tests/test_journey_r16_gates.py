@@ -34,3 +34,4 @@ def test_invalid_stage_fails_before_next(stage, key, value):
 @pytest.mark.parametrize('stage', ['admission', 'fixture'])
 def test_missing_evidence_is_rejected(stage):
     assert getattr(gates, stage)({'stages': [{'stage': stage}]})
+    assert getattr(gates, stage)({'stages': []})
