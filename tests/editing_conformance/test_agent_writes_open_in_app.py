@@ -557,3 +557,17 @@ def test_occurrence_one_frame_integer_milliseconds(fps, seconds):
     assert abs(value / 1000 - seconds) <= 0.0005, f'$.placements[first-occurrence].placement.start_ms={value!r}'
     duration = occurrence['duration_ms']
     assert type(duration) is int, f'$.placements[first-occurrence].duration_ms={duration!r}'
+
+
+def test_app_shot_composition_rejects_fractional_occurrence_time(tmp_path):
+    composition = json.loads((APP / 'src/tools/video-editor/data/shotComposition.fixture.json').read_text())
+    path = tmp_path / 'composition.json'
+    seed = {'bundle': {'schema_version': 1, 'itemsBySchemaRef': {}}, 'composition': composition}
+    path.write_text(json.dumps(seed))
+    result = open_bundle(path)
+    assert result.returncode == 0, result.stderr
+    seed['composition']['occurrences'][0]['at_ms'] = 33.5
+    path.write_text(json.dumps(seed))
+    result = open_bundle(path)
+    assert result.returncode != 0 and 'at_ms' in result.stderr and 'integer' in result.stderr
+    print('composition mutation diagnostic:', result.stderr)
