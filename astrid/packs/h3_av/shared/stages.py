@@ -11,6 +11,7 @@ import math
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -208,8 +209,30 @@ def compile_stages(request: H3Request, files: Mapping[str, Any], destination: Pa
     from .compile import compile_preparation
     from .prepare import prepare_request
 
+    # An existing conform belongs to the previously sealed request and input bytes.
+    # Check custody before materialization can overwrite any staged asset.
+    preparation_dir = destination
+    if (destination.parent / STATE_NAME).exists() or (destination / "conformed-source").exists():
+        try:
+            previous = load_build_state(destination.parent)
+            identities = previous["preparation"]["input_assets"]
+            expected_ids = list(_asset_ids(request))
+            if request.value.get("version") == 2:
+                expected_ids.extend(f"h3-original:{item['occurrence_id']}" for item in request.value["media"]
+                                    if item.get("role") == "timeline" and item.get("modality") == "video"
+                                    and f"h3-original:{item['occurrence_id']}" in files)
+            same_inputs = {row["asset"] for row in identities} == set(expected_ids) and all(
+                isinstance(files.get(row["asset"]), str)
+                and _file_sha256(Path(files[row["asset"]]).expanduser().resolve(strict=True)) == row["sha256"]
+                for row in identities
+            )
+            if previous["request_digest"] != request.digest or not same_inputs:
+                raise ValueError("different request or input bytes")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise PreparationError("output directory already exists for a different or unsealed build") from exc
+        preparation_dir = Path(tempfile.mkdtemp(prefix="preparation-", dir=destination))
     paths, identities = materialize_file_map(request, files, destination / "assets")
-    preparation = prepare_request(request, asset_map=paths, out_dir=destination, frozen_source=frozen_source)
+    preparation = prepare_request(request, asset_map=paths, out_dir=preparation_dir, frozen_source=frozen_source)
     paths = {str(item["asset"]): str(item["path"]) for item in preparation["assets"]}
     preparation["input_assets"] = identities
     if publish_source is not None and frozen_source is not None:

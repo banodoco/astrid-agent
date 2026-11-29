@@ -1480,7 +1480,17 @@ def inspect_entry_inputs(
     if inspect_inputs is None:
         raise ValueError(f"workflow input inspection is unavailable for entry {entry['id']!r}")
     try:
-        inspected = inspect_inputs(dict(inputs))
+        import inspect
+        if "host" in inspect.signature(inspect_inputs).parameters:
+            from types import SimpleNamespace
+            from astrid.sdk.exceptions import CapabilityValidationError
+            host = SimpleNamespace(read_file_map_document=read_file_map_document,
+                                   input_requirements=workflows.InputRequirements,
+                                   validation_error=CapabilityValidationError,
+                                   is_media_handle=is_media_handle)
+            inspected = inspect_inputs(dict(inputs), host=host)
+        else:
+            inspected = inspect_inputs(dict(inputs))
     except (ValueError, OSError) as exc:
         if not callable(getattr(exc, 'astrid_error_fields', None)):
             raise
