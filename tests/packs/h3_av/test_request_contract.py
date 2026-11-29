@@ -71,10 +71,10 @@ def test_prompt_whitespace_is_part_of_request_identity() -> None:
     raw = _v2_request(prompt=prompt)
     raw["media"][0]["asset"] = " source.mp4 "
     normalized = normalize_request(raw)
-    # Observed pre-U4 v2 behavior; v1/SR-1 whitespace preservation remains an open RS1b finding.
-    assert normalized.value["prompt"].encode("utf-8") == "A café scene.".encode("utf-8")
+    assert normalized.value["prompt"].encode("utf-8") == prompt.encode("utf-8")
     assert normalized.value["media"][0]["asset"] == "source.mp4"
-    assert normalized.digest == normalize_request(_v2_request(prompt=prompt.strip())).digest
+    assert normalized.digest != normalize_request(_v2_request(prompt=prompt.strip())).digest
+    assert normalized.digest == normalize_request(raw).digest
 
 
 @pytest.mark.parametrize("prompt", ["", " \t\n", None, 42, ["text"]])
