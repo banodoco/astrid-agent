@@ -2045,9 +2045,12 @@ def build_filmstrip_pack(*, out_root: Path, video_path: Path | None = None, snap
                                 planned=plans.get('rows') or ())
         from .motion.audio import expected_line_spans
         from .motion.sheet import snapshot_elements
+        transcribed = None
         try:
+            from .motion.model import words as element_words
             _occ, contact_elements = snapshot_elements(snapshot)
             voice_spans = expected_line_spans(contact_elements)
+            transcribed = bool(snapshot.get('speech_words')) or bool(element_words(contact_elements))
         except Exception:  # noqa: BLE001 - the words line falls back to "no words stored"
             voice_spans = None
         plan_labels = ({str(row['occurrence_id']): str(row['label']) for row in plans.get('rows') or ()
@@ -2061,9 +2064,9 @@ def build_filmstrip_pack(*, out_root: Path, video_path: Path | None = None, snap
             revision_label=revision_label,
             event_coverage=(index.get('coverage') or {}).get('event_moments'),
             revision_short=_revision_short(revision_label, snapshot), cut_count=_picture_cut_count(snapshot),
-            voice_spans=voice_spans, plan_labels=plan_labels,
+            voice_spans=voice_spans, plan_labels=plan_labels, transcribed=transcribed,
         )}
-        index['motion_findings'] = (contact_silence_findings(audio) if audio is not None else []) + \
+        index['motion_findings'] = (contact_silence_findings(audio, transcribed=transcribed) if audio is not None else []) + \
             provenance_findings(snapshot, revision_label, render_selection)
     else:
         paths = _static(
