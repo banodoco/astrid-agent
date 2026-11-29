@@ -559,15 +559,24 @@ def _generation_task_refs(result: InvocationResult) -> dict[str, Any]:
         refs['logs'] = [deepcopy({key: value for key, value in row.items()
                                   if key in _MANAGED_OUTPUT_FIELDS or key == 'size_bytes'})
                         for row in rows if isinstance(row, Mapping) and row.get('role') == 'log']
-    manifest_ref = settled.get('manifest_ref')
-    if isinstance(manifest_ref, str) and object_ref(manifest_ref):
+    settled_payload = settled.get('payload')
+    settled_payload = settled_payload if isinstance(settled_payload, Mapping) else {}
+    manifest_ref = settled.get('manifest_ref') or settled_payload.get('manifest_ref')
+    if isinstance(manifest_ref, Mapping):
+        manifest_digest = manifest_ref.get('object_id') or manifest_ref.get('digest')
+        if manifest_digest and object_ref(manifest_ref):
+            refs['manifest_ref'] = manifest_digest
+    elif isinstance(manifest_ref, str) and object_ref(manifest_ref):
         refs['manifest_ref'] = manifest_ref
     association = settled.get('result_manifest')
     if not isinstance(association, Mapping):
-        rows = raw.get('managed_outputs') or settled.get('outputs') or []
+        rows = (raw.get('managed_outputs') or result.outputs.get('managed_outputs')
+                or settled.get('outputs') or [])
         rows = rows if isinstance(rows, (tuple, list)) else []
         association = next((row for row in rows if isinstance(row, Mapping)
                             and row.get('output_port') == 'result_manifest'), None)
+    if not isinstance(association, Mapping):
+        association = settled_payload.get('manifest_ref')
     if isinstance(association, Mapping):
         digest = association.get('object_id') or association.get('digest')
         if object_ref(association):

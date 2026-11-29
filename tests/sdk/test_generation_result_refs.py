@@ -58,6 +58,17 @@ def test_manifest_association_alone_is_a_durable_projection():
     assert result.result_manifest['association_id'] == 'assoc-manifest'
 
 
+def test_runtime_manifest_ref_object_is_projected_as_a_durable_digest():
+    fixture = terminal()
+    del fixture.result.raw_result['task']['result']['manifest_ref']
+    fixture.result.raw_result['task']['result']['payload'] = {'manifest_ref': {
+        'object_id': fixture.association['object_id'], 'size': 321,
+    }}
+    result = _reconstruct_generation_result(fixture.result)
+    assert result.manifest_ref == fixture.association['object_id']
+    assert result.result_manifest['association_id'] == 'assoc-manifest'
+
+
 def test_failed_readback_keeps_manifest_and_input_refs_on_exception():
     fixture = terminal(ok=False)
     with pytest.raises(Exception, match='producer failed') as caught:

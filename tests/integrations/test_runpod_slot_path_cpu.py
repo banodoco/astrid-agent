@@ -327,6 +327,7 @@ H3_REQUEST = Path(__file__).resolve().parents[1] / "fixtures" / "h3_cpu" / "requ
 @pytest.mark.timeout(600)
 def test_h3_av_through_the_runpod_machine(tmp_path, monkeypatch, real_runtime, tuple_sources):
     """The Matrix continuation request (57 frames, 24 fps, 1024x576 source) through the host bind."""
+    import hashlib
     import subprocess
     source = tmp_path / "source.mp4"
     subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
@@ -334,20 +335,45 @@ def test_h3_av_through_the_runpod_machine(tmp_path, monkeypatch, real_runtime, t
                     "-frames:v", "57", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
                     str(source)], check=True, timeout=120)
     request = json.loads(H3_REQUEST.read_text())
+    request["media"][0]["asset"]["id"] = "source"
+    request_path = tmp_path / "request.json"
+    request_path.write_text(json.dumps(request))
     assets = tmp_path / "assets.json"
-    assets.write_text(json.dumps({request["media"][0]["asset"]["id"]: str(source), "source": str(source)}))
+    assets.write_text(json.dumps({"source": str(source)}))
     h3_classes = set(json.loads((Path(__file__).resolve().parents[1]
                                  / "fixtures/h3_cpu/object_info_h3_runpod_graph_closure.json").read_text()))
-    h3_classes |= _h3_built_classes(H3_REQUEST, json.loads(assets.read_text()), tmp_path)
+    h3_classes |= _h3_built_classes(request_path, json.loads(assets.read_text()), tmp_path)
     def call(facade, controls, tmp):
-        return facade.video(entry="h3", request=str(H3_REQUEST), asset_map=str(assets), **controls)
+        return facade.video(entry="h3", request=str(request_path), asset_map=str(assets), **controls)
     with _drive(("video", "h3"), tmp_path, monkeypatch, real_runtime, tuple_sources,
                 extra_classes=h3_classes, call=call, machine_identity=True) as (client, project_id, provider, result):
         assert result.ok, json.dumps(result.to_dict(), default=str)[:4000]
         delivered = deliver_generation(result, client=client, out=tmp_path / "delivered", project=project_id)
         assert delivered, "nothing was delivered"
         _assert_ran_on_the_machine(provider)
-        assert client.tasks.show(result.task_id).data["state"] == "succeeded"
+        task = client.tasks.show(result.task_id)
+        assert task.data["state"] == "succeeded"
+        # Runtime's task-show projection omits auxiliary output associations;
+        # read the authoritative settled association through its public API.
+        output_result = client.tasks.list_managed_outputs(result.task_id)
+        assert output_result.ok
+        output_rows = (output_result.data.get("items", output_result.data)
+                       if isinstance(output_result.data, dict) else output_result.data)
+        if isinstance(output_rows, list) and len(output_rows) == 2 and isinstance(output_rows[0], list):
+            output_rows = output_rows[0]
+        association = next(row for row in output_rows if row.get("output_port") == "result_manifest")
+        manifest_ref = association["object_id"]
+        stored = client.get_object(manifest_ref)
+        assert stored.ok and isinstance(stored.data, bytes)
+        assert "sha256:" + hashlib.sha256(stored.data).hexdigest() == manifest_ref
+        envelope = json.loads(stored.data)
+        receipt = envelope["evidence"]["producer"]["workflow_hook_evidence"]
+        assert receipt == result.manifest["_producer_hook_evidence"]
+        view = receipt["value"]["view"]
+        assert view["references"] == []
+        assert view["providers"]
+        assert "/tmp/" not in json.dumps(view)
+        assert result.run_dir is None and not result.image_paths
 
 
 def _assert_ran_on_the_machine(provider):
