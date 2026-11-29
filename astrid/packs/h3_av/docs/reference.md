@@ -29,3 +29,20 @@ an interrupted operation with the same inputs and output directory and
 is an admission preview, not evidence of GPU execution, transfer or quality.
 See the [pack overview](../README.md), [compute profiles](../../../../docs/reference/compute-profiles.md),
 and action-specific stage documentation for operational contracts.
+
+Validation checks bundle and graph structure offline; it does not establish
+runtime readiness. The run adapter checks an attested Comfy session and fresh
+target schemas before queueing. Input bundle members are hash-checked, and
+managed output bytes are checked against their declared digest and size before
+composition. Resume observes the admitted task using current Runtime
+authorization; it does not resubmit inference after a wait or output-read
+failure. A journal alone does not grant revoked access or prove an uncertain
+admission. Candidate verification and final publication are separate facts.
+
+The Character Swap adapter is pinned to
+`akatz-ai/MiniMax-H3-Character-Swap-LoRA`, revision
+`62407e0cc8089c363abd9ce4b0b27662abb237af`, file
+`h3_character_swap_pro4500_1000.safetensors`, SHA-256
+`4b2a3f420ae804c0aa3422761ff84dbd1bf52eef6900ffab6d2e66df63cb4e79`.
+The Ref2VA base and other model assets use the managed worker's model lock.
+A pinned asset or CPU compilation is not a claim of live inference quality.
