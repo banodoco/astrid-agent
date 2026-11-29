@@ -948,3 +948,79 @@ def test_sealed_character_swap_keeps_channel_specific_audio_refusal(tmp_path):
     prepared = prepare_request(normalize_request(raw), asset_map={key: str(path) for key, path in files.items()})
     with pytest.raises(CompilationError, match="channel-specific audio"):
         compile_preparation(prepared, out_dir=tmp_path / "compiled")
+
+
+@pytest.mark.ffmpeg
+def test_bound_static_mask_survives_original_move_and_recompile(tmp_path):
+    from PIL import Image
+    from astrid.packs.h3_av.shared.compile import compile_job
+    from astrid.packs.h3_av.shared.compose import compose_candidate
+    from astrid.packs.h3_av.shared.prepare import prepare_request, validate_resolved_job
+    from tests.packs.h3_av.test_moving_masks import _fixtures
+
+    source, generated = _fixtures(tmp_path)
+    original = tmp_path / "small.png"
+    image = Image.new("L", (2, 2), 0)
+    image.putpixel((0, 0), 200)
+    image.save(original)
+    request = normalize_request({
+        "version": 2, "prompt": "Change one quadrant", "duration": 1,
+        "media": [{"asset": "source.mkv", "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0, 1],
+                   "edit": [{"stream": "video", "during": [0, 1],
+                             "mask": {"asset": "small.png", "threshold": 128}}]}],
+    })
+    prepared = prepare_request(request, asset_map={"source.mkv": str(source), "small.png": str(original)})
+    frozen = (copy.deepcopy(prepared["job"]), prepared["job_digest"])
+    compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    first_mask = next(row for row in prepared["assets"] if row.get("binding") == "permission_mask_0")
+    expected = Path(first_mask["path"]).read_bytes()
+    original.rename(tmp_path / "moved-small.png")
+    from astrid.packs.h3_av.shared.prepare import write_preparation
+    restored = json.loads(write_preparation(tmp_path / "prepared.json", prepared).read_text())
+    validate_resolved_job(restored)
+    compose_candidate(preparation=restored, generated=generated, source=source, out_dir=tmp_path / "composition")
+    compile_preparation(restored, out_dir=tmp_path / "recompiled")
+    second_mask = next(row for row in restored["assets"] if row.get("binding") == "permission_mask_0")
+    assert Path(second_mask["path"]).read_bytes() == expected
+    assert (restored["job"], restored["job_digest"]) == frozen
+
+    # The original remains required if it also serves a media occurrence.
+    reused = copy.deepcopy(restored)
+    reused["occurrence_bindings"][0]["asset"] = "small.png"
+    with pytest.raises(CompilationError, match="asset 'small.png' is not a regular file"):
+        compile_job(reused["job"], {key: reused[key] for key in
+                    ("assets", "occurrence_bindings", "request_digest")}, tmp_path / "reused")
+
+
+def test_original_mask_tamper_before_first_compile_is_refused(tmp_path):
+    from PIL import Image
+    from astrid.packs.h3_av.shared.compile import compile_job
+    from astrid.packs.h3_av.shared.prepare import prepare_request
+
+    files = _files(tmp_path, source=True)
+    mask = tmp_path / "mask.png"
+    Image.new("L", (2, 2), 200).save(mask)
+    files["mask"] = mask
+    raw = _request(source=True, adapter=False)
+    raw["media"][0]["edit"][0]["mask"] = {"asset": "mask", "threshold": 128}
+    prepared = prepare_request(normalize_request(raw), asset_map={key: str(path) for key, path in files.items()})
+    Image.new("L", (2, 2), 0).save(mask)
+    record = next(row for row in prepared["assets"] if row["asset"] == "mask")
+    record.update(sha256=hashlib.sha256(mask.read_bytes()).hexdigest(), size=mask.stat().st_size)
+    bindings = {key: prepared[key] for key in ("assets", "occurrence_bindings", "request_digest")}
+    with pytest.raises(CompilationError, match=r"mask asset 'mask'.*sealed digest"):
+        compile_job(prepared["job"], bindings, tmp_path / "changed")
+
+
+def test_no_mask_compilation_preserves_sealed_job(tmp_path):
+    from astrid.packs.h3_av.shared.prepare import prepare_request, validate_resolved_job
+
+    files = _files(tmp_path, source=True)
+    prepared = prepare_request(normalize_request(_request(source=True, adapter=False)),
+                               asset_map={key: str(path) for key, path in files.items()})
+    frozen = (copy.deepcopy(prepared["job"]), prepared["job_digest"])
+    assert all((grant.get("region") or {}).get("asset") is None for grant in prepared["job"]["grants"])
+    assert compile_preparation(prepared, out_dir=tmp_path / "compiled")["status"] == "compiled"
+    validate_resolved_job(prepared)
+    assert (prepared["job"], prepared["job_digest"]) == frozen

@@ -1793,17 +1793,25 @@ def _job_lowering_inputs(job: Mapping[str, Any], bindings: Mapping[str, Any], *,
     temporary while the lowerings shed their legacy H3Request interfaces.
     Physical locators and provenance belong to bindings, never to job intent.
     """
-    from .prepare import _remaining_ownership, _subtract_owned_interval
+    from .prepare import _bound_prepared_mask, _remaining_ownership, _subtract_owned_interval
 
     records = bindings.get("assets")
     occurrences = bindings.get("occurrence_bindings")
     if not isinstance(records, list) or not isinstance(occurrences, list):
         raise CompilationError("job bindings require assets and occurrence_bindings arrays")
     by_asset = {row["asset"]: row for row in records}
+    superseded_masks: set[str] = set()
+    consumed_assets = {asset_id for row in occurrences
+                       for asset_id in (row.get("asset"), row.get("prepared_asset"))
+                       if asset_id is not None}
     for grant in job["grants"]:
         mask_id = (grant.get("region") or {}).get("asset")
         if mask_id is None:
             continue
+        if _bound_prepared_mask(grant, by_asset) is not None:
+            superseded_masks.add(mask_id)
+            continue
+        consumed_assets.add(mask_id)
         asset = by_asset.get(mask_id, {})
         try:
             actual = _sha256(Path(asset["path"]))
@@ -1812,7 +1820,10 @@ def _job_lowering_inputs(job: Mapping[str, Any], bindings: Mapping[str, Any], *,
         expected = grant.get("region_sha256")
         if not isinstance(expected, str) or asset.get("sha256") != expected or actual != expected:
             raise CompilationError(f"grant {grant['id']} mask asset {mask_id!r} differs from its sealed digest")
-    assets = _asset_paths({"assets": records})
+    # A prepared permission replaces only its original mask locator. Originals
+    # still used by another grant or media occurrence retain normal validation.
+    assets = _asset_paths({"assets": [row for row in records
+                                     if row["asset"] not in superseded_masks - consumed_assets]})
     placed = list(job["placed"])
     grants = list(job["grants"])
     conditioning = {row["occurrence"]: row for row in job["conditioning"]}
@@ -1883,6 +1894,10 @@ def _job_lowering_inputs(job: Mapping[str, Any], bindings: Mapping[str, Any], *,
                 "guides": [row["id"] for row in grant["references"]]}
         if grant["stream"] == "video":
             edit["mask"] = grant.get("region") or {"full_frame": True}
+            prepared_mask = _bound_prepared_mask(grant, by_asset)
+            if prepared_mask is not None:
+                # This canonical permission was already resized/thresholded.
+                edit["mask"] = {"asset": prepared_mask["asset"]}
         else:
             edit["channels"] = grant.get("channels", "all")
         if grant.get("strength_authored") or grant["strength"] != 1:

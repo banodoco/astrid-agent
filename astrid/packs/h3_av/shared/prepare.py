@@ -399,6 +399,19 @@ def has_resolved_job_envelope(preparation: Mapping[str, Any]) -> bool:
     return any(key in preparation for key in ("job", "job_digest", "occurrence_bindings", "intent_digest"))
 
 
+def _bound_prepared_mask(grant: Mapping[str, Any], assets: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """Find the existing compiler handoff for this grant, outside frozen intent."""
+    for asset in assets.values():
+        derivation = asset.get("derivation", {})
+        index = derivation.get("index")
+        if (str(asset.get("binding", "")).startswith("permission_mask_")
+                and derivation.get("occurrence_id") == grant["occurrence"]
+                and grant["id"].endswith(f".edit[{index}]")
+                and derivation.get("selector") == grant.get("region")):
+            return asset
+    return None
+
+
 def validate_resolved_job(preparation: Mapping[str, Any]) -> None:
     """Validate the frozen job independently of its legacy compile adapter."""
     if not has_resolved_job_envelope(preparation):
@@ -428,6 +441,10 @@ def validate_resolved_job(preparation: Mapping[str, Any]) -> None:
     for grant in preparation["job"]["grants"]:
         mask_id = (grant.get("region") or {}).get("asset")
         if mask_id is None:
+            continue
+        if _bound_prepared_mask(grant, assets) is not None:
+            # Compilation handed custody to the prepared asset, as in the
+            # legacy composer. Its record is not authenticated by job_digest.
             continue
         asset = assets.get(mask_id, {})
         expected = grant["region_sha256"]
