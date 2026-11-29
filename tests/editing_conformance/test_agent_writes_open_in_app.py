@@ -994,7 +994,7 @@ def test_native_params_saved_child_loader(tmp_path):
     assert clip['params'] == expected
 
 
-@pytest.mark.parametrize('operation', ['doc.patch', 'producer.guard', 'timeline.init', 'timeline.assembled-target', 'timeline.duplicate', 'shot.set', 'text-binding.set', 'timeline.inverse', 'timeline.restore', 'occurrence.create', 'occurrence.delete', 'occurrence.duplicate',
+@pytest.mark.parametrize('operation', ['doc.patch', 'media.admit', 'producer.guard', 'timeline.init', 'timeline.assembled-target', 'timeline.duplicate', 'shot.set', 'text-binding.set', 'timeline.inverse', 'timeline.restore', 'occurrence.create', 'occurrence.delete', 'occurrence.duplicate',
                                        'occurrence.fork', 'occurrence.place-shared', 'clip.anchor', 'occurrence.add-media', 'occurrence.swap-media', 'shot.pool', 'placement.create', 'placement.unplace', 'placement.move', 'clip.move', 'clip.trim', 'clip.split', 'clip.set', 'clip.set-params',
                                        'clip.add', 'clip.set-element', 'clip.add-media', 'clip.swap-media', 'clip.duplicate-media', 'clip.delete', 'track.create', 'track.set'])
 def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
@@ -1036,7 +1036,12 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     schema_inputs = ()
     realm_id = None
     resolver = None
-    if operation == 'producer.guard':
+    if operation == 'media.admit':
+        pin = {'media_id': media, 'content_digest': media}
+        verified = [{'object_id': media, 'pin': pin}]
+        command = {'schema_version': 1, 'op': 'media.admit', 'version': '1', 'select': None,
+                   'args': {'inputs': [{'pin': pin}]}}
+    elif operation == 'producer.guard':
         from tests.editing_conformance.test_settled_proposal_contract import golden
         command = golden()['commands'][0]
         extra_commands = [capture_move(original, ref, 2)]
@@ -1244,6 +1249,9 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     plan = execute(original, [command, *extra_commands], verified_media=verified, inverse_records=inverse_records, closures=closures, resolve_inputs=resolver, schema_inputs=schema_inputs, realm_id=realm_id)
     if operation == 'timeline.assembled-target':
         assert plan.records[0]['writes'] == []
+    if operation == 'media.admit':
+        assert plan.records[0]['writes'] == []
+        assert plan.records[0]['dependencies']
     if operation == 'producer.guard':
         assert plan.records[0]['writes'] == []
         assert plan.records[0]['dependencies']
