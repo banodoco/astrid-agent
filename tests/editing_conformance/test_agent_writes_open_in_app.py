@@ -897,6 +897,14 @@ def test_native_restructure_saved_app_loader(tmp_path):
     checkout.save(quiet=True)
     saved = Checkout.load(checkout.path).stored_document()
     assert saved['placements'] == plan.bundle['placements']
+    parent = saved['parent']
+    assert parent['config']['bundle'] == plan.bundle['parent']['config']['bundle']
+    parent_path = tmp_path / 'provider-parent.json'
+    parent_path.write_text(json.dumps({'config': parent['config'], 'registry': parent['registry'],
+                                       'bundle': parent['config']['bundle']}))
+    parent_result = open_bundle(parent_path)
+    assert parent_result.returncode == 0, parent_result.stderr
+    assert json.loads(parent_result.stdout)['config']['clips'] == parent['config'].get('clips', [])
     chapter_ids = [row['shot_id'] for row in saved['placements']]
     assert 'film' not in chapter_ids
     retained = saved['shots']['film']['internal_timeline']
