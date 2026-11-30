@@ -11,6 +11,7 @@ from astrid.packs.timeline import cli_working
 from astrid.sdk.timeline import words
 from astrid.sdk.timeline_checkout import Checkout
 from tests.sdk.test_timeline_transcript_refresh import MEDIA_A, _bundle, _clip, _stored
+from tests.editing_conformance.app_open.expectations import json_equal
 
 pytestmark = pytest.mark.app_checkout
 
@@ -166,7 +167,7 @@ def retained_child_state(bundle):
 
 
 def assert_retained_child_state(checkout, expected):
-    assert retained_child_state(read_saved_draft(checkout.path)) == expected
+    assert json_equal(retained_child_state(read_saved_draft(checkout.path)), expected)
 
 
 def assert_app_actions_on_tracks(loaded, expected_tracks, expected_clips):
@@ -701,7 +702,7 @@ def test_detached_cli_add_media_app_loader(tmp_path, monkeypatch):
     loaded = json.loads(result.stdout)
     assert 'added-audio' in loaded['clipOrder']['sound']
     added, = [clip for clip in loaded['config']['clips'] if clip['id'] == 'added-audio']
-    assert (added['asset'], added['at']) == ('audio', 2)
+    assert json_equal((added['asset'], added['at']), ('audio', 2))
     assert any(action['id'] == 'added-audio' for row in loaded['rows'] if row['id'] == 'sound' for action in row['actions'])
 
 
@@ -727,9 +728,9 @@ def test_detached_cli_add_layer_app_loader(tmp_path, monkeypatch):
     loaded = json.loads(result.stdout)
     assert 'added-layer' in loaded['clipOrder']['type']
     added, = [clip for clip in loaded['config']['clips'] if clip['id'] == 'added-layer']
-    assert (added['clipType'], added['track'], added['at'], added['params']) == (
-        'am-type', 'type', 2, {'text': 'hello'})
-    assert added['app']['astrid']['for'] == 1
+    assert json_equal((added['clipType'], added['track'], added['at'], added['params']), (
+        'am-type', 'type', 2, {'text': 'hello'}))
+    assert json_equal(added['app']['astrid']['for'], 1)
 
 
 @pytest.mark.parametrize(('fps', 'seconds'), [(30, 1 / 30), ({'numerator': 30000, 'denominator': 1001}, 1001 / 30000)])
@@ -1238,21 +1239,21 @@ def assert_requested_parent_edit(operation, loaded):
     """Check the requested result, independently of the writer's output."""
     clips = {clip['id']: clip for clip in loaded['config']['clips']}
     if operation in ('clip.move', 'placement.move'):
-        assert clips['video']['at'] == 2
+        assert json_equal(clips['video']['at'], 2)
     elif operation == 'clip.trim':
-        assert tuple(clips['video'].get(k) for k in ('at', 'from', 'to', 'hold')) == (1, 0.2, 0.8, 0.6)
+        assert json_equal(tuple(clips['video'].get(k) for k in ('at', 'from', 'to', 'hold')), (1, 0.2, 0.8, 0.6))
     elif operation == 'clip.split':
-        assert tuple(clips['video'][k] for k in ('at', 'from', 'to')) == (1, 0, 0.5)
-        assert tuple(clips['video-right'][k] for k in ('at', 'from', 'to')) == (1.5, 0.5, 1)
+        assert json_equal(tuple(clips['video'][k] for k in ('at', 'from', 'to')), (1, 0, 0.5))
+        assert json_equal(tuple(clips['video-right'][k] for k in ('at', 'from', 'to')), (1.5, 0.5, 1))
     elif operation == 'clip.set':
-        assert clips['video'].get('hold') == 0.5
+        assert json_equal(clips['video'].get('hold'), 0.5)
     elif operation == 'clip.set-params':
-        assert clips['video'].get('params') == {'fixture': 1}
+        assert json_equal(clips['video'].get('params'), {'fixture': 1})
     elif operation == 'clip.add':
         assert 'extra-image' in clips
-        assert {k: clips['extra-image'].get(k) for k in ('id', 'clipType', 'track', 'at', 'hold', 'params')} == {
+        assert json_equal({k: clips['extra-image'].get(k) for k in ('id', 'clipType', 'track', 'at', 'hold', 'params')}, {
             'id': 'extra-image', 'clipType': 'text', 'track': 'picture', 'at': 3,
-            'hold': 1, 'params': {'text': 'fixture'}}
+            'hold': 1, 'params': {'text': 'fixture'}})
     elif operation == 'clip.delete':
         assert 'extra-image' not in clips
     elif operation == 'track.create':
@@ -1841,7 +1842,7 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
             selected = replacement if operation == 'occurrence.swap-media' else pin
             assert_media_selection(loaded_child, selected, 'placed-image')
             placed_clip = next(c for c in loaded_child['config']['clips'] if c['id'] == 'placed-image')
-            assert (placed_clip['track'], placed_clip['at'], placed_clip['hold']) == ('picture', 1, 1)
+            assert json_equal((placed_clip['track'], placed_clip['at'], placed_clip['hold']), ('picture', 1, 1))
             if operation == 'occurrence.swap-media':
                 assert_media_selection(loaded_child, pin)
             assert_corrupt_media_selection_rejected(tmp_path, child_seed, selected, 'placed-image')
@@ -1860,13 +1861,13 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         assert (parent['name'], parent['slug']) == ('Fixture init', 'fixture-init')
         assert loaded['config']['output'] == GOLDEN['app_parent']['config']['output']
     if operation == 'doc.patch':
-        assert loaded['config'].get('qualifier') == {'value': 1}
+        assert json_equal(loaded['config'].get('qualifier'), {'value': 1})
     if operation == 'producer.guard':
         assert next(c for c in loaded['config']['clips'] if c['id'] == 'video')['at'] == 2
     if operation == 'clip.anchor':
         assert_word_anchor(loaded, choice)
         anchored = next(c for c in loaded['config']['clips'] if c['id'] == 'video')
-        assert (anchored['at'], anchored['hold']) == (0, 1)
+        assert json_equal((anchored['at'], anchored['hold']), (0, 1))
         corrupted = copy.deepcopy(seed)
         clip = next(c for c in corrupted['config']['clips'] if c['id'] == 'video')
         clip['app']['astrid']['word_anchors']['on']['word_ids'] = ['wrong-word']
@@ -1874,9 +1875,9 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         with pytest.raises(AssertionError):
             assert_word_anchor(wrong_anchor, choice)
     if operation == 'timeline.inverse':
-        assert next(c for c in loaded['config']['clips'] if c['id'] == 'video')['at'] == 1
+        assert json_equal(next(c for c in loaded['config']['clips'] if c['id'] == 'video')['at'], 1)
     if operation == 'timeline.restore':
-        assert next(c for c in loaded['config']['clips'] if c['id'] == 'video')['at'] == 1
+        assert json_equal(next(c for c in loaded['config']['clips'] if c['id'] == 'video')['at'], 1)
     if operation == 'clip.set-element':
         assert next(c for c in loaded['config']['clips'] if c['id'] == 'video')['elementRef'] == ADMITTED
     if operation in ('clip.swap-media', 'clip.duplicate-media'):
@@ -1895,7 +1896,7 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     if operation == 'clip.add-media':
         assert_media_selection(loaded, pin, 'extra-video')
         added = next(c for c in loaded['config']['clips'] if c['id'] == 'extra-video')
-        assert (added['track'], added['at'], added['from'], added['to'], added['hold']) == ('picture', 3, 0, 1, 1)
+        assert json_equal((added['track'], added['at'], added['from'], added['to'], added['hold']), ('picture', 3, 0, 1, 1))
         assert_corrupt_media_selection_rejected(tmp_path, seed, pin, 'extra-video')
     fields = ('id', 'track', 'asset', 'at', 'from', 'to', 'hold', 'volume', 'opacity', 'params')
     assert [{k: c[k] for k in fields if k in c} for c in loaded['config']['clips']] == [

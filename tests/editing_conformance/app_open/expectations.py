@@ -4,6 +4,21 @@ from __future__ import annotations
 import copy
 
 
+def json_equal(a, b):
+    """Compare JSON values without treating booleans as numbers."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return a == b
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(json_equal(a[k], b[k]) for k in a)
+    if isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(json_equal(x, y) for x, y in zip(a, b))
+    return a == b
+
+
 def assert_closure(operation, saved, original, source_bundle=None):
     source = source_bundle if operation == 'timeline.duplicate' else original
     expected_shots = set(source['shots'])
@@ -37,7 +52,7 @@ def assert_closure(operation, saved, original, source_bundle=None):
     actual_rows = {p['occurrence_id']: (p['shot_id'], p['placement']['start_ms'], p['duration_ms'])
                    for p in saved['placements']}
     assert len(actual_rows) == len(saved['placements'])
-    assert actual_rows == expected_rows
+    assert json_equal(actual_rows, expected_rows)
     assert all(p['shot_id'] in saved['shots'] for p in saved['placements'])
     comparisons = {sid: sid for sid in source['shots']} if operation != 'timeline.duplicate' else {}
     comparisons.update({target: sid for sid, target in copies.items()})
@@ -56,7 +71,7 @@ def assert_closure(operation, saved, original, source_bundle=None):
                 clip.get('app', {}).get('astrid', {}).pop('cut', None)
             if operation == 'occurrence.place-shared' and target == 'A':
                 clip.pop('at', None)
-        assert actual == expected, f'{target}: child clips differ from source'
+        assert json_equal(actual, expected), f'{target}: child clips differ from source'
 
 
 def assert_retained_parent_geometry(operation, saved, original, source_bundle=None):
@@ -79,6 +94,6 @@ def assert_retained_parent_geometry(operation, saved, original, source_bundle=No
             continue
         assert clip_id in after, f'{clip_id}: retained parent clip missing'
         retained_fields = set(fields) - changed.get(clip_id, set())
-        assert {k: after[clip_id].get(k) for k in retained_fields} == {
+        assert json_equal({k: after[clip_id].get(k) for k in retained_fields}, {
             k: before[clip_id].get(k) for k in retained_fields
-        }, f'{clip_id}: retained parent geometry changed'
+        }), f'{clip_id}: retained parent geometry changed'
