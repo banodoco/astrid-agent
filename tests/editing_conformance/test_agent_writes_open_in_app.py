@@ -97,7 +97,7 @@ def assert_numeric_slots(value, fields, path='$', *, skip_bundles=False, require
     if isinstance(value, dict):
         for key, item in value.items():
             here = f'{path}.{key}'
-            if skip_bundles and key == 'bundle':
+            if (skip_bundles and key == 'bundle') or key == 'params':
                 continue
             if key in fields and (item is not None or key in required):
                 assert type(item) in (int, float), f'{here}: expected number, got {item!r}'
@@ -547,6 +547,7 @@ def test_detached_cli_undo_redo_app_loader(tmp_path, monkeypatch):
     from tests.editing_conformance.app_open.fixture_recipe import build
 
     from astrid.sdk.timeline import store
+    from astrid.sdk.timeline._common import TimelineEditError
     monkeypatch.setattr(store, 'drafts_root', lambda: tmp_path)
     checkout = build(tmp_path)
     checkout.save(quiet=True)
@@ -557,7 +558,14 @@ def test_detached_cli_undo_redo_app_loader(tmp_path, monkeypatch):
     for verb, start in [('undo', 1), ('redo', 2)]:
         parsed = parser.parse_args([verb, '--project', 'p', 'cut'])
         assert json_equal(parsed.handler(parsed), 0)
+        Checkout.load(checkout.path).clip('video')
         parent = Checkout.load(checkout.path).bundle['parent']
+        missing = read_saved_draft(checkout.path)
+        del next(c for c in missing['parent']['clips'] if c['id'] == 'video')['at']
+        missing_path = tmp_path / f'{verb}-missing-at.json'
+        missing_path.write_text(json.dumps(missing))
+        with pytest.raises(TimelineEditError):
+            Checkout.load(missing_path).clip('video')
         path = tmp_path / f'{verb}.json'
         path.write_text(json.dumps({'config': parent['config'], 'registry': parent['registry'],
                                     'bundle': parent['config']['bundle']}))
@@ -1087,7 +1095,7 @@ def assert_schema_milliseconds(document, *, require_fields=False):
         assert checked, 'fixture must contain millisecond fields'
 
 
-def test_saved_edit_all_millisecond_fields_are_integers(tmp_path):
+def test_saved_edit_non_null_occurrence_milliseconds_are_integers(tmp_path):
     from tests.editing_conformance.app_open.fixture_recipe import build
 
     checkout = build(tmp_path)
@@ -1104,6 +1112,8 @@ def test_millisecond_checks_allow_typed_payload(case, tmp_path, monkeypatch):
     serialize = checkout_module._serialize
     def with_payload(document):
         raw = json.loads(serialize(document))
+        for clips in (raw['parent']['clips'], raw['parent']['config']['clips']):
+            next(c for c in clips if c['id'] == 'video').setdefault('params', {})['start'] = 'opening credits'
         bundle = raw['parent']['config'].setdefault('bundle', {'schema_version': 1, 'itemsBySchemaRef': {}})
         bundle.setdefault('itemsBySchemaRef', {})['captions/v1'] = [{
             'id': 'caption-control', 'shape': 'interval', 'domain': 'source_seconds',
@@ -1114,11 +1124,12 @@ def test_millisecond_checks_allow_typed_payload(case, tmp_path, monkeypatch):
         return json.dumps(raw)
     monkeypatch.setattr(checkout_module, '_serialize', with_payload)
     if case == 'saved-edit':
-        test_saved_edit_all_millisecond_fields_are_integers(tmp_path)
+        test_saved_edit_non_null_occurrence_milliseconds_are_integers(tmp_path)
     else:
         test_native_three_media_saved_loader('clip.move', tmp_path, monkeypatch)
     saved = read_saved_draft(tmp_path / ('draft.json' if case == 'saved-edit' else 'native-draft.json'))
     assert saved['parent']['config']['bundle']['itemsBySchemaRef']['captions/v1'][0]['payload']['start_ms'] == 'verbatim source value'
+    assert next(c for c in saved['parent']['config']['clips'] if c['id'] == 'video')['params']['start'] == 'opening credits'
     for field in ('duration_ms', 'start_ms'):
         import copy
         corrupt = copy.deepcopy(saved)
@@ -2389,7 +2400,7 @@ def test_saved_draft_review_counterexamples(case, tmp_path, monkeypatch):
         elif case == 'init-refresh':
             test_native_three_media_saved_loader('timeline.init', tmp_path, monkeypatch)
         elif case == 'milliseconds':
-            test_saved_edit_all_millisecond_fields_are_integers(tmp_path)
+            test_saved_edit_non_null_occurrence_milliseconds_are_integers(tmp_path)
         else:
             test_refresh_default_without_choice_is_status_only(tmp_path, monkeypatch)
     assert json_equal(len(corrupted), 1)
