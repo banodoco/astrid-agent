@@ -64,9 +64,13 @@ def fixture_stored(media, source, project="p"):
     return stored
 
 
+def read_saved_draft(draft):
+    return json.loads(Path(draft).read_text(encoding='utf-8'))
+
+
 def saved_envelopes(draft):
     """Collect envelopes from the bytes written, including the stored restructure form."""
-    saved = json.loads(Path(draft).read_text(encoding='utf-8'))
+    saved = read_saved_draft(draft)
     documents = [('', saved)]
     if 'structure_base' in saved:
         from astrid.sdk.timeline_restructure import split
@@ -162,7 +166,7 @@ def retained_child_state(bundle):
 
 
 def assert_retained_child_state(checkout, expected):
-    assert retained_child_state(Checkout.load(checkout.path).bundle) == expected
+    assert retained_child_state(read_saved_draft(checkout.path)) == expected
 
 
 def assert_app_actions_on_tracks(loaded, expected_tracks, expected_clips):
@@ -332,7 +336,7 @@ def test_detached_cli_edit_saved_app_loader(tmp_path):
 
     checkout = build(tmp_path)
     checkout.save(quiet=True)
-    retained = retained_child_state(Checkout.load(checkout.path).bundle)
+    retained = retained_child_state(read_saved_draft(checkout.path))
     parsed = timeline_cli.build_parser(None).parse_args([
         'edit', '--file', str(checkout.path), '--clip', 'video', '--at', '2'])
     assert parsed.handler(parsed) == 0
@@ -605,7 +609,7 @@ def test_detached_cli_apply_sheet_app_loader(tmp_path, monkeypatch):
 
     checkout = build(tmp_path)
     checkout.save(quiet=True)
-    retained = retained_child_state(Checkout.load(checkout.path).bundle)
+    retained = retained_child_state(read_saved_draft(checkout.path))
     sheet = render_sheet(Checkout.load(checkout.path))
     old = '  1.00   picture  video   media       video'
     new = '  1.00   picture  video   media       video  on c1 +2s'
@@ -656,7 +660,7 @@ def test_detached_cli_trim_app_loader(tmp_path):
 
     checkout = build(tmp_path)
     checkout.save(quiet=True)
-    retained = retained_child_state(Checkout.load(checkout.path).bundle)
+    retained = retained_child_state(read_saved_draft(checkout.path))
     parsed = timeline_cli.build_parser(None).parse_args([
         'edit', '--file', str(checkout.path), '--clip', 'video', '--trim-in', '0.2', '--trim-out', '0.8'])
     assert parsed.handler(parsed) == 0
@@ -689,7 +693,7 @@ def test_detached_cli_add_media_app_loader(tmp_path, monkeypatch):
     parsed = timeline_cli.build_parser(None).parse_args([
         'edit', 'cut', '--project', 'p', '--add-media', 'audio', '--track', 'sound', '--on', 'c1 +2s', '--id', 'added-audio'])
     assert parsed.handler(parsed) == 0
-    child = Checkout.load(checkout.path).bundle['shots']['A']['internal_timeline']
+    child = read_saved_draft(checkout.path)['shots']['A']['internal_timeline']
     path = tmp_path / 'provider.json'
     path.write_text(json.dumps({'config': child, 'registry': child['registry'], 'bundle': child['bundle']}))
     result = open_bundle(path, checkout.path)
@@ -715,7 +719,7 @@ def test_detached_cli_add_layer_app_loader(tmp_path, monkeypatch):
         'edit', 'cut', '--project', 'p', '--add-layer', 'type', '--track', 'type',
         '--on', 'c1 +2s', '--id', 'added-layer', '--for', '1', '--set', 'text=hello'])
     assert parsed.handler(parsed) == 0
-    child = Checkout.load(checkout.path).bundle['shots']['A']['internal_timeline']
+    child = read_saved_draft(checkout.path)['shots']['A']['internal_timeline']
     path = tmp_path / 'provider.json'
     path.write_text(json.dumps({'config': child, 'registry': child['registry'], 'bundle': child['bundle']}))
     result = open_bundle(path, checkout.path)
@@ -1704,7 +1708,7 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     }
     edited = Checkout(plan.bundle, path=tmp_path / 'native-draft.json')
     edited.save(quiet=True)
-    saved = Checkout.load(edited.path).bundle
+    saved = read_saved_draft(edited.path)
     from tests.editing_conformance.app_open.expectations import assert_closure, assert_retained_parent_geometry
     closure_source = source_bundle if operation == 'timeline.duplicate' else None
     assert_closure(operation, saved, original, closure_source)
