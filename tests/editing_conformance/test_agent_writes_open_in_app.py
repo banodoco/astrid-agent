@@ -861,6 +861,7 @@ def test_native_golden_saved_app_loader(fixture, tmp_path):
     source['parent_revision']['content_digest'] = _digest(payload)
     plan = execute(bundle_from_document(source), golden['commands'], verified_media=golden.get('verified_media', ()))
     authored_clips = copy.deepcopy(plan.bundle['parent']['config']['clips'])
+    authored_tracks = copy.deepcopy(plan.bundle['parent']['config'].get('tracks', []))
     checkout = Checkout(plan.bundle, path=tmp_path / 'draft.json')
     checkout.save(quiet=True)
     parent = Checkout.load(checkout.path).bundle['parent']
@@ -873,6 +874,7 @@ def test_native_golden_saved_app_loader(fixture, tmp_path):
     for track in parent['config'].get('tracks', []):
         expected = [clip['id'] for clip in parent['config']['clips'] if clip['track'] == track['id']]
         assert loaded['clipOrder'][track['id']] == expected
+    assert_app_actions_on_tracks(loaded, authored_tracks, authored_clips)
     assert any(loaded['clipOrder'].values())
     fields = ('id', 'track', 'at', 'from', 'to', 'hold')
     authored = [{key: clip[key] for key in fields if key in clip}
@@ -894,6 +896,7 @@ def test_native_bundle_saved_app_loader(fixture, tmp_path):
     commands = golden.get('commands', [golden.get('command')])
     plan = execute(original, commands, verified_media=golden.get('verified_media', ()))
     authored = copy.deepcopy(plan.bundle['parent']['config']['clips'])
+    authored_tracks = copy.deepcopy(plan.bundle['parent']['config'].get('tracks', []))
     checkout = Checkout(plan.bundle, path=tmp_path / 'draft.json')
     checkout.save(quiet=True)
     parent = Checkout.load(checkout.path).bundle['parent']
@@ -908,6 +911,7 @@ def test_native_bundle_saved_app_loader(fixture, tmp_path):
         {k: c[k] for k in fields if k in c} for c in authored]
     for track in parent['config'].get('tracks', []):
         assert loaded['clipOrder'][track['id']] == [c['id'] for c in authored if c['track'] == track['id']]
+    assert_app_actions_on_tracks(loaded, authored_tracks, authored)
     assert any(loaded['clipOrder'].values())
 
 
@@ -1603,6 +1607,10 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         assert plan.records[0]['dependencies']
     (tmp_path / 'native-command-output.json').write_text(json.dumps(plan.bundle, sort_keys=True))
     authored = copy.deepcopy(plan.bundle['parent']['config'])
+    authored_children = {
+        shot_id: copy.deepcopy(shot['internal_timeline'])
+        for shot_id, shot in plan.bundle['shots'].items()
+    }
     edited = Checkout(plan.bundle, path=tmp_path / 'native-draft.json')
     edited.save(quiet=True)
     saved = Checkout.load(edited.path).bundle
@@ -1709,6 +1717,8 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         assert loaded_child['config']['clips'] == child['clips']
         assert loaded_child['registry'] == child['registry']
         assert [c['id'] for c in loaded_child['config']['clips']] == [c['id'] for c in child['clips']]
+        expected_child = authored_children[shot_id]
+        assert_app_actions_on_tracks(loaded_child, expected_child['tracks'], expected_child['clips'])
         for track in child['tracks']:
             assert loaded_child['clipOrder'][track['id']] == [c['id'] for c in child['clips'] if c['track'] == track['id']]
     if placement_case:
@@ -1744,6 +1754,7 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     assert loaded['registry'] == parent['registry']
     assert loaded['config']['clips'] == parent['config']['clips']
     assert {'image', 'video', 'audio'}.issubset({clip['id'] for clip in loaded['config']['clips']})
+    assert_app_actions_on_tracks(loaded, authored['tracks'], authored['clips'])
     assert loaded['transcriptReferences']['associations']
     assert_requested_parent_edit(operation, loaded)
     if operation == 'timeline.init':
