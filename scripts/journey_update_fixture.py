@@ -1,4 +1,4 @@
-"""Save the row-4 three-media recipe through an installed Runtime's SDK."""
+"""Save the three-media projection fixture through an installed Runtime's SDK."""
 from __future__ import annotations
 
 import json
@@ -21,7 +21,7 @@ def populate(t):
     t.add(video, at=1, track="V1", id="video")
     t.add(audio, at=0, track="A1", id="audio")
 r = Timeline.open(project, timeline).commit(populate, label="candidate three media", idempotency_key="update-three-media")
-# Seed the exact data-lane envelope from the row-4 recipe on the saved
+# Seed the exact data-lane envelope for the projection fixture on the saved
 # authoring checkout, then publish through the installed SDK's guarded path.
 from astrid.sdk.timeline_checkout import Checkout
 tl = Checkout.open(project, timeline)
