@@ -18,7 +18,10 @@ def _unrelated(ctx, ref, prefixes, keys):
     for prefix in prefixes:
         for key in keys:
             value = ctx.read(ref, [*prefix, key])
-            if value is not None and value != '' and value != {} and value != []:
+            # The timeline's slot declarations name reusable stand-ins; their
+            # presence alone says nothing about whether this clip is used.
+            if (key != 'slots' and value is not None and value != ''
+                    and value != {} and value != []):
                 raise CommandError('clip.delete cannot prove declared semantic dependencies safe',
                                    kind='unsupported_dependency', ref=ref, path=[*prefix, key])
 
@@ -45,7 +48,7 @@ def _unreferenced(ctx):
         config_ref, prefix = ('parent', ['config']) if owner == 'parent' else (owner + '/source', [])
         _unrelated(ctx, config_ref, [prefix], ('pinnedShotGroups',))
         _unrelated(ctx, config_ref, [prefix, [*prefix, 'app'], [*prefix, 'app', 'astrid']],
-                   ('sequences', 'formulas'))
+                   ('sequences', 'formulas', 'slots'))
         for member in ctx.select('collection.clips', owner):
             _transition(ctx, member, owner)
             _unrelated(ctx, member, [['app'], ['app', 'astrid']], RELATIONS)
