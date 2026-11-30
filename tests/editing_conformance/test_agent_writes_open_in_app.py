@@ -92,18 +92,20 @@ def saved_envelopes(draft):
     return envelopes
 
 
-def assert_numeric_slots(value, fields, path='$'):
+def assert_numeric_slots(value, fields, path='$', *, skip_bundles=False):
     """Reject JSON booleans and other non-numbers in known numeric slots."""
     if isinstance(value, dict):
         for key, item in value.items():
             here = f'{path}.{key}'
+            if skip_bundles and key == 'bundle':
+                continue
             if key in fields and item is not None:
                 assert type(item) in (int, float), f'{here}: expected number, got {item!r}'
             else:
-                assert_numeric_slots(item, fields, here)
+                assert_numeric_slots(item, fields, here, skip_bundles=skip_bundles)
     elif isinstance(value, list):
         for index, item in enumerate(value):
-            assert_numeric_slots(item, fields, f'{path}[{index}]')
+            assert_numeric_slots(item, fields, f'{path}[{index}]', skip_bundles=skip_bundles)
 
 
 def audit_config_numbers(config, path):
@@ -136,7 +138,7 @@ def audit_saved_numbers(draft, envelopes):
     # Milliseconds and numeric timing metadata in the saved draft, including
     # retained shots and restructure base; string IDs and word expressions are excluded.
     assert_numeric_slots(saved, {'schema_version', 'start', 'end', 'duration', 'start_ms', 'end_ms', 'duration_ms',
-                                  'at_ms', 'from_ms', 'to_ms'}, '$draft')
+                                  'at_ms', 'from_ms', 'to_ms'}, '$draft', skip_bundles=True)
     assert_numeric_slots(saved.get('source_mapping', {}).get('pinned_documents', []),
                          {'start', 'end', 'duration', 'start_ms', 'end_ms', 'duration_ms', 'byte_size'},
                          '$draft.source_mapping.pinned_documents')
@@ -145,7 +147,8 @@ def audit_saved_numbers(draft, envelopes):
             if isinstance(value.get('clips'), list):
                 audit_config_numbers(value, path)
             for key, item in value.items():
-                visit_clips(item, f'{path}.{key}')
+                if key != 'bundle':
+                    visit_clips(item, f'{path}.{key}')
         elif isinstance(value, list):
             for index, item in enumerate(value):
                 visit_clips(item, f'{path}[{index}]')
@@ -154,9 +157,12 @@ def audit_saved_numbers(draft, envelopes):
         audit_config_numbers(envelope['config'], envelope['name'])
         bundle = envelope.get('bundle')
         if bundle is not None:
-            assert_numeric_slots(bundle, {'schema_version', 'start_ms', 'end_ms', 'duration_ms',
-                                          'at_ms', 'from_ms', 'to_ms', 'start', 'end', 'at',
-                                          'from', 'to', 'hold', 'duration', 'order'}, envelope['name'] + '.bundle')
+            path = envelope['name'] + '.bundle'
+            assert_numeric_slots({'schema_version': bundle.get('schema_version')}, {'schema_version'}, path)
+            for schema_ref, items in bundle.get('itemsBySchemaRef', {}).items():
+                for index, item in enumerate(items):
+                    assert_numeric_slots(item.get('extent', {}), {'start', 'end'},
+                                         f'{path}.itemsBySchemaRef[{schema_ref!r}][{index}].extent')
 
 
 def audit_action_numbers(loaded):
@@ -206,6 +212,27 @@ def test_numeric_guard_rejects_boolean_substitutions():
             audit_action_numbers({'rows': [{'actions': [action]}]})
     audit_action_numbers({'rows': [{'actions': [{'id': 'video', 'start': 1, 'end': 2.0}]}]})
 
+
+
+def test_typed_item_payload_accepts_arbitrary_data(tmp_path):
+    from tests.editing_conformance.app_open.fixture_recipe import build
+    checkout = build(tmp_path)
+    item = {'id': 'caption-1', 'shape': 'interval', 'domain': 'source_seconds',
+            'extent': {'start': 0, 'end': 1}, 'schemaRef': 'captions/v1',
+            'payload': {'start': 'opening words', 'end': 'closing words', 'clips': [{'from': 'left'}]},
+            'sourceArtifactRef': {'assetId': 'audio'},
+            'provenance': {'adapterId': 'review', 'adapterVersion': '1'}}
+    checkout.bundle['parent']['config']['bundle']['itemsBySchemaRef'] = {'captions/v1': [item]}
+    checkout.save(quiet=True)  # The save hook opens parent and children in the App.
+    saved = read_saved_draft(checkout.path)
+    assert json_equal(saved['parent']['config']['bundle']['itemsBySchemaRef']['captions/v1'][0], item)
+    for field in ('start', 'end'):
+        saved['parent']['config']['bundle']['itemsBySchemaRef']['captions/v1'][0]['extent'][field] = True
+        bad = tmp_path / f'bad-extent-{field}.json'
+        bad.write_text(json.dumps(saved))
+        with pytest.raises(AssertionError, match='expected number'):
+            open_bundle(draft=bad)
+        saved['parent']['config']['bundle']['itemsBySchemaRef']['captions/v1'][0]['extent'][field] = item['extent'][field]
 
 def test_assertion_helpers_use_strict_json_equality():
     # Helper assertions comparing draft subscripts must use json_equal. Filters
