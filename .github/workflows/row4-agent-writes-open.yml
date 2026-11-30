@@ -194,7 +194,13 @@ jobs:
 
           report_dir = Path(os.environ["REPORT_DIR"])
           coverage = json.loads((report_dir / "coverage.json").read_text(encoding="utf-8"))
-          expected_ids = {operation["test_id"] for operation in coverage["operations"]}
+          expected_ids = {operation[key] for operation in coverage["operations"]
+                          for key in ("test_id", "no_op_test_id") if key in operation}
+          for operation in coverage["operations"]:
+              if operation["state"] == "not exercised offline":
+                  continue
+              if "test_id" not in operation or (operation["state"] == "opens-in-App" and "no_op_test_id" not in operation):
+                  raise SystemExit(f"Cannot generate by-id.json: missing test ID for {operation['operation']}")
           if not expected_ids:
               raise SystemExit("Cannot generate by-id.json: coverage inventory has no operation test IDs")
           outcomes = Outcomes()

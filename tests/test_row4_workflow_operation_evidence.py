@@ -37,7 +37,7 @@ def test_row4_workflow_operation_evidence(tmp_path, operation_source, diagnostic
     report_dir = tmp_path / "report"
     report_dir.mkdir()
     (report_dir / "coverage.json").write_text(
-        json.dumps({"operations": [{"test_id": EXPECTED_ID}]}), encoding="utf-8"
+        json.dumps({"operations": [{"operation": "fixture", "state": "red (#2284)", "test_id": EXPECTED_ID}]}), encoding="utf-8"
     )
     test_file = tmp_path / TEST_PATH
     test_file.parent.mkdir(parents=True)
