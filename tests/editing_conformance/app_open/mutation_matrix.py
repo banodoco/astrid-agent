@@ -59,7 +59,6 @@ WRITER_MUTATIONS = (
 )
 PROVIDER_UNREPRESENTABLE = {
     'drop-shot-and-placement': 'individual provider seeds omit shot and placement topology',
-    'empty-copy': 'a provider seed carries one timeline without source/copy ownership',
     'remove-all-placements': 'individual provider seeds omit placement topology',
     'missing-transcript': 'provider seeds omit source_mapping and pinned documents',
 }
@@ -351,6 +350,21 @@ def run_operation(operation, workspace, runner=subprocess.run):
         if mutation == 'no-op':
             provider, reason = original_provider(
                 original, baseline_seeds, observed['command'], observed['copy_source'])
+        elif mutation == 'empty-copy':
+            target = COPY_TARGETS.get(operation)
+            if target is None:
+                cells.append(Cell(operation, 'provider', mutation, 'n/a',
+                                  'operation does not create a copied child'))
+                continue
+            name = f'child-{target}.json'
+            if name not in baseline_seeds:
+                cells.append(Cell(operation, 'provider', mutation, 'error',
+                                  f'copied child provider seed was not captured: {name}'))
+                continue
+            seed = deepcopy(baseline_seeds[name])
+            seed['config']['clips'].clear()
+            provider = (name, seed)
+            reason = ''
         else:
             changed = deepcopy(baseline_seeds)
             name, reason = mutate_media(operation, mutation, list(provider_holders(changed)))
