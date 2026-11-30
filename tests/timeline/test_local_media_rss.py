@@ -11,7 +11,17 @@ import pytest
 
 SIZE = 300 * 1024 * 1024
 CHUNK = 1024 * 1024
-CHILD = r"""
+RSS_SAMPLE = r"""
+def sample_rss(label):
+    import resource
+    with open("/proc/self/status", encoding="ascii") as status:
+        fields = dict(line.split(":", 1) for line in status
+                      if line.startswith(("VmRSS:", "VmHWM:")))
+    print(f"LM2_RSS {label}: ru_maxrss={resource.getrusage(resource.RUSAGE_SELF).ru_maxrss} KiB "
+          f"VmRSS={fields['VmRSS'].strip()} VmHWM={fields['VmHWM'].strip()}", flush=True)
+"""
+CHILD = RSS_SAMPLE + r"""
+sample_rss("importer startup before Agent imports")
 import hashlib
 import resource
 import sys
@@ -58,10 +68,28 @@ class Transport:
 
 session = SimpleNamespace(project_id="p", client=SimpleNamespace(
     _remote=SimpleNamespace(_transport=Transport())))
+sample_rss("importer before transfer")
 pin, verified = _selection(session, {}, path)
+sample_rss("importer after transfer")
 assert pin["object_id"] == expected and verified["size"] == size
 assert seen == [size]
 print("LM2_PEAK_RSS_KIB=" + str(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss))
+"""
+
+# Linux getrusage(RUSAGE_SELF) can retain the parent's pre-exec high-water
+# accounting in a directly spawned interpreter, even though its new address
+# space's VmHWM is small. A stdlib-only intermediary has a fresh small address
+# space and starts a distinct measured importer. It never imports Agent or
+# reads media. Do not subtract any baseline or measure the intermediary.
+LAUNCHER = RSS_SAMPLE + r"""
+sample_rss("launcher startup")
+import subprocess
+import sys
+
+process = subprocess.run(
+    [sys.executable, "-I", "-c", *sys.argv[1:]], timeout=300, check=False,
+)
+raise SystemExit(process.returncode)
 """
 
 
@@ -84,10 +112,18 @@ def test_300_mib_local_media_absolute_peak_rss(tmp_path):
     with path.open("rb") as stream:
         digest = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
     root = Path(__file__).resolve().parents[2]
+    with Path("/proc/self/status").open(encoding="ascii") as status:
+        fields = dict(line.split(":", 1) for line in status
+                      if line.startswith(("VmRSS:", "VmHWM:")))
+    print(f"LM2_RSS parent before launch: VmRSS={fields['VmRSS'].strip()} "
+          f"VmHWM={fields['VmHWM'].strip()}")
     process = subprocess.run(
-        [sys.executable, "-I", "-c", CHILD, str(root), str(path), digest, str(SIZE)],
-        cwd=root, capture_output=True, text=True, timeout=300, check=False,
+        [sys.executable, "-I", "-S", "-c", LAUNCHER, CHILD, str(root), str(path), digest, str(SIZE)],
+        cwd=root, capture_output=True, text=True, timeout=310, check=False,
     )
+    # The inner launch retains the original 300 s timeout, killing/reaping
+    # the importer before the outer timeout can normally terminate the relay.
+    print(process.stdout, end="")
     assert process.returncode == 0, process.stdout + process.stderr
     evidence = [line for line in process.stdout.splitlines() if line.startswith("LM2_PEAK_RSS_KIB=")]
     assert len(evidence) == 1, process.stdout
