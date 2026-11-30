@@ -512,6 +512,7 @@ float32, float16 = "float32", "float16"
 
 class Cuda:
     index = None
+    def current_device(self): return 0 if self.index is None else self.index
     def is_available(self): return True
     def device_count(self): return 1
     def get_device_name(self, index): return "R1.1 CPU arithmetic fixture"
@@ -562,7 +563,8 @@ def r11_import_environment(tmp_path):
     root = tmp_path / "r11-comfy"
     root.mkdir()
     environment_root = root / "venv"
-    venv.EnvBuilder(with_pip=False, symlinks=os.name != "nt").create(environment_root)
+    venv.EnvBuilder(with_pip=False, symlinks=os.name != "nt",
+                    system_site_packages=True).create(environment_root)
     python = environment_root / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     environment = {key: value for key, value in os.environ.items()
                    if not key.startswith("PYTHON")}
@@ -648,3 +650,62 @@ def test_r11_selected_probe_keeps_explicit_startup_context(tmp_path):
     assert runner.call_args.args[0][:3] == [sys.executable, "-I", "-c"]
     assert runner.call_args.kwargs["env"] == environment
     assert runner.call_args.kwargs["cwd"] == tmp_path
+
+
+@pytest.mark.parametrize("prestartup", [False, True])
+def test_r112_loaded_torch_runs_in_current_process_without_reimport(
+    r11_import_environment, monkeypatch, prestartup,
+):
+    import importlib.util
+
+    environment = r11_import_environment
+    source = environment.ordinary_torch if prestartup else environment.isolated_torch
+    spec = importlib.util.spec_from_file_location("torch", source)
+    torch = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(torch)
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.chdir(environment.root)
+    for name in ("PATH", "VIRTUAL_ENV", "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER"):
+        monkeypatch.setenv(name, environment.environment[name])
+    before = (list(sys.argv), os.getcwd(), dict(os.environ), sys.stdout, torch.cuda.current_device())
+    result = gpu.probe_compute(
+        sys.executable, device="cuda:0", required_operations=["matmul_fp32"],
+        environ=os.environ, cwd=environment.root, torch_module=torch,
+        run=lambda *a, **kw: pytest.fail("the retained module must not launch another Python"),
+    )
+    assert result["execution_kind"] == "selected_process" and result["execution_pid"] == os.getpid()
+    assert result["torch"] == environment.isolated["torch"]
+    assert result["requested_interpreter"] == sys.executable and result["device"] == "cuda:0"
+    assert result["required_operations"] == ["matmul_fp32"]
+    assert (list(sys.argv), os.getcwd(), dict(os.environ), sys.stdout, torch.cuda.current_device()) == before
+    assert sys.modules["torch"] is torch and torch.__file__ == str(source)
+    if prestartup:
+        assert result["ok"] is False and result["cause"] == "wheel_arch_mismatch"
+        assert result["operations"] == {"matmul_fp32": False} and result["numeric_outputs"] == {}
+        assert "no usable kernels" in result["message"]
+    else:
+        assert result["ok"] is True and result["cause"] is None
+        assert result["operations"] == {"matmul_fp32": True}
+        assert result["numeric_outputs"] == {"matmul_fp32": [[2., 7.], [6., 15.]]}
+
+
+@pytest.mark.parametrize("mismatch", ["module", "interpreter", "cwd"])
+def test_r112_live_probe_refuses_wrong_binding_without_child_fallback(tmp_path, monkeypatch, mismatch):
+    from types import ModuleType
+
+    torch = ModuleType("torch")
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    kwargs = {"python": sys.executable, "cwd": os.getcwd(), "torch_module": torch}
+    if mismatch == "module":
+        kwargs["torch_module"] = ModuleType("other_torch")
+    elif mismatch == "interpreter":
+        kwargs["python"] = str(tmp_path / "different-python")
+    else:
+        kwargs["cwd"] = tmp_path
+    result = gpu.probe_compute(
+        **kwargs, device="cuda:0", required_operations=["matmul_fp32"],
+        run=lambda *a, **kw: pytest.fail("a refused live binding must never fall back to a child"),
+    )
+    assert result["ok"] is False
+    assert "execution_kind" not in result and "execution_pid" not in result
+    assert result["operations"] == {} and result["numeric_outputs"] == {}

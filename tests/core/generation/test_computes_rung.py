@@ -1,8 +1,11 @@
 """94-F: all seven rungs through the real public SDK, CLI and E classifier."""
 import copy
 import json
+import os
 import subprocess
+import sys
 from dataclasses import replace
+from types import ModuleType
 
 import pytest
 
@@ -16,6 +19,15 @@ from tests.core.generation.test_gpu_compute_probe import r11_import_environment
 
 
 OPS = ["matmul_fp32", "matmul_fp16"]
+
+
+def r112_live_torch_references(monkeypatch, torch):
+    """CPU fixture for the already-loaded references of a selected process."""
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    for name in ("comfy.model_management", "comfy.utils"):
+        module = ModuleType(name)
+        module.torch = torch
+        monkeypatch.setitem(sys.modules, name, module)
 
 
 def _compute(facade=None, **kwargs):
@@ -41,7 +53,9 @@ def selected(monkeypatch, tmp_path, scenario):
         layout="git", endpoint=URL, root=str(root), python=str(python),
         facts={"launch_app": str(app), "launch_argv": list(argv)}))
     process = target_launch.ProcessObservation(
-        123, "boot:1", argv, str(root.resolve()), str(python.resolve()))
+        os.getpid(), "boot:1", argv, str(root.resolve()), str(python.resolve()))
+    torch = ModuleType("torch")
+    r112_live_torch_references(monkeypatch, torch)
     state = {"listener": process, "changes": {}, "runs": [], "device": 1,
              "change_after_probe": False, "after_probe": lambda: None,
              "environment": b"CUDA_VISIBLE_DEVICES=2,3\0CUDA_DEVICE_ORDER=PCI_BUS_ID\0"}
@@ -52,11 +66,11 @@ def selected(monkeypatch, tmp_path, scenario):
             return (state["listener"],)
 
         def process(self, pid, *, deadline):
-            assert pid == 123
+            assert pid == state["listener"].pid
             return state["listener"]
 
         def _read(self, path, limit):
-            assert str(path) == "/proc/123/environ"
+            assert str(path) == f"/proc/{state['listener'].pid}/environ"
             return state["environment"]
 
     monkeypatch.setattr(target_launch, "ProcLaunchObserver", Observer)
@@ -64,11 +78,10 @@ def selected(monkeypatch, tmp_path, scenario):
                         {"system": {"comfyui_version": "0.3"},
                          "devices": [{"type": "cuda", "index": state["device"]}]}
                         if path == "/system_stats" else {"ExampleNode": {}})
-    real_probe = gpu.probe_compute
-
-    def probe(executable, *, device, backend, required_operations, environ, cwd):
+    def probe(executable, *, device, backend, required_operations, environ, cwd, torch_module):
         assert executable == str(python) and device == "cuda:1" and backend == "cuda"
         assert cwd == str(root)
+        assert torch_module is torch
         assert list(required_operations) == OPS
         assert environ["CUDA_VISIBLE_DEVICES"] == "2,3"
         assert environ["CUDA_DEVICE_ORDER"] == "PCI_BUS_ID"
@@ -84,8 +97,15 @@ def selected(monkeypatch, tmp_path, scenario):
             state["after_probe"]()
             return subprocess.CompletedProcess([], 0, json.dumps(raw), "")
 
-        return real_probe(executable, device=device, backend=backend,
-                          required_operations=required_operations, environ=environ, cwd=cwd, run=run)
+        # The native/module boundary and numeric execution are controlled here,
+        # as in the original fixture. Keep the real E receipt classifier. The
+        # real live-process numerical path has a separate CPU/procfs control.
+        completed = run([executable], env=environ, cwd=cwd)
+        evidence = gpu.classify_compute(
+            json.loads(completed.stdout), python=executable, device=device, backend=backend,
+            required_operations=required_operations, environ=environ)
+        evidence.update(execution_kind="selected_process", execution_pid=process.pid)
+        return evidence
 
     monkeypatch.setattr(gpu, "probe_compute", probe)
     return state
@@ -371,21 +391,29 @@ def test_r11_isolation_with_redundant_and_io_flags_retains_numeric_checks(select
 
 @pytest.fixture
 def r11_selected_import_environment(monkeypatch, scenario, r11_import_environment):
-    """Real import/compute children; native and HTTP observations stay CPU fixtures."""
+    """Real imported Torch arithmetic; native and HTTP observations stay CPU fixtures."""
+    import importlib.util
     from types import SimpleNamespace
 
     environment = r11_import_environment
     scenario[0]["installations"] = []
     monkeypatch.setattr(preflight, "_platform", lambda: "linux")
+    monkeypatch.chdir(environment.root)
+    for name in ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "VIRTUAL_ENV"):
+        monkeypatch.setenv(name, environment.environment[name])
+    spec = importlib.util.spec_from_file_location("torch", environment.isolated_torch)
+    torch = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(torch)
+    r112_live_torch_references(monkeypatch, torch)
     state = {"process": None, "calls": []}
 
     def select(*flags):
-        argv = (str(environment.python), *flags, str(environment.app), "--port", "8000")
+        argv = (sys.executable, *flags, str(environment.app), "--port", "8000")
         targets.save_target(targets.TargetRecord(
-            layout="git", endpoint=URL, root=str(environment.root), python=str(environment.python),
+            layout="git", endpoint=URL, root=str(environment.root), python=sys.executable,
             facts={"launch_app": str(environment.app), "launch_argv": list(argv)}))
         state["process"] = target_launch.ProcessObservation(
-            123, "r11:1", argv, str(environment.root.resolve()), str(environment.python.resolve()))
+            os.getpid(), "r11:1", argv, str(environment.root.resolve()), os.path.realpath(sys.executable))
         settings.set_placement(URL)
 
     class Observer:
@@ -394,11 +422,11 @@ def r11_selected_import_environment(monkeypatch, scenario, r11_import_environmen
             return (state["process"],)
 
         def process(self, pid, *, deadline):
-            assert pid == 123
+            assert pid == state["process"].pid
             return state["process"]
 
         def _read(self, path, limit):
-            assert str(path) == "/proc/123/environ"
+            assert str(path) == f"/proc/{state['process'].pid}/environ"
             return b"".join(f"{key}={value}\0".encode() for key, value in environment.environment.items())
 
     monkeypatch.setattr(target_launch, "ProcLaunchObserver", Observer)
@@ -454,3 +482,266 @@ def test_r11_real_isolated_import_is_a_valid_positive_control(r11_selected_impor
     assert selected.state["calls"][0][1]["cwd"] == str(selected.environment.root)
     assert selected.state["calls"][0][1]["environ"] == selected.environment.environment
     assert targets.read_target() == record and settings.placement_default() == placement
+
+
+# The compatible prefix and target/placement are controlled preconditions here.
+# Native process/socket identity, HTTP, imports, arithmetic, the compute rung and
+# transfer gate execute through the installed product in a real live process.
+# The application and Torch packages remain CPU stand-ins, not real ComfyUI/CUDA.
+_R112_LIVE_APPLICATION = '''
+import json, os, runpy, sys, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from unittest.mock import patch
+
+root = Path.cwd()
+prestartup = root / "custom_nodes" / "fixture" / "prestartup_script.py"
+if prestartup.exists():
+    runpy.run_path(str(prestartup))
+import torch
+for name in ("comfy.model_management", "comfy.utils"):
+    module = ModuleType(name)
+    module.torch = torch
+    sys.modules[name] = module
+
+from astrid.core.generation import asset_gaps, gpu_environment, preflight, settings, targets
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def do_GET(self):
+        payload = ({"system": {"comfyui_version": "r112-fixture"},
+                    "devices": [{"type": "cuda", "index": 0}]}
+                   if self.path == "/system_stats" else {"ExampleNode": {}})
+        body = json.dumps(payload).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+port = int(sys.argv[sys.argv.index("--port") + 1])
+endpoint = f"http://127.0.0.1:{port}"
+server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+thread = threading.Thread(target=server.serve_forever, daemon=True)
+thread.start()
+try:
+    record = targets.TargetRecord(
+        layout="git", endpoint=endpoint, root=str(root), python=sys.executable,
+        facts={"launch_app": str(root / "main.py"),
+               "launch_argv": [sys.executable, "-I", str(root / "main.py"), "--port", str(port)]})
+    selection = targets.TargetSelection(record, "global", True)
+    prefix = preflight.new_ladder("compatible")
+    for name in ("installed", "reachable", "identified", "compatible"):
+        prefix = preflight.with_rung(prefix, name, "observed", observation={"endpoint": endpoint})
+    request = {"device": "cuda:0", "backend": "cuda", "required_operations": ["matmul_fp32"]}
+    live = {"pid": os.getpid(), "origin": torch.__file__, "torch": torch.__version__,
+            "isolated": bool(sys.flags.isolated)}
+    try:
+        inputs = [torch.tensor(values, dtype=torch.float32).to(device="cuda:0", dtype=torch.float32)
+                  for values in ([[1., 2.], [3., 4.]], [[2., 1.], [0., 3.]])]
+        live["numeric"] = torch.matmul(*inputs).tolist()
+    except RuntimeError as exc:
+        live["error"] = str(exc)
+    before = (list(sys.argv), os.getcwd(), dict(os.environ), sys.stdout, torch.cuda.current_device())
+    ladder = preflight.observe_compute_rung(prefix, selection, **request)
+    action = preflight.compute_next_action(ladder, prior_action=None, placement=endpoint, **request)
+    placement = {"kind": "attached", "endpoint": endpoint}
+    plan = {"target": endpoint, "entry": "entry", "mode": "mode"}
+    client = SimpleNamespace(target=SimpleNamespace(url=endpoint, kind="attached"))
+    with patch.object(targets, "read_target", return_value=record), \
+         patch.object(settings, "placement_default", return_value=placement), \
+         patch.object(preflight, "inspect_existing_selection", return_value=(selection, prefix, None, None)):
+        try:
+            asset_gaps._compute_gate(client, plan, compute_request={"entry": "entry", "mode": "mode", **request})
+            gate = "allowed"
+        except asset_gaps.AttachedDownloadRefused as exc:
+            gate = exc.code
+    after = (list(sys.argv), os.getcwd(), dict(os.environ), sys.stdout, torch.cuda.current_device())
+    print("R112_READY " + json.dumps({"live": live, "ladder": ladder, "action": action,
+                                     "gate": gate, "context_unchanged": before == after,
+                                     "source_files": [preflight.__file__, gpu_environment.__file__,
+                                                      asset_gaps.__file__]}), flush=True)
+    sys.stdin.read(1)
+finally:
+    server.shutdown()
+    server.server_close()
+    thread.join(timeout=5)
+'''
+
+
+@pytest.fixture
+def r112_live_import_process(r11_import_environment):
+    """Own a real isolated listener, including its supported prestartup step."""
+    import selectors
+    import socket
+    import time
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from astrid.core.generation import asset_gaps
+
+    if not sys.platform.startswith("linux"):
+        pytest.skip("the selected native observer is Linux procfs")
+    environment = r11_import_environment
+    children = []
+
+    def launch(*, prestartup):
+        script = environment.root / "custom_nodes" / "fixture" / "prestartup_script.py"
+        if prestartup:
+            script.parent.mkdir(parents=True)
+            script.write_text("import os, sys\nsys.path.insert(0, os.getcwd())\n", encoding="utf-8")
+        environment.app.write_text(_R112_LIVE_APPLICATION, encoding="utf-8")
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            port = reservation.getsockname()[1]
+        endpoint = f"http://127.0.0.1:{port}"
+        argv = [str(environment.python), "-I", str(environment.app), "--port", str(port)]
+        child = subprocess.Popen(argv, cwd=environment.root, env=environment.environment,
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        children.append(child)
+        output = b""
+        deadline = time.monotonic() + 30
+        with selectors.DefaultSelector() as waiter:
+            waiter.register(child.stdout, selectors.EVENT_READ)
+            while b"R112_READY " not in output or not output.endswith(b"\n"):
+                if time.monotonic() >= deadline:
+                    pytest.fail(f"live fixture did not become ready: {output.decode(errors='replace')}")
+                if waiter.select(timeout=0.5):
+                    chunk = os.read(child.stdout.fileno(), 4096)
+                    if not chunk:
+                        pytest.fail(f"live fixture exited: {output.decode(errors='replace')}")
+                    output += chunk
+                    assert len(output) <= 65536
+        ready = json.loads(next(line.removeprefix(b"R112_READY ") for line in output.splitlines()
+                                if line.startswith(b"R112_READY ")))
+        assert [Path(path).resolve() for path in ready["source_files"]] == [
+            Path(module.__file__).resolve() for module in (preflight, gpu, asset_gaps)]
+        record = targets.TargetRecord(
+            layout="git", endpoint=endpoint, root=str(environment.root), python=str(environment.python),
+            facts={"launch_app": str(environment.app), "launch_argv": argv})
+        prefix = preflight.new_ladder("compatible")
+        for name in ("installed", "reachable", "identified", "compatible"):
+            prefix = preflight.with_rung(prefix, name, "observed", observation={"endpoint": endpoint})
+        return SimpleNamespace(environment=environment, process=child, ready=ready, record=record,
+                               endpoint=endpoint, selection=targets.TargetSelection(record, "global", True),
+                               prefix=prefix)
+
+    try:
+        yield launch
+    finally:
+        for child in children:
+            try:
+                child.communicate(input=b"\n", timeout=5)
+            except subprocess.TimeoutExpired:
+                child.terminate()
+                try:
+                    child.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.communicate(timeout=5)
+
+
+def test_r112_live_prestartup_mismatch_cannot_borrow_isolated_success(r112_live_import_process, monkeypatch):
+    import time
+
+    selected = r112_live_import_process(prestartup=True)
+    live = selected.ready["live"]
+    environment = selected.environment
+    assert live["isolated"] is True and live["pid"] == selected.process.pid
+    assert live["origin"] == str(environment.ordinary_torch)
+    assert live["torch"] == environment.isolated["torch"]
+    assert "no kernel image" in live["error"] and "numeric" not in live
+    native = target_launch.ProcLaunchObserver().listeners(selected.endpoint, deadline=time.monotonic() + 5)
+    assert len(native) == 1 and native[0].pid == selected.process.pid
+    assert native[0].argv == tuple(selected.record.facts["launch_argv"])
+    assert native[0].root == str(environment.root.resolve())
+    assert native[0].executable == str(environment.python.resolve())
+    diagnostic = gpu.probe_compute(str(environment.python), device="cuda:0",
+                                   required_operations=["matmul_fp32"],
+                                   environ=environment.environment, cwd=environment.root)
+    assert diagnostic["ok"] is True and diagnostic["execution_kind"] == "isolated_child"
+    assert diagnostic["torch"] == live["torch"]
+    assert diagnostic["numeric_outputs"] == {"matmul_fp32": [[2., 7.], [6., 15.]]}
+    monkeypatch.setattr(gpu, "probe_compute", lambda *a, **kw: pytest.fail("external imports are unestablished"))
+    request = {"device": "cuda:0", "backend": "cuda", "required_operations": ["matmul_fp32"]}
+    ladder = preflight.observe_compute_rung(selected.prefix, selected.selection, **request)
+    rung = ladder["rungs"][4]
+    assert rung["state"] == "unchecked" and rung["observation"] is None
+    assert rung["reason"] == "interpreter_binding_unverified"
+    action = preflight.compute_next_action(ladder, prior_action=None, placement=selected.endpoint, **request)
+    assert action["who"] == "person" and action["argv"] is None and action["alternative"] is None
+    assert "application/prestartup" in action["step"] and "manually" in action["step"]
+    assert all(row["state"] == "unchecked" for row in ladder["rungs"][5:])
+    # Inside that actual selected process, the same loaded Torch fails; no
+    # independent interpreter can replace its result with a successful one.
+    self_rung = selected.ready["ladder"]["rungs"][4]
+    assert self_rung["state"] == "failed" and self_rung["reason"] == "wheel_arch_mismatch"
+    assert self_rung["observation"]["execution_pid"] == selected.process.pid
+    assert self_rung["observation"]["operations"] == {"matmul_fp32": False}
+    assert self_rung["observation"]["numeric_outputs"] == {}
+    assert selected.ready["gate"] == "compute_failed" and selected.ready["context_unchanged"]
+
+
+def test_r112_actual_selected_process_is_a_justified_positive_control(r112_live_import_process, monkeypatch):
+    selected = r112_live_import_process(prestartup=False)
+    live = selected.ready["live"]
+    assert live["pid"] == selected.process.pid and live["isolated"] is True
+    assert live["origin"] == str(selected.environment.isolated_torch)
+    assert live["numeric"] == [[2., 7.], [6., 15.]] and "error" not in live
+    rung = selected.ready["ladder"]["rungs"][4]
+    assert rung["state"] == "observed" and rung["observation"]["ok"] is True
+    evidence = rung["observation"]
+    assert evidence["execution_kind"] == "selected_process" and evidence["execution_pid"] == live["pid"]
+    assert evidence["requested_interpreter"] == str(selected.environment.python)
+    assert evidence["device"] == "cuda:0" and evidence["required_operations"] == ["matmul_fp32"]
+    assert evidence["operations"] == {"matmul_fp32": True}
+    assert evidence["numeric_outputs"] == {"matmul_fp32": live["numeric"]}
+    assert selected.ready["action"] is None and selected.ready["gate"] == "allowed"
+    assert selected.ready["context_unchanged"] is True
+    assert all(row["state"] == "unchecked" for row in selected.ready["ladder"]["rungs"][5:])
+    # Even the known-good fixture is not attestable from a separate Agent.
+    monkeypatch.setattr(gpu, "probe_compute", lambda *a, **kw: pytest.fail("no external live witness"))
+    external = preflight.observe_compute_rung(selected.prefix, selected.selection, device="cuda:0",
+                                              backend="cuda", required_operations=["matmul_fp32"])
+    assert external["rungs"][4]["state"] == "unchecked"
+    assert external["rungs"][4]["reason"] == "interpreter_binding_unverified"
+
+
+@pytest.mark.parametrize("missing", ["torch", "comfy.utils", "comfy.model_management", "different_reference"])
+def test_r112_unestablished_live_torch_references_fail_closed(selected, monkeypatch, missing):
+    if missing == "different_reference":
+        monkeypatch.setattr(sys.modules["comfy.utils"], "torch", ModuleType("other_torch"))
+    else:
+        monkeypatch.delitem(sys.modules, missing)
+    payload = _compute()
+    rung = payload["ladder"]["rungs"][4]
+    assert rung["state"] == "unchecked" and rung["reason"] == "interpreter_binding_unverified"
+    assert rung["observation"] is None and selected["runs"] == []
+    assert "already-loaded ComfyUI Torch references" in payload["next_action"]["step"]
+
+
+def test_r112_live_torch_replacement_invalidates_numeric_receipt(selected, monkeypatch):
+    selected["after_probe"] = lambda: r112_live_torch_references(monkeypatch, ModuleType("torch"))
+    payload = _compute()
+    rung = payload["ladder"]["rungs"][4]
+    assert rung["state"] == "unchecked" and rung["reason"] == "compute_binding_changed"
+    assert rung["observation"] is None and len(selected["runs"]) == 1
+
+
+@pytest.mark.parametrize("receipt", [
+    {"execution_kind": "isolated_child"}, {"execution_pid": -1},
+])
+def test_r112_independent_or_wrong_process_receipt_cannot_promote(selected, monkeypatch, receipt):
+    real_probe = gpu.probe_compute
+
+    def probe(*args, **kwargs):
+        return {**real_probe(*args, **kwargs), **receipt}
+
+    monkeypatch.setattr(gpu, "probe_compute", probe)
+    payload = _compute()
+    rung = payload["ladder"]["rungs"][4]
+    assert rung["state"] == "unchecked" and rung["reason"] == "interpreter_binding_unverified"
+    assert rung["observation"] is None and len(selected["runs"]) == 1
+    assert "did not come from the selected running process" in payload["next_action"]["step"]
