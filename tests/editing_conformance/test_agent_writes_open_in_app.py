@@ -310,6 +310,13 @@ def assert_app_actions_on_tracks(loaded, expected_tracks, expected_clips):
             f'got {actual_clip_ids!r}')
 
 
+
+def assert_action_interval(loaded, clip_id, start, duration):
+    import math
+    action = next(a for row in loaded['rows'] for a in row['actions'] if a['id'] == clip_id)
+    assert math.isclose(action['start'], start, rel_tol=1e-6, abs_tol=1e-12), f'{clip_id}: action start'
+    assert math.isclose(action['end'] - action['start'], duration, rel_tol=1e-6, abs_tol=1e-12), f'{clip_id}: action duration'
+
 def test_saved_refresh_parser_mutations(monkeypatch, tmp_path):
     source = words.default_source_order()[0]
     raw = _bundle({'s1': (MEDIA_A, [_clip('c1', to=4.0)])})
@@ -1211,7 +1218,7 @@ def test_native_restructure_saved_app_loader(tmp_path):
                          for i, start in enumerate(boundaries)]
     def source_duration(clip):
         audit_config_numbers({'clips': [clip]}, 'duration')
-        return clip['hold'] if 'hold' in clip else clip['to'] - clip.get('from', 0)
+        return (clip['hold'] if 'hold' in clip else clip['to'] - clip.get('from', 0)) / clip.get('speed', 1)
     source_clips = {clip['id']: clip for clip in source_internal['clips']}
     expected_sources = []
     expected_assets = []
@@ -1279,6 +1286,7 @@ def test_native_restructure_saved_app_loader(tmp_path):
         with pytest.raises(AssertionError, match='expected number'):
             open_bundle(corrupt_path, checkout.path)
 
+    speed_control_checked = False
     for shot_id in [*chapter_ids, 'film']:
         child = saved['shots'][shot_id]['internal_timeline']
         assert json_equal(child['clips'], plan.bundle['shots'][shot_id]['internal_timeline']['clips'])
@@ -1295,6 +1303,21 @@ def test_native_restructure_saved_app_loader(tmp_path):
             [{k: v for k, v in c.items() if k != '_timeline'} for c in child['clips']])
         assert json_equal(loaded_child['registry'], child['registry'])
         assert_app_actions_on_tracks(loaded_child, child['tracks'], child['clips'])
+        if shot_id in chapter_ids:
+            membership = expected_sources[chapter_ids.index(shot_id)]
+            for clip in child['clips']:
+                source_id = clip.get('app', {}).get('astrid', {}).get('timeline_restructure_piece', {}).get('id', clip['id'])
+                assert_action_interval(loaded_child, clip['id'], *membership[source_id])
+            vo2 = next((c for c in child['clips'] if c['id'] == 'vo2'), None)
+            if vo2:
+                speed_control_checked = True
+                corrupt = copy.deepcopy(child)
+                next(c for c in corrupt['clips'] if c['id'] == 'vo2')['speed'] = 2
+                wrong = load_provider_seed(tmp_path / 'wrong-chapter-speed.json',
+                                           {'config': corrupt, 'registry': corrupt['registry'], 'bundle': corrupt.get('bundle')})
+                with pytest.raises(AssertionError, match='action duration'):
+                    assert_action_interval(wrong, 'vo2', *membership['vo2'])
+    assert speed_control_checked
 
 
 @pytest.mark.parametrize('fixture', ['recipe_m1_move.json', 'recipe_m2_scalar_track.json'])
@@ -2085,6 +2108,12 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         assert_media_selection(loaded, pin, 'extra-video')
         added = next(c for c in loaded['config']['clips'] if c['id'] == 'extra-video')
         assert json_equal((added['track'], added['at'], added['from'], added['to'], added['hold']), ('picture', 3, 0, 1, 1))
+        assert_action_interval(loaded, 'extra-video', media_row['at'], media_row['hold'] / media_row.get('speed', 1))
+        corrupt = copy.deepcopy(seed)
+        next(c for c in corrupt['config']['clips'] if c['id'] == 'extra-video')['speed'] = 2
+        wrong = load_provider_seed(tmp_path / 'wrong-add-media-speed.json', corrupt)
+        with pytest.raises(AssertionError, match='action duration'):
+            assert_action_interval(wrong, 'extra-video', media_row['at'], media_row['hold'] / media_row.get('speed', 1))
         assert_corrupt_media_selection_rejected(tmp_path, seed, pin, 'extra-video')
     fields = ('id', 'track', 'asset', 'at', 'from', 'to', 'hold', 'volume', 'opacity', 'params')
     assert json_equal([{k: c[k] for k in fields if k in c} for c in loaded['config']['clips']], [
