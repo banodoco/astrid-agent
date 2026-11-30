@@ -232,6 +232,149 @@ def describe_capabilities(snapshot: Any = None) -> dict[str, Any]:
     return rows
 
 
+def describe_intent_index(snapshot: Any) -> list[dict[str, Any]]:
+    """Index authored skill sections without rewriting the capability table.
+
+    Native labels point into the existing editorial guide. Provider labels and
+    links are their admitted manifest metadata. Equal intent lines form a group;
+    no semantic guess, generated skill prose, or provider execution is involved.
+    """
+    native = {
+        'place': ('Keep part of the shot', 'Keep existing picture or sound.',
+                  'Exact placements constrain what can be generated.', ['h3:continuation']),
+        'edit': ('Change part of the shot', 'Open time or a region for generation.',
+                 'Generated content still needs creative inspection.', ['h3:temporal-edit', 'h3:regional-mask']),
+        'reference': ('Steer appearance, motion or sound', 'Influence a newly generated shot.',
+                      'References do not promise exact copies.', ['h3:references']),
+        'guide': ('Steer appearance, motion or sound', 'Select references for an edit.',
+                  'Soft timed guides are not available.', ['h3:mouth-mask-speaker']),
+        'prompt': ('Describe the shot', 'Describe the desired shot and spoken words.',
+                   'Prompted details are not exact delivery claims.', ['h3:source-free']),
+        'LoRA': ('Change appearance with an adapter', 'Use the supported Character Swap adapter.',
+                 'The adapter has model and arrangement limits.', ['h3:character-swap']),
+        'settings': ('Choose generation settings', 'Choose seed, steps and turbo settings.',
+                     'Changing settings can change cost and results.', ['h3:source-free']),
+        'control': ('Steer with a control', 'Inspect current availability before authoring a control.',
+                    'Control contributions are unavailable in the native table.', []),
+    }
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for provider in snapshot.as_dict()['providers']:
+        fields = provider['fields']
+        if provider['provenance']['pack'] == 'h3_av':
+            for kind, row in fields['capabilities'].items():
+                if kind not in native:
+                    continue
+                line, choose_when, gives_up, templates = native[kind]
+                item = {'id': provider['id'], 'kind': kind, 'status': row['status'],
+                        'choose_when': choose_when, 'gives_up': gives_up,
+                        'skill_section': 'docs/SKILL.md#time-regions-and-kinds',
+                        'templates': templates, 'provenance': provider['provenance']}
+                groups.setdefault(line, []).append(item)
+        else:
+            intent = fields['intent']
+            item = {'id': provider['id'], 'choose_when': intent['choose_when'],
+                    'gives_up': intent['gives_up'], 'skill_section': fields['skill_section'],
+                    'templates': fields['templates'], 'provenance': provider['provenance'],
+                    'capabilities': [{'kind': kind, 'status': row['status']}
+                                     for kind, row in sorted(fields.get('capabilities', {}).items())],
+                    'actions': fields.get('actions', [])}
+            groups.setdefault(intent['line'], []).append(item)
+    return [{'intent': line, 'contributions': sorted(items, key=lambda item: item['id'])}
+            for line, items in sorted(groups.items())]
+
+
+def contribution_receipt_labels(snapshot: Any, receipt: Mapping[str, Any] | None = None, *,
+                                expected: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Project CC-14 evidence without changing admission or capability status.
+
+    ``expected`` must come from the caller's independent proof record, never be
+    derived from the supplied receipt. This function checks matching bytes and
+    scope; it does not authenticate an installation or discover proof files.
+    A receipt proves the kit's first CPU step, not a whole schedule or live GPU.
+    """
+    document = snapshot.as_dict()
+    labels = {'combination_status': 'untested',
+              'cost': {'declared_evaluations_per_step': list(document['cost']),
+                       'measured_additional_evaluations': None},
+              'testkit': None}
+    if receipt is None:
+        return labels
+    if not isinstance(expected, Mapping) or set(expected) != {
+            'receipt_digest', 'kit_sha256', 'engine', 'adapters'}:
+        raise ValueError('test-kit receipt requires an independent expected proof identity')
+
+    def digest(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'),
+                                         allow_nan=False).encode()).hexdigest()
+
+    def require_hash(value, name):
+        if not isinstance(value, str) or re.fullmatch(r'[0-9a-f]{64}', value) is None:
+            raise ValueError(f'test-kit {name} must be a full SHA256')
+
+    selected = sorted(document['selected'])
+    require_hash(expected['receipt_digest'], 'expected receipt identity')
+    require_hash(expected['kit_sha256'], 'expected kit identity')
+    adapters = expected['adapters']
+    if not isinstance(adapters, Mapping) or sorted(adapters) != selected:
+        raise ValueError('test-kit expected adapters must match the admitted selection')
+    for owner, adapter in adapters.items():
+        if not isinstance(adapter, Mapping) or set(adapter) != {'source_tree_sha256', 'adapter_sha256', 'symbol'}:
+            raise ValueError(f'test-kit adapter identity is incomplete: {owner}')
+        require_hash(adapter['source_tree_sha256'], 'adapter source tree')
+        require_hash(adapter['adapter_sha256'], 'adapter source')
+        if not isinstance(adapter['symbol'], str) or not adapter['symbol']:
+            raise ValueError(f'test-kit adapter symbol is missing: {owner}')
+
+    def check(probe, owners):
+        if not isinstance(probe, Mapping):
+            raise ValueError('test-kit receipt must be an object')
+        payload = {key: value for key, value in probe.items() if key != 'receipt_digest'}
+        if probe.get('receipt_digest') != digest(payload):
+            raise ValueError('test-kit receipt digest mismatch')
+        if type(probe.get('api')) is not int or probe['api'] != 1:
+            raise ValueError('test-kit receipt API is unsupported')
+        if probe.get('status') != 'verified compiles' or probe.get('findings') != []:
+            raise ValueError('test-kit receipt does not verify compilation')
+        if probe.get('snapshot_digest') != snapshot.digest or probe.get('selected') != owners:
+            raise ValueError('test-kit receipt differs from the admitted job or selection')
+        if (probe.get('kit_sha256') != expected['kit_sha256']
+                or probe.get('engine') != expected['engine']
+                or probe.get('adapters') != {owner: adapters[owner] for owner in owners}):
+            raise ValueError('test-kit kit, engine or adapter identity mismatch')
+        observed = probe.get('observed')
+        if not isinstance(observed, Mapping) or any(
+                type(observed.get(key)) is not int or observed[key] < 0
+                for key in ('model_calls', 'baseline_model_calls')):
+            raise ValueError('test-kit receipt has no measured model-call counts')
+        extra = observed['model_calls'] - observed['baseline_model_calls']
+        declared = sum(document['footprints'][owner]['cost'][0] for owner in owners)
+        if extra != declared:
+            raise ValueError('test-kit measured first-step cost differs from admission')
+        if observed.get('worker_routes_reachable') is not False:
+            raise ValueError('test-kit receipt does not show unreachable worker HTTP routes')
+        limits = probe.get('limits')
+        if not isinstance(limits, list) or not limits or any(not isinstance(item, str) or not item for item in limits):
+            raise ValueError('test-kit receipt must retain its proof limitations')
+        return extra
+
+    extra = check(receipt, selected)
+    if receipt['receipt_digest'] != expected['receipt_digest']:
+        raise ValueError('test-kit receipt differs from the independently recorded proof')
+    individuals = receipt.get('individual_measurements')
+    expected_groups = [[owner] for owner in selected] if len(selected) > 1 else []
+    if not isinstance(individuals, list) or len(individuals) != len(expected_groups):
+        raise ValueError('test-kit receipt lacks individual contribution measurements')
+    for probe, owners in zip(individuals, expected_groups, strict=True):
+        check(probe, owners)
+    labels['combination_status'] = 'verified'
+    labels['cost']['measured_additional_evaluations'] = {'step_index': 0, 'value': extra,
+                                                       'scope': 'tiny CPU test-kit step'}
+    labels['testkit'] = {'receipt_digest': receipt['receipt_digest'],
+                        'scope': 'verified compilation in the CPU test kit',
+                        'limits': list(receipt['limits'])}
+    return labels
+
+
 IMAGE_REFERENCE_CAPACITY = _BUILDER_SLOT_VALUES["image"]
 VIDEO_REFERENCE_CAPACITY = _BUILDER_SLOT_VALUES["video"]
 CHARACTER_SWAP_REPOSITORY = "akatz-ai/MiniMax-H3-Character-Swap-LoRA"
@@ -610,6 +753,30 @@ def native_runtime_requirements() -> dict[str, Any]:
     }
 
 
+def _branch_specs(branches: Any) -> tuple[Mapping[str, Any], ...]:
+    """Keep branch identity and encoder selection explicit before graph building."""
+    branches = branches or ({"encoder": "Omni"},)
+    if not isinstance(branches, (tuple, list)):
+        raise ValueError("generation branches must be an array")
+    seen = set()
+    for index, branch in enumerate(branches):
+        if not isinstance(branch, Mapping):
+            raise ValueError(f"branch {index} must be an object")
+        identifier = branch.get("id", f"branch-{index}")
+        if not isinstance(identifier, str) or not identifier.strip():
+            raise ValueError(f"branch {index} requires a nonempty id")
+        if identifier in seen:
+            raise ValueError(f"duplicate branch id: {identifier}")
+        seen.add(identifier)
+        if branch.get("encoder") not in ("Omni", "FirstFrame"):
+            raise ValueError(f"unsupported branch encoder: {branch.get('encoder')!r}")
+        # No previous compiler consumed these optional arrangement fields. Do
+        # not silently discard them while adding the multi-encoder path.
+        if branch.get("region") is not None or branch.get("transform") is not None:
+            raise ValueError(f"branch {identifier}: region and transform require a declared arrangement")
+    return tuple(branches)
+
+
 def build_generation_workflow(inputs: GenerationInputs):
     """Build ordinary H3 nodes and one muxed sink, ready for canonical emission.
 
@@ -620,20 +787,15 @@ def build_generation_workflow(inputs: GenerationInputs):
     H3 rounding tail is extended (last video frame, silent audio, black video masks);
     a genuinely short decoded source still fails the native node's fit checks.
 
-    Graph shape depends only on reference list length. Filenames remain managed
-    run bindings, not graph defaults; ordered slots bind Picture 1..N without
-    implicit keyframe constraints.
+    Graph shape follows the admitted branches and references. Filenames remain
+    managed run bindings, not graph defaults; ordered slots bind Picture 1..N
+    without implicit keyframe constraints.
     """
     references = [row["input_binding"]["binding"] for row in inputs.conditioning if row["modality"] == "image"]
     video_references = [dict(row["input_binding"]) for row in inputs.conditioning if row["modality"] == "video"]
     audio_references = [dict(row["input_binding"]) for row in inputs.conditioning if row["modality"] == "audio"]
-    branches = inputs.branches or ({"encoder": "Omni"},)
-    if len(branches) != 1:
-        raise ValueError("generation currently supports exactly one branch")
-    encoder = branches[0].get("encoder")
-    if encoder not in ("Omni", "FirstFrame"):
-        raise ValueError(f"unsupported branch encoder: {encoder!r}")
-    if encoder == "FirstFrame" and (len(references) != 1 or video_references or audio_references):
+    branches = _branch_specs(inputs.branches)
+    if any(branch["encoder"] == "FirstFrame" for branch in branches) and (len(references) != 1 or video_references or audio_references):
         raise ValueError("FirstFrame requires exactly one image and no video or audio references")
     prompt = inputs.prompt
     frames = inputs.canvas["frames"]
@@ -666,6 +828,7 @@ def build_generation_workflow(inputs: GenerationInputs):
         BasicGuider,
         BasicScheduler,
         CLIPLoader,
+        ConditioningCombine,
         CropMask,
         EmptyAudio,
         EmptyImage,
@@ -675,6 +838,7 @@ def build_generation_workflow(inputs: GenerationInputs):
         LoadAudio,
         LoadImage,
         LoraLoaderModelOnly,
+        PrimitiveString,
         RandomNoise,
         RepeatImageBatch,
         SamplerCustomAdvanced,
@@ -795,34 +959,45 @@ def build_generation_workflow(inputs: GenerationInputs):
                 if isinstance(selected, list):
                     audio_output = TrimAudioDuration(audio=audio_output, start_index=float(selected[0]) / 48000, duration=float(selected[1] - selected[0]) / 48000).out("AUDIO")
                 refs[f"ref_audios.ref_audio_{index}"] = audio_output
-            if encoder == "FirstFrame":
-                # The captured native workflow describes these ports; its schema
-                # is marked unresolved, so live node compatibility remains unverified.
-                target = node("MiniMaxH3ImageToVideo", _id="target", _outputs=("positive", "LATENT"),
-                              _native_ports={
-                                  "native_input_names": ["clip", "vae", "first_frame", "last_frame", "prompt", "width", "height", "length"],
-                                  "native_input_types": ["CLIP", "VAE", "IMAGE", "IMAGE", "STRING", "INT", "INT", "INT"],
-                                  "native_input_optional": [False, False, True, True, False, False, False, False],
-                                  "native_output_names": ["positive", "LATENT"],
-                                  "native_output_types": ["CONDITIONING", "LATENT"],
-                              },
-                              clip=clip.out("CLIP"), vae=video_vae.out("VAE"),
-                              first_frame=refs["ref_images.ref_image_0"], prompt=prompt,
-                              width=inputs.canvas["width"], height=inputs.canvas["height"], length=frames)
-                return {"target": target, "positive": target.out("positive"), "references": refs}
-            # Retain the pinned define_schema contract: the offline schema predates
-            # this node. Declare only the exact dynamic reference ports used here.
-            target_inputs = ["clip", "vae", "audio_vae", "prompt", "width", "height", "length", "ref_image_size", *refs]
-            target = node("MiniMaxH3ReferenceToVideo", _id="target", _outputs=("positive", "LATENT"),
-                          _native_ports={
-                              "native_input_names": target_inputs,
-                              "native_input_types": ["CLIP", "VAE", "VAE", "STRING", "INT", "INT", "INT", "COMBO", *["AUDIO" if name in video_audio_inputs or name.startswith("ref_audios.") else "IMAGE" for name in refs]],
-                              "native_output_names": ["positive", "LATENT"],
-                              "native_output_types": ["CONDITIONING", "LATENT"],
-                          },
-                          clip=clip.out("CLIP"), vae=video_vae.out("VAE"), audio_vae=audio.out("audio_vae"),
-                          prompt=prompt, width=inputs.canvas["width"], height=inputs.canvas["height"], length=frames, ref_image_size="match", **refs)
-            return {"target": target, "positive": target.out("positive"), "references": refs}
+            branch_prompt = prompt
+            if len(branches) > 1:
+                branch_prompt = PrimitiveString(value=prompt, _id="branch_prompt").out("STRING")
+            targets = []
+            for index, branch in enumerate(branches):
+                target_id = "target" if index == 0 else f"target_{index}"
+                if branch["encoder"] == "FirstFrame":
+                    # The captured native workflow describes these ports; its
+                    # schema remains unresolved, so live compatibility is unverified.
+                    target = node("MiniMaxH3ImageToVideo", _id=target_id, _outputs=("positive", "LATENT"),
+                                  _native_ports={
+                                      "native_input_names": ["clip", "vae", "first_frame", "last_frame", "prompt", "width", "height", "length"],
+                                      "native_input_types": ["CLIP", "VAE", "IMAGE", "IMAGE", "STRING", "INT", "INT", "INT"],
+                                      "native_input_optional": [False, False, True, True, False, False, False, False],
+                                      "native_output_names": ["positive", "LATENT"],
+                                      "native_output_types": ["CONDITIONING", "LATENT"],
+                                  },
+                                  clip=clip.out("CLIP"), vae=video_vae.out("VAE"),
+                                  first_frame=refs["ref_images.ref_image_0"], prompt=branch_prompt,
+                                  width=inputs.canvas["width"], height=inputs.canvas["height"], length=frames)
+                else:
+                    # Retain the pinned define_schema contract and exact dynamic
+                    # reference ports; loading the media is shared by all branches.
+                    target_inputs = ["clip", "vae", "audio_vae", "prompt", "width", "height", "length", "ref_image_size", *refs]
+                    target = node("MiniMaxH3ReferenceToVideo", _id=target_id, _outputs=("positive", "LATENT"),
+                                  _native_ports={
+                                      "native_input_names": target_inputs,
+                                      "native_input_types": ["CLIP", "VAE", "VAE", "STRING", "INT", "INT", "INT", "COMBO", *["AUDIO" if name in video_audio_inputs or name.startswith("ref_audios.") else "IMAGE" for name in refs]],
+                                      "native_output_names": ["positive", "LATENT"],
+                                      "native_output_types": ["CONDITIONING", "LATENT"],
+                                  },
+                                  clip=clip.out("CLIP"), vae=video_vae.out("VAE"), audio_vae=audio.out("audio_vae"),
+                                  prompt=branch_prompt, width=inputs.canvas["width"], height=inputs.canvas["height"], length=frames, ref_image_size="match", **refs)
+                targets.append(target)
+            positive = targets[0].out("positive")
+            for index, target in enumerate(targets[1:], 1):
+                positive = ConditioningCombine(conditioning_1=positive,
+                    conditioning_2=target.out("positive"), _id=f"branch_join_{index}").out("CONDITIONING")
+            return {"target": targets[0], "positive": positive, "references": refs}
 
         def lower_masks(state):
             target = state["target"]
@@ -933,7 +1108,7 @@ def build_generation_workflow(inputs: GenerationInputs):
             schedule = BasicScheduler(model=sampling_model, scheduler=scheduler, steps=steps, denoise=1.0, _id="schedule")
             selected = KSamplerSelect(sampler_name=sampler, _id="sampler")
             noise = RandomNoise(noise_seed=seed, _id="noise")
-            guider = BasicGuider(model=sampling_model, conditioning=target.out("positive"))
+            guider = BasicGuider(model=sampling_model, conditioning=state["positive"])
             sampled = SamplerCustomAdvanced(guider=guider.out("GUIDER"), latent_image=sampling_latent,
                                            noise=noise.out("NOISE"), sampler=selected.out("SAMPLER"), sigmas=schedule.out("SIGMAS"))
             return {"sampled": sampled, "video_vae": state["video_vae"], "audio": state["audio"]}
@@ -949,7 +1124,8 @@ def build_generation_workflow(inputs: GenerationInputs):
                                     format="video/h264-mp4", pingpong=False, save_output=True,
                                     crf=19, pix_fmt="yuv420p", save_metadata=False, trim_to_audio=False)
             input_rows = [
-                ("prompt", "target", "prompt", prompt, "STRING"),
+                (("prompt", "target", "prompt", prompt, "STRING") if len(branches) == 1 else
+                 ("prompt", "branch_prompt", "value", prompt, "STRING")),
                 ("model", "model", "unet_name", model, "CHOICE"),
                 ("steps", "schedule", "steps", steps, "INT"),
                 ("seed", "noise", "noise_seed", seed, "INT"),
