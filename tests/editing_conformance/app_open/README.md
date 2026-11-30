@@ -16,7 +16,7 @@ The bridge accepts a JSON object with a saved `bundle` and optional `config`, `r
 
 ## Row 3 snapshot projection (v1)
 
-Input `SEED.json` must be captured from one real revision and contain its saved App-provider `config`, `registry` (`{ "assets": ... }`) and `bundle` (the `parent.config.bundle` envelope). The adapter that exports these from an installed project is owned by row 3 and has not been verified here. This tool does not create journey snapshots. It fails on missing input, invalid bundle, missing image/video/audio config clips or an absent/mispositioned edited clip in config and clipOrder. It does not require an App action for the edited clip. The supplied SHAs must identify the actual installed snapshot sources, not the worker's arbitrary checkout. Run offline with `ASTRID_APP_ROOT` naming the App checkout supplying the parser, provider and loader:
+Input `SEED.json` must be captured from one real revision and contain its saved App-provider `config`, `registry` (`{ "assets": ... }`) and `bundle` (the `parent.config.bundle` envelope). The adapter that exports these from an installed project is owned by row 3 and has not been verified here. This tool does not create journey snapshots. It fails on missing input, invalid bundle, missing image/video/audio config clips or an absent/mispositioned edited clip in config. It records clipOrder but does not require the edited clip there or as an App action. The supplied SHAs must identify the actual installed snapshot sources, not the worker's arbitrary checkout. Run offline with `ASTRID_APP_ROOT` naming the App checkout supplying the parser, provider and loader:
 
 ```sh
 cd /home/user/codex/q5/astrid-app
