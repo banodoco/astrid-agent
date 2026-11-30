@@ -485,14 +485,14 @@
     {
       "name": "undo (detached)",
       "status": "partial",
-      "reason": "Established: After undo, the App video action start is 1 second. The restored video.at and App action start are checked as numbers, excluding JSON booleans and null. Not established: Retained shots and placements, other edit fields and history variants. Observed in the fixture: In the round 9 independent replay, setting both video source bounds to null passed while the App action start remained as claimed.",
+      "reason": "Established: After undo, the App video action start is 1 second. The restored video is read through Checkout.clip(), and its present video.at and App action start are checked as numbers, excluding JSON booleans and null. Not established: Retained shots and placements, other edit fields, untested history variants, video.at absent from both parent clip lists, and unopened history snapshots. Observed in the fixture: In the round 9 independent replay, setting both video source bounds to null passed while the App action start remained as claimed.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_detached_cli_undo_redo_app_loader",
       "established": [
         "After undo, the App video action start is 1 second.",
-        "The restored video.at and App action start are checked as numbers, excluding JSON booleans and null."
+        "The restored video is read through Checkout.clip(), and its present video.at and App action start are checked as numbers, excluding JSON booleans and null."
       ],
       "not_established": [
-        "Retained shots and placements, other edit fields and history variants."
+        "Retained shots and placements, other edit fields, untested history variants, video.at absent from both parent clip lists, and unopened history snapshots."
       ],
       "observations": [
         "In the round 9 independent replay, setting both video source bounds to null passed while the App action start remained as claimed."
@@ -501,14 +501,14 @@
     {
       "name": "redo (detached)",
       "status": "partial",
-      "reason": "Established: After redo, the App video action start is 2 seconds. The restored video.at and App action start are checked as numbers, excluding JSON booleans and null. Not established: Retained shots and placements, other edit fields and history variants. Observed in the fixture: In the round 9 independent replay, setting both video source bounds to null passed while the App action start remained as claimed.",
+      "reason": "Established: After redo, the App video action start is 2 seconds. The restored video is read through Checkout.clip(), and its present video.at and App action start are checked as numbers, excluding JSON booleans and null. Not established: Retained shots and placements, other edit fields, untested history variants, video.at absent from both parent clip lists, and unopened history snapshots. Observed in the fixture: In the round 9 independent replay, setting both video source bounds to null passed while the App action start remained as claimed.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_detached_cli_undo_redo_app_loader",
       "established": [
         "After redo, the App video action start is 2 seconds.",
-        "The restored video.at and App action start are checked as numbers, excluding JSON booleans and null."
+        "The restored video is read through Checkout.clip(), and its present video.at and App action start are checked as numbers, excluding JSON booleans and null."
       ],
       "not_established": [
-        "Retained shots and placements, other edit fields and history variants."
+        "Retained shots and placements, other edit fields, untested history variants, video.at absent from both parent clip lists, and unopened history snapshots."
       ],
       "observations": [
         "In the round 9 independent replay, setting both video source bounds to null passed while the App action start remained as claimed."
@@ -1028,13 +1028,13 @@
       "name": "Checkout.undo",
       "source": "astrid/sdk/timeline/checkout.py",
       "status": "partial",
-      "reason": "Established: The related CLI undo fixture checks App video action start=1. The restored video.at and App action start are checked as numbers, excluding JSON booleans and null. Not established: Retention of shots and placements, other saved fields and history variants. Observed in the fixture: In the round 9 independent replay, setting both video source bounds to null passed while the App action start remained as claimed.",
+      "reason": "Established: The related CLI undo fixture checks App video action start=1. The restored video is read through Checkout.clip(), and its present video.at and App action start are checked as numbers, excluding JSON booleans and null. Not established: Retention of shots and placements, other saved fields, untested history variants, video.at absent from both parent clip lists, and unopened history snapshots. Observed in the fixture: In the round 9 independent replay, setting both video source bounds to null passed while the App action start remained as claimed.",
       "established": [
         "The related CLI undo fixture checks App video action start=1.",
-        "The restored video.at and App action start are checked as numbers, excluding JSON booleans and null."
+        "The restored video is read through Checkout.clip(), and its present video.at and App action start are checked as numbers, excluding JSON booleans and null."
       ],
       "not_established": [
-        "Retention of shots and placements, other saved fields and history variants."
+        "Retention of shots and placements, other saved fields, untested history variants, video.at absent from both parent clip lists, and unopened history snapshots."
       ],
       "observations": [
         "In the round 9 independent replay, setting both video source bounds to null passed while the App action start remained as claimed."
@@ -1044,13 +1044,13 @@
       "name": "Checkout.redo",
       "source": "astrid/sdk/timeline/checkout.py",
       "status": "partial",
-      "reason": "Established: The related CLI redo fixture checks App video action start=2. The restored video.at and App action start are checked as numbers, excluding JSON booleans and null. Not established: Retention of shots and placements, other saved fields and history variants. Observed in the fixture: In the round 9 independent replay, setting both video source bounds to null passed while the App action start remained as claimed.",
+      "reason": "Established: The related CLI redo fixture checks App video action start=2. The restored video is read through Checkout.clip(), and its present video.at and App action start are checked as numbers, excluding JSON booleans and null. Not established: Retention of shots and placements, other saved fields, untested history variants, video.at absent from both parent clip lists, and unopened history snapshots. Observed in the fixture: In the round 9 independent replay, setting both video source bounds to null passed while the App action start remained as claimed.",
       "established": [
         "The related CLI redo fixture checks App video action start=2.",
-        "The restored video.at and App action start are checked as numbers, excluding JSON booleans and null."
+        "The restored video is read through Checkout.clip(), and its present video.at and App action start are checked as numbers, excluding JSON booleans and null."
       ],
       "not_established": [
-        "Retention of shots and placements, other saved fields and history variants."
+        "Retention of shots and placements, other saved fields, untested history variants, video.at absent from both parent clip lists, and unopened history snapshots."
       ],
       "observations": [
         "In the round 9 independent replay, setting both video source bounds to null passed while the App action start remained as claimed."
@@ -1615,13 +1615,13 @@
     "not_applicable": 282,
     "accepted": 0,
     "errors": 0,
-    "scope": "One deterministic target per operation, mutation and boundary. All 720 statuses match round 9, including all 30 writer no-ops rejected.",
+    "scope": "One deterministic target per operation, mutation and boundary. All 720 statuses match round 10, including all 30 writer no-ops rejected.",
     "driver": "tests/editing_conformance/app_open/mutation_matrix.py",
     "provenance": [
-      "29b2d58bfb2909801a4743b354ef107350ba3924"
+      "cec4c4a1d8d0de550098cbcea41a458002a8242a"
     ],
     "anchor_scope": "Wrong-anchor-position selects nonempty pinned app.astrid.word_anchors with authored at; authored word expressions such as app.astrid.on are excluded.",
-    "local_results": ".git/q39/matrix-review10.json"
+    "local_results": ".git/q39/matrix-review11.json"
   },
   "reporting_provenance": {
     "sha_field_meanings": {
@@ -1645,15 +1645,15 @@
     }
   },
   "latest_local_proof": {
-    "agent_sha": "29b2d58bfb2909801a4743b354ef107350ba3924",
+    "agent_sha": "cec4c4a1d8d0de550098cbcea41a458002a8242a",
     "app_sha": "50c65a173f190c1133d71f4aacb86d0a2b0f99ca",
-    "scope": "Complete offline App harness with required numeric null controls and schema-scoped millisecond checks; only track.create and track.set failed at detached save.",
+    "scope": "Complete offline App harness with restored clip consistency and scoped numeric checks; non-null occurrence geometry milliseconds are checked, history snapshots are not opened, and only track.create and track.set failed at detached save.",
     "passed": 123,
     "failed": 2,
     "skipped": 0,
     "exit": 1,
-    "log": ".git/q39/harness-review10.log",
-    "junit": ".git/q39/junit-review10.xml"
+    "log": ".git/q39/harness-review11.log",
+    "junit": ".git/q39/junit-review11.xml"
   },
   "claim_schema": {
     "source": "Each entry\u2019s established and not_established lists are the authoritative claim; reason and counts are derived and checked by tests/editing_conformance/app_open/check_coverage_claims.py.",
