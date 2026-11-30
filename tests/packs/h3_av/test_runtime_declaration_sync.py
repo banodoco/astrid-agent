@@ -167,7 +167,9 @@ def test_nkd_cache_join_is_exact_and_not_a_worker_checkout(tmp_path):
 
     root = Path(os.environ.get("ASTRID_VIBECOMFY_CHECKOUT",
                               Path(vibecomfy.__file__).resolve().parents[1]))
-    expected = "284a443e5d5db77cf5fa08e57a32b4d9ed1da564"
+    from astrid.core.generation.vibecomfy_dependency import VIBECOMFY_ENGINE_REVISION
+
+    expected = VIBECOMFY_ENGINE_REVISION
     assert subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"],
                                    text=True).strip() == expected
     assert Path(vibecomfy.__file__).resolve().is_relative_to(root.resolve())
