@@ -1230,9 +1230,9 @@ def test_native_params_saved_child_loader(tmp_path):
         loaded = load_provider_seed(tmp_path / f'provider-{index}.json', {
             'config': child, 'registry': child['registry'], 'bundle': child['bundle'],
         }, checkout.path)
-        assert [(clip['id'], clip.get('params')) for clip in loaded['config']['clips']] == [
+        assert json_equal([(clip['id'], clip.get('params')) for clip in loaded['config']['clips']], [
             (clip['id'], clip.get('params')) for clip in expected['internal_timeline']['clips']
-        ], shot_id
+        ]), shot_id
 
 
 def assert_dependencies(record):
@@ -1893,7 +1893,7 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         with pytest.raises(AssertionError):
             assert_qualifier(corrupt)
     if operation == 'producer.guard':
-        assert next(c for c in loaded['config']['clips'] if c['id'] == 'video')['at'] == 2
+        assert json_equal(next(c for c in loaded['config']['clips'] if c['id'] == 'video')['at'], 2)
     if operation == 'clip.anchor':
         assert_word_anchor(loaded, choice)
         anchored = next(c for c in loaded['config']['clips'] if c['id'] == 'video')
