@@ -3152,10 +3152,12 @@ class ProcessCustody:
                     self._uncertain = CustodyError("unadmitted absent candidate cannot gain registration authority")
                     raise self._uncertain
                 if pid in self._handles:
-                    if self._handles[pid][0] != birth:
+                    from astrid.core.execution.process_group import _remember_linux_birth
+                    old_birth = self._handles[pid][0]
+                    _remember_linux_birth(self, pid, old_birth, None)
+                    if old_birth != birth:
                         from astrid.core.execution.process_group import _linux_later_birth
 
-                        old_birth = self._handles[pid][0]
                         clocks = getattr(self, "_linux_birth_clocks", {})
                         if (pid == getattr(getattr(self, "process", None), "pid", None)
                                 or not _linux_later_birth(old_birth, birth,
@@ -3342,7 +3344,9 @@ class ProcessCustody:
     def _register_linux(self, pid: int, birth: str, observation: Mapping[str, Any] | None) -> None:
         from astrid.core.execution.process_group import (
             _PidfdExitProof,
+            _capture_linux_birth,
             _linux_parent_edge,
+            _remember_linux_birth,
             held_child_birth_identity,
             process_birth_identity,
         )
@@ -3362,7 +3366,11 @@ class ProcessCustody:
         # classify its terminal evidence and preserve its ancestry obligation.
         held = pid == getattr(getattr(self, "process", None), "pid", None)
         identify = held_child_birth_identity if held else process_birth_identity
-        if identify(pid) != birth:
+        observed, clock = _capture_linux_birth(identify, pid)
+        known = getattr(self.process, "_astrid_tree_members", {})
+        _remember_linux_birth(self, pid, birth,
+                              clock if observed == birth and known.get(pid) != birth else None)
+        if observed != birth:
             if held:
                 raise CustodyError("launch registration identity is uncertain")
             return
@@ -3578,8 +3586,13 @@ class ProcessCustody:
             "capability": "NONE", "subtree": "UNPROVED",
         }
 
-    def _check_linux_terminal_census(self, census):
+    def _check_linux_terminal_census(self, census, *, observed_members=()):
         """Keep terminal observations distinct from admitted capabilities."""
+        from astrid.core.execution.platform_helpers import _validate_linux_zombies
+        snapshot = getattr(census, "snapshot", None)
+        if snapshot is not None:
+            _validate_linux_zombies(self.process, snapshot, self, observed_members=observed_members,
+                                    exited=getattr(census, "exited", None))
         terminal = getattr(self, "_linux_unadmitted_terminal", {})
         owned = set(self._handles) | set(terminal)
         for pid, record in terminal.items():
@@ -3600,6 +3613,7 @@ class ProcessCustody:
 
     def _observe_linux_census(self, members, census, fresh_census):
         """Admit through retained ancestry; reconcile only verified declines."""
+        from astrid.core.execution.platform_helpers import _validate_linux_zombies
         from astrid.core.execution.process_group import _remember_linux_birth, _tree_census_complete
         with self._lock:
             if self._uncertain is not None:
@@ -3608,7 +3622,7 @@ class ProcessCustody:
             admitted = {}
             declined = False
             try:
-                self._check_linux_terminal_census(census)
+                self._check_linux_terminal_census(census, observed_members=members)
                 clock = getattr(getattr(census, "snapshot", None), "topology_clock", None)
                 terminal = getattr(self, "_linux_unadmitted_terminal", None)
                 if terminal is None:
@@ -3618,6 +3632,7 @@ class ProcessCustody:
                     for pid, birth in tuple(pending.items()):
                         entry = self._handles.get(pid)
                         if entry is not None and entry[0] == birth:
+                            _remember_linux_birth(self, pid, birth, None)
                             if entry[1] is _PIDFD_RELEASED:
                                 raise CustodyError("retired incarnation reappeared in live census")
                             admitted[pid] = birth
@@ -3663,6 +3678,8 @@ class ProcessCustody:
                     original = getattr(census, "snapshot", None)
                     if original is None or self.process is None or not _tree_census_complete(self.process, original):
                         raise CustodyError("initial terminal candidate descendant coverage is unresolved")
+                    _validate_linux_zombies(self.process, original, self, observed_members=members,
+                                            exited=getattr(census, "exited", None))
                     fresh = fresh_census()
                     if not fresh:
                         raise CustodyError("terminal candidate descendant census unavailable")
@@ -4390,7 +4407,18 @@ class ProcessCustody:
         proof = getattr(self, "_pidfd_exit_proofs", {}).get(pid)
         return proof is not None and proof.exited(handle)
 
-    def _checked_pid_target_exited(self, target: _CheckedPidTarget) -> bool:
+    def _linux_final_exit_proven(self, pid: int, birth: str) -> bool:
+        """Require independent terminal evidence for every retained capability."""
+        entry = self._handles.get(pid)
+        if entry is None or entry[0] != birth:
+            return False
+        if isinstance(entry[1], _CheckedPidTarget):
+            # A checked PID target lacks a pidfd wait; only independently
+            # verified disappearance (not a Z leader or changed PID) suffices.
+            return self._checked_pid_target_exited(entry[1], require_disappearance=True)
+        return self.retained_incarnation_exited(pid, birth)
+
+    def _checked_pid_target_exited(self, target: _CheckedPidTarget, *, require_disappearance: bool = False) -> bool:
         if target.identity is None:
             return self.process is not None and self.process.poll() is not None
         from astrid.core.execution.process_group import linux_birth_scope, _zombie_birth_identity
@@ -4403,10 +4431,11 @@ class ProcessCustody:
             current = platform.process_identity(pid)
             if current is not None:
                 observed = current.get("birth_id")
-                return (current.get("pid") == pid and linux_birth_scope(observed) is not None
+                return (not require_disappearance and current.get("pid") == pid
+                        and linux_birth_scope(observed) is not None
                         and platform.process_birth_matches(expected, observed) is False)
             if _zombie_birth_identity(pid) == expected:
-                return True
+                return not require_disappearance
             # A dying/unreadable proc row is not an exact exit witness. Only
             # a missing PID entry in the same coordinate scope can settle it.
             own = platform.process_identity(os.getpid())

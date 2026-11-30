@@ -5278,3 +5278,75 @@ def test_observation_transaction_construction_failure_releases_lock(
     assert not thread.is_alive()
     assert acquired == [True]
     assert owner._uncertain is failure
+
+
+def _terminal_zombie_row(snapshot, pid, birth, parent, group=103, session=103):
+    from astrid.core.execution import process_group as groups
+    snapshot.exited[pid] = birth
+    snapshot.topology[pid] = {"pid": pid, "parent_pid": parent, "process_group": group,
+                              "session_id": session, "start_ticks": groups.linux_birth_scope(birth)[0],
+                              "kind": "exited"}
+
+
+@pytest.mark.parametrize("fault", ["initial-child", "fresh-child", "fresh-replacement", "fresh-parent"])
+def test_linux_terminal_reconciliation_preserves_canonical_zombie_ancestry(
+    observed_descendant, monkeypatch, fault,
+):
+    owner, groups, initial, fresh, native, zombies, birth, replacement, _ = _linux_terminal_fixture(
+        observed_descendant, monkeypatch)
+    owner.process._astrid_process_birth = initial[100].birth
+    owner.process._astrid_process_group_id = 100
+    if fault == "fresh-replacement":
+        # The independent native observation proves a later incarnation;
+        # the fresh canonical Z is the old birth and contradicts that proof.
+        fresh[103] = groups._ProcessInfo(103, 1, 103, replacement, uid=501, session=103)
+        native[103] = groups._census_evidence(fresh)[103]
+        del fresh[103]
+        _terminal_zombie_row(fresh, 103, birth, 1)
+    else:
+        native.pop(103)
+        zombies[103] = birth
+        _terminal_zombie_row(fresh, 103, birth, 100)
+        if fault in {"initial-child", "fresh-child"}:
+            target = initial if fault == "initial-child" else fresh
+            _terminal_zombie_row(target, 104, replacement, 103)
+        else:
+            # A nonempty fresh sample reports a contradictory retained parent Z.
+            del fresh[100]
+            fresh[1] = groups._ProcessInfo(1, 0, 1, birth.replace("ticks:103", "ticks:1"),
+                                           uid=0, session=1)
+            _terminal_zombie_row(fresh, 100, replacement, 1, group=100, session=100)
+    monkeypatch.setattr(custody.platform, "pidfd_open",
+                        lambda *_: pytest.fail("zombie evidence granted a pidfd"), raising=False)
+    monkeypatch.setattr(custody.platform, "pidfd_send_signal",
+                        lambda *_: pytest.fail("zombie evidence granted a signal"), raising=False)
+    with pytest.raises(custody.CustodyError, match="zombie|terminal"):
+        owner.observe_census({103: birth}, census=groups._census_evidence(initial),
+                             fresh_census=lambda: groups._census_evidence(fresh))
+    first_error = owner._uncertain
+    assert first_error is not None
+    assert set(owner._handles) == {100}
+    with pytest.raises(custody.CustodyError, match="unresolved"):
+        owner.observe_census({}, census=groups._census_evidence(fresh),
+                             fresh_census=lambda: groups._census_evidence(fresh))
+    assert owner._uncertain is first_error
+
+
+def test_linux_terminal_exact_zombie_with_scoped_ancestry_keeps_no_admission(observed_descendant, monkeypatch):
+    owner, groups, initial, fresh, native, zombies, birth, _, _ = _linux_terminal_fixture(
+        observed_descendant, monkeypatch)
+    owner.process._astrid_process_birth = initial[100].birth
+    owner.process._astrid_process_group_id = 100
+    native.pop(103)
+    zombies[103] = birth
+    _terminal_zombie_row(fresh, 103, birth, 100)
+    monkeypatch.setattr(custody.platform, "pidfd_open",
+                        lambda *_: pytest.fail("zombie evidence granted a pidfd"), raising=False)
+    evidence = groups._census_evidence(fresh)
+    assert evidence.exited == {103: birth}
+    assert 103 not in evidence  # Canonical Z is not a live admission row.
+    assert owner.observe_census({103: birth}, census=groups._census_evidence(initial),
+                                fresh_census=lambda: evidence) == {}
+    assert owner._linux_unadmitted_terminal[103]["witness"] == "exact-zombie"
+    assert owner._linux_unadmitted_terminal[103]["subtree"] == "UNPROVED"
+    assert set(owner._handles) == {100} and owner._uncertain is None

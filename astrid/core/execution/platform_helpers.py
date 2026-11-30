@@ -178,6 +178,129 @@ def _read_linux_clock() -> dict[str, Any] | None:
         return None
 
 
+def _scoped_linux_census_complete(snapshot, births, clocks, *, groups=(), sessions=()) -> bool:
+    """Only exclude proven older unrelated rows; never upgrade census status."""
+    from .process_group import _census_complete, _clock_for_birth, linux_birth_scope
+
+    if _census_complete(snapshot):
+        return True
+    if not sys.platform.startswith("linux") or not snapshot or getattr(snapshot, "status", None) != "partial":
+        return False
+    clock = _eligible_linux_clock(getattr(snapshot, "topology_clock", None))
+    if clock is None or not births or getattr(snapshot, "topology_scope", None) != {
+        "boot_id": clock["boot_id"], "pidns_inode": clock["pidns_inode"],
+    }:
+        return False
+    if any(_clock_for_birth(birth, clocks.get((pid, birth))) != clock
+           for pid, birth in births):
+        return False
+    oldest = min(int(linux_birth_scope(birth)[0]) for _, birth in births)
+    owned = {pid for pid, _ in births}
+    topology = getattr(snapshot, "topology", {})
+    unresolved = set(getattr(snapshot, "unknown", {})) | set(getattr(snapshot, "unverified_parents", ()))
+    if not unresolved:
+        return False  # An unexplained partial result cannot be excluded.
+    for pid in unresolved:
+        row = topology.get(pid)
+        if not isinstance(row, Mapping) or pid in owned:
+            return False
+        if (type(pid) is not int or pid <= 0 or type(row.get("pid")) is not int or row["pid"] != pid
+                or any(type(row.get(key)) is not int or row[key] < 0
+                       for key in ("parent_pid", "process_group", "session_id"))
+                or row.get("kind") not in {"live", "exited"}):
+            return False
+        tick = row.get("start_ticks")
+        if (not isinstance(tick, str) or not tick.isascii() or not tick.isdigit()
+                or int(tick) >= oldest or row["parent_pid"] in owned
+                or row["process_group"] in groups or row["session_id"] in sessions):
+            return False
+        live = snapshot.get(pid)
+        if live is not None:
+            scope = linux_birth_scope(live.birth)
+            if (scope is None or scope[0] != tick or row["kind"] != "live"
+                    or (live.ppid, live.pgid, live.session) !=
+                    (row["parent_pid"], row["process_group"], row["session_id"])):
+                return False
+        witness = getattr(snapshot, "exited", {}).get(pid)
+        if witness is not None:
+            scope = linux_birth_scope(witness)
+            if scope is None or scope[0] != tick or row["kind"] != "exited":
+                return False
+    return True
+
+
+def _linux_private_selectors(process):
+    """One set of private group/session selectors for all census evidence."""
+    groups = set(getattr(process, "_astrid_owned_groups", ()))
+    sessions = set(getattr(process, "_astrid_owned_sessions", ()))
+    if hasattr(process, "_astrid_process_group_id"):
+        launch_group = int(process._astrid_process_group_id)
+        groups.add(launch_group)
+        sessions.add(launch_group)
+    return groups, sessions
+
+
+def _linux_zombie_ancestry(snapshot, pid, birth):
+    """Use only the producer's scoped, matching Z topology as ancestry evidence."""
+    from .process_group import CleanupUncertainError, linux_birth_scope
+
+    row = getattr(snapshot, "topology", {}).get(pid)
+    if row is None:
+        return None
+    scope = getattr(snapshot, "topology_scope", None)
+    parsed = linux_birth_scope(birth)
+    if (not isinstance(scope, Mapping) or parsed is None
+            or scope.get("boot_id") != parsed[1]
+            or type(scope.get("pidns_inode")) is not int or scope["pidns_inode"] <= 0
+            or not isinstance(row, Mapping) or row.get("pid") != pid
+            or row.get("kind") != "exited" or row.get("start_ticks") != parsed[0]
+            or any(type(row.get(key)) is not int or row[key] < 0
+                   for key in ("parent_pid", "process_group", "session_id"))):
+        raise CleanupUncertainError("canonical zombie ancestry contradicts census")
+    return row
+
+
+def _validate_linux_zombies(process, snapshot, custody, *, observed_members=(), exited=None):
+    """Z rows are never live/admitted members, but their ancestry can block."""
+    from .process_group import CleanupUncertainError, linux_birth_scope
+
+    handles = getattr(custody, "_handles", {})
+    known = dict(getattr(process, "_astrid_tree_members", {}))
+    known.update({pid: entry[0] for pid, entry in handles.items()})
+    terminal = getattr(custody, "_linux_unadmitted_terminal", {})
+    owned = set(known) | set(terminal) | set(observed_members)
+    owned.update(pid for pid, _ in getattr(process, "_astrid_tree_exited", {}))
+    root_scope = linux_birth_scope(known.get(getattr(process, "pid", None)))
+    scope = getattr(snapshot, "topology_scope", None)
+    coordinates_match = (root_scope is not None and isinstance(scope, Mapping)
+                         and (scope.get("boot_id"), str(scope.get("pidns_inode"))) == root_scope[1:])
+    groups, sessions = _linux_private_selectors(process)
+    exits = getattr(snapshot, "exited", {}) if exited is None else exited
+    for pid, birth in exits.items():
+        if pid in snapshot:
+            raise CleanupUncertainError("canonical zombie contradicts live census")
+        row = _linux_zombie_ancestry(snapshot, pid, birth)
+        relevant = row is not None and (row["parent_pid"] in owned
+                                          or row["process_group"] in groups
+                                          or row["session_id"] in sessions)
+        if pid in terminal:
+            record = terminal[pid]
+            replacement = record.get("replacement_birth")
+            if birth != (replacement or record["birth_id"]):
+                raise CleanupUncertainError("unadmitted terminal candidate zombie identity changed")
+            if replacement is not None and (row is None or not coordinates_match or relevant):
+                raise CleanupUncertainError("terminal replacement zombie ancestry unresolved")
+            continue  # Exact terminal observation, not a retained process exit.
+        if pid in known:
+            if birth != known[pid]:
+                raise CleanupUncertainError("retained or observed zombie identity changed")
+            if pid not in handles:
+                raise CleanupUncertainError("unadmitted observed zombie ancestry unresolved")
+            continue  # Final verification independently proves retained exit.
+        if row is None or not coordinates_match or relevant or pid in owned:
+            raise CleanupUncertainError("unverified zombie child or private group member")
+
+
 def _signal_linux_observed_group(pgid: int, signum: int, leader_birth: str) -> None:
     from .process_group import _census_complete, _process_snapshot, linux_birth_scope, scoped_linux_identity
 

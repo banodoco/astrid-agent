@@ -422,3 +422,162 @@ def test_zombie_leader_witness_is_not_final_process_terminal_evidence(tmp_path, 
     with pytest.raises(groups.CleanupUncertainError, match="owned process terminal state is unproved"):
         groups.verify_tree_absent(process)
     assert process._astrid_tree_uncertain
+
+
+def _modeled_bound_owner(tmp_path, monkeypatch, *, reaped=True):
+    from types import SimpleNamespace
+    from astrid.core.execution import custody_broker
+    owner = custody_broker.ProcessCustody(scope_root=tmp_path)
+    process = SimpleNamespace(pid=100, returncode=0 if reaped else None,
+                              _astrid_process_birth=_BOUND, _astrid_process_group_id=100,
+                              _astrid_custody=owner)
+    process.poll = lambda: process.returncode
+    owner.process = process
+    _original_clock(monkeypatch, owner)
+    owner._handles[100] = (_BOUND, object())
+    return owner, process
+
+
+@pytest.mark.parametrize("anchor", ["bound", "neither", "missing-birth", "missing-handle",
+                                    "mismatch", "empty-handle"])
+def test_partial_scope_requires_positively_bound_root(tmp_path, monkeypatch, anchor):
+    owner, process = _modeled_bound_owner(tmp_path, monkeypatch)
+    process._astrid_tree_members = {100: _BOUND}
+    # An otherwise excludable partial sample has another valid bound receipt.
+    child = _BOUND.replace("ticks:100", "ticks:103")
+    groups._remember_linux_birth(owner, 103, child, dict(_SCOPE_CLOCK))
+    owner._handles[103] = (child, object())
+    if anchor in {"neither", "missing-birth"}:
+        del process._astrid_process_birth
+    if anchor in {"neither", "missing-handle"}:
+        del owner._handles[100]
+    elif anchor == "mismatch":
+        owner._handles[100] = (child, object())
+    elif anchor == "empty-handle":
+        owner._handles[100] = (_BOUND, None)
+    assert groups._tree_census_complete(process, _scoped_snapshot()) is (anchor == "bound")
+
+
+def _final_snapshot(partial):
+    sample = _scoped_snapshot()
+    if not partial:
+        sample.status = "complete"
+        sample.failure = None
+        sample.unknown.clear()
+        sample.topology.clear()
+    return sample
+
+
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("exited", [False, True])
+def test_retained_zombie_descendant_requires_exit_before_release(tmp_path, monkeypatch, partial, exited):
+    from types import SimpleNamespace
+    from astrid.core.execution import custody_broker
+    owner, process = _modeled_bound_owner(tmp_path, monkeypatch)
+    child = _BOUND.replace("ticks:100", "ticks:103")
+    observed, clock = groups._capture_linux_birth(lambda _: child, 103)
+    groups._remember_linux_birth(owner, 103, observed, clock)
+    owner._handles[103] = (child, 76)
+    process._astrid_tree_members = {100: _BOUND, 103: child}
+    closed, watches = [], []
+    proof = SimpleNamespace(exited=lambda fd: fd == 76 and exited, close=lambda: watches.append(76))
+    owner._pidfd_exit_proofs[103] = proof
+    real_close = custody_broker.os.close
+    monkeypatch.setattr(custody_broker.os, "close",
+                        lambda fd: closed.append(fd) if fd == 76 else real_close(fd))
+    monkeypatch.setattr(owner, "signal", lambda *_a, **_k: pytest.fail("Z authorized signal"))
+    first, final = _final_snapshot(partial), _final_snapshot(partial)
+    first.exited[103] = child
+    calls = []
+    def snapshot():
+        calls.append(1)
+        return (first, final)[len(calls) - 1]
+    monkeypatch.setattr(groups, "_process_snapshot", snapshot)
+    if exited:
+        groups.verify_tree_absent(process)
+        assert owner._handles[103] == (child, custody_broker._PIDFD_RELEASED)
+        assert not owner._pidfd_exit_proofs
+        assert closed == watches == [76]
+        assert not getattr(process, "_astrid_tree_uncertain", None)
+    else:
+        with pytest.raises(groups.CleanupUncertainError, match="owned process terminal state is unproved"):
+            groups.verify_tree_absent(process)
+        assert owner._handles[103] == (child, 76)
+        assert owner._pidfd_exit_proofs[103] is proof
+        assert closed == watches == []
+        assert process._astrid_tree_uncertain
+    assert calls == [1, 1]
+
+
+def _zombie_with_ancestry(snapshot, pid, birth, *, parent=100, pgid=100, session=100):
+    snapshot.exited[pid] = birth
+    snapshot.topology[pid] = {"pid": pid, "parent_pid": parent, "process_group": pgid,
+                              "session_id": session, "start_ticks": groups.linux_birth_scope(birth)[0],
+                              "kind": "exited"}
+
+
+@pytest.mark.parametrize("sample_index", [0, 1])
+@pytest.mark.parametrize("fault", ["child", "retained-identity", "terminal-replacement"])
+def test_final_census_canonical_zombie_evidence_is_not_erased(tmp_path, monkeypatch, sample_index, fault):
+    owner, process = _modeled_bound_owner(tmp_path, monkeypatch)
+    child = _BOUND.replace("ticks:100", "ticks:103")
+    replacement = _BOUND.replace("ticks:100", "ticks:200")
+    process._astrid_tree_members = {100: _BOUND}
+    samples = [_final_snapshot(False), _final_snapshot(False)]
+    bad = samples[sample_index]
+    if fault == "child":
+        _zombie_with_ancestry(bad, 103, child)
+    elif fault == "retained-identity":
+        _zombie_with_ancestry(bad, 100, replacement, parent=1)
+    else:
+        owner._linux_unadmitted_terminal[103] = {
+            "birth_id": child, "witness": "verified-later-birth", "replacement_birth": replacement,
+            "capability": "NONE", "subtree": "UNPROVED",
+        }
+        process._astrid_tree_members[103] = child
+        _zombie_with_ancestry(bad, 103, child, parent=1, pgid=103, session=103)
+    monkeypatch.setattr(owner, "signal", lambda *_a, **_k: pytest.fail("Z authorized signal"))
+    monkeypatch.setattr(groups.platform, "pidfd_open", lambda *_: pytest.fail("Z granted a pidfd"))
+    monkeypatch.setattr(groups, "_process_snapshot", lambda: samples.pop(0))
+    with pytest.raises(groups.CleanupUncertainError, match="zombie|terminal"):
+        groups.verify_tree_absent(process)
+    assert process._astrid_tree_uncertain
+    assert set(owner._handles) == {100}
+    with pytest.raises(groups.CleanupUncertainError):
+        groups.verify_tree_absent(process)
+
+
+@pytest.mark.parametrize("survivor", ["first-zombie", "final", "none"])
+def test_first_observed_zombie_root_keeps_launch_session_selector(tmp_path, monkeypatch, survivor):
+    owner, process = _modeled_bound_owner(tmp_path, monkeypatch, reaped=False)
+    initial = _final_snapshot(False)
+    initial.exited[100] = _BOUND
+    # The launch SID is private even when no live leader has been observed.
+    member = groups._ProcessInfo(103, 1, 501, _BOUND.replace("ticks:100", "ticks:103"),
+                                 uid=501, session=100)
+    monkeypatch.setattr(owner, "signal", lambda *_a, **_k: pytest.fail("session authorized signal"))
+    monkeypatch.setattr(groups.platform, "pidfd_open", lambda *_: pytest.fail("session granted a pidfd"))
+    monkeypatch.setattr(groups, "_process_snapshot", lambda: initial)
+    if survivor == "first-zombie":
+        initial[103] = member
+        with pytest.raises(groups.CleanupUncertainError, match="session members remain"):
+            groups.observe_tree(process)
+        assert process._astrid_tree_uncertain
+    else:
+        assert groups.observe_tree(process) == {}
+        assert groups.launch_exit_witnessed(process, _BOUND)
+        assert not getattr(process, "_astrid_owned_sessions", ())
+        process.returncode = 0
+        first, final = _final_snapshot(False), _final_snapshot(False)
+        if survivor == "final":
+            final[103] = member
+        samples = iter((first, final))
+        monkeypatch.setattr(groups, "_process_snapshot", lambda: next(samples))
+        if survivor == "final":
+            with pytest.raises(groups.CleanupUncertainError, match="session members remain"):
+                groups.verify_tree_absent(process)
+            assert process._astrid_tree_uncertain
+        else:
+            groups.verify_tree_absent(process)
+            assert not getattr(process, "_astrid_tree_uncertain", None)
+    assert set(owner._handles) == {100}

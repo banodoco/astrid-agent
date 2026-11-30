@@ -448,3 +448,64 @@ def test_parent_replacement_during_capture_closes_unadmitted_pidfd(tmp_path, mon
     closed.assert_called_once_with(73)
     provider.pidfd_send_signal.assert_not_called()
     assert owner._uncertain is not None
+
+
+@pytest.mark.parametrize("origin", ["zero", "changed", "nonzero", "missing", "missing-receipt"])
+def test_direct_registration_preserves_original_clock_on_tree_rediscovery(
+    tmp_path, monkeypatch, runtime_pidfd_provider, origin,
+):
+    boot = "12345678-1234-4234-8234-123456789abc"
+    clock = {"boot_id": boot, "pidns_inode": 42, "time_ns_inode": 7,
+             "boottime_offset_ns": 0, "clock_ticks_per_second": 100}
+    root_birth = f"proc-start-ticks:100;boot:{boot};pidns:42"
+    child_birth = root_birth.replace("ticks:100", "ticks:200")
+    owner = custody.ProcessCustody(scope_root=tmp_path)
+    process = SimpleNamespace(pid=100, returncode=None, _astrid_process_birth=root_birth,
+                              _astrid_custody=owner, _astrid_process_group_id=100,
+                              _astrid_tree_members={100: root_birth})
+    owner.process = process
+    monkeypatch.setattr(groups.process_binding, "observation_clock", lambda: dict(clock), raising=False)
+    root, provenance = groups._capture_linux_birth(lambda _: root_birth, 100)
+    groups._remember_linux_birth(owner, 100, root, provenance)
+    owner._handles[100] = (root, object())
+    before, after = dict(clock), dict(clock)
+    if origin == "changed":
+        after["time_ns_inode"] = 8
+    elif origin == "nonzero":
+        before["boottime_offset_ns"] = after["boottime_offset_ns"] = -40500000000
+    elif origin == "missing":
+        before = after = None
+    readings = iter((before, after))
+    monkeypatch.setattr(groups.process_binding, "observation_clock", lambda: next(readings), raising=False)
+    monkeypatch.setattr(groups, "process_birth_identity", lambda pid: child_birth)
+    monkeypatch.setattr(groups, "_PidfdExitProof", lambda fd: Mock())
+    monkeypatch.setattr(custody.os, "set_inheritable", Mock())
+    owner.register(200, child_birth)
+    original = clock if origin in {"zero", "missing-receipt"} else None
+    assert owner._handles[200] == (child_birth, 73)
+    assert owner._linux_birth_clocks[(200, child_birth)] == original
+    if origin == "missing-receipt":
+        # A preexisting retained entry from the old consumer had no receipt.
+        del owner._linux_birth_clocks[(200, child_birth)]
+        original = None
+    snapshot = groups._Census({
+        100: groups._ProcessInfo(100, 1, 100, root_birth, uid=501, session=100),
+        200: groups._ProcessInfo(200, 100, 100, child_birth, uid=501, session=100),
+    })
+    snapshot.status = "partial"
+    snapshot.failure = "modeled unrelated denied row"
+    snapshot.unknown = {20: "denied identity"}
+    snapshot.topology_scope = {"boot_id": boot, "pidns_inode": 42}
+    snapshot.topology_clock = dict(clock)
+    snapshot.topology = {20: {"pid": 20, "parent_pid": 1, "process_group": 1,
+                              "session_id": 1, "start_ticks": "99", "kind": "live"}}
+    monkeypatch.setattr(groups.process_binding, "observation_clock", lambda: dict(clock), raising=False)
+    rows = groups._census_evidence(snapshot)
+    monkeypatch.setattr(groups, "scoped_linux_identity", lambda pid: rows[pid])
+    assert groups._tree_members(process, process._astrid_tree_members, snapshot) == {
+        100: root_birth, 200: child_birth,
+    }
+    assert owner._linux_birth_clocks[(200, child_birth)] == original
+    assert groups._tree_census_complete(process, snapshot) is (origin == "zero")
+    runtime_pidfd_provider.pidfd_open.assert_called_once_with(200)
+    runtime_pidfd_provider.pidfd_send_signal.assert_not_called()
