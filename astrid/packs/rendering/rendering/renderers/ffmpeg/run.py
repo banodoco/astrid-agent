@@ -8,6 +8,7 @@ from astrid.pack_api import checkout_root
 CHECKOUT_ROOT = checkout_root()
 
 import argparse
+import hashlib
 import json
 import subprocess
 from collections.abc import Mapping, Sequence
@@ -23,6 +24,7 @@ from astrid.core.media import MediaProbe, MediaProbeError, ffprobe_metadata_stri
 from astrid.core.rendering.artifacts import validate_render_result
 from astrid.core.rendering.contracts import SCHEMA_VERSION
 from astrid.core.rendering.contracts import AudioOwnership, RenderProfile, RenderRequest, RenderResult, SupportReport, VideoArtifact
+from astrid.core.timeline.duration import clip_end_frame
 from astrid.core.rendering.errors import (
     RendererException,
     make_renderer_error,
@@ -224,6 +226,65 @@ def _duration_frames(probe: MediaProbe, profile: RenderProfile) -> int:
     return max(1, int(frames + Fraction(1, 2)))
 
 
+def _audio_cache_path(timeline_data: Mapping[str, Any], registry: Mapping[str, Any], assets_path: Path, workspace: Path) -> Path | None:
+    """Content-address the rendered AAC stream, including every audio edit."""
+    tracks = {str(track.get("id")): track for track in timeline_data.get("tracks", [])}
+    clips = [clip for clip in timeline_data.get("clips", [])
+             if isinstance(clip, Mapping) and tracks.get(str(clip.get("track")), {}).get("kind") == "audio"]
+    if not clips:
+        return None
+    digest = hashlib.sha256()
+    fps = timeline_canvas(timeline_data)[2]
+    visual_ends = [clip_end_frame(clip, fps) for clip in timeline_data.get("clips", [])
+                   if isinstance(clip, Mapping) and tracks.get(str(clip.get("track")), {}).get("kind") == "visual"]
+    digest.update(json.dumps({"codec": "aac", "bitrate": "192k", "rate": 48000,
+                             "channels": 2, "visual_end_frames": max(visual_ends, default=0),
+                             "clips": [{"clip": clip, "track": tracks.get(str(clip.get("track")), {})}
+                                       for clip in clips]},
+                            sort_keys=True, separators=(",", ":"), default=str).encode())
+    for clip in clips:
+        entry = registry.get("assets", {}).get(str(clip.get("asset")), {})
+        raw = entry.get("file")
+        if not isinstance(raw, str) or not raw:
+            return None
+        path = Path(raw)
+        if not path.is_absolute():
+            path = assets_path.parent / path
+        try:
+            with path.open("rb") as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(block)
+        except OSError:
+            return None
+    return workspace / ".cache" / "ffmpeg-audio" / f"{digest.hexdigest()}.m4a"
+
+
+def _use_cached_audio(argv: list[str], cache_path: Path) -> list[str]:
+    """Replace the filtered audio output with an AAC stream-copy input."""
+    out = argv[-1]
+    result: list[str] = []
+    i = 0
+    while i < len(argv) - 1:
+        if argv[i] == "-map" and i + 1 < len(argv) and argv[i + 1] == "[aout]":
+            i += 2
+        elif argv[i] == "-filter_complex" and i + 1 < len(argv):
+            graph = argv[i + 1]
+            video_parts = [part for part in graph.split(";")
+                           if "anullsrc" not in part and "[aout]" not in part and ":a]" not in part]
+            if video_parts:
+                result.extend(["-filter_complex", ";".join(video_parts)])
+            i += 2
+        elif argv[i] == "-c:a":
+            i += 2
+            if i < len(argv) and argv[i] == "-b:a":
+                i += 2
+        else:
+            result.append(argv[i]); i += 1
+    result.extend(["-i", str(cache_path), "-map", f"{sum(1 for i, x in enumerate(result[:-1]) if x == '-i')}:a:0",
+                   "-c:a", "copy", out])
+    return result
+
+
 def _protocol_render(
     request: RenderRequest,
     *,
@@ -284,6 +345,9 @@ def _protocol_render(
                 timeline_data = json.loads(
                     timeline_path.read_text(encoding="utf-8")
                 )
+                cache_path = _audio_cache_path(
+                    timeline_data, load_registry(assets_path), assets_path, workspace
+                )
                 text_overlays = _text_overlay_specs(
                     timeline_data, rasterize_dir=Path(overlay_tmp)
                 )
@@ -294,11 +358,24 @@ def _protocol_render(
                     scratch_dir=Path(overlay_tmp),
                     support_report=report,
                 )
+                audio_cache_hit = cache_path is not None and cache_path.is_file() and cache_path.stat().st_size > 0
+                if audio_cache_hit:
+                    argv = _use_cached_audio(argv, cache_path)
                 if "concat" in argv[: argv.index("-i") + 1]:
                     render_path = "concat_copy"
                 elif argv[argv.index("-c:v") + 1] == "copy":
                     render_path = "stream_copy"
                 subprocess.run(argv, check=True)
+                if cache_path is not None and not audio_cache_hit:
+                    cache_path.parent.mkdir(parents=True, exist_ok=True)
+                    temporary_audio = cache_path.with_name(cache_path.name + ".tmp.m4a")
+                    try:
+                        subprocess.run(["ffmpeg", "-hide_banner", "-y", "-i", str(output_path),
+                                        "-vn", "-c:a", "copy", str(temporary_audio)], check=True)
+                        if temporary_audio.is_file() and temporary_audio.stat().st_size:
+                            temporary_audio.replace(cache_path)
+                    finally:
+                        temporary_audio.unlink(missing_ok=True)
         try:
             probe = ffprobe_metadata_strict(output_path)
             probed_profile = _profile_from_probe(probe, ownership)
