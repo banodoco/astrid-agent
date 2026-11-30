@@ -158,7 +158,7 @@ def inspect_inputs(inputs, *, host):
     return host.input_requirements(handle_ids=handles, file_map_port="asset_map", lineage_port="request.asset")
 
 
-def build(inputs, files, out, *, engine=None, check_runtime=False, publish_source=None):
+def build(inputs, files, out, *, engine=None, check_runtime=False, publish_source=None, execution_context=None):
     """Build the chosen trio, its bindings and media, and the controller transport."""
     # Source inspection checks its own tools during planning. Output composition
     # tools belong to execution, on the machine that will run after_outputs.
@@ -238,6 +238,9 @@ def build(inputs, files, out, *, engine=None, check_runtime=False, publish_sourc
             record["path"] = str(assets[binding])
     _shared("prepare").write_preparation(work / "preparation.json", preparation)
     stages.save_build_state(work, request=request, document=document, preparation=preparation, source=source, plan=plan, reference_assets=reference_assets)
+    state = stages.load_build_state(work, **({"execution_context": execution_context}
+                                            if execution_context is not None else {}))
+    commitment = stages.build_commitment_proposal(state)
     runtime_assets = {binding: path for binding, path in assets.items() if binding in bindings}
     remote = None
     # Remote live builds publish on the controller and check output tools on the worker.
@@ -248,7 +251,8 @@ def build(inputs, files, out, *, engine=None, check_runtime=False, publish_sourc
                 inputs=handoff["inputs"], descriptor=handoff["descriptor"],
                 idempotency={"h3_prepared_source": handoff["lineage"]})
     transport = facts.build_transport(
-        lineage=stages.source_asset_lineage(plan), preflight_source_video=False, remote=remote)
+        lineage=stages.source_asset_lineage(plan), preflight_source_video=False, remote=remote,
+        build_commitment=commitment)
     return {"workflow": _load_graph(trio), "bindings": bindings, "plan": plan, "assets": runtime_assets,
             "bundle": str(trio), "transport": transport}
 
@@ -262,7 +266,7 @@ def _load_graph(trio: Path):
                        schema_provider=get_authoring_schema_provider(on_demand_schemas=False)).workflow
 
 
-def after_outputs(job_dir, inputs, files, outputs, *, engine=None):
+def after_outputs(job_dir, inputs, files, outputs, *, engine=None, execution_context=None):
     """Compose the generated candidate and verify it; a failure raises and fails the job."""
     if engine is not None:
         _shared("engine_facts").install(engine)
@@ -275,7 +279,8 @@ def after_outputs(job_dir, inputs, files, outputs, *, engine=None):
     if not outputs:
         raise ValueError("h3 after_outputs received no generated output")
     work = _state_dir(job_dir)
-    state = stages.load_build_state(work)
+    state = stages.load_build_state(work, **({"execution_context": execution_context}
+                                            if execution_context is not None else {}))
     preparation, source = state["preparation"], state["source"]
     composition = compose_candidate(preparation=preparation, generated=outputs[0], source=source,
                                     out_dir=work / "compose")
@@ -291,7 +296,13 @@ def after_outputs(job_dir, inputs, files, outputs, *, engine=None):
         )
     facts.write_json_atomic(work / "verify.json", verification)
     _continuation_take(work, state, composition, facts)
-    return [composition["candidate"]["path"], *outputs[1:]]
+    paths = [composition["candidate"]["path"], *outputs[1:]]
+    if execution_context is None:
+        return paths
+    # Recheck before returning publication evidence as well as before compose.
+    # A worker-saved context or replacement digest is never consulted.
+    commitment = stages.verify_build_execution_context(state, execution_context)
+    return {"outputs": paths, "build_commitments": {commitment["output_role"]: commitment}}
 
 
 def _continuation_take(work, state, composition, facts) -> None:
