@@ -1152,3 +1152,40 @@ def test_timed_clip_guide_uses_bounded_loader_without_reference_slot(tmp_path):
     assert loader["inputs"]["frame_load_cap"] == 22
     assert loader["inputs"]["force_rate"] == 24
     assert compiled["capabilities"]["conditioning"] == []
+
+
+def test_timed_guide_boundary_refusals_precede_graph_assembly(tmp_path):
+    video, audio = tmp_path / "guide.mkv", tmp_path / "guide.wav"
+    _reference_media(video, "video")
+    _reference_media(audio, "audio")
+    for modality, path, at, match in (
+        ("video", video, 23, "overrun the delivered canvas"),
+        ("audio", audio, 24, "past the delivered audio track"),
+    ):
+        request = normalize_request({"version": 2, "prompt": "A scene.", "duration": 1, "media": [
+            {"id": "late", "asset": "guide", "role": "guide", "modality": modality, "at": at},
+        ]})
+        with pytest.raises(PreparationError, match=match):
+            prepare_request(request, asset_map={"guide": str(path)})
+
+
+def test_timed_guide_snapshot_selects_only_its_native_capability_and_loader(tmp_path):
+    from astrid.packs.h3_av.shared.contributions import snapshot_from_job
+    video, image = tmp_path / "guide.mkv", tmp_path / "guide.png"
+    _reference_media(video, "video")
+    Image.new("RGB", (32, 32)).save(image)
+    for modality, path in (("image", image), ("video", video)):
+        request = normalize_request({"version": 2, "prompt": "A scene.", "duration": 5, "media": [
+            {"asset": "guide", "role": "guide", "modality": modality, "at": 0},
+        ]})
+        prepared = prepare_request(request, asset_map={"guide": str(path)})
+        job = prepared["job"]
+        assert not job["placed"] and not job["conditioning"] and not job["grants"]
+        snapshot = snapshot_from_job(job).as_dict()
+        assert "guide" in snapshot["used_kinds"]
+        assert "reference" not in snapshot["used_kinds"]
+        assert "video_reference" not in snapshot["requirement_conditions"]
+        assert ("video_guide" in snapshot["requirement_conditions"]) == (modality == "video")
+        classes = {cls for row in snapshot["node_requirements"] for cls in row["classes"]}
+        assert ("VHS_LoadVideoFFmpeg" in classes) == (modality == "video")
+        assert "VHS_VideoCombine" in classes

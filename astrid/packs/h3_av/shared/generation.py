@@ -822,7 +822,7 @@ def build_generation_workflow(inputs: GenerationInputs):
                 {"slug": "ComfyUI-VideoHelperSuite", "source": "git",
                  "url": video_helper.repository,
                  "commit": video_helper.revision,
-                 "classes": (["VHS_LoadVideoFFmpeg"] if video_references or masked_edit else []) + ["VHS_VideoCombine"]},
+                 "classes": (["VHS_LoadVideoFFmpeg"] if video_references or masked_edit or any(row["modality"] == "video" for row in inputs.guides) else []) + ["VHS_VideoCombine"]},
             ],
         },
     )

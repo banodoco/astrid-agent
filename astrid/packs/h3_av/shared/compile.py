@@ -1198,8 +1198,10 @@ def _job_lowering_inputs(job: Mapping[str, Any], bindings: Mapping[str, Any], *,
         raise CompilationError("resolved job has duplicate conditioning occurrences")
     from .generation import guide_crop
     guide_rows = job.get("guides", [])
-    if not isinstance(guide_rows, (list, tuple)):
-        raise CompilationError("resolved job guides must be ordered rows")
+    if (not isinstance(guide_rows, (list, tuple))
+            or any(not isinstance(row, Mapping) or not isinstance(row.get("occurrence"), str)
+                   for row in guide_rows)):
+        raise CompilationError("resolved job guides must be ordered occurrence rows")
     guides = {row["occurrence"]: row for row in guide_rows}
     if (len(guides) != len(guide_rows) or set(guides) & (set(conditioning) | {row["occurrence"] for row in placed})):
         raise CompilationError("guide occurrences must be distinct from owners and references")
@@ -1405,7 +1407,7 @@ def _lower_job_references(state: dict[str, Any]) -> None:
         guides.append({**row, "binding": binding})
     if guides:
         # Do not emit a graph whose selected native capability or loader was
-        # not admitted. The guide fact projection is a separate bounded seam.
+        # not admitted.
         snapshot = job["contribution_snapshot"]["document"]
         if "guide" not in snapshot["used_kinds"]:
             raise CompilationError("timed guide capability is missing from the admitted snapshot")

@@ -282,7 +282,7 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
     if prefix_conflict:
         raise PreparationError(prefix_conflict)
     placed, grants, conditioning, bindings = [], [], [], []
-    guides = []
+    timed_guides = []
     guide_positions: dict[tuple[str, int], str] = {}
     by_asset = {row["asset"]: row for row in assets}
     by_name = {row.get("id", row["occurrence_id"]): row["occurrence_id"] for row in value["media"]}
@@ -319,7 +319,7 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
             if position in guide_positions:
                 raise PreparationError(f"guides {guide_positions[position]} and {name} share the same {stream} guide frame {frame}")
             guide_positions[position] = name
-            guides.append({"occurrence": occurrence, "id": name, "asset": item["asset"],
+            timed_guides.append({"occurrence": occurrence, "id": name, "asset": item["asset"],
                            "modality": modality, "status": "soft", "requested_at": json_times(item["at"]),
                            "resolved_frame": frame, "source_range": list(selected), **crop})
             continue
@@ -417,8 +417,8 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
         passes=({"id": "pass-1"},), branches=({"id": "omni", "encoder": "Omni"},)))
     # Keep historical no-guide jobs byte-compatible.
     job.pop("guides", None)
-    if guides:
-        job["guides"] = guides
+    if timed_guides:
+        job["guides"] = timed_guides
     job = json.loads(json.dumps(json_times(job)))
     from .contributions import snapshot_for_job, snapshot_from_job
     if admitted_snapshot is None:

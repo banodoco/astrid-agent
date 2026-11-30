@@ -1070,3 +1070,18 @@ def test_native_v2_timed_guides_refuse_collisions_and_edit_reference_alias(tmp_p
                        "range": [0, 1], "edit": [{"stream": "video", "during": [0, 1], "guides": ["first"]}]}
     with pytest.raises(H3RequestError, match="timed guide, not a reference"):
         normalize_request(raw)
+
+
+def test_native_v2_captured_continuation_with_timed_guide_refuses(tmp_path):
+    source = tmp_path / "source.mkv"
+    still = tmp_path / "still.png"
+    _av(source, frames=48, color="blue", frequency=440)
+    Image.new("RGB", (32, 32), "red").save(still)
+    request = normalize_request({"version": 2, "prompt": "Continue.", "duration": 5,
+                                 "continuation": True, "media": [
+        {"asset": "source", "role": "timeline", "modality": "video", "at": 0, "range": [0, 2]},
+        {"asset": "guide", "role": "guide", "modality": "image", "at": -1},
+    ]})
+    prepared = prepare_request(request, asset_map={"source": str(source), "guide": str(still)})
+    with pytest.raises(CompilationError, match="timed guides with captured continuation are unavailable"):
+        compile_preparation(prepared, out_dir=tmp_path / "compiled")
