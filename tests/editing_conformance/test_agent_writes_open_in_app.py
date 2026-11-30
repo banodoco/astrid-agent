@@ -1020,6 +1020,32 @@ def test_native_params_saved_child_loader(tmp_path):
     assert clip['params'] == expected
 
 
+def assert_requested_parent_edit(operation, loaded):
+    """Check the requested result, independently of the writer's output."""
+    clips = {clip['id']: clip for clip in loaded['config']['clips']}
+    if operation in ('clip.move', 'placement.move'):
+        assert clips['video']['at'] == 2
+    elif operation == 'clip.trim':
+        assert tuple(clips['video'][k] for k in ('at', 'from', 'to', 'hold')) == (1, 0.2, 0.8, 0.6)
+    elif operation == 'clip.split':
+        assert tuple(clips['video'][k] for k in ('at', 'from', 'to')) == (1, 0, 0.5)
+        assert tuple(clips['video-right'][k] for k in ('at', 'from', 'to')) == (1.5, 0.5, 1)
+    elif operation == 'clip.set':
+        assert clips['video'].get('hold') == 0.5
+    elif operation == 'clip.set-params':
+        assert clips['video'].get('params') == {'fixture': 1}
+    elif operation == 'clip.add':
+        assert {k: clips['extra-image'].get(k) for k in ('id', 'clipType', 'track', 'at', 'hold', 'params')} == {
+            'id': 'extra-image', 'clipType': 'text', 'track': 'picture', 'at': 3,
+            'hold': 1, 'params': {'text': 'fixture'}}
+    elif operation == 'clip.delete':
+        assert 'extra-image' not in clips
+    elif operation == 'track.create':
+        assert any(t['id'] == 'extra' and t['kind'] == 'visual' for t in loaded['tracks'])
+    elif operation == 'track.set':
+        assert next(t for t in loaded['tracks'] if t['id'] == 'picture').get('label') == 'Qualified'
+
+
 @pytest.mark.parametrize('operation', ['doc.patch', 'media.admit', 'producer.guard', 'timeline.init', 'timeline.assembled-target', 'timeline.duplicate', 'shot.set', 'text-binding.set', 'timeline.inverse', 'timeline.restore', 'occurrence.create', 'occurrence.delete', 'occurrence.duplicate',
                                        'occurrence.fork', 'occurrence.place-shared', 'clip.anchor', 'occurrence.add-media', 'occurrence.swap-media', 'shot.pool', 'placement.create', 'placement.unplace', 'placement.move', 'clip.move', 'clip.trim', 'clip.split', 'clip.set', 'clip.set-params',
                                        'clip.add', 'clip.set-element', 'clip.add-media', 'clip.swap-media', 'clip.duplicate-media', 'clip.delete', 'track.create', 'track.set'])
@@ -1283,6 +1309,24 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         command = capture_track_create(original, 'parent', {'id': 'extra', 'kind': 'visual'})
     else:
         command = capture_track_set(original, 'parent/track:picture', values={'label': 'Qualified'})
+    # The original state is a concrete no-op witness. Run the same App and
+    # requested-result assertion against it before executing the command.
+    if operation in ('clip.move', 'placement.move', 'clip.trim', 'clip.split', 'clip.set',
+                     'clip.set-params', 'clip.add', 'clip.delete', 'track.create', 'track.set'):
+        before_parent = original['parent']
+        before_path = tmp_path / 'before-provider.json'
+        before_path.write_text(json.dumps({'config': before_parent['config'],
+                                           'registry': before_parent['registry'],
+                                           'bundle': before_parent['config']['bundle']}))
+        before_result = open_bundle(before_path)
+        assert before_result.returncode == 0, before_result.stderr
+        before_loaded = json.loads(before_result.stdout)
+        # This was the old self-comparison: it accepts the unedited state.
+        fields = ('id', 'track', 'asset', 'at', 'from', 'to', 'hold', 'volume', 'opacity', 'params')
+        assert [{k: c[k] for k in fields if k in c} for c in before_loaded['config']['clips']] == [
+            {k: c[k] for k in fields if k in c} for c in before_parent['config']['clips']]
+        with pytest.raises((AssertionError, KeyError)):
+            assert_requested_parent_edit(operation, before_loaded)
     plan = execute(original, [command, *extra_commands], verified_media=verified, inverse_records=inverse_records, closures=closures, resolve_inputs=resolver, schema_inputs=schema_inputs, realm_id=realm_id)
     assert plan.commands[0]['op'] == ('doc.patch' if operation == 'timeline.init' else operation)
     if operation == 'timeline.assembled-target':
@@ -1381,6 +1425,7 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     loaded = json.loads(result.stdout)
     assert {'image', 'video', 'audio'}.issubset({clip['id'] for clip in loaded['config']['clips']})
     assert loaded['transcriptReferences']['associations']
+    assert_requested_parent_edit(operation, loaded)
     if operation == 'timeline.init':
         assert (parent['name'], parent['slug']) == ('Fixture init', 'fixture-init')
         assert loaded['config']['output'] == GOLDEN['app_parent']['config']['output']
