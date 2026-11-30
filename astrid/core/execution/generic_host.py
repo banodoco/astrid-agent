@@ -1854,8 +1854,9 @@ def _renderer_selection(record: "CapabilityRecord", task_data: Mapping[str, Any]
     from astrid.core.rendering.contracts import FFMPEG_RENDERER_ID, REMOTION_RENDERER_ID
     check = record.preflight.get("remotion")
     check = check if isinstance(check, Mapping) else {}
-    remotion_ok = check.get("ok") is True
-    reason = None if remotion_ok else str(check.get("reason") or "remotion check failed")
+    deferred = check.get("pending") is True
+    remotion_ok = None if deferred else check.get("ok") is True
+    reason = None if remotion_ok or deferred else str(check.get("reason") or "remotion check failed")
     requested = _task_selector(task_data)
     if requested is None:
         selector, chosen_by = (REMOTION_RENDERER_ID if remotion_ok else FFMPEG_RENDERER_ID), "host"
@@ -1873,21 +1874,23 @@ def _renderer_selection(record: "CapabilityRecord", task_data: Mapping[str, Any]
 
 
 def _route_omitted_selector(selection: dict[str, Any], timeline: Any) -> bool:
-    """Refine a host-chosen selection with content and report structural Remotion need.
+    """Refine a host-chosen selection and report whether availability must be checked.
 
     Admission only knows whether this host can run Remotion; the config arrives
     with the materialized inputs. FFmpeg when its structural check accepts the
     timeline, Remotion (when runnable) otherwise. An unreadable timeline keeps
     the availability default.
     """
-    if selection.get("chosen_by") != "host" or not isinstance(timeline, (str, os.PathLike)):
+    if selection.get("chosen_by") != "host":
         return False
+    if not isinstance(timeline, (str, os.PathLike)):
+        return True
     try:
         config = json.loads(Path(timeline).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return False
+        return True
     if not isinstance(config, Mapping):
-        return False
+        return True
     from astrid.core.rendering.routing import choose_renderer, remotion_routing_reasons
 
     reasons = remotion_routing_reasons(config)
@@ -8028,7 +8031,7 @@ class GenericPackHost:
                             "remotion" not in record.preflight
                             or record.preflight["remotion"].get("pending")
                         ) else {
-                            "ok": False,
+                            "ok": False, "pending": True,
                             "reason": "full Remotion validation required for current host context",
                         }
                     )
@@ -13265,9 +13268,8 @@ class GenericPackHost:
                 # so an omitted selector is decided by content here, before the child.
                 needs_remotion = _route_omitted_selector(renderer_selection, inputs.get("timeline"))
                 if needs_remotion:
-                    # Unsupported timeline structure may require Remotion. Its
-                    # expensive server-owned validation remains mandatory
-                    # before launching that renderer.
+                    # Unsupported or unreadable content needs the availability
+                    # default, backed by server-owned validation.
                     self.preflight(capability_id, full_remotion=True)
                     record = self.capabilities[capability_id]
                     _terminal["record"] = record

@@ -3039,6 +3039,9 @@ def test_default_ffmpeg_skips_remotion_probe_until_timeline_requires_it(tmp_path
     world.run(timeline=media, name="media")
     assert world.child_argv()[:2] == ["--selector", "rendering.ffmpeg"]
     assert counts == {"validation": 0, "status": 0}
+    selection = world.runtime.settlements[0][2]["result"]["renderer_selection"]
+    assert selection["remotion_ok"] is None
+    assert selection["remotion_reason"] is None
 
     titled = _sdk_cut_list(24, [48], audio=False)
     titled["clips"].append({
@@ -3049,6 +3052,18 @@ def test_default_ffmpeg_skips_remotion_probe_until_timeline_requires_it(tmp_path
     assert world.child_argv()[:2] == ["--selector", "rendering.remotion"]
     assert counts["validation"] >= 1
     assert counts["status"] >= 1
+
+
+def test_unreadable_timeline_requires_availability_check(tmp_path):
+    from astrid.core.execution.generic_host import _route_omitted_selector
+
+    selection = {"chosen_by": "host", "remotion_ok": None}
+    invalid = tmp_path / "invalid.json"
+    invalid.write_text("not json", encoding="utf-8")
+    non_object = tmp_path / "array.json"
+    non_object.write_text("[]", encoding="utf-8")
+    for timeline in (None, tmp_path / "missing.json", invalid, non_object):
+        assert _route_omitted_selector(selection, timeline) is True
 
 
 @pytest.mark.parametrize("remotion_ok", [True, False])
