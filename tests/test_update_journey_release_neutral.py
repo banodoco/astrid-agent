@@ -12,6 +12,7 @@ def test_update_journey_has_no_release_specific_names_or_pins():
              if p.name != 'test_journey_update_rollback.py']
     paths = scripts + tests + [ROOT / '.github/workflows/journey.yml',
              ROOT / 'scripts/journey_matrix.py', ROOT / 'scripts/journey_hosted_update.py',
+             ROOT / 'tests/journey_update_fixtures.py',
              ROOT / 'docs/qualification/update-rollback-leg.md',
              ROOT / 'docs/qualification/update-forced-order.md',
              ROOT / 'docs/qualification/update-hosted-failure-injection.md',

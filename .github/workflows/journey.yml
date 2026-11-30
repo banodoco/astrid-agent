@@ -325,6 +325,7 @@ jobs:
         shell: bash
         env:
           CANDIDATE: ${{ steps.automatic_candidate.outputs.candidate || inputs.candidate }}
+          EXPLICIT_CANDIDATE: ${{ inputs.candidate || '' }}
           DRIVER_AGENT_REF: ${{ github.workflow_sha }}
           WORKFLOW_REPOSITORY: ${{ github.repository }}
           # The pinned default is for automatic push/schedule runs only; a dispatched or called direct row must name it.
@@ -379,6 +380,8 @@ jobs:
                                        or os.environ["M4_4A_BACKEND_ONLY"].lower() == "true"):
               raise SystemExit("update_rollback_only cannot be combined with another leg selection")
           if update_rollback_only:
+              if not os.environ.get("EXPLICIT_CANDIDATE", ""):
+                  raise SystemExit("update_rollback_only requires an explicit candidate JSON")
               if not re.fullmatch(r"[1-9][0-9]*", os.environ["SERVED_RELEASE"]):
                   raise SystemExit("served_release must be a positive integer")
               for key in ("SERVED_APP_SHA", "OLD_LAUNCHER_REF", "STOPPED_PATH_AGENT_REF"):
