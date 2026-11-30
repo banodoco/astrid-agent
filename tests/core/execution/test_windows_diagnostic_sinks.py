@@ -49,7 +49,7 @@ def test_bridge_unavailable_windows_pipe_flags_cannot_mask_cleanup_error(monkeyp
 def test_windows_startup_diagnostic_requires_private_handle_and_fixed_fields(monkeypatch, private):
     rows = []
     monkeypatch.setattr(generic_host, "_STARTUP_OBSERVATION_ENABLED", True)
-    monkeypatch.setattr(generic_host, "os", SimpleNamespace(
+    monkeypatch.setattr(generic_host, "filesystem", SimpleNamespace(
         fstat=lambda fd: SimpleNamespace(st_mode=stat.S_IFREG),
         getpid=lambda: 123,
         write=lambda fd, frame: rows.append((fd, frame)),
@@ -76,7 +76,7 @@ def test_service_startup_timing_reaches_pipe_once_per_phase(monkeypatch, capsys)
     monkeypatch.setattr(generic_host, "_STARTUP_TIMING_SEEN", set())
     monkeypatch.setattr(generic_host, "_STARTUP_TIMING_LAST", 10.0)
     monkeypatch.setattr(generic_host.time, "monotonic", lambda: 10.125)
-    monkeypatch.setattr(generic_host, "os", SimpleNamespace(
+    monkeypatch.setattr(generic_host, "filesystem", SimpleNamespace(
         fstat=lambda fd: SimpleNamespace(st_mode=stat.S_IFIFO),
     ))
     generic_host._emit_startup_phase("discovery_done")
