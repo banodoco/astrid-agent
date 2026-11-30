@@ -303,31 +303,6 @@ def test_build_render_command_is_pure_and_preserves_stream_copy(
     assert not (tmp_path / "outputs").exists()
 
 
-def test_audio_cache_key_tracks_content_timing_and_encode_profile(tmp_path: Path) -> None:
-    timeline_path, assets_path = _write_inputs(tmp_path)
-    timeline = json.loads(timeline_path.read_text())
-    registry = json.loads(assets_path.read_text())
-    key = ffmpeg._audio_cache_path(timeline, registry, assets_path, tmp_path)
-    changed = json.loads(json.dumps(timeline))
-    changed["clips"][1]["from"] = 0.25
-    assert ffmpeg._audio_cache_path(changed, registry, assets_path, tmp_path) != key
-    source = tmp_path / "source.mp4"
-    source.write_bytes(b"changed source bytes")
-    assert ffmpeg._audio_cache_path(timeline, registry, assets_path, tmp_path) != key
-
-
-def test_cached_audio_muxes_by_copy(tmp_path: Path) -> None:
-    argv = ["ffmpeg", "-i", "picture.mp4", "-filter_complex", "[x]anull[aout]",
-            "-map", "[vout]", "-map", "[aout]", "-c:v", "libx264", "-c:a", "aac",
-            "-b:a", "192k", "output.mp4"]
-    cached = ffmpeg._use_cached_audio(argv, tmp_path / "mix.m4a")
-    assert cached[-1] == "output.mp4"
-    assert cached.index(str(tmp_path / "mix.m4a")) < cached.index("-map")
-    assert "1:a:0" in [cached[i + 1] for i, arg in enumerate(cached[:-1]) if arg == "-map"]
-    assert cached[cached.index("-c:a") + 1] == "copy"
-    assert "aac" not in cached and "192k" not in cached
-
-
 def test_build_render_command_encodes_visual_only_without_synthesizing_silence(
     tmp_path: Path,
 ) -> None:
@@ -441,9 +416,8 @@ def test_protocol_render_returns_explicit_rendered_audio_result(
     assert fragment["renderer"] == "ffmpeg"
     assert seen["calls"][0][-1] == str(tmp_path / "outputs" / "result.mp4")
     assert seen["calls"][0][seen["calls"][0].index("-c:a") + 1] == "aac"
-    assert seen["calls"][1][seen["calls"][1].index("-c:a") + 1] == "copy"  # extract cached stream
-    assert seen["calls"][2][seen["calls"][2].index("-c:a") + 1] == "copy"  # cached mux
-    assert "aac" not in seen["calls"][2]
+    assert len(seen["calls"]) == 2  # One render per invocation; no AAC extraction.
+    assert seen["calls"][1][seen["calls"][1].index("-c:a") + 1] == "aac"
     assert validate.call_count == 2
 
 
