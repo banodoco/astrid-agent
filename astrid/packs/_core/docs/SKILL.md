@@ -79,8 +79,7 @@ Commands run through the launcher (see the note above), so they work from a term
 
 ## Start here
 
-Run Astrid commands through the launcher and SDK scripts with the Python shown at the top of this
-synced skill. The Runtime owns all work; find it only through these commands.
+Run Astrid commands through the installed launcher. The Runtime owns all work; find it only through these commands.
 
 1. Run `astrid status` to see the Runtime, selected project and recent timelines.
 2. Find work with `astrid projects list` and `astrid timelines list --recent`.
