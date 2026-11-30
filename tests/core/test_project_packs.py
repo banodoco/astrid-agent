@@ -129,6 +129,15 @@ def test_reads_lazy_and_init_explicit():
     created=packs.init_project_pack('realm','project');assert (Path(created['packRoot'])/'pack.yaml').is_file()
     assert packs.init_project_pack('realm','project')['packId']==created['packId']
 
+
+def test_authoring_root_defaults_to_runtime_data_root(monkeypatch, tmp_path):
+    monkeypatch.delenv(packs.ROOT_ENV, raising=False)
+    data_root = tmp_path / 'installed-data'
+    monkeypatch.setenv('ASTRID_RUNTIME_DATA_ROOT', str(data_root))
+    monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path / 'xdg-data'))
+
+    assert packs.authoring_root() == data_root / 'project-packs'
+
 def test_immutable_snapshot_old_pin_retained():
     root,directory,_=seed();first=packs.admit_project_pack('realm','project');record=first['elements'][0]
     snapshot=Path(record['snapshot']['root'])/record['snapshot']['componentPath'];original=snapshot.read_bytes()
