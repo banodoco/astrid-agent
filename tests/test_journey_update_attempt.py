@@ -46,7 +46,7 @@ def setup_attempt(tmp_path, monkeypatch, fail=None):
     (tmp_path / 'old/public/install-manifest.json').write_text('{}')
     monkeypatch.setattr(attempt.live, 'install_served', lambda **kwargs: {'ok': True, 'installed': {'release': 21, **SERVED}})
     monkeypatch.setattr(attempt.gates, 'admission', lambda x: [])
-    monkeypatch.setattr(attempt, 'media_files', lambda *args: None)
+    monkeypatch.setattr(attempt, 'assert_fixture_and_tool_isolation', lambda *args: None)
     def fixture(**kwargs):
         if fail == 'fixture':
             raise RuntimeError('save failed')
@@ -68,7 +68,7 @@ def setup_attempt(tmp_path, monkeypatch, fail=None):
     new = {'tuple': {'release': 22, 'agent': 'candidate-agent', 'runtime': 'candidate-runtime'}, 'manifest_sha256': installed_hash, 'health': {'identity': {'release': 22}}}
     monkeypatch.setattr(attempt, 'observe', lambda *args: old if not (ev / 'update.json').exists() else new)
     monkeypatch.setattr(attempt.journey, 'runtime_processes', lambda *args: [])
-    return dict(candidate=candidate, app=app, served_app=tmp_path / 'old', agent=tmp_path / 'agent', run_root=root, evidence=ev, served_release=21, served_app_sha=SERVED['app'])
+    return dict(candidate=candidate, app=app, served_app=tmp_path / 'old', agent=tmp_path / 'agent', run_root=root, evidence=ev, media=tmp_path / 'media', served_release=21, served_app_sha=SERVED['app'])
 
 
 def test_fixture_failure_stops_before_fault(tmp_path, monkeypatch):
@@ -365,3 +365,47 @@ def test_assemble_receipt_validates_real_saved_projection_inputs(tmp_path):
         raw=candidate['manifest'].encode(), reupdate=stages['reupdate']['record'], final=stages['reupdate']['installed'])
     assert errors == []
     assert json.loads((tmp_path / 'complete-receipt.json').read_text())['stages']
+
+
+def test_preinstall_checks_both_tools_and_manager_paths_and_records_result(tmp_path, monkeypatch):
+    import subprocess
+    media = tmp_path / 'media'
+    media.mkdir()
+    for name in ('image.png', 'video.mkv', 'audio.wav'):
+        (media / name).write_bytes(b'fixture')
+    monkeypatch.setenv('PATH', '/installer')
+    monkeypatch.setattr(attempt.subprocess, 'run', lambda *a, **k: subprocess.CompletedProcess(a, 0, 'PATH=/manager\n', ''))
+    monkeypatch.setattr(attempt.shutil, 'which', lambda tool, path: None)
+    attempt.assert_fixture_and_tool_isolation(media, tmp_path)
+    record = json.loads((tmp_path / 'fixture-preinstall-tools.json').read_text())
+    assert record['paths']['manager'] == '/manager'
+    assert all(value is None for row in record['resolved'].values() for value in row.values())
+    for tool in ('ffmpeg', 'ffprobe'):
+        for path in ('/installer', '/manager', '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'):
+            monkeypatch.setattr(attempt.shutil, 'which', lambda name, path, target=tool, selected=path: '/host/' + name if name == target and path == selected else None)
+            with pytest.raises(ValueError, match='fixture-preinstall: host media tool visible'):
+                attempt.assert_fixture_and_tool_isolation(media, tmp_path)
+    (media / 'audio.wav').unlink()
+    with pytest.raises(ValueError, match='fixture-preinstall: missing or empty media'):
+        attempt.assert_fixture_and_tool_isolation(media, tmp_path)
+
+
+def test_preinstall_failure_prevents_install_and_fixture_uses_prepared_media(tmp_path, monkeypatch):
+    args = setup_attempt(tmp_path, monkeypatch)
+    order = []
+    def check(media, evidence):
+        order.append(('check', media))
+        raise ValueError('fixture-preinstall: ffprobe visible')
+    monkeypatch.setattr(attempt, 'assert_fixture_and_tool_isolation', check)
+    monkeypatch.setattr(attempt.live, 'install_served', lambda **kw: pytest.fail('installer must not start'))
+    report = attempt.collect(**args)
+    assert order == [('check', args['media'])]
+    assert 'fixture-preinstall' in report['failure']
+    monkeypatch.setattr(attempt, 'assert_fixture_and_tool_isolation', lambda media, evidence: order.append(('check', media)))
+    monkeypatch.setattr(attempt.live, 'install_served', lambda **kw: order.append(('install', None)) or {'installed': {'release': 21, **SERVED}})
+    def fixture(**kw):
+        order.append(('fixture', kw['media']))
+        raise ValueError('stop after fixture')
+    monkeypatch.setattr(attempt.live, 'fixture_served', fixture)
+    attempt.collect(**args)
+    assert order[-3:] == [('check', args['media']), ('install', None), ('fixture', args['media'])]

@@ -58,12 +58,19 @@ def test_old_workflow_script_steps_reach_network_boundary(tmp_path):
     (tmp_path / 'served-app/public/install').write_text('fake installer')
     for name in ('index.html', 'build.json'):
         (tmp_path / 'served-app/dist' / name).write_text('{}')
-    for name in ('sudo', 'ffmpeg'):
-        fake = tmp_path / 'bin' / name
-        fake.write_text('#!/bin/sh\nexit 0\n')
-        fake.chmod(0o755)
+    sudo = tmp_path / 'bin/sudo'
+    sudo.write_text('#!/bin/sh\nif [ "$2" = remove ]; then rm -f "$FAKE_BIN/ffmpeg"; fi\n')
+    sudo.chmod(0o755)
+    ffmpeg = tmp_path / 'bin/ffmpeg'
+    ffmpeg.write_text('#!/bin/sh\nfor last do :; done\nprintf media > "$last"\n')
+    ffmpeg.chmod(0o755)
     (tmp_path / 'fake/sitecustomize.py').write_text(textwrap.dedent('''
-        from scripts import ci_journey, journey_hosted_update
+        from scripts import ci_journey, journey_hosted_update, journey_update_attempt
+        import os
+        def assert_isolated(media, evidence):
+            assert not os.path.exists(os.environ["FAKE_BIN"] + "/ffmpeg")
+            assert all((media / name).read_text() == "media" for name in ("image.png", "video.mkv", "audio.wav"))
+        journey_update_attempt.assert_fixture_and_tool_isolation = assert_isolated
         ci_journey.assert_runner_identity = lambda *a: None
         ci_journey.assert_host_available = lambda *a, **kw: None
         ci_journey._manager_probe = lambda *a, **kw: 'systemd 255'
@@ -77,13 +84,14 @@ def test_old_workflow_script_steps_reach_network_boundary(tmp_path):
     '''))
     env = dict(os.environ, RUNNER_TEMP=str(tmp_path), RUN_ROOT=str(tmp_path / 'run'), SERVED_RELEASE='31', SERVED_APP_SHA='c' * 40,
                PYTHONPATH=f'{tmp_path}/fake:{ROOT}', PATH=f'{tmp_path}/bin:{os.environ["PATH"]}',
-               CANDIDATE=json.dumps(candidate), GITHUB_OUTPUT=str(tmp_path / 'github-output'))
+               FAKE_BIN=str(tmp_path / 'bin'), CANDIDATE=json.dumps(candidate), GITHUB_OUTPUT=str(tmp_path / 'github-output'))
     def run(name):
         return subprocess.run(['bash', '-c', step(name)], cwd=tmp_path, env=env, text=True, capture_output=True)
     (tmp_path / 'candidate.json').write_text(json.dumps(candidate))
     for name in ('Initialize update journey report', 'Prepare fixture media'):
         result = run(name)
         assert result.returncode == 0, result.stdout + result.stderr
+    assert WORKFLOW.index('- name: Prepare fixture media') < WORKFLOW.index('- name: Establish isolated Linux user service manager') < WORKFLOW.index('- name: Run hosted update and rollback journey')
     result = run('Run hosted update and rollback journey')
     assert result.returncode == 1, result.stdout + result.stderr
     report = json.loads((tmp_path / 'update-attempt/report.json').read_text())

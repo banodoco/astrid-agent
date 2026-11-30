@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import time
@@ -70,6 +71,24 @@ def media_files(path):
     for command in commands:
         subprocess.run(command, check=True, capture_output=True, timeout=120)
 
+
+
+def assert_fixture_and_tool_isolation(media, evidence):
+    """Fail before installation if fixture files or host tool isolation are missing."""
+    for name in ('image.png', 'video.mkv', 'audio.wav'):
+        file = media / name
+        if not file.is_file() or file.stat().st_size == 0:
+            raise ValueError(f'fixture-preinstall: missing or empty media {file}')
+    manager = subprocess.run(['systemctl', '--user', 'show-environment'], check=True,
+                             capture_output=True, text=True, timeout=30)
+    manager_path = next((line[5:] for line in manager.stdout.splitlines() if line.startswith('PATH=')), '')
+    paths = {'installer': os.environ.get('PATH', ''), 'manager': manager_path,
+             'system-default': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'}
+    found = {scope: {tool: shutil.which(tool, path=path) if path else None
+                     for tool in ('ffmpeg', 'ffprobe')} for scope, path in paths.items()}
+    _write(evidence / 'fixture-preinstall-tools.json', {'paths': paths, 'resolved': found})
+    if any(location for tools in found.values() for location in tools.values()):
+        raise ValueError(f'fixture-preinstall: host media tool visible on PATH: {found}')
 
 def verify_fault_cleanup(fault_dir, operation, evidence, *, run=subprocess.run):
     """Check the owned arm and drop-in are gone and the worker is inactive."""
@@ -341,7 +360,7 @@ def lifecycle_observation(*, root, data, evidence, app, agent, candidate, manife
             'service_manager_prerequisite': prerequisite, 'service_manager': manager}
 
 
-def collect(*, candidate, app, served_app, agent, run_root, evidence, served_release, served_app_sha):
+def collect(*, candidate, app, served_app, agent, run_root, evidence, media, served_release, served_app_sha):
     """Capture early stages in execution order; never interpret a partial run as a pass."""
     report = {'status': 'failed', 'stages': {name: 'not-run' for name in STAGES},
               'post_update_identity': 'not-run', 'failure': None, 'failures': {}, 'cleanup': 'not-run'}
@@ -362,6 +381,8 @@ def collect(*, candidate, app, served_app, agent, run_root, evidence, served_rel
                 raw = (app / 'public/install-manifest.json').read_bytes()
                 manifest = json.loads(raw)
                 admit_candidate(raw, candidate, served_release=served_release)
+                stage = 'fixture-preinstall'
+                assert_fixture_and_tool_isolation(media, evidence)
                 stage = 'admission'
                 routes, types = hosted.page_routes(served_app / 'dist')
                 routes.update(hosted.release_routes(served_app, (served_app / 'public/install-manifest.json').read_bytes()))
@@ -376,8 +397,7 @@ def collect(*, candidate, app, served_app, agent, run_root, evidence, served_rel
                 report['stages'][stage] = 'pass'
                 _write(evidence / 'report.json', report)
                 stage = 'fixture'
-                media_files(run_root / 'media')
-                fixture = live.fixture_served(root=root, data=data, evidence=evidence / stage, media=run_root / 'media')
+                fixture = live.fixture_served(root=root, data=data, evidence=evidence / stage, media=media)
                 errors = gates.fixture({'stages': [{'stage': stage, **fixture}]})
                 if errors:
                     raise ValueError('; '.join(errors))
@@ -515,14 +535,14 @@ def collect(*, candidate, app, served_app, agent, run_root, evidence, served_rel
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    for name in ('candidate', 'app', 'served-app', 'agent', 'run-root', 'evidence'):
+    for name in ('candidate', 'app', 'served-app', 'agent', 'run-root', 'evidence', 'media'):
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--served-release', type=int, required=True)
     parser.add_argument('--served-app-sha', required=True)
     args = parser.parse_args(argv)
     with unwind_on_sigterm():
         report = collect(candidate=json.loads(args.candidate.read_text()), app=args.app.resolve(),
-                         served_app=args.served_app.resolve(), agent=args.agent.resolve(), run_root=args.run_root.resolve(), evidence=args.evidence.resolve(), served_release=args.served_release, served_app_sha=args.served_app_sha)
+                         served_app=args.served_app.resolve(), agent=args.agent.resolve(), run_root=args.run_root.resolve(), evidence=args.evidence.resolve(), media=args.media.resolve(), served_release=args.served_release, served_app_sha=args.served_app_sha)
     print(json.dumps(report, indent=2), flush=True)
     return 0 if report['status'] == 'pass' else 1
 

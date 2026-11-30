@@ -1699,9 +1699,11 @@ jobs:
           test -z "$(git status --porcelain --untracked-files=no)"
       - name: Prepare fixture media
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y ffmpeg
           python -c 'import sys; from pathlib import Path; from scripts.journey_update_attempt import media_files; media_files(Path(sys.argv[1]))' "$RUNNER_TEMP/update-media-preflight"
+          sudo apt-get remove -y ffmpeg
       - name: Establish isolated Linux user service manager
         timeout-minutes: 3
         run: bash agent/scripts/ci_linux_user_manager.sh "$RUN_ROOT"
@@ -1713,7 +1715,7 @@ jobs:
           python -u -m scripts.journey_hosted_update run-journey \
             --candidate "$RUNNER_TEMP/candidate.json" --app "$PWD/app" --served-app "$PWD/served-app" \
             --served-release "$SERVED_RELEASE" --served-app-sha "$SERVED_APP_SHA" --agent "$PWD/candidate-agent" \
-            --run-root "$RUN_ROOT" --evidence "$RUNNER_TEMP/update-attempt"
+            --run-root "$RUN_ROOT" --evidence "$RUNNER_TEMP/update-attempt" --media "$RUNNER_TEMP/update-media-preflight"
       - name: Clean up worker fault and hosted intercept
         if: always()
         run: |
