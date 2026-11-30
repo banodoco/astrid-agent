@@ -166,13 +166,20 @@ jobs:
               def __init__(self):
                   self.by_id = {}
                   self.completed_calls = set()
+                  self.skipped_calls = set()
 
               def pytest_collection_finish(self, session):
                   self.by_id.update((item.nodeid, "not_run") for item in session.items)
 
               def pytest_runtest_logreport(self, report):
-                  if report.when == "call" and not (report.skipped or getattr(report, "originally_skipped", False)):
+                  if report.when == "call":
+                      if report.skipped or getattr(report, "originally_skipped", False):
+                          self.skipped_calls.add(report.nodeid)
+                          self.by_id[report.nodeid] = "skipped"
+                          return
                       self.completed_calls.add(report.nodeid)
+                  if report.nodeid in self.skipped_calls:
+                      return
                   if report.failed:
                       self.by_id[report.nodeid] = "failed" if report.when == "call" else "error"
                   elif report.when == "call" or report.skipped:
@@ -203,7 +210,7 @@ jobs:
               )
           finally:
               missing = expected_ids - outcomes.by_id.keys()
-              unexecuted = (expected_ids & outcomes.by_id.keys()) - outcomes.completed_calls
+              unexecuted = (expected_ids & outcomes.by_id.keys()) - outcomes.completed_calls - outcomes.skipped_calls
               if missing or unexecuted:
                   messages = ["Cannot generate by-id.json: operation coverage is incomplete"]
                   messages.extend(f"Missing operation test: {node_id}" for node_id in sorted(missing))
@@ -220,6 +227,9 @@ jobs:
                   json.dumps(outcomes.by_id, indent=2, sort_keys=True) + "\n",
                   encoding="utf-8",
               )
+          skipped = expected_ids & outcomes.skipped_calls
+          if skipped:
+              raise SystemExit("\n".join(f"Skipped operation test: {node_id}" for node_id in sorted(skipped)))
           raise SystemExit(status)
           PY
           } 2>&1 | tee "$REPORT_DIR/pytest.log"
