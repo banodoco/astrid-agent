@@ -1126,7 +1126,7 @@ def assert_text_binding(bindings, pin):
 
 
 def assert_pool_selection(loaded, pin):
-    assert loaded['config']['app']['astrid']['pool'] == [pin['asset']]
+    assert loaded['config'].get('app', {}).get('astrid', {}).get('pool') == [pin['asset']]
     assert_media_selection(loaded, pin)
 
 
@@ -1521,7 +1521,7 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     elif operation == 'text-binding.set':
         from astrid.sdk.timeline._command_state import State
         owner_shot = State(saved).occurrence('occurrence:occ-A')['shot_id']
-        bindings = saved['shots'][owner_shot]['payload']['text_bindings']
+        bindings = saved['shots'][owner_shot]['payload'].get('text_bindings', [])
         assert_text_binding(bindings, text_pin)
         corrupted = copy.deepcopy(bindings)
         binding = next(binding for binding in corrupted if binding.get('kind') == 'voiceover_script')
