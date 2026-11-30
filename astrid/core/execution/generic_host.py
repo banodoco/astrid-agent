@@ -10464,7 +10464,7 @@ class GenericPackHost:
             managed_preparation=managed_preparation,
             remotion_selected=(
                 inputs.get("selector") == "rendering.remotion"
-                if getattr(record.adapter, "remotion", "never") == "selected"
+                if getattr(getattr(record, "adapter", None), "remotion", "never") == "selected"
                 else None
             ),
             readiness_worker_kind="command",

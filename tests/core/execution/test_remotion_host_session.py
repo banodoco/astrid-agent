@@ -665,6 +665,7 @@ from astrid.core.execution import generic_host_worker
 assert Path(generic_host_worker.__file__).resolve() == Path(sys.argv[3]).resolve()
 c=host_remotion_client()
 assert c is not None
+c.prepare()
 reply=c.request('qualified-renderer-a', json.loads(sys.argv[1]), _read)
 reply['worker_origin']=str(Path(generic_host_worker.__file__).resolve())
 Path(sys.argv[2]).write_text(json.dumps(reply))
@@ -691,7 +692,12 @@ assert reply['ok'] is True, reply
     monkeypatch.setattr(generic_host, "harvest_staged_outputs", lambda *a, **kw: [])
     monkeypatch.setattr(generic_host, "_command_worker_pythonpath", lambda record, path: path)
     monkeypatch.setattr(generic_host, "_network_sandbox_argv", lambda argv, *a: argv)
-    monkeypatch.setattr(running_host, "_child_environment", lambda *a, **kw: ({**os.environ, **env, "PYTHONDONTWRITEBYTECODE":"1", "PYTHONPATH":str(Path(generic_host.__file__).resolve().parents[3])}, {}))
+    def child_environment(*args, **kwargs):
+        child_env = {**os.environ, **env, "PYTHONDONTWRITEBYTECODE":"1", "PYTHONPATH":str(Path(generic_host.__file__).resolve().parents[3])}
+        if kwargs.get("deferred_readiness") is not None:
+            kwargs["deferred_readiness"].append(lambda: child_env)
+        return child_env, {}
+    monkeypatch.setattr(running_host, "_child_environment", child_environment)
     replies, task_pids = [], []
     original = None
     try:
