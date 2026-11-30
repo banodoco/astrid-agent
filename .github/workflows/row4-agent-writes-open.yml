@@ -1,0 +1,160 @@
+name: Row 4 Agent writes and App open
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_ref:
+        description: "App commit SHA (full 40-character lowercase hexadecimal)"
+        required: true
+        type: string
+      agent_ref:
+        description: "Agent branch, tag, or commit SHA (defaults to the dispatch commit)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ASTRID_APP_ROOT: ${{ github.workspace }}/astrid-app
+      PYTHONUNBUFFERED: 1
+    steps:
+      - name: Check out Agent
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.agent_ref || github.sha }}
+          path: astrid-agent
+          persist-credentials: false
+
+      - name: Stage the coverage inventory
+        run: |
+          REPORT_DIR="$RUNNER_TEMP/row4-agent-writes-open"
+          echo "REPORT_DIR=$REPORT_DIR" >> "$GITHUB_ENV"
+          mkdir -p "$REPORT_DIR"
+          cp astrid-agent/docs/qualification/row-4-evidence/coverage.json "$REPORT_DIR/coverage.json"
+
+      - name: Validate the App commit input
+        env:
+          APP_REF: ${{ inputs.app_ref }}
+        shell: bash
+        run: |
+          if [[ ! "$APP_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "app_ref must be a full lowercase commit SHA" >&2
+            exit 1
+          fi
+
+      - name: Check out App
+        uses: actions/checkout@v4
+        with:
+          repository: banodoco/astrid-app
+          ref: ${{ inputs.app_ref }}
+          path: astrid-app
+          persist-credentials: false
+
+      - name: Verify the App checkout
+        env:
+          APP_REF: ${{ inputs.app_ref }}
+        run: test "$(git -C "$ASTRID_APP_ROOT" rev-parse HEAD)" = "$APP_REF"
+
+      - name: Set up Node from App .nvmrc
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: astrid-app/.nvmrc
+
+      - name: Install App dependencies
+        working-directory: astrid-app
+        run: npm ci --legacy-peer-deps
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install system media tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
+
+      - name: Install Agent with dev extras
+        working-directory: astrid-agent
+        run: python -m pip install -e '.[dev]'
+
+      - name: Run the App-open tests offline
+        working-directory: astrid-agent
+        shell: bash
+        run: |
+          {
+            printf 'Agent commit: %s\n' "$(git rev-parse HEAD)"
+            printf 'App commit: %s\n' "$(git -C "$ASTRID_APP_ROOT" rev-parse HEAD)"
+            node --version
+            python --version
+            ffmpeg -version
+
+            # Create a network namespace, then run pytest as the runner user.
+            sudo unshare --net setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups \
+              env "HOME=$HOME" "PATH=$PATH" "REPORT_DIR=$REPORT_DIR" \
+              "ASTRID_APP_ROOT=$ASTRID_APP_ROOT" "ASTRID_APP_NODE=$(command -v node)" \
+              "PYTHONUNBUFFERED=$PYTHONUNBUFFERED" "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}" \
+              "$(command -v python)" - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          import pytest
+
+
+          class Outcomes:
+              def __init__(self):
+                  self.by_id = {}
+
+              def pytest_collection_finish(self, session):
+                  self.by_id.update((item.nodeid, "not_run") for item in session.items)
+
+              def pytest_runtest_logreport(self, report):
+                  if report.failed:
+                      self.by_id[report.nodeid] = "failed" if report.when == "call" else "error"
+                  elif report.when == "call" or report.skipped:
+                      if self.by_id[report.nodeid] in {"failed", "error"}:
+                          return
+                      if hasattr(report, "wasxfail"):
+                          self.by_id[report.nodeid] = "xfailed" if report.skipped else "xpassed"
+                      else:
+                          self.by_id[report.nodeid] = report.outcome
+
+
+          report_dir = Path(os.environ["REPORT_DIR"])
+          outcomes = Outcomes()
+          try:
+              status = pytest.main(
+                  [
+                      "-rA",
+                      "-o", "junit_family=xunit2",
+                      f"--junitxml={report_dir / 'junit.xml'}",
+                      "tests/editing_conformance/test_agent_writes_open_in_app.py",
+                  ],
+                  plugins=[outcomes],
+              )
+          finally:
+              (report_dir / "by-id.json").write_text(
+                  json.dumps(outcomes.by_id, indent=2, sort_keys=True) + "\n",
+                  encoding="utf-8",
+              )
+          raise SystemExit(status)
+          PY
+          } 2>&1 | tee "$REPORT_DIR/pytest.log"
+
+      - name: Upload Row 4 evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: row4-agent-writes-open-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/row4-agent-writes-open/pytest.log
+            ${{ runner.temp }}/row4-agent-writes-open/junit.xml
+            ${{ runner.temp }}/row4-agent-writes-open/by-id.json
+            ${{ runner.temp }}/row4-agent-writes-open/coverage.json
+          if-no-files-found: warn
