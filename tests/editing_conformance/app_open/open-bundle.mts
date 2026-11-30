@@ -7,7 +7,7 @@ import { InMemoryDataProvider } from '@/tools/video-editor/testing/InMemoryDataP
 import { loadTimelineJsonFromProvider } from '@/tools/video-editor/lib/timeline-data.ts';
 async function main() {
   const seed = JSON.parse(readFileSync(process.argv[2], 'utf8'));
-  const bundle = parseTimelineBundle(seed.bundle);
+  const bundle = seed.bundle === null ? null : parseTimelineBundle(seed.bundle);
   if (seed.composition !== undefined) parseShotComposition(seed.composition);
   const provider = new InMemoryDataProvider({fixture: {...seed, bundle}});
   const loaded = await loadTimelineJsonFromProvider(provider, 'fixture');

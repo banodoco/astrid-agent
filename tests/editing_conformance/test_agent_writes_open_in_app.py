@@ -895,15 +895,25 @@ def test_native_restructure_saved_app_loader(tmp_path):
     assert len(plan.bundle['placements']) == 3
     checkout = Checkout(plan.bundle, path=tmp_path / 'draft.json')
     checkout.save(quiet=True)
-    saved = Checkout.load(checkout.path).bundle
-    child = next(iter(saved['shots'].values()))['internal_timeline']
-    saved_parent = {'config': child, 'registry': child['registry']}
-    path = tmp_path / 'provider.json'
-    path.write_text(json.dumps({'config': saved_parent['config'], 'registry': saved_parent.get('registry', {'assets': {}}),
-                                'bundle': saved_parent['config']['bundle']}))
-    result = open_bundle(path)
-    assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout)['config']['clips'] == saved_parent['config']['clips']
+    saved = Checkout.load(checkout.path).stored_document()
+    assert saved['placements'] == plan.bundle['placements']
+    chapter_ids = [row['shot_id'] for row in saved['placements']]
+    assert 'film' not in chapter_ids
+    retained = saved['shots']['film']['internal_timeline']
+    assert retained['bundle'] == internal['bundle']
+    assert retained['clips'] == internal['clips']
+
+    for shot_id in [*chapter_ids, 'film']:
+        child = saved['shots'][shot_id]['internal_timeline']
+        assert child['clips'] == plan.bundle['shots'][shot_id]['internal_timeline']['clips']
+        if shot_id in chapter_ids:
+            assert 'bundle' not in child
+        path = tmp_path / f'provider-{shot_id}.json'
+        path.write_text(json.dumps({'config': child, 'registry': child['registry'],
+                                    'bundle': child.get('bundle')}))
+        result = open_bundle(path)
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout)['config']['clips'] == child['clips']
 
 
 @pytest.mark.parametrize('fixture', ['recipe_m1_move.json', 'recipe_m2_scalar_track.json'])
