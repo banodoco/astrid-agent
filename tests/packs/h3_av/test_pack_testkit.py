@@ -333,11 +333,11 @@ def test_dir_fd_write_outside_scratch_is_refused(tmp_path, builder):
 def test_dir_fd_write_inside_scratch_is_allowed(tmp_path, builder):
     result, receipt = final_run(tmp_path, builder)
     if builder == 'opener_inside':
-        assert result['status'] == 'refused', result
-        assert 'unresolvable relative open: inside.txt (custom opener)' in result['findings']
-        assert not (tmp_path / 'scratch/opener-invoked.txt').exists()
-        assert not (tmp_path / 'scratch/inside.txt').exists()
-        assert not receipt.exists()
+        assert result['status'] == 'verified compiles', result
+        assert result['findings'] == []
+        assert (tmp_path / 'scratch/opener-invoked.txt').read_text() == 'called'
+        assert (tmp_path / 'scratch/inside.txt').read_bytes() == b'ok'
+        assert receipt.exists()
     else:
         assert result['status'] == 'verified compiles', result
         assert (tmp_path / 'scratch/inside.txt').read_bytes() == b'ok'
