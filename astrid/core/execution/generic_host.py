@@ -1872,8 +1872,8 @@ def _renderer_selection(record: "CapabilityRecord", task_data: Mapping[str, Any]
     return {"selector": selector, "chosen_by": chosen_by, "remotion_ok": remotion_ok, "remotion_reason": reason}
 
 
-def _route_omitted_selector(selection: dict[str, Any], timeline: Any) -> None:
-    """Refine a host-chosen selection with the timeline content, in place.
+def _route_omitted_selector(selection: dict[str, Any], timeline: Any) -> bool:
+    """Refine a host-chosen selection with content and report structural Remotion need.
 
     Admission only knows whether this host can run Remotion; the config arrives
     with the materialized inputs. FFmpeg when its structural check accepts the
@@ -1881,20 +1881,22 @@ def _route_omitted_selector(selection: dict[str, Any], timeline: Any) -> None:
     the availability default.
     """
     if selection.get("chosen_by") != "host" or not isinstance(timeline, (str, os.PathLike)):
-        return
+        return False
     try:
         config = json.loads(Path(timeline).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return
+        return False
     if not isinstance(config, Mapping):
-        return
-    from astrid.core.rendering.routing import choose_renderer
+        return False
+    from astrid.core.rendering.routing import choose_renderer, remotion_routing_reasons
 
+    reasons = remotion_routing_reasons(config)
     selector, reason = choose_renderer(config, remotion_ok=bool(selection.get("remotion_ok")))
     selection["selector"] = selector
     selection["chosen_by"] = "content" if reason else "host"
     if reason:
         selection["selector_reason"] = reason
+    return bool(reasons)
 
 
 def _gated_remotion_faults(records: Any) -> dict[str, str]:
@@ -7886,11 +7888,15 @@ class GenericPackHost:
             if context is not None and prior is not None and prior[0] == context:
                 owner._remotion_full_preflight.pop(capability_id, None)
 
-    def preflight(self, capability_id: str | None = None) -> tuple[CapabilityRecord, ...]:
-        """Full readiness validation for initial/explicit registration or work."""
-        return self._preflight(capability_id, full_remotion=not (
-            capability_id is None and getattr(self, "_defer_startup_remotion", False)
-        ))
+    def preflight(
+        self, capability_id: str | None = None, *, full_remotion: bool | None = None,
+    ) -> tuple[CapabilityRecord, ...]:
+        """Readiness validation, optionally deferring the Remotion toolchain check."""
+        if full_remotion is None:
+            full_remotion = not (
+                capability_id is None and getattr(self, "_defer_startup_remotion", False)
+            )
+        return self._preflight(capability_id, full_remotion=full_remotion)
 
     def _preflight(self, capability_id: str | None = None, *, full_remotion: bool) -> tuple[CapabilityRecord, ...]:
         from astrid.core.generation.gpu_environment import windows_gpu_status
@@ -8080,7 +8086,11 @@ class GenericPackHost:
             ready = all(
                 value is True or (isinstance(value, dict) and value.get("ok") is True)
                 for name, value in checks.items()
-                if not (name == "remotion" and adapter.remotion == "selected")
+                if not (
+                    name == "remotion"
+                    and adapter.remotion == "selected"
+                    and (not full_remotion or checks[name].get("gates") == REMOTION_GATE_DESCRIPTION)
+                )
             )
             updated[record.id] = CapabilityRecord(**{**record.__dict__, "preflight": checks, "ready": ready})
         self.capabilities = updated
@@ -9815,6 +9825,7 @@ class GenericPackHost:
         align: str | None = None,
         generation_entry: str | None = None,
         managed_preparation: Mapping[str, Any] | None = None,
+        remotion_selected: bool | None = None,
     ) -> tuple[dict[str, str], dict[str, str]]:
         """Build a redacted, manifest-scoped child environment.
 
@@ -9822,7 +9833,7 @@ class GenericPackHost:
         callers clear it in their ``finally`` block.  No credential is placed
         in request JSON, evidence, or diagnostics.
         """
-        if _record_may_render(record):
+        if _record_may_render(record) and remotion_selected is not False:
             from astrid.core.rendering.remotion_runtime import ensure_remotion_validation
 
             ensure_remotion_validation()
@@ -10478,6 +10489,11 @@ class GenericPackHost:
             align=align,
             generation_entry=generation_entry,
             managed_preparation=managed_preparation,
+            remotion_selected=(
+                inputs.get("selector") == "rendering.remotion"
+                if getattr(record.adapter, "remotion", "never") == "selected"
+                else None
+            ),
             readiness_worker_kind="command",
             selected_command_map=selected_map,
             selected_command_relocations=selected_relocations,
@@ -12539,7 +12555,18 @@ class GenericPackHost:
             if capability_id == "wan2gp.generate_video":
                 from astrid.core.generation.availability import require_action_available
                 require_action_available(capability_id)
-            self.preflight(capability_id)
+            requested_selector = _task_selector(task_data)
+            # A default or explicit FFmpeg render does not depend on the
+            # Remotion toolchain. Default routing checks the hydrated timeline
+            # below and performs the full check only if content needs Remotion.
+            selected_renderer = getattr(record.adapter, "remotion", "never") == "selected"
+            self.preflight(
+                capability_id,
+                full_remotion=not (
+                    selected_renderer
+                    and requested_selector is None
+                ),
+            )
             live_record = self.capabilities[capability_id]
             record = (replace(captured_record, preflight=live_record.preflight, ready=live_record.ready)
                       if captured_record is not None else live_record)
@@ -13236,7 +13263,16 @@ class GenericPackHost:
             if renderer_selection is not None and not inputs.get("selector"):
                 # The timeline exists only now (admission carries a snapshot ref),
                 # so an omitted selector is decided by content here, before the child.
-                _route_omitted_selector(renderer_selection, inputs.get("timeline"))
+                needs_remotion = _route_omitted_selector(renderer_selection, inputs.get("timeline"))
+                if needs_remotion:
+                    # Unsupported timeline structure may require Remotion. Its
+                    # expensive server-owned validation remains mandatory
+                    # before launching that renderer.
+                    self.preflight(capability_id, full_remotion=True)
+                    record = self.capabilities[capability_id]
+                    _terminal["record"] = record
+                    renderer_selection = _renderer_selection(record, task_data)
+                    _route_omitted_selector(renderer_selection, inputs.get("timeline"))
                 # The child never relies on its own default renderer.
                 inputs["selector"] = renderer_selection["selector"]
             _iteration_video_discovery(
