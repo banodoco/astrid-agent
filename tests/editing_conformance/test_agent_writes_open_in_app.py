@@ -1465,6 +1465,21 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     edited = Checkout(plan.bundle, path=tmp_path / 'native-draft.json')
     edited.save(quiet=True)
     saved = Checkout.load(edited.path).bundle
+    from tests.editing_conformance.app_open.expectations import assert_closure, assert_retained_parent_geometry
+    closure_source = source_bundle if operation == 'timeline.duplicate' else None
+    assert_closure(operation, saved, original, closure_source)
+    assert_retained_parent_geometry(operation, saved, original, closure_source)
+    if saved['placements']:
+        missing = copy.deepcopy(saved)
+        lost = missing['placements'].pop()
+        missing['shots'].pop(lost['shot_id'], None)
+        with pytest.raises(AssertionError):
+            assert_closure(operation, missing, original, closure_source)
+    if saved['placements']:
+        missing = copy.deepcopy(saved)
+        missing['placements'] = []
+        with pytest.raises(AssertionError):
+            assert_closure(operation, missing, original, closure_source)
     def check_ms(value, path='$'):
         if isinstance(value, dict):
             for key, item in value.items():
@@ -1533,6 +1548,10 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         assert expected_bundle is not None
         copied_child = saved['shots'][copy_id]['internal_timeline']
         assert_copied_child_bundle(copy_id, copied_child, expected_bundle)
+        missing = copy.deepcopy(saved)
+        missing['shots'][copy_id]['internal_timeline']['clips'] = []
+        with pytest.raises(AssertionError):
+            assert_closure(operation, missing, original, closure_source)
         with pytest.raises(AssertionError, match=f'{copy_id}: copied child bundle changed'):
             assert_copied_child_bundle(copy_id, {**copied_child, 'bundle': None}, expected_bundle)
 
@@ -1569,6 +1588,8 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         else:
             selected = replacement if operation == 'occurrence.swap-media' else pin
             assert_media_selection(loaded_child, selected, 'placed-image')
+            placed_clip = next(c for c in loaded_child['config']['clips'] if c['id'] == 'placed-image')
+            assert (placed_clip['track'], placed_clip['at'], placed_clip['hold']) == ('picture', 1, 1)
             if operation == 'occurrence.swap-media':
                 assert_media_selection(loaded_child, pin)
             assert_corrupt_media_selection_rejected(tmp_path, child_seed, selected, 'placed-image')
@@ -1585,6 +1606,7 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         assert loaded['config']['qualifier'] == {'value': 1}
     if operation == 'clip.anchor':
         assert_word_anchor(loaded, choice)
+        assert next(c for c in loaded['config']['clips'] if c['id'] == 'video')['at'] == 0
         corrupted = copy.deepcopy(seed)
         clip = next(c for c in corrupted['config']['clips'] if c['id'] == 'video')
         clip['app']['astrid']['word_anchors']['on']['word_ids'] = ['wrong-word']
@@ -1604,11 +1626,16 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         if operation == 'clip.duplicate-media':
             video = next(c for c in loaded['config']['clips'] if c['id'] == 'video')
             assert video['asset'] == 'video'
+            duplicate = next(c for c in loaded['config']['clips'] if c['id'] == 'video-copy')
+            source_video = next(c for c in original['parent']['config']['clips'] if c['id'] == 'video')
+            assert (duplicate['track'], duplicate['at'], duplicate['from'], duplicate['to']) == (
+                source_video['track'], source_video['at'] + source_video['to'] - source_video['from'],
+                source_video['from'], source_video['to'])
         assert_corrupt_media_selection_rejected(tmp_path, seed, new_pin, edited_clip_id)
     if operation == 'clip.add-media':
         assert_media_selection(loaded, pin, 'extra-video')
         added = next(c for c in loaded['config']['clips'] if c['id'] == 'extra-video')
-        assert (added['track'], added['at']) == ('picture', 3)
+        assert (added['track'], added['at'], added['from'], added['to'], added['hold']) == ('picture', 3, 0, 1, 1)
         assert_corrupt_media_selection_rejected(tmp_path, seed, pin, 'extra-video')
     fields = ('id', 'track', 'asset', 'at', 'from', 'to', 'hold', 'volume', 'opacity', 'params')
     assert [{k: c[k] for k in fields if k in c} for c in loaded['config']['clips']] == [
