@@ -869,10 +869,36 @@ def materialized_timeline_matches(timeline_path: Path, config: Mapping[str, Any]
     ``Timeline.load`` stores a clip's ``from`` trim under ``from_`` in memory while
     ``from_config`` keeps ``from``, so comparing in-memory configs rejects valid files.
     """
-    from astrid.core.timeline import Timeline
+    # The config was validated at admission and the file was written from it, so
+    # compare the persisted JSON forms directly; validating both again cost ~1 s
+    # per visualize call on a real film (Plan 112 I19g).
+    from astrid.core.timeline.banodoco_composer import (
+        _round_at_for_dump,
+        _swap_from_dump,
+        _swap_from_load,
+    )
 
-    return (Timeline.load(timeline_path).to_json_data()
-            == Timeline.from_config(config).to_json_data())
+    def persisted_data(value: Mapping[str, Any], *, loaded_from_disk: bool) -> dict[str, Any]:
+        payload = copy.deepcopy(dict(value))
+        clips = payload.get("clips")
+        if isinstance(clips, list):
+            normalized = []
+            for clip in clips:
+                if not isinstance(clip, dict):
+                    normalized.append(clip)
+                    continue
+                row = dict(clip)
+                if loaded_from_disk:
+                    row = _swap_from_load(row)
+                normalized.append(_round_at_for_dump(_swap_from_dump(row)))
+            payload["clips"] = normalized
+        return payload
+
+    actual = json.loads(Path(timeline_path).read_text(encoding="utf-8"))
+    if not isinstance(actual, dict):
+        raise ValueError("Timeline must be a JSON object")
+    return (persisted_data(actual, loaded_from_disk=True)
+            == persisted_data(config, loaded_from_disk=False))
 
 
 def visualized_duration_frames(config: Mapping[str, Any], fps: float) -> int:
