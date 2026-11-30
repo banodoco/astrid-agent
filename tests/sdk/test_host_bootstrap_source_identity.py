@@ -177,6 +177,50 @@ def test_capability_matrix_default_uses_packaged_resource(tmp_path, monkeypatch)
     assert host_bootstrap._capability_matrix_path(source) == packaged
 
 
+def test_runtime_health_timeout_is_reported_as_retryable(monkeypatch, tmp_path: Path) -> None:
+    from astrid.core.execution import generic_host
+    from astrid_runtime_client.generated import ApiError
+
+    source = tmp_path / "source"
+    (source / "astrid" / "packs").mkdir(parents=True)
+    credential = tmp_path / "support" / "worker.token"
+    credential.parent.mkdir()
+    credential.write_text("worker", encoding="utf-8")
+    credential.chmod(0o600)
+    _materialize_source_closure(source)
+    monkeypatch.setattr(
+        "astrid.core.pack.source_setup.active_source_inventory",
+        lambda: SimpleNamespace(identity="", sources=()),
+    )
+    monkeypatch.setattr(generic_host, "source_checkout_digest", lambda _path: "digest")
+    monkeypatch.setattr(generic_host, "source_checkout_closure_digest", lambda _path: "closure")
+
+    class FakeRuntimeClient:
+        def __init__(self, *_args):
+            pass
+
+        def health(self):
+            raise ApiError(0, "transport_timeout", "runtime request timed out", request_id="req-1")
+
+    monkeypatch.setattr(generic_host, "RuntimeProtocolClient", FakeRuntimeClient)
+    value = {
+        "worker_credential_file": str(credential),
+        "source_checkout": str(source),
+        "worker_actor": host_bootstrap.PACK_HOST_ACTOR,
+        "worker_scopes": list(host_bootstrap.PACK_HOST_SCOPES),
+        "endpoint": "http://runtime.test",
+    }
+
+    with pytest.raises(host_bootstrap.PackHostBootstrapError) as failure:
+        host_bootstrap.ensure_pack_host(value, reconfigure_action="run the Astrid install line again")
+
+    assert failure.value.code == "transport_timeout"
+    assert failure.value.request_id == "req-1"
+    assert "timed out" in str(failure.value)
+    assert "try again" in str(failure.value)
+    assert "install line" not in str(failure.value)
+
+
 def test_selected_python_matches_its_live_process_executable(tmp_path) -> None:
     """Framework Python re-execs Python.app; the selected launcher stays valid."""
     import shlex
