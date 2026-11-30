@@ -1716,6 +1716,8 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         loaded_child = json.loads(child_result.stdout)
         assert loaded_child['config']['clips'] == child['clips']
         assert loaded_child['registry'] == child['registry']
+        for association in loaded_child.get('transcriptReferences', {}).get('associations', []):
+            assert association['documentId'] == fixture_stored(media, source, fixture_project)['document_id']
         assert [c['id'] for c in loaded_child['config']['clips']] == [c['id'] for c in child['clips']]
         expected_child = authored_children[shot_id]
         assert_app_actions_on_tracks(loaded_child, expected_child['tracks'], expected_child['clips'])
@@ -1756,6 +1758,8 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     assert {'image', 'video', 'audio'}.issubset({clip['id'] for clip in loaded['config']['clips']})
     assert_app_actions_on_tracks(loaded, authored['tracks'], authored['clips'])
     assert loaded['transcriptReferences']['associations']
+    for association in loaded['transcriptReferences']['associations']:
+        assert association['documentId'] == fixture_stored(media, source, fixture_project)['document_id']
     assert_requested_parent_edit(operation, loaded)
     if operation == 'timeline.init':
         assert (parent['name'], parent['slug']) == ('Fixture init', 'fixture-init')
