@@ -1068,3 +1068,132 @@ def test_generation_refuses_phased_adapter_before_model_asset_selection(monkeypa
         generation.build_generation_workflow(phased)
     assert row["reason"] in str(exc.value)
     assert row["fix"] in str(exc.value)
+
+
+@pytest.mark.parametrize("route", ["conditioning", "clip"])
+def test_h3_scheduled_adapter_cpu_graph_probe(route, monkeypatch):
+    """Diagnostic only: replace static adapter lowering inside the real H3 builder.
+
+    No native execution, model loading, public phase admission or live scheduling
+    is claimed. Use the actual pinned node wrappers and compiler, not fake ports.
+    """
+    import vibecomfy
+    from types import SimpleNamespace
+    from vibecomfy.nodes import core
+    from astrid.packs.h3_av.shared import generation
+    from astrid.packs.h3_av.shared.engine_facts import facts
+
+    cache = Path(vibecomfy.__file__).parent / "porting/cache/object_info/comfy_core@cpu-runtime.json"
+    classes = json.loads(cache.read_text())
+    kinds = ("CreateHookLoraModelOnly", "CreateHookKeyframe", "SetHookKeyframes",
+             "ConditioningSetProperties", "SetClipHooks", "BasicGuider",
+             "MiniMaxH3ReferenceToVideo", "MiniMaxH3SigmaShift")
+    assert all(classes[kind]["git_commit"] == facts().comfy_commit() for kind in kinds)
+    assert classes["CreateHookLoraModelOnly"]["outputs"][0]["type"] == "HOOKS"
+    assert classes["CreateHookKeyframe"]["outputs"][0]["type"] == "HOOK_KEYFRAMES"
+    assert classes["SetHookKeyframes"]["outputs"][0]["type"] == "HOOKS"
+    assert classes["ConditioningSetProperties"]["inputs"]["optional"]["hooks"][0] == "HOOKS"
+    assert classes["SetClipHooks"]["inputs"]["optional"]["hooks"][0] == "HOOKS"
+
+    original_lora = core.LoraLoaderModelOnly
+    original_clip = core.CLIPLoader
+    original_guider = core.BasicGuider
+    static_calls = []
+
+    def schedule():
+        hook = core.CreateHookLoraModelOnly(
+            lora_name=generation.CHARACTER_SWAP_FILENAME, strength_model=0.7,
+            _id="probe_hook",
+        )
+        off = core.CreateHookKeyframe(start_percent=0.0, strength_mult=0.0, _id="probe_off")
+        on = core.CreateHookKeyframe(start_percent=0.6, strength_mult=1.0,
+                                    prev_hook_kf=off.out("HOOK_KF"), _id="probe_on")
+        return core.SetHookKeyframes(hooks=hook.out("HOOKS"),
+                                     hook_kf=on.out("HOOK_KF"), _id="probe_schedule")
+
+    def skip_static_adapter(*args, **kwargs):
+        if kwargs.get("_id") != "character_swap":
+            return original_lora(*args, **kwargs)
+        assert kwargs["lora_name"] == generation.CHARACTER_SWAP_FILENAME
+        assert kwargs["strength_model"] == 0.7
+        static_calls.append(kwargs["lora_name"])
+        # Test-only identity substitution removes the static patch, retaining the
+        # actual pinned adapter asset selection and the upstream MODEL handle.
+        return SimpleNamespace(out=lambda name: kwargs["model"])
+
+    def hook_clip(*args, **kwargs):
+        clip = original_clip(*args, **kwargs)
+        return core.SetClipHooks(clip=clip.out("CLIP"), hooks=schedule().out("HOOKS"),
+                                 apply_to_conds=True, schedule_clip=False, _id="probe_attach")
+
+    def hook_conditioning(*args, **kwargs):
+        conditioned = core.ConditioningSetProperties(
+            cond_NEW=kwargs["conditioning"], hooks=schedule().out("HOOKS"),
+            strength=1.0, set_cond_area="default", _id="probe_attach",
+        )
+        return original_guider(*args, **{**kwargs, "conditioning": conditioned.out("CONDITIONING")})
+
+    monkeypatch.setattr(core, "LoraLoaderModelOnly", skip_static_adapter)
+    if route == "clip":
+        monkeypatch.setattr(core, "CLIPLoader", hook_clip)
+    else:
+        monkeypatch.setattr(core, "BasicGuider", hook_conditioning)
+
+    inputs = generation_inputs_from_bindings(
+        references=["portrait.png"], prompt="A scene.", frames=24,
+        model=generation.REF2VA_MODEL, steps=8, seed=1, adapter_strength=0.7,
+    )
+    graph = generation.build_generation_workflow(inputs)
+    api = graph.compile("api", run_inputs={"reference_0": "portrait.png"})
+    assert static_calls == [generation.CHARACTER_SWAP_FILENAME]
+    assert any(asset["name"] == generation.CHARACTER_SWAP_FILENAME
+               for asset in graph.metadata["model_assets"])
+
+    def one(kind):
+        matches = [(ident, row) for ident, row in api.items() if row["class_type"] == kind]
+        assert len(matches) == 1, (kind, matches)
+        return matches[0]
+
+    hook_id, hook = one("CreateHookLoraModelOnly")
+    assert hook["inputs"]["lora_name"] == generation.CHARACTER_SWAP_FILENAME
+    assert hook["inputs"]["strength_model"] == 0.7
+    schedule_id, scheduled = one("SetHookKeyframes")
+    assert scheduled["inputs"]["hooks"] == [hook_id, 0]
+    on_id, on = scheduled["inputs"]["hook_kf"]
+    assert on == 0
+    assert api[on_id]["class_type"] == "CreateHookKeyframe"
+    on_inputs = api[on_id]["inputs"]
+    assert on_inputs["start_percent"] == 0.6 and on_inputs["strength_mult"] == 1.0
+    off_id, off = on_inputs["prev_hook_kf"]
+    assert off == 0
+    assert api[off_id]["class_type"] == "CreateHookKeyframe"
+    assert api[off_id]["inputs"]["start_percent"] == 0.0
+    assert api[off_id]["inputs"]["strength_mult"] == 0.0
+
+    target_id, target = one("MiniMaxH3ReferenceToVideo")
+    guider_id, guider = one("BasicGuider")
+    _, sampler = one("SamplerCustomAdvanced")
+    shifted_id, shifted = one("MiniMaxH3SigmaShift")
+    assert guider["inputs"]["model"] == [shifted_id, 0]
+    assert api[shifted["inputs"]["model"][0]]["class_type"] == "LoraLoaderModelOnly"
+    assert sampler["inputs"]["guider"] == [guider_id, 0]
+    assert sampler["inputs"]["latent_image"] == [target_id, 1]
+    assert not any(row["class_type"] == "LoraLoaderModelOnly"
+                   and row["inputs"]["lora_name"] == generation.CHARACTER_SWAP_FILENAME
+                   for row in api.values())
+
+    if route == "conditioning":
+        attach_id, attach = one("ConditioningSetProperties")
+        assert attach["inputs"]["cond_NEW"] == [target_id, 0]
+        assert attach["inputs"]["hooks"] == [schedule_id, 0]
+        assert attach["inputs"]["strength"] == 1.0
+        assert attach["inputs"]["set_cond_area"] == "default"
+        assert guider["inputs"]["conditioning"] == [attach_id, 0]
+    else:
+        attach_id, attach = one("SetClipHooks")
+        assert api[attach["inputs"]["clip"][0]]["class_type"] == "CLIPLoader"
+        assert attach["inputs"]["hooks"] == [schedule_id, 0]
+        assert attach["inputs"]["apply_to_conds"] is True
+        assert attach["inputs"]["schedule_clip"] is False
+        assert target["inputs"]["clip"] == [attach_id, 0]
+        assert guider["inputs"]["conditioning"] == [target_id, 0]
