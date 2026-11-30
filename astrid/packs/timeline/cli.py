@@ -2400,16 +2400,14 @@ def _cmd_render(parsed: argparse.Namespace) -> int:
             wait=parsed.wait, **{key: value for key, value in inputs.items() if key != "timeline_ref"},
         )
     else:
-        from astrid.core.util.trace import span
-        with span("timeline_cli_render", capability="rendering.render"):
-            result = parsed.client.invoke_result(
-                "rendering.render",
-                kind="executor",
-                project=parsed.project,
-                inputs=inputs,
-                idempotency_key=parsed.idempotency_key,
-                wait=parsed.wait,
-                timeout_seconds=parsed.timeout_seconds,
+        result = parsed.client.invoke_result(
+            "rendering.render",
+            kind="executor",
+            project=parsed.project,
+            inputs=inputs,
+            idempotency_key=parsed.idempotency_key,
+            wait=parsed.wait,
+            timeout_seconds=parsed.timeout_seconds,
         )
     if result.ok:
         run_id = result.kernel_run_id or result.run_id
