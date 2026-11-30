@@ -296,19 +296,6 @@ def _tree_census_complete(process, snapshot) -> bool:
     )
 
 
-def _remember_private_linux_topology(process, snapshot, known):
-    if not sys.platform.startswith("linux"):
-        return
-    for pid, birth in known.items():
-        row = snapshot.get(pid)
-        if row is None or row.birth != birth:
-            continue
-        if row.pgid == pid:
-            process._astrid_owned_groups = getattr(process, "_astrid_owned_groups", set()) | {pid}
-        if row.session == pid:
-            process._astrid_owned_sessions = getattr(process, "_astrid_owned_sessions", set()) | {pid}
-
-
 def _linux_parent_edge(parent: int, parent_birth: str, child: int, child_birth: str, *,
                        parent_uid: int | None = None, child_uid: int | None = None) -> None:
     """Bracket a proposed edge with fresh, fully scoped parent observations.
@@ -859,7 +846,13 @@ def _observe_tree(process: subprocess.Popen, *, deadline: float | None = None,
         ):
             raise CleanupUncertainError("unverified child of missing owned parent")
     live = _tree_members(process, known, snapshot)
-    _remember_private_linux_topology(process, snapshot, known)
+    if sys.platform.startswith("linux"):
+        for pid, birth in live.items():
+            row = snapshot[pid]
+            if row.pgid == pid:
+                process._astrid_owned_groups = getattr(process, "_astrid_owned_groups", set()) | {pid}
+            if row.session == pid:
+                process._astrid_owned_sessions = getattr(process, "_astrid_owned_sessions", set()) | {pid}
     if (witness := getattr(snapshot, "exited", {}).get(process.pid)) is not None:
         # Only the retained child itself; other zombies are no one's evidence.
         process._astrid_census_exited = {process.pid: witness}  # type: ignore[attr-defined]
@@ -918,6 +911,11 @@ def _validate_linux_final_snapshot(process, snapshot):
         row = snapshot.get(pid)
         if row is not None and row.birth == birth:
             raise CleanupUncertainError("owned command descendants remain")
+        if (isinstance(custody, ProcessCustody) and pid in custody._handles
+                and (pid == process.pid or getattr(snapshot, "exited", {}).get(pid) == birth)
+                and not ((pid == process.pid and process.returncode is not None)
+                         or _retained_incarnation_exited(process, pid, birth))):
+            raise CleanupUncertainError("owned process terminal state is unproved")
         if row is None and any(info.ppid == pid for info in snapshot.values()):
             raise CleanupUncertainError("unverified child of missing owned parent")
         if pid in terminal:

@@ -3600,7 +3600,7 @@ class ProcessCustody:
 
     def _observe_linux_census(self, members, census, fresh_census):
         """Admit through retained ancestry; reconcile only verified declines."""
-        from astrid.core.execution.process_group import _remember_linux_birth
+        from astrid.core.execution.process_group import _remember_linux_birth, _tree_census_complete
         with self._lock:
             if self._uncertain is not None:
                 raise CustodyError("custody registration or observation is unresolved") from self._uncertain
@@ -3660,10 +3660,18 @@ class ProcessCustody:
                     if not progressed:
                         raise CustodyError("census candidate ancestry lacks retained authority")
                 if declined:
+                    original = getattr(census, "snapshot", None)
+                    if original is None or self.process is None or not _tree_census_complete(self.process, original):
+                        raise CustodyError("initial terminal candidate descendant coverage is unresolved")
                     fresh = fresh_census()
                     if not fresh:
                         raise CustodyError("terminal candidate descendant census unavailable")
                     self._check_linux_terminal_census(fresh)
+                    for pid, (birth, _) in self._handles.items():
+                        row = fresh.get(pid)
+                        if (row is not None and row.get("birth_id") != birth
+                                and not self.retained_incarnation_exited(pid, birth)):
+                            raise CustodyError("retained identity changed during terminal reconciliation")
                     # A fresh sample cannot erase the initial obligations or
                     # silently discard a newly observed owned child.
                     for child, row in fresh.items():

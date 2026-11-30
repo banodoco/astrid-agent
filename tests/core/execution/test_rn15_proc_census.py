@@ -403,3 +403,22 @@ def test_native_scoped_cleanup_clock_is_usable():
     snapshot = groups._process_snapshot()
     assert snapshot.topology_clock == clock, "verified comparable sweep clock unavailable in this venue"
     assert snapshot[__import__("os").getpid()].birth == birth
+
+
+def test_zombie_leader_witness_is_not_final_process_terminal_evidence(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from astrid.core.execution import custody_broker
+    owner = custody_broker.ProcessCustody(scope_root=tmp_path)
+    process = SimpleNamespace(pid=100, returncode=None, poll=lambda: None,
+                              _astrid_process_birth=_BOUND,
+                              _astrid_process_group_id=100,
+                              _astrid_tree_members={100: _BOUND}, _astrid_custody=owner)
+    owner.process = process
+    owner._handles[100] = (_BOUND, object())
+    snapshot = groups._Census({1: groups._ProcessInfo(1, 0, 1,
+        _BOUND.replace("ticks:100", "ticks:1"), uid=0, session=1)})
+    snapshot.exited[100] = _BOUND
+    monkeypatch.setattr(groups, "_process_snapshot", lambda: snapshot)
+    with pytest.raises(groups.CleanupUncertainError, match="owned process terminal state is unproved"):
+        groups.verify_tree_absent(process)
+    assert process._astrid_tree_uncertain

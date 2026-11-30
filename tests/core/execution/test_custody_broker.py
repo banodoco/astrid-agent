@@ -5172,7 +5172,7 @@ def test_linux_descendant_exiting_during_pidfd_bind_is_absent(observed_descendan
 @pytest.mark.parametrize("fault", [
     "empty", "denied", "unscoped", "earlier", "equal", "wrong-boot", "wrong-pidns",
     "missing-clock", "negative-clock", "positive-clock", "changed-clock", "esrch-only",
-    "first-child", "fresh-child", "opaque-child", "parent-reuse", "replacement-under-root",
+    "first-child", "fresh-child", "opaque-child", "first-opaque", "parent-reuse", "replacement-under-root",
 ])
 def test_linux_terminal_candidate_ambiguity_never_grants_authority(observed_descendant, monkeypatch, fault):
     owner, groups, initial, fresh, native, zombies, birth, replacement, clock = _linux_terminal_fixture(
@@ -5194,7 +5194,7 @@ def test_linux_terminal_candidate_ambiguity_never_grants_authority(observed_desc
                 raise PermissionError("identity denied")
             return real(pid)
         monkeypatch.setattr(groups.platform, "process_identity", denied)
-    elif fault in {"first-child", "fresh-child", "opaque-child", "parent-reuse"}:
+    elif fault in {"first-child", "fresh-child", "opaque-child", "first-opaque", "parent-reuse"}:
         native.pop(103)
         zombies[103] = birth
         fresh.exited[103] = birth
@@ -5203,10 +5203,11 @@ def test_linux_terminal_candidate_ambiguity_never_grants_authority(observed_desc
             initial[104] = child
         elif fault == "fresh-child":
             fresh[104] = child
-        elif fault == "opaque-child":
-            fresh.status = "partial"
-            fresh.failure = "unknown row"
-            fresh.unknown[104] = "denied"
+        elif fault in {"opaque-child", "first-opaque"}:
+            partial = initial if fault == "first-opaque" else fresh
+            partial.status = "partial"
+            partial.failure = "unknown row"
+            partial.unknown[104] = "denied"
         else:
             native[100] = {**native[100], "birth_id": replacement}
     elif fault == "empty":
