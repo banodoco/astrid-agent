@@ -181,10 +181,23 @@ def _read_linux_clock() -> dict[str, Any] | None:
 
 def _scoped_linux_census_complete(snapshot, births, clocks, *, groups=(), sessions=()) -> bool:
     """Only exclude proven older unrelated rows; never upgrade census status."""
-    from .process_group import _census_complete, _clock_for_birth, linux_birth_scope
+    from .process_group import _census_complete
 
     if _census_complete(snapshot):
         return True
+    if not sys.platform.startswith("linux") or not snapshot or getattr(snapshot, "status", None) != "partial":
+        return False
+    unresolved = set(getattr(snapshot, "unknown", {})) | set(getattr(snapshot, "unverified_parents", ()))
+    if not unresolved:
+        return False  # An unexplained partial result cannot be excluded.
+    return _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved,
+                                         groups=groups, sessions=sessions)
+
+
+def _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved, *, groups=(), sessions=()) -> bool:
+    """Check specified unresolved rows; this alone never certifies a census."""
+    from .process_group import _clock_for_birth, linux_birth_scope
+
     if not sys.platform.startswith("linux") or not snapshot or getattr(snapshot, "status", None) != "partial":
         return False
     clock = _eligible_linux_clock(getattr(snapshot, "topology_clock", None))
@@ -198,9 +211,6 @@ def _scoped_linux_census_complete(snapshot, births, clocks, *, groups=(), sessio
     oldest = min(int(linux_birth_scope(birth)[0]) for _, birth in births)
     owned = {pid for pid, _ in births}
     topology = getattr(snapshot, "topology", {})
-    unresolved = set(getattr(snapshot, "unknown", {})) | set(getattr(snapshot, "unverified_parents", ()))
-    if not unresolved:
-        return False  # An unexplained partial result cannot be excluded.
     for pid in unresolved:
         row = topology.get(pid)
         if not isinstance(row, Mapping) or pid in owned:

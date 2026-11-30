@@ -161,6 +161,8 @@ def test_live_proc_tree_matches_ps_fields_and_legacy_births_without_spawning(mon
         old = groups._parse_census(legacy.stdout)
         monkeypatch.setattr(groups.subprocess, "run", lambda *_a, **_k: pytest.fail("census spawned ps"))
         snapshot = groups._process_snapshot()
+        assert snapshot.failure is None
+        assert snapshot.status == "complete"
         assert not (set(pids) & set(snapshot.unknown))
         rows = [tuple(map(int, row.split())) for row in fields.stdout.splitlines()]
         assert {row[0] for row in rows} == set(pids)
@@ -685,3 +687,91 @@ def test_last_terminal_replacement_rechecks_clock_and_session(tmp_path, monkeypa
             groups.verify_tree_absent(process)
         assert process._astrid_tree_uncertain
     assert set(owner._handles) == {100}
+
+
+@pytest.mark.parametrize("fault", [
+    "none", "unreaped", "other-reason", "missing-clock", "unknown-child",
+    "unknown-edge", "first-private", "fresh-unknown", "fresh-private", "fresh-root",
+])
+def test_reaped_root_refresh_is_bounded_and_preserves_other_obligations(tmp_path, monkeypatch, fault):
+    # Modeled read-only samples: native reaping and clock qualification have
+    # separate native controls. No signal or new capability may be acquired.
+    owner, process = _modeled_bound_owner(tmp_path, monkeypatch, reaped=fault != "unreaped")
+    process._astrid_tree_members = {100: _BOUND}
+    initial, fresh, final = _scoped_snapshot(), _scoped_snapshot(), _scoped_snapshot()
+    initial.unknown[100] = "process disappeared during census"
+    member = groups._ProcessInfo(103, 1, 501, _BOUND.replace("ticks:100", "ticks:103"),
+                                 uid=501, session=100)
+    if fault == "other-reason":
+        initial.unknown[100] = "permission denied"
+    elif fault == "missing-clock":
+        initial.topology_clock = None
+    elif fault == "unknown-child":
+        initial.unknown[103] = "unresolved child"
+    elif fault == "unknown-edge":
+        initial.unverified_parents = frozenset({103})
+    elif fault == "first-private":
+        initial[103] = member
+    elif fault == "fresh-unknown":
+        fresh.unknown[103] = "unresolved child"
+    elif fault == "fresh-private":
+        fresh[103] = member
+    elif fault == "fresh-root":
+        fresh.unknown[100] = "process disappeared during census"
+    calls = []
+    samples = (initial, fresh, final)
+
+    def sample():
+        calls.append(1)
+        return samples[len(calls) - 1]
+
+    monkeypatch.setattr(groups, "_process_snapshot", sample)
+    monkeypatch.setattr(owner, "signal", lambda *_a, **_k: pytest.fail("observation authorized signal"))
+    monkeypatch.setattr(groups.platform, "pidfd_open", lambda *_: pytest.fail("observation authorized admission"))
+    if fault == "none":
+        groups.verify_tree_absent(process)
+        assert calls == [1, 1, 1]  # Failed first sample, fresh observation, final verification.
+        assert not getattr(process, "_astrid_tree_uncertain", None)
+        assert owner._linux_final_dispositions == {(100, _BOUND)}
+    else:
+        with pytest.raises(groups.CleanupUncertainError):
+            groups.verify_tree_absent(process)
+        assert len(calls) == (2 if fault.startswith("fresh-") else 1)
+        assert process._astrid_tree_uncertain
+        assert not owner._linux_final_dispositions
+    assert initial.status == "partial" and 100 in initial.unknown
+    assert not groups._tree_census_complete(process, initial)
+    assert set(owner._handles) == {100}
+
+
+def test_linux_root_only_cleanup_avoids_empty_descendant_signal_sweeps(tmp_path, monkeypatch):
+    # A modeled lifecycle, not a native timing result. Preserve the fresh
+    # pre-escalation census, the real signal helper and final verification.
+    import time
+    owner, process = _modeled_bound_owner(tmp_path, monkeypatch, reaped=False)
+    process._astrid_tree_members = {100: _BOUND}
+    process.wait = lambda **_: process.returncode
+    calls, signals = [], []
+    deadline = time.monotonic() + 5
+
+    def sample():
+        snapshot = _final_snapshot(False)
+        calls.append(process.returncode)
+        if process.returncode is None:
+            snapshot[100] = groups._ProcessInfo(100, 1, 100, _BOUND, uid=501, session=100)
+        return snapshot
+
+    def record_signal(pid, birth, signum, **kwargs):
+        assert (pid, birth, signum) == (100, _BOUND, groups.platform.TERM)
+        assert calls == [None, None, None]  # Observe, fresh escalation read, signal read.
+        assert kwargs["cleanup_deadline"] == deadline
+        signals.append(signum)
+        process.returncode = 0
+
+    monkeypatch.setattr(groups, "_process_snapshot", sample)
+    monkeypatch.setattr(owner, "signal", record_signal)
+    groups.terminate_tree(process, grace_seconds=.01, cleanup_deadline=deadline)
+    assert signals == [groups.platform.TERM]
+    assert len(calls) >= 5 and all(result == 0 for result in calls[3:])
+    assert owner._linux_final_dispositions == {(100, _BOUND)}
+    assert not getattr(process, "_astrid_tree_uncertain", None)

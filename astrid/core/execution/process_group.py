@@ -33,7 +33,7 @@ from astrid.core.execution.custody_broker import (
 )
 from astrid.core.execution.platform_helpers import (
     _eligible_linux_clock, _linux_private_selectors, _read_linux_clock,
-    _scoped_linux_census_complete,
+    _scoped_linux_census_complete, _scoped_linux_rows_excludable,
 )
 
 
@@ -247,6 +247,33 @@ def _tree_census_complete(process, snapshot) -> bool:
     groups, sessions = _linux_private_selectors(process)
     return _scoped_linux_census_complete(
         snapshot, births, getattr(custody, "_linux_birth_clocks", {}),
+        groups=groups, sessions=sessions,
+    )
+
+
+def _can_refresh_reaped_root(process, snapshot) -> bool:
+    """Permit one fresh observation, not an absence finding on this sample."""
+    custody, births = _linux_coverage_births(process)
+    pid = process.pid
+    birth = getattr(process, "_astrid_process_birth", None)
+    if (not sys.platform.startswith("linux") or not isinstance(custody, ProcessCustody)
+            or custody.process is not process or custody._uncertain is not None
+            or type(process.returncode) is not int or linux_birth_scope(birth) is None
+            or not isinstance(snapshot, _Census) or snapshot.status != "partial"):
+        return False
+    entry = custody._handles.get(pid)
+    if (entry is None or entry[0] != birth or entry[1] is None
+            or snapshot.unknown.get(pid) != "process disappeared during census"
+            or pid in snapshot or pid in snapshot.topology or pid in snapshot.unverified_parents
+            or snapshot.exited.get(pid) not in (None, birth)):
+        return False
+    # The retained original child's wait is independent of the census.
+    # All other unresolved rows must already meet the existing scoped rule.
+    # The original sample remains partial; the caller must validate a fresh one.
+    unresolved = (set(snapshot.unknown) | set(snapshot.unverified_parents)) - {pid}
+    groups, sessions = _linux_private_selectors(process)
+    return _scoped_linux_rows_excludable(
+        snapshot, births, getattr(custody, "_linux_birth_clocks", {}), unresolved,
         groups=groups, sessions=sessions,
     )
 
@@ -751,11 +778,12 @@ def observe_tree(process: subprocess.Popen, *, deadline: float | None = None,
 
 
 def _observe_tree(process: subprocess.Popen, *, deadline: float | None = None,
-                  _transaction=None) -> dict[int, str]:
+                  _transaction=None, _refresh_reaped_root: bool = True) -> dict[int, str]:
     snapshot = _process_snapshot()
     if not snapshot or getattr(snapshot, "status", "complete") == "unavailable":
         raise CleanupUncertainError(_census_message("owned process census unavailable", snapshot))
     known = getattr(process, "_astrid_tree_members", None)
+    root_previously_observed = bool(known and known.get(process.pid) == getattr(process, "_astrid_process_birth", None))
     if known is None:
         known = {}
         process._astrid_tree_members = known
@@ -860,6 +888,14 @@ def _observe_tree(process: subprocess.Popen, *, deadline: float | None = None,
         custody.observe(live)
     if not live:
         if not _tree_census_complete(process, snapshot):
+            if (_refresh_reaped_root and root_previously_observed
+                    and _can_refresh_reaped_root(process, snapshot)):
+                # Do not erase the first sample's ownership checks, or treat
+                # its partial result as complete. Retry the ordinary read once
+                # inside the same custody guard before recording uncertainty.
+                _validate_linux_private_live(process, snapshot)
+                return _observe_tree(process, deadline=deadline, _transaction=_transaction,
+                                     _refresh_reaped_root=False)
             raise CleanupUncertainError(_census_message("owned tree absence is unproved by incomplete census", snapshot))
         if sys.platform.startswith("linux") and isinstance(custody, ProcessCustody):
             _validate_linux_private_live(process, snapshot)
@@ -1071,10 +1107,14 @@ def _terminate_tree(process: subprocess.Popen, *, grace_seconds: float,
     live = observe_tree(process, **observation_options)
     known = process._astrid_tree_members
     descendants = {pid: birth for pid, birth in live.items() if pid != process.pid}
-    _signal_valid_tree_members(process, descendants, platform.TERM, strict=True,
-                              **({"cleanup_deadline": cleanup_deadline} if observation_options else {}))
+    linux_cleanup = sys.platform.startswith("linux") and isinstance(custody, ProcessCustody)
+    # No descendant signal means no separate signal census or grace wait.
+    # Keep the fresh pre-escalation observation and every actual signal check.
+    if descendants or not linux_cleanup:
+        _signal_valid_tree_members(process, descendants, platform.TERM, strict=True,
+                                  **({"cleanup_deadline": cleanup_deadline} if observation_options else {}))
     deadline = min(cleanup_deadline, time.monotonic() + max(0.0, grace_seconds))
-    while time.monotonic() < deadline:
+    while (descendants or not linux_cleanup) and time.monotonic() < deadline:
         live = observe_tree(process, **observation_options)
         if not any(pid != process.pid for pid in live):
             break
@@ -1082,11 +1122,12 @@ def _terminate_tree(process: subprocess.Popen, *, grace_seconds: float,
     # Keep the root alive through the descendant census and escalation. Late
     # same-group members remain covered by the caller's owned-group cleanup.
     live = observe_tree(process, **observation_options)
-    _signal_valid_tree_members(
-        process, {pid: birth for pid, birth in live.items() if pid != process.pid},
-        platform.KILL, strict=True,
-        **({"cleanup_deadline": cleanup_deadline} if observation_options else {}),
-    )
+    descendants = {pid: birth for pid, birth in live.items() if pid != process.pid}
+    if descendants or not linux_cleanup:
+        _signal_valid_tree_members(
+            process, descendants, platform.KILL, strict=True,
+            **({"cleanup_deadline": cleanup_deadline} if observation_options else {}),
+        )
     # kill_deadline times the root's escalation (how long SIGTERM gets before SIGKILL);
     # signalling and reaping get the whole cleanup budget, because each signal waits for
     # the custody lock, which a census on a busy host can hold for over a second.
