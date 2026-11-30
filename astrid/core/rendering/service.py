@@ -27,6 +27,7 @@ from astrid.core.foundation.atomic_io import write_json_atomic
 from astrid.core.foundation.hash import sha256_file
 from astrid.core.foundation.project_paths import resolve_projects_root, run_dir
 from astrid.core.media import ffprobe_metadata_strict
+from astrid.core.pack.discovery import pack_discovery_scope
 
 from .artifacts import validate_render_result
 from .contracts import (
@@ -391,7 +392,7 @@ class RenderService:
             # Runtime/backend failures still use the output-local workspace
             # and retain their replay evidence through the inner try/finally.
             self._active_output = output
-            with _pack_discovery_scope(self.extra_pack_roots):
+            with pack_discovery_scope(), _pack_discovery_scope(self.extra_pack_roots):
                 with TemporaryDirectory(
                     prefix="astrid-render-support-",
                     dir=_render_support_workspace_parent(output),
@@ -411,15 +412,14 @@ class RenderService:
                         self._capture_failure_bundle(exc, request=localized)
                         raise
 
-            workspace_parent = _render_workspace_parent(output)
-            workspace_parent.mkdir(parents=True, exist_ok=True)
-            with TemporaryDirectory(
-                prefix=f".{output.name}.render-service-",
-                dir=str(workspace_parent),
-            ) as workspace_text:
-                workspace = Path(workspace_text)
-                try:
-                    with _pack_discovery_scope(self.extra_pack_roots):
+                workspace_parent = _render_workspace_parent(output)
+                workspace_parent.mkdir(parents=True, exist_ok=True)
+                with TemporaryDirectory(
+                    prefix=f".{output.name}.render-service-",
+                    dir=str(workspace_parent),
+                ) as workspace_text:
+                    workspace = Path(workspace_text)
+                    try:
                         published = self._render_in_workspace(
                             localized,
                             policy=policy,
@@ -429,12 +429,12 @@ class RenderService:
                             sidecar_path=sidecar,
                             previous_outputs=tuple(previous_outputs),
                         )
-                except RendererException as exc:
-                    self._capture_failure_bundle(exc, request=localized)
-                    raise
-                if self._capture_success:
-                    self._capture_success_bundle(request=localized)
-                return published
+                    except RendererException as exc:
+                        self._capture_failure_bundle(exc, request=localized)
+                        raise
+                    if self._capture_success:
+                        self._capture_success_bundle(request=localized)
+                    return published
         except RendererException as exc:
             if exc.error.recovery_command is None:
                 raise_renderer_error(

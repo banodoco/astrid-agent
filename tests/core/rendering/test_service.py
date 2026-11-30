@@ -1678,3 +1678,37 @@ class _TimelineCaptureTransport(FakeTransport):
             cwd=cwd,
             **kwargs,
         )
+
+
+def test_support_and_render_share_one_discovery_scope(tmp_path: Path, monkeypatch) -> None:
+    from astrid.core.pack import discovery, loader
+    from tests.core.pack.test_cli_discovery_scope import _fixture
+
+    manifest = _fixture(tmp_path, monkeypatch)
+    loaded = []
+    original_load = loader.load_pack_manifest
+
+    def counted(path, *args, **kwargs):
+        if path == manifest:
+            loaded.append(path)
+        return original_load(path, *args, **kwargs)
+
+    monkeypatch.setattr(loader, "load_pack_manifest", counted)
+    service = _service(tmp_path, FakeTransport())
+    service.renderers.active_pack_order = []
+    original_select = service._select
+    original_render = service._render_in_workspace
+
+    def select(*args, **kwargs):
+        discovery.discover_pack_metadata(project_root=tmp_path)
+        return original_select(*args, **kwargs)
+
+    def render(*args, **kwargs):
+        discovery.discover_pack_metadata(project_root=tmp_path)
+        return original_render(*args, **kwargs)
+
+    monkeypatch.setattr(service, "_select", select)
+    monkeypatch.setattr(service, "_render_in_workspace", render)
+    for expected_count in (1, 2):
+        service.render_request(_request(tmp_path), selector="rendering.ffmpeg", out_path=tmp_path / "scoped.mp4")
+        assert len(loaded) == expected_count
