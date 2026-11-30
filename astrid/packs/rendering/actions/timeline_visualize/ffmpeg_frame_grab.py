@@ -63,14 +63,13 @@ def plan_frame_grab(
     """Return a grab plan, recording a reason when the frame needs Remotion."""
     import shutil
 
-    from astrid.core.rendering.contracts import SCHEMA_VERSION, RenderRequest
     from astrid.core.timeline.duration import clip_end_frame, clip_start_frame
     from astrid.packs.rendering.rendering.renderers.ffmpeg.support import (
         _asset_path,
         _canvas,
-        _theme_canvas_reasons,
         is_media_clip,
         structural_reasons,
+        theme_canvas_reasons_for,
     )
 
     def reject(reason: str) -> None:
@@ -83,7 +82,7 @@ def plan_frame_grab(
     if shutil.which("ffmpeg") is None:
         reject("no_ffmpeg")
         return None
-    phase = "structure"
+    phase = "planning_error"
     try:
         width, height, fps = _canvas(config)
         tracks = {str(t.get("id")): t for t in config.get("tracks", []) if isinstance(t, Mapping)}
@@ -116,11 +115,9 @@ def plan_frame_grab(
         if structural_reasons(slice_timeline):
             reject("structure")
             return None
-        request = RenderRequest(
-            schema_version=SCHEMA_VERSION, timeline_path="timeline.json", output_name="frame.mp4",
-            backend_config={"rendering.remotion": {"theme_path": str(theme_path)}} if theme_path else {},
-        )
-        if _theme_canvas_reasons(request, config):
+        # Judge the theme canvas from the path alone: building a RenderRequest here
+        # would validate against the task's inherited verified source and raise.
+        if theme_canvas_reasons_for(theme_path, config):
             reject("theme_or_canvas")
             return None
         phase = "missing_or_invalid_asset"

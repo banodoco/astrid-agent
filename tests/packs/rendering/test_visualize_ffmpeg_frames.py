@@ -256,3 +256,22 @@ def test_a_frame_inside_a_text_entrance_clip_still_goes_to_remotion(tmp_path: Pa
     assert capture["ffmpeg_frame_grabs"]["cached"] == 0
     assert capture["ffmpeg_frame_grabs"]["fallback_reasons"]["not_exactly_one_picture_clip"] == 1
     assert capture["renderers"] == [composed_frame.RENDERER_IDENTITY, FFMPEG_RENDERER_IDENTITY]
+
+
+def test_grab_plan_builds_no_render_request_inside_a_verified_source_task(tmp_path: Path, monkeypatch) -> None:
+    """Inside a real task a RenderRequest validates against the inherited verified
+    source, and a placeholder timeline path raises. The plan must not build one,
+    or every frame silently falls back to Remotion (seen live, 30 November 2026)."""
+    from astrid.core.rendering import contracts
+
+    def inherited_source_refuses(self, *args, **kwargs):
+        raise ValueError("verified source prepared timeline path differs")
+
+    monkeypatch.setattr(composed_frame, "frame_cache_key", lambda *a, **k: "cd" * 32)
+    monkeypatch.setattr(composed_frame, "_render_registry_cache_inputs", lambda *a, **k: ([], "test-registry"))
+    timeline, sources = _media_project(tmp_path)
+    provider = _provider(tmp_path, timeline, sources, FrameCaptureCache(tmp_path / "cache"))
+    monkeypatch.setattr(contracts.RenderRequest, "__post_init__", inherited_source_refuses)
+    capture = provider.capture([{"frame": 20 * FPS, "image": "frames/task.png"}], tmp_path / "task-out", None)
+    assert capture["ffmpeg_frame_grabs"]["fresh"] == 1, capture["ffmpeg_frame_grabs"]
+    assert provider.worker.started is False
