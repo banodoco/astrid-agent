@@ -919,7 +919,7 @@ def test_native_restructure_saved_app_loader(tmp_path):
     assert {key: bed[key] for key in ('id', 'track', 'at', 'from', 'to', 'asset')} == {
         'id': 'bed', 'track': 'music', 'at': 0, 'from': 0, 'to': 12, 'asset': 'Q',
     }
-    assert parent['registry']['assets']['Q']['media_id'] == internal['registry']['assets']['Q']['media_id']
+    assert parent['registry']['assets'].get('Q', {}).get('media_id') == internal['registry']['assets']['Q']['media_id']
     chapter_ids = [row['shot_id'] for row in saved['placements']]
     assert 'film' not in chapter_ids
     retained = saved['shots']['film']['internal_timeline']
@@ -1612,7 +1612,7 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         assert (parent['name'], parent['slug']) == ('Fixture init', 'fixture-init')
         assert loaded['config']['output'] == GOLDEN['app_parent']['config']['output']
     if operation == 'doc.patch':
-        assert loaded['config']['qualifier'] == {'value': 1}
+        assert loaded['config'].get('qualifier') == {'value': 1}
     if operation == 'producer.guard':
         assert next(c for c in loaded['config']['clips'] if c['id'] == 'video')['at'] == 2
     if operation == 'clip.anchor':
