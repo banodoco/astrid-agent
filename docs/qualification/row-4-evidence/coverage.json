@@ -263,8 +263,8 @@
     },
     {
       "name": "edit add-layer",
-      "status": "covered",
-      "reason": "Saved detached checkout passes real App parser and loader; Runtime publication is not proved.",
+      "status": "partial",
+      "reason": "The saved layer text and geometry appear in App config and clipOrder; action-row presence is not checked. Other flag combinations and Runtime publication remain unverified.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_detached_cli_add_layer_app_loader"
     },
     {
@@ -490,19 +490,21 @@
     },
     "routes": {
       "found": 43,
-      "covered": 10,
+      "covered": 9,
       "pure-only": 0,
       "runtime-required": 30,
       "no-bundle": 3,
-      "failed": 0
+      "failed": 0,
+      "partial": 1
     },
     "sdk_writers": {
       "found": 47,
-      "covered": 7,
+      "covered": 6,
       "pure-only": 4,
       "runtime-required": 22,
       "no-bundle": 2,
-      "failed": 12
+      "failed": 12,
+      "partial": 1
     }
   },
   "not_verified": [
@@ -512,7 +514,8 @@
     "Composition from an Agent-authored actual saved Runtime composition",
     "Actual row 3 update/rollback/re-update and installed snapshot adapter",
     "All possible mutation targets and reference locations beyond the one selected per category and stage",
-    "Preserved timing for the original shared child in occurrence.place-shared"
+    "Preserved timing for the original shared child in occurrence.place-shared",
+    "Duplicate track IDs: an injected duplicate child plate track in occurrence.duplicate was accepted; App action row uniqueness is not checked."
   ],
   "sdk_writers": [
     {
@@ -548,8 +551,8 @@
     {
       "name": "Checkout.add",
       "source": "astrid/sdk/timeline/edits.py",
-      "status": "covered",
-      "reason": "Detached CLI add-layer and add-media invoke this writer, save, reload and open in App."
+      "status": "partial",
+      "reason": "The detached CLI add-media witness checks the requested asset, start and App action; add-layer checks saved config and clipOrder but not action-row presence."
     },
     {
       "name": "Checkout.add_text",
@@ -827,14 +830,13 @@
     "not_applicable": 281,
     "accepted": 0,
     "errors": 0,
-    "scope": "One deterministic target per operation, mutation and boundary. Operation-wise results were measured at four commits with affected branches rerun after changes.",
+    "scope": "One deterministic target per operation, mutation and boundary. The complete matrix was rerun on the test commit shown in provenance.",
     "driver": "tests/editing_conformance/app_open/mutation_matrix.py",
     "provenance": [
-      "3148cf68b80472ff4ea6b702e2299a583bf8cf13",
-      "2bc852ce7ac6a5913446e55f329de23440cb2851",
-      "aec1cc2ae58bc52afdae46b6cc47d51031e8b4e5",
-      "2938eb243eca75bb69f78d6cce8a88d3a87c4fdc"
-    ]
+      "420ecef7d19f94ac5a1494a97d484d6bca8b36e5"
+    ],
+    "anchor_scope": "Wrong-anchor-position selects nonempty pinned app.astrid.word_anchors with authored at; authored word expressions such as app.astrid.on are excluded.",
+    "local_results": ".git/q21/matrix-final.json"
   },
   "reporting_provenance": {
     "sha_field_meanings": {
@@ -856,5 +858,16 @@
       "source": "pytest collection and per-phase reports from the workflow run",
       "meaning": "Flat node ID to pytest outcome mapping; pass does not establish writer entrypoint execution or persistence."
     }
+  },
+  "latest_local_proof": {
+    "agent_sha": "420ecef7d19f94ac5a1494a97d484d6bca8b36e5",
+    "app_sha": "50c65a173f190c1133d71f4aacb86d0a2b0f99ca",
+    "scope": "Complete offline App harness; only the two track operations failed at detached save.",
+    "passed": 109,
+    "failed": 2,
+    "skipped": 0,
+    "exit": 1,
+    "log": ".git/q21/harness-final.log",
+    "junit": ".git/q21/junit-final.xml"
   }
 }
