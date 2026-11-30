@@ -1237,6 +1237,8 @@ def assert_saved_references(saved, expected_registry, expected_transcript):
                 matches = [capture['document'] for capture in documents if capture['pin'] == pin]
                 assert len(matches) == 1, f'{holder_id}/{clip["id"]}: missing or ambiguous pinned transcript {pin}'
                 document, = matches
+                assert document.get('kind') == 'media.transcript', (
+                    f'{holder_id}/{clip["id"]}: pinned document is not a transcript')
                 assert (document.get('document_id'), document.get('version')) == (
                     expected_transcript['document_id'], expected_transcript['version']), (
                         f'{holder_id}/{clip["id"]}: captured transcript identity/version mismatch')
