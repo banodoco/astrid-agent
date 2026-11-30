@@ -64,12 +64,12 @@ def plan_frame_grab(
     import shutil
 
     from astrid.core.timeline.duration import clip_end_frame, clip_start_frame
-    from astrid.packs.rendering.rendering.renderers.ffmpeg.support import (
-        _asset_path,
-        _canvas,
-        is_media_clip,
+    from astrid.packs.rendering.rendering.renderers.ffmpeg import (
+        frame_grab_asset_path,
+        frame_grab_canvas,
+        frame_grab_is_media_clip,
+        frame_grab_theme_canvas_reasons,
         structural_reasons,
-        theme_canvas_reasons_for,
     )
 
     def reject(reason: str) -> None:
@@ -84,7 +84,7 @@ def plan_frame_grab(
         return None
     phase = "planning_error"
     try:
-        width, height, fps = _canvas(config)
+        width, height, fps = frame_grab_canvas(config)
         tracks = {str(t.get("id")): t for t in config.get("tracks", []) if isinstance(t, Mapping)}
         active = []
         for clip in config["clips"]:
@@ -104,7 +104,7 @@ def plan_frame_grab(
             return None
         clip = picture[0]
         track = tracks.get(str(clip.get("track")), {})
-        if not is_media_clip(clip, track):
+        if not frame_grab_is_media_clip(clip, track):
             reject("not_a_media_clip")
             return None
         start = clip_start_frame(clip, fps)
@@ -117,7 +117,7 @@ def plan_frame_grab(
             return None
         # Judge the theme canvas from the path alone: building a RenderRequest here
         # would validate against the task's inherited verified source and raise.
-        if theme_canvas_reasons_for(theme_path, config):
+        if frame_grab_theme_canvas_reasons(theme_path, config):
             reject("theme_or_canvas")
             return None
         phase = "missing_or_invalid_asset"
@@ -131,7 +131,9 @@ def plan_frame_grab(
                 materialized_objects=materialized_objects,
             )
         else:
-            source = _asset_path(entry, asset_id=asset_key, assets_path=Path(assets_path))
+            source = frame_grab_asset_path(
+                entry, asset_id=asset_key, assets_path=Path(assets_path)
+            )
         source_seconds = float(clip.get("from", 0) or 0) + (frame - start) / fps
     except (ValueError, KeyError, TypeError, OSError, AttributeError):
         reject(phase)
@@ -176,10 +178,9 @@ def _managed_asset_path(entry: Mapping[str, Any], *, media_id: str,
 
 
 def _grab_one(grab: FrameGrab, destination: Path, resolution: Sequence[int] | None) -> bool:
-    from astrid.packs.rendering.rendering.renderers.ffmpeg.command import (
-        _COLOUR_FRAMES,
-        _COLOUR_SCALE,
-    )
+    from astrid.packs.rendering.rendering.renderers.ffmpeg import frame_grab_filter_constants
+
+    _COLOUR_FRAMES, _COLOUR_SCALE = frame_grab_filter_constants()
 
     w, h = grab.width, grab.height
     chain = (f"scale={w}:{h}:force_original_aspect_ratio=decrease:{_COLOUR_SCALE},"
@@ -193,9 +194,9 @@ def _grab_one(grab: FrameGrab, destination: Path, resolution: Sequence[int] | No
         destination.unlink(missing_ok=True)
         return False  # e.g. a seek past the source's end: the caller falls back to Remotion
     if resolution is not None:
-        from astrid.packs.rendering.rendering.renderers.remotion.run import _resize_frame_outputs
+        from astrid.packs.rendering.rendering.renderers.remotion import resize_frame_outputs
 
-        _resize_frame_outputs(destination.parent, (int(resolution[0]), int(resolution[1])))
+        resize_frame_outputs(destination.parent, (int(resolution[0]), int(resolution[1])))
     return True
 
 
