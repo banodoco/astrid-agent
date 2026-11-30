@@ -64,10 +64,24 @@ def fixture_stored(media, source, project="p"):
     return stored
 
 
-def open_bundle(path):
+def open_bundle(path, draft=None):
+    # The provider selected by a test is only one view of a saved draft. Send
+    # every parent and child envelope to the bridge, including unplaced shots.
+    envelopes = []
+    if draft is not None:
+        saved = Checkout.load(draft).bundle
+        parent = saved['parent']
+        envelopes.append({'name': 'parent', 'config': parent['config'],
+                          'registry': parent.get('registry', {'assets': {}}),
+                          'bundle': parent['config'].get('bundle')})
+        for shot_id, shot in saved['shots'].items():
+            child = shot['internal_timeline']
+            envelopes.append({'name': f'shot:{shot_id}', 'config': child,
+                              'registry': child.get('registry', {'assets': {}}),
+                              'bundle': child.get('bundle')})
     env = dict(os.environ, TSX_TSCONFIG_PATH=str(APP / 'tsconfig.json'))
     return subprocess.run([os.environ['ASTRID_APP_NODE'], str(APP / 'node_modules/.bin/tsx'), str(BRIDGE), str(path)],
-                          cwd=APP, env=env, text=True, capture_output=True)
+                          cwd=APP, env=env, text=True, capture_output=True, input=json.dumps(envelopes))
 
 
 def retained_child_state(bundle):
@@ -123,7 +137,7 @@ def test_saved_refresh_parser_mutations(monkeypatch, tmp_path):
     path = tmp_path / 'seed.json'
     path.write_text(json.dumps(seed))
     (tmp_path / 'good.json').write_text(json.dumps(seed))
-    result = open_bundle(path)
+    result = open_bundle(path, working.path)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)['transcriptReferences'] == bundle['transcriptReferences']
     del bundle['transcriptReferences']['associations'][0]['assetId']
@@ -166,7 +180,7 @@ def test_recipe_saved_provider_has_three_media(tmp_path, monkeypatch):
     seed = {'config': parent['config'], 'registry': parent['registry'], 'bundle': parent['config']['bundle']}
     path = tmp_path / 'seed.json'
     path.write_text(json.dumps(seed))
-    result = open_bundle(path)
+    result = open_bundle(path, checkout.path)
     assert result.returncode == 0, result.stderr
     loaded = json.loads(result.stdout)
     assert loaded['clipOrder']['picture'] == ['image', 'video']
@@ -258,7 +272,7 @@ def test_detached_cli_edit_saved_app_loader(tmp_path):
     path = tmp_path / 'provider.json'
     path.write_text(json.dumps({'config': parent['config'], 'registry': parent['registry'],
                                 'bundle': parent['config']['bundle']}))
-    result = open_bundle(path)
+    result = open_bundle(path, checkout.path)
     assert result.returncode == 0, result.stderr
     loaded = json.loads(result.stdout)
     assert next(action for row in loaded['rows'] for action in row['actions'] if action['id'] == 'video')['start'] == 2
@@ -275,6 +289,8 @@ def test_row3_projection_and_path_diff(tmp_path):
     seed = tmp_path / 'seed.json'
     seed.write_text(json.dumps({'config': parent['config'], 'registry': parent['registry'],
                                 'bundle': parent['config']['bundle']}))
+    opened = open_bundle(seed, checkout.path)
+    assert opened.returncode == 0, opened.stderr
     script = BRIDGE.with_name('project-snapshot.mts')
     env = dict(os.environ, TSX_TSCONFIG_PATH=str(APP / 'tsconfig.json'))
     files = []
@@ -319,7 +335,7 @@ def test_detached_cli_undo_redo_app_loader(tmp_path, monkeypatch):
         path = tmp_path / f'{verb}.json'
         path.write_text(json.dumps({'config': parent['config'], 'registry': parent['registry'],
                                     'bundle': parent['config']['bundle']}))
-        result = open_bundle(path)
+        result = open_bundle(path, checkout.path)
         assert result.returncode == 0, result.stderr
         loaded = json.loads(result.stdout)
         assert next(action for row in loaded['rows'] for action in row['actions'] if action['id'] == 'video')['start'] == start
@@ -535,7 +551,7 @@ def test_detached_cli_apply_sheet_app_loader(tmp_path, monkeypatch):
     seed = tmp_path / 'provider.json'
     seed.write_text(json.dumps({'config': parent['config'], 'registry': parent['registry'],
                                 'bundle': parent['config']['bundle']}))
-    result = open_bundle(seed)
+    result = open_bundle(seed, checkout.path)
     assert result.returncode == 0, result.stderr
     loaded = json.loads(result.stdout)
     assert next(action for row in loaded['rows'] for action in row['actions'] if action['id'] == 'video')['start'] == 2
@@ -558,7 +574,7 @@ def test_cli_checkout_saved_app_loader(tmp_path, monkeypatch):
     seed = tmp_path / 'provider.json'
     seed.write_text(json.dumps({'config': parent['config'], 'registry': parent['registry'],
                                 'bundle': parent['config']['bundle']}))
-    result = open_bundle(seed)
+    result = open_bundle(seed, path)
     assert result.returncode == 0, result.stderr
     loaded = json.loads(result.stdout)
     assert loaded['clipOrder']['picture'] == ['image', 'video']
@@ -580,7 +596,7 @@ def test_detached_cli_trim_app_loader(tmp_path):
     path = tmp_path / 'provider.json'
     path.write_text(json.dumps({'config': parent['config'], 'registry': parent['registry'],
                                 'bundle': parent['config']['bundle']}))
-    result = open_bundle(path)
+    result = open_bundle(path, checkout.path)
     assert result.returncode == 0, result.stderr
     loaded = json.loads(result.stdout)
     clip = next(row for row in loaded['config']['clips'] if row['id'] == 'video')
@@ -607,7 +623,7 @@ def test_detached_cli_add_media_app_loader(tmp_path, monkeypatch):
     child = Checkout.load(checkout.path).bundle['shots']['A']['internal_timeline']
     path = tmp_path / 'provider.json'
     path.write_text(json.dumps({'config': child, 'registry': child['registry'], 'bundle': child['bundle']}))
-    result = open_bundle(path)
+    result = open_bundle(path, checkout.path)
     assert result.returncode == 0, result.stderr
     loaded = json.loads(result.stdout)
     assert 'added-audio' in loaded['clipOrder']['sound']
@@ -633,7 +649,7 @@ def test_detached_cli_add_layer_app_loader(tmp_path, monkeypatch):
     child = Checkout.load(checkout.path).bundle['shots']['A']['internal_timeline']
     path = tmp_path / 'provider.json'
     path.write_text(json.dumps({'config': child, 'registry': child['registry'], 'bundle': child['bundle']}))
-    result = open_bundle(path)
+    result = open_bundle(path, checkout.path)
     assert result.returncode == 0, result.stderr
     loaded = json.loads(result.stdout)
     assert 'added-layer' in loaded['clipOrder']['type']
@@ -764,7 +780,7 @@ def test_refresh_default_saved_three_media_app_loader(tmp_path, monkeypatch):
     seed = tmp_path / 'provider.json'
     seed.write_text(json.dumps({'config': parent['config'], 'registry': parent['registry'],
                                 'bundle': parent['config']['bundle']}))
-    result = open_bundle(seed)
+    result = open_bundle(seed, checkout.path)
     assert result.returncode == 0, result.stderr
     loaded = json.loads(result.stdout)
     assert loaded['clipOrder']['picture'] == ['image', 'video']
@@ -842,7 +858,7 @@ def test_native_clip_delete_saved_app_loader(tmp_path):
     seed = tmp_path / 'provider.json'
     seed.write_text(json.dumps({'config': parent['config'], 'registry': parent['registry'],
                                 'bundle': parent['config']['bundle']}))
-    result = open_bundle(seed)
+    result = open_bundle(seed, checkout.path)
     assert result.returncode == 0, result.stderr
     loaded = json.loads(result.stdout)
     assert selected not in {action['id'] for row in loaded['rows'] for action in row['actions']}
@@ -871,7 +887,7 @@ def test_native_golden_saved_app_loader(fixture, tmp_path):
     path = tmp_path / 'provider.json'
     path.write_text(json.dumps({'config': parent['config'], 'registry': parent.get('registry', {'assets': {}}),
                                 'bundle': parent['config']['bundle']}))
-    result = open_bundle(path)
+    result = open_bundle(path, checkout.path)
     assert result.returncode == 0, result.stderr
     loaded = json.loads(result.stdout)
     for track in parent['config'].get('tracks', []):
@@ -906,7 +922,7 @@ def test_native_bundle_saved_app_loader(fixture, tmp_path):
     path = tmp_path / 'provider.json'
     path.write_text(json.dumps({'config': parent['config'], 'registry': parent['registry'],
                                 'bundle': parent['config']['bundle']}))
-    result = open_bundle(path)
+    result = open_bundle(path, checkout.path)
     assert result.returncode == 0, result.stderr
     loaded = json.loads(result.stdout)
     fields = ('id', 'track', 'at', 'from', 'to', 'hold')
@@ -961,7 +977,7 @@ def test_native_restructure_saved_app_loader(tmp_path):
     parent_path = tmp_path / 'provider-parent.json'
     parent_path.write_text(json.dumps({'config': config, 'registry': parent['registry'],
                                        'bundle': config['bundle']}))
-    parent_result = open_bundle(parent_path)
+    parent_result = open_bundle(parent_path, checkout.path)
     assert parent_result.returncode == 0, parent_result.stderr
     loaded_parent = json.loads(parent_result.stdout)
     assert loaded_parent['registry'] == parent['registry']
@@ -1045,7 +1061,7 @@ def test_native_restructure_saved_app_loader(tmp_path):
         path = tmp_path / f'provider-{shot_id}.json'
         path.write_text(json.dumps({'config': child, 'registry': child['registry'],
                                     'bundle': child.get('bundle')}))
-        result = open_bundle(path)
+        result = open_bundle(path, checkout.path)
         assert result.returncode == 0, result.stderr
         loaded_child = json.loads(result.stdout)
         assert loaded_child['config']['clips'] == child['clips']
@@ -1081,7 +1097,7 @@ def test_native_parent_move_or_track_saved_loader(fixture, tmp_path):
     path = tmp_path / 'provider.json'
     path.write_text(json.dumps({'config': saved['config'], 'registry': saved['registry'],
                                 'bundle': saved['config']['bundle']}))
-    result = open_bundle(path)
+    result = open_bundle(path, checkout.path)
     assert result.returncode == 0, result.stderr
     loaded = json.loads(result.stdout)
     assert [(c['id'], c['at']) for c in loaded['config']['clips']] == [
@@ -1111,7 +1127,7 @@ def test_native_occurrence_move_saved_child_loader(tmp_path):
     child = Checkout.load(checkout.path).bundle['shots'][shot_id]['internal_timeline']
     path = tmp_path / 'provider.json'
     path.write_text(json.dumps({'config': child, 'registry': child['registry'], 'bundle': child['bundle']}))
-    result = open_bundle(path)
+    result = open_bundle(path, checkout.path)
     assert result.returncode == 0, result.stderr
     loaded = json.loads(result.stdout)
     assert [(clip['id'], clip['at']) for clip in loaded['config']['clips']] == [
@@ -1139,7 +1155,7 @@ def test_native_params_saved_child_loader(tmp_path):
         child = saved_shots[shot_id]['internal_timeline']
         loaded = load_provider_seed(tmp_path / f'provider-{index}.json', {
             'config': child, 'registry': child['registry'], 'bundle': child['bundle'],
-        })
+        }, checkout.path)
         assert [(clip['id'], clip.get('params')) for clip in loaded['config']['clips']] == [
             (clip['id'], clip.get('params')) for clip in expected['internal_timeline']['clips']
         ], shot_id
@@ -1279,9 +1295,9 @@ def assert_word_anchor(loaded, choice):
     assert anchors.get('on') == choice
 
 
-def load_provider_seed(path, seed):
+def load_provider_seed(path, seed, draft=None):
     path.write_text(json.dumps(seed))
-    result = open_bundle(path)
+    result = open_bundle(path, draft) if draft is not None else open_bundle(path)
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)
 
@@ -1717,7 +1733,7 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         child_path = tmp_path / f'child-{shot_id}.json'
         child_path.write_text(json.dumps({'config': child, 'registry': child['registry'],
                                           'bundle': child.get('bundle')}))
-        child_result = open_bundle(child_path)
+        child_result = open_bundle(child_path, edited.path)
         assert child_result.returncode == 0, f'{shot_id}: {child_result.stderr}'
         loaded_child = json.loads(child_result.stdout)
         assert loaded_child['config']['clips'] == child['clips']
@@ -1734,7 +1750,7 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         shot_id = State(saved).occurrence('occurrence:occ-A')['shot_id']
         child = saved['shots'][shot_id]['internal_timeline']
         child_seed = {'config': child, 'registry': child['registry'], 'bundle': child['bundle']}
-        loaded_child = load_provider_seed(tmp_path / 'child-provider.json', child_seed)
+        loaded_child = load_provider_seed(tmp_path / 'child-provider.json', child_seed, edited.path)
         assert loaded_child['config']['clips'] == child['clips']
         assert loaded_child['registry'] == child['registry']
         if operation == 'placement.unplace':
@@ -1758,7 +1774,7 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
             assert_corrupt_media_selection_rejected(tmp_path, child_seed, selected, 'placed-image')
     seed = {'config': parent['config'], 'registry': parent['registry'],
             'bundle': parent['config']['bundle']}
-    loaded = load_provider_seed(tmp_path / 'provider.json', seed)
+    loaded = load_provider_seed(tmp_path / 'provider.json', seed, edited.path)
     assert loaded['registry'] == parent['registry']
     assert loaded['config']['clips'] == parent['config']['clips']
     assert {'image', 'video', 'audio'}.issubset({clip['id'] for clip in loaded['config']['clips']})
@@ -1835,7 +1851,7 @@ def test_refresh_use_document_saved_app_loader(tmp_path, monkeypatch):
     seed = tmp_path / 'provider.json'
     seed.write_text(json.dumps({'config': parent['config'], 'registry': parent['registry'],
                                 'bundle': parent['config']['bundle']}))
-    result = open_bundle(seed)
+    result = open_bundle(seed, checkout.path)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)['clipOrder']['sound'] == ['audio']
 
@@ -1894,7 +1910,7 @@ def test_cli_refresh_parsing_and_saved_loader(mode, tmp_path, monkeypatch):
     assert parent['config']['bundle']['transcriptReferences']['associations'] == expected_associations
     loaded = load_provider_seed(tmp_path / 'provider.json', {
         'config': parent['config'], 'registry': parent['registry'], 'bundle': parent['config']['bundle'],
-    })
+    }, checkout.path)
     assert loaded['transcriptReferences']['associations'] == expected_associations
     assert loaded['clipOrder'] == {'picture': ['image', 'video'], 'sound': ['audio']}
     assert [(clip['id'], clip['asset']) for clip in loaded['config']['clips']] == [

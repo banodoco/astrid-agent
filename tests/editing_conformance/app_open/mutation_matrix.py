@@ -275,7 +275,7 @@ def run_operation(operation, workspace, runner=subprocess.run):
             media[key] = runner(argv, *args, **kwargs)
         return media[key]
 
-    def open_bundle(path):
+    def open_bundle(path, draft=None):
         data = json.loads(path.read_text())
         name = path.name
         if provider is not None and name == provider[0] and not applied:
@@ -285,9 +285,9 @@ def run_operation(operation, workspace, runner=subprocess.run):
         elif (name == 'provider.json' or name == 'child-provider.json'
               or name.startswith(('child-', 'provider-'))):
             seeds[name] = data
-        key = (path.name, json.dumps(data, sort_keys=True))
+        key = (path.name, json.dumps(data, sort_keys=True), Path(draft).read_bytes() if draft is not None else None)
         if key not in opened:
-            opened[key] = app_open(path)
+            opened[key] = app_open(path, draft) if draft is not None else app_open(path)
         return opened[key]
 
     writer = provider = None
