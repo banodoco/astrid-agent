@@ -44,3 +44,27 @@ def admit_candidate(raw: bytes, candidate: dict, *, served_release: int) -> dict
         if not isinstance(pin, dict) or pin.get('sha') != candidate[name]:
             raise ValueError(f'candidate {name} pin mismatch')
     return manifest
+
+
+def export_served(app, output, *, release: int, app_sha: str, observed_app: str):
+    """Export manifest and bootstrap blobs from the independently observed App commit."""
+    from pathlib import Path
+    import subprocess
+
+    app, output = Path(app), Path(output)
+    if app.is_symlink() or not app.is_dir():
+        raise ValueError('served App checkout must be a non-symlink directory')
+    def git(*args):
+        return subprocess.run(['git', '-C', str(app), *args], check=True, capture_output=True).stdout
+    actual = git('rev-parse', 'HEAD').decode().strip()
+    if actual != app_sha:
+        raise ValueError('served App checkout differs from input')
+    raw = git('show', f'{actual}:public/install-manifest.json')
+    admitted = admit_served(raw, release=release, app=app_sha, observed_app=observed_app)
+    blobs = {name: git('show', f'{actual}:public/{name}') for name in ('install', 'install.ps1')}
+    (output / 'public').mkdir(parents=True, exist_ok=True)
+    (output / 'install-manifest.json').write_bytes(raw)
+    for name, content in blobs.items():
+        (output / 'public' / name).write_bytes(content)
+    admitted['bootstrap_sha256'] = {name: hashlib.sha256(content).hexdigest() for name, content in blobs.items()}
+    return output / 'install-manifest.json', admitted
