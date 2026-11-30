@@ -6,13 +6,17 @@ Attempt 1 of hosted run `46438620813` on 30 November 2026 tested Agent `e25d5753
 
 The artifact's `coverage.json` is a byte-for-byte copy of the historical offline inventory for Agent `f2d7797cae2ac850224f03948e82b62c8d93b27b`. That offline run also recorded 109 passed and 2 failed. The additional restructure parent-envelope assertion at `41584528` passed a focused rerun. The hosted results predate the review fixes for missed edits, child-envelope coverage and media identity assertions.
 
+## Previous hosted run after round 1
+
+[Hosted run 46443819944](https://github.com/banodoco/astrid-agent/actions/runs/46443819944) tested Agent `1e6e86c3bdea2a5fbabeb498af82c1b531fd956d` with App `50c65a173f190c1133d71f4aacb86d0a2b0f99ca`: 109 passed and the same two track failures. It predates the round 2 changes.
+
 ## Current inventory
 
-[`coverage.json`](coverage.json) maps native operations to the tests and states the specific outcome each checks. Cases that reach App opening load every saved child. They expect typed envelopes on retained children and check that copied children keep their source envelopes. The App loader receives an absent envelope for the newly created empty child and the three new restructure chapters. The media add, swap and duplicate tests assert the selected registry object and variant. The swap fixtures use different bytes for the source and replacement.
+[`coverage.json`](coverage.json) records 30 operations as partial: each has a specific offline witness, but the required complete mutation matrix over writer outputs and saved provider seeds is not yet established. No operation is claimed fully proven by that matrix. Four operations have no immediate typed bundle, and the two track operations fail detached save. The three-media native cases traverse saved children; this statement does not apply to every supplemental App case. The supplemental params fixture opens both its saved children. Restructure supplies the effective saved parent clips and checks the `bed` music clip.
 
-The current inventory records 36 native operations. Of those, 30 have a passing offline witness for the requested edit, four produce no immediate typed bundle, and two fail. The full local harness ran with network isolation against Agent `3cbd6481eba9f1ab9eacad2540e7a6db2aa081cb` and App `50c65a173f190c1133d71f4aacb86d0a2b0f99ca`. It recorded 109 passed and 2 failed, with the same `track.create` and `track.set` detached-save failures. The final harness code commit `0e1bbb353414de6c64d7b9f9eee6d476b35ba736` has identical inputs for this test file. The local log and JUnit report are in `.git/q17-final/`. The mutation checks for lost edits, child envelopes and selections run inside existing test cases.
+The current harness compares placement and shot sets with the input and command and checks retained and copied child clips against their sources, with an exception: `occurrence.place-shared` currently shifts the original shared child's clip times by eight seconds in this fixture, so child timing is not proven. Duplicate cut IDs are rewritten by the writer. The harness checks parent/child asset references, pool aliases, selected generation IDs, and pinned word-anchor documents; it does not yet establish the full requested reference mutation matrix. Requested geometry and retained parent geometry have focused checks; neither implies every possible timing mutation has been tested.
 
-The inventory retains the earlier route and SDK entries for reference. The offline fixtures use local media and seeded verified inputs. Runtime publication, authenticated acquisition, Agent-authored Runtime composition, installed App opening, and update or rollback journeys remain unverified.
+The prior hosted runs are durable historical receipts, not evidence of the current local candidate. Offline fixtures use local media and seeded verified inputs. Runtime publication, authenticated acquisition, Agent-authored Runtime composition, installed App opening, and update or rollback journeys remain unverified.
 
 ---
 
