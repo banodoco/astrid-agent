@@ -92,3 +92,17 @@ def test_old_workflow_script_steps_reach_network_boundary(tmp_path):
     assert all(value != 'pass' for value in report['stages'].values())
     result = run('Clean up worker fault and hosted intercept')
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_cleanup_attempts_both_and_fails_if_either_fails(tmp_path):
+    bindir = tmp_path / 'bin'
+    bindir.mkdir()
+    calls = tmp_path / 'calls'
+    python = bindir / 'python'
+    python.write_text('#!/bin/sh\necho "$2" >> "$CALLS"\ncase "$2" in *update_fault) exit 1;; esac\n')
+    python.chmod(0o755)
+    env = dict(os.environ, PATH=str(bindir), RUNNER_TEMP=str(tmp_path), CALLS=str(calls))
+    result = subprocess.run(['/bin/bash', '-e', '-c', step('Clean up worker fault and hosted intercept')],
+                            cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert result.returncode != 0
+    assert calls.read_text().splitlines() == ['scripts.journey_update_fault', 'scripts.journey_hosted_update']

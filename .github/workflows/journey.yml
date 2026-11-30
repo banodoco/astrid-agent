@@ -1717,8 +1717,11 @@ jobs:
       - name: Clean up worker fault and hosted intercept
         if: always()
         run: |
-          python -m scripts.journey_update_fault cleanup --artifacts "$RUNNER_TEMP/update-attempt/fault"
-          python -m scripts.journey_hosted_update revert
+          fault_status=0
+          intercept_status=0
+          python -m scripts.journey_update_fault cleanup --artifacts "$RUNNER_TEMP/update-attempt/fault" || fault_status=$?
+          python -m scripts.journey_hosted_update revert || intercept_status=$?
+          test "$fault_status" -eq 0 && test "$intercept_status" -eq 0
       - name: Retain update receipts
         if: always()
         uses: actions/upload-artifact@v4
