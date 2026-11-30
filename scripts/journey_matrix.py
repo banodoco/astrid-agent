@@ -316,7 +316,7 @@ def release1_job(job_id: str) -> dict:
     of RELEASE1_MATRIX or its aggregate.
     """
     for row in (*_ADMITTED_JOBS, *RELEASE1_MATRIX, *FIX17_MATRIX, FIX17_RELOAD_INFLIGHT_ROW,
-                *RELEASE1_1_PINOKIO_MATRIX):
+                *RELEASE1_1_PINOKIO_MATRIX, *RELEASE11_UPDATE_MATRIX, *RELEASE15_UPDATE_MATRIX):
         if row["job_id"] == job_id:
             return dict(row)
     raise ValueError(f"Unknown Release-1 journey job: {job_id}")

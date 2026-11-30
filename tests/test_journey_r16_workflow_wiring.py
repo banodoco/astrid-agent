@@ -1,0 +1,93 @@
+"""Exercise the checked-in R15 workflow commands up to the network boundary."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import textwrap
+
+from scripts import journey_matrix as matrix
+from scripts import pinokio_row_driver
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW = (ROOT / '.github/workflows/journey.yml').read_text()
+
+
+def step(name):
+    block = WORKFLOW.split(f'      - name: {name}\n', 1)[1].split('\n      - ', 1)[0]
+    return textwrap.dedent(block.split('        run: |\n', 1)[1])
+
+
+def test_workflow_job_ids_are_admitted_by_script_tables():
+    # These are the matrix sources selected in the config program for the two
+    # script entry points; also cover the dedicated R15 driver's shared lookup.
+    assert "--job-id '${{ matrix.job_id }}'" in WORKFLOW
+    assert '--job-id "$JOB_ID" --os "$JOB_OS"' in WORKFLOW
+    direct = (*matrix.RELEASE1_MATRIX, *matrix.RELEASE11_UPDATE_MATRIX,
+              *matrix.RELEASE13_UPDATE_MATRIX, *matrix.RELEASE13_KILLED_MATRIX,
+              *matrix.FIX17_MATRIX, matrix.FIX17_RELOAD_INFLIGHT_ROW,
+              *matrix.RELEASE15_UPDATE_MATRIX)
+    for row in direct:
+        if row['mode'] == 'direct':
+            assert matrix.validate_job(row['job_id'], row['mode']) == row
+    for row in matrix.RELEASE1_1_PINOKIO_MATRIX:
+        assert pinokio_row_driver.JOB_OS[row['job_id']] == row['os']
+    assert matrix.validate_job('direct-windows', 'direct')['os'] == 'windows'
+
+
+def test_r15_workflow_script_steps_reach_network_boundary(tmp_path):
+    # Run the workflow's actual shell bodies with the same relative workspace,
+    # module invocation, arguments and ordering. Only host probes and the first
+    # network intercept are faked; the lookup and candidate checks stay real.
+    (tmp_path / 'agent').symlink_to(ROOT, target_is_directory=True)
+    for directory in ('app/public', 'release15-app/public', 'release15-app/dist', 'candidate-agent', 'bin', 'fake'):
+        (tmp_path / directory).mkdir(parents=True)
+    raw = json.dumps({'release': 16, 'agent': {'sha': 'a' * 40}, 'runtime': {'sha': 'b' * 40}}).encode()
+    (tmp_path / 'app/public/install-manifest.json').write_bytes(raw)
+    artifacts = {}
+    for name in ('public/install', 'public/install.sh', 'public/install.ps1'):
+        (tmp_path / 'app' / name).write_bytes(name.encode())
+        artifacts[name] = hashlib.sha256(name.encode()).hexdigest()
+    subprocess.run(['git', 'init', '-q', 'app'], cwd=tmp_path, check=True)
+    subprocess.run(['git', '-C', 'app', '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                    'commit', '--allow-empty', '-qm', 'fixture'], cwd=tmp_path, check=True)
+    sha = subprocess.check_output(['git', '-C', 'app', 'rev-parse', 'HEAD'], cwd=tmp_path, text=True).strip()
+    candidate = {'app': sha, 'agent': 'a' * 40, 'runtime': 'b' * 40, 'pinokio': 'd' * 40,
+                 'manifest_sha256': hashlib.sha256(raw).hexdigest(), 'artifacts': artifacts}
+    (tmp_path / 'release15-app/public/install-manifest.json').write_text('{}')
+    (tmp_path / 'release15-app/public/install').write_text('fake installer')
+    for name in ('index.html', 'build.json'):
+        (tmp_path / 'release15-app/dist' / name).write_text('{}')
+    for name in ('sudo', 'ffmpeg'):
+        fake = tmp_path / 'bin' / name
+        fake.write_text('#!/bin/sh\nexit 0\n')
+        fake.chmod(0o755)
+    (tmp_path / 'fake/sitecustomize.py').write_text(textwrap.dedent('''
+        from scripts import ci_journey, journey_hosted_update
+        ci_journey.assert_runner_identity = lambda *a: None
+        ci_journey.assert_host_available = lambda *a, **kw: None
+        ci_journey._manager_probe = lambda *a, **kw: 'systemd 255'
+        ci_journey.runtime_processes = lambda *a: []
+        class StopAtNetwork:
+            def __init__(self, *args, **kwargs): pass
+            def __enter__(self): raise RuntimeError('OFFLINE_NETWORK_BOUNDARY')
+            def __exit__(self, *args): pass
+        journey_hosted_update.Intercept = StopAtNetwork
+    '''))
+    env = dict(os.environ, RUNNER_TEMP=str(tmp_path), JOURNEY_ROOT_NAME='astrid-r1-direct-linux-r15-update-now',
+               PYTHONPATH=f'{tmp_path}/fake:{ROOT}', PATH=f'{tmp_path}/bin:{os.environ["PATH"]}',
+               CANDIDATE=json.dumps(candidate), GITHUB_OUTPUT=str(tmp_path / 'github-output'))
+    def run(name):
+        return subprocess.run(['bash', '-c', step(name)], cwd=tmp_path, env=env, text=True, capture_output=True)
+    for name in ('Initialize Release 15 attempt report', 'Freeze and validate candidate inputs',
+                 'Prepare Release 15 fixture media tool'):
+        result = run(name)
+        assert result.returncode == 0, result.stdout + result.stderr
+    result = run('Run early Release 15 hosted journey')
+    assert result.returncode == 1, result.stdout + result.stderr
+    report = json.loads((tmp_path / 'r16-attempt/report.json').read_text())
+    assert report['failure'] == 'admission: RuntimeError: OFFLINE_NETWORK_BOUNDARY'
+    assert report['status'] == 'failed'
+    assert all(value != 'pass' for value in report['stages'].values())
+    result = run('Clean up Release 15 worker fault')
+    assert result.returncode == 0, result.stdout + result.stderr
