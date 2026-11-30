@@ -302,6 +302,30 @@ def test_build_render_command_is_pure_and_preserves_stream_copy(
     assert not (tmp_path / "outputs").exists()
 
 
+def test_audio_cache_key_tracks_content_timing_and_encode_profile(tmp_path: Path) -> None:
+    timeline_path, assets_path = _write_inputs(tmp_path)
+    timeline = json.loads(timeline_path.read_text())
+    registry = json.loads(assets_path.read_text())
+    key = ffmpeg._audio_cache_path(timeline, registry, assets_path, tmp_path)
+    changed = json.loads(json.dumps(timeline))
+    changed["clips"][1]["from"] = 0.25
+    assert ffmpeg._audio_cache_path(changed, registry, assets_path, tmp_path) != key
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"changed source bytes")
+    assert ffmpeg._audio_cache_path(timeline, registry, assets_path, tmp_path) != key
+
+
+def test_cached_audio_muxes_by_copy(tmp_path: Path) -> None:
+    argv = ["ffmpeg", "-i", "picture.mp4", "-filter_complex", "[x]anull[aout]",
+            "-map", "[vout]", "-map", "[aout]", "-c:v", "libx264", "-c:a", "aac",
+            "-b:a", "192k", "output.mp4"]
+    cached = ffmpeg._use_cached_audio(argv, tmp_path / "mix.m4a")
+    assert cached[-1] == "output.mp4"
+    assert cached[cached.index("-map", cached.index("-i", 2) + 1) + 1] == "1:a:0"
+    assert cached[cached.index("-c:a") + 1] == "copy"
+    assert "aac" not in cached and "192k" not in cached
+
+
 def test_build_render_command_encodes_visual_only_without_synthesizing_silence(
     tmp_path: Path,
 ) -> None:
@@ -341,14 +365,14 @@ def test_protocol_render_returns_explicit_rendered_audio_result(
     tmp_path: Path,
 ) -> None:
     timeline_path, assets_path = _write_inputs(tmp_path)
-    seen: dict[str, list[str]] = {}
+    seen: dict[str, object] = {"calls": []}
 
     def fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         # Only the ffmpeg call writes its output. Other subprocess calls (e.g. a
         # `git ... HEAD` provenance check) must not write "ffmpeg-video" to a
         # file named HEAD in the working directory; they get empty output.
         if Path(str(argv[0])).name.startswith("ffmpeg"):
-            seen["argv"] = argv
+            seen["calls"].append(argv)
             output = Path(argv[-1])
             output.parent.mkdir(parents=True, exist_ok=True)
             output.write_bytes(b"ffmpeg-video")
@@ -392,6 +416,10 @@ def test_protocol_render_returns_explicit_rendered_audio_result(
             _request(timeline_path, assets_path),
             workspace=tmp_path,
         )
+        ffmpeg._protocol_render(
+            _request(timeline_path, assets_path),
+            workspace=tmp_path,
+        )
 
     assert isinstance(result, RenderResult)
     assert result.video.path == "outputs/result.mp4"
@@ -400,8 +428,12 @@ def test_protocol_render_returns_explicit_rendered_audio_result(
     assert result.video.profile.audio_sample_rate == 48000
     assert result.video.duration_frames == 60
     assert result.backend_fragments[ffmpeg.BACKEND_ID]["renderer"] == "ffmpeg"
-    assert seen["argv"][-1] == str(tmp_path / "outputs" / "result.mp4")
-    validate.assert_called_once()
+    assert seen["calls"][0][-1] == str(tmp_path / "outputs" / "result.mp4")
+    assert seen["calls"][0][seen["calls"][0].index("-c:a") + 1] == "aac"
+    assert seen["calls"][1][seen["calls"][1].index("-c:a") + 1] == "copy"  # extract cached stream
+    assert seen["calls"][2][seen["calls"][2].index("-c:a") + 1] == "copy"  # cached mux
+    assert "aac" not in seen["calls"][2]
+    assert validate.call_count == 2
 
 
 def test_raw_render_adapter_writes_render_result_json(tmp_path: Path) -> None:
