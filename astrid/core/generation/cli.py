@@ -171,6 +171,19 @@ def _entry_help(description: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _intent_groups(description: dict[str, Any]) -> str:
+    """Render the entry's authored intent index without interpreting its kinds."""
+    lines = []
+    for group in description.get('intent_index', []):
+        lines.append(group['intent'])
+        for contribution in group['contributions']:
+            lines.append(f"  {contribution['id']}: {contribution['skill_section']}")
+            lines.append(f"    Choose when: {contribution['choose_when']}")
+            lines.append(f"    Gives up: {contribution['gives_up']}")
+        lines.append('')
+    return '\n'.join(lines).rstrip() or 'No intent sections declared.'
+
+
 def _context_description(argv: list[str]) -> dict[str, Any] | None:
     if not argv or argv[0] not in {"image", "video", "audio"} or not any(
             item in {"-h", "--help"} for item in argv):
@@ -301,6 +314,7 @@ def _parser(contextual: dict[str, Any] | None = None) -> _GenerationParser:
     command.add_argument('workflow', nargs='?')
     command.add_argument("--entry")
     command.add_argument("--mode")
+    command.add_argument('--intent', action='store_true', help='Index the entry\'s authored skill sections by intent.')
     command.add_argument('--placement', action=_Once, help='Describe the retained RunPod target.')
     command.add_argument('--engine', action=_Once, default='comfyui')
     command.add_argument("--gpu", action="append", metavar="GPU_TYPE",
@@ -778,6 +792,8 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
         print(json.dumps(payload, indent=2, sort_keys=True))
         return 0
     if parsed.modality == "describe":
+        if parsed.intent and parsed.placement is not None:
+            parser.error('--intent requires an entry description without --placement')
         if parsed.gpu and parsed.placement is None:
             parser.error("--gpu requires target describe with --placement runpod")
         _validate_datacenter(parsed.placement, parsed.datacenter, parser)
@@ -810,12 +826,15 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
                         raise ValueError(
                             f"{parsed.workflow!r} is neither an existing workflow path nor a known catalog entry ID"
                         )
-                    description = describe_entry(parsed.workflow, mode=parsed.mode)
+                    description = describe_entry(parsed.workflow, mode=parsed.mode,
+                        **({'intent': True} if parsed.intent else {}))
             else:
-                description = describe_entry(parsed.entry, mode=parsed.mode)
+                description = describe_entry(parsed.entry, mode=parsed.mode,
+                    **({'intent': True} if parsed.intent else {}))
         except (ValueError, KeyError) as exc:
             parser.error(str(exc))
-        print(json.dumps(description, indent=2, sort_keys=True) if parsed.json else _entry_help(description))
+        print(json.dumps(description, indent=2, sort_keys=True) if parsed.json
+              else _intent_groups(description) if parsed.intent else _entry_help(description))
         return 0
     if parsed.modality == "workflow":
         if output is sys.stdout:
