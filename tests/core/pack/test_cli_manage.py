@@ -194,7 +194,9 @@ def test_explicit_add_reviews_exact_approved_companions(tmp_path, monkeypatch, c
                              "--packs-root", str(root)])
     assert len(prompts) == 1
     if approval == "declined":
-        assert status == 2
+        # Preserve the pre-existing packs-add cancellation exit contract.
+        assert status == 1
+        assert "Pack installation cancelled." in capsys.readouterr().out
         assert not root.exists() or not list(root.iterdir())
     else:
         assert status == 0
