@@ -913,6 +913,7 @@ def test_native_restructure_saved_app_loader(tmp_path):
     parent_result = open_bundle(parent_path)
     assert parent_result.returncode == 0, parent_result.stderr
     loaded_parent = json.loads(parent_result.stdout)
+    assert loaded_parent['registry'] == parent['registry']
     assert loaded_parent['clipOrder']['music'] == ['bed']
     bed, = loaded_parent['config']['clips']
     assert {key: bed[key] for key in ('id', 'track', 'at', 'from', 'to', 'asset')} == {
@@ -935,7 +936,9 @@ def test_native_restructure_saved_app_loader(tmp_path):
                                     'bundle': child.get('bundle')}))
         result = open_bundle(path)
         assert result.returncode == 0, result.stderr
-        assert json.loads(result.stdout)['config']['clips'] == child['clips']
+        loaded_child = json.loads(result.stdout)
+        assert loaded_child['config']['clips'] == child['clips']
+        assert loaded_child['registry'] == child['registry']
 
 
 @pytest.mark.parametrize('fixture', ['recipe_m1_move.json', 'recipe_m2_scalar_track.json'])
@@ -1565,6 +1568,8 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         child_result = open_bundle(child_path)
         assert child_result.returncode == 0, f'{shot_id}: {child_result.stderr}'
         loaded_child = json.loads(child_result.stdout)
+        assert loaded_child['config']['clips'] == child['clips']
+        assert loaded_child['registry'] == child['registry']
         assert [c['id'] for c in loaded_child['config']['clips']] == [c['id'] for c in child['clips']]
         for track in child['tracks']:
             assert loaded_child['clipOrder'][track['id']] == [c['id'] for c in child['clips'] if c['track'] == track['id']]
@@ -1574,6 +1579,8 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         child = saved['shots'][shot_id]['internal_timeline']
         child_seed = {'config': child, 'registry': child['registry'], 'bundle': child['bundle']}
         loaded_child = load_provider_seed(tmp_path / 'child-provider.json', child_seed)
+        assert loaded_child['config']['clips'] == child['clips']
+        assert loaded_child['registry'] == child['registry']
         if operation == 'placement.unplace':
             assert all(clip['id'] != 'placed-image' for clip in loaded_child['config']['clips'])
             assert_media_selection(loaded_child, pin)
@@ -1596,6 +1603,8 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     seed = {'config': parent['config'], 'registry': parent['registry'],
             'bundle': parent['config']['bundle']}
     loaded = load_provider_seed(tmp_path / 'provider.json', seed)
+    assert loaded['registry'] == parent['registry']
+    assert loaded['config']['clips'] == parent['config']['clips']
     assert {'image', 'video', 'audio'}.issubset({clip['id'] for clip in loaded['config']['clips']})
     assert loaded['transcriptReferences']['associations']
     assert_requested_parent_edit(operation, loaded)

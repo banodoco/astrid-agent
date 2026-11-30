@@ -64,17 +64,21 @@ def assert_retained_parent_geometry(operation, saved, original, source_bundle=No
     source = source_bundle if operation == 'timeline.duplicate' else original
     before = {c['id']: c for c in source['parent']['config'].get('clips', [])}
     after = {c['id']: c for c in saved['parent']['config'].get('clips', [])}
-    edited = {'video'} if operation in {
-        'clip.move', 'placement.move', 'clip.trim', 'clip.split', 'clip.set',
-        'clip.anchor', 'timeline.inverse', 'timeline.restore', 'producer.guard',
-    } else set()
-    if operation == 'clip.delete':
-        edited.add('extra-image')
+    changed = {
+        'clip.move': {'video': {'at'}}, 'placement.move': {'video': {'at'}},
+        'clip.trim': {'video': {'at', 'from', 'to', 'hold'}},
+        'clip.split': {'video': {'to'}}, 'clip.set': {'video': {'hold'}},
+        'clip.anchor': {'video': {'at'}}, 'timeline.inverse': {'video': {'at'}},
+        'timeline.restore': {'video': {'at'}}, 'producer.guard': {'video': {'at'}},
+    }.get(operation, {})
     if operation == 'timeline.assembled-target':
         return  # explicitly removes the selected parent clips
     fields = ('track', 'at', 'from', 'to', 'hold')
-    for clip_id in before.keys() - edited:
+    for clip_id in before:
+        if operation == 'clip.delete' and clip_id == 'extra-image':
+            continue
         assert clip_id in after, f'{clip_id}: retained parent clip missing'
-        assert {k: after[clip_id].get(k) for k in fields} == {
-            k: before[clip_id].get(k) for k in fields
+        retained_fields = set(fields) - changed.get(clip_id, set())
+        assert {k: after[clip_id].get(k) for k in retained_fields} == {
+            k: before[clip_id].get(k) for k in retained_fields
         }, f'{clip_id}: retained parent geometry changed'
