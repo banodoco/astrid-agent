@@ -191,13 +191,31 @@ def mutate_writer(operation, mutation, baseline, original):
     return bundle, ''
 
 
-def original_provider(original, seeds):
+def original_provider(original, seeds, command, copy_source=None):
     """Find one complete pre-edit seed whose corresponding App input changed."""
-    parent = original['parent']
+    operation, args = command['op'], command['args']
+    candidates = []
+    if operation in ('occurrence.duplicate', 'occurrence.fork'):
+        occurrence_id = command['select'].removeprefix('occurrence:')
+        source_id = next(row['shot_id'] for row in original['placements']
+                         if row['occurrence_id'] == occurrence_id)
+        copies = {source_id: args['shot_id']}
+        copy_source = original
+    elif operation == 'timeline.duplicate':
+        copies = args['shots']
+    else:
+        copies = {}
+
+    for source_id, target_id in copies.items():
+        child = copy_source['shots'][source_id]['internal_timeline']
+        candidates.append((f'child-{target_id}.json', child, child['registry']))
+
+    source = copy_source if operation == 'timeline.duplicate' else original
+    parent = source['parent']
     clips, _ = parent_clip_lists(parent)
     config = {**parent.get('config', {}), 'clips': clips}
     parents = ('provider.json', 'provider-parent.json')
-    candidates = [(name, config, parent['registry']) for name in parents if name in seeds]
+    candidates.extend((name, config, parent['registry']) for name in parents if name in seeds)
     for shot_id, shot in original['shots'].items():
         child = shot['internal_timeline']
         names = [f'child-{shot_id}.json', f'provider-{shot_id}.json']
@@ -210,6 +228,8 @@ def original_provider(original, seeds):
         seed = {'config': cfg, 'registry': registry, 'bundle': cfg['bundle']}
         if seed != seeds[name]:
             return (name, seed), ''
+    if copies:
+        return None, 'saved App seeds match their source seeds; the copy IDs live outside provider inputs'
     return None, 'operation has no changed App seed with a complete pre-edit counterpart'
 
 
@@ -225,11 +245,14 @@ def run_operation(operation, workspace, runner=subprocess.run):
     test = harness.test_native_restructure_saved_app_loader if restructure else harness.test_native_three_media_saved_loader
 
     def execute(original, calls, *args, **kwargs):
-        direct = sys._getframe(1).f_code is test.__code__ and calls[0]['op'] == operation
+        caller = sys._getframe(1)
+        direct = caller.f_code is test.__code__ and calls[0]['op'] == operation
         before = deepcopy(original) if direct else None
+        copy_source = deepcopy(caller.f_locals['source_bundle']) if direct and operation == 'timeline.duplicate' else None
         plan = real_execute(original, calls, *args, **kwargs)
         if direct:
-            observed.update(original=before, bundle=deepcopy(plan.bundle))
+            observed.update(original=before, bundle=deepcopy(plan.bundle),
+                            command=deepcopy(calls[0]), copy_source=copy_source)
             if writer is not None:
                 plan.bundle.clear()
                 plan.bundle.update(deepcopy(writer))
@@ -326,7 +349,8 @@ def run_operation(operation, workspace, runner=subprocess.run):
                               PROVIDER_UNREPRESENTABLE[mutation]))
             continue
         if mutation == 'no-op':
-            provider, reason = original_provider(original, baseline_seeds)
+            provider, reason = original_provider(
+                original, baseline_seeds, observed['command'], observed['copy_source'])
         else:
             changed = deepcopy(baseline_seeds)
             name, reason = mutate_media(operation, mutation, list(provider_holders(changed)))
