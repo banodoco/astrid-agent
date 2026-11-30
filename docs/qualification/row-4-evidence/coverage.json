@@ -52,10 +52,11 @@
     {
       "name": "timeline.restructure",
       "status": "partial",
-      "reason": "Established: After Checkout.load().stored_document(): Three distinct placed chapter shot IDs and expected names; parent bed fields id, track, at, from, to, asset and Q media ID; chapter clip source membership, relative at, duration and asset alias; chapter asset registry contents; retained film clips and envelope; App action IDs by track for opened chapters and film. Not established: Occurrence-ID uniqueness, the complete saved shot set, chapter clip source from/to bounds independently of duration, and every other field. Raw saved values of restructure fields and retained film clips.",
+      "reason": "Established: After Checkout.load().stored_document(): Three distinct placed chapter shot IDs and expected names; parent bed fields id, track, at, from, to, asset and Q media ID; chapter clip source membership, relative at, duration and asset alias; chapter asset registry contents; retained film clips and envelope; App action IDs by track for opened chapters and film. The shared App-open audit rejects booleans in the saved clip timing slots, and retained fields use strict JSON comparison. Not established: Occurrence-ID uniqueness, the complete saved shot set, chapter clip source from/to bounds independently of duration, and every other field. Raw saved values of restructure fields and retained film clips.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_restructure_saved_app_loader",
       "established": [
-        "After Checkout.load().stored_document(): Three distinct placed chapter shot IDs and expected names; parent bed fields id, track, at, from, to, asset and Q media ID; chapter clip source membership, relative at, duration and asset alias; chapter asset registry contents; retained film clips and envelope; App action IDs by track for opened chapters and film."
+        "After Checkout.load().stored_document(): Three distinct placed chapter shot IDs and expected names; parent bed fields id, track, at, from, to, asset and Q media ID; chapter clip source membership, relative at, duration and asset alias; chapter asset registry contents; retained film clips and envelope; App action IDs by track for opened chapters and film.",
+        "The shared App-open audit rejects booleans in the saved clip timing slots, and retained fields use strict JSON comparison."
       ],
       "not_established": [
         "Occurrence-ID uniqueness, the complete saved shot set, chapter clip source from/to bounds independently of duration, and every other field.",
@@ -197,7 +198,7 @@
     {
       "name": "occurrence.place-shared",
       "status": "partial",
-      "reason": "Established: The saved shared-occ placement references the same shot as the source occurrence occ-A. Not established: The shared child clips\u2019 start times, other unlisted fields, Runtime publication and authenticated acquisition. Observed in the fixture: The shared child clip a-rocket moved from 1.30 to \u22126.70 seconds in the App. The comparison excludes child clip start times.",
+      "reason": "Established: The saved shared-occ placement references the same shot as the source occurrence occ-A. Not established: The shared child clips\u2019 start times, other unlisted fields, Runtime publication and authenticated acquisition. Observed in the fixture: Opening the raw saved child gives a-rocket a start of 1.30 seconds both before and after shared placement; opening the child obtained through Checkout.load() gives \u22126.70 seconds afterward. The comparison excludes child clip start times.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[occurrence.place-shared]",
       "established": [
         "The saved shared-occ placement references the same shot as the source occurrence occ-A."
@@ -206,7 +207,7 @@
         "The shared child clips\u2019 start times, other unlisted fields, Runtime publication and authenticated acquisition."
       ],
       "observations": [
-        "The shared child clip a-rocket moved from 1.30 to \u22126.70 seconds in the App. The comparison excludes child clip start times."
+        "Opening the raw saved child gives a-rocket a start of 1.30 seconds both before and after shared placement; opening the child obtained through Checkout.load() gives \u22126.70 seconds afterward. The comparison excludes child clip start times."
       ]
     },
     {
@@ -483,10 +484,11 @@
     {
       "name": "undo (detached)",
       "status": "partial",
-      "reason": "Established: After undo, the App video action start is 1 second. Not established: Retained shots and placements, other edit fields and history variants.",
+      "reason": "Established: After undo, the App video action start is 1 second. The restored video timing and App action start are checked as numbers, excluding JSON booleans. Not established: Retained shots and placements, other edit fields and history variants.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_detached_cli_undo_redo_app_loader",
       "established": [
-        "After undo, the App video action start is 1 second."
+        "After undo, the App video action start is 1 second.",
+        "The restored video timing and App action start are checked as numbers, excluding JSON booleans."
       ],
       "not_established": [
         "Retained shots and placements, other edit fields and history variants."
@@ -495,10 +497,11 @@
     {
       "name": "redo (detached)",
       "status": "partial",
-      "reason": "Established: After redo, the App video action start is 2 seconds. Not established: Retained shots and placements, other edit fields and history variants.",
+      "reason": "Established: After redo, the App video action start is 2 seconds. The restored video timing and App action start are checked as numbers, excluding JSON booleans. Not established: Retained shots and placements, other edit fields and history variants.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_detached_cli_undo_redo_app_loader",
       "established": [
-        "After redo, the App video action start is 2 seconds."
+        "After redo, the App video action start is 2 seconds.",
+        "The restored video timing and App action start are checked as numbers, excluding JSON booleans."
       ],
       "not_established": [
         "Retained shots and placements, other edit fields and history variants."
@@ -1018,9 +1021,10 @@
       "name": "Checkout.undo",
       "source": "astrid/sdk/timeline/checkout.py",
       "status": "partial",
-      "reason": "Established: The related CLI undo fixture checks App video action start=1. Not established: Retention of shots and placements, other saved fields and history variants.",
+      "reason": "Established: The related CLI undo fixture checks App video action start=1. The restored video timing and App action start are checked as numbers, excluding JSON booleans. Not established: Retention of shots and placements, other saved fields and history variants.",
       "established": [
-        "The related CLI undo fixture checks App video action start=1."
+        "The related CLI undo fixture checks App video action start=1.",
+        "The restored video timing and App action start are checked as numbers, excluding JSON booleans."
       ],
       "not_established": [
         "Retention of shots and placements, other saved fields and history variants."
@@ -1030,9 +1034,10 @@
       "name": "Checkout.redo",
       "source": "astrid/sdk/timeline/checkout.py",
       "status": "partial",
-      "reason": "Established: The related CLI redo fixture checks App video action start=2. Not established: Retention of shots and placements, other saved fields and history variants.",
+      "reason": "Established: The related CLI redo fixture checks App video action start=2. The restored video timing and App action start are checked as numbers, excluding JSON booleans. Not established: Retention of shots and placements, other saved fields and history variants.",
       "established": [
-        "The related CLI redo fixture checks App video action start=2."
+        "The related CLI redo fixture checks App video action start=2.",
+        "The restored video timing and App action start are checked as numbers, excluding JSON booleans."
       ],
       "not_established": [
         "Retention of shots and placements, other saved fields and history variants."
@@ -1568,7 +1573,7 @@
       ]
     }
   ],
-  "agent_sha": "0e1bbb353414de6c64d7b9f9eee6d476b35ba736",
+  "agent_sha": "4ad013f2881c01c8f53ad6d0d1c08494896bb620",
   "app_sha": "50c65a173f190c1133d71f4aacb86d0a2b0f99ca",
   "environment": {
     "python": "3.13.18",
@@ -1597,13 +1602,13 @@
     "not_applicable": 282,
     "accepted": 0,
     "errors": 0,
-    "scope": "One deterministic target per operation, mutation and boundary. Compared with the prior 439/281 run, the occurrence.place-shared provider no-op is N/A because its only selected-seed difference is the excluded serializer-derived clip annotation; all 30 writer no-ops are rejected.",
+    "scope": "One deterministic target per operation, mutation and boundary. All 720 statuses match the prior 438/282 run, including all 30 writer no-ops rejected.",
     "driver": "tests/editing_conformance/app_open/mutation_matrix.py",
     "provenance": [
-      "370303b56c614de0d28e19524583302e3b72da7c"
+      "4ad013f2881c01c8f53ad6d0d1c08494896bb620"
     ],
     "anchor_scope": "Wrong-anchor-position selects nonempty pinned app.astrid.word_anchors with authored at; authored word expressions such as app.astrid.on are excluded.",
-    "local_results": ".git/q39/matrix-final5.json"
+    "local_results": ".git/q39/matrix-review8h.json"
   },
   "reporting_provenance": {
     "sha_field_meanings": {
@@ -1627,15 +1632,15 @@
     }
   },
   "latest_local_proof": {
-    "agent_sha": "370303b56c614de0d28e19524583302e3b72da7c",
+    "agent_sha": "4ad013f2881c01c8f53ad6d0d1c08494896bb620",
     "app_sha": "50c65a173f190c1133d71f4aacb86d0a2b0f99ca",
-    "scope": "Complete offline App harness; only the two track operations failed at detached save.",
-    "passed": 118,
+    "scope": "Complete offline App harness with numeric type and strict equality controls; only track.create and track.set failed at detached save.",
+    "passed": 120,
     "failed": 2,
     "skipped": 0,
     "exit": 1,
-    "log": ".git/q39/harness-final5.log",
-    "junit": ".git/q39/junit-final5.xml"
+    "log": ".git/q39/harness-review8h.log",
+    "junit": ".git/q39/junit-review8h.xml"
   },
   "claim_schema": {
     "source": "Each entry\u2019s established and not_established lists are the authoritative claim; reason and counts are derived and checked by tests/editing_conformance/app_open/check_coverage_claims.py.",
