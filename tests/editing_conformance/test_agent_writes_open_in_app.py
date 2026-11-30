@@ -1,4 +1,4 @@
-"""Preliminary refresh witness; other writers remain unimplemented."""
+"""Offline Agent writer, checkout and App parser/loader conformance tests."""
 import json
 import os
 import subprocess
@@ -1065,7 +1065,18 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
                                   output=GOLDEN['app_parent']['config']['output'])
         initial_plan = execute(original, [init])
         assert initial_plan.commands[0]['op'] == 'timeline.init'
-        original = initial_plan.bundle
+        initialized = Checkout(initial_plan.bundle, path=tmp_path / 'initialized-draft.json')
+        initialized.save(quiet=True)
+        original = Checkout.load(initialized.path).bundle
+        initial_parent = original['parent']
+        assert initial_parent['name'] == 'Fixture init'
+        assert initial_parent['slug'] == 'fixture-init'
+        assert initial_parent['config']['output'] == GOLDEN['app_parent']['config']['output']
+        assert initial_parent['config']['clips'] == initial_parent['config']['tracks'] == []
+        assert initial_parent['registry']['assets'] == {}
+        assert 'bundle' not in initial_parent['config']
+        # The initialized parent has no typed envelope. Exercise the App loader
+        # after authoring media and sourcing the transcript envelope.
         for track in ({'id': 'picture', 'kind': 'visual'}, {'id': 'sound', 'kind': 'audio'}):
             original = execute(original, [capture_track_create(original, 'parent', track)]).bundle
         for identity, kind, filename, mime, track, at in (
@@ -1253,6 +1264,7 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     else:
         command = capture_track_set(original, 'parent/track:picture', values={'label': 'Qualified'})
     plan = execute(original, [command, *extra_commands], verified_media=verified, inverse_records=inverse_records, closures=closures, resolve_inputs=resolver, schema_inputs=schema_inputs, realm_id=realm_id)
+    assert plan.commands[0]['op'] == ('doc.patch' if operation == 'timeline.init' else operation)
     if operation == 'timeline.assembled-target':
         assert plan.records[0]['writes'] == []
     if operation == 'media.admit':
@@ -1278,14 +1290,25 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
                 check_ms(item, f'{path}[{index}]')
     check_ms(saved)
     if operation == 'occurrence.create':
-        assert any(row['occurrence_id'] == 'fixture-born-occ' for row in saved['placements'])
+        born = next(row for row in saved['placements'] if row['occurrence_id'] == 'fixture-born-occ')
+        assert born['shot_id'] == 'fixture-born-shot'
+        assert saved['shots']['fixture-born-shot']['payload']['name'] == 'Fixture born'
     elif operation == 'occurrence.delete':
         assert all(row['occurrence_id'] != 'occ-B' for row in saved['placements'])
-    elif operation in ('occurrence.duplicate', 'occurrence.place-shared'):
-        expected_id = 'copy-occ' if operation == 'occurrence.duplicate' else 'shared-occ'
-        assert any(row['occurrence_id'] == expected_id for row in saved['placements'])
+    elif operation == 'occurrence.duplicate':
+        copied = next(row for row in saved['placements'] if row['occurrence_id'] == 'copy-occ')
+        assert copied['shot_id'] == 'copy-shot'
+    elif operation == 'occurrence.place-shared':
+        shared = next(row for row in saved['placements'] if row['occurrence_id'] == 'shared-occ')
+        source_placement = next(row for row in saved['placements'] if row['occurrence_id'] == 'occ-A')
+        assert shared['shot_id'] == source_placement['shot_id']
+    elif operation == 'timeline.duplicate':
+        assert saved['timeline_id'] == 'fixture-destination'
+        assert [(row['occurrence_id'], row['shot_id']) for row in saved['placements']] == [
+            ('copy-' + row['occurrence_id'], 'copy-' + row['shot_id']) for row in source_bundle['placements']]
     elif operation == 'occurrence.fork':
-        assert any(row['shot_id'] == 'fork-shot' for row in saved['placements'])
+        forked = next(row for row in saved['placements'] if row['occurrence_id'] == 'occ-A')
+        assert forked['shot_id'] == 'fork-shot'
     elif operation == 'shot.set':
         from astrid.sdk.timeline._command_state import State
         owner_shot = State(saved).occurrence('occurrence:occ-A')['shot_id']
@@ -1338,6 +1361,9 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     loaded = json.loads(result.stdout)
     assert {'image', 'video', 'audio'}.issubset({clip['id'] for clip in loaded['config']['clips']})
     assert loaded['transcriptReferences']['associations']
+    if operation == 'timeline.init':
+        assert (parent['name'], parent['slug']) == ('Fixture init', 'fixture-init')
+        assert loaded['config']['output'] == GOLDEN['app_parent']['config']['output']
     if operation == 'doc.patch':
         assert loaded['config']['qualifier'] == {'value': 1}
     if operation == 'clip.anchor':
@@ -1353,6 +1379,9 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         assert next(c for c in loaded['config']['clips'] if c['id'] == 'video')['asset'] == 'replacement-video'
     if operation == 'clip.duplicate-media':
         assert any(c['id'] == 'video-copy' and c['asset'] == 'replacement-video' for c in loaded['config']['clips'])
+    if operation == 'clip.add-media':
+        added = next(c for c in loaded['config']['clips'] if c['id'] == 'extra-video')
+        assert (added['asset'], added['track'], added['at']) == ('extra-video', 'picture', 3)
     fields = ('id', 'track', 'asset', 'at', 'from', 'to', 'hold', 'volume', 'opacity', 'params')
     assert [{k: c[k] for k in fields if k in c} for c in loaded['config']['clips']] == [
         {k: c[k] for k in fields if k in c} for c in authored['clips']]
