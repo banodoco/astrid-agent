@@ -165,11 +165,14 @@ jobs:
           class Outcomes:
               def __init__(self):
                   self.by_id = {}
+                  self.completed_calls = set()
 
               def pytest_collection_finish(self, session):
                   self.by_id.update((item.nodeid, "not_run") for item in session.items)
 
               def pytest_runtest_logreport(self, report):
+                  if report.when == "call" and not report.skipped:
+                      self.completed_calls.add(report.nodeid)
                   if report.failed:
                       self.by_id[report.nodeid] = "failed" if report.when == "call" else "error"
                   elif report.when == "call" or report.skipped:
@@ -182,6 +185,10 @@ jobs:
 
 
           report_dir = Path(os.environ["REPORT_DIR"])
+          coverage = json.loads((report_dir / "coverage.json").read_text(encoding="utf-8"))
+          expected_ids = {operation["test_id"] for operation in coverage["operations"]}
+          if not expected_ids:
+              raise SystemExit("Cannot generate by-id.json: coverage inventory has no operation test IDs")
           outcomes = Outcomes()
           try:
               status = pytest.main(
@@ -195,6 +202,13 @@ jobs:
                   plugins=[outcomes],
               )
           finally:
+              missing = expected_ids - outcomes.by_id.keys()
+              unexecuted = (expected_ids & outcomes.by_id.keys()) - outcomes.completed_calls
+              if missing or unexecuted:
+                  messages = ["Cannot generate by-id.json: operation coverage is incomplete"]
+                  messages.extend(f"Missing operation test: {node_id}" for node_id in sorted(missing))
+                  messages.extend(f"Unexecuted operation test: {node_id}" for node_id in sorted(unexecuted))
+                  raise SystemExit("\n".join(messages))
               junit = report_dir / "junit.xml"
               try:
                   root = ET.parse(junit).getroot()
