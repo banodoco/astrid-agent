@@ -1196,6 +1196,17 @@ def _job_lowering_inputs(job: Mapping[str, Any], bindings: Mapping[str, Any], *,
     conditioning = {row["occurrence"]: row for row in job["conditioning"]}
     if len(conditioning) != len(job["conditioning"]):
         raise CompilationError("resolved job has duplicate conditioning occurrences")
+    from .generation import guide_crop
+    guide_rows = job.get("guides", [])
+    if not isinstance(guide_rows, (list, tuple)):
+        raise CompilationError("resolved job guides must be ordered rows")
+    guides = {row["occurrence"]: row for row in guide_rows}
+    if (len(guides) != len(guide_rows) or set(guides) & (set(conditioning) | {row["occurrence"] for row in placed})):
+        raise CompilationError("guide occurrences must be distinct from owners and references")
+    if guides and continuation:
+        raise CompilationError("timed guides with captured continuation are unavailable; use a separate generated shot")
+    guide_positions = set()
+    guide_order = []
     seen: set[str] = set()
     media = []
     for binding in occurrences:
@@ -1205,7 +1216,8 @@ def _job_lowering_inputs(job: Mapping[str, Any], bindings: Mapping[str, Any], *,
         seen.add(occurrence)
         owners = [row for row in placed if row["occurrence"] == occurrence]
         reference = conditioning.get(occurrence)
-        if not owners and reference is None:
+        guide = guides.get(occurrence)
+        if not owners and reference is None and guide is None:
             raise CompilationError(f"occurrence {occurrence!r} has no job row")
         prepared_asset = binding.get("prepared_asset", binding["asset"])
         asset = by_asset.get(prepared_asset)
@@ -1213,14 +1225,32 @@ def _job_lowering_inputs(job: Mapping[str, Any], bindings: Mapping[str, Any], *,
             raise CompilationError(f"occurrence {occurrence!r} prepared asset is unresolved")
         if binding.get("prepared_sha256") != asset.get("sha256"):
             raise CompilationError(f"occurrence {occurrence!r} prepared bytes changed")
-        row = reference if reference is not None else owners[0]
+        row = guide if guide is not None else reference if reference is not None else owners[0]
         modality = row.get("modality")
         if modality not in {"image", "video", "audio"}:
             raise CompilationError(f"occurrence {occurrence!r} has no resolved modality")
         item: dict[str, Any] = {"occurrence_id": occurrence, "id": row.get("id", occurrence),
                                 "asset": prepared_asset, "modality": modality,
-                                "role": "reference" if reference is not None else "timeline"}
-        if reference is not None:
+                                "role": "guide" if guide is not None else "reference" if reference is not None else "timeline"}
+        if guide is not None:
+            stream = "audio" if modality == "audio" else "video"
+            selected = binding.get("tracks", {}).get(stream, {}).get("range")
+            frame = guide.get("resolved_frame")
+            try:
+                crop = guide_crop(modality, frame, selected, job["canvas"]["frames"], label=row.get("id", occurrence))
+            except ValueError as exc:
+                raise CompilationError(str(exc)) from exc
+            if (guide.get("status") != "soft" or guide.get("asset") != binding["asset"]
+                    or guide.get("source_range") != selected or frame != binding.get("destination_frame")
+                    or any(guide.get(key) != val for key, val in crop.items())):
+                raise CompilationError(f"{occurrence}: guide row differs from its sealed measured binding")
+            position = (stream, frame)
+            if position in guide_positions:
+                raise CompilationError(f"{occurrence}: duplicate timed guide position {position}")
+            guide_positions.add(position)
+            guide_order.append(occurrence)
+            item.update(at=guide["requested_at"], resolved_at={"unit": "frames", "value": frame})
+        elif reference is not None:
             item["use"] = reference.get("use", "conditioning")
             if modality == "video":
                 item["audio"] = reference.get("audio", True)
@@ -1246,7 +1276,9 @@ def _job_lowering_inputs(job: Mapping[str, Any], bindings: Mapping[str, Any], *,
                 item["resolved_range"] = [offset, offset + count]
                 item["range"] = [Fraction(offset, clock), Fraction(offset + count, clock)]
         media.append(item)
-    expected = {row["occurrence"] for row in placed} | set(conditioning)
+    expected = {row["occurrence"] for row in placed} | set(conditioning) | set(guides)
+    if guide_order != list(guides):
+        raise CompilationError("resolved guide order differs from occurrence binding order")
     if expected != seen:
         raise CompilationError(f"job occurrence bindings are missing {sorted(expected - seen)}")
     by_occurrence = {item["occurrence_id"]: item for item in media}
@@ -1354,8 +1386,33 @@ def _lower_job_references(state: dict[str, Any]) -> None:
         minimum = LIMITS["LoRA"]["limits"]["character_swap_references"]["value"]
         if any(sum(row["modality"] == kind for row in conditioning) < minimum[kind] for kind in ("image", "video")):
             raise CompilationError("Character Swap effective references: lowering requires at least one video and one image reference")
+    # Guide media bind by occurrence, independently of reference ports and tags.
+    media = {item["occurrence_id"]: item for item in request.value["media"]}
+    guides = []
+    for index, row in enumerate(job.get("guides", ())):
+        item = media[row["occurrence"]]
+        binding = f"guide_{index}"
+        path = state["assets"][item["asset"]]
+        if row["modality"] == "image":
+            try:
+                with Image.open(path) as image:
+                    if getattr(image, "n_frames", 1) != 1:
+                        raise CompilationError(f"{binding} must be a still image")
+                    image.verify()
+            except (OSError, ValueError) as exc:
+                raise CompilationError(f"{binding} must be a decodable still image") from exc
+        paths[binding] = path
+        guides.append({**row, "binding": binding})
+    if guides:
+        # Do not emit a graph whose selected native capability or loader was
+        # not admitted. The guide fact projection is a separate bounded seam.
+        snapshot = job["contribution_snapshot"]["document"]
+        if "guide" not in snapshot["used_kinds"]:
+            raise CompilationError("timed guide capability is missing from the admitted snapshot")
+        if any(row["modality"] == "video" for row in guides) and "video_guide" not in snapshot["requirement_conditions"]:
+            raise CompilationError("timed clip guide loader is missing from the admitted snapshot")
     state.update(conditioning=conditioning, paths=paths)
-    state["inputs"] = _with_v2_intent(replace(state["inputs"], conditioning=tuple(conditioning)), request)
+    state["inputs"] = _with_v2_intent(replace(state["inputs"], conditioning=tuple(conditioning), guides=tuple(guides)), request)
 
 
 def _lower_job_masks(state: dict[str, Any]) -> None:

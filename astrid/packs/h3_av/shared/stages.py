@@ -276,6 +276,8 @@ def _resolved_job_view(preparation: Mapping[str, Any], compilation: Mapping[str,
         "provider_requirements": snapshot.as_dict()["node_requirements"],
         "provider_model_requirements": snapshot.as_dict()["model_requirements"],
     }
+    if job.get("guides"):
+        view["guides"] = deepcopy(job["guides"])
     if isinstance(preparation.get("resource_estimate"), Mapping):
         view["resource_estimate"] = deepcopy(preparation["resource_estimate"])
     return view

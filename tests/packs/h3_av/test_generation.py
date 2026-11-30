@@ -1048,3 +1048,107 @@ def test_first_frame_branch_rejects_incompatible_references():
     )
     with pytest.raises(ValueError, match="exactly one image"):
         build_generation_workflow(replace(inputs, branches=({"encoder": "FirstFrame"},)))
+
+
+def test_timed_guide_crop_lattice_and_delivered_clock():
+    from astrid.packs.h3_av.shared.generation import guide_crop
+
+    for count, retained in ((1, 1), (4, 1), (5, 5), (21, 5), (22, 22), (38, 22), (39, 39)):
+        assert guide_crop("video", 0, [0, count], 40, label="clip")["retained_image_frames"] == retained
+    assert guide_crop("image", 39, [0, 1], 40, label="last")["retained_image_frames"] == 1
+    with pytest.raises(ValueError, match="overrun"):
+        guide_crop("video", 38, [0, 5], 40, label="clip")
+    crop = guide_crop("audio", 38, [48000, 96000], 40, label="sound")["audio_crop"]
+    assert crop == {"source_samples": 48000, "retained_samples": 3600, "remaining_ticks": 3,
+                    "max_retained_ticks": 3, "cropped": True}
+    with pytest.raises(ValueError, match="audio track"):
+        guide_crop("audio", 40, [0, 48000], 40, label="sound")
+
+
+@pytest.mark.parametrize("at, frame", [(-1, 23), ({"frame": 3}, 3), ({"seconds": "1/4"}, 6)])
+def test_timed_image_guide_binds_positive_delivered_index(tmp_path, at, frame):
+    from vibecomfy.cli_loader import load_workflow_any
+    from astrid.packs.h3_av.shared.stages import _resolved_job_view
+
+    image = tmp_path / "image.png"
+    Image.new("RGB", (32, 32)).save(image)
+    request = normalize_request({"version": 2, "prompt": "A scene.", "duration": 1, "media": [
+        {"id": "end", "asset": "image", "role": "guide", "modality": "image", "at": at}
+    ]})
+    prepared = prepare_request(request, asset_map={"image": str(image)})
+    job = prepared["job"]
+    assert job["placed"] == [] and job["conditioning"] == []
+    assert job["guides"][0]["status"] == "soft"
+    assert job["guides"][0]["requested_at"] == at
+    assert job["guides"][0]["resolved_frame"] == frame
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    assert compiled["capabilities"]["generation_timing"]["raw_frames"] == 39
+    view = _resolved_job_view(prepared, compiled)
+    assert view["guides"] == job["guides"]
+    assert view["delivered_frame_count"] == 24
+    assert view["references"] == []
+    workflow = load_workflow_any(compiled["workflow"]["workflow.py"]["path"])
+    api = workflow.compile("api", run_inputs=compiled["workflow_inputs"])
+    target_id = next(k for k, row in api.items() if row["class_type"] == "MiniMaxH3ReferenceToVideo")
+    guide_id, guide = next((k, row) for k, row in api.items() if row["class_type"] == "MiniMaxH3AddGuide")
+    assert guide["inputs"]["frame_idx"] == frame
+    assert guide["inputs"]["positive"] == [target_id, 0]
+    assert guide["inputs"]["latent"] == [target_id, 1]
+    assert api[guide["inputs"]["image"][0]]["class_type"] == "LoadImage"
+    assert "vae" in guide["inputs"] and "audio_vae" not in guide["inputs"]
+    guider = next(row for row in api.values() if row["class_type"] == "BasicGuider")
+    assert guider["inputs"]["conditioning"] == [guide_id, 0]
+
+
+def test_timed_guides_image_and_audio_chain_at_same_frame(tmp_path):
+    from vibecomfy.cli_loader import load_workflow_any
+    image = tmp_path / "image.png"
+    sound = tmp_path / "sound.wav"
+    Image.new("RGB", (32, 32)).save(image)
+    _reference_media(sound, "audio")
+    request = normalize_request({"version": 2, "prompt": "A scene.", "duration": 1, "media": [
+        {"asset": "image", "role": "guide", "modality": "image", "at": 20},
+        {"asset": "sound", "role": "guide", "modality": "audio", "at": 20},
+    ]})
+    prepared = prepare_request(request, asset_map={"image": str(image), "sound": str(sound)})
+    rows = prepared["job"]["guides"]
+    assert [row["modality"] for row in rows] == ["image", "audio"]
+    assert rows[1]["audio_crop"]["cropped"] is True
+    assert rows[1]["audio_crop"]["remaining_ticks"] == 6
+    assert rows[1]["audio_crop"]["retained_samples"] == 7200
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    workflow = load_workflow_any(compiled["workflow"]["workflow.py"]["path"])
+    api = workflow.compile("api", run_inputs=compiled["workflow_inputs"])
+    picture_id, picture = next((k, row) for k, row in api.items() if row["class_type"] == "MiniMaxH3AddGuide" and "image" in row["inputs"])
+    sound_id, audio = next((k, row) for k, row in api.items() if row["class_type"] == "MiniMaxH3AddGuide" and "audio" in row["inputs"])
+    assert picture["inputs"]["frame_idx"] == audio["inputs"]["frame_idx"] == 20
+    assert picture["inputs"]["latent"] == audio["inputs"]["latent"]
+    assert audio["inputs"]["positive"] == [picture_id, 0]
+    assert "audio_vae" in audio["inputs"] and "vae" not in audio["inputs"]
+    trim = api[audio["inputs"]["audio"][0]]
+    assert trim["class_type"] == "TrimAudioDuration"
+    assert trim["inputs"]["duration"] == pytest.approx(0.15)
+    guider = next(row for row in api.values() if row["class_type"] == "BasicGuider")
+    assert guider["inputs"]["conditioning"] == [sound_id, 0]
+
+
+def test_timed_clip_guide_uses_bounded_loader_without_reference_slot(tmp_path):
+    from vibecomfy.cli_loader import load_workflow_any
+    video = tmp_path / "guide.mkv"
+    _reference_media(video, "video")
+    request = normalize_request({"version": 2, "prompt": "A scene.", "duration": 2, "media": [
+        {"asset": "clip", "role": "guide", "modality": "video", "at": 12, "range": [0, "1/1"]},
+    ]})
+    prepared = prepare_request(request, asset_map={"clip": str(video)})
+    assert prepared["job"]["guides"][0]["retained_image_frames"] == 22
+    assert prepared["job"]["conditioning"] == []
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    workflow = load_workflow_any(compiled["workflow"]["workflow.py"]["path"])
+    api = workflow.compile("api", run_inputs=compiled["workflow_inputs"])
+    guide = next(row for row in api.values() if row["class_type"] == "MiniMaxH3AddGuide")
+    loader = api[guide["inputs"]["image"][0]]
+    assert guide["inputs"]["frame_idx"] == 12
+    assert loader["class_type"] == "VHS_LoadVideoFFmpeg"
+    assert loader["inputs"]["frame_load_cap"] == 22
+    assert loader["inputs"]["force_rate"] == 24
+    assert compiled["capabilities"]["conditioning"] == []

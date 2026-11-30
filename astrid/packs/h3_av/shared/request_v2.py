@@ -46,7 +46,7 @@ _NATIVE_SCHEDULERS = frozenset({
     "ddim_uniform", "beta", "linear_quadratic", "kl_optimal",
 })
 _MODALITIES = {"image", "video", "audio"}
-_ROLES = {"timeline", "reference", "control"}
+_ROLES = {"timeline", "reference", "control", "guide"}
 
 
 def _fraction(value: Any, path: str, *, minimum: Fraction | None = Fraction(0)) -> Fraction:
@@ -214,6 +214,22 @@ def _at(value: Any, path: str) -> tuple[Any, int | None]:
     if number == "end" or Fraction(number) < 0:
         return parsed, None
     return parsed, resolve_time(parsed, clock=FPS, end=None, path=path, point=True)
+
+
+def guide_frame(value: Any, *, end: int | None, path: str) -> int | None:
+    """Guide scalars denote frames; explicit seconds use the native picture clock."""
+    if isinstance(value, Mapping):
+        if next(iter(value)) not in {"frame", "frames", "seconds"}:
+            raise H3RequestError(f"{path} guide position must use frames or seconds")
+        expression = value
+    else:
+        expression = {"frame": value}
+    unit, number = next(iter(expression.items()))
+    if number == "end" or (unit in {"frame", "frames"} and number == -1):
+        return None if end is None else end - 1
+    if Fraction(number) < 0:
+        raise H3RequestError(f"{path} guide position must be non-negative or -1 frame")
+    return resolve_time(expression, clock=FPS, end=None, path=path, point=True)
 
 
 def _edge(value: Any, path: str) -> dict[str, int]:
@@ -562,6 +578,19 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
                 if modality not in {"video", "audio"}: raise H3RequestError(f"{path}.range is unsupported for {modality or 'unresolved'} references")
                 clock = FPS if modality == "video" else Fraction(SAMPLE_RATE)
                 occurrence["range"], occurrence["resolved_range"] = _interval(item["range"], f"{path}.range", clock)
+        elif role == "guide":
+            if any(key in item for key in ("edit", "hard", "audio")):
+                raise H3RequestError(f"{path} guide entries cannot contain edit, hard or audio fields")
+            if "at" not in item:
+                raise H3RequestError(f"{path}.at is required for guide media")
+            at = _time_expression(item["at"], f"{path}.at")
+            at_frame = guide_frame(at, end=None, path=f"{path}.at")
+            occurrence.update(at=at, resolved_at={"unit": "frames", "value": at_frame})
+            if "range" in item:
+                if modality not in {"video", "audio"}:
+                    raise H3RequestError(f"{path}.range is unsupported for {modality or 'unresolved'} guides")
+                clock = FPS if modality == "video" else Fraction(SAMPLE_RATE)
+                occurrence["range"], occurrence["resolved_range"] = _interval(item["range"], f"{path}.range", clock)
         else:
             if modality == "image" and item.get("latent_pin"):
                 raise H3RequestError(f"{path}.latent_pin is unsupported for timeline images")
@@ -623,6 +652,8 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
             for guide in guides:
                 target = by_id.get(guide)
                 if target is None: raise H3RequestError(f"guide {guide!r} is dangling")
+                if target["role"] == "guide":
+                    raise H3RequestError(f"edit.guides {guide!r} points to a timed guide, not a reference")
                 if target["role"] != "reference": raise H3RequestError(f"guide {guide!r} points to timeline media, not a reference")
                 if fixed and target.get("modality") != "audio":
                     raise H3RequestError(f"guide {guide!r} has modality {target.get('modality') or 'unresolved'}; audio edits support modalities: audio")

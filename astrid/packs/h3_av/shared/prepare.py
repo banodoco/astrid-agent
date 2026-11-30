@@ -112,7 +112,7 @@ def _measure_originals(assets: list[dict[str, Any]]) -> dict[str, Any]:
 
 def _resolve_v2_job_times(request: H3Request, assets: list[dict[str, Any]],
                           measurements: Mapping[str, Any], *, conform_timeline: bool = False) -> H3Request:
-    from .request_v2 import FPS, SAMPLE_RATE, resolve_time
+    from .request_v2 import FPS, SAMPLE_RATE, guide_frame, resolve_time
     value = copy.deepcopy(request.value)
     identities = {row["asset"]: row.get("sha256") for row in assets}
     duration = value.get("duration")
@@ -124,7 +124,8 @@ def _resolve_v2_job_times(request: H3Request, assets: list[dict[str, Any]],
         item["resolved_streams"] = {}
         modality = item.get("modality")
         selected_kinds = ({"audio"} if modality == "audio" else {"video"} if modality == "image"
-                          or modality == "video" and item["role"] == "reference" and not item.get("audio", True)
+                          or modality == "video" and (item["role"] == "guide"
+                              or item["role"] == "reference" and not item.get("audio", True))
                           else {"video", "audio"})
         for track in tracks:
             kind = track["stream"]
@@ -180,6 +181,9 @@ def _resolve_v2_job_times(request: H3Request, assets: list[dict[str, Any]],
         value["duration"] = Fraction(duration_frames, FPS)
     for item in value["media"]:
         name = item.get("id", item["occurrence_id"])
+        if item["role"] == "guide":
+            frame = guide_frame(item["at"], end=duration_frames, path=f"{name}.at")
+            item["resolved_at"] = {"unit": "frames", "value": frame}
         for index, edit in enumerate(item.get("edit", [])):
             clock = FPS if edit["stream"] == "video" else Fraction(SAMPLE_RATE)
             end = int(Fraction(value["duration"]) * clock)
@@ -269,7 +273,7 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
                   original_bindings: Mapping[str, str] | None = None,
                   provider_inputs: Any = None, admitted_snapshot: Any = None) -> dict[str, Any]:
     """Freeze path-free job semantics separately from prepared file bindings."""
-    from .generation import GenerationInputs, LIMITS
+    from .generation import GenerationInputs, LIMITS, guide_crop
     from .compile import _reference_port_order
     from .request_v2 import continuation_prefix_conflict, effective_settings, json_times
     from .stages import stable_digest
@@ -278,6 +282,8 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
     if prefix_conflict:
         raise PreparationError(prefix_conflict)
     placed, grants, conditioning, bindings = [], [], [], []
+    guides = []
+    guide_positions: dict[tuple[str, int], str] = {}
     by_asset = {row["asset"]: row for row in assets}
     by_name = {row.get("id", row["occurrence_id"]): row["occurrence_id"] for row in value["media"]}
     references = {row.get("id", row["occurrence_id"]): row for row in value["media"] if row["role"] == "reference"}
@@ -300,6 +306,23 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
                          "prepared_offsets": {stream: 0 if conformed else row["range"][0]
                                               for stream, row in item.get("resolved_streams", {}).items()},
                          "destination_frame": item.get("resolved_at", {}).get("value")})
+        if item["role"] == "guide":
+            modality = item.get("modality")
+            stream = "audio" if modality == "audio" else "video"
+            selected = item.get("resolved_streams", {}).get(stream, {}).get("range")
+            frame = item["resolved_at"]["value"]
+            try:
+                crop = guide_crop(modality, frame, selected, int(Fraction(value["duration"]) * 24), label=name)
+            except ValueError as exc:
+                raise PreparationError(str(exc)) from exc
+            position = (stream, frame)
+            if position in guide_positions:
+                raise PreparationError(f"guides {guide_positions[position]} and {name} share the same {stream} guide frame {frame}")
+            guide_positions[position] = name
+            guides.append({"occurrence": occurrence, "id": name, "asset": item["asset"],
+                           "modality": modality, "status": "soft", "requested_at": json_times(item["at"]),
+                           "resolved_frame": frame, "source_range": list(selected), **crop})
+            continue
         if item["role"] == "reference":
             conditioning.append({"occurrence": occurrence, "id": name, "asset": item["asset"],
                                  "modality": item.get("modality"), "use": item.get("use", "conditioning"),
@@ -392,6 +415,10 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
         model={"base": settings.get("model"), "adapters": [settings["adapter"]] if settings.get("adapter") else []},
         sampling={**{key: val for key, val in settings.items() if key not in {"model", "adapter"}}, "seed": pass_seed},
         passes=({"id": "pass-1"},), branches=({"id": "omni", "encoder": "Omni"},)))
+    # Keep historical no-guide jobs byte-compatible.
+    job.pop("guides", None)
+    if guides:
+        job["guides"] = guides
     job = json.loads(json.dumps(json_times(job)))
     from .contributions import snapshot_for_job, snapshot_from_job
     if admitted_snapshot is None:

@@ -1026,3 +1026,47 @@ def test_untouched_native_rate_audio_refuses_nonintegral_sample_endpoints(
         old_prepared = prepare_request(fractional_destination, asset_map={"source": str(source)})
     with pytest.raises(CompositionError, match="native-rate audio has non-integral sample endpoints"):
         compose_candidate(preparation=old_prepared, generated=source, source=source, out_dir=tmp_path / "old-preparation")
+
+
+def test_native_v2_guide_schema_does_not_change_timeline_ownership(tmp_path):
+    schema = json.loads((PACK / "schemas/request.v2.json").read_text())
+    raw = {"version": 2, "prompt": "A scene.", "duration": 1, "settings": {}, "media": [
+        {"asset": "still", "role": "timeline", "modality": "image", "at": {"frame": 0}, "hard": False},
+        {"asset": "guide", "role": "guide", "modality": "image", "at": 0},
+    ]}
+    jsonschema.validate(raw, schema)
+    still, guide = tmp_path / "still.png", tmp_path / "guide.png"
+    Image.new("RGB", (32, 32), "red").save(still)
+    Image.new("RGB", (32, 32), "blue").save(guide)
+    prepared = prepare_request(normalize_request(raw), asset_map={"still": str(still), "guide": str(guide)})
+    job = prepared["job"]
+    assert len(job["placed"]) == 1
+    assert job["placed"][0]["occurrence"] == "occurrence-1"
+    assert job["placed"][0]["interval"] == [0, 1]
+    assert job["conditioning"] == []
+    assert job["guides"][0]["occurrence"] == "occurrence-2"
+    assert job["guides"][0]["status"] == "soft"
+    assert prepared["mask_schedule"]["video"]["protected_intervals"] == [[0, 1 / 24]]
+    from vibecomfy.cli_loader import load_workflow_any
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    graph = load_workflow_any(compiled["workflow"]["workflow.py"]["path"])
+    api = graph.compile("api", run_inputs=compiled["workflow_inputs"])
+    assert sum(row["class_type"] == "MiniMaxH3AddGuide" for row in api.values()) == 1
+    assert any(row["class_type"] == "H3V2VGranularFractionalDenoise" for row in api.values())
+
+
+def test_native_v2_timed_guides_refuse_collisions_and_edit_reference_alias(tmp_path):
+    from astrid.packs.h3_av.shared.prepare import PreparationError
+    from astrid.packs.h3_av.shared.request import H3RequestError
+    image = tmp_path / "still.png"
+    Image.new("RGB", (32, 32)).save(image)
+    raw = {"version": 2, "prompt": "A scene.", "duration": 1, "media": [
+        {"id": "first", "asset": "still", "role": "guide", "modality": "image", "at": 0},
+        {"id": "second", "asset": "still", "role": "guide", "modality": "image", "at": {"frame": 0}},
+    ]}
+    with pytest.raises(PreparationError, match="first and second"):
+        prepare_request(normalize_request(raw), asset_map={"still": str(image)})
+    raw["media"][1] = {"asset": "video", "role": "timeline", "modality": "video", "at": 0,
+                       "range": [0, 1], "edit": [{"stream": "video", "during": [0, 1], "guides": ["first"]}]}
+    with pytest.raises(H3RequestError, match="timed guide, not a reference"):
+        normalize_request(raw)

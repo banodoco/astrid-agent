@@ -77,14 +77,23 @@ LIMITS = {
     },
     "guide": {
         "family": "Context",
-        "shared_fields": {},
-        "params": {"guides": {"default": "all conditioning references for generated video; otherwise none"}},
+        "shared_fields": {"asset": {"required": True}, "at": {"required": True}, "range": {"default": None}},
+        "params": {"guides": {"default": "all conditioning references for generated video; otherwise none"},
+                   "role": {"value": "guide", "status": "unavailable",
+                            "fix": "Timed guides are awaiting their compiled proof and recipes."},
+                   "modality": {"default": "inferred"}},
         "conflicts": [],
-        "node_requirements": [],
+        "node_requirements": [{"when": "video_guide", "source_kind": "astrid_rule", "source_ref": "Plan 68 CC-4",
+                               "source": "ComfyUI-VideoHelperSuite", "repository": "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git",
+                               "commit": "4ee72c065db22c9d96c2427954dc69e7b908444b", "classes": ["VHS_LoadVideoFFmpeg"]}],
         "source_kind": "astrid_rule",
         "source_ref": "Plan 66 CC-2",
         "status": "compiles",
         "limits": {
+            "picture_clip_frames": {"value": {"single": [1, 4], "first": 5, "stride": 17},
+                                    "source_kind": "node_schema", "source_ref": "ComfyUI@6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy_extras/nodes_minimax_h3.py#MiniMaxH3AddGuide"},
+            "audio_ticks_per_second": {"value": 40, "source_kind": "node_schema",
+                                       "source_ref": "ComfyUI@6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy_extras/nodes_minimax_h3.py#MiniMaxH3AddGuide"},
         },
     },
     "reference": {
@@ -452,6 +461,7 @@ class GenerationInputs:
     passes: tuple[Mapping[str, Any], ...] = ()
     branches: tuple[Mapping[str, Any], ...] = ()
     contribution_snapshot: Mapping[str, Any] | None = None
+    guides: tuple[Mapping[str, Any], ...] = ()
 
 
 
@@ -608,6 +618,93 @@ def native_runtime_requirements() -> dict[str, Any]:
         "packages": {"torch": "==2.10.0+cu130", "comfy-kitchen": "==0.2.35", "comfy-aimdo": "==0.5.5"},
         "launch_flags": ["--use-ck-attention", "--disable-comfy-compiler"],
     }
+
+
+def guide_crop(modality: str, frame: int, source_range: list[int], delivered_frames: int,
+               *, label: str) -> dict[str, Any]:
+    """Measure a guide against the delivered canvas, not the rounded sample tail.
+
+    Source ranges are half-open native picture frames or 48 kHz PCM samples.
+    A PCM trim is bounded to whole 40 Hz audio-latent ticks; no decoded
+    adherence or exact output is claimed by this calculation.
+    """
+    if (type(frame) is not int or not 0 <= frame < delivered_frames):
+        if modality == "audio":
+            raise ValueError(f"{label}: guide starts past the delivered audio track or before zero")
+        raise ValueError(f"{label}: guide frame is outside the delivered canvas")
+    if (not isinstance(source_range, list) or len(source_range) != 2
+            or any(type(t) is not int for t in source_range)
+            or not 0 <= source_range[0] < source_range[1]):
+        raise ValueError(f"{label}: guide requires a measured source interval")
+    count = source_range[1] - source_range[0]
+    if modality == "audio":
+        ticks = LIMITS["guide"]["limits"]["audio_ticks_per_second"]["value"]
+        remaining = round(Fraction(delivered_frames * ticks, 24)) - Fraction(frame * ticks, 24)
+        available_ticks = remaining.numerator // remaining.denominator
+        if available_ticks < 1:
+            raise ValueError(f"{label}: guide starts past the delivered audio track")
+        samples_per_tick = 48000 // ticks
+        retained_samples = min(count, available_ticks * samples_per_tick)
+        return {"retained_image_frames": None,
+                "audio_crop": {"source_samples": count, "retained_samples": retained_samples,
+                               "remaining_ticks": available_ticks,
+                               "max_retained_ticks": min(available_ticks, (count + samples_per_tick - 1) // samples_per_tick),
+                               "cropped": retained_samples < count}}
+    if modality not in {"image", "video"}:
+        raise ValueError(f"{label}: guide modality must be image, video or audio")
+    if modality == "image" and count != 1:
+        raise ValueError(f"{label}: image guide must be a single still")
+    lattice = LIMITS["guide"]["limits"]["picture_clip_frames"]["value"]
+    retained = 1 if count < lattice["first"] else lattice["first"] + ((count - lattice["first"]) // lattice["stride"]) * lattice["stride"]
+    if frame + retained > delivered_frames:
+        raise ValueError(f"{label}: {retained}-frame guide clip at frame {frame} would overrun the delivered canvas")
+    return {"retained_image_frames": retained, "audio_crop": None}
+
+
+def chain_guides(wf, guides, positive, latent, video_vae, audio_vae):
+    """Lower ordered timed soft guides, sharing the same target latent."""
+    from vibecomfy.nodes.core import LoadAudio, LoadImage, TrimAudioDuration
+    from vibecomfy.nodes.videohelpersuite import VHS_LoadVideoFFmpeg
+    from vibecomfy.templates import node
+
+    for index, guide in enumerate(guides):
+        binding = guide["binding"]
+        modality = guide["modality"]
+        if modality == "image":
+            loader = LoadImage(image="", _id=binding)
+            field = "image"
+            media = loader.out("IMAGE")
+        elif modality == "video":
+            field = "video"
+            loader = VHS_LoadVideoFFmpeg(
+                custom_height=0, custom_width=0, force_rate=24, format="AnimateDiff",
+                frame_load_cap=guide["retained_image_frames"],
+                start_time=guide["source_range"][0] / 24, video="",
+                videopreview={"hidden": False, "paused": False, "params": {}, "muted": False},
+                _id=binding)
+            media = loader.out("IMAGE")
+        elif modality == "audio":
+            field = "audio"
+            loader = LoadAudio(audio="", _id=binding)
+            media = TrimAudioDuration(audio=loader.out("audio"),
+                                      start_index=guide["source_range"][0] / 48000,
+                                      duration=guide["audio_crop"]["retained_samples"] / 48000).out("AUDIO")
+        else:
+            raise ValueError(f"unsupported timed guide modality {modality!r}")
+        wf.register_input(binding, binding, field, "", type="CHOICE", default="", required=True, media_semantics=modality)
+        if modality == "audio":
+            guide_inputs = {"audio": media, "audio_vae": audio_vae}
+            names, types = ["audio", "audio_vae"], ["AUDIO", "VAE"]
+        else:
+            guide_inputs = {"image": media, "vae": video_vae}
+            names, types = ["image", "vae"], ["IMAGE", "VAE"]
+        positive = node("MiniMaxH3AddGuide", _id=f"timed_guide_{index}", _outputs=("positive",),
+                        _native_ports={"native_input_names": ["positive", "latent", "frame_idx", *names],
+                                       "native_input_types": ["CONDITIONING", "LATENT", "INT", *types],
+                                       "native_output_names": ["positive"], "native_output_types": ["CONDITIONING"]},
+                        positive=positive, latent=latent, frame_idx=guide["resolved_frame"],
+                        **guide_inputs).out("positive")
+    return positive
 
 
 def build_generation_workflow(inputs: GenerationInputs):
@@ -933,7 +1030,9 @@ def build_generation_workflow(inputs: GenerationInputs):
             schedule = BasicScheduler(model=sampling_model, scheduler=scheduler, steps=steps, denoise=1.0, _id="schedule")
             selected = KSamplerSelect(sampler_name=sampler, _id="sampler")
             noise = RandomNoise(noise_seed=seed, _id="noise")
-            guider = BasicGuider(model=sampling_model, conditioning=target.out("positive"))
+            guider = BasicGuider(model=sampling_model, conditioning=chain_guides(
+                wf, inputs.guides, target.out("positive"), target.out("LATENT"),
+                state["video_vae"].out("VAE"), state["audio"].out("audio_vae")))
             sampled = SamplerCustomAdvanced(guider=guider.out("GUIDER"), latent_image=sampling_latent,
                                            noise=noise.out("NOISE"), sampler=selected.out("SAMPLER"), sigmas=schedule.out("SIGMAS"))
             return {"sampled": sampled, "video_vae": state["video_vae"], "audio": state["audio"]}
