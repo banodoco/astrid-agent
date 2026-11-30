@@ -45,7 +45,7 @@ def _unreferenced(ctx):
         config_ref, prefix = ('parent', ['config']) if owner == 'parent' else (owner + '/source', [])
         _unrelated(ctx, config_ref, [prefix], ('pinnedShotGroups',))
         _unrelated(ctx, config_ref, [prefix, [*prefix, 'app'], [*prefix, 'app', 'astrid']],
-                   ('sequences', 'formulas', 'slots'))
+                   ('sequences', 'formulas'))
         for member in ctx.select('collection.clips', owner):
             _transition(ctx, member, owner)
             _unrelated(ctx, member, [['app'], ['app', 'astrid']], RELATIONS)
