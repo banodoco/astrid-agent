@@ -1575,6 +1575,23 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         command = capture_track_create(original, 'parent', {'id': 'extra', 'kind': 'visual'})
     else:
         command = capture_track_set(original, 'parent/track:picture', values={'label': 'Qualified'})
+    # The original state is a concrete no-op witness. Run the same App and
+    # requested-result assertion against it before executing the command.
+    if operation in ('track.create', 'track.set'):
+        before_parent = original['parent']
+        before_path = tmp_path / 'before-provider.json'
+        before_path.write_text(json.dumps({'config': before_parent['config'],
+                                           'registry': before_parent['registry'],
+                                           'bundle': before_parent['config']['bundle']}))
+        before_result = open_bundle(before_path)
+        assert json_equal(before_result.returncode, 0), before_result.stderr
+        before_loaded = json.loads(before_result.stdout)
+        # This was the old self-comparison: it accepts the unedited state.
+        fields = ('id', 'track', 'asset', 'at', 'from', 'to', 'hold', 'volume', 'opacity', 'params')
+        assert json_equal([{k: c[k] for k in fields if k in c} for c in before_loaded['config']['clips']], [
+            {k: c[k] for k in fields if k in c} for c in before_parent['config']['clips']])
+        with pytest.raises((AssertionError, KeyError)):
+            assert_requested_parent_edit(operation, before_loaded)
     expected_registry.update(selection_entry(item['selection']) for item in verified if 'selection' in item)
     plan = execute(original, [command, *extra_commands], verified_media=verified, inverse_records=inverse_records, closures=closures, resolve_inputs=resolver, schema_inputs=schema_inputs, realm_id=realm_id)
     assert json_equal(plan.commands[0]['op'], 'doc.patch' if operation == 'timeline.init' else operation)
