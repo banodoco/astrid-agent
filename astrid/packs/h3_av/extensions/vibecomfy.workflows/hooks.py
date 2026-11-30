@@ -301,7 +301,10 @@ def build(inputs, files, out, *, engine=None, check_runtime=False, publish_sourc
     transport = facts.build_transport(
         lineage=stages.source_asset_lineage(plan), preflight_source_video=False, remote=remote,
         build_commitment=commitment)
-    return {"workflow": _load_graph(trio), "bindings": bindings, "plan": plan, "assets": runtime_assets,
+    # Discovery sees the authenticated graph, not a later read of the writable
+    # execution copy. The worker separately compares that selected copy with
+    # the independently retained admission before preparing the engine.
+    return {"workflow": _load_graph(retained / "workflow"), "bindings": bindings, "plan": plan, "assets": runtime_assets,
             "bundle": str(trio), "transport": transport}
 
 
@@ -335,6 +338,25 @@ def after_outputs(job_dir, inputs, files, outputs, *, engine=None, execution_con
         work, expected_digest=stored_plan.get("compilation_digest"),
         expected_request_digest=preparation["request_digest"], preparation=preparation,
     )
+
+    def verify_execution_bundle():
+        if execution_context is None:
+            return
+        import hashlib
+
+        selected = work / "execution-bundle"
+        expected = {name: member["sha256"] for name, member in compilation["workflow"].items()}
+        actual = {}
+        if selected.is_dir() and not selected.is_symlink():
+            for path in selected.iterdir():
+                if path.is_symlink():
+                    raise ValueError("H3 execution bundle contains a substituted member")
+                if path.is_file():
+                    actual[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        if actual != expected:
+            raise ValueError("H3 execution bundle differs from admitted compilation")
+
+    verify_execution_bundle()
     canonical_plan = stages._sealed_plan(compilation, preparation=preparation)
     view = canonical_plan.get("resolved_job_view")
     if not isinstance(view, Mapping) or stored_plan.get("resolved_job_view") != view:
@@ -364,6 +386,7 @@ def after_outputs(job_dir, inputs, files, outputs, *, engine=None, execution_con
     if execution_context is not None:
         # Recheck before returning publication evidence as well as before compose.
         # A worker-saved context or replacement digest is never consulted.
+        verify_execution_bundle()
         commitment = stages.verify_build_execution_context(state, execution_context)
         build_commitments = {commitment["output_role"]: commitment}
     return _SettledOutputs(paths, {

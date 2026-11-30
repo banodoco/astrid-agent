@@ -35,6 +35,7 @@ def run_owned_action(workflow: Path, out: Path, *, task_identity: str, attempt_i
 
 def _run_owned_action(workflow: Path, out: Path, *, task_identity: str, attempt_identity: str,
                       align: str, expected_execution_identity: str | None = None,
+                      expected_execution_inputs: str | None = None,
                       code_approvals=(), placement_class="local",
                       **kwargs: Any) -> dict[str, Any]:
     """Prepare under owned custody, then execute once against its HTTP endpoint."""
@@ -138,6 +139,52 @@ def _run_owned_action(workflow: Path, out: Path, *, task_identity: str, attempt_
         identity = loaded_workflow_execution_identity(loaded)
         if expected_execution_identity is not None and identity != expected_execution_identity:
             raise JobInputError("workflow execution identity differs from the admitted request")
+        staged_assets = None
+        staged_assets_digest = None
+        if expected_execution_inputs is not None:
+            from astrid.packs.vibecomfy.asset_manifest import read_archive_bytes, resolve_inputs
+
+            if expected_execution_identity is None:
+                raise JobInputError("admitted execution inputs require an execution member identity")
+            try:
+                expected = json.loads(expected_execution_inputs)
+                supplied = json.loads(kwargs.get("workflow_inputs") or "{}")
+                if (not isinstance(expected, dict) or set(expected) != {"workflow_inputs", "managed_assets"}
+                        or not all(isinstance(value, dict) for value in expected.values())
+                        or not isinstance(supplied, dict)):
+                    raise ValueError("execution input expectation must contain input and asset maps")
+                if kwargs.get("source_video"):
+                    raise ValueError("admitted execution source must use its managed asset binding")
+                asset_identities = {}
+                effective = supplied
+                archive_bytes = None
+                if kwargs.get("managed_assets"):
+                    source_archive = Path(kwargs["managed_assets"]).expanduser()
+                    if source_archive.is_symlink() or not source_archive.is_file():
+                        raise ValueError("execution asset archive must be a regular file")
+                    archive_bytes = source_archive.read_bytes()
+                    archive = read_archive_bytes(archive_bytes)
+                    asset_identities = {
+                        row["binding"]: {"sha256": row["sha256"], "size": row["size"]}
+                        for row in archive.manifest["assets"]}
+                    effective = resolve_inputs(archive.manifest, supplied)
+                    effective = {name: value for name, value in effective.items() if name not in asset_identities}
+                    del archive
+                actual = {"workflow_inputs": effective, "managed_assets": asset_identities}
+                if (json.dumps(actual, sort_keys=True, allow_nan=False) !=
+                        json.dumps(expected, sort_keys=True, allow_nan=False)):
+                    raise ValueError("selected execution inputs differ from admitted compilation")
+                # Freeze the effective values and these exact validated bytes.
+                # Neither a changed locator nor a later self-seal is authority.
+                kwargs["workflow_inputs"] = json.dumps(effective, sort_keys=True, allow_nan=False)
+                if archive_bytes is not None:
+                    staged_assets = scratch / "managed-assets.zip"
+                    staged_assets.write_bytes(archive_bytes)
+                    staged_assets_digest = hashlib.sha256(archive_bytes).hexdigest()
+                    kwargs["managed_assets"] = str(staged_assets)
+                    del archive_bytes
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                raise JobInputError(f"admitted execution inputs are invalid: {exc}") from exc
         # Plan 32 follow-up: byte-sized deadlines also need the claim's paid
         # expiry carried to this job before this one-hour bound can grow.
         preparation = ManagedEnginePreparation(task=task_identity, attempt=attempt_identity, mode=align,
@@ -176,6 +223,13 @@ def _run_owned_action(workflow: Path, out: Path, *, task_identity: str, attempt_
             if evidence is not None:
                 evidence.start_execution()
         with preparation_scope(report), job_evidence_scope(evidence):
+            if staged_assets is not None:
+                try:
+                    if (staged_assets.is_symlink() or not staged_assets.is_file()
+                            or hashlib.sha256(staged_assets.read_bytes()).hexdigest() != staged_assets_digest):
+                        raise ValueError("owned execution assets changed during preparation")
+                except (OSError, ValueError) as exc:
+                    raise JobInputError(f"admitted execution inputs are invalid: {exc}") from exc
             return run_action._run_and_settle(workflow, out, task_identity=task_identity,
                 attempt_identity=attempt_identity, execution_identity=identity,
                 align=align, comfy_url=report["endpoint"], **kwargs)
@@ -372,6 +426,8 @@ def run_named_entry(described: dict[str, Any], named: str, inputs: dict[str, Any
         run_files.pop("source_video", None)
     job_dir: Path | None = None
     manifest = None
+    expected_execution_identity = None
+    expected_execution_inputs = None
     try:
         if "build" in hooks:
             job_dir = Path(tempfile.mkdtemp(prefix="astrid-job-"))
@@ -380,6 +436,43 @@ def run_named_entry(described: dict[str, Any], named: str, inputs: dict[str, Any
             if built is None:
                 raise JobFileError(f"entry {named!r} build returned no workflow")
             workflow, workflow_inputs = Path(built["bundle"]) / "workflow.py", dict(built["bindings"])
+            if named == "h3" and execution_context is not None:
+                # The selected bundle is writable. Fix its expectation from
+                # independently authenticated retention before discovery or
+                # execution can change that copy, never from the selection.
+                import hashlib
+
+                from astrid.packs.h3_av.shared import stages
+                from astrid.packs.vibecomfy.production_engine import (
+                    load_workflow_path,
+                    loaded_workflow_execution_identity,
+                )
+
+                retained_state = stages.load_build_state(job_dir / "h3", execution_context=execution_context)
+                retained_compilation = stages.load_compilation_manifest(
+                    job_dir / "h3", expected_digest=retained_state["plan"]["compilation_digest"],
+                    expected_request_digest=retained_state["preparation"]["request_digest"],
+                    preparation=retained_state["preparation"],
+                )
+                admitted_inputs = retained_compilation["workflow_inputs"]
+                admitted_assets = {
+                    row["binding"]: {"sha256": row["sha256"], "size": row["size"]}
+                    for row in retained_compilation.get("managed_assets", {}).get("manifest", {}).get("assets", [])
+                    if row["binding"] in admitted_inputs}
+                expected_execution_inputs = json.dumps({
+                    "workflow_inputs": {name: value for name, value in admitted_inputs.items()
+                                        if name not in admitted_assets},
+                    "managed_assets": admitted_assets,
+                }, sort_keys=True, allow_nan=False)
+                with tempfile.TemporaryDirectory(prefix="admitted-execution-", dir=job_dir) as retained_dir:
+                    retained_bundle = Path(retained_dir)
+                    for name, member in retained_compilation["workflow"].items():
+                        data = Path(member["path"]).read_bytes()
+                        if hashlib.sha256(data).hexdigest() != member["sha256"]:
+                            raise JobInputError("admitted execution member changed before retention")
+                        (retained_bundle / name).write_bytes(data)
+                    expected_execution_identity = loaded_workflow_execution_identity(
+                        load_workflow_path(retained_bundle / "workflow.py", retained_bundle / "load"))
             if bindings:
                 if execution_context is not None and any(
                         name not in workflow_inputs or
@@ -389,11 +482,12 @@ def run_named_entry(described: dict[str, Any], named: str, inputs: dict[str, Any
                     raise JobInputError("build commitment forbids replacement of admitted native bindings")
                 # Native bindings belong to the chosen graph, never to the public
                 # entry schema. Replay the controller's resolved seed and controls.
-                for name, value in bindings.items():
-                    built["workflow"].set_input(name, value)
+                if named != "h3" or execution_context is None:
+                    for name, value in bindings.items():
+                        built["workflow"].set_input(name, value)
+                    from vibecomfy.workflow_bundle import emit_bundle
+                    emit_bundle(built["workflow"], workflow, {"operation": "authored"})
                 workflow_inputs.update(bindings)
-                from vibecomfy.workflow_bundle import emit_bundle
-                emit_bundle(built["workflow"], workflow, {"operation": "authored"})
             assets = dict(built.get("assets") or {})
             # The requirements of the graph build chose, not of the static bundle. Read from the built
             # folder, so build is not called a second time.
@@ -448,6 +542,10 @@ def run_named_entry(described: dict[str, Any], named: str, inputs: dict[str, Any
                 sort_keys=True, default=str)}
         result = run_owned_action(
             workflow, out, task_identity=task, attempt_identity=attempt,
+            **({"expected_execution_identity": expected_execution_identity}
+               if expected_execution_identity is not None else {}),
+            **({"expected_execution_inputs": expected_execution_inputs}
+               if expected_execution_inputs is not None else {}),
             workflow_inputs=json.dumps(workflow_inputs, sort_keys=True, default=str), entry=named,
             align=align, manifest=manifest, code_approvals=code_approvals,
             placement_class=placement_class, **hook_job, **run_files)
