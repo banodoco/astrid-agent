@@ -918,6 +918,7 @@ def test_native_restructure_saved_app_loader(tmp_path):
     from tests.sdk.test_timeline_restructure import flat_film
 
     film = flat_film()
+    source_internal = film['shots']['film']['internal_timeline']
     occurrence = copy.deepcopy(film['placements'][0])
     occurrence['shot_revision_id'] = 'shot-r'
     shot_source = film['shots']['film']
@@ -965,6 +966,66 @@ def test_native_restructure_saved_app_loader(tmp_path):
     assert parent['registry']['assets'].get('Q', {}).get('media_id') == internal['registry']['assets']['Q']['media_id']
     chapter_ids = [row['shot_id'] for row in saved['placements']]
     assert 'film' not in chapter_ids
+    # Derive the chapter contract from the pre-edit source, independently of
+    # the writer plan and saved output. The fixture's three plate cuts define
+    # chapter names and positions. Source clip intervals then determine
+    # membership and expected chapter-relative geometry; a split piece carries
+    # its source identity in the restructuring provenance marker.
+    from astrid.sdk.timeline_intent import chapters as source_chapters
+    chapter_rows = source_chapters(film)
+    assert len(chapter_rows) == 3
+    plates_by_cut = {clip['app']['astrid']['cut']: clip for clip in source_internal['clips']
+                     if clip.get('clipType') == 'am-snap-plate'}
+    assert set(plates_by_cut) == {row['from'] for row in chapter_rows}
+    expected_names = [row['name'] for row in chapter_rows]
+    assert len(chapter_ids) == len(set(chapter_ids)) == len(chapter_rows)
+    assert [saved['shots'][shot_id]['payload']['name'] for shot_id in chapter_ids] == expected_names
+    boundaries = [plates_by_cut[row['from']]['at'] for row in chapter_rows]
+    film_end = film['placements'][0]['duration_ms'] / 1000
+    chapter_intervals = [(start, boundaries[i + 1] if i + 1 < len(boundaries) else film_end)
+                         for i, start in enumerate(boundaries)]
+    def source_duration(clip):
+        return clip['hold'] if 'hold' in clip else clip['to'] - clip.get('from', 0)
+    source_clips = {clip['id']: clip for clip in source_internal['clips']}
+    expected_sources = []
+    expected_assets = []
+    for start, end in chapter_intervals:
+        membership = {}
+        assets = set()
+        for source_id, clip in source_clips.items():
+            if clip.get('track') == 'music':
+                continue  # film level music stays on the parent timeline
+            clip_start = clip['at']
+            clip_end = clip_start + source_duration(clip)
+            lo, hi = max(start, clip_start), min(end, clip_end)
+            if hi <= lo:
+                continue
+            membership[source_id] = (lo - start, hi - lo)
+            if clip.get('asset'):
+                assets.add(clip['asset'])
+        expected_sources.append(membership)
+        expected_assets.append(assets)
+    source_assets = internal['registry']['assets']
+    for shot_id, membership, asset_ids, (chapter_start, _) in zip(
+            chapter_ids, expected_sources, expected_assets, chapter_intervals):
+        child = saved['shots'][shot_id]['internal_timeline']
+        # Split pieces expose the source clip id in their lineage marker; all
+        # unsplit clips retain their source id. This catches losses and
+        # duplicates while checking timing from source interval intersections.
+        actual = {}
+        for clip in child['clips']:
+            marker = clip.get('app', {}).get('astrid', {}).get('timeline_restructure_piece', {})
+            source_id = marker.get('id', clip['id'])
+            assert source_id not in actual
+            actual[source_id] = clip
+        assert set(actual) == set(membership)
+        for source_id, (expected_at, expected_hold) in membership.items():
+            output = actual[source_id]
+            assert output['at'] == pytest.approx(expected_at)
+            assert source_duration(output) == pytest.approx(expected_hold)
+            assert output.get('asset') == source_clips[source_id].get('asset')
+        assert set(child['registry']['assets']) == asset_ids
+        assert child['registry']['assets'] == {asset_id: source_assets[asset_id] for asset_id in asset_ids}
     retained = saved['shots']['film']['internal_timeline']
     assert retained['bundle'] == internal['bundle']
     assert retained['clips'] == internal['clips']
