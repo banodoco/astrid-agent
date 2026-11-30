@@ -996,36 +996,36 @@
       "name": "Checkout.save",
       "source": "astrid/sdk/timeline/checkout.py",
       "status": "partial",
-      "reason": "Established: The related detached CLI fixture exercises this entrypoint; see the corresponding route claims. Not established: Independent proof of all entrypoint arguments, retained shots and placements, and all App action fields.",
+      "reason": "Established: Related saved CLI fixtures check the selected checkout, edit and history fields recorded in the route entries. Not established: Independent coverage of save arguments and all saved fields or App actions.",
       "established": [
-        "The related detached CLI fixture exercises this entrypoint; see the corresponding route claims."
+        "Related saved CLI fixtures check the selected checkout, edit and history fields recorded in the route entries."
       ],
       "not_established": [
-        "Independent proof of all entrypoint arguments, retained shots and placements, and all App action fields."
+        "Independent coverage of save arguments and all saved fields or App actions."
       ]
     },
     {
       "name": "Checkout.undo",
       "source": "astrid/sdk/timeline/checkout.py",
       "status": "partial",
-      "reason": "Established: The related detached CLI fixture exercises this entrypoint; see the corresponding route claims. Not established: Independent proof of all entrypoint arguments, retained shots and placements, and all App action fields.",
+      "reason": "Established: The related CLI undo fixture checks App video action start=1. Not established: Retention of shots and placements, other saved fields and history variants.",
       "established": [
-        "The related detached CLI fixture exercises this entrypoint; see the corresponding route claims."
+        "The related CLI undo fixture checks App video action start=1."
       ],
       "not_established": [
-        "Independent proof of all entrypoint arguments, retained shots and placements, and all App action fields."
+        "Retention of shots and placements, other saved fields and history variants."
       ]
     },
     {
       "name": "Checkout.redo",
       "source": "astrid/sdk/timeline/checkout.py",
       "status": "partial",
-      "reason": "Established: The related detached CLI fixture exercises this entrypoint; see the corresponding route claims. Not established: Independent proof of all entrypoint arguments, retained shots and placements, and all App action fields.",
+      "reason": "Established: The related CLI redo fixture checks App video action start=2. Not established: Retention of shots and placements, other saved fields and history variants.",
       "established": [
-        "The related detached CLI fixture exercises this entrypoint; see the corresponding route claims."
+        "The related CLI redo fixture checks App video action start=2."
       ],
       "not_established": [
-        "Independent proof of all entrypoint arguments, retained shots and placements, and all App action fields."
+        "Retention of shots and placements, other saved fields and history variants."
       ]
     },
     {
@@ -1116,36 +1116,36 @@
       "name": "Clip.on",
       "source": "astrid/sdk/timeline/model.py",
       "status": "partial",
-      "reason": "Established: The related detached CLI fixture exercises this entrypoint; see the corresponding route claims. Not established: Independent proof of all entrypoint arguments, retained shots and placements, and all App action fields.",
+      "reason": "Established: The related detached CLI move fixture checks App video action start=2 and retains shot B and its placements. Not established: Independent entrypoint attribution, shot A retention and other edit fields.",
       "established": [
-        "The related detached CLI fixture exercises this entrypoint; see the corresponding route claims."
+        "The related detached CLI move fixture checks App video action start=2 and retains shot B and its placements."
       ],
       "not_established": [
-        "Independent proof of all entrypoint arguments, retained shots and placements, and all App action fields."
+        "Independent entrypoint attribution, shot A retention and other edit fields."
       ]
     },
     {
       "name": "Clip.enter_at",
       "source": "astrid/sdk/timeline/model.py",
       "status": "partial",
-      "reason": "Established: The related detached CLI fixture exercises this entrypoint; see the corresponding route claims. Not established: Independent proof of all entrypoint arguments, retained shots and placements, and all App action fields.",
+      "reason": "Established: The related detached CLI move fixture checks App video action start=2 and retains shot B and its placements. Not established: Independent entrypoint attribution, shot A retention and other edit fields.",
       "established": [
-        "The related detached CLI fixture exercises this entrypoint; see the corresponding route claims."
+        "The related detached CLI move fixture checks App video action start=2 and retains shot B and its placements."
       ],
       "not_established": [
-        "Independent proof of all entrypoint arguments, retained shots and placements, and all App action fields."
+        "Independent entrypoint attribution, shot A retention and other edit fields."
       ]
     },
     {
       "name": "Clip.trim",
       "source": "astrid/sdk/timeline/model.py",
       "status": "partial",
-      "reason": "Established: The related detached CLI fixture exercises this entrypoint; see the corresponding route claims. Not established: Independent proof of all entrypoint arguments, retained shots and placements, and all App action fields.",
+      "reason": "Established: The related detached CLI trim fixture checks video source bounds 0.2–0.8, picture action presence, and retention of shot B and its placements. Not established: Effective duration, shot A retention, independent entrypoint attribution and other trim fields.",
       "established": [
-        "The related detached CLI fixture exercises this entrypoint; see the corresponding route claims."
+        "The related detached CLI trim fixture checks video source bounds 0.2–0.8, picture action presence, and retention of shot B and its placements."
       ],
       "not_established": [
-        "Independent proof of all entrypoint arguments, retained shots and placements, and all App action fields."
+        "Effective duration, shot A retention, independent entrypoint attribution and other trim fields."
       ]
     },
     {
