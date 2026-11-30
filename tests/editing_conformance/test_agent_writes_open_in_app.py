@@ -1264,6 +1264,7 @@ def test_native_restructure_saved_app_loader(tmp_path):
     assert json_equal(saved['placements'], plan.bundle['placements'])
     parent = saved['parent']
     assert_stored_bed_from(saved)
+    assert json_equal(parent['registry']['assets'].get('Q', {}).get('media_id'), internal['registry']['assets']['Q']['media_id'])
     null_saved = copy.deepcopy(saved)
     for holder in (null_saved['parent'], null_saved['parent']['config']):
         for clip in holder.get('clips', []):
