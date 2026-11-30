@@ -67,6 +67,9 @@ def assert_closure(operation, saved, original, source_bundle=None):
         # Duplicate rewrites cut identities; shared placement currently shifts
         # the shared child's times (an unresolved product behavior).
         for clip in [*expected, *actual]:
+            # Checkout serialization adds this derived annotation; compare the
+            # authored fields from the raw draft, including their actual times.
+            clip.pop('_timeline', None)
             if operation == 'occurrence.duplicate' and target == 'copy-shot':
                 clip.get('app', {}).get('astrid', {}).pop('cut', None)
             if operation == 'occurrence.place-shared' and target == 'A':
