@@ -5,6 +5,14 @@ import { parseShotComposition } from '@/tools/video-editor/data/shotComposition.
 import { parseTimelineBundle } from '@/tools/video-editor/data/typed/timelineBundle.ts';
 import { InMemoryDataProvider } from '@/tools/video-editor/testing/InMemoryDataProvider.ts';
 import { loadTimelineJsonFromProvider } from '@/tools/video-editor/lib/timeline-data.ts';
+function checkActions(loaded: any) {
+  for (const row of loaded.rows) for (const action of row.actions) {
+    for (const key of ['start', 'end']) {
+      if (typeof action[key] !== 'number' || !Number.isFinite(action[key]))
+        throw new Error(`action ${action.id}.${key}: expected number`);
+    }
+  }
+}
 async function main() {
   const envelopes = JSON.parse(readFileSync(0, 'utf8') || '[]');
   for (const {name, config, registry, bundle: envelope} of envelopes) {
@@ -15,7 +23,7 @@ async function main() {
     try {
       const parsed = parseTimelineBundle(envelope);
       const provider = new InMemoryDataProvider({fixture: {config, registry, bundle: parsed}});
-      await loadTimelineJsonFromProvider(provider, 'fixture');
+      checkActions(await loadTimelineJsonFromProvider(provider, 'fixture'));
       console.error(`saved envelope ${name}: parsed and loaded`);
     } catch (error) {
       throw new Error(`saved envelope ${name}: ${error}`);
@@ -27,6 +35,7 @@ async function main() {
   if (seed.composition !== undefined) parseShotComposition(seed.composition);
   const provider = new InMemoryDataProvider({fixture: {...seed, bundle}});
   const loaded = await loadTimelineJsonFromProvider(provider, 'fixture');
+  checkActions(loaded);
   process.stdout.write(JSON.stringify(loaded) + '\n');
 }
 main().catch((error) => { console.error(error); process.exitCode = 1; });
