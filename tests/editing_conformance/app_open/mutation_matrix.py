@@ -131,7 +131,14 @@ def mutate_media(operation, mutation, holders):
                  'wrong-anchor-position': 'at'}[mutation]
         options = [item for item in clips if isinstance(item[1].get(field), (int, float))]
         if mutation == 'wrong-anchor-position':
-            options = [item for item in options if item[1].get('app', {}).get('astrid', {}).get('word_anchors')]
+            # N7 is intentionally scoped to clips carrying a pinned word anchor.
+            # Authored word expressions (for example `on`, `until`, or `for`)
+            # are not the target of this mutation characterization.
+            options = [
+                item for item in options
+                if isinstance(item[1].get('app', {}).get('astrid', {}).get('word_anchors'), dict)
+                and bool(item[1]['app']['astrid']['word_anchors'])
+            ]
     if not options:
         return None, f'fixture has no applicable clip field {field}'
     name, clip = min(options, key=lambda item: item[1]['id'] != preferred)
@@ -160,7 +167,7 @@ def mutate_writer(operation, mutation, baseline, original):
     elif mutation == 'empty-copy':
         target = COPY_TARGETS.get(operation)
         if target is None:
-            return None, 'operation does not create a copied child'
+            return None, 'operation does not create a copied child; restructure chapters are derived'
         bundle['shots'][target]['internal_timeline']['clips'].clear()
     elif mutation == 'remove-all-placements':
         if not bundle['placements']:
@@ -354,7 +361,7 @@ def run_operation(operation, workspace, runner=subprocess.run):
             target = COPY_TARGETS.get(operation)
             if target is None:
                 cells.append(Cell(operation, 'provider', mutation, 'n/a',
-                                  'operation does not create a copied child'))
+                                  'operation does not create a copied child; restructure chapters are derived'))
                 continue
             name = f'child-{target}.json'
             if name not in baseline_seeds:
