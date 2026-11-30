@@ -1779,7 +1779,11 @@ def compile_preparation(preparation: Mapping[str, Any], *, out_dir: str | Path) 
     request = _resolved_request(preparation)
     destination = Path(out_dir).expanduser().resolve()
     destination.mkdir(parents=True, exist_ok=True)
-    from .prepare import has_resolved_job_envelope, validate_resolved_job
+    from .prepare import (
+        has_resolved_job_envelope,
+        validate_prepared_permissions,
+        validate_resolved_job,
+    )
     if has_resolved_job_envelope(preparation):
         validate_resolved_job(preparation)
         job = preparation["job"]
@@ -1794,6 +1798,8 @@ def compile_preparation(preparation: Mapping[str, Any], *, out_dir: str | Path) 
     managed = result.get("managed_assets", {})
     records = managed.get("manifest", {}).get("assets", [])
     permission_records = [r for r in records if str(r.get("binding", "")).startswith("permission_mask_")]
+    # This locator is a consistency handoff, never admission authority.
+    compiled = {"manifest_path": result["manifest_path"], "compilation_digest": result["compilation_digest"]}
     if permission_records and isinstance(preparation.get("mask_schedule"), Mapping):
         import os
         import tempfile
@@ -1868,11 +1874,16 @@ def compile_preparation(preparation: Mapping[str, Any], *, out_dir: str | Path) 
                 {key: value for key, value in schedule.items() if key != "digest"},
                 sort_keys=True, separators=(",", ":"),
             ).encode("utf-8")).hexdigest()
-            preparation.update({"assets": new_assets, "mask_schedule": schedule})
+            candidate = {**preparation, "assets": new_assets, "mask_schedule": schedule, "compiled": compiled}
+            validate_prepared_permissions(candidate, compilation=result)
+            preparation.update({"assets": new_assets, "mask_schedule": schedule, "compiled": compiled})
         except BaseException:
             for path in published:
                 path.unlink(missing_ok=True)
             raise
+    elif isinstance(preparation, dict):
+        validate_prepared_permissions({**preparation, "compiled": compiled}, compilation=result)
+        preparation["compiled"] = compiled
     return result
 
 

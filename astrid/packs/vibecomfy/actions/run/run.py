@@ -375,6 +375,7 @@ def _materialize_managed_generation_result(
         rebased["path"] = destination.relative_to(managed_root).as_posix()
         rebased["output_port"] = "vibecomfy_run"
         rebased_outputs.append(rebased)
+    output_commitments = {}
     workflow_hook_evidence = None
     evidence_contract = getattr(after_outputs, "producer_evidence", None) if after_outputs is not None else None
     if evidence_contract is not None:
@@ -386,6 +387,15 @@ def _materialize_managed_generation_result(
             raise AstridValueError("workflow hook returned producer evidence without an entry opt-in")
         if evidence_contract is not None and workflow_hook_evidence is None:
             raise AstridValueError("workflow hook omitted producer evidence required by its entry opt-in")
+        commitments = getattr(hook_result, "build_commitments", None)
+        if commitments is not None:
+            from astrid.core.execution.build_commitment import bind_output_commitments
+            from astrid.core.execution.host_errors import HostError
+            try:
+                output_commitments = bind_output_commitments(
+                    commitments, rebased_outputs, task_id=task_identity, attempt_id=attempt_identity)
+            except HostError as exc:
+                raise AstridValueError(str(exc)) from exc
         produced = [Path(item) for item in hook_result]
         if len(produced) != len(rebased_outputs):
             raise AstridValueError("after_outputs must return one file per output")
@@ -611,6 +621,8 @@ def _materialize_managed_generation_result(
                 "provenance": {
                     "managed_generation_result": envelope_ref,
                     "evidence_namespaces": ["producer", "transport"],
+                    **({"build_commitment": output_commitments[f"vibecomfy_run:{output.ordinal}"]}
+                       if output_commitments else {}),
                 },
             }
         )
@@ -794,6 +806,8 @@ def _after_outputs(spec: Any) -> Any:
     engine = _engine_for({"engine": "comfyui"})
     run_job = {"hooks": hooks, "inputs": job.get("inputs", {}), "files": job.get("files", {}),
                "job_dir": job.get("job_dir")}
+    if job.get("execution_context") is not None:
+        run_job["execution_context"] = job["execution_context"]
     callback = lambda outputs: engine.finish(run_job, outputs)
     callback.producer_evidence = row.get("producer_evidence") if row else None
     return callback
