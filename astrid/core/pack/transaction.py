@@ -715,6 +715,99 @@ def _verify_external_root_digests(facts: Mapping[str, Mapping[str, Any]],
                                    f"Selected dependency {pack_id} changed during this transaction; retry.")
 
 
+def _verify_extension_admission(sources: Mapping[Path, str]) -> None:
+    """Keep parsed metadata bound to the source bytes checked before consent."""
+    for path, digest in sources.items():
+        if pack_digest(path) != digest:
+            raise PackInstallError("pin_mismatch",
+                                   f"Extension admission source {path.name} changed; retry the transaction.")
+
+
+def _extension_admission_inventory(facts: Mapping[str, Mapping[str, Any]],
+                                   paths: Mapping[str, Path], *, core_root: Path
+                                   ) -> tuple[dict[str, tuple[Path, dict[str, Any]]], dict[str, Path], dict[Path, str]]:
+    """Read explicit roots and seal even packs that have no sidecars yet."""
+    roots = {pack_id: Path(item["canonical_root"]) for pack_id, item in facts.items()
+             if pack_id in paths or Path(item["canonical_root"]).resolve().parent != core_root}
+    roots.update(paths)
+    packs = {}
+    # Personal bytes are carried unchanged, but their metadata is quarantined
+    # at use rather than becoming a gate on unrelated collection transactions.
+    sources = {path: pack_digest(path) for path in paths.values()}
+    for pack_id, path in sorted(roots.items()):
+        if pack_id == "personal":
+            continue
+        manifest, item = _facts(path)
+        packs[pack_id] = (path, manifest)
+        sources[path] = item["observed_digest"]
+    # Point ownership is not public-Python-API ownership: generation has
+    # points but no api.py. Only points enter from canonical bundled roots;
+    # the registry distinguishes core exemptions from ordinary bundled owners.
+    core_points = {}
+    for pack_id, path in _paths(core_root).items():
+        if pack_id != "personal" and (path / "extensions" / "points").is_dir():
+            _manifest, item = _facts(path)
+            core_points[pack_id] = path
+            sources[path] = item["observed_digest"]
+    return packs, core_points, sources
+
+
+def _extension_problem_signature(problem: Any, roots: Mapping[str, Path]
+                                 ) -> tuple[str, str | None, str, str, str]:
+    """Give a metadata result a stable pack-relative identity and diagnostic."""
+    labels = {str(path): pack_id for pack_id, path in roots.items()}
+    # SDK sidecars use the same fixed-depth points/contributions layout.
+    labels.setdefault(str(problem.path.parent.parent.parent), problem.id.split(".", 1)[0])
+
+    def relative(text: str) -> str:
+        for path in sorted(labels, key=len, reverse=True):
+            text = text.replace(path, labels[path])
+        return text
+
+    error = relative(problem.error)
+    if error.startswith("unknown point "):
+        # Adding an unrelated point changes the suggestion list, not this result.
+        error = error.partition("; known points:")[0]
+    path = Path(relative(str(problem.path))).as_posix()
+    return problem.id, problem.point, path, error, relative(problem.fix)
+
+
+def _validate_staged_extensions(facts: Mapping[str, Mapping[str, Any]],
+                                paths: Mapping[str, Path], *, core_root: Path,
+                                before_paths: Mapping[str, Path], changed_ids: frozenset[str]
+                                ) -> dict[Path, str]:
+    """Refuse new/worsened results, retaining unchanged legacy quarantines."""
+    from astrid.core.extensions.registry import parse_staged_candidate
+
+    packs, core_points, sources = _extension_admission_inventory(facts, paths, core_root=core_root)
+    roots = {**core_points, **{pack_id: value[0] for pack_id, value in packs.items()}}
+    problems = [_extension_problem_signature(problem, roots)
+                for problem in parse_staged_candidate(packs, core_points=core_points)]
+    if problems:
+        # Use the held pre-transaction collection and the same admitted external
+        # roots, never discovery. Candidate-only packs must not enter this view.
+        external = {pack_id: item for pack_id, item in facts.items() if pack_id not in paths}
+        previous, previous_core, previous_sources = _extension_admission_inventory(
+            external, before_paths, core_root=core_root)
+        previous_roots = {**previous_core, **{pack_id: value[0] for pack_id, value in previous.items()}}
+        previous_problems = {_extension_problem_signature(problem, previous_roots)
+                             for problem in parse_staged_candidate(previous, core_points=previous_core)}
+        unchanged = {pack_id for pack_id in (paths.keys() & before_paths.keys()) - changed_ids
+                     if sources[paths[pack_id]] == previous_sources[before_paths[pack_id]]}
+        problems = [problem for problem in problems
+                    if problem[2].split("/", 1)[0] not in unchanged or problem not in previous_problems]
+        # The prior result is part of admission evidence too: do not exempt a
+        # problem using old bytes that change while consent/build is in flight.
+        _verify_extension_admission(sources)
+        sources.update(previous_sources)
+    if problems:
+        detail = "\n".join(f"{identity} ({path}): {error}; {fix}"
+                           for identity, _point, path, error, fix in problems)
+        raise PackInstallError("invalid_extension", detail)
+    _verify_extension_admission(sources)
+    return sources
+
+
 def _retained_collection_bytes(root: Path, changed: frozenset[str]) -> dict[str, tuple[str, str]]:
     """Digest every live collection entry a transaction carries over unchanged.
 
@@ -1338,6 +1431,9 @@ def install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: s
                                         import_violations=check_pack_imports(path, contract=contract, manifest=manifest))
                 if not checked["ok"]:
                     raise PackInstallError(checked["code"], checked["reason"], compatibility=checked)
+            extension_sources = _validate_staged_extensions(
+                facts, _paths(candidate), core_root=core_root,
+                before_paths=_paths(root), changed_ids=carried_ids)
             mark("validated")
             identities = {i: (pack_digest(candidate / i), read_pin(candidate / i / "PIN")) for i in packs}
             # Consent covers the exact staged source and declarations before
@@ -1462,6 +1558,7 @@ def install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: s
                 python_packages=packages, release_pins=release_pins)
             if verified_facts != facts or verified_apis != core_apis:
                 raise PackInstallError("selected_snapshot_changed", "A selected dependency changed during this transaction; retry.")
+            _verify_extension_admission(extension_sources)
             _verify_retained_collection(root, carried_ids, carried)
             _publish_and_verify_external_roots(
                 candidate, root, facts, _paths(candidate), retired, tx, state["revision"],
@@ -1583,8 +1680,6 @@ def rollback_group(*, packs_root: str | Path, pack_ids: tuple[str, ...] | list[s
                                "current_digest": pack_digest(current_paths[pack_id]) if pack_id in current_paths else None,
                                "restore_digest": pack_digest(prior_paths[pack_id]) if pack_id in prior_paths else None}
         preview = {"intent": "rollback", "packs": before, "removals": sorted(tombstones)}
-        if consent is not None and not custody.consent(consent, preview, roots=(root, prior)):
-            raise PackInstallError("user_cancelled", "The pack rollback was not committed because consent was not given.")
 
         retired = _directory(root.parent / ".astrid-retired", create=True)
         tx = uuid4().hex
@@ -1667,6 +1762,11 @@ def rollback_group(*, packs_root: str | Path, pack_ids: tuple[str, ...] | list[s
                                         import_violations=check_pack_imports(path, contract=contract, manifest=manifest))
                 if not checked["ok"]:
                     raise PackInstallError(checked["code"], checked["reason"], compatibility=checked)
+            extension_sources = _validate_staged_extensions(
+                facts, _paths(candidate), core_root=core_root,
+                before_paths=current_paths, changed_ids=carried_ids)
+            if consent is not None and not custody.consent(consent, preview, roots=(root, prior, candidate)):
+                raise PackInstallError("user_cancelled", "The pack rollback was not committed because consent was not given.")
             # Capture and verify the complete candidate source/PIN snapshot,
             # then verify every retained admission against exact bytes before
             # writing state or exposing the directory.
@@ -1704,6 +1804,7 @@ def rollback_group(*, packs_root: str | Path, pack_ids: tuple[str, ...] | list[s
                 python_packages=packages, release_pins=pins)
             if verified_facts != facts or verified_apis != core_apis:
                 raise PackInstallError("selected_snapshot_changed", "A selected dependency changed during rollback; retry.")
+            _verify_extension_admission(extension_sources)
             _verify_retained_collection(root, carried_ids, carried)
             _publish_and_verify_external_roots(
                 candidate, root, facts, _paths(candidate), retired, tx, new_state["revision"],
