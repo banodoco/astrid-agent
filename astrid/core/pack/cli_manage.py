@@ -326,21 +326,26 @@ def _handle_add(args: argparse.Namespace) -> int:
 
     def plan_companion_builds(staged_roots):
         nonlocal toolchain
+        extra_builds = {}
         for companion_id, staged_root in staged_roots.items():
             build = _editor_build(staged_root)
             if build is not None:
-                builds[companion_id] = build
+                extra_builds[companion_id] = build
+        builds.update(extra_builds)
         if builds and toolchain is None:
             toolchain = _toolchain(args.toolchain)
-        return builds, toolchain
+        return extra_builds, toolchain
 
     def consent(changes: dict[str, Any]) -> bool:
         staged_root = Path(changes["packs"][pack_id]["staged_root"])
         _check_staged_builds(changes, builds)
         for selected_id, change in changes["packs"].items():
             details = _consent_details(Path(change["staged_root"]), source=source, commit=changes["revision"])
-            if details["id"] != selected_id or details["digest"] != change["after_digest"]:
-                raise PackInstallError("pack_id_mismatch", "Selected manifest identity does not match the reviewed staged pack.")
+            if details["id"] != selected_id:
+                raise PackInstallError("pack_id_mismatch", "Selected manifest id does not match --pack-id." if selected_id == pack_id
+                                       else "Companion manifest id does not match the reviewed staged pack.")
+            if details["digest"] != change["after_digest"]:
+                raise PackInstallError("source_changed", "Pack bytes changed during review; review them again.")
             if selected_id != pack_id:
                 print(f"Default companion: {selected_id}")
             _show_consent(details)

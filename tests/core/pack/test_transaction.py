@@ -3454,3 +3454,33 @@ def test_soft_companion_selection_does_not_fetch_unapproved_or_foreign_sources(r
         ("ordinary_host", "foreign", "different_source"),
         ("ordinary_host", "unapproved", "missing_approved_pin"),
     )
+
+
+def test_companion_build_planner_may_not_replace_frozen_root_inputs(repo, packs_root):
+    host = repo.work / "ordinary_host"
+    companion = repo.work / "toolkit"
+    host.mkdir()
+    companion.mkdir()
+    (host / "pack.yaml").write_text(
+        manifest("ordinary_host") + "default_addons: [toolkit]\n", encoding="utf-8")
+    (companion / "pack.yaml").write_text(manifest("toolkit", ("ordinary_host",)), encoding="utf-8")
+    repo.publish()
+    pins = {"toolkit": {"repo": str(repo.bare), "commit": repo.commit,
+                        "digest_rule": "pack-tree-v1", "digest": pack_digest(companion)}}
+    seen = []
+
+    def replace_frozen(staged):
+        assert set(staged) == {"toolkit"}
+        assert pack_digest(staged["toolkit"]) == pins["toolkit"]["digest"]
+        seen.append("plan")
+        return {"ordinary_host": {"entry": "replacement"}}, None
+
+    with pytest.raises(PackInstallError) as caught:
+        install_group(source=repo.bare, revision=repo.commit, packs={"ordinary_host": "ordinary_host"},
+                      approved_pins=pins, packs_root=packs_root, python_packages={},
+                      plan_companion_builds=replace_frozen,
+                      consent=lambda preview: seen.append("consent") or True)
+    assert caught.value.code == "invalid_request"
+    assert seen == ["plan"]
+    assert read_group(packs_root).revision == 0
+    assert not read_group(packs_root).paths

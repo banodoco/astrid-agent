@@ -432,3 +432,28 @@ def test_release_requested_packs_requires_unique_approved_ids(tmp_path, roots):
         install_release_manifest(manifest=data, packs_root=root)
     assert caught.value.code == "invalid_release_manifest"
     assert not root.exists()
+
+
+def test_release_companions_can_select_from_builtin_host_without_external_roots(tmp_path):
+    from tests.core.pack.test_transaction import manifest
+
+    repo = Repository(tmp_path / "source")
+    core = tmp_path / "bundled"
+    builtin = core / "builtin_host"
+    builtin.mkdir(parents=True)
+    (builtin / "pack.yaml").write_text(
+        manifest("builtin_host") + "default_addons: [toolkit]\n", encoding="utf-8")
+    toolkit = repo.work / "toolkit"
+    toolkit.mkdir()
+    (toolkit / "pack.yaml").write_text(manifest("toolkit", ("builtin_host",)), encoding="utf-8")
+    repo.publish()
+    data = {
+        "requested_packs": [],
+        "packs": {"toolkit": {"repo": str(repo.bare), "commit": repo.commit,
+                             "digest_rule": "pack-tree-v1", "digest": pack_digest(toolkit)}},
+    }
+    result = install_release_manifest(manifest=data, packs_root=tmp_path / "Astrid" / "packs", core_root=core)
+    assert set(result.paths) == {"toolkit"}
+    assert result.default_addons.pack_ids == ("toolkit",)
+    assert result.default_addons.skipped == ()
+    assert read_pin(result.paths["toolkit"] / "PIN")["digest"] == data["packs"]["toolkit"]["digest"]

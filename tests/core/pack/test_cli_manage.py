@@ -142,7 +142,7 @@ def test_pending_pack_add_reports_only_the_known_transaction_state(tmp_path, mon
     assert capsys.readouterr().out.splitlines()[-1] == "The pack is installed. Host refresh is pending."
 
 
-@pytest.mark.parametrize("approval", ["approved", "legacy", "foreign", "absent", "declined"])
+@pytest.mark.parametrize("approval", ["approved", "legacy", "foreign", "other_commit", "absent", "declined"])
 def test_explicit_add_reviews_exact_approved_companions(tmp_path, monkeypatch, capsys, approval):
     from astrid.core.pack.cli import main as packs_cli_main
     from astrid.core.pack.identity import pack_digest, read_pin
@@ -164,6 +164,8 @@ def test_explicit_add_reviews_exact_approved_companions(tmp_path, monkeypatch, c
         pin = {"commit": pin["commit"], "digest": digest}
     elif approval == "foreign":
         pin = {**pin, "repo": "https://example.invalid/never-fetch.git"}
+    elif approval == "other_commit":
+        pin = {**pin, "commit": "f" * 40}
     snapshot = tmp_path / "approved.json"
     snapshot.write_text(json.dumps({} if approval == "absent" else {"toolkit": pin}), encoding="utf-8")
     monkeypatch.setenv("ASTRID_RELEASE_PACK_PINS", str(snapshot))
@@ -181,7 +183,8 @@ def test_explicit_add_reviews_exact_approved_companions(tmp_path, monkeypatch, c
             assert "Companion review marker." in output
         else:
             assert "Optional companion toolkit for ordinary_host not selected:" in output
-            assert "different_source" in output if approval == "foreign" else "missing_approved_pin" in output
+            reason = "different_source" if approval in {"foreign", "other_commit"} else "missing_approved_pin"
+            assert reason in output
             assert "Default companion: toolkit" not in output
         return "no" if approval == "declined" else "yes"
 

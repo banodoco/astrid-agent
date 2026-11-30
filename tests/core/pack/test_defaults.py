@@ -308,3 +308,26 @@ def test_install_defaults_selects_only_reachable_approved_companions(repo, packs
         assert pin["origin"] == "default"
         assert pin["commit"] == repo.commit
         assert pin["digest"] == data["packs"][pack_id]["digest"]
+
+
+def test_auto_companion_does_not_take_over_user_owned_different_source(repo, packs_root, tmp_path):
+    from astrid.core.pack.transaction import install_group
+
+    other = Repository(tmp_path / "other_repository")
+    other.write_pack("default_two", "my independent user data\n")
+    other.publish()
+    install_group(source=other.bare, revision=other.commit, packs={"default_two": "default_two"},
+                  packs_root=packs_root, python_packages={}, origin="user")
+    old_pin = read_pin(packs_root / "default_two" / "PIN")
+    old_bytes = (packs_root / "default_two" / "payload.txt").read_bytes()
+    manifest_path = repo.work / "default_one" / "pack.yaml"
+    manifest_path.write_text(manifest_path.read_text() + "default_addons: [default_two]\n", encoding="utf-8")
+    repo.publish()
+    data = repo.defaults_manifest()
+    data["requested_packs"] = ["default_one"]
+    result = install_defaults(data, packs_root=packs_root, python_packages={})
+    assert result.default_addons.pack_ids == ("default_one",)
+    assert result.default_addons.skipped == (("default_one", "default_two", "retained_origin"),)
+    assert set(result.paths) == {"default_one", "default_two"}
+    assert read_pin(result.paths["default_two"] / "PIN") == old_pin
+    assert (result.paths["default_two"] / "payload.txt").read_bytes() == old_bytes

@@ -1268,9 +1268,10 @@ def _plan_group_companions(*, hosts, paths, core_root, selected, selected_roots,
         )
         if (include_bundled and pack_id not in hosts and pack_id not in removed
                 and pack_id != "personal" and installed_origin != "default"):
-            manifest, _ = _facts(path)
+            manifest, item = _facts(path)
             if manifest.get("default_addons"):
                 hosts[pack_id] = manifest
+                seals[path] = item["observed_digest"]
 
     for pack_id, path in _paths(core_root).items():
         if pack_id == "personal" or pack_id in removed:
@@ -1488,8 +1489,14 @@ def install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: s
                 if extra_ids and plan_companion_builds is not None:
                     planned_builds, planned_toolchain = plan_companion_builds(
                         {pack_id: staged_sources[pack_id][2] for pack_id in sorted(extra_ids)})
-                    builds = json.loads(_json(dict(planned_builds)))
-                    toolchain = json.loads(_json(dict(planned_toolchain or {})))
+                    planned_builds = json.loads(_json(dict(planned_builds)))
+                    planned_toolchain = json.loads(_json(dict(planned_toolchain or {})))
+                    if (set(planned_builds) - extra_ids
+                            or any(i in builds and builds[i] != spec for i, spec in planned_builds.items())
+                            or (toolchain and planned_toolchain and toolchain != planned_toolchain)):
+                        raise PackInstallError("invalid_request", "Companion build planning cannot replace frozen build inputs.")
+                    builds.update(planned_builds)
+                    toolchain = toolchain or planned_toolchain
             if reconcile_defaults:
                 if origin != "default":
                     raise PackInstallError("invalid_request", "Only release defaults may reconcile the default list.")
