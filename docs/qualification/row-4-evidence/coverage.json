@@ -4,7 +4,7 @@
     {
       "name": "doc.patch",
       "status": "partial",
-      "reason": "The loaded parent config contains the requested qualifier value. The complete writer-output and provider-seed mutation matrix has not yet been run, so full coverage is not established.",
+      "reason": "The loaded parent config contains the requested qualifier value. The fixed matrix rejects every applicable selected mutation at the writer and provider boundaries; this is one target per category, not every reference or position.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[doc.patch]"
     },
     {
@@ -16,19 +16,19 @@
     {
       "name": "text-binding.set",
       "status": "partial",
-      "reason": "The saved target shot contains the exact voiceover-script binding, including the document bytes' object ID, content hash, size and MIME type. The complete writer-output and provider-seed mutation matrix has not yet been run, so full coverage is not established.",
+      "reason": "The saved target shot contains the exact voiceover-script binding, including the document bytes' object ID, content hash, size and MIME type. The fixed matrix rejects every applicable selected mutation at the writer and provider boundaries; this is one target per category, not every reference or position.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[text-binding.set]"
     },
     {
       "name": "timeline.duplicate",
       "status": "partial",
-      "reason": "The saved copy has the requested destination timeline ID and remapped occurrence and shot IDs. Each copied child retains its seeded source envelope and opens in the App. The complete writer-output and provider-seed mutation matrix has not yet been run, so full coverage is not established.",
+      "reason": "The saved copy has the requested destination timeline ID and remapped occurrence and shot IDs. Each copied child retains its seeded source envelope and opens in the App. The fixed matrix rejects every applicable selected mutation at the writer and provider boundaries; this is one target per category, not every reference or position.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[timeline.duplicate]"
     },
     {
       "name": "timeline.restructure",
       "status": "partial",
-      "reason": "The saved stored-document view contains three chapters in place of the source placement. The App loader reads the saved parent, three chapters with absent envelopes, and the retained source child with its preserved envelope. The complete writer-output and provider-seed mutation matrix has not yet been run, so full coverage is not established.",
+      "reason": "The saved stored-document view contains three chapters in place of the source placement. The App loader reads the saved parent, three chapters with absent envelopes, and the retained source child with its preserved envelope. The fixed matrix rejects every applicable selected mutation at the writer and provider boundaries; this is one target per category, not every reference or position.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_restructure_saved_app_loader"
     },
     {
@@ -40,91 +40,91 @@
     {
       "name": "clip.anchor",
       "status": "partial",
-      "reason": "The loaded video clip has the requested on-anchor source, pinned transcript document and word IDs. The complete writer-output and provider-seed mutation matrix has not yet been run, so full coverage is not established.",
+      "reason": "The loaded video clip has the requested on-anchor source, pinned transcript document and word IDs. The fixed matrix rejects every applicable selected mutation at the writer and provider boundaries; this is one target per category, not every reference or position.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[clip.anchor]"
     },
     {
       "name": "occurrence.create",
       "status": "partial",
-      "reason": "The saved occurrence has the requested identity and shot, and the saved shot has the requested name. The test opens the created empty child with an absent envelope. The complete writer-output and provider-seed mutation matrix has not yet been run, so full coverage is not established.",
+      "reason": "The saved occurrence has the requested identity and shot, and the saved shot has the requested name. The test opens the created empty child with an absent envelope. The fixed matrix rejects every applicable selected mutation at the writer and provider boundaries; this is one target per category, not every reference or position.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[occurrence.create]"
     },
     {
       "name": "clip.move",
       "status": "partial",
-      "reason": "The loaded video clip starts at the requested two seconds. The complete writer-output and provider-seed mutation matrix has not yet been run, so full coverage is not established.",
+      "reason": "The loaded video clip starts at the requested two seconds. The fixed matrix rejects every applicable selected mutation at the writer and provider boundaries; this is one target per category, not every reference or position.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[clip.move]"
     },
     {
       "name": "placement.move",
       "status": "partial",
-      "reason": "The loaded video clip starts at the requested two seconds after the native parent placement edit. The complete writer-output and provider-seed mutation matrix has not yet been run, so full coverage is not established.",
+      "reason": "The loaded video clip starts at the requested two seconds after the native parent placement edit. The fixed matrix rejects every applicable selected mutation at the writer and provider boundaries; this is one target per category, not every reference or position.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[placement.move]"
     },
     {
       "name": "occurrence.delete",
       "status": "partial",
-      "reason": "The saved placements omit the deleted occurrence occ-B. The complete writer-output and provider-seed mutation matrix has not yet been run, so full coverage is not established.",
+      "reason": "The saved placements omit the deleted occurrence occ-B. The fixed matrix rejects every applicable selected mutation at the writer and provider boundaries; this is one target per category, not every reference or position.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[occurrence.delete]"
     },
     {
       "name": "placement.create",
       "status": "partial",
-      "reason": "The loaded child's placed-image clip resolves through the registry to the requested object and variant. The complete writer-output and provider-seed mutation matrix has not yet been run, so full coverage is not established.",
+      "reason": "The loaded child's placed-image clip resolves through the registry to the requested object and variant. The fixed matrix rejects every applicable selected mutation at the writer and provider boundaries; this is one target per category, not every reference or position.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[placement.create]"
     },
     {
       "name": "placement.unplace",
       "status": "partial",
-      "reason": "The loaded child from the relation-free fixture omits the previously placed placed-image clip and retains its admitted registry object and variant. The complete writer-output and provider-seed mutation matrix has not yet been run, so full coverage is not established.",
+      "reason": "The loaded child from the relation-free fixture omits the previously placed placed-image clip and retains its admitted registry object and variant. The fixed matrix rejects every applicable selected mutation at the writer and provider boundaries; this is one target per category, not every reference or position.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[placement.unplace]"
     },
     {
       "name": "shot.pool",
       "status": "partial",
-      "reason": "The loaded child's pool contains only the requested alias, which resolves through the registry to the requested object and variant. The complete writer-output and provider-seed mutation matrix has not yet been run, so full coverage is not established.",
+      "reason": "The loaded child's pool contains only the requested alias, which resolves through the registry to the requested object and variant. The fixed matrix rejects every applicable selected mutation at the writer and provider boundaries; this is one target per category, not every reference or position.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[shot.pool]"
     },
     {
       "name": "occurrence.duplicate",
       "status": "partial",
-      "reason": "The saved duplicate occurrence has the requested copy-occ and copy-shot identities. The copied child retains the source envelope and opens in the App. The complete writer-output and provider-seed mutation matrix has not yet been run, so full coverage is not established.",
+      "reason": "The saved duplicate occurrence has the requested copy-occ and copy-shot identities. The copied child retains the source envelope and opens in the App. The fixed matrix rejects every applicable selected mutation at the writer and provider boundaries; this is one target per category, not every reference or position.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[occurrence.duplicate]"
     },
     {
       "name": "occurrence.fork",
       "status": "partial",
-      "reason": "The saved occurrence occ-A references the requested fork-shot copy. The forked child retains the source envelope and opens in the App. The complete writer-output and provider-seed mutation matrix has not yet been run, so full coverage is not established.",
+      "reason": "The saved occurrence occ-A references the requested fork-shot copy. The forked child retains the source envelope and opens in the App. The fixed matrix rejects every applicable selected mutation at the writer and provider boundaries; this is one target per category, not every reference or position.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[occurrence.fork]"
     },
     {
       "name": "occurrence.place-shared",
       "status": "partial",
-      "reason": "The saved shared-occ placement references the same shot as the source occurrence occ-A. The complete writer-output and provider-seed mutation matrix has not yet been run, so full coverage is not established. The existing shared child clips shift by -8 seconds in this fixture; preservation of child timing remains unresolved.",
+      "reason": "The saved shared-occ placement references the same shot as the source occurrence occ-A. The fixed matrix rejects every applicable selected mutation at the writer and provider boundaries; this is one target per category, not every reference or position. The existing shared child clips shift by -8 seconds in this fixture; preservation of child timing remains unresolved.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[occurrence.place-shared]"
     },
     {
       "name": "clip.delete",
       "status": "partial",
-      "reason": "The loaded parent omits the targeted extra-image clip. The fixture omits child intent to satisfy the delete guard. The complete writer-output and provider-seed mutation matrix has not yet been run, so full coverage is not established.",
+      "reason": "The loaded parent omits the targeted extra-image clip. The fixture omits child intent to satisfy the delete guard. The fixed matrix rejects every applicable selected mutation at the writer and provider boundaries; this is one target per category, not every reference or position.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[clip.delete]"
     },
     {
       "name": "occurrence.add-media",
       "status": "partial",
-      "reason": "The loaded child's new placed-image clip resolves through the registry to the requested object and variant. The complete writer-output and provider-seed mutation matrix has not yet been run, so full coverage is not established.",
+      "reason": "The loaded child's new placed-image clip resolves through the registry to the requested object and variant. The fixed matrix rejects every applicable selected mutation at the writer and provider boundaries; this is one target per category, not every reference or position.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[occurrence.add-media]"
     },
     {
       "name": "occurrence.swap-media",
       "status": "partial",
-      "reason": "The loaded child's placed-image clip resolves to the requested replacement alias, object and variant. The source and replacement PNGs have different digests and both selections are checked. The complete writer-output and provider-seed mutation matrix has not yet been run, so full coverage is not established.",
+      "reason": "The loaded child's placed-image clip resolves to the requested replacement alias, object and variant. The source and replacement PNGs have different digests and both selections are checked. The fixed matrix rejects every applicable selected mutation at the writer and provider boundaries; this is one target per category, not every reference or position.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[occurrence.swap-media]"
     },
     {
       "name": "clip.swap-media",
       "status": "partial",
-      "reason": "The loaded video clip resolves through the registry to the requested replacement object and variant. The original and replacement videos have different digests. The complete writer-output and provider-seed mutation matrix has not yet been run, so full coverage is not established.",
+      "reason": "The loaded video clip resolves through the registry to the requested replacement object and variant. The original and replacement videos have different digests. The fixed matrix rejects every applicable selected mutation at the writer and provider boundaries; this is one target per category, not every reference or position.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[clip.swap-media]"
     },
     {
@@ -136,31 +136,31 @@
     {
       "name": "clip.set",
       "status": "partial",
-      "reason": "The loaded video clip has the requested hold of half a second. The complete writer-output and provider-seed mutation matrix has not yet been run, so full coverage is not established.",
+      "reason": "The loaded video clip has the requested hold of half a second. The fixed matrix rejects every applicable selected mutation at the writer and provider boundaries; this is one target per category, not every reference or position.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[clip.set]"
     },
     {
       "name": "clip.set-element",
       "status": "partial",
-      "reason": "The loaded video clip has the requested admitted-schema element reference from the seeded project and realm inputs. The complete writer-output and provider-seed mutation matrix has not yet been run, so full coverage is not established.",
+      "reason": "The loaded video clip has the requested admitted-schema element reference from the seeded project and realm inputs. The fixed matrix rejects every applicable selected mutation at the writer and provider boundaries; this is one target per category, not every reference or position.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[clip.set-element]"
     },
     {
       "name": "clip.add",
       "status": "partial",
-      "reason": "The loaded extra-image clip has the requested track, timing and text parameters. The complete writer-output and provider-seed mutation matrix has not yet been run, so full coverage is not established.",
+      "reason": "The loaded extra-image clip has the requested track, timing and text parameters. The fixed matrix rejects every applicable selected mutation at the writer and provider boundaries; this is one target per category, not every reference or position.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[clip.add]"
     },
     {
       "name": "clip.trim",
       "status": "partial",
-      "reason": "The loaded video clip has the requested source bounds. The complete writer-output and provider-seed mutation matrix has not yet been run, so full coverage is not established.",
+      "reason": "The loaded video clip has the requested source bounds. The fixed matrix rejects every applicable selected mutation at the writer and provider boundaries; this is one target per category, not every reference or position.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[clip.trim]"
     },
     {
       "name": "clip.split",
       "status": "partial",
-      "reason": "The loaded original and right-hand video clips have the expected IDs and split bounds. The complete writer-output and provider-seed mutation matrix has not yet been run, so full coverage is not established.",
+      "reason": "The loaded original and right-hand video clips have the expected IDs and split bounds. The fixed matrix rejects every applicable selected mutation at the writer and provider boundaries; this is one target per category, not every reference or position.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[clip.split]"
     },
     {
@@ -172,13 +172,13 @@
     {
       "name": "shot.set",
       "status": "partial",
-      "reason": "The saved target shot has the requested name. The complete writer-output and provider-seed mutation matrix has not yet been run, so full coverage is not established.",
+      "reason": "The saved target shot has the requested name. The fixed matrix rejects every applicable selected mutation at the writer and provider boundaries; this is one target per category, not every reference or position.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[shot.set]"
     },
     {
       "name": "clip.set-params",
       "status": "partial",
-      "reason": "The loaded video clip has the requested fixture parameter. The complete writer-output and provider-seed mutation matrix has not yet been run, so full coverage is not established.",
+      "reason": "The loaded video clip has the requested fixture parameter. The fixed matrix rejects every applicable selected mutation at the writer and provider boundaries; this is one target per category, not every reference or position.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[clip.set-params]"
     },
     {
@@ -190,13 +190,13 @@
     {
       "name": "clip.add-media",
       "status": "partial",
-      "reason": "The loaded extra-video clip has the requested timing and track, and resolves through the registry to the requested object and variant. The complete writer-output and provider-seed mutation matrix has not yet been run, so full coverage is not established.",
+      "reason": "The loaded extra-video clip has the requested timing and track, and resolves through the registry to the requested object and variant. The fixed matrix rejects every applicable selected mutation at the writer and provider boundaries; this is one target per category, not every reference or position.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[clip.add-media]"
     },
     {
       "name": "clip.duplicate-media",
       "status": "partial",
-      "reason": "The loaded video-copy clip resolves through the registry to the requested new alias, object and variant. The original clip remains on its old alias, which has a distinct digest. The complete writer-output and provider-seed mutation matrix has not yet been run, so full coverage is not established.",
+      "reason": "The loaded video-copy clip resolves through the registry to the requested new alias, object and variant. The original clip remains on its old alias, which has a distinct digest. The fixed matrix rejects every applicable selected mutation at the writer and provider boundaries; this is one target per category, not every reference or position.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[clip.duplicate-media]"
     },
     {
@@ -208,13 +208,13 @@
     {
       "name": "timeline.inverse",
       "status": "partial",
-      "reason": "After the inverse command the loaded video clip returns to its original one-second start. The complete writer-output and provider-seed mutation matrix has not yet been run, so full coverage is not established.",
+      "reason": "After the inverse command the loaded video clip returns to its original one-second start. The fixed matrix rejects every applicable selected mutation at the writer and provider boundaries; this is one target per category, not every reference or position.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[timeline.inverse]"
     },
     {
       "name": "timeline.restore",
       "status": "partial",
-      "reason": "After restoring the seeded historical revision the loaded video clip returns to its original one-second start. The complete writer-output and provider-seed mutation matrix has not yet been run, so full coverage is not established.",
+      "reason": "After restoring the seeded historical revision the loaded video clip returns to its original one-second start. The fixed matrix rejects every applicable selected mutation at the writer and provider boundaries; this is one target per category, not every reference or position.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[timeline.restore]"
     }
   ],
@@ -511,7 +511,9 @@
     "All route flag combinations and every SDK writer",
     "Composition from an Agent-authored actual saved Runtime composition",
     "Actual row 3 update/rollback/re-update and installed snapshot adapter",
-    "Complete per-operation writer-output and provider-seed mutation matrix, including preserved timing for the shared child"
+    "All possible mutation targets and reference locations beyond the one selected per category and stage",
+    "Preserved timing for the original shared child in occurrence.place-shared",
+    "Provider no-op for cases with no same-identity pre-edit seed; copied or newly allocated child counterparts are not mapped by the driver"
   ],
   "sdk_writers": [
     {
@@ -812,11 +814,26 @@
   "proof": {
     "agent_sha": "3cbd6481eba9f1ab9eacad2540e7a6db2aa081cb",
     "app_sha": "50c65a173f190c1133d71f4aacb86d0a2b0f99ca",
-    "note": "Historical local run only. The current candidate has not completed the required mutation matrix; see README.md.",
+    "note": "The historical full harness is a previous receipt; see README.md for the separately measured candidate matrix and its scope.",
     "new_test_exit": 1,
     "new_test_passed": 109,
     "new_test_failed": 2,
     "new_test_log": ".git/q17-final/harness.log",
     "new_test_junit": ".git/q17-final/junit.xml"
+  },
+  "mutation_matrix": {
+    "operations": 30,
+    "cells": 720,
+    "rejected": 435,
+    "not_applicable": 285,
+    "accepted": 0,
+    "errors": 0,
+    "scope": "One deterministic target per operation, mutation and boundary; provider no-op requires a same-identity pre-edit seed. The operation-wise results were measured at three commits with only the affected branches rerun after changes.",
+    "driver": "tests/editing_conformance/app_open/mutation_matrix.py",
+    "provenance": [
+      "3148cf68b80472ff4ea6b702e2299a583bf8cf13",
+      "2bc852ce7ac6a5913446e55f329de23440cb2851",
+      "aec1cc2ae58bc52afdae46b6cc47d51031e8b4e5"
+    ]
   }
 }
