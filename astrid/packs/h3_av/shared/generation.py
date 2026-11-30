@@ -270,7 +270,7 @@ def describe_intent_index(snapshot: Any) -> list[dict[str, Any]]:
     groups: dict[str, list[dict[str, Any]]] = {}
     for provider in snapshot.as_dict()['providers']:
         fields = provider['fields']
-        if provider['provenance']['pack'] == 'h3_av':
+        if 'intent' not in fields:
             for kind, row in fields['capabilities'].items():
                 if kind not in native:
                     continue
@@ -803,9 +803,13 @@ def _ordered_socket_providers(document: Mapping[str, Any]) -> list[Mapping[str, 
 
 def prepare_socket_assembly(snapshot: Any, job: Mapping[str, Any], *,
                             frame_map: tuple[int, ...], arrangement: str,
-                            kept_frames: tuple[int, ...] = ()) -> dict[str, Any]:
+                            kept_frames: tuple[int, ...] = (),
+                            kept_audio_samples: tuple[tuple[int, int], ...] = ()) -> dict[str, Any]:
     """Resolve admitted data once, without provider imports or re-admission."""
-    from .contributions import validate_lowering_records, validate_socket_data, validate_socket_value
+    from .contributions import (
+        SOCKET_OUTPUTS, resolve_provider_parameters, validate_lowering_records,
+        validate_socket_data, validate_socket_value,
+    )
     from .timing import convert_clock_parameter, validate_loop_time_map
 
     document = snapshot.as_dict()
@@ -827,18 +831,21 @@ def prepare_socket_assembly(snapshot: Any, job: Mapping[str, Any], *,
     for provider in providers:
         owner, fields = provider['id'], provider['fields']
         validate_lowering_records(owner, fields)
+        implemented = {record['socket'] for record in fields.get('lowerings', ())}
+        missing = set(fields.get('sockets', ())).intersection(SOCKET_OUTPUTS) - implemented
+        if missing:
+            raise ValueError(f"{owner}: selected socket {', '.join(sorted(missing))} has no lowering")
         if not fields.get('lowerings') and not fields.get('mask_claims'):
             continue
-        parameters = dict(document['job_facts'].get('parameters', {}).get(owner, {}))
-        for name, schema in fields.get('parameters_schema', {}).get('properties', {}).items():
-            if name not in parameters and 'default' in schema:
-                parameters[name] = schema['default']
+        parameters = resolve_provider_parameters(owner, fields,
+            document['job_facts'].get('parameters', {}).get(owner, {}))
         validate_socket_data(parameters, owner)
         for name, declaration in fields.get('clocks', {}).items():
             if name in parameters:
                 parameters[name] = convert_clock_parameter(parameters[name], declaration,
                     canvas_frames=job['canvas']['frames'], frame_map=frame_map,
-                    kept_frames=kept_frames, path=f'{owner}.parameters.{name}')
+                    kept_frames=kept_frames, kept_audio_samples=kept_audio_samples,
+                    path=f'{owner}.parameters.{name}')
         assembly['parameters'][owner] = parameters
         for record in fields.get('lowerings', ()):
             if record.get('branch') is not None and record['branch'] not in branch_ids:
@@ -903,6 +910,18 @@ def _apply_socket_lowerings(assembly: Mapping[str, Any], socket: str, values: Ma
     return result
 
 
+def _socket_mask_values(assembly: Mapping[str, Any], stream: str, *, frames: int) -> list[float] | None:
+    """Share the provider multipliers between emitted masks and their evidence."""
+    claims = [claim for claim in assembly.get('mask_claims', ()) if claim['stream'] == stream]
+    if not claims:
+        return None
+    values = [1.0] * frames
+    for claim in claims:
+        for index in range(*claim['interval']):
+            values[index] *= claim['strength']
+    return values
+
+
 def _socket_mask(assembly: Mapping[str, Any], stream: str, *, frames: int,
                  width: int, height: int):
     """Build a float mask of restrictions; an unclaimed cell remains one.
@@ -914,13 +933,9 @@ def _socket_mask(assembly: Mapping[str, Any], stream: str, *, frames: int,
     from vibecomfy.nodes.core import ImageBatch, MaskToImage, RepeatImageBatch, SolidMask
     from vibecomfy.templates import node
 
-    claims = [claim for claim in assembly.get('mask_claims', ()) if claim['stream'] == stream]
-    if not claims:
+    values = _socket_mask_values(assembly, stream, frames=frames)
+    if values is None:
         return None
-    values = [1.0] * frames
-    for claim in claims:
-        for index in range(*claim['interval']):
-            values[index] *= claim['strength']
     combined = None
     for index, (value, run) in enumerate(groupby(values)):
         count = sum(1 for _ in run)

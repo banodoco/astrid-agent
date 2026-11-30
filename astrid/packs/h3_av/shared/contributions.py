@@ -252,6 +252,23 @@ def validate_lowering_records(owner: str, fields: Mapping[str, Any]) -> None:
             raise ValueError(f'{owner}: mask strength parameter is not declared')
 
 
+def resolve_provider_parameters(owner: str, fields: Mapping[str, Any], supplied: Any) -> Any:
+    """Resolve top-level defaults and validate the effective, detached object."""
+    parameters = thaw(freeze(supplied))
+    schema = thaw(fields.get('parameters_schema', {}))
+    if isinstance(parameters, dict):
+        for name, property_schema in schema.get('properties', {}).items():
+            if name not in parameters and isinstance(property_schema, Mapping) and 'default' in property_schema:
+                parameters[name] = thaw(freeze(property_schema['default']))
+    try:
+        jsonschema.Draft202012Validator(schema, registry=_LOCAL_SCHEMA_REGISTRY).validate(parameters)
+    except jsonschema.ValidationError as exc:
+        _refuse(owner, 'job parameters', exc.message)
+    except Unresolvable as exc:
+        _refuse(owner, 'job parameters', f'parameter schema reference cannot be resolved inside the manifest: {exc}')
+    return parameters
+
+
 def assemble_snapshot(
     limits: Mapping[str, Any], providers: Sequence[ProviderContribution] = (), *,
     selected: Sequence[str] = (), used_kinds: Sequence[str] = (),
@@ -417,14 +434,7 @@ def assemble_snapshot(
         for origin, ceiling in aggregate_limits:
             if any(a > b for a, b in zip(provider_cost, ceiling)):
                 _refuse(p.id, f'{origin}.footprint.aggregate_cost_limit', 'evaluations per step exceed aggregate cost limit')
-        parameters = facts.get('parameters', {}).get(p.id, {})
-        try:
-            jsonschema.Draft202012Validator(thaw(f.get('parameters_schema', {})),
-                registry=_LOCAL_SCHEMA_REGISTRY).validate(thaw(parameters))
-        except jsonschema.ValidationError as exc:
-            _refuse(p.id, 'job parameters', exc.message)
-        except Unresolvable as exc:
-            _refuse(p.id, 'job parameters', f'parameter schema reference cannot be resolved inside the manifest: {exc}')
+        resolve_provider_parameters(p.id, f, facts.get('parameters', {}).get(p.id, {}))
         if f.get('admit') and p.admit is None:
             _refuse(p.id, f['admit'], 'host has not resolved declared admit function')
         if p.admit is not None:

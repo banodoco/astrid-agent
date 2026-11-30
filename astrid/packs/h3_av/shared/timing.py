@@ -95,7 +95,8 @@ def validate_loop_time_map(declaration: Mapping[str, Any], *,
 
 def convert_clock_parameter(value: Any, declaration: Mapping[str, Any], *,
                             canvas_frames: int, frame_map: tuple[int, ...],
-                            path: str, kept_frames: tuple[int, ...] = ()) -> Any:
+                            path: str, kept_frames: tuple[int, ...] = (),
+                            kept_audio_samples: tuple[tuple[int, int], ...] = ()) -> Any:
     """Convert a declared clip clock through sampled-frame → canvas-frame data.
 
     The map is explicit input, not a second arrangement classifier. A missing
@@ -116,8 +117,8 @@ def convert_clock_parameter(value: Any, declaration: Mapping[str, Any], *,
         raise ValueError(f"{path}: unsupported mask time space")
     clock = declaration.get('clock')
 
-    def mapped(frame: int) -> int:
-        if frame in kept_frames and declaration['kept_policy'] == 'refuse':
+    def mapped(frame: int, *, check_picture_ownership: bool = True) -> int:
+        if check_picture_ownership and frame in kept_frames and declaration['kept_policy'] == 'refuse':
             raise ValueError(f"{path}: canvas frame {frame} is kept by exact ownership")
         matches = [index for index, target in enumerate(frame_map) if target == frame]
         if len(matches) != 1:
@@ -153,8 +154,11 @@ def convert_clock_parameter(value: Any, declaration: Mapping[str, Any], *,
     if clock == 'audio_time':
         sample = resolve_time(_time_expression(value, path), clock=Fraction(48000),
                               end=canvas_frames * 2000, path=path, point=True)
+        if (declaration['kept_policy'] == 'refuse'
+                and any(start <= sample < end for start, end in kept_audio_samples)):
+            raise ValueError(f"{path}: audio sample {sample} is kept by exact ownership")
         frame, offset = divmod(sample, 2000)
-        return mapped(frame) * 2000 + offset
+        return mapped(frame, check_picture_ownership=False) * 2000 + offset
     if clock == 'denoising_progress':
         if isinstance(value, bool):
             raise ValueError(f"{path}: denoising progress must be between zero and one")

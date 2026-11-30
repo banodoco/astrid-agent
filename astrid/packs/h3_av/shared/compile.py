@@ -1477,7 +1477,7 @@ def _lower_job_masks(state: dict[str, Any]) -> None:
     if not state["source_latent"]:
         return
     from .spec import canonical_spec
-    from .generation import LIMITS
+    from .generation import LIMITS, _socket_mask_values
 
     request, assets, destination = state["request"], state["assets"], state["destination"]
     try:
@@ -1505,6 +1505,17 @@ def _lower_job_masks(state: dict[str, Any]) -> None:
     contribution = _prepare_source_grants(request, assets, destination, spec=spec, passes=passes,
         video_passes=video, audio_passes=audio, operation=operation, frame_load_cap=frames,
         canvas_size=size, preparation=state["preparation"])
+    audio_mask = contribution['audio_mask_values']
+    if audio_mask is not None:
+        decoded = audio_mask['decoded_frame_values']
+        factors = _socket_mask_values(state['socket_assembly'], 'audio', frames=len(decoded))
+        if factors is not None:
+            # The native node resamples the graph's product, not its operands.
+            effective = [value * factor for value, factor in zip(decoded, factors, strict=True)]
+            source_ticks = audio_mask['resampled_40hz']
+            audio_mask.update(source_resampled_40hz=source_ticks,
+                provider_frame_multipliers=factors, effective_frame_values=effective,
+                resampled_40hz=_resample_audio_mask(effective, len(source_ticks)))
     state["paths"].update(contribution["bindings"])
     inputs = state["inputs"]
     grants = [dict(grant) for grant in inputs.grants]
@@ -1741,10 +1752,13 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
             frame_map = tuple(range(origin, origin + continuation_time.raw_extension_frames))
         else:
             frame_map = tuple(range(generation_timing(Fraction(job['canvas']['frames'], 24))['raw_frames']))
-        kept_frames = tuple(sorted({frame for owner, span in _remaining_ownership(job['placed'], job['grants'])
+        ownership = _remaining_ownership(job['placed'], job['grants'])
+        kept_frames = tuple(sorted({frame for owner, span in ownership
                                     if owner['stream'] == 'video' for frame in range(*span)}))
+        kept_audio_samples = tuple(tuple(span) for owner, span in ownership if owner['stream'] == 'audio')
         sockets = prepare_socket_assembly(snapshot, job, frame_map=frame_map,
-            arrangement='continuation' if continuation else 'native', kept_frames=kept_frames)
+            arrangement='continuation' if continuation else 'native', kept_frames=kept_frames,
+            kept_audio_samples=kept_audio_samples)
     except (ValueError, KeyError, TypeError) as exc:
         raise CompilationError(str(exc)) from exc
     destination.mkdir(parents=True, exist_ok=True)
