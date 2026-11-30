@@ -110,8 +110,8 @@ def audit_config_numbers(config, path):
     for index, clip in enumerate(config.get('clips', [])):
         # These are clip geometry, not the word-expression strings in app metadata.
         assert_numeric_slots({k: v for k, v in clip.items() if k in
-                              ('at', 'from', 'to', 'hold', 'start', 'end', 'duration', 'speed', 'volume', 'opacity')},
-                             {'at', 'from', 'to', 'hold', 'start', 'end', 'duration', 'speed', 'volume', 'opacity'},
+                              ('at', 'from', 'to', 'hold', 'start', 'end', 'duration', 'speed', 'volume', 'opacity', 'clip_order')},
+                             {'at', 'from', 'to', 'hold', 'start', 'end', 'duration', 'speed', 'volume', 'opacity', 'clip_order'},
                              f'{path}.clips[{index}]')
         astrid = clip.get('app', {}).get('astrid', {})
         for key in ('for', 'sequence_index'):
@@ -135,7 +135,11 @@ def audit_saved_numbers(draft, envelopes):
     saved = read_saved_draft(draft)
     # Milliseconds and numeric timing metadata in the saved draft, including
     # retained shots and restructure base; string IDs and word expressions are excluded.
-    assert_numeric_slots(saved, {'start_ms', 'duration_ms', 'at_ms', 'from_ms', 'to_ms'}, '$draft')
+    assert_numeric_slots(saved, {'schema_version', 'start', 'end', 'duration', 'start_ms', 'end_ms', 'duration_ms',
+                                  'at_ms', 'from_ms', 'to_ms'}, '$draft')
+    assert_numeric_slots(saved.get('source_mapping', {}).get('pinned_documents', []),
+                         {'start', 'end', 'duration', 'start_ms', 'end_ms', 'duration_ms', 'byte_size'},
+                         '$draft.source_mapping.pinned_documents')
     def visit_clips(value, path='$draft'):
         if isinstance(value, dict):
             if isinstance(value.get('clips'), list):
@@ -169,7 +173,9 @@ def open_bundle(path=None, draft=None):
     if draft is not None:
         audit_saved_numbers(draft, envelopes)
     if path is not None:
-        audit_config_numbers(json.loads(Path(path).read_text()).get('config', {}), 'seed')
+        seed = json.loads(Path(path).read_text())
+        audit_config_numbers(seed.get('config', {}), 'seed')
+        assert_numeric_slots(seed.get('registry', {}), {'duration', 'start', 'end'}, 'seed.registry')
     env = dict(os.environ, TSX_TSCONFIG_PATH=str(APP / 'tsconfig.json'))
     command = [os.environ['ASTRID_APP_NODE'], str(APP / 'node_modules/.bin/tsx'), str(BRIDGE)]
     if path is not None:
@@ -191,6 +197,8 @@ def test_numeric_guard_rejects_boolean_substitutions():
         corrupted['clips'][index][field] = bool(config['clips'][index][field])
         with pytest.raises(AssertionError, match='expected number'):
             audit_config_numbers(corrupted, 'control')
+    with pytest.raises(AssertionError, match='expected number'):
+        assert_numeric_slots({'content': {'segments': [{'start': False}]}}, {'start', 'end'}, 'pin')
     for field in ('start', 'end'):
         action = {'id': 'video', 'start': 1, 'end': 2}
         action[field] = True
