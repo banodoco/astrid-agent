@@ -1076,7 +1076,42 @@ def assert_media_selection(loaded, pin, clip_id=None):
     asset = loaded['registry']['assets'].get(alias)
     assert asset is not None, f'missing registry entry for {alias}'
     assert asset.get('media_id') == pin['object_id'], f'{alias} media_id'
+    assert asset.get('generationId') == pin['generation_id'], f'{alias} generationId'
     assert asset.get('variantId') == pin['variant_id'], f'{alias} variantId'
+
+
+def assert_saved_references(saved):
+    from astrid.sdk.timeline.commit import _digest
+    from astrid.sdk.timeline_transcript_refresh import resolve_asset_ids
+
+    parent = saved['parent']
+    holders = {'parent': parent, **{
+        f'shot:{shot_id}': shot['internal_timeline'] for shot_id, shot in saved['shots'].items()
+    }}
+    documents = saved.get('source_mapping', {}).get('pinned_documents', [])
+    for holder_id, holder in holders.items():
+        assets = holder['registry']['assets']
+        config = holder.get('config', {})
+        for clip in [*holder.get('clips', []), *config.get('clips', [])]:
+            if 'asset' in clip:
+                assert clip['asset'] in assets, f'{holder_id}/{clip["id"]}: missing asset {clip["asset"]!r}'
+            anchors = clip.get('app', {}).get('astrid', {}).get('word_anchors', {})
+            for anchor in anchors.values():
+                pin = anchor['document']
+                matches = [capture['document'] for capture in documents if capture['pin'] == pin]
+                assert len(matches) == 1, f'{holder_id}/{clip["id"]}: missing or ambiguous pinned transcript {pin}'
+                document, = matches
+                assert _digest(document['content']) == pin['content_digest'], pin
+                word_ids = {word['id'] for segment in document['content']['segments'] for word in segment['words']}
+                assert set(anchor['word_ids']) <= word_ids, f'{holder_id}/{clip["id"]}: unknown transcript word'
+        timeline_cfg = config if 'config' in holder else holder
+        for alias in timeline_cfg.get('app', {}).get('astrid', {}).get('pool', []):
+            assert alias in assets, f'{holder_id}: missing pool asset {alias!r}'
+
+    for reference in words.reference_rows(saved):
+        assert reference['assetId'] in resolve_asset_ids(saved, reference['mediaId']), (
+            f'transcript association has no matching registry asset: {reference}'
+        )
 
 
 def assert_text_binding(bindings, pin):
@@ -1114,7 +1149,8 @@ def assert_corrupt_media_selection_rejected(tmp_path, seed, pin, clip_id):
     with pytest.raises(AssertionError, match='missing registry entry'):
         assert_media_selection(loaded, pin, clip_id)
 
-    for field, value in (('media_id', 'sha256:' + 'f' * 64), ('variantId', 'wrong-variant')):
+    for field, value in (('media_id', 'sha256:' + 'f' * 64), ('generationId', 'wrong-generation'),
+                         ('variantId', 'wrong-variant')):
         corrupted = copy.deepcopy(seed)
         corrupted['registry']['assets'][pin['asset']][field] = value
         loaded = load_provider_seed(tmp_path / f'wrong-{field}.json', corrupted)
@@ -1216,7 +1252,13 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
                 media_row.update({'from': 0, 'to': 1})
             call = capture_clip_add_media(original, media_row, pin, verified_media=[item])
             original = execute(original, [call], verified_media=[item]).bundle
-        command = patch(change(['config', 'bundle'], ABSENT, source_bundle['parent']['config']['bundle']))
+        from astrid.sdk.timeline_transcript_refresh import record_choice, resolve_asset_ids
+        envelope_source = copy.deepcopy(original)
+        document_id = fixture_stored(media, source, fixture_project)['document_id']
+        asset_ids = resolve_asset_ids(envelope_source, media)
+        assert asset_ids == ['audio']
+        envelope = record_choice(envelope_source, media, set(), document_id, source, asset_ids)
+        command = patch(change(['config', 'bundle'], ABSENT, envelope))
     elif operation == 'timeline.duplicate':
         from astrid.sdk.timeline.commit import bundle_from_document, document_from_bundle
         from tests.editing_conformance.test_pristine_initialize import empty_document
@@ -1469,6 +1511,7 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         with pytest.raises(AssertionError):
             assert_text_binding(corrupted, text_pin)
     parent = saved['parent']
+    assert_saved_references(saved)
     if operation == 'occurrence.create':
         new_child = saved['shots']['fixture-born-shot']['internal_timeline']
         assert new_child['clips'] == []
