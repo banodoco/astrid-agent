@@ -1048,6 +1048,7 @@ def assert_requested_parent_edit(operation, loaded):
     elif operation == 'clip.set-params':
         assert clips['video'].get('params') == {'fixture': 1}
     elif operation == 'clip.add':
+        assert 'extra-image' in clips
         assert {k: clips['extra-image'].get(k) for k in ('id', 'clipType', 'track', 'at', 'hold', 'params')} == {
             'id': 'extra-image', 'clipType': 'text', 'track': 'picture', 'at': 3,
             'hold': 1, 'params': {'text': 'fixture'}}
