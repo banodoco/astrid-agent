@@ -196,13 +196,16 @@
     {
       "name": "occurrence.place-shared",
       "status": "partial",
-      "reason": "Established: The saved shared-occ placement references the same shot as the source occurrence occ-A. The existing shared child clips shift by -8 seconds in this fixture; preservation of child timing remains unresolved. Not established: Fields and variants not explicitly listed above; Runtime publication and authenticated acquisition.",
+      "reason": "Established: The saved shared-occ placement references the same shot as the source occurrence occ-A. Not established: The shared child clips’ start times, other unlisted fields, Runtime publication and authenticated acquisition. Observed in the fixture: The shared child clip a-rocket moved from 1.30 to −6.70 seconds in the App. The comparison excludes child clip start times.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[occurrence.place-shared]",
       "established": [
-        "The saved shared-occ placement references the same shot as the source occurrence occ-A. The existing shared child clips shift by -8 seconds in this fixture; preservation of child timing remains unresolved."
+        "The saved shared-occ placement references the same shot as the source occurrence occ-A."
       ],
       "not_established": [
-        "Fields and variants not explicitly listed above; Runtime publication and authenticated acquisition."
+        "The shared child clips’ start times, other unlisted fields, Runtime publication and authenticated acquisition."
+      ],
+      "observations": [
+        "The shared child clip a-rocket moved from 1.30 to −6.70 seconds in the App. The comparison excludes child clip start times."
       ]
     },
     {
@@ -400,13 +403,18 @@
     {
       "name": "producer.guard",
       "status": "no-bundle",
-      "reason": "Established: The native guard records a dependency on a seeded producer pin and no writes. A separate move follows the guard in the local plan. Not established: Fields and variants not explicitly listed above; Runtime publication and authenticated acquisition.",
+      "reason": "Established: The mapped three-media test checks that the guard record has a nonempty dependency list and no writes. The same test saves and opens the result of the guard followed by a move, and checks the loaded video clip's config has at=2 seconds. The separate pure writer test checks exact equality with the golden dependency and checks that the guard record has no writes. Not established: Exact dependency identity in the mapped three-media test, Runtime publication and authenticated acquisition.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[producer.guard]",
       "established": [
-        "The native guard records a dependency on a seeded producer pin and no writes. A separate move follows the guard in the local plan."
+        "The mapped three-media test checks that the guard record has a nonempty dependency list and no writes.",
+        "The same test saves and opens the result of the guard followed by a move, and checks the loaded video clip's config has at=2 seconds.",
+        "The separate pure writer test checks exact equality with the golden dependency and checks that the guard record has no writes."
       ],
       "not_established": [
-        "Fields and variants not explicitly listed above; Runtime publication and authenticated acquisition."
+        "Exact dependency identity in the mapped three-media test, Runtime publication and authenticated acquisition."
+      ],
+      "supporting_test_ids": [
+        "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_additional_pure_writers[producer.guard]"
       ]
     },
     {
@@ -882,25 +890,25 @@
     {
       "name": "discard",
       "status": "no-bundle",
-      "reason": "Established: Local state cleanup rather than bundle; existing focused suite test_cli_commit_move.py::test_discard_clears_unsent_connected_commands passed in run2-focused.log. Not established: Fields and variants not explicitly listed above; Runtime publication and authenticated acquisition.",
+      "reason": "Established: The CLI clears the seeded unsent connected-session commands without a transport call. Not established: Deletion of an existing local draft and other discard variants.",
       "test_id": "tests/packs/timeline/test_cli_commit_move.py::test_discard_clears_unsent_connected_commands",
       "established": [
-        "Local state cleanup rather than bundle; existing focused suite test_cli_commit_move.py::test_discard_clears_unsent_connected_commands passed in run2-focused.log."
+        "The CLI clears the seeded unsent connected-session commands without a transport call."
       ],
       "not_established": [
-        "Fields and variants not explicitly listed above; Runtime publication and authenticated acquisition."
+        "Deletion of an existing local draft and other discard variants."
       ]
     },
     {
       "name": "pending drop",
       "status": "no-bundle",
-      "reason": "Established: Real local outbox tombstone, no timeline bundle emitted; seeded session, not Runtime publication. Not established: Fields and variants not explicitly listed above; Runtime publication and authenticated acquisition.",
+      "reason": "Established: On the seeded session, the CLI records a dropped tombstone, preserves the record parts and leaves no top-level bundle key in the outbox JSON. Not established: Timeline draft writes, bundles in the CLI response, and Runtime publication.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_cli_pending_drop_changes_outbox_not_bundle",
       "established": [
-        "Real local outbox tombstone, no timeline bundle emitted; seeded session, not Runtime publication."
+        "On the seeded session, the CLI records a dropped tombstone, preserves the record parts and leaves no top-level bundle key in the outbox JSON."
       ],
       "not_established": [
-        "Fields and variants not explicitly listed above; Runtime publication and authenticated acquisition."
+        "Timeline draft writes, bundles in the CLI response, and Runtime publication."
       ]
     },
     {
@@ -1032,13 +1040,14 @@
       "name": "Checkout.discard",
       "source": "astrid/sdk/timeline/checkout.py",
       "status": "no-bundle",
-      "reason": "Established: Removes local draft; not a timeline bundle; related CLI discard in focused suite. Not established: Fields and variants not explicitly listed above; Runtime publication and authenticated acquisition.",
+      "reason": "Established: The related CLI test clears the seeded unsent connected-session commands without a transport call. Not established: Invocation of Checkout.discard and deletion of an existing local draft.",
       "established": [
-        "Removes local draft; not a timeline bundle; related CLI discard in focused suite."
+        "The related CLI test clears the seeded unsent connected-session commands without a transport call."
       ],
       "not_established": [
-        "Fields and variants not explicitly listed above; Runtime publication and authenticated acquisition."
-      ]
+        "Invocation of Checkout.discard and deletion of an existing local draft."
+      ],
+      "test_id": "tests/packs/timeline/test_cli_commit_move.py::test_discard_clears_unsent_connected_commands"
     },
     {
       "name": "Checkout.publish",
