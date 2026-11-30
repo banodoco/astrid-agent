@@ -132,6 +132,100 @@ def _pack(root: Path, pack_id: str) -> Path:
     return folder
 
 
+def test_staged_candidate_parse_reports_problems_without_activation(tmp_path, monkeypatch):
+    owner = _pack(tmp_path / "candidate", "owner")
+    provider = _pack(tmp_path / "candidate", "provider")
+    marker = tmp_path / "activated"
+    _write(owner / "extensions/points/widget.yaml", POINT_PROTOCOL)
+    _write(owner / "extensions/points/proto.py", f"open({str(marker)!r}, 'w').close()\n")
+    _write(provider / "extensions/owner.widget/good.yaml", _contribution(entry="entry.py"))
+    _write(provider / "extensions/owner.widget/entry.py", f"open({str(marker)!r}, 'w').close()\n")
+    bad = _write(provider / "extensions/owner.widget/bad.yaml", _contribution(api=2))
+    broken = _write(provider / "extensions/points/broken.yaml", "version: [\n")
+    unknown = _write(provider / "extensions/absent.widget/missing.yaml", _contribution())
+    packs = {
+        "owner": (owner, {"version": "1.0.0", "dependencies": {}}),
+        "provider": (provider, {"version": "1.0.0", "dependencies": {"packs": ["owner"]}}),
+    }
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("staged parsing must not discover, read live config or activate")
+
+    monkeypatch.setattr(ExtensionRegistry, "load", forbidden)
+    monkeypatch.setattr(reg, "_import_ref", forbidden)
+    monkeypatch.setattr(reg, "disabled_ids", forbidden)
+    problems = reg.parse_staged_candidate(packs, sdk_root=tmp_path / "no-sdk")
+
+    assert {p.path for p in problems} == {bad, broken, unknown}
+    assert {p.id for p in problems} == {"provider.bad", "provider.broken", "provider.missing"}
+    assert all(isinstance(p, Quarantined) and p.error and p.fix for p in problems)
+    assert "api 2" in next(p.error for p in problems if p.path == bad)
+    assert not marker.exists()
+    bad.unlink()
+    broken.unlink()
+    unknown.unlink()
+    assert reg.parse_staged_candidate(packs, sdk_root=tmp_path / "no-sdk") == ()
+    assert not marker.exists()
+
+
+def test_staged_candidate_requires_direct_point_owner_dependency(tmp_path):
+    owner = _pack(tmp_path, "owner")
+    middle = _pack(tmp_path, "middle")
+    provider = _pack(tmp_path, "provider")
+    _write(owner / "extensions/points/widget.yaml", POINT_DATA)
+    _write(middle / "extensions/owner.widget/middle.yaml", _contribution())
+    target = _write(provider / "extensions/owner.widget/leaf.yaml", _contribution())
+    packs = {
+        "owner": (owner, {"dependencies": {}}),
+        "middle": (middle, {"dependencies": {"packs": ["owner"]}}),
+        "provider": (provider, {"dependencies": {"packs": ["middle"]}}),
+    }
+    problems = reg.parse_staged_candidate(packs, sdk_root=tmp_path / "no-sdk")
+    assert len(problems) == 1
+    assert problems[0].path == target
+    assert problems[0].id == "provider.leaf"
+    assert "owner.widget" in problems[0].error
+    assert "dependencies.packs" in problems[0].fix and "owner" in problems[0].fix
+    packs["provider"][1]["dependencies"]["packs"].append("owner")
+    assert reg.parse_staged_candidate(packs, sdk_root=tmp_path / "no-sdk") == ()
+
+
+def test_staged_candidate_uses_only_own_sdk_and_admitted_core_exceptions(tmp_path):
+    provider = _pack(tmp_path / "candidate", "provider")
+    core = _pack(tmp_path / "bundled", "generation")
+    sdk_root = tmp_path / "sdk/extensions"
+    _write(provider / "extensions/points/own.yaml", POINT_DATA)
+    _write(core / "extensions/points/engine.yaml", POINT_DATA)
+    _write(sdk_root / "points/operation.yaml", POINT_DATA)
+    for point, key in (("provider.own", "own"), ("timeline.operation", "sdk"),
+                       ("generation.engine", "core")):
+        _write(provider / "extensions" / point / f"{key}.yaml", _contribution())
+    packs = {"provider": (provider, {"dependencies": {}})}
+    assert reg.parse_staged_candidate(
+        packs, core_points={"generation": core}, sdk_root=sdk_root) == ()
+
+    # A pack's spelling or an origin label is not a bundled-core exemption.
+    packs["generation"] = (core, {"dependencies": {}, "origin": "core"})
+    problems = reg.parse_staged_candidate(packs, sdk_root=sdk_root)
+    assert len(problems) == 1
+    assert problems[0].id == "provider.core"
+    assert "generation" in problems[0].fix and "dependencies.packs" in problems[0].fix
+
+
+def test_staged_admission_requires_dependency_on_bundled_noncore_owner(tmp_path):
+    provider = _pack(tmp_path / "candidate", "provider")
+    owner = _pack(tmp_path / "bundled", "h3_av")
+    _write(owner / "extensions/points/provider.yaml", POINT_DATA)
+    target = _write(provider / "extensions/h3_av.provider/item.yaml", _contribution())
+    packs = {"provider": (provider, {"dependencies": {"packs": []}})}
+    problems = reg.parse_staged_candidate(packs, core_points={"h3_av": owner})
+    assert len(problems) == 1
+    assert problems[0].path == target
+    assert "h3_av" in problems[0].fix and "dependencies.packs" in problems[0].fix
+    packs["provider"][1]["dependencies"]["packs"].append("h3_av")
+    assert reg.parse_staged_candidate(packs, core_points={"h3_av": owner}) == ()
+
+
 def test_valid_point_and_contribution(roots, tmp_path):
     alpha = _pack(roots["installed"].path, "alpha")
     _write(alpha / "extensions" / "points" / "widget.yaml", POINT_DATA)
