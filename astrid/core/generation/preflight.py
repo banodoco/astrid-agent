@@ -739,8 +739,10 @@ def compute_selection(selection):
 def _compute_binding(plan, observer, device):
     """Reuse the existing read-only listener owner; never launch or adopt it."""
     import os
+    import sys
     import time
     from pathlib import Path
+    from types import ModuleType
 
     from .target_launch import LaunchVerificationError, _match_process
 
@@ -751,6 +753,19 @@ def _compute_binding(plan, observer, device):
     process = _match_process(plan, listeners[0])
     if plan.previous_process and plan.previous_process != (process.pid, process.birth_id):
         raise LaunchVerificationError("the selected process birth changed")
+    # The numerical child uses -I: neither user site-packages nor the script
+    # directory participates in its imports. Matching an ordinary executable
+    # and environment is not import equivalence, even with no PYTHON* overrides.
+    # Only an actual Python option, before main.py, establishes this mode.
+    python_options = []
+    for arg in process.argv[1:]:
+        if arg not in {"-s", "-E", "-I", "-u", "-B"}:
+            break
+        python_options.append(arg)
+    if "-I" not in python_options:
+        raise LaunchVerificationError(
+            "the selected ComfyUI does not use Python's isolated (-I) import mode; "
+            "its Torch may differ from the isolated compute probe")
     # The existing observer is Linux-only. Read the exact child's bounded
     # exec environment, not Agent Python's CUDA visibility/library settings.
     raw = observer._read(Path("/proc") / str(process.pid) / "environ", 1024 * 1024)
@@ -782,7 +797,22 @@ def _compute_binding(plan, observer, device):
     if (observer.process(process.pid, deadline=deadline) != process
             or observer.listeners(plan.endpoint, deadline=deadline) != (process,)):
         raise LaunchVerificationError("listener identity changed during compute selection")
-    return process, environment
+    # -I, cwd and exec-time environment cannot describe imports performed by
+    # ComfyUI or its prestartup scripts. There is no live-module observation
+    # transport for another process. Never substitute a fresh child's Torch.
+    if process.pid != os.getpid():
+        raise LaunchVerificationError(
+            "the selected listener is another process and its application/prestartup "
+            "Torch imports cannot be verified by a separate interpreter")
+    torch = sys.modules.get("torch")
+    engine_modules = tuple(sys.modules.get(name) for name in (
+        "comfy.model_management", "comfy.utils"))
+    if (not isinstance(torch, ModuleType)
+            or any(not isinstance(module, ModuleType) or vars(module).get("torch") is not torch
+                   for module in engine_modules)):
+        raise LaunchVerificationError(
+            "the selected process's already-loaded ComfyUI Torch references are not established")
+    return process, environment, torch, engine_modules
 
 
 def observe_compute_rung(ladder, selection, *, device, backend, required_operations):
@@ -846,15 +876,20 @@ def observe_compute_rung(ladder, selection, *, device, backend, required_operati
         observer = ProcLaunchObserver()
         before = _compute_binding(plan, observer, device)
         _revalidate(plan, record)
+    except LaunchVerificationError as exc:
+        return unknown("interpreter_binding_unverified",
+                       f"Compute has not been checked: {exc}. Keep the endpoint and "
+                       "check this ComfyUI's Python import environment and device manually.")
     except (OSError, ValueError, RuntimeError, IndexError):
         return unknown("interpreter_binding_unverified",
                        "The responder's exact Python and CUDA device could not be verified. Keep the endpoint; check its selected environment.")
-    # E owns numeric/device evidence and diagnostics. Its process is scoped
-    # to the verified selected interpreter and native environment, never a
-    # fallback or the Agent's interpreter.
+    # A live-process attestation uses the actual retained ComfyUI Torch object
+    # in that same native process. Standalone child probes remain diagnostics;
+    # neither their import mode nor their successful result grants this rung.
     evidence = gpu_environment.probe_compute(
         plan.python, device=device, backend=backend,
         required_operations=request["required_operations"], environ=before[1],
+        cwd=plan.root, torch_module=before[2],
     )
     try:
         _revalidate(plan, record)
@@ -864,6 +899,11 @@ def observe_compute_rung(ladder, selection, *, device, backend, required_operati
     except (OSError, ValueError, RuntimeError, IndexError):
         return unknown("compute_binding_changed",
                        "The selected listener or environment changed during the compute check; recheck the same selection.")
+    if (evidence.get("execution_kind") != "selected_process"
+            or evidence.get("execution_pid") != before[0].pid):
+        return unknown("interpreter_binding_unverified",
+                       "The numerical result did not come from the selected running process. "
+                       "Keep the endpoint and check its ComfyUI environment manually.")
     if evidence["ok"] is True:
         return with_rung(result, "computes", "observed", observation=evidence)
     reason = evidence["cause"] or "probe_failed"
