@@ -1549,13 +1549,22 @@ def test_observed_census_does_not_change_linux_pidfd_admission(observed_descenda
     from astrid.core.execution import process_group as groups
     owner, _, census = _ordinary_census_fixture(observed_descendant)
     monkeypatch.setattr(custody.sys, "platform", "linux")
-    monkeypatch.setattr(groups, "process_birth_identity", lambda *_: "birth-103")
+    # The shared fixture starts as a Darwin observation. Model Linux's
+    # canonical identity and retained parent instead of consulting host PID 100.
+    scope = ";boot:12345678-1234-4234-8234-123456789abc;pidns:42"
+    root_birth = "proc-start-ticks:100" + scope
+    child_birth = "proc-start-ticks:103" + scope
+    owner._handles[100] = (root_birth, 76)
+    census[100].update(pid=100, birth_id=root_birth, uid=501)
+    census[103].update(pid=103, birth_id=child_birth, uid=501)
+    monkeypatch.setattr(groups.platform, "process_identity",
+                        lambda pid: dict(census[pid]))
     monkeypatch.setattr(custody.platform, "pidfd_open", lambda *_: 77, raising=False)
     inherited = []
     monkeypatch.setattr(custody.os, "set_inheritable", lambda *args: inherited.append(args))
-    assert owner.observe_census({103: "birth-103"}, census=census,
-                                fresh_census=lambda: pytest.fail("Linux gained candidate reconciliation")) == {103: "birth-103"}
-    assert owner._handles[103] == ("birth-103", 77) and inherited == [(77, False)]
+    assert owner.observe_census({103: child_birth}, census=census,
+                                fresh_census=lambda: pytest.fail("Linux gained candidate reconciliation")) == {103: child_birth}
+    assert owner._handles[103] == (child_birth, 77) and inherited == [(77, False)]
     assert not owner._unadmitted_absent
 
 
