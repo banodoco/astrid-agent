@@ -171,7 +171,7 @@ jobs:
                   self.by_id.update((item.nodeid, "not_run") for item in session.items)
 
               def pytest_runtest_logreport(self, report):
-                  if report.when == "call" and not report.skipped:
+                  if report.when == "call" and not (report.skipped or getattr(report, "originally_skipped", False)):
                       self.completed_calls.add(report.nodeid)
                   if report.failed:
                       self.by_id[report.nodeid] = "failed" if report.when == "call" else "error"
