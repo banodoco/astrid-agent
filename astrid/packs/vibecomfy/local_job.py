@@ -442,12 +442,16 @@ def run_named_entry(described: dict[str, Any], named: str, inputs: dict[str, Any
                 # execution can change that copy, never from the selection.
                 import hashlib
 
-                from astrid.packs.h3_av.shared import stages
+                from astrid.core.generation.engine_facts import comfyui_facts
+                from astrid.packs.h3_av.shared import engine_facts, stages
                 from astrid.packs.vibecomfy.production_engine import (
                     load_workflow_path,
                     loaded_workflow_execution_identity,
                 )
 
+                # The hook installs its private pack namespace. This host also
+                # loads the normal namespace, including in a fresh worker.
+                engine_facts.install(comfyui_facts())
                 retained_state = stages.load_build_state(job_dir / "h3", execution_context=execution_context)
                 retained_compilation = stages.load_compilation_manifest(
                     job_dir / "h3", expected_digest=retained_state["plan"]["compilation_digest"],

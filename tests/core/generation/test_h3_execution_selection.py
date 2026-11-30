@@ -94,6 +94,12 @@ def _observe_and_change(monkeypatch, tmp_path, change):
             _reseal_graph(bundle)
             seen["changed"].append(change)
             assert _retained_files(bundle) == retained
+        if change == "cold-worker" and kwargs.get("execution_context") is not None:
+            from astrid.packs.h3_av.shared import engine_facts
+
+            # Hooks install their private pack namespace. A fresh worker must
+            # not need the test suite's unrelated normal-namespace fixture.
+            monkeypatch.setattr(engine_facts, "_FACTS", None)
         return built
 
     def requirements(entry, inputs):
@@ -239,6 +245,7 @@ def test_owned_asset_change_during_preparation_refuses_before_execution(
 @pytest.mark.parametrize("change", [
     "unchanged", "relocated-bundle", "relocated-inputs", "reopened-context", "original-input-copy-changed",
     "equivalent-archive-input",
+    "cold-worker",
 ])
 def test_admitted_execution_selection_preserves_honest_native_bindings(
         admitted_build, tmp_path, monkeypatch, change):
