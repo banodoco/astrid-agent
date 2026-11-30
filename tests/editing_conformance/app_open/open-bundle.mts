@@ -6,7 +6,6 @@ import { parseTimelineBundle } from '@/tools/video-editor/data/typed/timelineBun
 import { InMemoryDataProvider } from '@/tools/video-editor/testing/InMemoryDataProvider.ts';
 import { loadTimelineJsonFromProvider } from '@/tools/video-editor/lib/timeline-data.ts';
 async function main() {
-  const seed = JSON.parse(readFileSync(process.argv[2], 'utf8'));
   const envelopes = JSON.parse(readFileSync(0, 'utf8') || '[]');
   for (const {name, config, registry, bundle: envelope} of envelopes) {
     if (envelope == null) {
@@ -22,6 +21,8 @@ async function main() {
       throw new Error(`saved envelope ${name}: ${error}`);
     }
   }
+  if (!process.argv[2]) return;
+  const seed = JSON.parse(readFileSync(process.argv[2], 'utf8'));
   const bundle = seed.bundle === null ? null : parseTimelineBundle(seed.bundle);
   if (seed.composition !== undefined) parseShotComposition(seed.composition);
   const provider = new InMemoryDataProvider({fixture: {...seed, bundle}});

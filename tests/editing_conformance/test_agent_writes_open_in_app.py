@@ -64,24 +64,84 @@ def fixture_stored(media, source, project="p"):
     return stored
 
 
-def open_bundle(path, draft=None):
-    # The provider selected by a test is only one view of a saved draft. Send
-    # every parent and child envelope to the bridge, including unplaced shots.
+def saved_envelopes(draft):
+    """Collect envelopes from the bytes written, including the stored restructure form."""
+    saved = json.loads(Path(draft).read_text(encoding='utf-8'))
+    documents = [('', saved)]
+    if 'structure_base' in saved:
+        from astrid.sdk.timeline_restructure import split
+        documents.extend([('structure_base/', saved['structure_base']),
+                          ('stored/', split(saved))])
     envelopes = []
-    if draft is not None:
-        saved = Checkout.load(draft).bundle
-        parent = saved['parent']
-        envelopes.append({'name': 'parent', 'config': parent['config'],
+    for prefix, document in documents:
+        parent = document['parent']
+        config = parent['config']
+        envelopes.append({'name': prefix + 'parent', 'config': config,
                           'registry': parent.get('registry', {'assets': {}}),
-                          'bundle': parent['config'].get('bundle')})
-        for shot_id, shot in saved['shots'].items():
+                          'bundle': config.get('bundle')})
+        for shot_id, shot in document['shots'].items():
             child = shot['internal_timeline']
-            envelopes.append({'name': f'shot:{shot_id}', 'config': child,
+            envelopes.append({'name': f'{prefix}shot:{shot_id}', 'config': child,
                               'registry': child.get('registry', {'assets': {}}),
                               'bundle': child.get('bundle')})
+    return envelopes
+
+
+def open_bundle(path=None, draft=None):
+    envelopes = saved_envelopes(draft) if draft is not None else []
     env = dict(os.environ, TSX_TSCONFIG_PATH=str(APP / 'tsconfig.json'))
-    return subprocess.run([os.environ['ASTRID_APP_NODE'], str(APP / 'node_modules/.bin/tsx'), str(BRIDGE), str(path)],
-                          cwd=APP, env=env, text=True, capture_output=True, input=json.dumps(envelopes))
+    command = [os.environ['ASTRID_APP_NODE'], str(APP / 'node_modules/.bin/tsx'), str(BRIDGE)]
+    if path is not None:
+        command.append(str(path))
+    return subprocess.run(command, cwd=APP, env=env, text=True, capture_output=True,
+                          input=json.dumps(envelopes))
+
+
+class DraftSaveAudit:
+    def __init__(self):
+        self.writes = 0
+        self.checks = 0
+
+    def check(self, draft):
+        self.checks += 1
+        result = open_bundle(draft=draft)
+        assert result.returncode == 0, result.stderr
+
+    def verify(self):
+        assert self.writes == self.checks, (
+            f'{self.writes} draft saves but {self.checks} envelope checks')
+
+
+@pytest.fixture(autouse=True)
+def check_every_saved_draft(monkeypatch):
+    audit = DraftSaveAudit()
+    save_locked = Checkout._save_locked
+
+    def checked_save(checkout, target, **kwargs):
+        result = save_locked(checkout, target, **kwargs)
+        audit.writes += 1
+        audit.check(result)
+        return result
+
+    monkeypatch.setattr(Checkout, '_save_locked', checked_save)
+    yield audit
+    audit.verify()
+
+
+def test_draft_save_audit_detects_missing_check(tmp_path, monkeypatch):
+    from tests.editing_conformance.app_open.fixture_recipe import build
+    audit = DraftSaveAudit()
+    save_locked = Checkout._save_locked
+
+    def missing_check(checkout, target, **kwargs):
+        result = save_locked(checkout, target, **kwargs)
+        audit.writes += 1
+        return result
+
+    monkeypatch.setattr(Checkout, '_save_locked', missing_check)
+    build(tmp_path).save(quiet=True)
+    with pytest.raises(AssertionError, match='1 draft saves but 0 envelope checks'):
+        audit.verify()
 
 
 def retained_child_state(bundle):
@@ -1971,3 +2031,53 @@ def test_saved_draft_rejects_malformed_unselected_envelope(case, envelope_name, 
         assert any(placement['shot_id'] == shot_id for placement in saved['placements'])
         envelope = saved['shots'][shot_id]['internal_timeline']['bundle']
     assert envelope == {'itemsBySchemaRef': {}}
+
+
+@pytest.mark.parametrize('case', ['raw-association', 'stored-extra', 'init-refresh',
+                                  'milliseconds', 'default-refresh'])
+def test_saved_draft_review_counterexamples(case, tmp_path, monkeypatch):
+    import copy
+    from astrid.sdk.timeline import checkout as checkout_module
+
+    serialize = checkout_module._serialize
+    corrupted = []
+
+    def corrupt_serialized(document):
+        text = serialize(document)
+        raw = json.loads(text)
+        parent = raw['parent']['config'].get('bundle') or {}
+        associations = parent.get('transcriptReferences', {}).get('associations', [])
+        if case == 'raw-association' and associations:
+            associations[0]['_timeline'] = {'start': 0}
+        elif case == 'init-refresh' and associations:
+            del parent['schema_version']
+        elif case == 'stored-extra' and 'structure_base' in raw:
+            stored = raw['structure_base']
+            extra = copy.deepcopy(stored['shots']['film'])
+            extra['internal_timeline']['bundle'] = {'itemsBySchemaRef': {}}
+            stored['shots']['unplaced-extra'] = extra
+            assert all(row['shot_id'] != 'unplaced-extra' for row in stored['placements'])
+        elif case in ('milliseconds', 'default-refresh'):
+            raw['shots']['A']['internal_timeline']['bundle'] = {'itemsBySchemaRef': {}}
+        else:
+            return text
+        corrupted.append(raw)
+        return json.dumps(raw)
+
+    monkeypatch.setattr(checkout_module, '_serialize', corrupt_serialized)
+    name = {'raw-association': 'parent', 'stored-extra': 'structure_base/shot:unplaced-extra',
+            'init-refresh': 'parent', 'milliseconds': 'shot:A', 'default-refresh': 'shot:A'}[case]
+    error = '_timeline' if case == 'raw-association' else 'schema_version'
+    with pytest.raises(AssertionError, match=rf'saved envelope {name}: TimelineBundleParseError:.*{error}'):
+        if case == 'raw-association':
+            test_cli_refresh_parsing_and_saved_loader('source', tmp_path, monkeypatch)
+        elif case == 'stored-extra':
+            test_native_restructure_saved_app_loader(tmp_path)
+        elif case == 'init-refresh':
+            test_native_three_media_saved_loader('timeline.init', tmp_path, monkeypatch)
+        elif case == 'milliseconds':
+            test_saved_edit_all_millisecond_fields_are_integers(tmp_path)
+        else:
+            test_refresh_default_without_choice_is_status_only(tmp_path, monkeypatch)
+    assert len(corrupted) == 1
+    assert any(json.loads(path.read_text()) == corrupted[0] for path in tmp_path.rglob('draft.json'))
