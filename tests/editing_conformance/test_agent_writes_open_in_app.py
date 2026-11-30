@@ -1046,6 +1046,72 @@ def assert_requested_parent_edit(operation, loaded):
         assert next(t for t in loaded['tracks'] if t['id'] == 'picture').get('label') == 'Qualified'
 
 
+def replacement_media(directory, *, video):
+    import hashlib
+
+    filename = directory / ('replacement.mkv' if video else 'replacement.png')
+    codec = ['-c:v', 'ffv1'] if video else ['-frames:v', '1']
+    subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi',
+                    '-i', 'color=c=green:s=16x16:r=30:d=1', *codec, '-threads', '1',
+                    '-fflags', '+bitexact', '-flags:v', '+bitexact',
+                    '-map_metadata', '-1', '-y', str(filename)], check=True, capture_output=True)
+    data = filename.read_bytes()
+    return 'sha256:' + hashlib.sha256(data).hexdigest(), len(data)
+
+
+def assert_media_selection(loaded, pin, clip_id=None):
+    alias = pin['asset']
+    if clip_id is not None:
+        assert [clip['asset'] for clip in loaded['config']['clips'] if clip['id'] == clip_id] == [alias]
+    asset = loaded['registry']['assets'].get(alias)
+    assert asset is not None, f'missing registry entry for {alias}'
+    assert asset.get('media_id') == pin['object_id'], f'{alias} media_id'
+    assert asset.get('variantId') == pin['variant_id'], f'{alias} variantId'
+
+
+def assert_text_binding(bindings, pin):
+    assert [binding for binding in bindings if binding.get('kind') == 'voiceover_script'
+            and binding.get('slot') is None] == [{
+                'kind': 'voiceover_script', 'slot': None, 'media_id': pin['object_id'],
+                'content_hash': pin['digest'], 'byte_size': pin['size'], 'mime_type': pin['media_type'],
+            }]
+
+
+def assert_pool_selection(loaded, pin):
+    assert loaded['config']['app']['astrid']['pool'] == [pin['asset']]
+    assert_media_selection(loaded, pin)
+
+
+def assert_word_anchor(loaded, choice):
+    clip = next(c for c in loaded['config']['clips'] if c['id'] == 'video')
+    anchors = clip['app']['astrid']['word_anchors']
+    assert anchors['on'] == choice
+
+
+def load_provider_seed(path, seed):
+    path.write_text(json.dumps(seed))
+    result = open_bundle(path)
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+def assert_corrupt_media_selection_rejected(tmp_path, seed, pin, clip_id):
+    import copy
+
+    corrupted = copy.deepcopy(seed)
+    del corrupted['registry']['assets'][pin['asset']]
+    loaded = load_provider_seed(tmp_path / 'missing-media.json', corrupted)
+    with pytest.raises(AssertionError, match='missing registry entry'):
+        assert_media_selection(loaded, pin, clip_id)
+
+    for field, value in (('media_id', 'sha256:' + 'f' * 64), ('variantId', 'wrong-variant')):
+        corrupted = copy.deepcopy(seed)
+        corrupted['registry']['assets'][pin['asset']][field] = value
+        loaded = load_provider_seed(tmp_path / f'wrong-{field}.json', corrupted)
+        with pytest.raises(AssertionError, match=field):
+            assert_media_selection(loaded, pin, clip_id)
+
+
 @pytest.mark.parametrize('operation', ['doc.patch', 'media.admit', 'producer.guard', 'timeline.init', 'timeline.assembled-target', 'timeline.duplicate', 'shot.set', 'text-binding.set', 'timeline.inverse', 'timeline.restore', 'occurrence.create', 'occurrence.delete', 'occurrence.duplicate',
                                        'occurrence.fork', 'occurrence.place-shared', 'clip.anchor', 'occurrence.add-media', 'occurrence.swap-media', 'shot.pool', 'placement.create', 'placement.unplace', 'placement.move', 'clip.move', 'clip.trim', 'clip.split', 'clip.set', 'clip.set-params',
                                        'clip.add', 'clip.set-element', 'clip.add-media', 'clip.swap-media', 'clip.duplicate-media', 'clip.delete', 'track.create', 'track.set'])
@@ -1234,10 +1300,12 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         if operation == 'occurrence.swap-media':
             from astrid.sdk.timeline.native_occurrence_media_commands import capture_occurrence_swap_media
             original = execute(original, [command], verified_media=verified).bundle
+            replacement_id, replacement_size = replacement_media(tmp_path, video=False)
+            assert replacement_id != pin['object_id']
             replacement = {**pin, 'asset': 'replacement-image', 'variant_id': 'fixture-variant-2',
-                           'catalog_digest': 'sha256:' + 'c' * 64}
+                           'object_id': replacement_id, 'catalog_digest': 'sha256:' + 'c' * 64}
             verified = [*verified, {'selection': replacement, 'media_type': 'image/png',
-                                    'size': (tmp_path / 'image.png').stat().st_size}]
+                                    'size': replacement_size}]
             command = capture_occurrence_swap_media(original, 'occurrence:occ-A/clip:placed-image',
                                                     pin, replacement, verified_media=verified)
         if operation == 'placement.unplace':
@@ -1293,11 +1361,14 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         video_id = original['parent']['registry']['assets']['video']['media_id']
         old_pin = {'asset': 'video', 'generation_id': 'fixture-old', 'variant_id': 'fixture-old',
                    'object_id': video_id, 'catalog_digest': 'sha256:' + 'a' * 64}
+        replacement_id, replacement_size = replacement_media(tmp_path, video=True)
+        assert replacement_id != video_id
         new_pin = {'asset': 'replacement-video', 'generation_id': 'fixture-new', 'variant_id': 'fixture-new',
-                   'object_id': video_id, 'catalog_digest': 'sha256:' + 'b' * 64}
-        verified = [{'selection': pin, 'media_type': 'video/x-matroska',
-                     'size': (tmp_path / 'video.mkv').stat().st_size, 'duration_seconds': 1}
-                    for pin in (old_pin, new_pin)]
+                   'object_id': replacement_id, 'catalog_digest': 'sha256:' + 'b' * 64}
+        verified = [{'selection': selection, 'media_type': 'video/x-matroska',
+                     'size': size, 'duration_seconds': 1}
+                    for selection, size in ((old_pin, (tmp_path / 'video.mkv').stat().st_size),
+                                            (new_pin, replacement_size))]
         if operation == 'clip.swap-media':
             command = capture_parent_swap_media(original, ref, old_pin, new_pin, verified_media=verified)
         else:
@@ -1380,7 +1451,13 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     elif operation == 'text-binding.set':
         from astrid.sdk.timeline._command_state import State
         owner_shot = State(saved).occurrence('occurrence:occ-A')['shot_id']
-        assert saved['shots'][owner_shot]['payload']['text_bindings']
+        bindings = saved['shots'][owner_shot]['payload']['text_bindings']
+        assert_text_binding(bindings, text_pin)
+        corrupted = copy.deepcopy(bindings)
+        binding = next(binding for binding in corrupted if binding.get('kind') == 'voiceover_script')
+        binding['media_id'] = 'sha256:' + 'f' * 64
+        with pytest.raises(AssertionError):
+            assert_text_binding(corrupted, text_pin)
     parent = saved['parent']
     if operation == 'occurrence.create':
         new_child = saved['shots']['fixture-born-shot']['internal_timeline']
@@ -1423,27 +1500,28 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         from astrid.sdk.timeline._command_state import State
         shot_id = State(saved).occurrence('occurrence:occ-A')['shot_id']
         child = saved['shots'][shot_id]['internal_timeline']
-        child_path = tmp_path / 'child-provider.json'
-        child_path.write_text(json.dumps({'config': child, 'registry': child['registry'], 'bundle': child['bundle']}))
-        child_result = open_bundle(child_path)
-        assert child_result.returncode == 0, child_result.stderr
-        ids = [clip['id'] for clip in json.loads(child_result.stdout)['config']['clips']]
-        if operation in ('placement.create', 'placement.unplace'):
-            assert ('placed-image' in ids) == (operation == 'placement.create')
-        elif operation == 'occurrence.add-media':
-            assert 'placed-image' in ids
-        elif operation == 'occurrence.swap-media':
-            assert 'placed-image' in ids
-        if operation == 'occurrence.swap-media':
-            assert next(c for c in json.loads(child_result.stdout)['config']['clips'] if c['id'] == 'placed-image')['asset'] == 'replacement-image'
-        if operation == 'shot.pool':
-            assert json.loads(child_result.stdout)['config']['app']['astrid']['pool']
-    path = tmp_path / 'provider.json'
-    path.write_text(json.dumps({'config': parent['config'], 'registry': parent['registry'],
-                                'bundle': parent['config']['bundle']}))
-    result = open_bundle(path)
-    assert result.returncode == 0, result.stderr
-    loaded = json.loads(result.stdout)
+        child_seed = {'config': child, 'registry': child['registry'], 'bundle': child['bundle']}
+        loaded_child = load_provider_seed(tmp_path / 'child-provider.json', child_seed)
+        if operation == 'placement.unplace':
+            assert all(clip['id'] != 'placed-image' for clip in loaded_child['config']['clips'])
+            assert_media_selection(loaded_child, pin)
+        elif operation == 'shot.pool':
+            assert_pool_selection(loaded_child, pin)
+            corrupted = copy.deepcopy(child_seed)
+            other_alias = next(alias for alias in child_seed['registry']['assets'] if alias != pin['asset'])
+            corrupted['config']['app']['astrid']['pool'] = [other_alias]
+            wrong_pool = load_provider_seed(tmp_path / 'wrong-pool.json', corrupted)
+            with pytest.raises(AssertionError):
+                assert_pool_selection(wrong_pool, pin)
+        else:
+            selected = replacement if operation == 'occurrence.swap-media' else pin
+            assert_media_selection(loaded_child, selected, 'placed-image')
+            if operation == 'occurrence.swap-media':
+                assert_media_selection(loaded_child, pin)
+            assert_corrupt_media_selection_rejected(tmp_path, child_seed, selected, 'placed-image')
+    seed = {'config': parent['config'], 'registry': parent['registry'],
+            'bundle': parent['config']['bundle']}
+    loaded = load_provider_seed(tmp_path / 'provider.json', seed)
     assert {'image', 'video', 'audio'}.issubset({clip['id'] for clip in loaded['config']['clips']})
     assert loaded['transcriptReferences']['associations']
     assert_requested_parent_edit(operation, loaded)
@@ -1453,21 +1531,32 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     if operation == 'doc.patch':
         assert loaded['config']['qualifier'] == {'value': 1}
     if operation == 'clip.anchor':
-        clip = next(c for c in loaded['config']['clips'] if c['id'] == 'video')
-        assert clip['app']['astrid']['word_anchors']['on']['word_ids']
+        assert_word_anchor(loaded, choice)
+        corrupted = copy.deepcopy(seed)
+        clip = next(c for c in corrupted['config']['clips'] if c['id'] == 'video')
+        clip['app']['astrid']['word_anchors']['on']['word_ids'] = ['wrong-word']
+        wrong_anchor = load_provider_seed(tmp_path / 'wrong-anchor.json', corrupted)
+        with pytest.raises(AssertionError):
+            assert_word_anchor(wrong_anchor, choice)
     if operation == 'timeline.inverse':
         assert next(c for c in loaded['config']['clips'] if c['id'] == 'video')['at'] == 1
     if operation == 'timeline.restore':
         assert next(c for c in loaded['config']['clips'] if c['id'] == 'video')['at'] == 1
     if operation == 'clip.set-element':
         assert next(c for c in loaded['config']['clips'] if c['id'] == 'video')['elementRef'] == ADMITTED
-    if operation == 'clip.swap-media':
-        assert next(c for c in loaded['config']['clips'] if c['id'] == 'video')['asset'] == 'replacement-video'
-    if operation == 'clip.duplicate-media':
-        assert any(c['id'] == 'video-copy' and c['asset'] == 'replacement-video' for c in loaded['config']['clips'])
+    if operation in ('clip.swap-media', 'clip.duplicate-media'):
+        edited_clip_id = 'video' if operation == 'clip.swap-media' else 'video-copy'
+        assert_media_selection(loaded, new_pin, edited_clip_id)
+        assert loaded['registry']['assets']['video']['media_id'] == old_pin['object_id']
+        if operation == 'clip.duplicate-media':
+            video = next(c for c in loaded['config']['clips'] if c['id'] == 'video')
+            assert video['asset'] == 'video'
+        assert_corrupt_media_selection_rejected(tmp_path, seed, new_pin, edited_clip_id)
     if operation == 'clip.add-media':
+        assert_media_selection(loaded, pin, 'extra-video')
         added = next(c for c in loaded['config']['clips'] if c['id'] == 'extra-video')
-        assert (added['asset'], added['track'], added['at']) == ('extra-video', 'picture', 3)
+        assert (added['track'], added['at']) == ('picture', 3)
+        assert_corrupt_media_selection_rejected(tmp_path, seed, pin, 'extra-video')
     fields = ('id', 'track', 'asset', 'at', 'from', 'to', 'hold', 'volume', 'opacity', 'params')
     assert [{k: c[k] for k in fields if k in c} for c in loaded['config']['clips']] == [
         {k: c[k] for k in fields if k in c} for c in authored['clips']]
