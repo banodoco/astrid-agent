@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from scripts.journey_update_inputs import admit_candidate, admit_served
+from scripts.journey_update_start import admit_candidate, admit_served
 
 
 def test_served_inputs_bind_build_release_and_manifest_pins():
@@ -37,7 +37,7 @@ def test_candidate_binds_exact_bytes_pins_and_newer_release():
 def test_export_is_bound_to_input_and_observed_build(tmp_path, monkeypatch):
     from types import SimpleNamespace
     import subprocess
-    from scripts.journey_update_inputs import export_served
+    from scripts.journey_update_start import export_served
 
     app = tmp_path / 'app'
     app.mkdir()

@@ -20,13 +20,13 @@ def populate(t):
     t.add(image, at=0, hold=1, track="V1", id="image")
     t.add(video, at=1, track="V1", id="video")
     t.add(audio, at=0, track="A1", id="audio")
-r = Timeline.open(project, timeline).commit(populate, label="R16 three media", idempotency_key="r16-three-media")
+r = Timeline.open(project, timeline).commit(populate, label="candidate three media", idempotency_key="update-three-media")
 # Seed the exact data-lane envelope from the row-4 recipe on the saved
 # authoring checkout, then publish through the installed SDK's guarded path.
 from astrid.sdk.timeline_checkout import Checkout
 tl = Checkout.open(project, timeline)
 tl.bundle['parent']['config']['bundle'] = {'schema_version': 1, 'itemsBySchemaRef': {}}
-receipt = tl.publish("R16 row 4 bundle", idempotency_key="r16-row4-bundle")
+receipt = tl.publish("projection bundle", idempotency_key="update-projection-bundle")
 print(json.dumps({"committed": True, "receipt": receipt}, default=str))
 '''
 
@@ -37,10 +37,10 @@ def save_fixture(version: dict, data: Path, evidence: Path, media: Path) -> dict
     if not all(path.is_file() and not path.is_symlink() for path in paths):
         raise ValueError('all three recipe media files must be present as regular files')
     evidence.mkdir(parents=True, exist_ok=True)
-    project, timeline = 'r16-rollback-project', 'r16-rollback-timeline'
+    project, timeline = 'update-rollback-project', 'update-rollback-timeline'
     journey.installed_cli(version, ['projects', 'create', project, '--name', project, '--json'], evidence, 'project.json')
     created = journey.installed_cli(version, ['timelines', 'create', '--project', project, '--slug', timeline,
-                                               '--name', 'R16 rollback', '--json'], evidence, 'timeline.json')
+                                               '--name', 'candidate rollback', '--json'], evidence, 'timeline.json')
     timeline_id = find_key(json.loads(created), ('timeline_id', 'id'))
     if not timeline_id:
         raise ValueError('installed Runtime returned no timeline identity')
@@ -68,7 +68,7 @@ import json, sys
 from astrid.sdk.timeline.api import Timeline
 project, timeline, clip, start, key = sys.argv[1:]
 r = Timeline.open(project, timeline).commit(lambda t: t.clip(clip).on(float(start)),
-                                             label="R16 move video", idempotency_key=key)
+                                             label="candidate move video", idempotency_key=key)
 print(json.dumps({"committed": True, "receipt": r}, default=str))
 '''
 

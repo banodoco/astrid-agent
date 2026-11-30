@@ -1,4 +1,4 @@
-"""Exercise the checked-in R15 workflow commands up to the network boundary."""
+"""Exercise the checked-in SERVED workflow commands up to the network boundary."""
 import hashlib
 import json
 import os
@@ -20,7 +20,7 @@ def step(name):
 
 def test_workflow_job_ids_are_admitted_by_script_tables():
     # These are the matrix sources selected in the config program for the two
-    # script entry points; also cover the dedicated R15 driver's shared lookup.
+    # script entry points; also cover the dedicated SERVED driver's shared lookup.
     assert "--job-id '${{ matrix.job_id }}'" in WORKFLOW
     assert '--job-id "$JOB_ID" --os "$JOB_OS"' in WORKFLOW
     direct = (*matrix.RELEASE1_MATRIX, *matrix.RELEASE11_UPDATE_MATRIX,
@@ -35,7 +35,7 @@ def test_workflow_job_ids_are_admitted_by_script_tables():
     assert matrix.validate_job('direct-windows', 'direct')['os'] == 'windows'
 
 
-def test_r15_workflow_script_steps_reach_network_boundary(tmp_path):
+def test_old_workflow_script_steps_reach_network_boundary(tmp_path):
     # Run the workflow's actual shell bodies with the same relative workspace,
     # module invocation, arguments and ordering. Only host probes and the first
     # network intercept are faked; the lookup and candidate checks stay real.

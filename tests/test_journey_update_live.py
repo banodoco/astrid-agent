@@ -3,20 +3,20 @@ import json
 import pytest
 
 from scripts import journey_update_live as live
-from scripts.journey_update_start import R15
+from tests.journey_update_fixtures import SERVED
 
 
 @pytest.mark.parametrize('mutate', [False, True])
 def test_live_install_uses_served_bytes_and_checks_installed_identity(tmp_path, monkeypatch, mutate):
-    raw = json.dumps({'release': 31, 'agent': {'sha': R15['agent']},
-                      'runtime': {'sha': R15['runtime']}, 'tools': {'uv': {'version': '1'}}}).encode()
+    raw = json.dumps({'release': 31, 'agent': {'sha': SERVED['agent']},
+                      'runtime': {'sha': SERVED['runtime']}, 'tools': {'uv': {'version': '1'}}}).encode()
     fetched = []
     def get(url):
         fetched.append(url)
-        return json.dumps({'app': R15['app']}).encode() if url.endswith('build.json') else raw
+        return json.dumps({'app': SERVED['app']}).encode() if url.endswith('build.json') else raw
     monkeypatch.setattr(live, '_get', get)
     def export(app, source, *, release, app_sha, observed_app):
-        assert release == 31 and app_sha == observed_app == R15['app']
+        assert release == 31 and app_sha == observed_app == SERVED['app']
         source.mkdir()
         manifest = source / 'install-manifest.json'
         manifest.write_bytes(raw)
@@ -37,31 +37,31 @@ def test_live_install_uses_served_bytes_and_checks_installed_identity(tmp_path, 
     monkeypatch.setattr(live.journey, 'healthy', lambda data: {'runtime_instance_id': 'live', 'identity': {'release': 31}})
     evidence = tmp_path / 'evidence'
     args = dict(app=tmp_path / 'app', root=tmp_path / 'root', data=tmp_path / 'data',
-                evidence=evidence, origin='https://astrid.haus', served_release=31, served_app_sha=R15['app'])
+                evidence=evidence, origin='https://astrid.haus', served_release=31, served_app_sha=SERVED['app'])
     if mutate:
         with pytest.raises(ValueError, match='serialized served'):
-            live.install_release15(**args)
+            live.install_served(**args)
         return
-    result = live.install_release15(**args)
+    result = live.install_served(**args)
     assert fetched == ['https://astrid.haus/build.json', 'https://astrid.haus/install-manifest.json']
     assert calls[0][2:4] == ('bash', 'install')
-    assert result['installed']['app'] == R15['app']
+    assert result['installed']['app'] == SERVED['app']
     assert (evidence / 'served-manifest.json').read_bytes() == raw
     assert (evidence / 'installed-manifest.json').read_bytes() == installed_raw
 
 
 def test_foreign_origin_is_rejected_before_network(tmp_path):
     with pytest.raises(ValueError, match='origin'):
-        live.install_release15(app=tmp_path, root=tmp_path, data=tmp_path,
-                               evidence=tmp_path, origin='https://example.com', served_release=31, served_app_sha=R15['app'])
+        live.install_served(app=tmp_path, root=tmp_path, data=tmp_path,
+                               evidence=tmp_path, origin='https://example.com', served_release=31, served_app_sha=SERVED['app'])
 
 
 def test_wrong_served_build_stops_before_install(tmp_path, monkeypatch):
     monkeypatch.setattr(live, '_get', lambda url: b'{"app":"wrong"}' if url.endswith('build.json') else b'{}')
     monkeypatch.setattr(live.journey, 'bootstrap', lambda *args: pytest.fail('must not install'))
     with pytest.raises(ValueError, match='identity'):
-        live.install_release15(app=tmp_path, root=tmp_path, data=tmp_path,
-                               evidence=tmp_path / 'evidence', origin='https://astrid.haus', served_release=31, served_app_sha=R15['app'])
+        live.install_served(app=tmp_path, root=tmp_path, data=tmp_path,
+                               evidence=tmp_path / 'evidence', origin='https://astrid.haus', served_release=31, served_app_sha=SERVED['app'])
     assert (tmp_path / 'evidence' / 'served-build.json').exists()
 
 
@@ -71,6 +71,6 @@ def test_fixture_receipt_uses_saved_runtime_revision(tmp_path, monkeypatch):
     observed = {'project': 'project', 'timeline': 'timeline', 'ids': {'timeline': 'id'},
                 'read': {'head_revision_id': 'r1', 'head_content_digest': 'd1'}}
     monkeypatch.setattr(live, 'save_fixture', lambda *args: observed)
-    result = live.fixture_release15(root=tmp_path, data=tmp_path, evidence=tmp_path, media=tmp_path)
+    result = live.fixture_served(root=tmp_path, data=tmp_path, evidence=tmp_path, media=tmp_path)
     assert result['revision'] == 'r1' and result['digest'] == 'd1'
     assert result['media'] == ['image', 'video', 'audio'] and result['read'] == observed['read']

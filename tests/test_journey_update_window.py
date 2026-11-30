@@ -12,7 +12,7 @@ def test_candidate_save_is_only_accepted_while_same_transaction_is_switched(tmp_
                'update_job': {'operation_id': operation}}
     path = root / 'update-transaction.json'
     path.write_text(json.dumps(journal))
-    candidate = {'release': 16, 'agent': 'agent', 'runtime': 'runtime'}
+    candidate = {'release': 22, 'agent': 'agent', 'runtime': 'runtime'}
     observed = {'version_id': 'new', 'tuple': candidate, 'health': {'status': 'ok'}}
     calls = []
     def save():
@@ -45,7 +45,7 @@ def test_candidate_readiness_is_retried_and_success_is_timed(tmp_path):
     (root / 'install.json').write_text(json.dumps({'update_job': {'operation_id': op}}))
     (root / 'update-transaction.json').write_text(json.dumps({'step': 'switched', 'operation_id': 'b' * 32,
         'candidate': {'root': '/versions/new'}, 'update_job': {'operation_id': op}}))
-    candidate = {'release': 16, 'agent': 'a', 'runtime': 'r'}
+    candidate = {'release': 22, 'agent': 'a', 'runtime': 'r'}
     observations = iter([{'version_id': 'new', 'tuple': candidate, 'health': {'status': 'starting'}},
                          {'version_id': 'new', 'tuple': candidate, 'health': {'status': 'ok'}}])
     ticks = iter([100, 200])

@@ -1,4 +1,4 @@
-"""Fail-closed checks for the R16 R15 hosted rollback evidence.
+"""Fail-closed checks for the candidate served release hosted rollback evidence.
 
 These checks do not collect evidence or establish a completed journey. Inputs
 must be independent observations produced by the installed journey.
@@ -86,7 +86,7 @@ def failed_hosted_attempt_errors(record: dict, journal: dict, candidate: dict, s
 
 
 def rollback_errors(*, request: dict, job: dict, journal: dict, before: dict, after: dict, served: dict) -> list[str]:
-    """Bind an accepted hosted request to its own rolled-back transaction and R15 identity."""
+    """Bind an accepted hosted request to its own rolled-back transaction and served release identity."""
     if any(not isinstance(value, dict) for value in (request, job, journal, before, after, served)):
         return ['hosted request, job, journal and both installation observations are required']
     errors = []
@@ -115,7 +115,7 @@ def rollback_errors(*, request: dict, job: dict, journal: dict, before: dict, af
             or not isinstance(prior_tuple, dict) or not isinstance(restored_tuple, dict)
             or any(prior_tuple.get(k) != v or restored_tuple.get(k) != v
                    for k, v in {k: served.get(k) for k in ('release', 'agent', 'runtime')}.items())):
-        errors.append('restored release, Agent and Runtime are not the admitted R15 tuple')
+        errors.append('restored release, Agent and Runtime are not the admitted served release tuple')
     old = journal.get('old')
     candidate = journal.get('candidate')
     if not isinstance(old, dict) or job.get('old_version') != old:
@@ -136,7 +136,7 @@ def rollback_errors(*, request: dict, job: dict, journal: dict, before: dict, af
         health = observation.get('health')
         identity = health.get('identity') if isinstance(health, dict) else None
         if not isinstance(health, dict) or health.get('status') != 'ok' or not isinstance(identity, dict) or identity.get('release') != served.get('release'):
-            errors.append(f'{phase} R15 Runtime health is missing or unhealthy')
+            errors.append(f'{phase} served release Runtime health is missing or unhealthy')
     return errors
 
 
@@ -236,13 +236,13 @@ def receipt_errors(receipt: dict) -> list[str]:
     from pathlib import Path
     if __package__:
         from .journey_update_start import installed_manifest_bytes
-        from .journey_update_inputs import admit_served
+        from .journey_update_start import admit_served
         from .journey_update_projection import load_snapshot, compare
     else:
         from journey_update_start import installed_manifest_bytes
-        from journey_update_inputs import admit_served
+        from journey_update_start import admit_served
         from journey_update_projection import load_snapshot, compare
-    if not isinstance(receipt, dict) or receipt.get('format') != 'astrid-r16-journey/v1':
+    if not isinstance(receipt, dict) or receipt.get('format') != 'astrid-update-journey/v1':
         return ['missing or unsupported journey receipt']
     stages = receipt.get('stages')
     if not isinstance(stages, list) or [s.get('stage') if isinstance(s, dict) else None for s in stages] != list(STAGES):
@@ -259,7 +259,7 @@ def receipt_errors(receipt: dict) -> list[str]:
         if candidate.get('served_release') != admitted['release']:
             raise ValueError('candidate served release differs from admission')
         if admission['installed'] != admitted:
-            raise ValueError('installed R15 identity differs from served admission')
+            raise ValueError('installed served release identity differs from served admission')
         fixture = s['fixture']
         if (not fixture['project'] or not fixture['timeline'] or set(fixture['media']) != {'image', 'video', 'audio'}
                 or not fixture['revision'] or not fixture['digest']):
@@ -278,7 +278,7 @@ def receipt_errors(receipt: dict) -> list[str]:
                 raise ValueError(f'{name} save or Runtime identity mismatch')
         baseline = s['baseline']
         if baseline['project_revision'] != fixture['revision']:
-            raise ValueError('R15 baseline does not identify the initial fixture revision')
+            raise ValueError('served release baseline does not identify the initial fixture revision')
         failed = s['failure']
         journal = failed['journal']
         if initial['record'] != failed['record'] or initial['installed'] != failed['staged']:
@@ -302,10 +302,10 @@ def receipt_errors(receipt: dict) -> list[str]:
         errors.extend('rollback: ' + e for e in rollback_errors(request=failed['record']['request'], job=rollback['job'],
                       journal=journal, before=baseline['installed'], after=rollback['installed'], served=admitted))
         import hashlib
-        r15_installed_hash = hashlib.sha256(installed_manifest_bytes(admission['manifest'].encode('utf-8'))).hexdigest()
+        old_installed_hash = hashlib.sha256(installed_manifest_bytes(admission['manifest'].encode('utf-8'))).hexdigest()
         for observation in (baseline['installed'], rollback['installed']):
-            if observation['manifest_sha256'] != r15_installed_hash or observation['served_app_sha'] != admitted['app']:
-                raise ValueError('restored App or manifest differs from admitted R15')
+            if observation['manifest_sha256'] != old_installed_hash or observation['served_app_sha'] != admitted['app']:
+                raise ValueError('restored App or manifest differs from admitted served release')
         if rollback['opened_project'] != fixture['project'] or rollback['opened_revision'] != s['candidate_save']['revision']:
             raise ValueError('old Runtime did not open candidate-saved project')
         reupdate = s['reupdate']

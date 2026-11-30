@@ -5,21 +5,21 @@ import json
 import pytest
 
 from scripts.journey_update_receipts import STAGES, receipt_errors
-from scripts.journey_update_start import R15
+from tests.journey_update_fixtures import SERVED
 from tests.test_journey_update_receipts import evidence, failed_attempt_evidence, projection_evidence, reupdate_evidence
 
 
 def complete_receipt():
-    manifest = json.dumps({'release': 15, 'agent': {'sha': R15['agent']}, 'runtime': {'sha': R15['runtime']}})
-    admitted = {**R15, 'release': 15, 'manifest_sha256': hashlib.sha256(manifest.encode()).hexdigest()}
+    manifest = json.dumps({'release': 21, 'agent': {'sha': SERVED['agent']}, 'runtime': {'sha': SERVED['runtime']}})
+    admitted = {**SERVED, 'release': 21, 'manifest_sha256': hashlib.sha256(manifest.encode()).hexdigest()}
     failed = failed_attempt_evidence()
     candidate = failed['candidate']
     rollback = evidence()
-    rollback['journal']['candidate']['identity'] = {'release': 16}
+    rollback['journal']['candidate']['identity'] = {'release': 22}
     for item in (rollback['before'], rollback['after']):
         from scripts.journey_update_start import installed_manifest_bytes
         item['manifest_sha256'] = hashlib.sha256(installed_manifest_bytes(manifest.encode())).hexdigest()
-        item['served_app_sha'] = R15['app']
+        item['served_app_sha'] = SERVED['app']
     final = reupdate_evidence()
     projections = projection_evidence()
     projections['candidate'].update(candidate)
@@ -27,19 +27,19 @@ def complete_receipt():
     projections['reupdate']['agent_sha'], projections['reupdate']['app_sha'] = candidate['agent'], candidate['app']
     seed = {'config': {'x': 1}, 'registry': {'x': 1}, 'bundle': {'x': 1}}
     digest = hashlib.sha256(b'{"x":1}').hexdigest()
-    rollback['job'].update(format='astrid-update-job/v1', old_identity={'release': 15}, target_release=16)
+    rollback['job'].update(format='astrid-update-job/v1', old_identity={'release': 21}, target_release=22)
     journal = rollback['journal']
     journal['log_path'] = rollback['job']['log_path'] = '/program/logs/update.log'
     proof = {'phases': [{**journal, 'step': step} for step in ('switched', 'rollback_selected', 'rolled_back')],
              'witness': 'reject epoch=1 boot=1 pid=42 operation=' + 'a' * 32 + ' step=switched current=new port=17340 errno=ECONNREFUSED\n',
-             'installer_log': 'Traceback (most recent call last)\nverify\nVerificationError: expected endpoint: http://127.0.0.1:17340; discovery runtime_instance_id: candidate-instance\nAstrid did NOT update: the new version didn\'t start.\nAstrid went back to Release 15.',
+             'installer_log': f'Traceback (most recent call last)\nverify\nVerificationError: expected endpoint: http://127.0.0.1:17340; discovery runtime_instance_id: candidate-instance\nAstrid did NOT update: the new version didn\'t start.\nAstrid went back to Release {21}.',
              'port': 17340}
     def projection(name, revision):
         snap = copy.deepcopy(projections[name])
         snap.update(source_bundle_sha256=digest, excluded_fields=[])
         return {'revision': revision, 'seed': seed, 'snapshot': snap}
     records = {
-        'admission': {'manifest': manifest, 'served_app_sha': R15['app'], 'installed': admitted},
+        'admission': {'manifest': manifest, 'served_app_sha': SERVED['app'], 'installed': admitted},
         'fixture': {'project': 'p', 'timeline': 't', 'media': ['image', 'video', 'audio'], 'revision': 'r1', 'digest': 'd1'},
         'before_projection': projection('before', 'r1'),
         'update': {'record': failed['record'], 'installed': {**failed['staged'], 'served_app_sha': candidate['app']}, 'served_app_sha': candidate['app']},
@@ -49,11 +49,11 @@ def complete_receipt():
         'failure': {'record': failed['record'], 'staged': {**failed['staged'], 'served_app_sha': candidate['app']}, 'journal': rollback['journal'], 'fault': {'operation_id': 'a' * 32, 'mechanism': 'injected', 'armed': True, 'health_failed': True, 'cleaned': True, 'evidence': 'health log', 'proof': proof}},
         'rollback': {'job': rollback['job'], 'installed': rollback['after'], 'opened_project': 'p', 'opened_revision': 'r2'},
         'rollback_projection': projection('rollback', 'r2'),
-        'old_edit': {'project': 'p', 'timeline': 't', 'previous_revision': 'r2', 'revision': 'r3', 'digest': 'd3', 'clip': 'video', 'position': 3, 'runtime': R15['runtime']},
+        'old_edit': {'project': 'p', 'timeline': 't', 'previous_revision': 'r2', 'revision': 'r3', 'digest': 'd3', 'clip': 'video', 'position': 3, 'runtime': SERVED['runtime']},
         'reupdate': {'record': final['record'], 'installed': final['final'], 'served_app_sha': candidate['app']},
         'final_projection': projection('reupdate', 'r3'),
     }
-    return {'format': 'astrid-r16-journey/v1', 'candidate': candidate, 'served': {'release': 15, 'app': R15['app']},
+    return {'format': 'astrid-update-journey/v1', 'candidate': candidate, 'served': {'release': 21, 'app': SERVED['app']},
             'stages': [{'stage': k, **records[k]} for k in STAGES],
             'expected': {'before-update': projections['before']['projection'], 'after-rollback': projections['rollback']['projection'], 'after-re-update': projections['reupdate']['projection']}}
 
@@ -144,7 +144,7 @@ def test_receipt_binds_selected_release_for_another_upgrade():
     job = stages['rollback']['job']
     job['old_identity']['release'], job['target_release'] = 31, 32
     proof = stages['failure']['fault']['proof']
-    proof['installer_log'] = proof['installer_log'].replace('Release 15.', 'Release 31.')
+    proof['installer_log'] = proof['installer_log'].replace(f'Release {21}.', f'Release {31}.')
     assert receipt_errors(data) == []
     data['served']['release'] = 30
     assert receipt_errors(data)

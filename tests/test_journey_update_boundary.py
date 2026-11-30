@@ -4,7 +4,7 @@ from scripts.check_journey_evidence import _release1_row_errors
 from tests.test_journey_update_complete_receipt import complete_receipt
 
 
-def test_r16_lifecycle_boundary_requires_complete_candidate_bound_receipt():
+def test_update_lifecycle_boundary_requires_complete_candidate_bound_receipt():
     receipt = complete_receipt()
     candidate = {**receipt['candidate'], 'pinokio': '8' * 40}
     contract = {'job_id': 'direct-linux-update-rollback', 'mode': 'direct', 'runner': 'ubuntu-24.04',

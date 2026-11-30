@@ -1,4 +1,4 @@
-"""Durable, fail-closed stage execution for a future live R16 collector.
+"""Durable, fail-closed stage execution for a future live candidate collector.
 
 This module supplies no collectors or validators and is not a hosted journey.
 """
@@ -27,7 +27,7 @@ def execute(*, candidate, served, expected, collectors, validators, evidence: Pa
     The complete receipt checker remains the only route to a pass.
     """
     evidence.mkdir(parents=True, exist_ok=True)
-    receipt = {'format': 'astrid-r16-journey/v1', 'candidate': deepcopy(candidate), 'served': deepcopy(served),
+    receipt = {'format': 'astrid-update-journey/v1', 'candidate': deepcopy(candidate), 'served': deepcopy(served),
                'expected': deepcopy(expected), 'stages': []}
     legacy_order = dependencies is None
     if legacy_order:

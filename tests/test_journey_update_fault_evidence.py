@@ -16,7 +16,7 @@ def test_preserves_worker_records_and_actual_installer_last_run(tmp_path):
     (fault / 'reject.log').write_bytes(b'errno=ECONNREFUSED\n')
     maps = tmp_path / 'proc' / '123' / 'maps'
     maps.parent.mkdir(parents=True)
-    maps.write_bytes(b'q12-connect.so\n')
+    maps.write_bytes(b'worker-fault-connect.so\n')
     def run(argv, **kwargs):
         return subprocess.CompletedProcess(argv, 0, b'DropInPaths=/x\nMainPID=123\n' if argv[0] == 'systemctl' else b'journal\n', b'')
     out = tmp_path / 'out'

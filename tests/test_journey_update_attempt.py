@@ -8,7 +8,7 @@ import pytest
 
 from scripts import journey_update_attempt as attempt
 from scripts.journey_update_receipts import STAGES
-from scripts.journey_update_start import R15
+from tests.journey_update_fixtures import SERVED
 
 
 def test_media_generator_needs_provisioned_ffmpeg_and_creates_all_media(tmp_path, monkeypatch):
@@ -27,7 +27,7 @@ def setup_attempt(tmp_path, monkeypatch, fail=None):
     app = tmp_path / 'app'
     (app / 'public').mkdir(parents=True)
     (app / 'dist').mkdir()
-    (app / 'public/install-manifest.json').write_text('{"release":16}')
+    (app / 'public/install-manifest.json').write_text('{"release":22}')
     (app / 'dist/build.json').write_text('{"app":"candidate-app"}')
     root = tmp_path / 'run'
     ev = tmp_path / 'evidence'
@@ -42,16 +42,16 @@ def setup_attempt(tmp_path, monkeypatch, fail=None):
     monkeypatch.setattr(attempt.hosted, 'page_routes', lambda *args: ({}, {}))
     monkeypatch.setattr(attempt.hosted, 'release_routes', lambda *args: {})
     monkeypatch.setattr(attempt.hosted, 'Intercept', lambda *args, **kwargs: nullcontext())
-    (tmp_path / 'r15/public').mkdir(parents=True)
-    (tmp_path / 'r15/public/install-manifest.json').write_text('{}')
-    monkeypatch.setattr(attempt.live, 'install_release15', lambda **kwargs: {'ok': True, 'installed': {'release': 15, **R15}})
+    (tmp_path / 'old/public').mkdir(parents=True)
+    (tmp_path / 'old/public/install-manifest.json').write_text('{}')
+    monkeypatch.setattr(attempt.live, 'install_served', lambda **kwargs: {'ok': True, 'installed': {'release': 21, **SERVED}})
     monkeypatch.setattr(attempt.gates, 'admission', lambda x: [])
     monkeypatch.setattr(attempt, 'media_files', lambda *args: None)
     def fixture(**kwargs):
         if fail == 'fixture':
             raise RuntimeError('save failed')
         return {'revision': 'r1'}
-    monkeypatch.setattr(attempt.live, 'fixture_release15', fixture)
+    monkeypatch.setattr(attempt.live, 'fixture_served', fixture)
     monkeypatch.setattr(attempt.gates, 'fixture', lambda x: [])
     def projection(**kwargs):
         kwargs['evidence'].mkdir(parents=True, exist_ok=True)
@@ -62,13 +62,13 @@ def setup_attempt(tmp_path, monkeypatch, fail=None):
     monkeypatch.setattr(attempt.journey, 'installation', lambda *args: (None, None, {'python': 'python'}))
     monkeypatch.setattr(attempt.hosted, 'run_hosted_update', lambda **kwargs: {'request': {'status': 202}})
     monkeypatch.setattr(attempt.journey, 'wait_ready', lambda *args: None)
-    installed_hash = hashlib.sha256(b'{\n  "release": 16\n}\n').hexdigest()
-    old = {'tuple': {'release': 15, 'agent': R15['agent'], 'runtime': R15['runtime']},
-           'manifest_sha256': hashlib.sha256(b'{}\n').hexdigest(), 'health': {'status': 'ok', 'identity': {'release': 15}}}
-    new = {'tuple': {'release': 16, 'agent': 'candidate-agent', 'runtime': 'candidate-runtime'}, 'manifest_sha256': installed_hash, 'health': {'identity': {'release': 16}}}
+    installed_hash = hashlib.sha256(b'{\n  "release": 22\n}\n').hexdigest()
+    old = {'tuple': {'release': 21, 'agent': SERVED['agent'], 'runtime': SERVED['runtime']},
+           'manifest_sha256': hashlib.sha256(b'{}\n').hexdigest(), 'health': {'status': 'ok', 'identity': {'release': 21}}}
+    new = {'tuple': {'release': 22, 'agent': 'candidate-agent', 'runtime': 'candidate-runtime'}, 'manifest_sha256': installed_hash, 'health': {'identity': {'release': 22}}}
     monkeypatch.setattr(attempt, 'observe', lambda *args: old if not (ev / 'update.json').exists() else new)
     monkeypatch.setattr(attempt.journey, 'runtime_processes', lambda *args: [])
-    return dict(candidate=candidate, app=app, served_app=tmp_path / 'r15', agent=tmp_path / 'agent', run_root=root, evidence=ev, served_release=15, served_app_sha=R15['app'])
+    return dict(candidate=candidate, app=app, served_app=tmp_path / 'old', agent=tmp_path / 'agent', run_root=root, evidence=ev, served_release=21, served_app_sha=SERVED['app'])
 
 
 def test_fixture_failure_stops_before_fault(tmp_path, monkeypatch):
@@ -115,7 +115,7 @@ def test_wrong_baseline_identity_stops_before_fault(tmp_path, monkeypatch):
     monkeypatch.setattr(attempt, 'forced_cycle', lambda **kw: pytest.fail('must not update'))
     report = attempt.collect(**args)
     assert report['stages']['before_projection'] == 'failed'
-    assert 'not the admitted healthy R15' in report['failure']
+    assert 'not the admitted healthy served release' in report['failure']
     assert report['stages']['failure'] == 'not-run'
 
 
@@ -190,20 +190,20 @@ def test_complete_receipt_and_lifecycle_boundary_are_required_for_pass(tmp_path,
 @pytest.mark.parametrize(('missing_witness', 'missed_window', 'projection_failure', 'rollback_failure'),
                          [(False, False, False, False), (True, False, False, False),
                           (False, True, False, False), (False, False, True, False), (False, False, False, True)])
-def test_forced_cycle_saves_before_product_rollback_then_edits_r15(tmp_path, monkeypatch, missing_witness, missed_window, projection_failure, rollback_failure):
+def test_forced_cycle_saves_before_product_rollback_then_edits_old(tmp_path, monkeypatch, missing_witness, missed_window, projection_failure, rollback_failure):
     from tests.test_journey_update_receipts import evidence, failed_attempt_evidence
     old, failed = evidence(), failed_attempt_evidence()
     candidate = failed['candidate']
     journal = old['journal']
-    journal['candidate']['identity'] = {'release': 16}
+    journal['candidate']['identity'] = {'release': 22}
     journal['log_path'] = old['job']['log_path'] = '/program/logs/update.log'
     journal['old']['python'] = 'old-python'
     old['job']['old_version'] = dict(journal['old'])
-    old['job'].update(format='astrid-update-job/v1', old_identity={'release': 15}, target_release=16)
-    root, data, ev, app, r15 = (tmp_path / key for key in ('root', 'data', 'evidence', 'app', 'r15'))
-    for path in (root, data, ev, app / 'dist', r15 / 'dist', r15 / 'public'):
+    old['job'].update(format='astrid-update-job/v1', old_identity={'release': 21}, target_release=22)
+    root, data, ev, app, old_app = (tmp_path / key for key in ('root', 'data', 'evidence', 'app', 'old'))
+    for path in (root, data, ev, app / 'dist', old_app / 'dist', old_app / 'public'):
         path.mkdir(parents=True)
-    (r15 / 'public/install-manifest.json').write_text('{}')
+    (old_app / 'public/install-manifest.json').write_text('{}')
     op = old['job']['operation_id']
     before_journal = {**journal, 'step': 'switched'}
     (root / 'update-transaction.json').write_text(json.dumps(before_journal))
@@ -228,7 +228,7 @@ def test_forced_cycle_saves_before_product_rollback_then_edits_r15(tmp_path, mon
         if projection_failure and installed['candidate']:
             raise ValueError('candidate projection failed')
         if rollback_failure and not installed['candidate']:
-            raise ValueError('R15 projection failed')
+            raise ValueError('SERVED projection failed')
         return {'snapshot': {'projection': {'state': kwargs['position']}}}
     monkeypatch.setattr(attempt, 'capture_projection', projection)
     monkeypatch.setattr(attempt, 'expected_move', lambda *args, **kwargs: {'state': 2})
@@ -237,7 +237,7 @@ def test_forced_cycle_saves_before_product_rollback_then_edits_r15(tmp_path, mon
     monkeypatch.setattr(attempt.hosted, 'page_routes', lambda *args: ({}, {}))
     monkeypatch.setattr(attempt.hosted, 'release_routes', lambda *args: {})
     monkeypatch.setattr(attempt.hosted, 'Intercept', lambda *args, **kwargs: nullcontext())
-    monkeypatch.setattr(attempt.live, '_get', lambda url: json.dumps({'app': R15['app']}).encode() if url.endswith('build.json') else b'{}')
+    monkeypatch.setattr(attempt.live, '_get', lambda url: json.dumps({'app': SERVED['app']}).encode() if url.endswith('build.json') else b'{}')
     def run(**kwargs):
         kwargs['fault_dir'].mkdir()
         (kwargs['fault_dir'] / 'fault-plan.json').write_text(json.dumps({'config': {'port': 17340}}))
@@ -251,7 +251,7 @@ def test_forced_cycle_saves_before_product_rollback_then_edits_r15(tmp_path, mon
         (terminal / 'update-transaction.json').write_text(json.dumps(journal))
         if not missing_witness:
             (terminal / 'reject.log').write_text(f'reject epoch=1 boot=1 pid=42 operation={op} step=switched current=new port=17340 errno=ECONNREFUSED\n')
-        (terminal / 'installer.log').write_text('Traceback (most recent call last)\nverify\nVerificationError: expected endpoint: http://127.0.0.1:17340; discovery runtime_instance_id: candidate-instance\nAstrid did NOT update: the new version didn\'t start.\nAstrid went back to Release 15.')
+        (terminal / 'installer.log').write_text(f'Traceback (most recent call last)\nverify\nVerificationError: expected endpoint: http://127.0.0.1:17340; discovery runtime_instance_id: candidate-instance\nAstrid did NOT update: the new version didn\'t start.\nAstrid went back to Release {21}.')
         phases = kwargs['evidence'] / 'journal-phases'
         phases.mkdir()
         for index, step in enumerate(('switched', 'rollback_selected')):
@@ -265,7 +265,7 @@ def test_forced_cycle_saves_before_product_rollback_then_edits_r15(tmp_path, mon
     report = {'stages': {stage: 'not-run' for stage in STAGES}}
     kwargs = dict(root=root, data=data, evidence=ev, fixture=fixture,
                   before={'snapshot': {'projection': {'state': 1}}}, baseline=old['before'], app=app,
-                  served_app=r15, served_identity={**R15, 'release': 15}, candidate=candidate, raw=candidate['manifest'].encode(), report=report)
+                  served_app=old_app, served_identity={**SERVED, 'release': 21}, candidate=candidate, raw=candidate['manifest'].encode(), report=report)
     if missed_window:
         with pytest.raises(ValueError, match='depends on the missed candidate save'):
             attempt.forced_cycle(**kwargs)

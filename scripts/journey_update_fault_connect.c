@@ -1,5 +1,5 @@
 /* Test harness only. No installer, health response, or transaction is replaced.
- * Compile with a generated q12-config.h. All uncertainty disables rejection.
+ * Compile with a generated worker-fault-config.h. All uncertainty disables rejection.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -128,7 +128,7 @@ static int switched(const char *p) {
 
 static int worker_operation(char operation[33]) {
     char group[8192];
-    if (!read_file(Q12_CGROUP, group, sizeof(group))) return 0;
+    if (!read_file(FAULT_CGROUP, group, sizeof(group))) return 0;
     char *p = strstr(group, "/astrid-update-");
     if (!p) return 0;
     p += strlen("/astrid-update-");
@@ -150,20 +150,20 @@ int connect(int fd, const struct sockaddr *address, socklen_t length) {
         const struct sockaddr_in *ip = (const struct sockaddr_in *)address;
         struct timespec boot;
         int clock_ok = clock_gettime(CLOCK_BOOTTIME, &boot) == 0;
-        if (clock_ok && boot.tv_sec < Q12_EXPIRES && ntohl(ip->sin_addr.s_addr) == INADDR_LOOPBACK &&
-                ntohs(ip->sin_port) == Q12_PORT && access(Q12_ARMED, F_OK) == 0) {
+        if (clock_ok && boot.tv_sec < FAULT_EXPIRES && ntohl(ip->sin_addr.s_addr) == INADDR_LOOPBACK &&
+                ntohs(ip->sin_port) == FAULT_PORT && access(FAULT_ARMED, F_OK) == 0) {
             char current[256], operation[33];
-            if (worker_operation(operation) && read_file(Q12_CURRENT, current, sizeof(current))) {
+            if (worker_operation(operation) && read_file(FAULT_CURRENT, current, sizeof(current))) {
                 current[strcspn(current, "\r\n")] = 0;
-                if (*current && strcmp(current, Q12_OLD) && strspn(current, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") == strlen(current)) {
+                if (*current && strcmp(current, FAULT_OLD) && strspn(current, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") == strlen(current)) {
                     char *journal = malloc(1024 * 1024);
-                    int reject = journal && read_file(Q12_JOURNAL, journal, 1024 * 1024) && switched(journal);
+                    int reject = journal && read_file(FAULT_JOURNAL, journal, 1024 * 1024) && switched(journal);
                     free(journal);
                     if (reject) {
                         char line[512];
                         int n = snprintf(line, sizeof(line), "reject epoch=%lld boot=%lld pid=%ld operation=%s step=switched current=%s port=%d errno=ECONNREFUSED\n",
-                                         (long long)time(NULL), (long long)boot.tv_sec, (long)getpid(), operation, current, Q12_PORT);
-                        int log = open(Q12_LOG, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+                                         (long long)time(NULL), (long long)boot.tv_sec, (long)getpid(), operation, current, FAULT_PORT);
+                        int log = open(FAULT_LOG, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
                         /* No recorded witness means no injected failure. */
                         int witnessed = log >= 0 && n > 0 && (size_t)n < sizeof(line) && write(log, line, (size_t)n) == n;
                         if (log >= 0) close(log);

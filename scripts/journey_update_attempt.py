@@ -1,4 +1,4 @@
-"""First hosted R16 attempt. Missing stages remain NOT RUN and the row fails closed."""
+"""First hosted candidate attempt. Missing stages remain NOT RUN and the row fails closed."""
 from __future__ import annotations
 
 import argparse
@@ -17,7 +17,7 @@ from . import journey_update_gates as gates
 from . import journey_update_live as live
 from .journey_update_receipts import STAGES
 from .journey_update_start import installed_manifest_bytes
-from .journey_update_inputs import admit_candidate
+from .journey_update_start import admit_candidate
 from .journey_update_staged import _write
 from .journey_ur_stack import observe
 from . import journey_live_workspace as workspace
@@ -45,7 +45,7 @@ def capture_projection(*, data, fixture, app, identity, snapshot, position, evid
     tool = Path(__file__).resolve().parents[1] / 'tests/editing_conformance/app_open/project-snapshot.mts'
     tsx = app / 'node_modules/.bin/tsx'
     if not tool.is_file() or not (tool.parent / 'node-guard.cjs').is_file():
-        raise ValueError('row 4 projection tool is missing')
+        raise ValueError('saved-project projection tool is missing')
     if not app.is_dir() or not tsx.is_file() or not (app / 'tsconfig.json').is_file():
         raise ValueError('App checkout or npm ci dependencies missing')
     node = subprocess.run(['node', '--version'], check=True, capture_output=True, text=True).stdout.strip()
@@ -105,7 +105,7 @@ def manager_unit_config(evidence, *, run=subprocess.run):
 
 
 def forced_cycle(*, root, data, evidence, fixture, before, baseline, app, served_app, served_identity, candidate, raw, report):
-    """Save inside one forced update, then verify and edit the restored R15."""
+    """Save inside one forced update, then verify and edit the restored served release."""
     fault_dir, evidence = evidence / 'fault', evidence / 'failure'
     state = {}
     candidate = {**candidate, 'served_release': baseline['tuple']['release'], 'release': json.loads(raw)['release'], 'manifest': raw.decode('utf-8')}
@@ -115,7 +115,7 @@ def forced_cycle(*, root, data, evidence, fixture, before, baseline, app, served
         _, _, version = journey.installation(root, data)
         target = evidence.parent / 'candidate_save'
         target.mkdir(parents=True, exist_ok=True)
-        saved = move_video(version, data, target, fixture, start_seconds=2, key='r16-candidate-move')
+        saved = move_video(version, data, target, fixture, start_seconds=2, key='update-candidate-move')
         current = {**fixture, 'revision': saved['head_revision_id'], 'digest': saved['head_content_digest'], 'read': saved}
         _write(evidence.parent / 'candidate_save.json', current)
         journal_bytes = (root / 'update-transaction.json').read_bytes()
@@ -197,7 +197,7 @@ def forced_cycle(*, root, data, evidence, fixture, before, baseline, app, served
         (evidence / 'restored-served-manifest.json').write_bytes(restored_manifest)
         if (json.loads(build).get('app') != served_identity['app']
                 or restored_manifest != (served_app / 'public/install-manifest.json').read_bytes()):
-            errors.append('restored served App does not match admitted R15')
+            errors.append('restored served App does not match admitted served release')
         _, _, restored_version = journey.installation(root, data)
         if restored_version != journal.get('old'):
             errors.append('selected version document differs from transaction old')
@@ -214,16 +214,16 @@ def forced_cycle(*, root, data, evidence, fixture, before, baseline, app, served
         report['active_stage'] = 'rollback'
         if not candidate_saved:
             report['stages']['rollback'] = 'skipped-dependent'
-            raise ValueError('R15 project reopen depends on the missed candidate save')
+            raise ValueError('served release project reopen depends on the missed candidate save')
         current = state['candidate_fixture']
         opened = runtime_read(data, current['project'], current['timeline'], current['ids'])
         _write(evidence / 'reopened.json', opened)
         if opened.get('head_revision_id') != current['revision']:
-            raise ValueError('R15 did not open the candidate-saved revision')
+            raise ValueError('served release did not open the candidate-saved revision')
         read_comparison = compare_reads(current['read'], opened)
         _write(evidence / 'reopened-comparison.json', read_comparison)
         if not read_comparison['ok']:
-            raise ValueError(f'R15 project read differs from candidate save: {read_comparison}')
+            raise ValueError(f'served release project read differs from candidate save: {read_comparison}')
         report['stages']['rollback'] = 'pass'
         report['active_stage'] = 'rollback_projection'
         if window_ok:
@@ -233,7 +233,7 @@ def forced_cycle(*, root, data, evidence, fixture, before, baseline, app, served
                                                evidence=evidence.parent / 'rollback_projection')
                 changes = differences(saved['saved']['projection']['snapshot']['projection'], projected['snapshot']['projection'])
                 _write(evidence.parent / 'rollback_projection/comparison.json', {
-                    'differences': changes, 'r15_excluded_fields': projected['snapshot'].get('excluded_fields', [])})
+                    'differences': changes, 'old_excluded_fields': projected['snapshot'].get('excluded_fields', [])})
                 if changes:
                     raise ValueError(f'rollback projection differs from candidate: {changes}')
                 report['stages']['rollback_projection'] = 'pass'
@@ -247,7 +247,7 @@ def forced_cycle(*, root, data, evidence, fixture, before, baseline, app, served
         report['active_stage'] = 'old_edit'
         target = evidence.parent / 'old_edit'
         target.mkdir(parents=True, exist_ok=True)
-        edit = move_video(restored_version, data, target, current, start_seconds=3, key='r16-old-move')
+        edit = move_video(restored_version, data, target, current, start_seconds=3, key='update-old-move')
         state['old_fixture'] = {**current, 'revision': edit['head_revision_id'], 'digest': edit['head_content_digest'], 'read': edit}
         _write(evidence.parent / 'old_edit.json', state['old_fixture'])
         report['stages']['old_edit'] = 'pass'
@@ -312,7 +312,7 @@ def assemble_receipt(*, evidence, admission, fixture, baseline, state, candidate
         'reupdate': {'record': reupdate, 'installed': final, 'served_app_sha': identity['app']},
         'final_projection': final_projection,
     }
-    receipt = {'format': 'astrid-r16-journey/v1', 'candidate': identity, 'served': {'release': admission['installed']['release'], 'app': admission['installed']['app']},
+    receipt = {'format': 'astrid-update-journey/v1', 'candidate': identity, 'served': {'release': admission['installed']['release'], 'app': admission['installed']['app']},
                'expected': {'before-update': initial_projection, 'after-rollback': expected_candidate,
                             'after-re-update': expected_final},
                'stages': [{'stage': name, **rows[name]} for name in STAGES]}
@@ -366,7 +366,7 @@ def collect(*, candidate, app, served_app, agent, run_root, evidence, served_rel
                 routes, types = hosted.page_routes(served_app / 'dist')
                 routes.update(hosted.release_routes(served_app, (served_app / 'public/install-manifest.json').read_bytes()))
                 with hosted.Intercept(routes, python=sys.executable, types=types):
-                    admission = live.install_release15(app=served_app, root=root, data=data,
+                    admission = live.install_served(app=served_app, root=root, data=data,
                                                        evidence=evidence / stage, origin=hosted.ORIGIN, served_release=served_release, served_app_sha=served_app_sha, agent=agent)
                 served_identity = admission['installed']
                 errors = gates.admission({'served': {'release': served_release, 'app': served_app_sha}, 'stages': [{'stage': stage, **admission}]})
@@ -377,7 +377,7 @@ def collect(*, candidate, app, served_app, agent, run_root, evidence, served_rel
                 _write(evidence / 'report.json', report)
                 stage = 'fixture'
                 media_files(run_root / 'media')
-                fixture = live.fixture_release15(root=root, data=data, evidence=evidence / stage, media=run_root / 'media')
+                fixture = live.fixture_served(root=root, data=data, evidence=evidence / stage, media=run_root / 'media')
                 errors = gates.fixture({'stages': [{'stage': stage, **fixture}]})
                 if errors:
                     raise ValueError('; '.join(errors))
@@ -393,7 +393,7 @@ def collect(*, candidate, app, served_app, agent, run_root, evidence, served_rel
                             (served_app / 'public/install-manifest.json').read_bytes())).hexdigest()
                         or baseline['health'].get('status') != 'ok'
                         or (baseline['health'].get('identity') or {}).get('release') != served_release):
-                    raise ValueError('pre-update installation is not the admitted healthy R15')
+                    raise ValueError('pre-update installation is not the admitted healthy served release')
                 report['stages']['baseline'] = 'pass'
                 before = None
                 try:
@@ -488,7 +488,7 @@ def collect(*, candidate, app, served_app, agent, run_root, evidence, served_rel
             'schema_version': 2, 'receipt_kind': 'release1-installed-lifecycle',
             'job_id': 'direct-linux-update-rollback', 'mode': 'direct',
             'scenario': 'served-then-update-rollback', 'status': 'fail',
-            'error': report['failure'] or 'incomplete R16 journey',
+            'error': report['failure'] or 'incomplete candidate journey',
             'update_partial_report': report,
         }
         if boundary is not None and report['cleanup'] == 'pass' and not report['failure']:

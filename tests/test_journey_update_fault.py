@@ -30,10 +30,10 @@ def write_json(path, value):
 @pytest.fixture
 def native(tmp_path):
     config = {"current": str(tmp_path / "current"), "journal": str(tmp_path / "journal.json"),
-              "old": "r15-original", "cgroup": str(tmp_path / "fake-cgroup"),
+              "old": "old-original", "cgroup": str(tmp_path / "fake-cgroup"),
               "armed": str(tmp_path / "armed"), "log": str(tmp_path / "reject.log"),
               "port": 17340, "expires": int(time.clock_gettime(time.CLOCK_BOOTTIME)) + 300}
-    Path(config["current"]).write_text("r16-candidate\n")
+    Path(config["current"]).write_text("update-candidate\n")
     Path(config["armed"]).touch()
     Path(config["cgroup"]).write_text(f"0::/user.slice/user-1001.slice/astrid-update-{OPERATION}.service\n")
     write_json(Path(config["journal"]), {"step": "switched"})
@@ -90,14 +90,14 @@ def test_native_barrier_without_harness_cleanup_or_polling(native):
         # watcher, unlink, reload, or environment change occurs in this test.
         write_json(Path(config["journal"]), {"step": "recovering"})
         assert connect() == errno.EBADF
-        Path(config["current"]).write_text("r15-original\n")
+        Path(config["current"]).write_text("old-original\n")
         for step in ("rollback_selected", "rolled_back"):
             write_json(Path(config["journal"]), {"step": step})
             assert connect() == errno.EBADF
         assert Path(config["armed"]).exists()
         witness = Path(config["log"]).read_text()
         assert witness.count("reject ") == 1
-        assert f"operation={OPERATION}" in witness and "current=r16-candidate" in witness
+        assert f"operation={OPERATION}" in witness and "current=update-candidate" in witness
     finally:
         process.communicate(timeout=5)
 
@@ -188,7 +188,7 @@ for line in sys.stdin:
 def test_cannot_arm_after_baseline_change_or_expiry(controller, change):
     fault, _, root, _, _ = controller
     if change == "current":
-        (root / "current").write_text("r16-candidate\n")
+        (root / "current").write_text("update-candidate\n")
     else:
         fault.plan["config"]["expires"] = 0
     with pytest.raises(RuntimeError, match="Baseline changed"):
@@ -201,11 +201,11 @@ def controller(tmp_path):
     root, units, artifacts = tmp_path / "install", tmp_path / "units", tmp_path / "artifacts"
     units.mkdir()
     root.mkdir()
-    (root / "current").write_text("r15-original\n")
-    version = {"root": str(root / "versions/r15-original"),
+    (root / "current").write_text("old-original\n")
+    version = {"root": str(root / "versions/old-original"),
                "identity": {"release": 31, "managed_by": None},
                "env": {"ASTRID_RUNTIME_DOOR_PORT": "17340"}}
-    write_json(root / "versions/r15-original/version.json", version)
+    write_json(root / "versions/old-original/version.json", version)
     write_json(root / "install.json", {})
     commands = []
 
@@ -273,7 +273,7 @@ def test_replaced_dropin_is_preserved_but_fault_is_disabled(controller):
 @pytest.mark.parametrize("bad", ["port-zero", "saved-preload", "active", "wrong-release", "dropin-exists"])
 def test_prepare_refuses_ambiguous_baseline(controller, bad):
     _, _, root, units, artifacts = controller
-    path = root / "versions/r15-original/version.json"
+    path = root / "versions/old-original/version.json"
     version = json.loads(path.read_text())
     if bad == "port-zero":
         version["env"]["ASTRID_RUNTIME_DOOR_PORT"] = "0"

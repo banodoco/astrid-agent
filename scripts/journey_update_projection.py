@@ -1,4 +1,4 @@
-"""Fail-closed adapter for row 4's saved-provider snapshot projection."""
+"""Fail-closed adapter for the saved-provider snapshot projection."""
 from __future__ import annotations
 
 import json
@@ -101,9 +101,9 @@ def compare(snapshots: list[dict], *, expected: dict, candidate_saved: dict) -> 
 
 def project(command: list[str], *, snapshot: str, seed: Path, agent_sha: str, app_sha: str,
             edited_clip_id: str, edited_start_seconds: float, output: Path, app: Path) -> dict:
-    """Run the row 4 positional CLI from its App checkout and validate stdout."""
+    """Run the projection CLI from its App checkout and validate stdout."""
     if not command:
-        raise ValueError('row 4 projection command is required')
+        raise ValueError('saved-project projection command is required')
     import os
     output.unlink(missing_ok=True)
     env = dict(os.environ, ASTRID_APP_ROOT=str(app.resolve()), TSX_TSCONFIG_PATH=str(app.resolve() / 'tsconfig.json'))

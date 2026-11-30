@@ -1,4 +1,4 @@
-"""Offline orchestration contract for the R16 journey; no live adapters are supplied.
+"""Offline orchestration contract for the candidate journey; no live adapters are supplied.
 
 Each collaborator method receives the prior stage results and returns evidence for
 its named stage. Implementations must capture independent observations, clean up
@@ -37,7 +37,7 @@ def run(*, candidate, served, expected, installer, hosted, runtime, projection):
                      'baseline': installer, 'failure': hosted, 'rollback': runtime,
                      'rollback_projection': projection, 'old_edit': runtime, 'reupdate': hosted,
                      'final_projection': projection}
-    receipt = {'format': 'astrid-r16-journey/v1', 'candidate': deepcopy(candidate), 'served': deepcopy(served),
+    receipt = {'format': 'astrid-update-journey/v1', 'candidate': deepcopy(candidate), 'served': deepcopy(served),
                'expected': deepcopy(expected), 'stages': []}
     for name in STAGES:
         try:

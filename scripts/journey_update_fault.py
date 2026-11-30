@@ -1,4 +1,4 @@
-"""R16-Q-12 Linux fault prototype. Not wired into the journey or qualified.
+"""candidate-Q-12 Linux fault prototype. Not wired into the journey or qualified.
 
 Only the harness's systemd drop-in and private artifacts are written. Native
 connect rejection consults the product journal on every call, never a watcher.
@@ -16,7 +16,7 @@ import subprocess
 import time
 
 
-DROPIN = "astrid-update-.service.d/90-r16-q12.conf"
+DROPIN = "astrid-update-.service.d/90-worker-fault.conf"
 
 
 def _command(argv):
@@ -39,10 +39,10 @@ def build_library(artifacts: Path, config: dict, *, run=_command) -> Path:
     names = {"CURRENT": "current", "JOURNAL": "journal", "OLD": "old",
              "CGROUP": "cgroup", "ARMED": "armed", "LOG": "log",
              "PORT": "port", "EXPIRES": "expires"}
-    header = artifacts / "q12-config.h"
-    header.write_text("".join(f"#define Q12_{name} {json.dumps(config[key])}\n"
+    header = artifacts / "worker-fault-config.h"
+    header.write_text("".join(f"#define FAULT_{name} {json.dumps(config[key])}\n"
                               for name, key in names.items()), encoding="ascii")
-    library = artifacts / "q12-connect.so"
+    library = artifacts / "worker-fault-connect.so"
     run(["gcc", "-std=c11", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror",
          "-include", str(header), str(Path(__file__).with_name("journey_update_fault_connect.c")),
          "-o", str(library), "-ldl"])
@@ -91,7 +91,7 @@ class WorkerDoorFault:
                   "old": old, "cgroup": "/proc/self/cgroup", "armed": str(artifacts / "armed"),
                   "log": str(artifacts / "reject.log"), "port": port, "expires": int(now()) + ttl}
         library = build_library(artifacts, config, run=run)
-        plan = {"format": "r16-worker-door-fault/v1", "config": config, "dropin": str(dropin),
+        plan = {"format": "update-worker-door-fault/v1", "config": config, "dropin": str(dropin),
                 "content": f'[Service]\nEnvironment="LD_PRELOAD={library}"\n'}
         (artifacts / "fault-plan.json").write_text(json.dumps(plan, indent=2) + "\n", encoding="ascii")
         return cls(artifacts, plan, run=run)
