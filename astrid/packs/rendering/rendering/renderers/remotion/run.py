@@ -1513,6 +1513,15 @@ def capture_remotion_frames(
     for stale in output_dir.glob("frame-*.png"):
         stale.unlink(missing_ok=True)
     marker = output_dir / ".capture-placeholder.mp4"
+    # Source-backed host preparation can itself take the render lock. Complete
+    # that handshake before entering it here, including after a failed FFmpeg grab.
+    from astrid.core.execution.remotion_host_session import host_remotion_client
+
+    host_client = host_remotion_client()
+    if host_client is not None:
+        if remotion_lock.remotion_render_lock_held():
+            raise RuntimeError("renderer lease preparation requires an unlocked capture caller")
+        host_client.prepare()
     try:
         with remotion_lock.remotion_render_lock():
             _execute_remotion_locked(
