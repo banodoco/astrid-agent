@@ -10626,8 +10626,10 @@ class GenericPackHost:
         if record.id == "rendering.timeline_visualize":
             if not argv or Path(argv[0]).resolve() != Path(sys.executable).resolve():
                 raise HostError("renderer command requires the admitted Python interpreter")
-            remotion_lease = self._renderer_task_lease(
-                env, attempt, source=getattr(prepared_inputs, "timeline_source", None))
+            from .remotion_host_session import DeferredRemotionLease
+
+            remotion_lease = DeferredRemotionLease(lambda: self._renderer_task_lease(
+                env, attempt, source=getattr(prepared_inputs, "timeline_source", None)))
         import_receipt = None
         if record.id == "vibecomfy.validate":
             from ._child_import_receipt import ChildImportReceipt
@@ -11024,8 +11026,10 @@ class GenericPackHost:
                 argv[worker_index:worker_index] = ["--external-source-fd", str(source_channel.fileno())]
         try:
             if capability_kind == "executor" and capability_id == "rendering.timeline_visualize":
-                remotion_lease = self._renderer_task_lease(env, attempt_path)
-                inherited_fds = (remotion_lease.inherited_fd(),)
+                from .remotion_host_session import DeferredRemotionLease
+
+                remotion_lease = DeferredRemotionLease(lambda: self._renderer_task_lease(env, attempt_path))
+                inherited_fds += (remotion_lease.inherited_fd(),)
                 payload["remotion_host_fd"] = remotion_lease.inherited_fd()
             request_path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
             if child_bridge is not None:
