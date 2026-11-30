@@ -380,10 +380,14 @@ def test_sandbox_custody_stops_a_real_tree_without_pidfds(tmp_path, monkeypatch,
     """End to end in sandbox mode: the launch and a real descendant, no pidfd anywhere."""
     owner = custody.ProcessCustody(scope_root=tmp_path)
     marker = tmp_path / "child.pid"
+    reaped = tmp_path / "child.reaped"
     code = ("import subprocess,sys,pathlib,time; "
             "c=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)']); "
-            "pathlib.Path(sys.argv[1]).write_text(str(c.pid)); time.sleep(60)")
-    argv, _ = owner.prepare_launch([sys.executable, "-c", code, str(marker)], start_new_session=True)
+            "pathlib.Path(sys.argv[1]).write_text(str(c.pid)); "
+            "status=c.wait(); receipt=pathlib.Path(sys.argv[2]); "
+            "pending=receipt.with_suffix('.tmp'); pending.write_text(str(status)); "
+            "pending.replace(receipt); time.sleep(60)")
+    argv, _ = owner.prepare_launch([sys.executable, "-c", code, str(marker), str(reaped)], start_new_session=True)
     root = subprocess.Popen(argv, start_new_session=True)
     try:
         owner.bind_launch(root)
@@ -399,7 +403,27 @@ def test_sandbox_custody_stops_a_real_tree_without_pidfds(tmp_path, monkeypatch,
         ticks, boot, _namespace = groups.linux_birth_scope(child_birth)
         namespace = Path(f"/proc/{child}/ns/pid").stat().st_ino
         assert retained["birth_id"] == f"proc-start-ticks:{ticks};boot:{boot};pidns:{namespace}"
+        # A visible, live child must not satisfy the absence premise.
+        assert platform.process_group(child) == root.pid
+        assert platform.session_id(child) == root.pid
+        assert not reaped.exists()
         owner.signal(child, child_birth, platform.KILL)
+        # Keep the actual parent alive to wait/reap its child, rather than
+        # orphaning a possibly unreaped Z leader before checking retirement.
+        deadline = time.monotonic() + 10
+        while not reaped.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert reaped.is_file(), "fixture parent did not reap child"
+        assert int(reaped.read_text()) == -platform.KILL
+        assert root.poll() is None
+        # Independent read-only kernel evidence, not proc visibility or the
+        # product's retirement predicate. Denial or a live PID is not ESRCH.
+        for query in (platform.process_group, platform.session_id):
+            assert query(os.getpid()) > 0
+            with pytest.raises(OSError) as missing:
+                query(child)
+            assert missing.value.errno == errno.ESRCH
+            assert query(os.getpid()) > 0
         owner.signal(root.pid, owner._handles[root.pid][0], platform.KILL)
         assert root.wait(timeout=10) == -platform.KILL
         deadline = time.monotonic() + 10
