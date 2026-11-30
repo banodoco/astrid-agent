@@ -1,5 +1,5 @@
 """Early-stage receipt gates; later stages intentionally have no gate yet."""
-from .journey_update_start import admit_served_manifest
+from .journey_update_inputs import admit_served
 
 
 def admission(receipt):
@@ -7,8 +7,9 @@ def admission(receipt):
         stage = receipt['stages'][-1]
         if stage['stage'] != 'admission':
             raise ValueError('wrong stage')
-        admitted = admit_served_manifest(stage['manifest'].encode('utf-8'),
-                                         served_app_sha=stage['served_app_sha'])
+        served = receipt['served']
+        admitted = admit_served(stage['manifest'].encode('utf-8'), release=served['release'],
+                                app=served['app'], observed_app=stage['served_app_sha'])
         if stage['installed'] != admitted:
             raise ValueError('installed identity differs from admitted identity')
     except (KeyError, IndexError, TypeError, ValueError, AttributeError) as exc:

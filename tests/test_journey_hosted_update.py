@@ -603,12 +603,15 @@ def test_the_button_evidence_names_are_allowlisted_everywhere():
     assert all(f"'{name}'" in workflow for name in names)
 
 
-def test_fresh_linux_and_r16_row_build_hosted_app_and_fresh_hands_it_to_driver():
+def test_fresh_linux_and_update_job_build_hosted_apps_and_fresh_hands_it_to_driver():
     import yaml
     workflow = yaml.safe_load((Path(__file__).resolve().parents[1] / ".github/workflows/journey.yml").read_text())
     steps = workflow["jobs"]["journey"]["steps"]
     build = next(step for step in steps if step.get("name", "").startswith("Build the candidate's hosted App"))
-    assert build["if"] == "matrix.job_id == 'direct-linux-fresh' || matrix.leg == 'release15-then-update-now'"
+    assert build["if"] == "matrix.job_id == 'direct-linux-fresh'"
+    update_steps = workflow["jobs"]["update_rollback"]["steps"]
+    update_build = next(step for step in update_steps if step.get("name") == "Build candidate hosted App and browser")
+    assert "npm run build:hosted" in update_build["run"] and "playwright install --with-deps chromium" in update_build["run"]
     assert build["working-directory"] == "app"
     assert "npm run build:hosted" in build["run"] and "playwright install --with-deps chromium" in build["run"]
     driver = next(step for step in steps if step.get("name") == "Run the matrix-owned lifecycle driver")

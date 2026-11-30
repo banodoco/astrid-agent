@@ -8,6 +8,7 @@ import pytest
 
 from scripts import journey_update_attempt as attempt
 from scripts.journey_update_receipts import STAGES
+from scripts.journey_update_start import R15
 
 
 def test_media_generator_needs_provisioned_ffmpeg_and_creates_all_media(tmp_path, monkeypatch):
@@ -37,13 +38,13 @@ def setup_attempt(tmp_path, monkeypatch, fail=None):
     monkeypatch.setattr(attempt.journey, 'assert_runner_identity', lambda *args: None)
     monkeypatch.setattr(attempt.journey, 'assert_host_available', lambda *args: None)
     monkeypatch.setattr(attempt.journey, 'release1_manager_prerequisite', lambda *args: {'outcome': 'pass'})
-    monkeypatch.setattr(attempt, 'admit_candidate', lambda *args: None)
+    monkeypatch.setattr(attempt, 'admit_candidate', lambda *args, **kwargs: None)
     monkeypatch.setattr(attempt.hosted, 'page_routes', lambda *args: ({}, {}))
     monkeypatch.setattr(attempt.hosted, 'release_routes', lambda *args: {})
     monkeypatch.setattr(attempt.hosted, 'Intercept', lambda *args, **kwargs: nullcontext())
     (tmp_path / 'r15/public').mkdir(parents=True)
     (tmp_path / 'r15/public/install-manifest.json').write_text('{}')
-    monkeypatch.setattr(attempt.live, 'install_release15', lambda **kwargs: {'ok': True, 'installed': {'release': 15, 'app': attempt.R15['app']}})
+    monkeypatch.setattr(attempt.live, 'install_release15', lambda **kwargs: {'ok': True, 'installed': {'release': 15, **R15}})
     monkeypatch.setattr(attempt.gates, 'admission', lambda x: [])
     monkeypatch.setattr(attempt, 'media_files', lambda *args: None)
     def fixture(**kwargs):
@@ -62,12 +63,12 @@ def setup_attempt(tmp_path, monkeypatch, fail=None):
     monkeypatch.setattr(attempt.hosted, 'run_hosted_update', lambda **kwargs: {'request': {'status': 202}})
     monkeypatch.setattr(attempt.journey, 'wait_ready', lambda *args: None)
     installed_hash = hashlib.sha256(b'{\n  "release": 16\n}\n').hexdigest()
-    old = {'tuple': {'release': 15, 'agent': attempt.R15['agent'], 'runtime': attempt.R15['runtime']},
+    old = {'tuple': {'release': 15, 'agent': R15['agent'], 'runtime': R15['runtime']},
            'manifest_sha256': hashlib.sha256(b'{}\n').hexdigest(), 'health': {'status': 'ok', 'identity': {'release': 15}}}
     new = {'tuple': {'release': 16, 'agent': 'candidate-agent', 'runtime': 'candidate-runtime'}, 'manifest_sha256': installed_hash, 'health': {'identity': {'release': 16}}}
     monkeypatch.setattr(attempt, 'observe', lambda *args: old if not (ev / 'update.json').exists() else new)
     monkeypatch.setattr(attempt.journey, 'runtime_processes', lambda *args: [])
-    return dict(candidate=candidate, app=app, r15_app=tmp_path / 'r15', agent=tmp_path / 'agent', run_root=root, evidence=ev)
+    return dict(candidate=candidate, app=app, served_app=tmp_path / 'r15', agent=tmp_path / 'agent', run_root=root, evidence=ev, served_release=15, served_app_sha=R15['app'])
 
 
 def test_fixture_failure_stops_before_fault(tmp_path, monkeypatch):
@@ -183,7 +184,7 @@ def test_complete_receipt_and_lifecycle_boundary_are_required_for_pass(tmp_path,
     report = attempt.collect(**args)
     assert report['status'] == 'pass' and report['cleanup'] == 'pass'
     saved = json.loads((args['run_root'] / 'evidence-upload/after-cleanup/journey-result.json').read_text())
-    assert saved['status'] == 'pass' and saved['r16_receipt'] == receipt
+    assert saved['status'] == 'pass' and saved['update_receipt'] == receipt
 
 
 @pytest.mark.parametrize(('missing_witness', 'missed_window', 'projection_failure', 'rollback_failure'),
@@ -236,7 +237,7 @@ def test_forced_cycle_saves_before_product_rollback_then_edits_r15(tmp_path, mon
     monkeypatch.setattr(attempt.hosted, 'page_routes', lambda *args: ({}, {}))
     monkeypatch.setattr(attempt.hosted, 'release_routes', lambda *args: {})
     monkeypatch.setattr(attempt.hosted, 'Intercept', lambda *args, **kwargs: nullcontext())
-    monkeypatch.setattr(attempt.live, '_get', lambda url: json.dumps({'app': attempt.R15['app']}).encode() if url.endswith('build.json') else b'{}')
+    monkeypatch.setattr(attempt.live, '_get', lambda url: json.dumps({'app': R15['app']}).encode() if url.endswith('build.json') else b'{}')
     def run(**kwargs):
         kwargs['fault_dir'].mkdir()
         (kwargs['fault_dir'] / 'fault-plan.json').write_text(json.dumps({'config': {'port': 17340}}))
@@ -264,7 +265,7 @@ def test_forced_cycle_saves_before_product_rollback_then_edits_r15(tmp_path, mon
     report = {'stages': {stage: 'not-run' for stage in STAGES}}
     kwargs = dict(root=root, data=data, evidence=ev, fixture=fixture,
                   before={'snapshot': {'projection': {'state': 1}}}, baseline=old['before'], app=app,
-                  r15_app=r15, candidate=candidate, raw=candidate['manifest'].encode(), report=report)
+                  served_app=r15, served_identity={**R15, 'release': 15}, candidate=candidate, raw=candidate['manifest'].encode(), report=report)
     if missed_window:
         with pytest.raises(ValueError, match='depends on the missed candidate save'):
             attempt.forced_cycle(**kwargs)

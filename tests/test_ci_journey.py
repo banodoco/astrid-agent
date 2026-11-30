@@ -417,12 +417,11 @@ def test_explicit_pinokio_backend_mode_uses_backend_executor(tmp_path, monkeypat
 def test_journey_workflow_uses_astrid_app_for_all_candidate_checkouts():
     workflow = (journey.ROOT / ".github" / "workflows" / "journey.yml").read_text()
     # Candidate App, frozen App candidate checkouts, and pinned predecessor Apps.
-    assert workflow.count("repository: banodoco/astrid-app") == 8
+    assert workflow.count("repository: banodoco/astrid-app") == 7
     assert workflow.count("name: Check out frozen App candidate") == 3
     for release, commit, path in (
         ("11", "57e200b45615a59181920192697a932400d985fc", "release11-app"),
         ("13", "de7dd1e668aa6dcf3cbce013c701fa7c76615f99", "release13-app"),
-        ("15", "cc1d48f016fde55ad6b0609c619d8a4bcec56823", "release15-app"),
         ("9", "546c91b7aaf90835445136eb6e93459385ffe21c", "release9-app"),
     ):
         checkout = workflow.split(f"name: Check out the pinned Release {release} App", 1)[1].split("      - name:", 1)[0]
@@ -1395,18 +1394,13 @@ def test_journey_workflow_selects_five_direct_rows_and_keeps_full_gate(tmp_path)
         return json.loads(values["matrix"])["include"]
 
     unrestricted = matrix("false")
-    r15 = matrix("false", JOURNEY_ROW="direct-linux-r15-update-now")
-    assert r15 == [dict(job_id="direct-linux-r15-update-now", mode="direct", runner="ubuntu-24.04",
-                        shell="sh", os="linux", leg="release15-then-update-now")]
-    attempt = workflow.split("      - name: Run early Release 15 hosted journey\n", 1)[1].split("      - name:", 1)[0]
-    assert "matrix.leg == 'release15-then-update-now'" in attempt
-    assert "scripts.journey_update_attempt" in attempt
-    preflight = workflow.split("      - name: Prepare Release 15 fixture media tool\n", 1)[1].split("      - name:", 1)[0]
-    assert "matrix.leg == 'release15-then-update-now'" in preflight
+    attempt = workflow.split("      - name: Run hosted update and rollback journey\n", 1)[1].split("      - name:", 1)[0]
+    assert "scripts.journey_hosted_update run-journey" in attempt
+    preflight = workflow.split("      - name: Prepare fixture media\n", 1)[1].split("      - name:", 1)[0]
     assert "apt-get install -y ffmpeg" in preflight and "media_files(" in preflight
-    assert workflow.index("      - name: Prepare Release 15 fixture media tool\n") < workflow.index("      - name: Run early Release 15 hosted journey\n")
-    upload = workflow.split("      - name: Retain early Release 15 receipts\n", 1)[1].split("      - name:", 1)[0]
-    assert "always()" in upload and "r16-attempt" in upload
+    assert workflow.index("      - name: Prepare fixture media\n") < workflow.index("      - name: Run hosted update and rollback journey\n")
+    upload = workflow.split("      - name: Retain update receipts\n", 1)[1].split("      - name:", 1)[0]
+    assert "always()" in upload and "update-attempt" in upload
     expected_direct = {
         ("direct-linux", "direct", "ubuntu-24.04", "r0-handoff-then-update"),
         ("direct-macos", "direct", "macos-15", "r0-handoff-then-update"),

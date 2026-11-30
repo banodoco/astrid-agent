@@ -16,14 +16,14 @@ from . import journey_hosted_update as hosted
 from . import journey_update_gates as gates
 from . import journey_update_live as live
 from .journey_update_receipts import STAGES
-from .journey_update_start import admit_candidate, installed_manifest_bytes
+from .journey_update_start import installed_manifest_bytes
+from .journey_update_inputs import admit_candidate
 from .journey_update_staged import _write
 from .journey_ur_stack import observe
 from . import journey_live_workspace as workspace
 from .journey_update_seed import export_provider_seed
 from .journey_update_projection import project, expected_move, differences
 from .journey_update_fixture import move_video
-from .journey_update_start import R15
 from .journey_update_fault import unwind_on_sigterm
 from . import journey_update_forced as forced
 from .journey_update_window import CandidateWindow
@@ -104,7 +104,7 @@ def manager_unit_config(evidence, *, run=subprocess.run):
     return Path(manager) / 'systemd' / 'user'
 
 
-def forced_cycle(*, root, data, evidence, fixture, before, baseline, app, r15_app, candidate, raw, report):
+def forced_cycle(*, root, data, evidence, fixture, before, baseline, app, served_app, served_identity, candidate, raw, report):
     """Save inside one forced update, then verify and edit the restored R15."""
     fault_dir, evidence = evidence / 'fault', evidence / 'failure'
     state = {}
@@ -188,15 +188,15 @@ def forced_cycle(*, root, data, evidence, fixture, before, baseline, app, r15_ap
         restored = observe(root, data)
         errors = rollback_errors(request=record['request'], job=job, journal=journal,
                                  before=baseline, after=restored, served=baseline['tuple'])
-        routes, types = hosted.page_routes(r15_app / 'dist')
-        routes.update(hosted.release_routes(r15_app, (r15_app / 'public/install-manifest.json').read_bytes()))
+        routes, types = hosted.page_routes(served_app / 'dist')
+        routes.update(hosted.release_routes(served_app, (served_app / 'public/install-manifest.json').read_bytes()))
         with hosted.Intercept(routes, python=sys.executable, types=types):
             build = live._get(hosted.ORIGIN + '/build.json')
             restored_manifest = live._get(hosted.ORIGIN + '/install-manifest.json')
         (evidence / 'restored-served-build.json').write_bytes(build)
         (evidence / 'restored-served-manifest.json').write_bytes(restored_manifest)
-        if (json.loads(build).get('app') != R15['app']
-                or restored_manifest != (r15_app / 'public/install-manifest.json').read_bytes()):
+        if (json.loads(build).get('app') != served_identity['app']
+                or restored_manifest != (served_app / 'public/install-manifest.json').read_bytes()):
             errors.append('restored served App does not match admitted R15')
         _, _, restored_version = journey.installation(root, data)
         if restored_version != journal.get('old'):
@@ -228,7 +228,7 @@ def forced_cycle(*, root, data, evidence, fixture, before, baseline, app, r15_ap
         report['active_stage'] = 'rollback_projection'
         if window_ok:
             try:
-                projected = capture_projection(data=data, fixture=current, app=r15_app, identity=R15,
+                projected = capture_projection(data=data, fixture=current, app=served_app, identity=served_identity,
                                                snapshot='after-rollback', position=2,
                                                evidence=evidence.parent / 'rollback_projection')
                 changes = differences(saved['saved']['projection']['snapshot']['projection'], projected['snapshot']['projection'])
@@ -285,8 +285,9 @@ def assemble_receipt(*, evidence, admission, fixture, baseline, state, candidate
     initial_projection = before['snapshot']['projection']
     expected_candidate = expected_move(initial_projection, clip_id='video', old_start=1, new_start=2)
     expected_final = expected_move(expected_candidate, clip_id='video', old_start=2, new_start=3)
-    restored = {**state['restored'], 'served_app_sha': R15['app']}
-    prior = {**baseline, 'served_app_sha': R15['app']}
+    served_identity = admission['installed']
+    restored = {**state['restored'], 'served_app_sha': served_identity['app']}
+    prior = {**baseline, 'served_app_sha': served_identity['app']}
     staged = state['staged']
     record = state['record']
     proof = {key: state[key] for key in ('phases', 'witness', 'installer_log', 'port')}
@@ -307,7 +308,7 @@ def assemble_receipt(*, evidence, admission, fixture, baseline, state, candidate
         'rollback_projection': rollback_projection,
         'old_edit': {'project': fixture['project'], 'timeline': fixture['timeline'],
                      'previous_revision': saved['revision'], 'revision': edited['revision'],
-                     'digest': edited['digest'], 'clip': 'video', 'position': 3, 'runtime': R15['runtime']},
+                     'digest': edited['digest'], 'clip': 'video', 'position': 3, 'runtime': served_identity['runtime']},
         'reupdate': {'record': reupdate, 'installed': final, 'served_app_sha': identity['app']},
         'final_projection': final_projection,
     }
@@ -340,7 +341,7 @@ def lifecycle_observation(*, root, data, evidence, app, agent, candidate, manife
             'service_manager_prerequisite': prerequisite, 'service_manager': manager}
 
 
-def collect(*, candidate, app, r15_app, agent, run_root, evidence):
+def collect(*, candidate, app, served_app, agent, run_root, evidence, served_release, served_app_sha):
     """Capture early stages in execution order; never interpret a partial run as a pass."""
     report = {'status': 'failed', 'stages': {name: 'not-run' for name in STAGES},
               'post_update_identity': 'not-run', 'failure': None, 'failures': {}, 'cleanup': 'not-run'}
@@ -357,17 +358,18 @@ def collect(*, candidate, app, r15_app, agent, run_root, evidence):
                 journey.assert_host_available('fresh-install', root, data)
                 from types import SimpleNamespace
                 prerequisite = journey.release1_manager_prerequisite(
-                    SimpleNamespace(job_id='direct-linux-r15-update-now', mode='direct'), evidence)
+                    SimpleNamespace(job_id='direct-linux-update-rollback', mode='direct'), evidence)
                 raw = (app / 'public/install-manifest.json').read_bytes()
                 manifest = json.loads(raw)
-                admit_candidate(manifest, candidate, raw)
+                admit_candidate(raw, candidate, served_release=served_release)
                 stage = 'admission'
-                routes, types = hosted.page_routes(r15_app / 'dist')
-                routes.update(hosted.release_routes(r15_app, (r15_app / 'public/install-manifest.json').read_bytes()))
+                routes, types = hosted.page_routes(served_app / 'dist')
+                routes.update(hosted.release_routes(served_app, (served_app / 'public/install-manifest.json').read_bytes()))
                 with hosted.Intercept(routes, python=sys.executable, types=types):
-                    admission = live.install_release15(app=r15_app, root=root, data=data,
-                                                       evidence=evidence / stage, origin=hosted.ORIGIN, served_release=15, served_app_sha=R15['app'], agent=agent)
-                errors = gates.admission({'stages': [{'stage': stage, **admission}]})
+                    admission = live.install_release15(app=served_app, root=root, data=data,
+                                                       evidence=evidence / stage, origin=hosted.ORIGIN, served_release=served_release, served_app_sha=served_app_sha, agent=agent)
+                served_identity = admission['installed']
+                errors = gates.admission({'served': {'release': served_release, 'app': served_app_sha}, 'stages': [{'stage': stage, **admission}]})
                 if errors:
                     raise ValueError('; '.join(errors))
                 _write(evidence / 'admission.json', admission)
@@ -386,16 +388,16 @@ def collect(*, candidate, app, r15_app, agent, run_root, evidence):
                 baseline = observe(root, data)
                 _write(evidence / 'pre-update-identity.json', baseline)
                 if (any(baseline['tuple'].get(k) != v for k, v in
-                        {'release': 15, 'agent': R15['agent'], 'runtime': R15['runtime']}.items())
+                        {'release': served_release, 'agent': served_identity['agent'], 'runtime': served_identity['runtime']}.items())
                         or baseline['manifest_sha256'] != hashlib.sha256(installed_manifest_bytes(
-                            (r15_app / 'public/install-manifest.json').read_bytes())).hexdigest()
+                            (served_app / 'public/install-manifest.json').read_bytes())).hexdigest()
                         or baseline['health'].get('status') != 'ok'
-                        or (baseline['health'].get('identity') or {}).get('release') != 15):
+                        or (baseline['health'].get('identity') or {}).get('release') != served_release):
                     raise ValueError('pre-update installation is not the admitted healthy R15')
                 report['stages']['baseline'] = 'pass'
                 before = None
                 try:
-                    before = capture_projection(data=data, fixture=fixture, app=r15_app, identity=R15,
+                    before = capture_projection(data=data, fixture=fixture, app=served_app, identity=served_identity,
                                                 snapshot='before-update', position=1, evidence=evidence / stage)
                     report['stages'][stage] = 'pass'
                 except Exception as exc:
@@ -408,7 +410,7 @@ def collect(*, candidate, app, r15_app, agent, run_root, evidence):
                 if build.get('app') != candidate['app']:
                     raise ValueError('hosted candidate build identity differs from candidate App checkout')
                 state = forced_cycle(root=root, data=data, evidence=evidence, fixture=fixture, before=before,
-                                     baseline=baseline, app=app, r15_app=r15_app, candidate=candidate,
+                                     baseline=baseline, app=app, served_app=served_app, served_identity=served_identity, candidate=candidate,
                                      raw=raw, report=report)
                 report['stages']['update'] = 'pass'
                 stage = 'reupdate'
@@ -484,18 +486,18 @@ def collect(*, candidate, app, r15_app, agent, run_root, evidence):
         staged.mkdir(parents=True, exist_ok=True)
         lifecycle = {
             'schema_version': 2, 'receipt_kind': 'release1-installed-lifecycle',
-            'job_id': 'direct-linux-r15-update-now', 'mode': 'direct',
-            'scenario': 'release15-then-update-now', 'status': 'fail',
+            'job_id': 'direct-linux-update-rollback', 'mode': 'direct',
+            'scenario': 'served-then-update-rollback', 'status': 'fail',
             'error': report['failure'] or 'incomplete R16 journey',
-            'r16_partial_report': report,
+            'update_partial_report': report,
         }
         if boundary is not None and report['cleanup'] == 'pass' and not report['failure']:
             try:
                 from .check_journey_evidence import _release1_row_errors
                 lifecycle.update(boundary, status='pass', final_cleanup='pass',
-                                 r16_receipt=json.loads((evidence / 'complete-receipt.json').read_text()))
-                contract = {'job_id': 'direct-linux-r15-update-now', 'mode': 'direct',
-                            'runner': 'ubuntu-24.04', 'shell': 'sh', 'leg': 'release15-then-update-now'}
+                                 update_receipt=json.loads((evidence / 'complete-receipt.json').read_text()))
+                contract = {'job_id': 'direct-linux-update-rollback', 'mode': 'direct',
+                            'runner': 'ubuntu-24.04', 'shell': 'sh', 'leg': 'served-then-update-rollback'}
                 errors = _release1_row_errors(candidate, contract, lifecycle)
             except Exception as exc:
                 errors = [f'{type(exc).__name__}: {exc}']
@@ -511,14 +513,16 @@ def collect(*, candidate, app, r15_app, agent, run_root, evidence):
     return report
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser()
-    for name in ('candidate', 'app', 'r15-app', 'agent', 'run-root', 'evidence'):
+    for name in ('candidate', 'app', 'served-app', 'agent', 'run-root', 'evidence'):
         parser.add_argument('--' + name, type=Path, required=True)
-    args = parser.parse_args()
+    parser.add_argument('--served-release', type=int, required=True)
+    parser.add_argument('--served-app-sha', required=True)
+    args = parser.parse_args(argv)
     with unwind_on_sigterm():
         report = collect(candidate=json.loads(args.candidate.read_text()), app=args.app.resolve(),
-                         r15_app=args.r15_app.resolve(), agent=args.agent.resolve(), run_root=args.run_root.resolve(), evidence=args.evidence.resolve())
+                         served_app=args.served_app.resolve(), agent=args.agent.resolve(), run_root=args.run_root.resolve(), evidence=args.evidence.resolve(), served_release=args.served_release, served_app_sha=args.served_app_sha)
     print(json.dumps(report, indent=2), flush=True)
     return 0 if report['status'] == 'pass' else 1
 

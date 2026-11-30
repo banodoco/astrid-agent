@@ -26,7 +26,7 @@ def test_workflow_job_ids_are_admitted_by_script_tables():
     direct = (*matrix.RELEASE1_MATRIX, *matrix.RELEASE11_UPDATE_MATRIX,
               *matrix.RELEASE13_UPDATE_MATRIX, *matrix.RELEASE13_KILLED_MATRIX,
               *matrix.FIX17_MATRIX, matrix.FIX17_RELOAD_INFLIGHT_ROW,
-              *matrix.RELEASE15_UPDATE_MATRIX)
+              matrix.UPDATE_JOURNEY_ROW)
     for row in direct:
         if row['mode'] == 'direct':
             assert matrix.validate_job(row['job_id'], row['mode']) == row
@@ -40,9 +40,9 @@ def test_r15_workflow_script_steps_reach_network_boundary(tmp_path):
     # module invocation, arguments and ordering. Only host probes and the first
     # network intercept are faked; the lookup and candidate checks stay real.
     (tmp_path / 'agent').symlink_to(ROOT, target_is_directory=True)
-    for directory in ('app/public', 'release15-app/public', 'release15-app/dist', 'candidate-agent', 'bin', 'fake'):
+    for directory in ('app/public', 'served-app/public', 'served-app/dist', 'candidate-agent', 'bin', 'fake'):
         (tmp_path / directory).mkdir(parents=True)
-    raw = json.dumps({'release': 16, 'agent': {'sha': 'a' * 40}, 'runtime': {'sha': 'b' * 40}}).encode()
+    raw = json.dumps({'release': 32, 'agent': {'sha': 'a' * 40}, 'runtime': {'sha': 'b' * 40}}).encode()
     (tmp_path / 'app/public/install-manifest.json').write_bytes(raw)
     artifacts = {}
     for name in ('public/install', 'public/install.sh', 'public/install.ps1'):
@@ -54,10 +54,10 @@ def test_r15_workflow_script_steps_reach_network_boundary(tmp_path):
     sha = subprocess.check_output(['git', '-C', 'app', 'rev-parse', 'HEAD'], cwd=tmp_path, text=True).strip()
     candidate = {'app': sha, 'agent': 'a' * 40, 'runtime': 'b' * 40, 'pinokio': 'd' * 40,
                  'manifest_sha256': hashlib.sha256(raw).hexdigest(), 'artifacts': artifacts}
-    (tmp_path / 'release15-app/public/install-manifest.json').write_text('{}')
-    (tmp_path / 'release15-app/public/install').write_text('fake installer')
+    (tmp_path / 'served-app/public/install-manifest.json').write_text('{}')
+    (tmp_path / 'served-app/public/install').write_text('fake installer')
     for name in ('index.html', 'build.json'):
-        (tmp_path / 'release15-app/dist' / name).write_text('{}')
+        (tmp_path / 'served-app/dist' / name).write_text('{}')
     for name in ('sudo', 'ffmpeg'):
         fake = tmp_path / 'bin' / name
         fake.write_text('#!/bin/sh\nexit 0\n')
@@ -73,21 +73,22 @@ def test_r15_workflow_script_steps_reach_network_boundary(tmp_path):
             def __enter__(self): raise RuntimeError('OFFLINE_NETWORK_BOUNDARY')
             def __exit__(self, *args): pass
         journey_hosted_update.Intercept = StopAtNetwork
+        journey_hosted_update.revert = lambda: []
     '''))
-    env = dict(os.environ, RUNNER_TEMP=str(tmp_path), JOURNEY_ROOT_NAME='astrid-r1-direct-linux-r15-update-now',
+    env = dict(os.environ, RUNNER_TEMP=str(tmp_path), RUN_ROOT=str(tmp_path / 'run'), SERVED_RELEASE='31', SERVED_APP_SHA='c' * 40,
                PYTHONPATH=f'{tmp_path}/fake:{ROOT}', PATH=f'{tmp_path}/bin:{os.environ["PATH"]}',
                CANDIDATE=json.dumps(candidate), GITHUB_OUTPUT=str(tmp_path / 'github-output'))
     def run(name):
         return subprocess.run(['bash', '-c', step(name)], cwd=tmp_path, env=env, text=True, capture_output=True)
-    for name in ('Initialize Release 15 attempt report', 'Freeze and validate candidate inputs',
-                 'Prepare Release 15 fixture media tool'):
+    (tmp_path / 'candidate.json').write_text(json.dumps(candidate))
+    for name in ('Initialize update journey report', 'Prepare fixture media'):
         result = run(name)
         assert result.returncode == 0, result.stdout + result.stderr
-    result = run('Run early Release 15 hosted journey')
+    result = run('Run hosted update and rollback journey')
     assert result.returncode == 1, result.stdout + result.stderr
-    report = json.loads((tmp_path / 'r16-attempt/report.json').read_text())
+    report = json.loads((tmp_path / 'update-attempt/report.json').read_text())
     assert report['failure'] == 'admission: RuntimeError: OFFLINE_NETWORK_BOUNDARY'
     assert report['status'] == 'failed'
     assert all(value != 'pass' for value in report['stages'].values())
-    result = run('Clean up Release 15 worker fault')
+    result = run('Clean up worker fault and hosted intercept')
     assert result.returncode == 0, result.stdout + result.stderr

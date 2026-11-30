@@ -914,8 +914,17 @@ def main(argv: list[str] | None = None) -> int:
     server.add_argument("--types")
     server.add_argument("--port", type=int, default=443)
     server.add_argument("--max-seconds", type=int, default=3600)
+    sub.add_parser("run-journey", help="run the installed update and rollback journey")
     sub.add_parser("revert", help="remove the hosts mapping and CA trust if a run left them behind")
-    args = parser.parse_args(argv)
+    args, remaining = parser.parse_known_args(argv)
+    if args.command == "run-journey":
+        if __package__:
+            from .journey_update_attempt import main as run_journey
+        else:
+            from journey_update_attempt import main as run_journey
+        return run_journey(remaining)
+    if remaining:
+        parser.error("unrecognized arguments: " + " ".join(remaining))
     if args.command == "revert":
         failures = revert()
         print(json.dumps({"clean": not failures, "problems": failures}))

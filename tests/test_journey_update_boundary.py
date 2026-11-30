@@ -7,8 +7,8 @@ from tests.test_journey_update_complete_receipt import complete_receipt
 def test_r16_lifecycle_boundary_requires_complete_candidate_bound_receipt():
     receipt = complete_receipt()
     candidate = {**receipt['candidate'], 'pinokio': '8' * 40}
-    contract = {'job_id': 'direct-linux-r15-update-now', 'mode': 'direct', 'runner': 'ubuntu-24.04',
-                'shell': 'sh', 'leg': 'release15-then-update-now'}
+    contract = {'job_id': 'direct-linux-update-rollback', 'mode': 'direct', 'runner': 'ubuntu-24.04',
+                'shell': 'sh', 'leg': 'served-then-update-rollback'}
     row = {'receipt_kind': 'release1-installed-lifecycle', 'status': 'pass', 'mode': 'direct',
            'scenario': contract['leg'], 'runner_image': 'ubuntu-24.04', 'shell': 'sh',
            'runner_provenance': {'RUNNER_OS': 'Linux', 'ImageOS': 'ubuntu24', 'ImageVersion': 'test'},
@@ -18,13 +18,13 @@ def test_r16_lifecycle_boundary_requires_complete_candidate_bound_receipt():
            'installed_tuple': {name: candidate[name] for name in ('app', 'agent', 'runtime')},
            'import_origins': {'astrid': '/installed'},
            'service_manager_prerequisite': {'required': True, 'outcome': 'pass', 'version': 'systemd 255', 'foreground_fallback': False},
-           'service_manager': {'manager': 'systemd-user', 'foreground_fallback': False}, 'r16_receipt': receipt}
+           'service_manager': {'manager': 'systemd-user', 'foreground_fallback': False}, 'update_receipt': receipt}
     assert _release1_row_errors(candidate, contract, row) == []
     bad = copy.deepcopy(row)
-    bad['r16_receipt']['stages'].pop()
+    bad['update_receipt']['stages'].pop()
     assert _release1_row_errors(candidate, contract, bad)
     bad = copy.deepcopy(row)
-    bad['r16_receipt']['candidate']['app'] = '0' * 40
+    bad['update_receipt']['candidate']['app'] = '0' * 40
     assert _release1_row_errors(candidate, contract, bad)
     bad = copy.deepcopy(row)
     bad['service_manager']['foreground_fallback'] = True
