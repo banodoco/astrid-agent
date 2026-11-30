@@ -119,6 +119,24 @@ def test_classify_compute(raw, kwargs, cause, fragments):
         assert "12.8" in result["works"]
 
 
+def test_sm_120_kernel_failure_recommends_manual_recovery():
+    raw = report(ok=False, arch_list=["sm_50", "sm_90"],
+                 operations={"matmul_fp32": False}, numeric_outputs={},
+                 error=failed("matmul_fp32", "CUDA error: no kernel image is available"))
+    result = classify(raw)
+    assert result["ok"] is False
+    assert result["cause"] == "wheel_arch_mismatch"
+    assert "no usable kernels" in result["message"]
+    assert "sm_120" in result["message"]
+    assert result["selected_device"] == DEVICE
+    assert result["operations"] == {"matmul_fp32": False}
+    assert result["numeric_outputs"] == {}
+    assert result["works"] == (
+        "Manually configure the selected ComfyUI environment with a PyTorch build "
+        "for CUDA 12.8 or newer that supports this GPU."
+    )
+
+
 @pytest.mark.parametrize("raw", [None, [], 1, "garbage", {}, {"schema": gpu.COMPUTE_SCHEMA,
     "devices": [None, {"name": [], "capability": [{}, []]}],
     "arch_list": [{}], "operations": {"matmul_fp32": []}, "error": [],
@@ -481,3 +499,213 @@ def test_compute_source_mismatch_and_truncated_error(torch_mock, capsys, monkeyp
     torch_mock.matmul.side_effect = RuntimeError("x" * 400)
     result = execute_script(capsys, monkeypatch)
     assert result["error"]["message"] == "x" * 300
+
+
+# R1.1 uses real Python processes and import resolution. This small package
+# performs CPU arithmetic with a CUDA-shaped interface, not physical CUDA.
+_R11_TORCH_SOURCE = '''
+from types import SimpleNamespace
+
+__version__ = "r11-cpu-import-fixture"
+version = SimpleNamespace(cuda="12.4", hip=None)
+float32, float16 = "float32", "float16"
+
+class Cuda:
+    index = None
+    def current_device(self): return 0 if self.index is None else self.index
+    def is_available(self): return True
+    def device_count(self): return 1
+    def get_device_name(self, index): return "R1.1 CPU arithmetic fixture"
+    def get_device_capability(self, index): return (8, 6)
+    def get_arch_list(self): return ["sm_86"]
+    def set_device(self, index):
+        assert index == 0
+        self.index = index
+    def synchronize(self, device):
+        assert device == "cuda:0" and self.index == 0
+cuda = Cuda()
+
+class Tensor:
+    def __init__(self, values, dtype, device="cpu"):
+        self.values, self.dtype, self.device = values, dtype, device
+    def to(self, *, device, dtype): return Tensor(self.values, dtype, device)
+    def cpu(self): return Tensor(self.values, self.dtype)
+    def float(self): return Tensor(self.values, float32, self.device)
+    def tolist(self): return self.values
+tensor = Tensor
+
+def matmul(left, right):
+    if R11_BROKEN:
+        raise RuntimeError("CUDA error: no kernel image is available (CPU fixture)")
+    assert left.device == right.device == "cuda:0"
+    return Tensor([[sum(a * b for a, b in zip(row, column))
+                    for column in zip(*right.values)] for row in left.values],
+                  left.dtype, left.device)
+
+def allclose(actual, expected, *, rtol, atol):
+    assert actual.device == expected.device == "cpu"
+    def close(a, b):
+        if isinstance(b, list):
+            return isinstance(a, list) and len(a) == len(b) and all(
+                close(x, y) for x, y in zip(a, b))
+        return abs(a - b) <= atol + rtol * abs(b)
+    return close(actual.values, expected.values)
+'''
+
+
+@pytest.fixture
+def r11_import_environment(tmp_path):
+    """Two importable Torch stand-ins, identical version, different behavior."""
+    import venv
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    root = tmp_path / "r11-comfy"
+    root.mkdir()
+    environment_root = root / "venv"
+    venv.EnvBuilder(with_pip=False, symlinks=os.name != "nt",
+                    system_site_packages=True).create(environment_root)
+    python = environment_root / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    environment = {key: value for key, value in os.environ.items()
+                   if not key.startswith("PYTHON")}
+    environment.update(PATH=str(python.parent), VIRTUAL_ENV=str(environment_root),
+                       CUDA_VISIBLE_DEVICES="0", CUDA_DEVICE_ORDER="PCI_BUS_ID")
+    # No pip, Torch download, GPU or nvidia-smi. The temporary interpreter's
+    # own site path is obtained by a real isolated Python invocation.
+    site = subprocess.run(
+        [str(python), "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+        cwd=root, env=environment, capture_output=True, text=True, check=True, timeout=10,
+    )
+    isolated_torch = Path(site.stdout.strip()) / "torch.py"
+    ordinary_torch = root / "torch.py"
+    isolated_torch.write_text("R11_BROKEN = False\n" + _R11_TORCH_SOURCE, encoding="utf-8")
+    ordinary_torch.write_text("R11_BROKEN = True\n" + _R11_TORCH_SOURCE, encoding="utf-8")
+    app = root / "main.py"
+    app.write_text('''import json, os, sys, torch
+result = {"origin": torch.__file__, "torch": torch.__version__,
+          "isolated": bool(sys.flags.isolated), "cwd": os.getcwd(),
+          "virtual_env": os.environ.get("VIRTUAL_ENV")}
+try:
+    left = torch.tensor([[1., 2.], [3., 4.]], dtype=torch.float32).to(
+        device="cuda:0", dtype=torch.float32)
+    right = torch.tensor([[2., 1.], [0., 3.]], dtype=torch.float32).to(
+        device="cuda:0", dtype=torch.float32)
+    result["numeric"] = torch.matmul(left, right).tolist()
+except RuntimeError as exc:
+    result["error"] = str(exc)
+print(json.dumps(result))
+''', encoding="utf-8")
+
+    def launch(*flags):
+        process = subprocess.run(
+            [str(python), *flags, str(app), "--port", "8000"], cwd=root,
+            env=environment, capture_output=True, text=True, check=True, timeout=10,
+        )
+        return json.loads(process.stdout)
+
+    # Prime bytecode before the no-write observations, including stdlib
+    # imports used by the real compute child. -I ignores PYTHONDONTWRITEBYTECODE.
+    subprocess.run(
+        [str(python), "-I", "-c", "import contextlib, importlib.metadata, json, subprocess, torch"],
+        cwd=root, env=environment, capture_output=True, check=True, timeout=10,
+    )
+    ordinary, isolated = launch(), launch("-I")
+    return SimpleNamespace(root=root, python=python, app=app, environment=environment,
+                           ordinary=ordinary, isolated=isolated,
+                           ordinary_torch=ordinary_torch, isolated_torch=isolated_torch,
+                           launch=launch)
+
+
+def test_r11_real_ordinary_and_isolated_imports_are_distinct(r11_import_environment):
+    selected = r11_import_environment
+    assert selected.ordinary["origin"] == str(selected.ordinary_torch)
+    assert selected.isolated["origin"] == str(selected.isolated_torch)
+    assert selected.ordinary["torch"] == selected.isolated["torch"]
+    assert selected.ordinary["isolated"] is False
+    assert selected.isolated["isolated"] is True
+    assert "no kernel image" in selected.ordinary["error"]
+    assert "numeric" not in selected.ordinary
+    assert selected.isolated["numeric"] == [[2., 7.], [6., 15.]]
+    assert "error" not in selected.isolated
+    # This is the genuine isolated-child success that used to be incorrectly
+    # promoted to readiness for the ordinary process above.
+    result = gpu.probe_compute(
+        str(selected.python), device="cuda:0", required_operations=["matmul_fp32"],
+        environ=selected.environment, cwd=selected.root,
+    )
+    assert result["ok"] is True
+    assert result["torch"] == selected.isolated["torch"]
+    assert result["numeric_outputs"] == {"matmul_fp32": selected.isolated["numeric"]}
+    assert result["operations"] == {"matmul_fp32": True}
+
+
+def test_r11_selected_probe_keeps_explicit_startup_context(tmp_path):
+    environment = {"VIRTUAL_ENV": "/selected/venv", "LD_LIBRARY_PATH": "relative-libraries",
+                   "CUDA_VISIBLE_DEVICES": "3,2"}
+    runner = MagicMock(return_value=subprocess.CompletedProcess(
+        [], 0, json.dumps(report(cuda_visible_devices="3,2", cuda_device_order=None)), "",
+    ))
+    result = gpu.probe_compute(**CONTEXT, run=runner, environ=environment, cwd=tmp_path)
+    assert result["ok"] is True
+    assert runner.call_args.args[0][:3] == [sys.executable, "-I", "-c"]
+    assert runner.call_args.kwargs["env"] == environment
+    assert runner.call_args.kwargs["cwd"] == tmp_path
+
+
+@pytest.mark.parametrize("prestartup", [False, True])
+def test_r112_loaded_torch_runs_in_current_process_without_reimport(
+    r11_import_environment, monkeypatch, prestartup,
+):
+    import importlib.util
+
+    environment = r11_import_environment
+    source = environment.ordinary_torch if prestartup else environment.isolated_torch
+    spec = importlib.util.spec_from_file_location("torch", source)
+    torch = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(torch)
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.chdir(environment.root)
+    for name in ("PATH", "VIRTUAL_ENV", "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER"):
+        monkeypatch.setenv(name, environment.environment[name])
+    before = (list(sys.argv), os.getcwd(), dict(os.environ), sys.stdout, torch.cuda.current_device())
+    result = gpu.probe_compute(
+        sys.executable, device="cuda:0", required_operations=["matmul_fp32"],
+        environ=os.environ, cwd=environment.root, torch_module=torch,
+        run=lambda *a, **kw: pytest.fail("the retained module must not launch another Python"),
+    )
+    assert result["execution_kind"] == "selected_process" and result["execution_pid"] == os.getpid()
+    assert result["torch"] == environment.isolated["torch"]
+    assert result["requested_interpreter"] == sys.executable and result["device"] == "cuda:0"
+    assert result["required_operations"] == ["matmul_fp32"]
+    assert (list(sys.argv), os.getcwd(), dict(os.environ), sys.stdout, torch.cuda.current_device()) == before
+    assert sys.modules["torch"] is torch and torch.__file__ == str(source)
+    if prestartup:
+        assert result["ok"] is False and result["cause"] == "wheel_arch_mismatch"
+        assert result["operations"] == {"matmul_fp32": False} and result["numeric_outputs"] == {}
+        assert "no usable kernels" in result["message"]
+    else:
+        assert result["ok"] is True and result["cause"] is None
+        assert result["operations"] == {"matmul_fp32": True}
+        assert result["numeric_outputs"] == {"matmul_fp32": [[2., 7.], [6., 15.]]}
+
+
+@pytest.mark.parametrize("mismatch", ["module", "interpreter", "cwd"])
+def test_r112_live_probe_refuses_wrong_binding_without_child_fallback(tmp_path, monkeypatch, mismatch):
+    from types import ModuleType
+
+    torch = ModuleType("torch")
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    kwargs = {"python": sys.executable, "cwd": os.getcwd(), "torch_module": torch}
+    if mismatch == "module":
+        kwargs["torch_module"] = ModuleType("other_torch")
+    elif mismatch == "interpreter":
+        kwargs["python"] = str(tmp_path / "different-python")
+    else:
+        kwargs["cwd"] = tmp_path
+    result = gpu.probe_compute(
+        **kwargs, device="cuda:0", required_operations=["matmul_fp32"],
+        run=lambda *a, **kw: pytest.fail("a refused live binding must never fall back to a child"),
+    )
+    assert result["ok"] is False
+    assert "execution_kind" not in result and "execution_pid" not in result
+    assert result["operations"] == {} and result["numeric_outputs"] == {}

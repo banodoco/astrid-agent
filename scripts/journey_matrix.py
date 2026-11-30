@@ -62,6 +62,7 @@ RELEASE13_UPDATE_MATRIX: Final = (
     {"job_id": RELEASE13_WINDOWS_JOB_ID, "mode": "direct", "runner": "windows-2022", "shell": "powershell.exe", "os": "windows", "leg": "release13-then-update"},
 )
 RELEASE13_UPDATE_JOB_IDS: Final = tuple(row["job_id"] for row in RELEASE13_UPDATE_MATRIX)
+UPDATE_JOURNEY_ROW: Final = {"job_id": "direct-linux-update-rollback", "mode": "direct", "runner": "ubuntu-24.04", "shell": "sh", "os": "linux", "leg": "served-then-update-rollback"}
 # The candidate update is forcibly terminated on an owned Windows runner at an
 # observed durable checkpoint; a retry must restore the Release 13 installation.
 RELEASE13_KILLED_LEG: Final = "release13-then-killed-update"
@@ -313,7 +314,7 @@ def release1_job(job_id: str) -> dict:
     of RELEASE1_MATRIX or its aggregate.
     """
     for row in (*_ADMITTED_JOBS, *RELEASE1_MATRIX, *FIX17_MATRIX, FIX17_RELOAD_INFLIGHT_ROW,
-                *RELEASE1_1_PINOKIO_MATRIX):
+                *RELEASE1_1_PINOKIO_MATRIX, *RELEASE11_UPDATE_MATRIX, UPDATE_JOURNEY_ROW):
         if row["job_id"] == job_id:
             return dict(row)
     raise ValueError(f"Unknown Release-1 journey job: {job_id}")

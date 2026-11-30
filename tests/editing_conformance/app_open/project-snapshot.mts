@@ -41,7 +41,7 @@ async function main() {
     tracks: loaded.tracks.map(track => pick(track, ['id', 'kind', 'label'])),
     clipOrder: loaded.clipOrder, clips,
     rows: loaded.rows.map(row => ({id: row.id, actions: row.actions.map(a => pick(a, ['id', 'start', 'end']))}))};
-  // R15-incompatible fields are not inferred; these are volatile provider fields.
+  // Fields unknown to the served release are not inferred; these are volatile provider fields.
   const result = {format_version: 1, agent_sha: agentSha, app_sha: appSha, snapshot,
     source_bundle_sha256: createHash('sha256').update(JSON.stringify(sorted(seed.bundle))).digest('hex'),
     projection, excluded_fields: [
