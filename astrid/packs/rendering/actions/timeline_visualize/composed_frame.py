@@ -12,6 +12,7 @@ from astrid.pack_api import checkout_root
 CHECKOUT_ROOT = checkout_root()
 
 import copy
+from collections import Counter
 import hashlib
 import json
 import os
@@ -1176,13 +1177,17 @@ class RemotionFrameProvider:
         grab_misses: list[tuple[FrameGrab, str, Path]] = []
         cached = 0
         cached_grabs = 0
+        fallback_reasons: Counter[str] = Counter()
         config = _snapshot_config(self.snapshot)
         for card in cards:
             frame = int(card["frame"])
             # Frames the FFmpeg backend can draw never lease Remotion. Bounds
             # sidecars and scene labels are Remotion-only facts.
             grab = None if self.wants_bounds else plan_frame_grab(
-                config, frame, assets_path=self.assets_path, theme_path=self.theme_path)
+                config, frame, assets_path=self.assets_path, theme_path=self.theme_path,
+                materialized_root=self.materialized_root,
+                materialized_objects=self.materialized_objects,
+                fallback_reasons=fallback_reasons)
             key = grab.cache_key(resolution) if grab is not None else frame_cache_key(self.snapshot, frame, resolution)
             destination = out_root / str(card["image"])
             # Bounds sidecars still require a fresh capture. PNG-only entries
@@ -1215,6 +1220,7 @@ class RemotionFrameProvider:
                     for grab, key, destination in grab_misses:
                         if grab.frame not in grabbed:
                             # The grab failed (e.g. a seek past the source): Remotion still can.
+                            fallback_reasons["grab_failed"] += 1
                             misses.append((grab.frame, frame_cache_key(self.snapshot, grab.frame, resolution),
                                            destination))
                             continue
@@ -1277,7 +1283,8 @@ class RemotionFrameProvider:
             "renderer": RENDERER_IDENTITY if remotion_used else FFMPEG_RENDERER_IDENTITY,
             "renderers": ([RENDERER_IDENTITY] if remotion_used else [])
                          + ([FFMPEG_RENDERER_IDENTITY] if fresh_grabs + cached_grabs else []),
-            "ffmpeg_frame_grabs": {"fresh": fresh_grabs, "cached": cached_grabs},
+            "ffmpeg_frame_grabs": {"fresh": fresh_grabs, "cached": cached_grabs,
+                                    "fallback_reasons": dict(fallback_reasons)},
             "renderer_environment": (renderer_environment_identity(_snapshot_config(self.snapshot))
                                      if remotion_used else FFMPEG_RENDERER_IDENTITY),
             "findings": list(getattr(

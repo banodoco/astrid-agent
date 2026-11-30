@@ -8,6 +8,7 @@ decoded from a full FFmpeg render.
 from __future__ import annotations
 
 import json
+import hashlib
 import re
 import shutil
 import subprocess
@@ -24,6 +25,7 @@ from astrid.packs.rendering.actions.timeline_visualize.composed_frame import (
 )
 from astrid.packs.rendering.actions.timeline_visualize.ffmpeg_frame_grab import (
     FFMPEG_RENDERER_IDENTITY,
+    _managed_asset_path,
 )
 from astrid.packs.rendering.actions.timeline_visualize.filmstrip_cards import build_filmstrip_pack
 from astrid.packs.rendering.actions.timeline_visualize.filmstrip_options import filmstrip_options
@@ -166,6 +168,61 @@ def test_second_request_is_served_from_the_cache_under_the_frame_grab_identity(t
     assert len(list(cache.root.glob("*.png"))) == 1
 
 
+def test_managed_media_grab_uses_only_materialized_object_and_reports_multiple_picture_fallback(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(composed_frame, "frame_cache_key", lambda *a, **k: "ef" * 32)
+    monkeypatch.setattr(composed_frame, "_render_registry_cache_inputs", lambda *a, **k: ([], "test-registry"))
+    timeline, sources = _media_project(tmp_path)
+    provider = _provider(tmp_path, timeline, sources, FrameCaptureCache(tmp_path / "cache"))
+    registry = json.loads(provider.assets_path.read_text())
+    raw = (provider.assets_path.parent / sources["v2"]["file"]).read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    registry["assets"]["v2"] = {"media_id": "sha256:" + digest, "sha256": digest, "type": "video/mp4"}
+    provider.assets_path.write_text(json.dumps(registry))
+    root = tmp_path / "managed-objects"
+    root.mkdir()
+    staged = root / "object"
+    staged.write_bytes(raw)
+    provider.materialized_root = root
+    provider.materialized_objects = {"sha256:" + digest: str(staged)}
+
+    capture = provider.capture([{"frame": 20 * FPS, "image": "frames/managed.png"}], tmp_path / "managed-out", None)
+    assert capture["ffmpeg_frame_grabs"]["fresh"] == 1
+    assert provider.worker.started is False
+
+    two = json.loads(json.dumps(timeline))
+    other = dict(two["clips"][2]); other.update(id="overlap", track="T2")
+    two["tracks"].append({"id": "T2", "kind": "visual"})
+    two["clips"].append(other)
+    provider.snapshot["config"] = two
+    def fake_remotion(frames, output_dir, resolution):
+        paths = {}
+        for frame in frames:
+            paths[frame] = Path(output_dir) / f"frame-{frame}.png"
+            Image.new("RGB", (320, 180), "#123456").save(paths[frame])
+        return paths
+    provider.worker.renderer = fake_remotion
+    capture = provider.capture([{"frame": 20 * FPS, "image": "frames/two.png"}], tmp_path / "two-out", None)
+    assert capture["ffmpeg_frame_grabs"]["fallback_reasons"]["not_exactly_one_picture_clip"] == 1
+
+
+def test_managed_asset_path_rejects_outside_root_and_symlinks(tmp_path: Path) -> None:
+    data = b"authorized managed media"
+    digest = hashlib.sha256(data).hexdigest()
+    root = tmp_path / "root"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.write_bytes(data)
+    entry = {"sha256": digest}
+    with pytest.raises(ValueError):
+        _managed_asset_path(entry, media_id="media", materialized_root=root,
+                            materialized_objects={"media": outside})
+    link = root / "link"
+    link.symlink_to(outside)
+    with pytest.raises(ValueError):
+        _managed_asset_path(entry, media_id="media", materialized_root=root,
+                            materialized_objects={"media": link})
+
+
 def test_a_frame_inside_a_text_entrance_clip_still_goes_to_remotion(tmp_path: Path, monkeypatch) -> None:
     timeline, sources = _media_project(tmp_path)
     timeline["tracks"].append({"id": "T1", "kind": "visual"})
@@ -195,5 +252,7 @@ def test_a_frame_inside_a_text_entrance_clip_still_goes_to_remotion(tmp_path: Pa
              {"frame": 10 * FPS, "image": "frames/before-title.png"}]
     capture = provider.capture(cards, tmp_path / "out", None)
     assert calls == [(20 * FPS,)]
-    assert capture["ffmpeg_frame_grabs"] == {"fresh": 1, "cached": 0}
+    assert capture["ffmpeg_frame_grabs"]["fresh"] == 1
+    assert capture["ffmpeg_frame_grabs"]["cached"] == 0
+    assert capture["ffmpeg_frame_grabs"]["fallback_reasons"]["not_exactly_one_picture_clip"] == 1
     assert capture["renderers"] == [composed_frame.RENDERER_IDENTITY, FFMPEG_RENDERER_IDENTITY]
