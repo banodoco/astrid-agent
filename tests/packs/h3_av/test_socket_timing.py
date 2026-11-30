@@ -67,3 +67,9 @@ def test_progress_and_depth_are_not_converted_as_clip_seconds():
     assert _convert(12, clock='block_depth') == 12
     with pytest.raises(ValueError, match='between zero and one'):
         _convert(2, clock='denoising_progress')
+
+
+@pytest.mark.parametrize('clock', ['reference_media_time', 'out_of_canvas_position'])
+def test_clocks_without_source_or_spatial_maps_refuse_explicitly(clock):
+    with pytest.raises(ValueError, match=f"clock '{clock}' requires an explicit source or spatial map"):
+        _convert(0, clock=clock)
