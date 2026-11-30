@@ -285,3 +285,26 @@ def test_default_addon_selection_does_not_take_over_existing_default_during_expl
     )
     assert result.pack_ids == ("host", "new")
     assert result.skipped == (("host", "old", "retained_origin"),)
+
+
+def test_install_defaults_selects_only_reachable_approved_companions(repo, packs_root):
+    manifest_path = repo.work / "default_one" / "pack.yaml"
+    manifest_path.write_text(
+        manifest_path.read_text() + "default_addons: [default_two, absent]\n", encoding="utf-8")
+    repo.publish()
+    data = repo.defaults_manifest(("default_one", "default_two", "user_owned"))
+    data["requested_packs"] = ["default_one"]
+    previews = []
+    result = install_defaults(data, packs_root=packs_root, python_packages={},
+                              consent=lambda changes: previews.append(changes) or True)
+    assert result is not None
+    assert set(result.paths) == {"default_one", "default_two"}
+    assert result.default_addons.pack_ids == ("default_one", "default_two")
+    assert result.default_addons.skipped == (("default_one", "absent", "missing_approved_pin"),)
+    assert len(previews) == 1
+    assert set(previews[0]["packs"]) == {"default_one", "default_two"}
+    for pack_id, path in result.paths.items():
+        pin = read_pin(path / "PIN")
+        assert pin["origin"] == "default"
+        assert pin["commit"] == repo.commit
+        assert pin["digest"] == data["packs"][pack_id]["digest"]

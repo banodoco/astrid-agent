@@ -140,3 +140,63 @@ def test_pending_pack_add_reports_only_the_known_transaction_state(tmp_path, mon
 
     assert cli_manage._handle_add(args) == 0
     assert capsys.readouterr().out.splitlines()[-1] == "The pack is installed. Host refresh is pending."
+
+
+@pytest.mark.parametrize("approval", ["approved", "legacy", "foreign", "absent", "declined"])
+def test_explicit_add_reviews_exact_approved_companions(tmp_path, monkeypatch, capsys, approval):
+    from astrid.core.pack.cli import main as packs_cli_main
+    from astrid.core.pack.identity import pack_digest, read_pin
+    from astrid.core.pack.transaction import read_group
+    from tests.core.pack.test_defaults import Repository
+
+    repo = Repository(tmp_path / "source")
+    repo.write_pack("ordinary_host", "host")
+    repo.write_pack("toolkit", "toolkit")
+    host = repo.work / "ordinary_host" / "pack.yaml"
+    host.write_text(host.read_text() + "default_addons: [toolkit]\n", encoding="utf-8")
+    addon = repo.work / "toolkit" / "pack.yaml"
+    addon.write_text(addon.read_text() + "dependencies: {packs: [ordinary_host]}\n"
+                     "permissions: [{id: network, reason: Companion review marker.}]\n", encoding="utf-8")
+    repo.publish()
+    pin = repo.defaults_manifest(("toolkit",))["packs"]["toolkit"]
+    digest = pin["digest"]
+    if approval == "legacy":
+        pin = {"commit": pin["commit"], "digest": digest}
+    elif approval == "foreign":
+        pin = {**pin, "repo": "https://example.invalid/never-fetch.git"}
+    snapshot = tmp_path / "approved.json"
+    snapshot.write_text(json.dumps({} if approval == "absent" else {"toolkit": pin}), encoding="utf-8")
+    monkeypatch.setenv("ASTRID_RELEASE_PACK_PINS", str(snapshot))
+    monkeypatch.setenv("ASTRID_PACKS_PATH", "")
+    root = tmp_path / "Astrid" / "packs"
+    prompts = []
+
+    def confirm(prompt):
+        prompts.append(prompt)
+        output = capsys.readouterr().out
+        assert "Pack: ordinary_host" in output
+        if approval in {"approved", "declined"}:
+            assert "Default companion: toolkit" in output
+            assert digest in output
+            assert "Companion review marker." in output
+        else:
+            assert "Optional companion toolkit for ordinary_host not selected:" in output
+            assert "different_source" in output if approval == "foreign" else "missing_approved_pin" in output
+            assert "Default companion: toolkit" not in output
+        return "no" if approval == "declined" else "yes"
+
+    monkeypatch.setattr("builtins.input", confirm)
+    status = packs_cli_main(["add", str(repo.bare), "--pack-id", "ordinary_host",
+                             "--subpath", "ordinary_host", "--revision", repo.commit,
+                             "--packs-root", str(root)])
+    assert len(prompts) == 1
+    if approval == "declined":
+        assert status == 2
+        assert not root.exists() or not list(root.iterdir())
+    else:
+        assert status == 0
+        result = read_group(root)
+        assert result.revision == 1
+        assert set(result.paths) == ({"ordinary_host", "toolkit"} if approval == "approved" else {"ordinary_host"})
+        if approval == "approved":
+            assert read_pin(result.paths["toolkit"] / "PIN")["digest"] == digest

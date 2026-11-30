@@ -3378,3 +3378,79 @@ def test_group_add_survives_deferred_install_cleanup(repo, packs_root, monkeypat
     assert not list(packs_root.glob(".install-*"))
     for path in residues:
         real_remove(path)
+
+
+@pytest.mark.parametrize("defect", ["hard_cycle", "invalid_extension", "missing_owner"])
+def test_soft_companion_selection_keeps_hard_dependency_and_p1_admission(repo, packs_root, defect, monkeypatch):
+    from astrid.core.pack import transaction
+
+    install(repo, packs_root, refresh=accepted_refresh)
+    before = tree_snapshot(packs_root)
+    host = repo.work / "ordinary_host"
+    companion = repo.work / "toolkit"
+    host.mkdir()
+    companion.mkdir()
+    host_deps = ("toolkit",) if defect == "hard_cycle" else ()
+    child_deps = () if defect == "missing_owner" else ("ordinary_host",)
+    (host / "pack.yaml").write_text(
+        manifest("ordinary_host", host_deps) + "default_addons: [toolkit]\n", encoding="utf-8")
+    (companion / "pack.yaml").write_text(manifest("toolkit", child_deps), encoding="utf-8")
+    if defect != "hard_cycle":
+        _provider_point(host)
+        contribution = _provider_contribution(companion, "ordinary_host")
+        if defect == "invalid_extension":
+            contribution.write_text("api: [\n", encoding="utf-8")
+    repo.publish()
+    pins = {"toolkit": {"repo": str(repo.bare), "commit": repo.commit,
+                        "digest_rule": "pack-tree-v1", "digest": pack_digest(companion)}}
+    calls = []
+
+    def forbidden(*args, **kwargs):
+        calls.append("builder")
+        raise AssertionError("refusal must precede build")
+
+    monkeypatch.setattr(transaction, "build_pack_assets", forbidden)
+    with pytest.raises(PackInstallError) as caught:
+        install_group(source=repo.bare, revision=repo.commit,
+                      packs={"ordinary_host": "ordinary_host"}, approved_pins=pins,
+                      packs_root=packs_root, python_packages={},
+                      consent=lambda preview: calls.append("consent") or True)
+    assert caught.value.code == ("cycle" if defect == "hard_cycle" else "invalid_extension")
+    assert not calls
+    assert tree_snapshot(packs_root) == before
+
+
+def test_soft_companion_selection_does_not_fetch_unapproved_or_foreign_sources(repo, packs_root, monkeypatch):
+    from astrid.core.pack import transaction
+
+    host = repo.work / "ordinary_host"
+    companion = repo.work / "toolkit"
+    host.mkdir()
+    companion.mkdir()
+    (host / "pack.yaml").write_text(
+        manifest("ordinary_host") + "default_addons: [toolkit, foreign, unapproved]\n", encoding="utf-8")
+    (companion / "pack.yaml").write_text(manifest("toolkit", ("ordinary_host",)), encoding="utf-8")
+    repo.publish()
+    pins = {
+        "toolkit": {"repo": str(repo.bare), "commit": repo.commit, "digest_rule": "pack-tree-v1",
+                    "digest": pack_digest(companion)},
+        "foreign": {"repo": "https://example.invalid/never-fetch.git", "commit": repo.commit,
+                    "digest_rule": "pack-tree-v1", "digest": "1" * 64},
+    }
+    calls = []
+    fetch = transaction._fetch_tree
+
+    def observed(work, source, revision, subpath, stage, provenance=None):
+        calls.append((source, revision, subpath))
+        return fetch(work, source, revision, subpath, stage, provenance)
+
+    monkeypatch.setattr(transaction, "_fetch_tree", observed)
+    result = install_group(source=repo.bare, revision=repo.commit, packs={"ordinary_host": "ordinary_host"},
+                           approved_pins=pins, packs_root=packs_root, python_packages={})
+    assert set(result.paths) == {"ordinary_host", "toolkit"}
+    assert calls == [(repo.bare.as_uri(), repo.commit, "ordinary_host"),
+                     (repo.bare.as_uri(), repo.commit, "toolkit")]
+    assert result.default_addons.skipped == (
+        ("ordinary_host", "foreign", "different_source"),
+        ("ordinary_host", "unapproved", "missing_approved_pin"),
+    )
