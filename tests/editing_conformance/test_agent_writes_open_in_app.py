@@ -1133,8 +1133,8 @@ def assert_pool_selection(loaded, pin):
 
 def assert_word_anchor(loaded, choice):
     clip = next(c for c in loaded['config']['clips'] if c['id'] == 'video')
-    anchors = clip['app']['astrid']['word_anchors']
-    assert anchors['on'] == choice
+    anchors = clip.get('app', {}).get('astrid', {}).get('word_anchors', {})
+    assert anchors.get('on') == choice
 
 
 def load_provider_seed(path, seed):
