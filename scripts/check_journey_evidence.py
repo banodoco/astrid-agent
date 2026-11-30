@@ -1329,6 +1329,17 @@ def _release1_row_errors(candidate, contract, row):
             errors.extend(_release13_killed_errors(job_id, row, candidate))
         elif contract.get("leg") in FIX17_BROWSER_LEGS:
             errors.extend(_fix17_browser_errors(job_id, contract, row, candidate))
+        elif contract.get("leg") == "served-then-update-rollback":
+            if __package__:
+                from .journey_update_receipts import receipt_errors
+            else:
+                from journey_update_receipts import receipt_errors
+            receipt = row.get("update_receipt")
+            errors.extend(f"{job_id}: {error}" for error in receipt_errors(receipt))
+            embedded = receipt.get('candidate') if isinstance(receipt, dict) else None
+            if not isinstance(embedded, dict) or any(embedded.get(name) != candidate.get(name)
+                                                      for name in ('app', 'agent', 'runtime', 'manifest_sha256')):
+                errors.append(f"{job_id}: update receipt candidate does not match the frozen tuple")
         elif not fresh:
             if row.get("scenario") != "r0-handoff-then-update":
                 errors.append(f"{job_id}: direct receipt did not run the r0-handoff-then-update leg")

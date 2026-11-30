@@ -165,8 +165,16 @@ on:
         description: Explicit JSON tuple with app/agent/runtime/pinokio SHAs and manifest_sha256 for local M4-6
         required: false
         type: string
+      served_release:
+        description: Integer release number of the served manifest
+        required: false
+        type: string
+      served_app_sha:
+        description: Full commit SHA captured in the served App build
+        required: false
+        type: string
       update_rollback_only:
-        description: Run only the Release 14 to candidate update, forced-rollback and update-again leg on ubuntu-24.04 (requires candidate)
+        description: Run the served-to-candidate update and rollback leg (requires served inputs and candidate)
         required: false
         default: false
         type: boolean
@@ -317,6 +325,7 @@ jobs:
         shell: bash
         env:
           CANDIDATE: ${{ steps.automatic_candidate.outputs.candidate || inputs.candidate }}
+          EXPLICIT_CANDIDATE: ${{ inputs.candidate || '' }}
           DRIVER_AGENT_REF: ${{ github.workflow_sha }}
           WORKFLOW_REPOSITORY: ${{ github.repository }}
           # The pinned default is for automatic push/schedule runs only; a dispatched or called direct row must name it.
@@ -336,6 +345,8 @@ jobs:
           M4_6_ENABLED: ${{ inputs.m4_6_enabled || false }}
           M4_6_CANDIDATE: ${{ inputs.m4_6_candidate || '' }}
           UPDATE_ROLLBACK_ONLY: ${{ inputs.update_rollback_only || false }}
+          SERVED_RELEASE: ${{ inputs.served_release || '' }}
+          SERVED_APP_SHA: ${{ inputs.served_app_sha || '' }}
         run: |
           python3 - <<'PY'
           import json, os, re
@@ -368,6 +379,14 @@ jobs:
                                        or os.environ["M4_5_ENABLED"].lower() == "true"
                                        or os.environ["M4_4A_BACKEND_ONLY"].lower() == "true"):
               raise SystemExit("update_rollback_only cannot be combined with another leg selection")
+          if update_rollback_only:
+              if not os.environ.get("EXPLICIT_CANDIDATE", ""):
+                  raise SystemExit("update_rollback_only requires an explicit candidate JSON")
+              if not re.fullmatch(r"[1-9][0-9]*", os.environ["SERVED_RELEASE"]):
+                  raise SystemExit("served_release must be a positive integer")
+              for key in ("SERVED_APP_SHA", "OLD_LAUNCHER_REF", "STOPPED_PATH_AGENT_REF"):
+                  if not re.fullmatch(r"[0-9a-f]{40}", os.environ[key]):
+                      raise SystemExit(key + " must be a full SHA")
           if not pinokio_only:
               if old_launcher != "bbba620e3d89eeff8021417f365e6ea584203105" and not update_rollback_only:
                   raise SystemExit("the approved old_launcher_ref SHA is required")
@@ -1572,39 +1591,49 @@ jobs:
           if-no-files-found: warn
 
   update_rollback:
-    # Real Release 14 install -> candidate update forced to fail its health step -> Release 14 restored -> update again.
-    # Design and evidence: docs/qualification/update-rollback-leg.md. Receipts are checked by journey_update_rollback.py.
     if: needs.config.outputs.update_rollback_only == 'true'
     needs: config
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     env:
       ASTRID_CI_EXPECTED_RUNNER: ubuntu-24.04
+      PYTHONPATH: ${{ github.workspace }}/agent
     steps:
-      - name: Set the run root (the runner context is not available in job-level env)
-        run: echo "RUN_ROOT=$RUNNER_TEMP/astrid-r1-update-rollback-linux" >> "$GITHUB_ENV"
-      - name: Check out reviewed Agent receipt harness
+      - name: Set the update run root
+        run: echo "RUN_ROOT=$RUNNER_TEMP/astrid-update-rollback" >> "$GITHUB_ENV"
+      - name: Check out reviewed Agent harness
         uses: actions/checkout@v4
         with:
           repository: banodoco/astrid-agent
           ref: ${{ needs.config.outputs.driver_agent_ref }}
           path: agent
           persist-credentials: false
-      - name: Check out frozen candidate App
+      - name: Initialize update journey report
+        run: |
+          mkdir -p "$RUNNER_TEMP/update-attempt"
+          python - <<'PYCODE'
+          import json, os
+          from pathlib import Path
+          from scripts.journey_update_receipts import STAGES
+          report = {'status': 'failed', 'stages': {name: 'not-run' for name in STAGES},
+                    'post_update_identity': 'not-run', 'failure': 'prerequisites: not completed', 'cleanup': 'not-run'}
+          Path(os.environ['RUNNER_TEMP'], 'update-attempt', 'report.json').write_text(json.dumps(report, indent=2) + '\n')
+          PYCODE
+      - name: Check out candidate App
         uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/astrid-app
           ref: ${{ fromJSON(needs.config.outputs.candidate).app }}
           path: app
           persist-credentials: false
-      - name: Check out the published Release 14 App
+      - name: Check out served App
         uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/astrid-app
-          ref: e0da794ac9d26a808ab4082b29f60408b66b3a4c
-          path: r14-app
+          ref: ${{ inputs.served_app_sha }}
+          path: served-app
           persist-credentials: false
-      - name: Check out frozen candidate Agent with full history
+      - name: Check out candidate Agent
         uses: actions/checkout@v4
         with:
           repository: banodoco/astrid-agent
@@ -1613,34 +1642,97 @@ jobs:
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
-      - name: Make the Release 14 Agent commit readable (its installer is asked about --yes)
-        run: git -C candidate-agent fetch --no-tags origin c0ad6b54aadd21630d98bb5039613e37efe92a8f
+      - name: Check out candidate Runtime
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/astrid-runtime
+          ref: ${{ fromJSON(needs.config.outputs.candidate).runtime }}
+          path: runtime
+          persist-credentials: false
+      - name: Check out candidate Pinokio
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/astrid-pinokio
+          ref: ${{ fromJSON(needs.config.outputs.candidate).pinokio }}
+          path: pinokio
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Establish isolated Linux user service manager
-        timeout-minutes: 3
-        run: bash agent/scripts/ci_linux_user_manager.sh "$RUN_ROOT"
-      - name: Run the update, forced-rollback and update-again leg
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20.19.4
+      - name: Validate candidate and fetch served installer source
         env:
           CANDIDATE: ${{ needs.config.outputs.candidate }}
         run: |
+          set -euo pipefail
           printf '%s' "$CANDIDATE" > "$RUNNER_TEMP/candidate.json"
-          python -u agent/scripts/journey_update_rollback.py run \
-            --candidate "$RUNNER_TEMP/candidate.json" --app-checkout "$PWD/app" --r14-app-checkout "$PWD/r14-app" \
-            --candidate-agent-checkout "$PWD/candidate-agent" \
-            --media "$PWD/agent/tests/fixtures/reshape/hype_regression/poster.png" \
-            --run-root "$RUN_ROOT" --root "$RUN_ROOT/program" --data-root "$RUN_ROOT/data"
-      - name: Fail closed on any missing or failed receipt
+          python agent/scripts/check_journey_evidence.py --candidate "$RUNNER_TEMP/candidate.json" --app-checkout app --prepare-only
+          served_agent=$(python -c 'import json; print(json.load(open("served-app/public/install-manifest.json"))["agent"]["sha"])')
+          [[ "$served_agent" =~ ^[0-9a-f]{40}$ ]]
+          git -C candidate-agent fetch --no-tags origin "$served_agent"
+      - name: Build candidate hosted App and browser
+        working-directory: app
+        timeout-minutes: 30
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: |
+          set -euo pipefail
+          npm ci --legacy-peer-deps
+          unset ASTRID_APP_DIRECT_DOOR_PORT
+          npm run build:hosted
+          test -f dist/index.html && test -f dist/build.json
+          npx playwright install --with-deps chromium
+          test -z "$(git status --porcelain --untracked-files=no)"
+      - name: Build served hosted App
+        working-directory: served-app
+        timeout-minutes: 30
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: |
+          set -euo pipefail
+          npm ci --legacy-peer-deps
+          unset ASTRID_APP_DIRECT_DOOR_PORT
+          npm run build:hosted
+          test -f dist/index.html && test -f dist/build.json
+          test -z "$(git status --porcelain --untracked-files=no)"
+      - name: Prepare fixture media
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          python -c 'import sys; from pathlib import Path; from scripts.journey_update_attempt import media_files; media_files(Path(sys.argv[1]))' "$RUNNER_TEMP/update-media-preflight"
+          sudo apt-get remove -y ffmpeg
+      - name: Establish isolated Linux user service manager
+        timeout-minutes: 3
+        run: bash agent/scripts/ci_linux_user_manager.sh "$RUN_ROOT"
+      - name: Run hosted update and rollback journey
+        env:
+          SERVED_RELEASE: ${{ inputs.served_release }}
+          SERVED_APP_SHA: ${{ inputs.served_app_sha }}
+        run: |
+          python -u -m scripts.journey_hosted_update run-journey \
+            --candidate "$RUNNER_TEMP/candidate.json" --app "$PWD/app" --served-app "$PWD/served-app" \
+            --served-release "$SERVED_RELEASE" --served-app-sha "$SERVED_APP_SHA" --agent "$PWD/candidate-agent" \
+            --run-root "$RUN_ROOT" --evidence "$RUNNER_TEMP/update-attempt" --media "$RUNNER_TEMP/update-media-preflight"
+      - name: Clean up worker fault and hosted intercept
         if: always()
-        run: python agent/scripts/journey_update_rollback.py check "$RUN_ROOT/evidence/update-rollback"
-      - name: Retain update-rollback receipts and logs
+        run: |
+          fault_status=0
+          intercept_status=0
+          python -m scripts.journey_update_fault cleanup --artifacts "$RUNNER_TEMP/update-attempt/fault" || fault_status=$?
+          python -m scripts.journey_hosted_update revert || intercept_status=$?
+          test "$fault_status" -eq 0 && test "$intercept_status" -eq 0
+      - name: Retain update receipts
         if: always()
         uses: actions/upload-artifact@v4
         with:
+          name: update-rollback-receipts
+          path: |
+            ${{ runner.temp }}/update-attempt
+            ${{ runner.temp }}/astrid-update-rollback/evidence-upload
           retention-days: 30
-          name: update-rollback-receipt
-          path: ${{ runner.temp }}/astrid-r1-update-rollback-linux/evidence/update-rollback
           if-no-files-found: warn
 
   gate:
