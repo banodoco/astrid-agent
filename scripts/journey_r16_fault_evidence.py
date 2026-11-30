@@ -9,15 +9,15 @@ import time
 from pathlib import Path
 
 
-def proof_errors(*, job, journal, phases, witness, installer_log, last_run, port, candidate_instance, candidate_release):
+def proof_errors(*, job, journal, phases, witness, installer_log, port, candidate_instance, candidate_release):
     """Require independent product records and native witness for the same failure.
 
     This supplements, rather than replaces, the hosted operation, candidate,
     restored identity and projection checks in journey_r16_receipts.
     """
     errors = []
-    if not all(isinstance(x, dict) for x in (job, journal, last_run)):
-        return ['worker, transaction and last-run records are required']
+    if not all(isinstance(x, dict) for x in (job, journal)):
+        return ['worker and transaction records are required']
     op, transaction = job.get('operation_id'), journal.get('operation_id')
     candidate = journal.get('candidate')
     candidate_root = candidate.get('root') if isinstance(candidate, dict) else None
@@ -27,6 +27,8 @@ def proof_errors(*, job, journal, phases, witness, installer_log, last_run, port
             or journal.get('format') != 'astrid-install-update/v1' or journal.get('step') != 'rolled_back'
             or not isinstance(transaction, str) or not re.fullmatch(r'[0-9a-f]{32}', transaction)
             or job.get('transaction_id') != transaction or job.get('state') != 'rolled_back'
+            or not isinstance(job.get('log_path'), str) or not Path(job['log_path']).is_absolute()
+            or journal.get('log_path') != job.get('log_path')
             or not isinstance(binding, dict) or binding.get('operation_id') != op or not token):
         errors.append('worker and rolled-back transaction are not linked')
     steps = ([item.get('step') for item in phases
@@ -49,11 +51,13 @@ def proof_errors(*, job, journal, phases, witness, installer_log, last_run, port
             or not isinstance(candidate_instance, str) or not candidate_instance
             or f'discovery runtime_instance_id: {candidate_instance}' not in installer_log):
         errors.append('candidate verification traceback and matching endpoint/instance are missing')
-    if (last_run.get('format') != 'astrid-last-run/v1' or last_run.get('kind') != 'rolled-back'
-            or last_run.get('exit_code') != 1 or last_run.get('mode') != 'update'
-            or last_run.get('start') != 15 or last_run.get('still') != 15
-            or type(candidate_release) is not int or candidate_release <= 15 or last_run.get('target') != candidate_release):
-        errors.append('installer last-run does not corroborate rollback to R15')
+    old = job.get('old_identity')
+    if (job.get('format') != 'astrid-update-job/v1' or not isinstance(old, dict)
+            or old.get('release') != 15 or type(candidate_release) is not int or candidate_release <= 15
+            or job.get('target_release') != candidate_release
+            or not isinstance(installer_log, str)
+            or "Astrid did NOT update: the new version didn't start.\nAstrid went back to Release 15." not in installer_log):
+        errors.append('worker record and installer outcome do not corroborate rollback from R15')
     return errors
 
 
@@ -131,8 +135,6 @@ def capture(root: Path, fault_dir: Path, destination: Path, *, run=subprocess.ru
     for name, path in (('worker.log', job.get('log_path')), ('installer.log', journal.get('log_path'))):
         if isinstance(path, str) and Path(path).is_absolute():
             copy(name, path)
-            if name == 'installer.log':
-                copy('last-run.json', Path(path).parent / 'last-run.json')
         else:
             errors[name] = 'authoritative log path missing'
     operation = job.get('operation_id')

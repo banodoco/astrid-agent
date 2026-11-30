@@ -179,13 +179,9 @@ def forced_cycle(*, root, data, evidence, fixture, before, baseline, app, r15_ap
             except OSError:
                 return ''
         witness, installer_log = text_or_empty('reject.log'), text_or_empty('installer.log')
-        try:
-            last_run = json.loads(text_or_empty('last-run.json'))
-        except ValueError:
-            last_run = {}
         fault_errors = failed_hosted_attempt_errors(record, journal, candidate, staged)
         fault_errors += proof_errors(job=job, journal=journal, phases=phases,
-                               witness=witness, installer_log=installer_log, last_run=last_run,
+                               witness=witness, installer_log=installer_log,
                                port=plan['config']['port'], candidate_instance=staged.get('runtime_instance_id'),
                                candidate_release=candidate['release'])
         journey.wait_ready(data)
@@ -256,7 +252,7 @@ def forced_cycle(*, root, data, evidence, fixture, before, baseline, app, r15_ap
         _write(evidence.parent / 'old_edit.json', state['old_fixture'])
         report['stages']['old_edit'] = 'pass'
         state.update(job=job, journal=journal, phases=phases, staged=staged, restored=restored,
-                     witness=witness, installer_log=installer_log, last_run=last_run,
+                     witness=witness, installer_log=installer_log,
                      port=plan['config']['port'], candidate_fixture=current, fault_errors=fault_errors)
         _write(evidence.parent / 'report.json', report)
 
@@ -293,7 +289,7 @@ def assemble_receipt(*, evidence, admission, fixture, baseline, state, candidate
     prior = {**baseline, 'served_app_sha': R15['app']}
     staged = state['staged']
     record = state['record']
-    proof = {key: state[key] for key in ('phases', 'witness', 'installer_log', 'last_run', 'port')}
+    proof = {key: state[key] for key in ('phases', 'witness', 'installer_log', 'port')}
     rows = {
         'admission': admission, 'fixture': fixture, 'before_projection': before,
         'baseline': {'project_revision': fixture['revision'], 'installed': prior},

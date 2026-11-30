@@ -13,7 +13,6 @@ def test_preserves_worker_records_and_actual_installer_last_run(tmp_path):
     (root / 'update-transaction.json').write_text(json.dumps({'step': 'rolled_back', 'log_path': str(logs / 'install.log')}))
     (logs / 'worker').write_bytes(b'worker\n')
     (logs / 'install.log').write_bytes(b'traceback\n')
-    (logs / 'last-run.json').write_bytes(b'{"kind":"rolled-back"}\n')
     (fault / 'reject.log').write_bytes(b'errno=ECONNREFUSED\n')
     maps = tmp_path / 'proc' / '123' / 'maps'
     maps.parent.mkdir(parents=True)
@@ -22,7 +21,6 @@ def test_preserves_worker_records_and_actual_installer_last_run(tmp_path):
         return subprocess.CompletedProcess(argv, 0, b'DropInPaths=/x\nMainPID=123\n' if argv[0] == 'systemctl' else b'journal\n', b'')
     out = tmp_path / 'out'
     assert capture(root, fault, out, run=run, proc=tmp_path / 'proc') == {}
-    assert (out / 'last-run.json').read_bytes() == (logs / 'last-run.json').read_bytes()
     assert (out / 'installer.log').read_bytes() == b'traceback\n'
     assert (out / 'worker.maps').read_bytes() == maps.read_bytes()
     assert (out / 'journalctl.stdout').read_bytes() == b'journal\n'
@@ -56,7 +54,9 @@ def test_journal_watch_keeps_observed_raw_phases_and_timestamps(tmp_path):
     with JournalWatch(root, out, interval=0.005):
         (root / 'update-transaction.json').write_bytes(b'{"step":"switched"}')
         wait_for(out / '00000.time.json')
-        (root / 'update-transaction.json').write_bytes(b'{"step":"rollback_selected"}')
+        pending = root / 'pending.json'
+        pending.write_bytes(b'{"step":"rollback_selected"}')
+        pending.replace(root / 'update-transaction.json')
         wait_for(out / '00001.time.json')
     assert (out / '00000.json').read_bytes() == b'{"step":"switched"}'
     assert (out / '00001.json').read_bytes() == b'{"step":"rollback_selected"}'
@@ -67,18 +67,18 @@ def test_fault_proof_requires_linked_worker_phases_traceback_and_native_refusal(
     import copy
     op, tx = 'a' * 32, 'b' * 32
     journal = {'format': 'astrid-install-update/v1', 'operation_id': tx, 'step': 'rolled_back',
-               'update_job': {'operation_id': op}, 'candidate': {'root': '/program/versions/new'}}
-    data = {'job': {'operation_id': op, 'transaction_id': tx, 'state': 'rolled_back'},
+               'update_job': {'operation_id': op}, 'log_path': '/program/logs/update.log', 'candidate': {'root': '/program/versions/new'}}
+    data = {'job': {'operation_id': op, 'transaction_id': tx, 'state': 'rolled_back', 'format': 'astrid-update-job/v1', 'old_identity': {'release': 15}, 'target_release': 16, 'log_path': '/program/logs/update.log'},
             'journal': journal, 'phases': [{**journal, 'step': step} for step in ('switched', 'rollback_selected', 'rolled_back')],
             'witness': f'reject epoch=1 boot=1 pid=42 operation={op} step=switched current=new port=17340 errno=ECONNREFUSED\n',
-            'installer_log': 'Traceback (most recent call last)\nverify\nVerificationError: expected endpoint: http://127.0.0.1:17340; discovery runtime_instance_id: candidate',
-            'last_run': {'format': 'astrid-last-run/v1', 'kind': 'rolled-back', 'exit_code': 1, 'mode': 'update', 'start': 15, 'still': 15, 'target': 16},
+            'installer_log': 'Traceback (most recent call last)\nverify\nVerificationError: expected endpoint: http://127.0.0.1:17340; discovery runtime_instance_id: candidate\nAstrid did NOT update: the new version didn\'t start.\nAstrid went back to Release 15.',
             'port': 17340, 'candidate_instance': 'candidate', 'candidate_release': 16}
     assert proof_errors(**data) == []
     for field, replacement in [('phases', [data['phases'][0], data['phases'][2]]),
                                ('witness', data['witness'].replace(op, 'c' * 32)),
                                ('installer_log', data['installer_log'].replace('VerificationError', 'OtherError')),
-                               ('last_run', {**data['last_run'], 'kind': 'failed'})]:
+                               ('job', {**data['job'], 'target_release': 17}),
+                               ('installer_log', data['installer_log'].replace('Release 15', 'Release 14'))]:
         bad = copy.deepcopy(data)
         bad[field] = replacement
         assert proof_errors(**bad), field

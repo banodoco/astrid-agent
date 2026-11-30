@@ -2,11 +2,34 @@
 from __future__ import annotations
 
 import time
+import json
 from pathlib import Path
 
 from . import journey_hosted_update as hosted
 from .journey_r16_fault import WorkerDoorFault
 from .journey_r16_fault_evidence import JournalWatch, capture
+
+
+def wait_for_installer_outcome(root, *, timeout=15):
+    """The job becomes terminal before its bootstrap prints the outcome."""
+    try:
+        job = json.loads((root / 'install.json').read_text())['update_job']
+        journal = json.loads((root / 'update-transaction.json').read_text())
+        path = Path(job['log_path'])
+        if not path.is_absolute() or job['log_path'] != journal.get('log_path'):
+            return
+    except (OSError, ValueError, KeyError, TypeError):
+        return
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            if "Astrid went back to Release 15." in path.read_text(errors='replace'):
+                return
+        except OSError:
+            pass
+        if time.monotonic() >= deadline:
+            return  # capture the evidence and let the strict gate fail
+        time.sleep(0.2)
 
 
 def run(*, root, unit_config, fault_dir, evidence, window, python, app, manifest, door_base, dist,
@@ -33,6 +56,7 @@ def run(*, root, unit_config, fault_dir, evidence, window, python, app, manifest
                                        root=root, evidence=evidence, dist=dist, expected_outcome='rolled_back',
                                        tick=tick, tick_every=1)
                 window(final=True)
+                wait_for_installer_outcome(root)
                 capture(root, fault_dir, evidence / 'worker-terminal')
                 if after_rollback is not None:
                     after_rollback(result)

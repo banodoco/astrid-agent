@@ -195,8 +195,10 @@ def test_forced_cycle_saves_before_product_rollback_then_edits_r15(tmp_path, mon
     candidate = failed['candidate']
     journal = old['journal']
     journal['candidate']['identity'] = {'release': 16}
+    journal['log_path'] = old['job']['log_path'] = '/program/logs/update.log'
     journal['old']['python'] = 'old-python'
     old['job']['old_version'] = dict(journal['old'])
+    old['job'].update(format='astrid-update-job/v1', old_identity={'release': 15}, target_release=16)
     root, data, ev, app, r15 = (tmp_path / key for key in ('root', 'data', 'evidence', 'app', 'r15'))
     for path in (root, data, ev, app / 'dist', r15 / 'dist', r15 / 'public'):
         path.mkdir(parents=True)
@@ -248,8 +250,7 @@ def test_forced_cycle_saves_before_product_rollback_then_edits_r15(tmp_path, mon
         (terminal / 'update-transaction.json').write_text(json.dumps(journal))
         if not missing_witness:
             (terminal / 'reject.log').write_text(f'reject epoch=1 boot=1 pid=42 operation={op} step=switched current=new port=17340 errno=ECONNREFUSED\n')
-        (terminal / 'installer.log').write_text('Traceback (most recent call last)\nverify\nVerificationError: expected endpoint: http://127.0.0.1:17340; discovery runtime_instance_id: candidate-instance')
-        (terminal / 'last-run.json').write_text(json.dumps({'format': 'astrid-last-run/v1', 'kind': 'rolled-back', 'exit_code': 1, 'mode': 'update', 'start': 15, 'still': 15, 'target': 16}))
+        (terminal / 'installer.log').write_text('Traceback (most recent call last)\nverify\nVerificationError: expected endpoint: http://127.0.0.1:17340; discovery runtime_instance_id: candidate-instance\nAstrid did NOT update: the new version didn\'t start.\nAstrid went back to Release 15.')
         phases = kwargs['evidence'] / 'journal-phases'
         phases.mkdir()
         for index, step in enumerate(('switched', 'rollback_selected')):

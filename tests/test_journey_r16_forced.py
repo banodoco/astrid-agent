@@ -37,3 +37,20 @@ def test_fault_is_armed_for_hosted_click_and_always_unwinds(tmp_path, monkeypatc
         expected += ['window-final', 'worker-terminal', 'restoration-and-edit']
     assert events == expected + ['window-final', 'worker-final', 'cleaned']
     assert (tmp_path / 'evidence/journal-phases/watch-status.json').exists()
+
+
+def test_wait_for_outcome_uses_linked_log_and_waits_for_summary(tmp_path, monkeypatch):
+    import json
+    root = tmp_path / 'root'
+    root.mkdir()
+    log = root / 'worker.log'
+    log.write_text('verification in progress')
+    (root / 'install.json').write_text(json.dumps({'update_job': {'log_path': str(log)}}))
+    (root / 'update-transaction.json').write_text(json.dumps({'log_path': str(log)}))
+    calls = []
+    def sleep(_):
+        calls.append(True)
+        log.write_text('Astrid went back to Release 15.')
+    monkeypatch.setattr(forced.time, 'sleep', sleep)
+    forced.wait_for_installer_outcome(root)
+    assert len(calls) == 1

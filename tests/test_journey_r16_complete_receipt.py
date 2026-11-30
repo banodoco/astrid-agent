@@ -27,12 +27,13 @@ def complete_receipt():
     projections['reupdate']['agent_sha'], projections['reupdate']['app_sha'] = candidate['agent'], candidate['app']
     seed = {'config': {'x': 1}, 'registry': {'x': 1}, 'bundle': {'x': 1}}
     digest = hashlib.sha256(b'{"x":1}').hexdigest()
+    rollback['job'].update(format='astrid-update-job/v1', old_identity={'release': 15}, target_release=16)
     journal = rollback['journal']
+    journal['log_path'] = rollback['job']['log_path'] = '/program/logs/update.log'
     proof = {'phases': [{**journal, 'step': step} for step in ('switched', 'rollback_selected', 'rolled_back')],
              'witness': 'reject epoch=1 boot=1 pid=42 operation=' + 'a' * 32 + ' step=switched current=new port=17340 errno=ECONNREFUSED\n',
-             'installer_log': 'Traceback (most recent call last)\nverify\nVerificationError: expected endpoint: http://127.0.0.1:17340; discovery runtime_instance_id: candidate-instance',
-             'last_run': {'format': 'astrid-last-run/v1', 'kind': 'rolled-back', 'exit_code': 1,
-                          'mode': 'update', 'start': 15, 'still': 15, 'target': 16}, 'port': 17340}
+             'installer_log': 'Traceback (most recent call last)\nverify\nVerificationError: expected endpoint: http://127.0.0.1:17340; discovery runtime_instance_id: candidate-instance\nAstrid did NOT update: the new version didn\'t start.\nAstrid went back to Release 15.',
+             'port': 17340}
     def projection(name, revision):
         snap = copy.deepcopy(projections[name])
         snap.update(source_bundle_sha256=digest, excluded_fields=[])
