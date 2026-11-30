@@ -12534,7 +12534,7 @@ class GenericPackHost:
             _assert_fixed_request_scope(record, task_data)
             from . import build_commitment as _build_commitment
             build_context = _build_commitment.retain_context(
-                _admitted_task_spec(task_data).get("authority_context") or {},
+                _admitted_task_spec(task_data).get("authority_context", {}) if "spec" in task_data else {},
                 task_id=task_id, attempt_id=attempt_id)
             execution_contract = _terminal["execution_contract"]
             contract_limits = execution_contract.get("limits", {}) if execution_contract else {}

@@ -31,7 +31,7 @@ HOST_GROWTH_ALLOWANCES = (
             "            _assert_fixed_request_scope(record, task_data)\n"
             "            from . import build_commitment as _build_commitment\n"
             "            build_context = _build_commitment.retain_context(\n"
-            "                _admitted_task_spec(task_data).get(\"authority_context\") or {},\n"
+            "                _admitted_task_spec(task_data).get(\"authority_context\", {}) if \"spec\" in task_data else {},\n"
             "                task_id=task_id, attempt_id=attempt_id)\n"
         ),
     },

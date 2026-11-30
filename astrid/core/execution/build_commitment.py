@@ -63,9 +63,11 @@ def retain_context(admitted_spec: Mapping[str, Any], *, task_id: str,
                    attempt_id: str) -> BuildExecutionContext | None:
     """Bind existing immutable capability spec to the executing host claim.
 
-    `admitted_spec` is already unwrapped by the existing host request decoder.
-    An absent field preserves legacy behavior. An explicit null is invalid.
+    `admitted_spec` is the authority from the existing host request decoder.
+    An absent commitment preserves legacy behavior. A non-object authority is invalid.
     """
+    if not isinstance(admitted_spec, Mapping):
+        raise HostError("build commitment requires an authority object")
     if "build_commitment" not in admitted_spec:
         return None
     proposal = validate_proposal(admitted_spec["build_commitment"])
