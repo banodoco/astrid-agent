@@ -1582,14 +1582,19 @@ def attach_hooks(entry: Mapping[str, Any], inputs: Mapping[str, Any], job_dir: A
 
 
 def build_entry(entry: Mapping[str, Any], inputs: Mapping[str, Any], job_dir: Any, *, registry: Any = None,
-                check_runtime: bool = False, publish_source: Any = None) -> dict[str, Any] | None:
+                check_runtime: bool = False, publish_source: Any = None,
+                execution_context: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
     """Run the entry's ``build`` through the engine's ``prepare``: ``{workflow, bindings, plan, ...}``, or None."""
     attached = entry if entry.get('hooks') else attach_hooks(entry, inputs, job_dir, registry=registry)
     if not attached.get('hooks'):
+        if execution_context is not None:
+            raise ValueError("build execution context requires a workflow build hook")
         return None
     job = entry_job(entry, inputs, job_dir, hooks=attached['hooks'])
     if check_runtime:
         job['check_runtime'] = True
     if publish_source is not None:
         job['publish_source'] = publish_source
+    if execution_context is not None:
+        job['execution_context'] = dict(execution_context)
     return engine_table()[entry.get('engine') or 'comfyui'].prepare(job)

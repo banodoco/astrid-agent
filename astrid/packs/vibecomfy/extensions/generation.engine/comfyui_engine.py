@@ -21,7 +21,8 @@ class _ComfyUIValidationError(ValueError):
 _WORKFLOWS: dict[Any, list[Any]] = {}
 
 
-def _call_hook(hook: Any, *args: Any, check_runtime: bool | None = None, publish_source: Any = None) -> Any:
+def _call_hook(hook: Any, *args: Any, check_runtime: bool | None = None, publish_source: Any = None,
+               execution_context: Any = None) -> Any:
     """Call a workflow hook; one that declares an ``engine`` parameter is given the engine's facts."""
     import inspect
     parameters = inspect.signature(hook).parameters
@@ -35,6 +36,10 @@ def _call_hook(hook: Any, *args: Any, check_runtime: bool | None = None, publish
         if 'publish_source' not in parameters:
             raise ValueError("entry hook does not accept managed source publication")
         kwargs['publish_source'] = publish_source
+    if execution_context is not None:
+        if 'execution_context' not in parameters:
+            raise ValueError("entry hook does not accept build execution context")
+        kwargs['execution_context'] = dict(execution_context)
     return hook(*args, **kwargs)
 
 
@@ -268,10 +273,14 @@ class ComfyUIEngine:
         """Run the entry's optional build once (CPU, deterministic): {workflow, bindings, plan}, or None."""
         build = (job.get("hooks") or {}).get("build")
         if build is None:
+            if job.get('execution_context') is not None:
+                raise ValueError("build execution context requires a workflow build hook")
             return None
         options = {}
         if job.get('publish_source') is not None:
             options['publish_source'] = job['publish_source']
+        if job.get('execution_context') is not None:
+            options['execution_context'] = job['execution_context']
         built = _call_hook(build, job.get("inputs", {}), job.get("files", {}), _job_dir(job),
                            check_runtime=bool(job.get('check_runtime', False)), **options)
         if not isinstance(built, dict) or "workflow" not in built:
@@ -290,8 +299,12 @@ class ComfyUIEngine:
         """
         after_outputs = (job.get("hooks") or {}).get("after_outputs")
         if after_outputs is None:
+            if job.get('execution_context') is not None:
+                raise ValueError("build execution context requires an after_outputs hook")
             return outputs
-        return _call_hook(after_outputs, _job_dir(job), job.get("inputs", {}), job.get("files", {}), outputs)
+        return _call_hook(after_outputs, _job_dir(job), job.get("inputs", {}), job.get("files", {}), outputs,
+                          **({'execution_context': job['execution_context']}
+                             if job.get('execution_context') is not None else {}))
 
     def dry_run(self, job: Any) -> Any:
         """Build only; nothing is aligned, started or submitted. The plan is what the caller prints."""
