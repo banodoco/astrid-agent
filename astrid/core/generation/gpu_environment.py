@@ -263,7 +263,9 @@ import os
 import subprocess
 import sys
 
-request = json.loads(sys.argv[1])
+request = globals().get("_astrid_compute_request")
+if request is None:
+    request = json.loads(sys.argv[1])
 result = {
     "schema": "astrid.compute-probe.v1", "ok": False,
     "interpreter": sys.executable, "backend": request["backend"],
@@ -276,9 +278,12 @@ result = {
     "operations": {}, "numeric_outputs": {}, "error": None,
 }
 stage = "import"
+restore_device = None
+torch = globals().get("_astrid_live_torch")
 try:
-    with contextlib.redirect_stdout(sys.stderr):
-        import torch
+    with (contextlib.nullcontext() if torch is not None else contextlib.redirect_stdout(sys.stderr)):
+        if torch is None:
+            import torch
 
         result["torch"] = str(torch.__version__)
         result["wheel_versions"]["torch"] = result["torch"]
@@ -330,6 +335,8 @@ try:
                 stage = "device"
                 device = request["device"]
                 # The isolated child has no authority to choose a different GPU.
+                if globals().get("_astrid_live_torch") is not None:
+                    restore_device = torch.cuda.current_device()
                 torch.cuda.set_device(selected_index)
                 for stage in request["required_operations"]:
                     result["operations"][stage] = False
@@ -360,6 +367,15 @@ except Exception as exc:
     result["error"] = {
         "stage": stage, "type": type(exc).__name__, "message": str(exc)[:300],
     }
+finally:
+    if restore_device is not None:
+        try:
+            torch.cuda.set_device(restore_device)
+        except Exception as exc:
+            result["ok"] = False
+            result["error"] = {
+                "stage": "device_restore", "type": type(exc).__name__, "message": str(exc)[:300],
+            }
 print(json.dumps(result))
 """
 )
@@ -549,7 +565,8 @@ def classify_compute(
         cause = "wheel_arch_mismatch"
         target = f"{gpu_name} ({architecture})" if architecture else gpu_name
         message = f"This PyTorch ({version}) has no usable kernels for your GPU ({target})."
-        works = ("Use a PyTorch built for CUDA 12.8 or newer; Astrid's separate ComfyUI install includes one."
+        works = ("Manually configure the selected ComfyUI environment with a PyTorch build for CUDA 12.8 or newer"
+                 " that supports this GPU."
                  if architecture == "sm_120" else "Use a PyTorch build that includes kernels for your GPU architecture.")
     else:
         cause = "operation_failed"
@@ -574,27 +591,55 @@ def classify_compute(
 def probe_compute(
     python, *, device=None, backend="cuda", required_operations=None,
     run=subprocess.run, timeout=120.0, environ: Mapping[str, str] | None = None,
+    cwd: str | os.PathLike[str] | None = None,
+    torch_module=None,
 ) -> dict[str, Any]:
     """Probe the explicitly selected local interpreter/device, not a fallback.
 
-    Pass the selected engine's environment when its visibility or library
-    setup differs from the caller's. Non-CUDA paths remain with their owner.
+    Pass the selected engine's environment and working directory when its
+    visibility, libraries or startup imports differ from the caller's. The
+    default -I child is only an independent diagnostic. A caller that proves
+    it is the native selected process may pass its already-loaded Torch object
+    to compute there directly, without changing argv, cwd, env or stdout.
+    Non-CUDA paths remain with their owner. timeout bounds the child only.
     """
     context = dict(python=python, device=device, backend=backend,
                    required_operations=required_operations)
     request, _, _ = _compute_request(python, device, backend, required_operations)
     if request is None:
         return classify_compute(None, **context)
+    # VIRTUAL_ENV does not select Python's interpreter, but selected startup
+    # hooks can read it. Retain it for an explicit engine environment; only
+    # an ambient caller's activation is discarded.
+    excluded = {"PYTHONPATH", "PYTHONHOME"}
+    if environ is None:
+        excluded.add("VIRTUAL_ENV")
     environment = {
         key: value for key, value in (os.environ if environ is None else environ).items()
-        if key.upper() not in {"PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"}
+        if key.upper() not in excluded
     }
     context["environ"] = environment
+    if torch_module is not None:
+        if (torch_module is not sys.modules.get("torch")
+                or os.path.normcase(os.path.normpath(request["interpreter"]))
+                != os.path.normcase(os.path.normpath(sys.executable))
+                or (cwd is not None and Path(cwd).resolve() != Path.cwd().resolve())):
+            return classify_compute({"schema": COMPUTE_SCHEMA}, **context)
+        # Reuse the identical numeric program against the retained live object.
+        # Inputs/results are local to exec; never swap global sys.argv or output
+        # streams, re-import Torch, launch an injected child, or fall back.
+        namespace = {"_astrid_compute_request": request, "_astrid_live_torch": torch_module,
+                     "print": lambda *args, **kwargs: None}
+        exec(COMPUTE_PROBE_SOURCE, namespace)
+        diagnosis = classify_compute(namespace["result"], **context)
+        diagnosis.update(execution_kind="selected_process", execution_pid=os.getpid())
+        return diagnosis
     try:
         result = run(
             [request["interpreter"], "-I", "-c", COMPUTE_PROBE_SOURCE, json.dumps(request)],
             stdin=subprocess.DEVNULL, capture_output=True, text=True,
             check=False, timeout=timeout, env=environment, encoding="utf-8", errors="replace",
+            **({"cwd": cwd} if cwd is not None else {}),
         )
     except subprocess.TimeoutExpired:
         return classify_compute(None, timed_out=True, **context)
@@ -608,7 +653,9 @@ def probe_compute(
         raw = json.loads(lines[-1]) if lines else None
     except (ValueError, RecursionError):
         raw = None
-    return classify_compute(raw, returncode=result.returncode, stderr=result.stderr, **context)
+    diagnosis = classify_compute(raw, returncode=result.returncode, stderr=result.stderr, **context)
+    diagnosis["execution_kind"] = "isolated_child"
+    return diagnosis
 
 
 def _verify_sources(plan: Mapping[str, Any]) -> None:

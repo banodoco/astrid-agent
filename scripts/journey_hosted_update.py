@@ -547,11 +547,13 @@ def post_update(base_url: str, *, timeout: float = 400) -> dict:
 
 def wait_terminal(base_url: str, operation_id: str, *, timeout: float, interval: float = 3.0,
                   recovery_grace: float = 90.0, sleep=time.sleep, clock=time.monotonic, tick=None,
-                  tick_every: float = 60.0) -> dict:
-    """Poll the page's status route until this operation ends; success only if it was ``updated``.
+                  tick_every: float = 60.0, expected_outcome: str = 'updated') -> dict:
+    """Poll until this exact operation reaches its explicitly expected terminal outcome.
 
     ``tick(body)``, when given, observes the status about every ``tick_every`` seconds while the update runs.
     """
+    if expected_outcome not in {'updated', 'rolled_back'}:
+        raise ValueError('expected outcome must be updated or rolled_back')
     deadline, recovering_since, last = clock() + timeout, None, None
     next_tick = clock()
     while clock() < deadline:
@@ -565,7 +567,7 @@ def wait_terminal(base_url: str, operation_id: str, *, timeout: float, interval:
         if status == 200 and body is not None and body.get("operation_id") == operation_id:
             last = body
             if body.get("state") == "terminal":
-                if body.get("outcome") != "updated":
+                if body.get("outcome") != expected_outcome:
                     raise RuntimeError(f"The Update ended as {body.get('outcome')!r}: {json.dumps(body)[:500]}")
                 return body
             if body.get("state") == "recovery-needed":
@@ -810,14 +812,17 @@ def accepted_click(result: dict) -> dict:
 
 def run_hosted_update(*, python: str | os.PathLike, app: Path, manifest: bytes, door_base: str, root: Path,
                       evidence: Path, timeout: float | None = None, intercept=Intercept, tick=None,
-                      dist: Path | None = None, click=click_update_now) -> dict:
+                      dist: Path | None = None, click=click_update_now, expected_outcome: str = 'updated',
+                      tick_every: float | None = None) -> dict:
     """Send the hosted page's Update request and wait for it to finish; returns the evidence record.
 
     With ``dist`` (the candidate's ``npm run build:hosted`` output) the intercept also serves the page at
     ``https://astrid.haus`` and a browser clicks its own Update now; without it the journey sends the
     page's request itself. Raises when the door refuses, the stand-in is not what Runtime fetched, the
-    update does not end as ``updated``, or the runner cannot be restored.
+    update does not end with the specified outcome, or the runner cannot be restored.
     """
+    if expected_outcome not in {'updated', 'rolled_back'}:
+        raise ValueError('expected outcome must be updated or rolled_back')
     timeout = float(os.environ.get("ASTRID_CI_HOSTED_UPDATE_TIMEOUT", "1800")) if timeout is None else timeout
     routes, types = ({}, {}) if dist is None else page_routes(dist)
     routes.update(release_routes(app, manifest))
@@ -850,13 +855,21 @@ def run_hosted_update(*, python: str | os.PathLike, app: Path, manifest: bytes, 
                                       "progress_shown": seen.get("page_progress") is True,
                                       "build_sha256": _sha256(dist / "build.json")}
                 observed = {} if tick is None else {"tick": tick}
+                if expected_outcome != 'updated':
+                    observed['expected_outcome'] = expected_outcome
+                if tick_every is not None:
+                    observed['tick_every'] = tick_every
                 try:
                     record["final"] = wait_terminal(door_base, record["request"]["operation_id"], timeout=timeout,
                                                     **observed)
                     terminal_at = time.time()
                     if opened:
                         # The page that sent Update now, still open and never reloaded by the journey.
-                        record["page"]["live_result"] = live_result(opened.pop(), terminal_at)
+                        if expected_outcome == 'updated':
+                            record["page"]["live_result"] = live_result(opened.pop(), terminal_at)
+                        else:
+                            opened.pop().close()
+                            record["page"]["closed_after_rollback"] = True
                 except RuntimeError:
                     if tick is not None:
                         tick(None, final=True)  # Keep the last observation of the wait before the failure.
@@ -878,7 +891,10 @@ def run_hosted_update(*, python: str | os.PathLike, app: Path, manifest: bytes, 
         for live in opened:
             live.close()
         record["intercept_reverted"] = bool(stand_in.reverted.get("clean"))
-        capture_update_evidence(root, evidence, failed=failed)
+        evidence.mkdir(parents=True, exist_ok=True)
+        (evidence / "hosted-update-partial.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n",
+                                                              encoding="utf-8")
+        capture_update_evidence(root, evidence, failed=failed or expected_outcome == 'rolled_back')
     return record
 
 
@@ -898,8 +914,17 @@ def main(argv: list[str] | None = None) -> int:
     server.add_argument("--types")
     server.add_argument("--port", type=int, default=443)
     server.add_argument("--max-seconds", type=int, default=3600)
+    sub.add_parser("run-journey", help="run the installed update and rollback journey")
     sub.add_parser("revert", help="remove the hosts mapping and CA trust if a run left them behind")
-    args = parser.parse_args(argv)
+    args, remaining = parser.parse_known_args(argv)
+    if args.command == "run-journey":
+        if __package__:
+            from .journey_update_attempt import main as run_journey
+        else:
+            from journey_update_attempt import main as run_journey
+        return run_journey(remaining)
+    if remaining:
+        parser.error("unrecognized arguments: " + " ".join(remaining))
     if args.command == "revert":
         failures = revert()
         print(json.dumps({"clean": not failures, "problems": failures}))

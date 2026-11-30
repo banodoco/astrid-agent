@@ -783,19 +783,29 @@ def _parse_linux_listening_inodes(raw: str, port: int) -> set[str]:
 
 def _linux_listener_owned_by(pid: int, port: int) -> bool:
     try:
-        socket_inodes = {
-            match.group(1)
-            for fd in Path(f"/proc/{pid}/fd").iterdir()
-            if (match := re.fullmatch(r"socket:\[(\d+)\]", os.readlink(fd))) is not None
-        }
+        socket_inodes: dict[Path, str] = {}
+        for fd in Path(f"/proc/{pid}/fd").iterdir():
+            try:
+                target = os.readlink(fd)
+            except FileNotFoundError:
+                # An accepted connection can close after the FD directory was listed.
+                # A vanished FD is not evidence of either ownership or non-ownership.
+                continue
+            if (match := re.fullmatch(r"socket:\[(\d+)\]", target)) is not None:
+                socket_inodes[fd] = match.group(1)
         listening: set[str] = set()
         for table in (Path("/proc/net/tcp"), Path("/proc/net/tcp6")):
             listening.update(_parse_linux_listening_inodes(table.read_text(encoding="ascii"), port))
+        # Only a matching FD that still names the observed listening inode proves
+        # ownership; disappearance of the process or matching FD must refuse.
+        return any(
+            inode in listening and os.readlink(fd) == f"socket:[{inode}]"
+            for fd, inode in socket_inodes.items()
+        )
     except FileNotFoundError:
         return False
     except (OSError, PermissionError) as exc:
         raise AdapterError(f"cannot observe Linux listener ownership: {exc}") from exc
-    return bool(socket_inodes & listening)
 
 
 def _listener_owned_by(pid: int, host: str, port: int, os_name: str) -> bool:
