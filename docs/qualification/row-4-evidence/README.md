@@ -16,6 +16,7 @@ The full harness is preserved on `release/16/q-row4-matrix-and-walks` at `322437
 Reviewers demonstrated accepted examples outside the retained claim:
 
 - History snapshots can lack a shot schema version and be restored by an untested undo; removing `at` from only one parent clip list does not establish absence from both.
+- History checks accepted null source bounds; occurrence millisecond checks permitted missing or null placement and duration fields.
 - Add-media can lose or substitute audio registry data or leave a shot unplaced; parent edits and history can drop a shot.
 - Sheet apply can omit `on`; trim and layer actions can have incorrect ends.
 - Restructure can duplicate occurrence IDs, add an unplaced shot, or change source bounds.
