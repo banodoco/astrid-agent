@@ -651,3 +651,33 @@ def test_native_refusal_pair_provenance_distinguishes_limits_from_observations()
     pair['evidence']['date'] = 'yesterday'
     with pytest.raises(ValueError, match='model_failure pair requires observed evidence'):
         validate_pair_provenance(changed)
+
+
+def test_adapter_phase_interval_refusal_reports_pinned_hook_evidence():
+    from astrid.packs.h3_av.shared.engine_facts import facts
+    from astrid.packs.h3_av.shared.generation import describe_capabilities
+
+    row = LIMITS["LoRA"]["shared_fields"]["phase"]
+    assert row["status"] == "unavailable"
+    assert "CONDITIONING" in row["reason"] and "MODEL" in row["reason"]
+    assert "CPU-proven" in row["reason"]
+    assert row["reason"] in row["fix"]
+    assert facts().comfy_commit() in row["source_ref"]
+    assert "comfy_extras/nodes_hooks.py#L338-L359" in row["source_ref"]
+    assert "comfy_extras/nodes_hooks.py#L602-L618" in row["source_ref"]
+    assert "comfy/model_base.py#L2141-L2176" in row["source_ref"]
+    assert describe_capabilities()["LoRA"]["shared_fields"]["phase"] == row
+
+    request = _request()
+    request["media"].append({"asset": "reference.mp4", "role": "reference", "modality": "video"})
+    request["settings"]["adapter"] = {"id": LIMITS["LoRA"]["adapters"][0], "strength": 0.7, "phase": [0.6, 1]}
+    jsonschema.validate(request, SCHEMA)
+    with pytest.raises(H3RequestError, match=r"settings\.adapter\.phase is unavailable") as exc:
+        normalize_request(request)
+    assert row["reason"] in str(exc.value)
+    assert row["fix"] in str(exc.value)
+    # The same request remains admissible without the unproven scheduling lever.
+    del request["settings"]["adapter"]["phase"]
+    assert normalize_request(request).value["settings"]["adapter"] == {
+        "id": LIMITS["LoRA"]["adapters"][0], "strength": 0.7,
+    }

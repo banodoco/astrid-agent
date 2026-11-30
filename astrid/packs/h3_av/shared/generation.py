@@ -129,7 +129,24 @@ LIMITS = {
     },
     "LoRA": {
         "family": "Process",
-        "shared_fields": {"strength": {"default": 1.0}, "phase": {"status": "unavailable", "fix": "Remove settings.adapter.phase.", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-2"}},
+        "shared_fields": {
+            "strength": {"default": 1.0},
+            "phase": {
+                "status": "unavailable",
+                "reason": "Scheduled LoRA hooks attach through CONDITIONING, not the H3 MODEL chain; no CPU-proven H3 phase lowering.",
+                # The public request boundary appends this fix verbatim.
+                "fix": "Remove settings.adapter.phase. Scheduled LoRA hooks attach through CONDITIONING, not the H3 MODEL chain; no CPU-proven H3 phase lowering.",
+                "source_kind": "astrid_rule",
+                "source_ref": (
+                    "Plan 116 CS-7; "
+                    "https://github.com/Comfy-Org/ComfyUI/blob/6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy_extras/nodes_hooks.py#L338-L359; "
+                    "https://github.com/Comfy-Org/ComfyUI/blob/6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy_extras/nodes_hooks.py#L446-L499; "
+                    "https://github.com/Comfy-Org/ComfyUI/blob/6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy_extras/nodes_hooks.py#L602-L618; "
+                    "https://github.com/Comfy-Org/ComfyUI/blob/6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy/model_base.py#L2141-L2176; "
+                    "https://github.com/Comfy-Org/ComfyUI/blob/6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy/sampler_helpers.py#L215-L241"
+                ),
+            },
+        },
         "params": {"id": {"required": True}},
         "conflicts": [{"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "continuation=true"], "reason": "character_swap_v1 does not support continuation", "fix": "Remove settings.adapter or continue the result in a separate job.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "settings.model"], "reason": "settings.adapter requires its supported base model", "fix": "Select the supported settings.model or remove settings.adapter.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "media[].role=timeline with modality=audio"], "reason": "character_swap_v1 does not support an audio-only timeline", "fix": "Remove the adapter or use a supported video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "media[].role=timeline with modality other than video"], "reason": "character_swap_v1 supports at most one video timeline source; separate timeline audio or image anchors are unsupported", "fix": "Remove the adapter or use a single video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "multiple media[].role=timeline videos"], "reason": "character_swap_v1 supports at most one timeline video source", "fix": "Remove the adapter or use a single video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}],
         "node_requirements": [],
@@ -639,6 +656,11 @@ def build_generation_workflow(inputs: GenerationInputs):
     frames = inputs.canvas["frames"]
     model = inputs.model["base"]
     adapter = inputs.model.get("adapter")
+    # Do not silently flatten a phased adapter to a full-pass MODEL patch if
+    # an internal caller bypasses public request admission.
+    phase = LIMITS["LoRA"]["shared_fields"]["phase"]
+    if adapter is not None and "phase" in adapter and phase["status"] == "unavailable":
+        raise ValueError("settings.adapter.phase is unavailable; " + phase["fix"])
     adapter_strength = adapter["strength"] if adapter else None
     character_swap_sha256 = adapter.get("sha256", CHARACTER_SWAP_SHA256) if adapter else CHARACTER_SWAP_SHA256
     steps = inputs.sampling["steps"]

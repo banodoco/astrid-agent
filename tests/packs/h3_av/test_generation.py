@@ -1048,3 +1048,23 @@ def test_first_frame_branch_rejects_incompatible_references():
     )
     with pytest.raises(ValueError, match="exactly one image"):
         build_generation_workflow(replace(inputs, branches=({"encoder": "FirstFrame"},)))
+
+
+def test_generation_refuses_phased_adapter_before_model_asset_selection(monkeypatch):
+    from astrid.packs.h3_av.shared import generation
+
+    inputs = generation_inputs_from_bindings(
+        references=["reference.png"], prompt="A scene.", frames=24,
+        model=generation.REF2VA_MODEL, steps=8, seed=1, adapter_strength=0.7,
+    )
+    adapter = {**inputs.model["adapter"], "phase": [0.6, 1]}
+    phased = replace(inputs, model={**inputs.model, "adapter": adapter})
+    row = generation.LIMITS["LoRA"]["shared_fields"]["phase"]
+    monkeypatch.setattr(
+        generation, "_h3_locked_urls",
+        lambda: pytest.fail("unavailable adapter phase reached model asset selection"),
+    )
+    with pytest.raises(ValueError, match=r"settings\.adapter\.phase is unavailable") as exc:
+        generation.build_generation_workflow(phased)
+    assert row["reason"] in str(exc.value)
+    assert row["fix"] in str(exc.value)
