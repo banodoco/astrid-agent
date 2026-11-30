@@ -1,0 +1,9 @@
+# Offline native track mirror finding
+
+On the locally validated three-media checkout, the native `track.create` and `track.set` commands execute, but the resulting detached bundle has differing nonempty `parent.tracks` and `parent.config.tracks`. `Checkout.save()` raises `TimelineEditError: the parent holds two different track lists (tracks and config.tracks)` before the App loader is reached. The failing IDs are `tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[track.create]` and `[track.set]`. Full output: `run2-track-final.log`; the post-engine `native-command-output.json` and source fixture are preserved per case under `run2-track-final-witness/`. The original fixture passed the Agent local authoring check (`run2-valid-fixture-assert.log`).
+
+Relevant Agent source: `astrid/sdk/timeline/_command_state.py:185-191` uses config tracks for track collections; `astrid/sdk/timeline/_recording.py:238-247` compiles a mirror for clips; `astrid/sdk/timeline/lookup.py:461-465` rejects different parent and config track lists. This traces the offline command-engine to detached-save failure, not a verified Runtime-publication or installed-App failure. Product code was not changed.
+
+Other failures in the test file are kept separate: two older golden comparisons differ from current engine metadata, the earlier default-refresh test setup was corrected without changing existing assertions, and the restructure child-bundle adapter is unresolved. See `README.md` and `coverage.json`.
+
+The preserved `track.create` result has parent track IDs `[picture, sound]` while config has `[picture, sound, extra]`. The preserved `track.set` result leaves parent `picture` without a label while config `picture.label` is `Qualified`. The save rejects both. The fixture's source mapping and local authoring validity were subsequently improved, and the same mismatch was reproduced in `run2-track-final.log`.

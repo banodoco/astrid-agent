@@ -1,0 +1,823 @@
+{
+  "status": "qualification-failed",
+  "operations": [
+    {
+      "name": "doc.patch",
+      "status": "covered",
+      "reason": "Native writer saved and opened with three local media and a nonempty transcript association; Runtime publication unverified.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[doc.patch]"
+    },
+    {
+      "name": "media.admit",
+      "status": "no-bundle",
+      "reason": "Dependency-only native guard, followed by local save and App load; verified media input is seeded and not Runtime authority.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[media.admit]"
+    },
+    {
+      "name": "text-binding.set",
+      "status": "pure-only",
+      "reason": "Native saved text binding and parent/child App loaders pass on three-media fixture using local text bytes and synthetic verified input; Runtime authentication not proved.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[text-binding.set]"
+    },
+    {
+      "name": "timeline.duplicate",
+      "status": "pure-only",
+      "reason": "Native output saved and loaded on three-media fixture; locally seeded history/source closure is not authenticated Runtime publication.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[timeline.duplicate]"
+    },
+    {
+      "name": "timeline.restructure",
+      "status": "failed",
+      "reason": "Native execution succeeds on digest-pinned local closure, but the saved child fixture lacks the bundle after restructure; App-opening case fails in run2-native-restructure-app-child.log. No product-defect conclusion.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_restructure_saved_app_loader"
+    },
+    {
+      "name": "timeline.init",
+      "status": "pure-only",
+      "reason": "Initialized pristine candidate, then authored generated media and transcript envelope; saved loader passes with synthetic catalog inputs, not Runtime publication.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[timeline.init]"
+    },
+    {
+      "name": "clip.anchor",
+      "status": "failed",
+      "reason": "Three-media saved-loader anchor succeeds (run2-native-three-media-anchor.log); pre-existing golden still differs on derived-write count (run2-native-patch-anchor.log), retained as failure.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_word_anchor_pure"
+    },
+    {
+      "name": "occurrence.create",
+      "status": "pure-only",
+      "reason": "Native saved parent and retained child bundles load on three-media fixture; created empty child has no bundle; actual shot-composition graph and Runtime publication unverified.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[occurrence.create]"
+    },
+    {
+      "name": "clip.move",
+      "status": "covered",
+      "reason": "Real native writer, saved detached checkout and reloaded App parser/loader on local three-media fixture with nonempty transcript association; actual Runtime publication remains unverified.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[clip.move]"
+    },
+    {
+      "name": "placement.move",
+      "status": "covered",
+      "reason": "Native parent placement move saved and opened on three-media transcript fixture; Runtime publication unverified.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[placement.move]"
+    },
+    {
+      "name": "occurrence.delete",
+      "status": "pure-only",
+      "reason": "Native saved parent and child bundles load with clip identity/order checks on three-media fixture; actual shot-composition graph and Runtime publication unverified.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[occurrence.delete]"
+    },
+    {
+      "name": "placement.create",
+      "status": "pure-only",
+      "reason": "Native saved parent and child App loaders pass using real PNG and synthetic verified catalog input; Runtime authentication/publication unverified; unplace uses a relation-free variant.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[placement.create]"
+    },
+    {
+      "name": "placement.unplace",
+      "status": "pure-only",
+      "reason": "Native saved parent and child App loaders pass using real PNG and synthetic verified catalog input; Runtime authentication/publication unverified; unplace uses a relation-free variant.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[placement.unplace]"
+    },
+    {
+      "name": "shot.pool",
+      "status": "pure-only",
+      "reason": "Real native writer and saved parent/child App loaders pass with generated media and synthetic verified catalog selection. Runtime authentication/publication remains unverified.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[shot.pool]"
+    },
+    {
+      "name": "occurrence.duplicate",
+      "status": "pure-only",
+      "reason": "Native saved parent and child bundles load with clip identity/order checks on three-media fixture; actual shot-composition graph and Runtime publication unverified.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[occurrence.duplicate]"
+    },
+    {
+      "name": "occurrence.fork",
+      "status": "pure-only",
+      "reason": "Native saved parent and child bundles load with clip identity/order checks on three-media fixture; actual shot-composition graph and Runtime publication unverified.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[occurrence.fork]"
+    },
+    {
+      "name": "occurrence.place-shared",
+      "status": "pure-only",
+      "reason": "Native saved parent and child bundles load with clip identity/order checks on three-media fixture; actual shot-composition graph and Runtime publication unverified.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[occurrence.place-shared]"
+    },
+    {
+      "name": "clip.delete",
+      "status": "covered",
+      "reason": "Native writer saved and opened with three local media and a nonempty transcript association; Runtime publication unverified. Relation-free child-intent variant required by delete guard.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[clip.delete]"
+    },
+    {
+      "name": "occurrence.add-media",
+      "status": "pure-only",
+      "reason": "Real native writer and saved parent/child App loaders pass with generated media and synthetic verified catalog selection. Runtime authentication/publication remains unverified.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[occurrence.add-media]"
+    },
+    {
+      "name": "occurrence.swap-media",
+      "status": "pure-only",
+      "reason": "Real native writer and saved parent/child App loaders pass with generated media and synthetic verified catalog selection. Runtime authentication/publication remains unverified.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[occurrence.swap-media]"
+    },
+    {
+      "name": "clip.swap-media",
+      "status": "pure-only",
+      "reason": "Native output saved and App loader passes with local video bytes and synthetic catalog selections; Runtime authentication/publication unverified.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[clip.swap-media]"
+    },
+    {
+      "name": "track.create",
+      "status": "failed",
+      "reason": "Native output diverges parent.tracks from parent.config.tracks; Checkout save rejects the mismatch. See run2-native-three-media-retry.log and Agent _command_state.py:185-191, _recording.py:238-247, lookup.py:461-465. Offline finding; Runtime publication unverified.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[track.create]"
+    },
+    {
+      "name": "clip.set",
+      "status": "covered",
+      "reason": "Real native writer, saved detached checkout and reloaded App parser/loader on local three-media fixture with nonempty transcript association; actual Runtime publication remains unverified.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[clip.set]"
+    },
+    {
+      "name": "clip.set-element",
+      "status": "pure-only",
+      "reason": "Saved three-media App loader with existing project/realm admitted-schema fixture; actual Runtime admission not verified.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[clip.set-element]"
+    },
+    {
+      "name": "clip.add",
+      "status": "covered",
+      "reason": "Real native writer, saved detached checkout and reloaded App parser/loader on local three-media fixture with nonempty transcript association; actual Runtime publication remains unverified.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[clip.add]"
+    },
+    {
+      "name": "clip.trim",
+      "status": "covered",
+      "reason": "Real native writer, saved detached checkout and reloaded App parser/loader on local three-media fixture with nonempty transcript association; actual Runtime publication remains unverified.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[clip.trim]"
+    },
+    {
+      "name": "clip.split",
+      "status": "covered",
+      "reason": "Native split saved and opened on three local media with transcript association and integer-ms scan; Runtime publication unverified.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[clip.split]"
+    },
+    {
+      "name": "track.set",
+      "status": "failed",
+      "reason": "Native output diverges parent.tracks from parent.config.tracks; Checkout save rejects the mismatch. See run2-native-three-media-retry.log and Agent _command_state.py:185-191, _recording.py:238-247, lookup.py:461-465. Offline finding; Runtime publication unverified.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[track.set]"
+    },
+    {
+      "name": "shot.set",
+      "status": "pure-only",
+      "reason": "Native saved shot metadata and parent/child App loaders pass on three-media fixture; no actual shot-composition parse or Runtime publication.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[shot.set]"
+    },
+    {
+      "name": "clip.set-params",
+      "status": "covered",
+      "reason": "Real native writer, saved detached checkout and reloaded App parser/loader on local three-media fixture with nonempty transcript association; actual Runtime publication remains unverified.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[clip.set-params]"
+    },
+    {
+      "name": "timeline.assembled-target",
+      "status": "failed",
+      "reason": "Three-media guard-only case succeeds (run2-native-three-media-assembled.log); older parent-media golden still differs on registry duration (run2-native-multi.log), retained as failure.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_multi_command_golden[recipe_parent_media.json]"
+    },
+    {
+      "name": "clip.add-media",
+      "status": "pure-only",
+      "reason": "Native save and App load pass on three local media with a synthetic verified catalog selection; actual Runtime authentication/publication not proved.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[clip.add-media]"
+    },
+    {
+      "name": "clip.duplicate-media",
+      "status": "pure-only",
+      "reason": "Native output saved and App loader passes with local video bytes and synthetic catalog selections; Runtime authentication/publication unverified.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[clip.duplicate-media]"
+    },
+    {
+      "name": "producer.guard",
+      "status": "no-bundle",
+      "reason": "Guard records a dependency and no writes; following native move saves and loads three media. Producer pin is synthetic, not Runtime authority.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[producer.guard]"
+    },
+    {
+      "name": "timeline.inverse",
+      "status": "pure-only",
+      "reason": "Native output saved and loaded on three-media fixture; locally seeded history/source closure is not authenticated Runtime publication.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[timeline.inverse]"
+    },
+    {
+      "name": "timeline.restore",
+      "status": "pure-only",
+      "reason": "Native output saved and loaded on three-media fixture; locally seeded history/source closure is not authenticated Runtime publication.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[timeline.restore]"
+    }
+  ],
+  "routes": [
+    {
+      "name": "checkout (seeded head)",
+      "status": "covered",
+      "reason": "Local checkout save/reload and App loader; Runtime head acquisition not proved.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_cli_checkout_saved_app_loader"
+    },
+    {
+      "name": "edit (detached move)",
+      "status": "covered",
+      "reason": "Saved --file move and App parser/loader; other edit modes open.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_detached_cli_edit_saved_app_loader"
+    },
+    {
+      "name": "apply (detached sheet)",
+      "status": "covered",
+      "reason": "Saved sheet edit and App loader; remaining sheet modes open.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_detached_cli_apply_sheet_app_loader"
+    },
+    {
+      "name": "undo (detached)",
+      "status": "covered",
+      "reason": "Saved draft transitions and App loader.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_detached_cli_undo_redo_app_loader"
+    },
+    {
+      "name": "redo (detached)",
+      "status": "covered",
+      "reason": "Saved draft transitions and App loader.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_detached_cli_undo_redo_app_loader"
+    },
+    {
+      "name": "transcripts refresh --use-source",
+      "status": "covered",
+      "reason": "CLI dispatches real refresh writer; saved nonempty association and three media pass App loader with a local seeded transcript. Runtime document storage unverified.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_cli_refresh_parsing_and_saved_loader[source]"
+    },
+    {
+      "name": "edit add-media",
+      "status": "covered",
+      "reason": "Saved detached checkout passes real App parser and loader; Runtime publication is not proved.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_detached_cli_add_media_app_loader"
+    },
+    {
+      "name": "edit add-layer",
+      "status": "covered",
+      "reason": "Saved detached checkout passes real App parser and loader; Runtime publication is not proved.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_detached_cli_add_layer_app_loader"
+    },
+    {
+      "name": "edit trim",
+      "status": "covered",
+      "reason": "Saved detached checkout passes real App parser and loader; Runtime publication is not proved.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_detached_cli_trim_app_loader"
+    },
+    {
+      "name": "transcripts refresh default",
+      "status": "no-bundle",
+      "reason": "CLI default is status-only and preserves the previously saved selection byte-for-byte; separate no-selection test verifies no association is created.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_cli_refresh_parsing_and_saved_loader[default]"
+    },
+    {
+      "name": "checkout Runtime head",
+      "status": "runtime-required",
+      "reason": "Actual public route requires Runtime/service; publication or artifact is not verified offline.",
+      "test_id": null
+    },
+    {
+      "name": "commit",
+      "status": "runtime-required",
+      "reason": "Actual public route requires Runtime/service; publication or artifact is not verified offline.",
+      "test_id": null
+    },
+    {
+      "name": "retry",
+      "status": "runtime-required",
+      "reason": "Actual public route requires Runtime/service; publication or artifact is not verified offline.",
+      "test_id": null
+    },
+    {
+      "name": "edit connected",
+      "status": "runtime-required",
+      "reason": "Actual public route requires Runtime/service; publication or artifact is not verified offline.",
+      "test_id": null
+    },
+    {
+      "name": "apply connected",
+      "status": "runtime-required",
+      "reason": "Actual public route requires Runtime/service; publication or artifact is not verified offline.",
+      "test_id": null
+    },
+    {
+      "name": "undo --commit",
+      "status": "runtime-required",
+      "reason": "Actual public route requires Runtime/service; publication or artifact is not verified offline.",
+      "test_id": null
+    },
+    {
+      "name": "redo --commit",
+      "status": "runtime-required",
+      "reason": "Actual public route requires Runtime/service; publication or artifact is not verified offline.",
+      "test_id": null
+    },
+    {
+      "name": "appearance",
+      "status": "runtime-required",
+      "reason": "Actual public route requires Runtime/service; publication or artifact is not verified offline.",
+      "test_id": null
+    },
+    {
+      "name": "create",
+      "status": "runtime-required",
+      "reason": "Actual public route requires Runtime/service; publication or artifact is not verified offline.",
+      "test_id": null
+    },
+    {
+      "name": "import",
+      "status": "runtime-required",
+      "reason": "Actual public route requires Runtime/service; publication or artifact is not verified offline.",
+      "test_id": null
+    },
+    {
+      "name": "duplicate",
+      "status": "runtime-required",
+      "reason": "Actual public route requires Runtime/service; publication or artifact is not verified offline.",
+      "test_id": null
+    },
+    {
+      "name": "restructure",
+      "status": "runtime-required",
+      "reason": "Actual public route requires Runtime/service; publication or artifact is not verified offline.",
+      "test_id": null
+    },
+    {
+      "name": "replace-parent-media",
+      "status": "runtime-required",
+      "reason": "Actual public route requires Runtime/service; publication or artifact is not verified offline.",
+      "test_id": null
+    },
+    {
+      "name": "update-element",
+      "status": "runtime-required",
+      "reason": "Actual public route requires Runtime/service; publication or artifact is not verified offline.",
+      "test_id": null
+    },
+    {
+      "name": "place-element",
+      "status": "runtime-required",
+      "reason": "Actual public route requires Runtime/service; publication or artifact is not verified offline.",
+      "test_id": null
+    },
+    {
+      "name": "shots create",
+      "status": "runtime-required",
+      "reason": "Writes a project-level shot through Runtime; later placement may produce a timeline bundle.",
+      "test_id": null
+    },
+    {
+      "name": "shots add",
+      "status": "runtime-required",
+      "reason": "Actual public route requires Runtime/service; publication or artifact is not verified offline.",
+      "test_id": null
+    },
+    {
+      "name": "shots remove",
+      "status": "runtime-required",
+      "reason": "Actual public route requires Runtime/service; publication or artifact is not verified offline.",
+      "test_id": null
+    },
+    {
+      "name": "shots reorder",
+      "status": "runtime-required",
+      "reason": "Actual public route requires Runtime/service; publication or artifact is not verified offline.",
+      "test_id": null
+    },
+    {
+      "name": "shots text set",
+      "status": "runtime-required",
+      "reason": "Actual public route requires Runtime/service; publication or artifact is not verified offline.",
+      "test_id": null
+    },
+    {
+      "name": "shots plan set",
+      "status": "runtime-required",
+      "reason": "Actual public route requires Runtime/service; publication or artifact is not verified offline.",
+      "test_id": null
+    },
+    {
+      "name": "rename",
+      "status": "runtime-required",
+      "reason": "Runtime identity operation; no timeline bundle emission established.",
+      "test_id": null
+    },
+    {
+      "name": "archive",
+      "status": "runtime-required",
+      "reason": "Runtime lifecycle operation; no timeline bundle emission established.",
+      "test_id": null
+    },
+    {
+      "name": "recover",
+      "status": "runtime-required",
+      "reason": "Runtime lifecycle operation; no timeline bundle emission established.",
+      "test_id": null
+    },
+    {
+      "name": "transcripts import",
+      "status": "runtime-required",
+      "reason": "Resolves managed media and stores transcript document through Runtime; no timeline bundle is written by this handler.",
+      "test_id": null
+    },
+    {
+      "name": "transcripts run",
+      "status": "runtime-required",
+      "reason": "Reads managed media and invokes transcription generation before importing its document; Runtime and possibly separately authorized GPU are required; no bundle is written by this handler.",
+      "test_id": null
+    },
+    {
+      "name": "transcripts sync",
+      "status": "runtime-required",
+      "reason": "Opens the published head and writes transcript documents through service; no timeline bundle is written by this handler.",
+      "test_id": null
+    },
+    {
+      "name": "discard",
+      "status": "no-bundle",
+      "reason": "Local state cleanup rather than bundle; existing focused suite test_cli_commit_move.py::test_discard_clears_unsent_connected_commands passed in run2-focused.log.",
+      "test_id": "tests/packs/timeline/test_cli_commit_move.py::test_discard_clears_unsent_connected_commands"
+    },
+    {
+      "name": "pending drop",
+      "status": "no-bundle",
+      "reason": "Real local outbox tombstone, no timeline bundle emitted; seeded session, not Runtime publication.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_cli_pending_drop_changes_outbox_not_bundle"
+    },
+    {
+      "name": "transcripts refresh --use-document",
+      "status": "covered",
+      "reason": "CLI dispatches real refresh writer; saved nonempty association and App loader pass with local seeded transcript. Runtime document storage unverified.",
+      "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_cli_refresh_parsing_and_saved_loader[document]"
+    },
+    {
+      "name": "edit --operations",
+      "status": "runtime-required",
+      "reason": "Native batch dispatch calls Runtime; offline command-engine cases do not prove publication.",
+      "test_id": null
+    },
+    {
+      "name": "transcripts refresh --run-missing",
+      "status": "runtime-required",
+      "reason": "Invokes transcription for missing sources and needs service execution; GPU/paid use needs separate authority.",
+      "test_id": null
+    },
+    {
+      "name": "transcripts import --from-run",
+      "status": "runtime-required",
+      "reason": "Imports a Runtime transcription run into a transcript document; no local bundle is emitted.",
+      "test_id": null
+    }
+  ],
+  "counts": {
+    "operations": {
+      "found": 36,
+      "covered": 9,
+      "pure-only": 20,
+      "runtime-required": 0,
+      "no-bundle": 2,
+      "failed": 5
+    },
+    "routes": {
+      "found": 43,
+      "covered": 10,
+      "pure-only": 0,
+      "runtime-required": 30,
+      "no-bundle": 3,
+      "failed": 0
+    },
+    "sdk_writers": {
+      "found": 47,
+      "covered": 7,
+      "pure-only": 4,
+      "runtime-required": 22,
+      "no-bundle": 2,
+      "failed": 12
+    }
+  },
+  "not_verified": [
+    "Actual Runtime publication and authenticated acquisition",
+    "Native-engine output App loader for pure-only operations",
+    "All route flag combinations",
+    "Composition from an Agent-authored actual saved composition",
+    "Actual row 3 update/rollback/re-update and installed snapshot adapter"
+  ],
+  "sdk_writers": [
+    {
+      "name": "Checkout.save",
+      "source": "astrid/sdk/timeline/checkout.py",
+      "status": "covered",
+      "reason": "Detached local save/history exercised on three-media fixture; see CLI checkout/edit/undo/redo tests."
+    },
+    {
+      "name": "Checkout.undo",
+      "source": "astrid/sdk/timeline/checkout.py",
+      "status": "covered",
+      "reason": "Detached local save/history exercised on three-media fixture; see CLI checkout/edit/undo/redo tests."
+    },
+    {
+      "name": "Checkout.redo",
+      "source": "astrid/sdk/timeline/checkout.py",
+      "status": "covered",
+      "reason": "Detached local save/history exercised on three-media fixture; see CLI checkout/edit/undo/redo tests."
+    },
+    {
+      "name": "Checkout.discard",
+      "source": "astrid/sdk/timeline/checkout.py",
+      "status": "no-bundle",
+      "reason": "Removes local draft; not a timeline bundle; related CLI discard in focused suite."
+    },
+    {
+      "name": "Checkout.publish",
+      "source": "astrid/sdk/timeline/publish.py",
+      "status": "runtime-required",
+      "reason": "Canonical publication needs Runtime; not run."
+    },
+    {
+      "name": "Checkout.add",
+      "source": "astrid/sdk/timeline/edits.py",
+      "status": "covered",
+      "reason": "Detached CLI add-layer and add-media invoke this writer, save, reload and open in App."
+    },
+    {
+      "name": "Checkout.add_text",
+      "source": "astrid/sdk/timeline/edits.py",
+      "status": "failed",
+      "reason": "Discovered writer has no independent execution/App-open evidence in this packet; remains open, not a test failure."
+    },
+    {
+      "name": "Checkout.add_cut",
+      "source": "astrid/sdk/timeline/edits.py",
+      "status": "failed",
+      "reason": "Discovered writer has no independent execution/App-open evidence in this packet; remains open, not a test failure."
+    },
+    {
+      "name": "Checkout.set_cut_note",
+      "source": "astrid/sdk/timeline/edits.py",
+      "status": "failed",
+      "reason": "Discovered writer has no independent execution/App-open evidence in this packet; remains open, not a test failure."
+    },
+    {
+      "name": "Checkout.apply_script",
+      "source": "astrid/sdk/timeline/reflow.py",
+      "status": "failed",
+      "reason": "Discovered writer has no independent execution/App-open evidence in this packet; remains open, not a test failure."
+    },
+    {
+      "name": "Clip.on",
+      "source": "astrid/sdk/timeline/model.py",
+      "status": "covered",
+      "reason": "Detached position/trim writers exercised through saved three-media CLI/fixture paths."
+    },
+    {
+      "name": "Clip.enter_at",
+      "source": "astrid/sdk/timeline/model.py",
+      "status": "covered",
+      "reason": "Detached position/trim writers exercised through saved three-media CLI/fixture paths."
+    },
+    {
+      "name": "Clip.trim",
+      "source": "astrid/sdk/timeline/model.py",
+      "status": "covered",
+      "reason": "Detached position/trim writers exercised through saved three-media CLI/fixture paths."
+    },
+    {
+      "name": "Clip.set",
+      "source": "astrid/sdk/timeline/model.py",
+      "status": "pure-only",
+      "reason": "Existing focused CLI media cases exercise detached writer behavior; no separate App-open witness for every variant."
+    },
+    {
+      "name": "Clip.set_look",
+      "source": "astrid/sdk/timeline/model.py",
+      "status": "pure-only",
+      "reason": "Existing focused CLI media cases exercise detached writer behavior; no separate App-open witness for every variant."
+    },
+    {
+      "name": "Clip.set_element",
+      "source": "astrid/sdk/timeline/model.py",
+      "status": "failed",
+      "reason": "Discovered writer has no independent execution/App-open evidence in this packet; remains open, not a test failure."
+    },
+    {
+      "name": "Clip.set_param",
+      "source": "astrid/sdk/timeline/model.py",
+      "status": "failed",
+      "reason": "Discovered writer has no independent execution/App-open evidence in this packet; remains open, not a test failure."
+    },
+    {
+      "name": "Clip.set_track",
+      "source": "astrid/sdk/timeline/model.py",
+      "status": "failed",
+      "reason": "Discovered writer has no independent execution/App-open evidence in this packet; remains open, not a test failure."
+    },
+    {
+      "name": "Clip.set_beats",
+      "source": "astrid/sdk/timeline/model.py",
+      "status": "failed",
+      "reason": "Discovered writer has no independent execution/App-open evidence in this packet; remains open, not a test failure."
+    },
+    {
+      "name": "Clip.set_duration",
+      "source": "astrid/sdk/timeline/model.py",
+      "status": "failed",
+      "reason": "Discovered writer has no independent execution/App-open evidence in this packet; remains open, not a test failure."
+    },
+    {
+      "name": "Clip.move_to_cut",
+      "source": "astrid/sdk/timeline/model.py",
+      "status": "failed",
+      "reason": "Discovered writer has no independent execution/App-open evidence in this packet; remains open, not a test failure."
+    },
+    {
+      "name": "AttachedCheckout.publish",
+      "source": "astrid/sdk/timeline/native_checkout.py",
+      "status": "runtime-required",
+      "reason": "Attached session queues or publishes through Runtime; not run."
+    },
+    {
+      "name": "AttachedCheckout.undo",
+      "source": "astrid/sdk/timeline/native_checkout.py",
+      "status": "runtime-required",
+      "reason": "Attached session queues or publishes through Runtime; not run."
+    },
+    {
+      "name": "AttachedClip.trim",
+      "source": "astrid/sdk/timeline/native_checkout.py",
+      "status": "runtime-required",
+      "reason": "Attached session queues or publishes through Runtime; not run."
+    },
+    {
+      "name": "AttachedClip.set",
+      "source": "astrid/sdk/timeline/native_checkout.py",
+      "status": "runtime-required",
+      "reason": "Attached session queues or publishes through Runtime; not run."
+    },
+    {
+      "name": "AttachedClip.set_param",
+      "source": "astrid/sdk/timeline/native_checkout.py",
+      "status": "runtime-required",
+      "reason": "Attached session queues or publishes through Runtime; not run."
+    },
+    {
+      "name": "Timeline.add",
+      "source": "astrid/sdk/timeline/commit_session.py",
+      "status": "runtime-required",
+      "reason": "Connected session or publication path; offline native command cases do not prove acceptance."
+    },
+    {
+      "name": "Timeline.move",
+      "source": "astrid/sdk/timeline/commit_session.py",
+      "status": "runtime-required",
+      "reason": "Connected session or publication path; offline native command cases do not prove acceptance."
+    },
+    {
+      "name": "Timeline.commit",
+      "source": "astrid/sdk/timeline/commit_session.py",
+      "status": "runtime-required",
+      "reason": "Connected session or publication path; offline native command cases do not prove acceptance."
+    },
+    {
+      "name": "Timeline.undo",
+      "source": "astrid/sdk/timeline/commit_session.py",
+      "status": "runtime-required",
+      "reason": "Connected session or publication path; offline native command cases do not prove acceptance."
+    },
+    {
+      "name": "Timeline.duplicate",
+      "source": "astrid/sdk/timeline/commit_session.py",
+      "status": "runtime-required",
+      "reason": "Connected session or publication path; offline native command cases do not prove acceptance."
+    },
+    {
+      "name": "Timeline.pending_drop",
+      "source": "astrid/sdk/timeline/commit_session.py",
+      "status": "no-bundle",
+      "reason": "Local outbox tombstone; CLI and real local writer tested."
+    },
+    {
+      "name": "TimelineSession.commit",
+      "source": "astrid/sdk/timeline/sync.py",
+      "status": "runtime-required",
+      "reason": "Connected Runtime command/publication path; focused suite provides only local service doubles."
+    },
+    {
+      "name": "TimelineSession.commit_many",
+      "source": "astrid/sdk/timeline/sync.py",
+      "status": "runtime-required",
+      "reason": "Connected Runtime command/publication path; focused suite provides only local service doubles."
+    },
+    {
+      "name": "TimelineSession.move",
+      "source": "astrid/sdk/timeline/sync.py",
+      "status": "runtime-required",
+      "reason": "Connected Runtime command/publication path; focused suite provides only local service doubles."
+    },
+    {
+      "name": "TimelineSession.trim",
+      "source": "astrid/sdk/timeline/sync.py",
+      "status": "runtime-required",
+      "reason": "Connected Runtime command/publication path; focused suite provides only local service doubles."
+    },
+    {
+      "name": "TimelineSession.add_media",
+      "source": "astrid/sdk/timeline/sync.py",
+      "status": "runtime-required",
+      "reason": "Connected Runtime command/publication path; focused suite provides only local service doubles."
+    },
+    {
+      "name": "TimelineSession.undo",
+      "source": "astrid/sdk/timeline/sync.py",
+      "status": "runtime-required",
+      "reason": "Connected Runtime command/publication path; focused suite provides only local service doubles."
+    },
+    {
+      "name": "TimelineSession.restore",
+      "source": "astrid/sdk/timeline/sync.py",
+      "status": "runtime-required",
+      "reason": "Connected Runtime command/publication path; focused suite provides only local service doubles."
+    },
+    {
+      "name": "NativeSheet.apply",
+      "source": "astrid/sdk/timeline_sheet.py",
+      "status": "failed",
+      "reason": "Discovered writer has no independent execution/App-open evidence in this packet; remains open, not a test failure."
+    },
+    {
+      "name": "import_timeline",
+      "source": "astrid/sdk/timeline_transfer.py / timeline_duplicate.py",
+      "status": "runtime-required",
+      "reason": "Public transfer/copy requires service; native copy tested with seeded source only."
+    },
+    {
+      "name": "duplicate_timeline",
+      "source": "astrid/sdk/timeline_transfer.py / timeline_duplicate.py",
+      "status": "runtime-required",
+      "reason": "Public transfer/copy requires service; native copy tested with seeded source only."
+    },
+    {
+      "name": "copy_content",
+      "source": "astrid/sdk/timeline_duplicate.py / timeline_restructure.py",
+      "status": "failed",
+      "reason": "Discovered writer has no independent execution/App-open evidence in this packet; remains open, not a test failure."
+    },
+    {
+      "name": "split",
+      "source": "astrid/sdk/timeline_duplicate.py / timeline_restructure.py",
+      "status": "pure-only",
+      "reason": "Local transformations; split equivalence tested; no accepted Runtime publication."
+    },
+    {
+      "name": "flatten",
+      "source": "astrid/sdk/timeline_duplicate.py / timeline_restructure.py",
+      "status": "pure-only",
+      "reason": "Local transformations; split equivalence tested; no accepted Runtime publication."
+    },
+    {
+      "name": "sync_narration_transcripts",
+      "source": "astrid/sdk/timeline_transcripts.py / media_transcript.py",
+      "status": "runtime-required",
+      "reason": "Writes external transcript documents through a client, not a timeline bundle."
+    },
+    {
+      "name": "import_transcript_words",
+      "source": "astrid/sdk/timeline_transcripts.py / media_transcript.py",
+      "status": "runtime-required",
+      "reason": "Writes external transcript documents through a client, not a timeline bundle."
+    }
+  ],
+  "agent_sha": "4bdb900692f2da1cf0aa7027f3245386900081dd",
+  "app_sha": "c8ad1d7af2d84d6c8b914317260f45638690fec1",
+  "environment": {
+    "python": "3.13.18",
+    "pytest": "9.0.2",
+    "node": "22.23.5",
+    "app_nvmrc": "20.19.4",
+    "tsx": "4.21.0",
+    "ffmpeg": "6.1.1-3ubuntu5",
+    "network_namespace": "unshare -rn",
+    "runtime_publication": "not run"
+  },
+  "proof": {
+    "agent_sha": "4bdb900692f2da1cf0aa7027f3245386900081dd",
+    "app_sha": "c8ad1d7af2d84d6c8b914317260f45638690fec1",
+    "new_test_exit": 1,
+    "new_test_passed": 105,
+    "new_test_failed": 5,
+    "new_test_log": "run2-proof.log",
+    "focused_exit": 0,
+    "focused_passed": 179,
+    "focused_log": "run2-focused.log",
+    "focused_agent_sha": "acf76a12fc5f27c517d246dcba998cc3125d3158",
+    "carry_forward": "Only new test helper files changed since focused run; its product and selected test inputs are unchanged."
+  }
+}
