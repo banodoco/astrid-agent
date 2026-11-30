@@ -1604,6 +1604,8 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         assert loaded['config']['output'] == GOLDEN['app_parent']['config']['output']
     if operation == 'doc.patch':
         assert loaded['config']['qualifier'] == {'value': 1}
+    if operation == 'producer.guard':
+        assert next(c for c in loaded['config']['clips'] if c['id'] == 'video')['at'] == 2
     if operation == 'clip.anchor':
         assert_word_anchor(loaded, choice)
         assert next(c for c in loaded['config']['clips'] if c['id'] == 'video')['at'] == 0

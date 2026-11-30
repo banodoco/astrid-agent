@@ -66,7 +66,7 @@ def assert_retained_parent_geometry(operation, saved, original, source_bundle=No
     after = {c['id']: c for c in saved['parent']['config'].get('clips', [])}
     edited = {'video'} if operation in {
         'clip.move', 'placement.move', 'clip.trim', 'clip.split', 'clip.set',
-        'clip.anchor', 'timeline.inverse', 'timeline.restore',
+        'clip.anchor', 'timeline.inverse', 'timeline.restore', 'producer.guard',
     } else set()
     if operation == 'clip.delete':
         edited.add('extra-image')
