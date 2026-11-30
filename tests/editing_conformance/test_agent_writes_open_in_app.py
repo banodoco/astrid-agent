@@ -113,7 +113,7 @@ def audit_config_numbers(config, path):
                               ('at', 'from', 'to', 'hold', 'start', 'end', 'duration', 'speed', 'volume', 'opacity', 'clip_order')},
                              {'at', 'from', 'to', 'hold', 'start', 'end', 'duration', 'speed', 'volume', 'opacity', 'clip_order'},
                              f'{path}.clips[{index}]')
-        astrid = clip.get('app', {}).get('astrid', {})
+        astrid = (clip.get('app') or {}).get('astrid') or {}
         for key in ('for', 'sequence_index'):
             if key in astrid and astrid[key] is not None and not isinstance(astrid[key], str):
                 assert_numeric_slots({key: astrid[key]}, {key}, f'{path}.clips[{index}].app.astrid')
