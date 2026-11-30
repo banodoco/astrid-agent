@@ -512,8 +512,7 @@
     "Composition from an Agent-authored actual saved Runtime composition",
     "Actual row 3 update/rollback/re-update and installed snapshot adapter",
     "All possible mutation targets and reference locations beyond the one selected per category and stage",
-    "Preserved timing for the original shared child in occurrence.place-shared",
-    "Provider no-op for cases with no same-identity pre-edit seed; copied or newly allocated child counterparts are not mapped by the driver"
+    "Preserved timing for the original shared child in occurrence.place-shared"
   ],
   "sdk_writers": [
     {
@@ -824,16 +823,17 @@
   "mutation_matrix": {
     "operations": 30,
     "cells": 720,
-    "rejected": 435,
-    "not_applicable": 285,
+    "rejected": 439,
+    "not_applicable": 281,
     "accepted": 0,
     "errors": 0,
-    "scope": "One deterministic target per operation, mutation and boundary; provider no-op requires a same-identity pre-edit seed. The operation-wise results were measured at three commits with only the affected branches rerun after changes.",
+    "scope": "One deterministic target per operation, mutation and boundary. Operation-wise results were measured at four commits with affected branches rerun after changes.",
     "driver": "tests/editing_conformance/app_open/mutation_matrix.py",
     "provenance": [
       "3148cf68b80472ff4ea6b702e2299a583bf8cf13",
       "2bc852ce7ac6a5913446e55f329de23440cb2851",
-      "aec1cc2ae58bc52afdae46b6cc47d51031e8b4e5"
+      "aec1cc2ae58bc52afdae46b6cc47d51031e8b4e5",
+      "2938eb243eca75bb69f78d6cce8a88d3a87c4fdc"
     ]
   }
 }
