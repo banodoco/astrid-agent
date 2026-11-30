@@ -715,6 +715,49 @@ def _verify_external_root_digests(facts: Mapping[str, Mapping[str, Any]],
                                    f"Selected dependency {pack_id} changed during this transaction; retry.")
 
 
+def _verify_extension_admission(sources: Mapping[Path, str]) -> None:
+    """Keep parsed metadata bound to the source bytes checked before consent."""
+    for path, digest in sources.items():
+        if pack_digest(path) != digest:
+            raise PackInstallError("pin_mismatch",
+                                   f"Extension admission source {path.name} changed; retry the transaction.")
+
+
+def _validate_staged_extensions(facts: Mapping[str, Mapping[str, Any]],
+                                paths: Mapping[str, Path], *, core_root: Path) -> dict[Path, str]:
+    """Check the resulting collection and admitted dependencies, never live discovery."""
+    from astrid.core.extensions.registry import parse_staged_candidate
+
+    roots = {pack_id: Path(item["canonical_root"]) for pack_id, item in facts.items()
+             if pack_id in paths or Path(item["canonical_root"]).resolve().parent != core_root}
+    roots.update(paths)
+    roots = {pack_id: path for pack_id, path in roots.items() if (path / "extensions").is_dir()}
+    if not roots:
+        return {}
+    packs = {}
+    sources = {}
+    for pack_id, path in sorted(roots.items()):
+        manifest, item = _facts(path)
+        packs[pack_id] = (path, manifest)
+        sources[path] = item["observed_digest"]
+    # Point ownership is not public-Python-API ownership: generation has
+    # points but no api.py. Only canonical roots in the selected bundled
+    # collection provide the P17 core exception, and only their points enter
+    # this parse; unrelated bundled contribution payloads do not participate.
+    core_points = {}
+    for pack_id, path in _paths(core_root).items():
+        if (path / "extensions" / "points").is_dir():
+            _manifest, item = _facts(path)
+            core_points[pack_id] = path
+            sources[path] = item["observed_digest"]
+    problems = parse_staged_candidate(packs, core_points=core_points)
+    if problems:
+        detail = "\n".join(f"{p.id} ({p.path}): {p.error}; {p.fix}" for p in problems)
+        raise PackInstallError("invalid_extension", detail)
+    _verify_extension_admission(sources)
+    return sources
+
+
 def _retained_collection_bytes(root: Path, changed: frozenset[str]) -> dict[str, tuple[str, str]]:
     """Digest every live collection entry a transaction carries over unchanged.
 
@@ -1338,6 +1381,7 @@ def install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: s
                                         import_violations=check_pack_imports(path, contract=contract, manifest=manifest))
                 if not checked["ok"]:
                     raise PackInstallError(checked["code"], checked["reason"], compatibility=checked)
+            extension_sources = _validate_staged_extensions(facts, _paths(candidate), core_root=core_root)
             mark("validated")
             identities = {i: (pack_digest(candidate / i), read_pin(candidate / i / "PIN")) for i in packs}
             # Consent covers the exact staged source and declarations before
@@ -1462,6 +1506,7 @@ def install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: s
                 python_packages=packages, release_pins=release_pins)
             if verified_facts != facts or verified_apis != core_apis:
                 raise PackInstallError("selected_snapshot_changed", "A selected dependency changed during this transaction; retry.")
+            _verify_extension_admission(extension_sources)
             _verify_retained_collection(root, carried_ids, carried)
             _publish_and_verify_external_roots(
                 candidate, root, facts, _paths(candidate), retired, tx, state["revision"],
@@ -1583,8 +1628,6 @@ def rollback_group(*, packs_root: str | Path, pack_ids: tuple[str, ...] | list[s
                                "current_digest": pack_digest(current_paths[pack_id]) if pack_id in current_paths else None,
                                "restore_digest": pack_digest(prior_paths[pack_id]) if pack_id in prior_paths else None}
         preview = {"intent": "rollback", "packs": before, "removals": sorted(tombstones)}
-        if consent is not None and not custody.consent(consent, preview, roots=(root, prior)):
-            raise PackInstallError("user_cancelled", "The pack rollback was not committed because consent was not given.")
 
         retired = _directory(root.parent / ".astrid-retired", create=True)
         tx = uuid4().hex
@@ -1667,6 +1710,9 @@ def rollback_group(*, packs_root: str | Path, pack_ids: tuple[str, ...] | list[s
                                         import_violations=check_pack_imports(path, contract=contract, manifest=manifest))
                 if not checked["ok"]:
                     raise PackInstallError(checked["code"], checked["reason"], compatibility=checked)
+            extension_sources = _validate_staged_extensions(facts, _paths(candidate), core_root=core_root)
+            if consent is not None and not custody.consent(consent, preview, roots=(root, prior, candidate)):
+                raise PackInstallError("user_cancelled", "The pack rollback was not committed because consent was not given.")
             # Capture and verify the complete candidate source/PIN snapshot,
             # then verify every retained admission against exact bytes before
             # writing state or exposing the directory.
@@ -1704,6 +1750,7 @@ def rollback_group(*, packs_root: str | Path, pack_ids: tuple[str, ...] | list[s
                 python_packages=packages, release_pins=pins)
             if verified_facts != facts or verified_apis != core_apis:
                 raise PackInstallError("selected_snapshot_changed", "A selected dependency changed during rollback; retry.")
+            _verify_extension_admission(extension_sources)
             _verify_retained_collection(root, carried_ids, carried)
             _publish_and_verify_external_roots(
                 candidate, root, facts, _paths(candidate), retired, tx, new_state["revision"],
