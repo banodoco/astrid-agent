@@ -58,6 +58,17 @@ def test_visualize_command_leases_only_for_remotion_misses(tmp_path, monkeypatch
         calls.append('lease')
         with lock.remotion_render_lock():
             return manager.lease(env, attempt=tmp_path)
+    from astrid.core.rendering import remotion_runtime
+    readiness = []
+    monkeypatch.setattr(generic_host, '_record_may_render', lambda record: True)
+    monkeypatch.setenv('ASTRID_REMOTION_VALIDATION_ROLE', 'host')
+    monkeypatch.setenv('ASTRID_REMOTION_PROJECT_DIR', str(tmp_path))
+    monkeypatch.setattr(remotion_runtime, 'ensure_remotion_validation', lambda: None)
+    def validate(*args, **kwargs):
+        assert calls == []
+        assert not lock.remotion_render_lock_held()
+        readiness.append('validation')
+    monkeypatch.setattr(remotion_runtime, '_validated_runtime', validate)
     monkeypatch.setattr(pack_host, '_renderer_task_lease', acquire)
     monkeypatch.setattr(generic_host, '_network_sandbox_argv', lambda argv, *a: argv)
     timeline = tmp_path / 'timeline.json'
@@ -114,6 +125,7 @@ def test_visualize_command_leases_only_for_remotion_misses(tmp_path, monkeypatch
         with pytest.raises(Captured):
             pack_host._run_command_definition(record, {}, attempt / 'outputs', attempt)
         assert calls == ['lease'] * expected
+        assert readiness == ['validation'] * expected
     finally:
         provider.close()
         manager.close()
@@ -166,3 +178,48 @@ def test_preparation_failure_reaches_worker_and_closes_channel(tmp_path):
         client.close()
         channel.close()
     assert not channel.thread.is_alive()
+
+@pytest.mark.parametrize('mode', ['ffmpeg', 'miss', 'failure'])
+def test_visualize_defers_worker_readiness_until_first_miss(tmp_path, monkeypatch, mode):
+    from astrid.core.execution import generic_host
+    from astrid.core.rendering import remotion_runtime
+    from tests.test_generic_host import _write_manifest
+
+    _write_manifest(tmp_path / 'pack', capability_id='rendering.timeline_visualize')
+    pack_host = generic_host.GenericPackHost(pack_roots=[tmp_path / 'pack'])
+    record = pack_host.discover()[0]
+    monkeypatch.setenv('ASTRID_REMOTION_VALIDATION_ROLE', 'host')
+    monkeypatch.setenv('ASTRID_REMOTION_PROJECT_DIR', str(tmp_path))
+    monkeypatch.setattr(generic_host, '_record_may_render', lambda record: True)
+    monkeypatch.setattr(remotion_runtime, 'ensure_remotion_validation', lambda: None)
+    calls = []
+    def validate(*args, **kwargs):
+        calls.append('validation')
+        if mode == 'failure':
+            raise ValueError('readiness failed')
+    monkeypatch.setattr(remotion_runtime, '_validated_runtime', validate)
+    deferred = []
+    env, secrets = pack_host._child_environment(record, tmp_path, deferred_readiness=deferred)
+    assert calls == []
+    def acquire():
+        deferred[0]()
+        calls.append('lease')
+        class Lease:
+            def close(self): pass
+        return Lease()
+    if mode != 'ffmpeg':
+        channel = host.DeferredRemotionLease(acquire)
+        client = host.install_host_remotion_client(os.dup(channel.inherited_fd()))
+        channel.launched()
+        try:
+            if mode == 'failure':
+                with pytest.raises(RuntimeError, match='readiness failed'):
+                    client.prepare()
+            else:
+                client.prepare()
+                client.prepare()
+        finally:
+            client.close()
+            channel.close()
+    assert calls == {'ffmpeg': [], 'miss': ['validation', 'lease'], 'failure': ['validation']}[mode]
+    secrets.clear()

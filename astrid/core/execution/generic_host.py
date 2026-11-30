@@ -9829,6 +9829,7 @@ class GenericPackHost:
         generation_entry: str | None = None,
         managed_preparation: Mapping[str, Any] | None = None,
         remotion_selected: bool | None = None,
+        deferred_readiness: list | None = None,
     ) -> tuple[dict[str, str], dict[str, str]]:
         """Build a redacted, manifest-scoped child environment.
 
@@ -9836,7 +9837,19 @@ class GenericPackHost:
         callers clear it in their ``finally`` block.  No credential is placed
         in request JSON, evidence, or diagnostics.
         """
-        if _record_may_render(record) and remotion_selected is not False:
+        defer = record.id == "rendering.timeline_visualize" and deferred_readiness is not None
+        if defer:
+            # Rebuild the same admitted worker projection only when the child
+            # requests a renderer.  Preparation can publish the launch reference.
+            arguments = dict(locals())
+            for key in ("self", "record", "attempt", "deferred_readiness", "defer"):
+                arguments.pop(key, None)
+            def prepare_readiness():
+                ready_env, ready_secrets = self._child_environment(record, attempt, **arguments)
+                ready_secrets.clear()
+                return ready_env
+            deferred_readiness.append(prepare_readiness)
+        if _record_may_render(record) and remotion_selected is not False and not defer:
             from astrid.core.rendering.remotion_runtime import ensure_remotion_validation
 
             ensure_remotion_validation()
@@ -10041,6 +10054,7 @@ class GenericPackHost:
                 env.pop(name, None)
         if ASTRID_REMOTION_VALIDATION_ROLE in env:
             env[ASTRID_REMOTION_VALIDATION_ROLE] = "worker"
+        if ASTRID_REMOTION_VALIDATION_ROLE in env and not defer:
             # Verify the launch-known import context without replacing the
             # actual command environment's host-installed network-policy hook.
             readiness_env = dict(env)
@@ -10483,9 +10497,11 @@ class GenericPackHost:
         package_parent = str(Path(__file__).resolve().parents[3])
         selected_map = ((admission or {}).get("selected_pack_map") or self._selected_pack_map(record)) if record.definition.metadata.get("action_invocation") else None
         selected_relocations = (admission or {}).get("verified_pack_relocations", {}) if selected_map is not None else None
+        deferred_readiness = []
         env, secrets = self._child_environment(
             record,
             attempt,
+            **({"deferred_readiness": deferred_readiness} if record.id == "rendering.timeline_visualize" else {}),
             authority_context=authority_context,
             admission=admission,
             network_broker=network_broker,
@@ -10628,8 +10644,11 @@ class GenericPackHost:
                 raise HostError("renderer command requires the admitted Python interpreter")
             from .remotion_host_session import DeferredRemotionLease
 
-            remotion_lease = DeferredRemotionLease(lambda: self._renderer_task_lease(
-                env, attempt, source=getattr(prepared_inputs, "timeline_source", None)))
+            def acquire_visualize_lease():
+                ready_env = deferred_readiness[0]()
+                env.update({k: v for k, v in ready_env.items() if k.startswith("ASTRID_REMOTION_VALIDATION_")})
+                return self._renderer_task_lease(env, attempt, source=getattr(prepared_inputs, "timeline_source", None))
+            remotion_lease = DeferredRemotionLease(acquire_visualize_lease)
         import_receipt = None
         if record.id == "vibecomfy.validate":
             from ._child_import_receipt import ChildImportReceipt
@@ -10919,6 +10938,7 @@ class GenericPackHost:
         storage_estimate: Mapping[str, int] | None = None,
         child_bridge: Any | None = None,
         captured_record: CapabilityRecord | None = None,
+        deferred_readiness: list | None = None,
     ) -> Any:
         """Run one pack capability in a dedicated child process.
 
@@ -11028,7 +11048,12 @@ class GenericPackHost:
             if capability_kind == "executor" and capability_id == "rendering.timeline_visualize":
                 from .remotion_host_session import DeferredRemotionLease
 
-                remotion_lease = DeferredRemotionLease(lambda: self._renderer_task_lease(env, attempt_path))
+                def acquire_visualize_lease():
+                    if deferred_readiness:
+                        ready_env = deferred_readiness[0]()
+                        env.update({k: v for k, v in ready_env.items() if k.startswith("ASTRID_REMOTION_VALIDATION_")})
+                    return self._renderer_task_lease(env, attempt_path)
+                remotion_lease = DeferredRemotionLease(acquire_visualize_lease)
                 inherited_fds += (remotion_lease.inherited_fd(),)
                 payload["remotion_host_fd"] = remotion_lease.inherited_fd()
             request_path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
@@ -13535,8 +13560,10 @@ class GenericPackHost:
                     if private_runtime_context:
                         worker_admission = {key: value for key, value in network_admission.items()
                                             if key not in {"task_id", "attempt_id", "fence", "network_nonce", "allowed_routes"}}
+                    deferred_readiness = []
                     worker_env, worker_secrets = self._child_environment(
                         record, root, admission=network_admission, network_broker=network_broker,
+                        **({"deferred_readiness": deferred_readiness} if record.id == "rendering.timeline_visualize" else {}),
                         allow_runtime_connection=not private_runtime_context)
                     try:
                         result = self.invoke_capability(
@@ -13557,6 +13584,7 @@ class GenericPackHost:
                             definition=record.definition.to_dict(),
                             admission=worker_admission,
                             child_env=worker_env,
+                            **({"deferred_readiness": deferred_readiness} if record.id == "rendering.timeline_visualize" else {}),
                             require_network_startup=private_runtime_context and _network_policy(record) is not None,
                             network_broker_required=network_broker is not None,
                             storage_estimate=storage_estimate,
