@@ -324,7 +324,7 @@ class _Observer:
     def audit(self, event, arguments):
         if not self.active or self.busy:
             return
-        if event in ('socket.connect', 'socket.bind', 'subprocess.Popen', 'os.system', 'os.fork'):
+        if event in ('socket.connect', 'socket.bind', 'subprocess.Popen', 'os.system', 'os.fork', 'os.posix_spawn'):
             self.findings.add(f'forbidden external effect: {event}')
             raise PermissionError(event)
         path = None
@@ -342,7 +342,8 @@ class _Observer:
                 self.findings.add('unsupported sqlite URI: ' + os.fsdecode(path))
                 raise PermissionError(os.fsdecode(path))
         elif event in ('os.listdir', 'os.scandir'):
-            path = arguments[0]
+            # Omitted paths are audited as None, but still read the actual cwd.
+            path = arguments[0] if arguments[0] is not None else '.'
         elif event in ('os.remove', 'os.rmdir', 'os.mkdir', 'os.rename', 'os.link', 'os.symlink', 'os.chmod', 'os.truncate',
                        'os.utime', 'os.chown', 'os.setxattr', 'os.removexattr'):
             path, writing = arguments[0], True
@@ -351,8 +352,10 @@ class _Observer:
                     self._file(other, True, arguments[index + 2])
                 return
             if event == 'os.symlink':
-                self._file(arguments[0], True)
-                self._file(arguments[1], True, arguments[2])
+                link = self._file(arguments[1], True, arguments[2])
+                # A relative target is interpreted at the link's location,
+                # including when the destination itself is dir-fd relative.
+                self._file(link.parent / os.fsdecode(arguments[0]), True)
                 return
             positions = {'os.remove': 1, 'os.rmdir': 1, 'os.mkdir': 2,
                          'os.chmod': 2, 'os.chown': 3, 'os.utime': 3}
@@ -362,21 +365,34 @@ class _Observer:
             self._file(path, writing, dir_fd)
 
     def _file(self, path, writing, dir_fd=None):
-        if isinstance(path, int):
+        # PathLike conversion is provider code; observe it before entering our
+        # internal resolution guard.
+        target = None if isinstance(path, int) else Path(os.fsdecode(path))
+        # Resolving our own observation uses metadata APIs too. Keep those
+        # internal reads out of the provider guard without disabling any of
+        # the provider's operations before or after this resolution.
+        was_busy = self.busy
+        self.busy = True
+        try:
+            if isinstance(path, int):
+                target = Path(os.readlink(f'/proc/self/fd/{path}'))
+            if not target.is_absolute() and dir_fd not in (None, -1):
+                target = Path(os.readlink(f'/proc/self/fd/{dir_fd}')) / target
+            requested = Path(os.path.abspath(target))
+            target = requested.resolve()
+            if writing and not target.is_relative_to(self.context.scratch):
+                self.findings.add(f'write outside managed scratch: {target}')
+                raise PermissionError(str(target))
             if not writing:
-                return
-            target = Path(os.readlink(f'/proc/self/fd/{path}'))
-        else:
-            target = Path(os.fsdecode(path))
-        if not target.is_absolute() and dir_fd not in (None, -1):
-            target = Path(os.readlink(f'/proc/self/fd/{dir_fd}')) / target
-        target = target.resolve()
-        if writing and not target.is_relative_to(self.context.scratch):
-            self.findings.add(f'write outside managed scratch: {target}')
-            raise PermissionError(str(target))
-        if not writing and target.is_relative_to(self.home) and not target.is_relative_to(self.context.scratch):
-            self.findings.add(f'user-folder read: {target}')
-            raise PermissionError(str(target))
+                # Reading a link's own metadata in HOME is still a user-folder
+                # read, even when its referent happens to be outside HOME.
+                for candidate in (requested, target):
+                    if candidate.is_relative_to(self.home) and not candidate.is_relative_to(self.context.scratch):
+                        self.findings.add(f'user-folder read: {candidate}')
+                        raise PermissionError(str(candidate))
+            return target
+        finally:
+            self.busy = was_busy
 
     def start(self):
         import os as os_module
@@ -437,6 +453,13 @@ class _Observer:
                 dir_fd = None
             return original_open(path, flags, mode, dir_fd=dir_fd)
 
+        def observe_metadata(original):
+            def read(path, *args, **kwargs):
+                if observer.active and not observer.busy:
+                    observer._file(path, False, kwargs.get('dir_fd'))
+                return original(path, *args, **kwargs)
+            return read
+
         def route(table, method, path, **kwargs):
             decorator = original_route(table, method, path, **kwargs)
             def register(handler):
@@ -457,6 +480,10 @@ class _Observer:
         builtins.open = open_with_opener
         io.open = open_with_opener
         os_module.open = open_relative
+        # These ordinary public APIs have no filesystem audit event. Path.stat,
+        # exists/is_file and their os.path equivalents delegate to these calls.
+        for name in ('stat', 'lstat', 'fstat', 'access', 'readlink'):
+            setattr(os_module, name, observe_metadata(getattr(os_module, name)))
         extension.get_all_wrappers = wrappers
         os_module._Environ.__getitem__ = getenv
         def observe_global_registration(original):

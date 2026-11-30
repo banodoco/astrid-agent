@@ -380,3 +380,95 @@ def test_empty_footprint_baseline_and_scratch_controls(tmp_path, builder):
     assert result['observed']['output_matches_baseline'] is True
     assert result['observed']['model_calls'] == result['observed']['baseline_model_calls'] == 1
     assert receipt.exists()
+
+
+def third_review_run(tmp_path, builder):
+    adapter = ADAPTER.with_name('third_review_regressions.py')
+    receipt = tmp_path / 'receipt.json'
+    result = measure(snapshot(), {'fixture.measurement': f'{adapter}:{builder}'},
+        engine=Path(os.environ['ASTRID_H3_TESTKIT_ENGINE']), scratch=tmp_path / 'scratch', receipt=receipt)
+    return result, receipt
+
+
+@pytest.mark.parametrize('builder', [
+    'home_listdir_omitted', 'home_listdir_dot', 'home_listdir_explicit',
+    'home_scandir_omitted', 'home_scandir_dot', 'home_scandir_explicit',
+    'home_path_stat', 'home_path_exists', 'home_path_lstat', 'home_path_is_file',
+    'home_os_stat', 'home_os_access', 'home_readlink',
+])
+def test_user_folder_enumeration_and_metadata_refuse_exact_path(tmp_path, monkeypatch, builder):
+    home = tmp_path / 'synthetic-home'
+    home.mkdir()
+    (home / 'marker').write_text('private bytes')
+    (home / 'link').symlink_to(tmp_path / 'scratch/marker')
+    monkeypatch.setenv('HOME', str(home))
+    result, receipt = third_review_run(tmp_path, builder)
+    target = (home if 'listdir' in builder or 'scandir' in builder else
+              home / ('link' if builder == 'home_readlink' else 'marker'))
+    assert result['status'] == 'refused', result
+    assert f'user-folder read: {target}' in result['findings'], result
+    assert not any(row.startswith('environment read:') for row in result['findings']), result
+    assert not receipt.exists()
+    assert (home / 'marker').read_text() == 'private bytes'
+
+
+@pytest.mark.parametrize('builder', ['inside_reads', 'ordinary_import'])
+def test_ordinary_import_and_scratch_reads_remain_allowed(tmp_path, monkeypatch, builder):
+    home = tmp_path / 'synthetic-home'
+    home.mkdir()
+    monkeypatch.setenv('HOME', str(home))
+    result, receipt = third_review_run(tmp_path, builder)
+    assert result['status'] == 'verified compiles', result
+    assert result['findings'] == []
+    assert result['observed']['surfaces'] == []
+    assert result['observed']['model_calls'] == result['observed']['baseline_model_calls'] == 1
+    assert result['observed']['output_matches_baseline'] is True
+    assert json.loads(receipt.read_text()) == result
+    if builder == 'inside_reads':
+        observed = json.loads((tmp_path / 'scratch/observed.json').read_text())
+        assert observed['read'] == 'inside'
+        assert observed['sizes'] == [6, 6, 6, 6]
+        assert observed['exists'] is observed['is_file'] is observed['access'] is True
+        assert all('marker' in names for kind in ('listdir', 'scandir') for names in observed[kind])
+
+
+@pytest.mark.parametrize('builder', ['relative_symlink_inside', 'relative_symlink_dirfd_inside'])
+def test_relative_symlink_target_is_relative_to_link_location(tmp_path, monkeypatch, builder):
+    external_cwd = tmp_path / 'external-cwd'
+    external_cwd.mkdir()
+    monkeypatch.chdir(external_cwd)
+    result, receipt = third_review_run(tmp_path, builder)
+    assert result['status'] == 'verified compiles', result
+    assert result['findings'] == []
+    link = tmp_path / 'scratch/link'
+    assert os.readlink(link) == 'target'
+    assert link.resolve() == tmp_path / 'scratch/target'
+    assert link.read_text() == 'inside'
+    assert (tmp_path / 'scratch/observed.txt').read_text() == 'inside'
+    assert not (external_cwd / 'target').exists()
+    assert receipt.exists()
+
+
+@pytest.mark.parametrize('builder', ['symlink_outside_destination', 'symlink_outside_target'])
+def test_symlink_outside_paths_still_refuse_before_mutation(tmp_path, builder):
+    target = tmp_path / 'existing.txt'
+    target.write_text('preserve')
+    result, receipt = third_review_run(tmp_path, builder)
+    outside = tmp_path / 'outside-link' if builder == 'symlink_outside_destination' else target
+    assert result['status'] == 'refused', result
+    assert f'write outside managed scratch: {outside}' in result['findings'], result
+    assert target.read_text() == 'preserve'
+    assert not (tmp_path / 'outside-link').is_symlink()
+    assert not (tmp_path / 'scratch/link').is_symlink()
+    assert not receipt.exists()
+
+
+@pytest.mark.parametrize(('builder', 'event'), [
+    ('posix_spawn', 'os.posix_spawn'), ('subprocess_control', 'subprocess.Popen'),
+])
+def test_ordinary_child_process_creation_is_refused(tmp_path, builder, event):
+    result, receipt = third_review_run(tmp_path, builder)
+    assert result['status'] == 'refused', result
+    assert f'forbidden external effect: {event}' in result['findings'], result
+    assert not (tmp_path / 'scratch/observed.txt').exists()
+    assert not receipt.exists()

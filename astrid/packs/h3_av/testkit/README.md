@@ -86,7 +86,15 @@ actual model modules’ and patcher’s complete MROs, are refused, including tr
 changes in adapter code. Provider writes of `noise_mask`, writes outside scratch,
 environment reads from provider execution, and user-home reads are refused with
 exact findings. Network connections, listening sockets and child processes are
-blocked. Registered routes are recorded but never served: workers have no HTTP
+blocked, including ordinary `os.posix_spawn` and `subprocess.Popen`. User-home
+enumeration includes omitted-path `os.listdir()` / `os.scandir()` as well as
+explicit paths. Ordinary `stat`, `lstat`, `fstat`, `access` and `readlink` reads
+are guarded too, including the `pathlib` metadata helpers. Refusals retain the
+exact user-folder path and never produce a verified receipt; imports and reads
+inside managed scratch remain allowed. Relative symlink targets are resolved
+against the link's own location, including directory-fd destinations; both the
+destination and target must remain inside scratch.
+Registered routes are recorded but never served: workers have no HTTP
 server in this harness, and a contribution that tries to bind/connect is refused.
 Routes registered on a provider’s own `aiohttp.RouteTableDef` are recorded too,
 including static resources. The tests include positive registration and a
