@@ -52,11 +52,12 @@
     {
       "name": "timeline.restructure",
       "status": "partial",
-      "reason": "Established: After Checkout.load().stored_document(): Three distinct placed chapter shot IDs and expected names; parent bed fields id, track, at, from, to, asset and Q media ID; chapter clip source membership, relative at, duration and asset alias; chapter asset registry contents; retained film clips and envelope; App action IDs by track for opened chapters and film. The shared App-open audit rejects booleans in the saved clip timing slots, and retained fields use strict JSON comparison. Not established: Occurrence-ID uniqueness, the complete saved shot set, chapter clip source from/to bounds independently of duration, and every other field. Raw saved values of restructure fields and retained film clips.",
+      "reason": "Established: After Checkout.load().stored_document(): Three distinct placed chapter shot IDs and expected names; parent bed fields id, track, at, from, to, asset and Q media ID; chapter clip source membership, relative at, duration and asset alias; chapter asset registry contents; retained film clips and envelope; App action IDs by track for opened chapters and film. The shared App-open audit rejects booleans in the saved clip timing slots, and retained fields use strict JSON comparison. Each opened chapter App action start and duration match the source clip interval intersected with the chapter, accounting for source playback speed; changing generated vo2 speed to 2 is rejected. Not established: Occurrence-ID uniqueness, the complete saved shot set, chapter clip source from/to bounds independently of duration, and every other field. Raw saved values of restructure fields and retained film clips.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_restructure_saved_app_loader",
       "established": [
         "After Checkout.load().stored_document(): Three distinct placed chapter shot IDs and expected names; parent bed fields id, track, at, from, to, asset and Q media ID; chapter clip source membership, relative at, duration and asset alias; chapter asset registry contents; retained film clips and envelope; App action IDs by track for opened chapters and film.",
-        "The shared App-open audit rejects booleans in the saved clip timing slots, and retained fields use strict JSON comparison."
+        "The shared App-open audit rejects booleans in the saved clip timing slots, and retained fields use strict JSON comparison.",
+        "Each opened chapter App action start and duration match the source clip interval intersected with the chapter, accounting for source playback speed; changing generated vo2 speed to 2 is rejected."
       ],
       "not_established": [
         "Occurrence-ID uniqueness, the complete saved shot set, chapter clip source from/to bounds independently of duration, and every other field.",
@@ -381,10 +382,10 @@
     {
       "name": "clip.add-media",
       "status": "partial",
-      "reason": "Established: The loaded extra-video clip has the requested timing and track, and resolves through the registry to the requested object and variant. Not established: Fields and variants not explicitly listed above; Runtime publication and authenticated acquisition.",
+      "reason": "Established: The loaded extra-video clip has the requested at, from, to, hold and track, and resolves through the registry to the requested object and variant. Its App action starts at 3 seconds and lasts 1 second; changing speed to 2 is rejected. Not established: Fields and variants not explicitly listed above; Runtime publication and authenticated acquisition.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[clip.add-media]",
       "established": [
-        "The loaded extra-video clip has the requested timing and track, and resolves through the registry to the requested object and variant."
+        "The loaded extra-video clip has the requested at, from, to, hold and track, and resolves through the registry to the requested object and variant. Its App action starts at 3 seconds and lasts 1 second; changing speed to 2 is rejected."
       ],
       "not_established": [
         "Fields and variants not explicitly listed above; Runtime publication and authenticated acquisition."
@@ -484,27 +485,33 @@
     {
       "name": "undo (detached)",
       "status": "partial",
-      "reason": "Established: After undo, the App video action start is 1 second. The restored video timing and App action start are checked as numbers, excluding JSON booleans. Not established: Retained shots and placements, other edit fields and history variants.",
+      "reason": "Established: After undo, the App video action start is 1 second. The restored video.at and App action start are checked as numbers, excluding JSON booleans. Not established: Retained shots and placements, other edit fields and history variants. Observed in the fixture: In the round 9 independent replay, setting both video source bounds to null passed while the App action start remained as claimed.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_detached_cli_undo_redo_app_loader",
       "established": [
         "After undo, the App video action start is 1 second.",
-        "The restored video timing and App action start are checked as numbers, excluding JSON booleans."
+        "The restored video.at and App action start are checked as numbers, excluding JSON booleans."
       ],
       "not_established": [
         "Retained shots and placements, other edit fields and history variants."
+      ],
+      "observations": [
+        "In the round 9 independent replay, setting both video source bounds to null passed while the App action start remained as claimed."
       ]
     },
     {
       "name": "redo (detached)",
       "status": "partial",
-      "reason": "Established: After redo, the App video action start is 2 seconds. The restored video timing and App action start are checked as numbers, excluding JSON booleans. Not established: Retained shots and placements, other edit fields and history variants.",
+      "reason": "Established: After redo, the App video action start is 2 seconds. The restored video.at and App action start are checked as numbers, excluding JSON booleans. Not established: Retained shots and placements, other edit fields and history variants. Observed in the fixture: In the round 9 independent replay, setting both video source bounds to null passed while the App action start remained as claimed.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_detached_cli_undo_redo_app_loader",
       "established": [
         "After redo, the App video action start is 2 seconds.",
-        "The restored video timing and App action start are checked as numbers, excluding JSON booleans."
+        "The restored video.at and App action start are checked as numbers, excluding JSON booleans."
       ],
       "not_established": [
         "Retained shots and placements, other edit fields and history variants."
+      ],
+      "observations": [
+        "In the round 9 independent replay, setting both video source bounds to null passed while the App action start remained as claimed."
       ]
     },
     {
@@ -1021,26 +1028,32 @@
       "name": "Checkout.undo",
       "source": "astrid/sdk/timeline/checkout.py",
       "status": "partial",
-      "reason": "Established: The related CLI undo fixture checks App video action start=1. The restored video timing and App action start are checked as numbers, excluding JSON booleans. Not established: Retention of shots and placements, other saved fields and history variants.",
+      "reason": "Established: The related CLI undo fixture checks App video action start=1. The restored video.at and App action start are checked as numbers, excluding JSON booleans. Not established: Retention of shots and placements, other saved fields and history variants. Observed in the fixture: In the round 9 independent replay, setting both video source bounds to null passed while the App action start remained as claimed.",
       "established": [
         "The related CLI undo fixture checks App video action start=1.",
-        "The restored video timing and App action start are checked as numbers, excluding JSON booleans."
+        "The restored video.at and App action start are checked as numbers, excluding JSON booleans."
       ],
       "not_established": [
         "Retention of shots and placements, other saved fields and history variants."
+      ],
+      "observations": [
+        "In the round 9 independent replay, setting both video source bounds to null passed while the App action start remained as claimed."
       ]
     },
     {
       "name": "Checkout.redo",
       "source": "astrid/sdk/timeline/checkout.py",
       "status": "partial",
-      "reason": "Established: The related CLI redo fixture checks App video action start=2. The restored video timing and App action start are checked as numbers, excluding JSON booleans. Not established: Retention of shots and placements, other saved fields and history variants.",
+      "reason": "Established: The related CLI redo fixture checks App video action start=2. The restored video.at and App action start are checked as numbers, excluding JSON booleans. Not established: Retention of shots and placements, other saved fields and history variants. Observed in the fixture: In the round 9 independent replay, setting both video source bounds to null passed while the App action start remained as claimed.",
       "established": [
         "The related CLI redo fixture checks App video action start=2.",
-        "The restored video timing and App action start are checked as numbers, excluding JSON booleans."
+        "The restored video.at and App action start are checked as numbers, excluding JSON booleans."
       ],
       "not_established": [
         "Retention of shots and placements, other saved fields and history variants."
+      ],
+      "observations": [
+        "In the round 9 independent replay, setting both video source bounds to null passed while the App action start remained as claimed."
       ]
     },
     {
