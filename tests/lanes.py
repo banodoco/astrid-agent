@@ -355,7 +355,10 @@ class _SkipGuard:
     @pytest.hookimpl(hookwrapper=True)
     def pytest_runtest_makereport(self, item, call):
         outcome = yield
-        self._judge(outcome.get_result(), item.nodeid, item)
+        report = outcome.get_result()
+        # Preserve skips for evidence consumers even when the guard makes them fail pytest.
+        report.originally_skipped = report.skipped
+        self._judge(report, item.nodeid, item)
 
     @pytest.hookimpl(hookwrapper=True)
     def pytest_make_collect_report(self, collector):
