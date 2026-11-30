@@ -222,6 +222,7 @@ class FakeTransport:
         self.plan: RenderPlan | None = None
         self.fail_render: str | None = None
         self.fail_support: str | None = None
+        self.refuse_render: str | None = None
         self.fail_finalize: str | None = None
         self.render_frames: dict[str, int] = {}
         self.render_ownership: dict[str, AudioOwnership] = {}
@@ -266,6 +267,14 @@ class FakeTransport:
                 backend=backend,
                 message="fixture renderer crashed",
                 recovery_command="retry fixture renderer",
+            )
+        if verb == "render" and self.refuse_render == backend:
+            from astrid.core.rendering.errors import raise_unsupported_error
+            raise_unsupported_error(
+                backend=backend,
+                message=f"{backend} does not support this render request",
+                recovery_command="resolve the reported support reasons and retry",
+                details={"reasons": ["unsupported timeline"], "features": {"probes": 1}},
             )
         output = workspace / "outputs" / payload["output_name"]
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -555,6 +564,36 @@ def test_unsupported_support_report_is_structured_with_reported_alternative(
     assert caught.value.error.details["reasons"] == [
         "fixture timeline is unsupported"
     ]
+
+
+def test_renderer_declaring_render_time_support_uses_one_child_and_preserves_refusal(tmp_path):
+    renderers = RendererRegistry([
+        _candidate(
+            tmp_path,
+            "rendering.ffmpeg",
+            "renderer",
+            capabilities={"supports_windows": True, "support_during_render": True},
+        ),
+        _candidate(tmp_path, "fixture.fallback", "renderer", priority_index=1),
+    ])
+    transport = FakeTransport()
+    transport.refuse_render = "rendering.ffmpeg"
+    service = _service(tmp_path, transport, renderer_ids=(), renderer_registry=renderers)
+
+    with pytest.raises(RendererUnsupportedError) as caught:
+        service.render_request(
+            _request(tmp_path), selector="rendering.ffmpeg", out_path=tmp_path / "unsupported.mp4"
+        )
+
+    assert transport.calls == [("render", "rendering.ffmpeg")]
+    assert not (tmp_path / "unsupported.mp4").exists()
+    assert caught.value.error.message == "rendering.ffmpeg does not support this render request"
+    assert caught.value.error.details == {
+        "reasons": ["unsupported timeline"],
+        "features": {"probes": 1},
+        "alternatives": ["fixture.fallback"],
+    }
+    assert caught.value.error.recovery_command == "select one of these alternatives and retry: fixture.fallback"
 
 
 def test_renderer_without_support_operation_fails_closed_on_missing_hints(
