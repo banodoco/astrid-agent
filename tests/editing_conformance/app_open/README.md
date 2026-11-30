@@ -8,7 +8,7 @@ Prerequisites are explicit failures: App checkout, node_modules, Node, tsx, tsco
 
 ```sh
 cd /home/user/codex/q5/astrid-agent
-unshare -rn -- bash scripts/worker-env/agent-pytest.sh -q -rA tests/editing_conformance/test_agent_writes_open_in_app.py
+unshare -rn -- bash scripts/worker-env/agent-pytest.sh -q -rA -m app_checkout tests/editing_conformance/test_agent_writes_open_in_app.py
 unshare -rn -- bash scripts/worker-env/agent-pytest.sh -q -rA tests/sdk/test_timeline_sync.py tests/packs/timeline/test_cli_commit_move.py tests/editing_conformance/test_recipe_occurrence_create.py tests/packs/timeline/test_cli_media.py
 ```
 

@@ -187,6 +187,7 @@ jobs:
               status = pytest.main(
                   [
                       "-rA",
+                      "-m", "app_checkout",
                       "-o", "junit_family=xunit2",
                       f"--junitxml={report_dir / 'junit.xml'}",
                       "tests/editing_conformance/test_agent_writes_open_in_app.py",

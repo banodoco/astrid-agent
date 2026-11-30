@@ -12,6 +12,8 @@ from astrid.sdk.timeline import words
 from astrid.sdk.timeline_checkout import Checkout
 from tests.sdk.test_timeline_transcript_refresh import MEDIA_A, _bundle, _clip, _stored
 
+pytestmark = pytest.mark.app_checkout
+
 APP = Path(os.environ.get('ASTRID_APP_ROOT') or Path(__file__).resolve().parents[3] / 'astrid-app')
 BRIDGE = Path(__file__).parent / 'app_open' / 'open-bundle.mts'
 
