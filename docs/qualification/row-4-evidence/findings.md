@@ -4,6 +4,6 @@ On the locally validated three-media checkout, the native `track.create` and `tr
 
 Relevant Agent source: `astrid/sdk/timeline/_command_state.py:185-191` uses config tracks for track collections; `astrid/sdk/timeline/_recording.py:238-247` compiles a mirror for clips; `astrid/sdk/timeline/lookup.py:461-465` rejects different parent and config track lists. This traces the offline command-engine to detached-save failure, not a verified Runtime-publication or installed-App failure. Product code was not changed.
 
-Other failures in the test file are kept separate: two older golden comparisons differ from current engine metadata, the earlier default-refresh test setup was corrected without changing existing assertions, and the restructure child-bundle adapter is unresolved. See `README.md` and `coverage.json`.
+Historical note (30 Nov 2026), kept for the record: two older golden comparisons differed from engine metadata, the earlier default-refresh test setup was corrected without changing existing assertions, and the restructure child-bundle adapter was unresolved. The golden and restructure tests pass on this head. See `README.md` and `coverage.json`.
 
 The preserved `track.create` result has parent track IDs `[picture, sound]` while config has `[picture, sound, extra]`. The preserved `track.set` result leaves parent `picture` without a label while config `picture.label` is `Qualified`. The save rejects both. The fixture's source mapping and local authoring validity were subsequently improved, and the same mismatch was reproduced in `run2-track-final.log`.
