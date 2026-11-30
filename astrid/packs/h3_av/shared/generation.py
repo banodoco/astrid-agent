@@ -90,7 +90,9 @@ LIMITS = {
     "reference": {
         "family": "Context",
         "shared_fields": {"asset": {"required": True}, "range": {"default": None}},
-        "params": {"modality": {"default": "inferred"}, "audio": {"default": True, "when": "video"}},
+        "params": {"modality": {"default": "inferred"}, "audio": {"default": True, "when": "video"},
+                   "for": {"status": "soft", "description": "Reports the intended character for an occurrence and its soundtrack; write the binding in the prompt. No character routing.",
+                           "source_kind": "astrid_rule", "source_ref": "Plan 116 CS-6"}},
         "conflicts": [],
         "node_requirements": [{"when": "video_reference", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-2", "source": "ComfyUI-VideoHelperSuite", "repository": "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git", "commit": "4ee72c065db22c9d96c2427954dc69e7b908444b", "classes": ["VHS_LoadVideoFFmpeg"]}],
         "source_kind": "astrid_rule",
@@ -118,7 +120,9 @@ LIMITS = {
     "prompt": {
         "family": "Context",
         "shared_fields": {},
-        "params": {"prompt": {"required": True}},
+        "params": {"prompt": {"required": True},
+                   "during": {"status": "soft", "description": "Shot start times are serialized into prompt text; resolved end frames are report evidence, not hard isolation.",
+                              "source_kind": "model_card", "source_ref": "MiniMax-AI/MiniMax-H3@1ce88e916de7c15b63cbaf347642503f9bc21d3d/.agents/skills/h3-prompt-writing/references/ref-en.txt; Plan 116 CS-2 / decision 220"}},
         "conflicts": [],
         "node_requirements": [],
         "source_kind": "astrid_rule",
@@ -440,13 +444,39 @@ def generation_timing(duration: Fraction | int | float) -> dict[str, Any]:
             "trim_tail_frames": raw - frames, "duration": frames / 24}
 
 
+def serialize_prompt(prompt: str | list[Mapping[str, Any]]) -> str:
+    """Lower resolved 24-fps shot spans once, following the pinned H3 prompt guide.
+
+    The opening shot has no timestamp; later start times strictly increase.
+    End frames stay in the sealed job, not in the model's soft prompt syntax.
+    """
+    if isinstance(prompt, str):
+        return prompt
+    groups: dict[int, list[str]] = {}
+    for segment in sorted(prompt, key=lambda row: row["interval"][0]):
+        groups.setdefault(segment["interval"][0], []).append(segment["text"])
+    shots: list[str] = []
+    if 0 not in groups:
+        shots.append("[Shot 1] No opening is specified.")
+    for frame, texts in groups.items():
+        prefix = f"[Shot {len(shots) + 1}]"
+        if frame:
+            # Convert exact frame ticks to nearest millisecond without floats.
+            milliseconds = (frame * 1000 + 12) // 24
+            minutes, remainder = divmod(milliseconds, 60_000)
+            seconds, millis = divmod(remainder, 1000)
+            prefix += f" At {minutes:02d}:{seconds:02d}.{millis:03d},"
+        shots.append(prefix + " " + "; ".join(texts))
+    return "\n".join(shots)
+
+
 @dataclass(frozen=True)
 class GenerationInputs:
     canvas: Mapping[str, Any]
     placed: tuple[Mapping[str, Any], ...]
     grants: tuple[Mapping[str, Any], ...]
     conditioning: tuple[Mapping[str, Any], ...]
-    prompt: str
+    prompt: str | list[Mapping[str, Any]]
     model: Mapping[str, Any]
     sampling: Mapping[str, Any]
     passes: tuple[Mapping[str, Any], ...] = ()
@@ -635,7 +665,7 @@ def build_generation_workflow(inputs: GenerationInputs):
         raise ValueError(f"unsupported branch encoder: {encoder!r}")
     if encoder == "FirstFrame" and (len(references) != 1 or video_references or audio_references):
         raise ValueError("FirstFrame requires exactly one image and no video or audio references")
-    prompt = inputs.prompt
+    prompt = serialize_prompt(inputs.prompt)
     frames = inputs.canvas["frames"]
     model = inputs.model["base"]
     adapter = inputs.model.get("adapter")

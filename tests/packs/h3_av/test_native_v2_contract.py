@@ -1026,3 +1026,59 @@ def test_untouched_native_rate_audio_refuses_nonintegral_sample_endpoints(
         old_prepared = prepare_request(fractional_destination, asset_map={"source": str(source)})
     with pytest.raises(CompositionError, match="native-rate audio has non-integral sample endpoints"):
         compose_candidate(preparation=old_prepared, generated=source, source=source, out_dir=tmp_path / "old-preparation")
+
+
+@pytest.mark.ffmpeg
+def test_reference_character_labels_follow_effective_audio_and_video_ports(tmp_path):
+    from vibecomfy.cli_loader import load_workflow_any
+    from astrid.packs.h3_av.shared.generation import LIMITS
+    from astrid.packs.h3_av.shared.stages import _sealed_plan
+
+    paths = {name: tmp_path / name for name in ("left.wav", "right.wav", "video.mkv")}
+    for name, frequency in (("left.wav", 440), ("right.wav", 660)):
+        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                        "-f", "lavfi", "-i", f"sine=frequency={frequency}:sample_rate=48000:duration=2",
+                        "-c:a", "pcm_s16le", "-ac", "2", str(paths[name])],
+                       check=True, capture_output=True)
+    subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "lavfi", "-i", "color=c=blue:s=64x64:r=24:d=4",
+                    "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000:duration=4",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", "-ac", "2", str(paths["video.mkv"])],
+                   check=True, capture_output=True)
+    # Authored order and the order tags appear in the text both differ from
+    # node order. Character names are deliberately absent from the prompt.
+    prompt = "<Audio 3> replies to <Audio 2> after <Video 1> and <Audio 1>."
+    request = normalize_request({
+        "version": 2, "prompt": prompt, "duration": 5, "media": [
+            {"asset": "left.wav", "role": "reference", "modality": "audio", "for": "left"},
+            {"asset": "right.wav", "role": "reference", "modality": "audio", "for": "right"},
+            {"asset": "video.mkv", "role": "reference", "modality": "video", "for": "narrator"},
+        ], "settings": {},
+    })
+    prepared = prepare_request(request, asset_map={name: str(path) for name, path in paths.items()})
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    view = _sealed_plan(compiled, preparation=prepared)["resolved_job_view"]
+    assert [(row["occurrence"], row["for"]) for row in view["job"]["conditioning"]] == [
+        ("occurrence-1", "left"), ("occurrence-2", "right"), ("occurrence-3", "narrator"),
+    ]
+    assert [(row["tag"], row["occurrence"], row["modality"], row["soundtrack"], row["for"])
+            for row in view["tag_bindings"]] == [
+        ("<Video 1>", "occurrence-3", "video", False, "narrator"),
+        ("<Audio 1>", "occurrence-3", "audio", True, "narrator"),
+        ("<Audio 2>", "occurrence-1", "audio", False, "left"),
+        ("<Audio 3>", "occurrence-2", "audio", False, "right"),
+    ]
+    assert view["character_binding"]["status"] == "soft"
+    assert LIMITS["reference"]["params"]["for"]["status"] == "soft"
+    assert view["prompt"] == compiled["workflow_inputs"]["prompt"] == prompt
+    workflow = load_workflow_any(compiled["workflow"]["workflow.py"]["path"])
+    api = workflow.compile("api", run_inputs=compiled["workflow_inputs"])
+    target = next(row for row in api.values() if row["class_type"] == "MiniMaxH3ReferenceToVideo")
+    assert target["inputs"]["prompt"] == prompt
+    ports = [row["port"] for row in view["tag_bindings"]]
+    assert target["inputs"][ports[1]] == [target["inputs"][ports[0]][0], 2]
+    for index, port in enumerate(ports[2:]):
+        upstream = api[target["inputs"][port][0]]
+        assert upstream["class_type"] == "TrimAudioDuration"
+        loader = api[upstream["inputs"]["audio"][0]]
+        assert loader["inputs"]["audio"] == compiled["workflow_inputs"][f"audio_reference_{index}"]
