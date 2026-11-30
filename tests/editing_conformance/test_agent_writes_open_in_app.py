@@ -589,7 +589,12 @@ def test_detached_cli_add_layer_app_loader(tmp_path, monkeypatch):
     path.write_text(json.dumps({'config': child, 'registry': child['registry'], 'bundle': child['bundle']}))
     result = open_bundle(path)
     assert result.returncode == 0, result.stderr
-    assert 'added-layer' in json.loads(result.stdout)['clipOrder']['type']
+    loaded = json.loads(result.stdout)
+    assert 'added-layer' in loaded['clipOrder']['type']
+    added, = [clip for clip in loaded['config']['clips'] if clip['id'] == 'added-layer']
+    assert (added['clipType'], added['track'], added['at'], added['params']) == (
+        'am-type', 'type', 2, {'text': 'hello'})
+    assert added['app']['astrid']['for'] == 1
 
 
 @pytest.mark.parametrize(('fps', 'seconds'), [(30, 1 / 30), ({'numerator': 30000, 'denominator': 1001}, 1001 / 30000)])
@@ -972,7 +977,6 @@ def test_native_parent_move_or_track_saved_loader(fixture, tmp_path):
 
 
 def test_native_occurrence_move_saved_child_loader(tmp_path):
-    import copy
     from astrid.sdk.timeline._command_state import State
     from astrid.sdk.timeline.commands import execute
     from tests.editing_conformance.fixture_loader import load_fixture
@@ -986,7 +990,7 @@ def test_native_occurrence_move_saved_child_loader(tmp_path):
     ref = golden['command']['select']
     owner = ref.split('/clip:')[0]
     shot_id = State(plan.bundle).occurrence(owner)['shot_id']
-    expected = copy.deepcopy(plan.bundle['shots'][shot_id]['internal_timeline']['clips'])
+    expected = golden['after_bundle']['shots'][shot_id]['internal_timeline']['clips']
     checkout = Checkout(plan.bundle, path=tmp_path / 'draft.json')
     checkout.save(quiet=True)
     child = Checkout.load(checkout.path).bundle['shots'][shot_id]['internal_timeline']
@@ -1001,8 +1005,6 @@ def test_native_occurrence_move_saved_child_loader(tmp_path):
 
 
 def test_native_params_saved_child_loader(tmp_path):
-    import copy
-    from astrid.sdk.timeline._command_state import State
     from astrid.sdk.timeline.commands import execute
     from tests.editing_conformance.fixture_loader import load_fixture
 
@@ -1013,18 +1015,19 @@ def test_native_params_saved_child_loader(tmp_path):
         internal['bundle'] = {'schema_version': 1, 'itemsBySchemaRef': {}}
         internal['registry'] = {'assets': {}}
     plan = execute(original, [golden['command']])
-    owner, clip_id = golden['command']['select'].split('/clip:')
-    shot_id = State(plan.bundle).occurrence(owner)['shot_id']
-    expected = copy.deepcopy(State(plan.bundle).entity(golden['command']['select'])['params'])
     checkout = Checkout(plan.bundle, path=tmp_path / 'draft.json')
     checkout.save(quiet=True)
-    child = Checkout.load(checkout.path).bundle['shots'][shot_id]['internal_timeline']
-    path = tmp_path / 'provider.json'
-    path.write_text(json.dumps({'config': child, 'registry': child['registry'], 'bundle': child['bundle']}))
-    result = open_bundle(path)
-    assert result.returncode == 0, result.stderr
-    clip = next(c for c in json.loads(result.stdout)['config']['clips'] if c['id'] == clip_id)
-    assert clip['params'] == expected
+    saved_shots = Checkout.load(checkout.path).bundle['shots']
+    expected_shots = golden['after_bundle']['shots']
+    assert saved_shots.keys() == expected_shots.keys()
+    for index, (shot_id, expected) in enumerate(expected_shots.items()):
+        child = saved_shots[shot_id]['internal_timeline']
+        loaded = load_provider_seed(tmp_path / f'provider-{index}.json', {
+            'config': child, 'registry': child['registry'], 'bundle': child['bundle'],
+        })
+        assert [(clip['id'], clip.get('params')) for clip in loaded['config']['clips']] == [
+            (clip['id'], clip.get('params')) for clip in expected['internal_timeline']['clips']
+        ], shot_id
 
 
 def assert_requested_parent_edit(operation, loaded):
@@ -1643,13 +1646,19 @@ def test_cli_refresh_parsing_and_saved_loader(mode, tmp_path, monkeypatch):
     if mode == 'default':
         assert checkout.path.read_bytes() == before
     parent = Checkout.load(checkout.path).bundle['parent']
-    assert parent['config']['bundle']['transcriptReferences']['associations']
-    path = tmp_path / 'provider.json'
-    path.write_text(json.dumps({'config': parent['config'], 'registry': parent['registry'],
-                                'bundle': parent['config']['bundle']}))
-    result = open_bundle(path)
-    assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout)['clipOrder']['sound'] == ['audio']
+    expected_associations = [{
+        'assetId': asset_id, 'documentId': stored['document_id'],
+        'mediaId': media, 'sourceId': source,
+    } for asset_id in ('audio', 'Q')]
+    assert parent['config']['bundle']['transcriptReferences']['associations'] == expected_associations
+    loaded = load_provider_seed(tmp_path / 'provider.json', {
+        'config': parent['config'], 'registry': parent['registry'], 'bundle': parent['config']['bundle'],
+    })
+    assert loaded['transcriptReferences']['associations'] == expected_associations
+    assert loaded['clipOrder'] == {'picture': ['image', 'video'], 'sound': ['audio']}
+    assert [(clip['id'], clip['asset']) for clip in loaded['config']['clips']] == [
+        ('image', 'image'), ('video', 'video'), ('audio', 'audio'),
+    ]
 
 
 def test_node_version_preflight(monkeypatch, tmp_path):
