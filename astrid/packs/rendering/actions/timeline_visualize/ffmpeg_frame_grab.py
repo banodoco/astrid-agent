@@ -11,7 +11,9 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import subprocess
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -54,8 +56,11 @@ def plan_frame_grab(
     *,
     assets_path: Path,
     theme_path: Path | None = None,
+    materialized_root: Path | None = None,
+    materialized_objects: Mapping[str, Any] | None = None,
+    fallback_reasons: Counter[str] | None = None,
 ) -> FrameGrab | None:
-    """Return a grab plan when the frame's slice passes the FFmpeg backend, else ``None``."""
+    """Return a grab plan, recording a reason when the frame needs Remotion."""
     import shutil
 
     from astrid.core.rendering.contracts import SCHEMA_VERSION, RenderRequest
@@ -68,25 +73,40 @@ def plan_frame_grab(
         structural_reasons,
     )
 
-    if not isinstance(config, Mapping) or not config.get("clips") or shutil.which("ffmpeg") is None:
+    def reject(reason: str) -> None:
+        if fallback_reasons is not None:
+            fallback_reasons[reason] += 1
+
+    if not isinstance(config, Mapping) or not config.get("clips"):
+        reject("no_config")
         return None
+    if shutil.which("ffmpeg") is None:
+        reject("no_ffmpeg")
+        return None
+    phase = "structure"
     try:
         width, height, fps = _canvas(config)
         tracks = {str(t.get("id")): t for t in config.get("tracks", []) if isinstance(t, Mapping)}
         active = []
         for clip in config["clips"]:
             if clip.get("transition"):
-                return None  # a neighbour's transition may blend into this frame
+                reject("transition")  # a neighbour's transition may blend into this frame
+                return None
             if clip_start_frame(clip, fps) <= frame < clip_end_frame(clip, fps):
                 active.append(clip)
         # Audio does not paint; every other active clip is part of the picture.
         picture = [c for c in active
                    if tracks.get(str(c.get("track")), {}).get("kind") != "audio"]
-        if len(picture) != 1 or picture[0].get("clipType") != "media":
+        if len(picture) != 1:
+            reject("not_exactly_one_picture_clip")
+            return None
+        if picture[0].get("clipType") != "media":
+            reject("not_a_media_clip")
             return None
         clip = picture[0]
         track = tracks.get(str(clip.get("track")), {})
         if not is_media_clip(clip, track):
+            reject("not_a_media_clip")
             return None
         start = clip_start_frame(clip, fps)
         # The slice is the timeline reduced to this clip, moved to frame zero so the
@@ -94,21 +114,66 @@ def plan_frame_grab(
         slice_timeline = copy.deepcopy(dict(config))
         slice_timeline["clips"] = [{**copy.deepcopy(dict(clip)), "at": 0}]
         if structural_reasons(slice_timeline):
+            reject("structure")
             return None
         request = RenderRequest(
             schema_version=SCHEMA_VERSION, timeline_path="timeline.json", output_name="frame.mp4",
             backend_config={"rendering.remotion": {"theme_path": str(theme_path)}} if theme_path else {},
         )
         if _theme_canvas_reasons(request, config):
+            reject("theme_or_canvas")
             return None
+        phase = "missing_or_invalid_asset"
         registry = json.loads(Path(assets_path).read_text(encoding="utf-8"))
         asset_key = str(clip.get("asset") or "")
         entry = registry["assets"][asset_key]
-        source = _asset_path(entry, asset_id=asset_key, assets_path=Path(assets_path))
+        media_id = entry.get("media_id") or entry.get("managed_media_id") or entry.get("runtime_object_id")
+        if media_id:
+            source = _managed_asset_path(
+                entry, media_id=str(media_id), materialized_root=materialized_root,
+                materialized_objects=materialized_objects,
+            )
+        else:
+            source = _asset_path(entry, asset_id=asset_key, assets_path=Path(assets_path))
         source_seconds = float(clip.get("from", 0) or 0) + (frame - start) / fps
     except (ValueError, KeyError, TypeError, OSError, AttributeError):
+        reject(phase)
         return None
     return FrameGrab(frame, source, source_seconds, width, height, slice_timeline["clips"][0])
+
+
+def _managed_asset_path(entry: Mapping[str, Any], *, media_id: str,
+                        materialized_root: Path | None,
+                        materialized_objects: Mapping[str, Any] | None) -> Path:
+    """Resolve only a digest-verified host materialization, never a registry locator/CAS."""
+    expected = (entry.get("sha256") or entry.get("digest") or entry.get("content_sha256")
+                or entry.get("content_hash") or entry.get("object_id"))
+    if not isinstance(expected, str):
+        raise ValueError("managed asset has no digest")
+    expected = expected.removeprefix("sha256:")
+    if len(expected) != 64 or any(c not in "0123456789abcdefABCDEF" for c in expected):
+        raise ValueError("managed asset digest is invalid")
+    if materialized_root is None or not isinstance(materialized_objects, Mapping):
+        raise ValueError("managed asset is not materialized")
+    value = next((materialized_objects[key] for key in (media_id, expected, f"sha256:{expected}")
+                  if key in materialized_objects), None)
+    if not isinstance(value, (str, Path)) or not value:
+        raise ValueError("managed asset is not materialized")
+    root = Path(materialized_root).resolve(strict=True)
+    path = Path(value)
+    probe = path
+    while probe != probe.parent:
+        if probe.is_symlink():
+            raise ValueError("managed asset materialization is a symlink")
+        probe = probe.parent
+    resolved = path.resolve(strict=True)
+    if not resolved.is_relative_to(root) or not resolved.is_file():
+        raise ValueError("managed asset is outside materialized root")
+    with resolved.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if not os.path.samefile(path, resolved) or digest != expected.lower():
+        raise ValueError("managed asset digest mismatch")
+    return resolved
 
 
 def _grab_one(grab: FrameGrab, destination: Path, resolution: Sequence[int] | None) -> bool:
