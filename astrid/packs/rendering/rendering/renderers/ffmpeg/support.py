@@ -7,6 +7,7 @@ the FFmpeg renderer cannot preserve the requested semantics.
 
 from __future__ import annotations
 
+import os
 import math
 import shutil
 import struct
@@ -1027,11 +1028,24 @@ def _theme_canvas_reasons(
     another canvas would be rendered on the wrong one.
     """
 
+    remotion_config = request.backend_config.get("rendering.remotion", {})
+    theme_path = remotion_config.get("theme_path") if isinstance(remotion_config, Mapping) else None
+    return theme_canvas_reasons_for(theme_path, timeline_data)
+
+
+def theme_canvas_reasons_for(
+    theme_path: str | os.PathLike[str] | None, timeline_data: Mapping[str, Any]
+) -> list[str]:
+    """The canvas refusal of :func:`_theme_canvas_reasons`, from a theme path alone.
+
+    Callers outside a render (the visualize frame grab) use this, so that they
+    need not build a ``RenderRequest``, whose construction validates against the
+    task's inherited verified source.
+    """
+
     from astrid.core.rendering.profile import explicit_timeline_canvas
     if explicit_timeline_canvas(timeline_data) is not None or _has_canvas_override(timeline_data):
         return []
-    remotion_config = request.backend_config.get("rendering.remotion", {})
-    theme_path = remotion_config.get("theme_path") if isinstance(remotion_config, Mapping) else None
     try:
         theme = load_runtime_theme(theme_path) if theme_path else builtin_theme()
     except ThemeValidationError as exc:
