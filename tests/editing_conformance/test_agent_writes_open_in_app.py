@@ -750,7 +750,7 @@ def test_refresh_default_saved_three_media_app_loader(tmp_path, monkeypatch):
     monkeypatch.setattr(words, 'load_timeline_transcripts', lambda *args, **kwargs: {
         media: {source: fixture_stored(media, source)}})
     # Seed an association through the actual explicit writer; the default
-    # status-only call must preserve it byte-for-byte without writing.
+    # status-only call must preserve the saved bytes; identical-byte writes are not detected.
     args = Namespace(client=object(), project='p', ref='cut', shot=None, run_missing=False,
                      placement=None, dry_run=False, draft=None, use_source=source, use_document=None)
     assert cli_working._cmd_transcripts_refresh(args) == 0
