@@ -187,7 +187,7 @@ def assert_app_actions_on_tracks(loaded, expected_tracks, expected_clips):
     for track_id, expected_clip_ids in expected_by_track.items():
         assert track_id in rows, f'App did not create a row for track {track_id!r}'
         actual_clip_ids = [action['id'] for action in rows[track_id]]
-        assert actual_clip_ids == expected_clip_ids, (
+        assert json_equal(actual_clip_ids, expected_clip_ids), (
             f'App actions on track {track_id!r}: expected {expected_clip_ids!r}, '
             f'got {actual_clip_ids!r}')
 
@@ -1290,12 +1290,12 @@ def replacement_media(directory, *, video):
 def assert_media_selection(loaded, pin, clip_id=None):
     alias = pin['asset']
     if clip_id is not None:
-        assert [clip['asset'] for clip in loaded['config']['clips'] if clip['id'] == clip_id] == [alias]
+        assert json_equal([clip['asset'] for clip in loaded['config']['clips'] if clip['id'] == clip_id], [alias])
     asset = loaded['registry']['assets'].get(alias)
     assert asset is not None, f'missing registry entry for {alias}'
-    assert asset.get('media_id') == pin['object_id'], f'{alias} media_id'
-    assert asset.get('generationId') == pin['generation_id'], f'{alias} generationId'
-    assert asset.get('variantId') == pin['variant_id'], f'{alias} variantId'
+    assert json_equal(asset.get('media_id'), pin['object_id']), f'{alias} media_id'
+    assert json_equal(asset.get('generationId'), pin['generation_id']), f'{alias} generationId'
+    assert json_equal(asset.get('variantId'), pin['variant_id']), f'{alias} variantId'
 
 
 def registry_entries(bundle):
@@ -1363,22 +1363,22 @@ def assert_saved_references(saved, expected_registry, expected_transcript):
 
 
 def assert_text_binding(bindings, pin):
-    assert [binding for binding in bindings if binding.get('kind') == 'voiceover_script'
-            and binding.get('slot') is None] == [{
+    assert json_equal([binding for binding in bindings if binding.get('kind') == 'voiceover_script'
+            and binding.get('slot') is None], [{
                 'kind': 'voiceover_script', 'slot': None, 'media_id': pin['object_id'],
                 'content_hash': pin['digest'], 'byte_size': pin['size'], 'mime_type': pin['media_type'],
-            }]
+            }])
 
 
 def assert_pool_selection(loaded, pin):
-    assert loaded['config'].get('app', {}).get('astrid', {}).get('pool') == [pin['asset']]
+    assert json_equal(loaded['config'].get('app', {}).get('astrid', {}).get('pool'), [pin['asset']])
     assert_media_selection(loaded, pin)
 
 
 def assert_word_anchor(loaded, choice):
     clip = next(c for c in loaded['config']['clips'] if c['id'] == 'video')
     anchors = clip.get('app', {}).get('astrid', {}).get('word_anchors', {})
-    assert anchors.get('on') == choice
+    assert json_equal(anchors.get('on'), choice)
 
 
 def load_provider_seed(path, seed, draft=None):
@@ -1802,7 +1802,7 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         copy_source = source_bundle
         copied_shots = command['args']['shots']
     def assert_copied_child_bundle(copy_id, child, expected_bundle):
-        assert child.get('bundle') == expected_bundle, f'{copy_id}: copied child bundle changed'
+        assert json_equal(child.get('bundle'), expected_bundle), f'{copy_id}: copied child bundle changed'
 
     for source_id, copy_id in copied_shots.items():
         expected_bundle = copy_source['shots'][source_id]['internal_timeline']['bundle']
