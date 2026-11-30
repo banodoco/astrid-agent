@@ -1,6 +1,14 @@
 name: Row 4 Agent writes and App open
 
 on:
+  # A workflow that exists only on a feature branch cannot be dispatched through the API, so a push to
+  # the harness branch runs it too, with the App commit pinned below. Dispatch takes app_ref.
+  push:
+    branches: ["release/16/q-agent-writes-open"]
+    paths:
+      - ".github/workflows/row4-agent-writes-open.yml"
+      - "tests/editing_conformance/**"
+      - "docs/qualification/row-4-evidence/**"
   workflow_dispatch:
     inputs:
       app_ref:
@@ -39,7 +47,7 @@ jobs:
 
       - name: Validate the App commit input
         env:
-          APP_REF: ${{ inputs.app_ref }}
+          APP_REF: ${{ inputs.app_ref || '50c65a173f190c1133d71f4aacb86d0a2b0f99ca' }}
         shell: bash
         run: |
           if [[ ! "$APP_REF" =~ ^[0-9a-f]{40}$ ]]; then
@@ -51,13 +59,13 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: banodoco/astrid-app
-          ref: ${{ inputs.app_ref }}
+          ref: ${{ inputs.app_ref || '50c65a173f190c1133d71f4aacb86d0a2b0f99ca' }}
           path: astrid-app
           persist-credentials: false
 
       - name: Verify the App checkout
         env:
-          APP_REF: ${{ inputs.app_ref }}
+          APP_REF: ${{ inputs.app_ref || '50c65a173f190c1133d71f4aacb86d0a2b0f99ca' }}
         run: test "$(git -C "$ASTRID_APP_ROOT" rev-parse HEAD)" = "$APP_REF"
 
       - name: Set up Node from App .nvmrc
