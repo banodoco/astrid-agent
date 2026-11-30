@@ -11,12 +11,14 @@ import math
 import re
 import shutil
 import subprocess
+import tempfile
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, Mapping
 
 from .errors import PreparationError
 from .request import H3Request, _asset_ids, normalize_request
-from .request_v2 import branch_for, json_times, read_prepared_request
+from .request_v2 import json_times, read_prepared_request
 
 STATE_NAME = "build-state.json"
 _OUTPUT_CONTRACTS = {"muxed_av_full_timeline", "separate_av_full_timeline"}
@@ -38,9 +40,6 @@ def _authoritative_source_asset_id(request: Any) -> str | None:
     if value.get("version") != 2:
         source = value["source"]
         return None if source is None else str(source["asset"])
-    branch = branch_for(request)
-    if branch in {"source_free", "audio_only"}:
-        return None
     videos = [
         item
         for item in value["media"]
@@ -103,6 +102,21 @@ def _sealed_plan(compilation: Mapping[str, Any], *, preparation: Mapping[str, An
     if "size" in compilation:
         plan["size"] = dict(compilation["size"])
     if isinstance(preparation, Mapping):
+        if "job" in preparation:
+            from .prepare import validate_resolved_job
+            validate_resolved_job(preparation)
+            plan["job_digest"] = preparation["job_digest"]
+            plan["resolved_job"] = preparation["job"]
+            from .contributions import snapshot_from_job
+            snapshot = snapshot_from_job(preparation['job'])
+            if compilation.get('contribution_snapshot_digest') != snapshot.digest:
+                raise ValueError('H3 compilation and preparation contribution snapshots differ')
+            plan['contribution_snapshot_digest'] = snapshot.digest
+            from .contributions import selected_provider_metadata
+            plan['providers'] = selected_provider_metadata(snapshot)
+            plan['provider_requirements'] = snapshot.as_dict()['node_requirements']
+            plan['provider_model_requirements'] = snapshot.as_dict()['model_requirements']
+            plan['resolved_job_view'] = _resolved_job_view(preparation, compilation)
         plan["warnings"] = [dict(row) for row in preparation.get("warnings", []) if isinstance(row, Mapping)]
         if isinstance(preparation.get("resource_estimate"), Mapping):
             plan["resource_estimate"] = dict(preparation["resource_estimate"])
@@ -119,10 +133,17 @@ def _sealed_plan(compilation: Mapping[str, Any], *, preparation: Mapping[str, An
             measurements = {row.get("occurrence"): row for row in preparation.get("conditioning_measurements", [])
                             if isinstance(row, Mapping) and isinstance(row.get("occurrence"), str)}
         refs = []
+        conditioning_by_occurrence = {
+            row.get("occurrence"): row for row in preparation.get("job", {}).get("conditioning", [])
+            if isinstance(row, Mapping) and isinstance(row.get("occurrence"), str)
+        } if isinstance(preparation, Mapping) else {}
         for row in conditioning:
             if not isinstance(row, Mapping):
                 raise ValueError("H3 conditioning rows must be objects")
             reference = {key: row[key] for key in ("occurrence", "modality", "trim", "input_binding", "tag") if key in row}
+            declared = conditioning_by_occurrence.get(row.get("occurrence"), {})
+            reference["purpose"] = declared.get("use", "conditioning")
+            reference["mechanism"] = "reference_slot"
             measurement = measurements.get(row.get("occurrence"), {})
             if row.get("modality") == "video":
                 estimate = measurement.get("retained_picture_frames_estimate")
@@ -162,7 +183,136 @@ def _sealed_plan(compilation: Mapping[str, Any], *, preparation: Mapping[str, An
             view = {"references": []}
             plan["reference_view"] = view
         view["audio"] = audio_view
+    resolved_view = plan.get("resolved_job_view")
+    if isinstance(resolved_view, dict):
+        reference_projection = plan.get("reference_view")
+        if isinstance(reference_projection, Mapping):
+            projected = {row.get("occurrence"): row for row in reference_projection.get("references", [])
+                         if isinstance(row, Mapping) and isinstance(row.get("occurrence"), str)}
+            for reference in resolved_view.get("references", []):
+                estimate = projected.get(reference.get("occurrence"), {})
+                for key, value in estimate.items():
+                    reference.setdefault(key, deepcopy(value))
+            if "audio" in reference_projection:
+                resolved_view["audio"] = deepcopy(reference_projection["audio"])
     return plan
+
+
+def _resolved_job_view(preparation: Mapping[str, Any], compilation: Mapping[str, Any]) -> dict[str, Any]:
+    """Build the path-free requested/effective/delivered view from sealed job data."""
+    from copy import deepcopy
+
+    job = preparation["job"]
+    timing = compilation.get("generation_timing") or compilation.get("capabilities", {}).get("generation_timing") or {}
+    raw = timing.get("raw_frames")
+    frames = timing.get("requested_frames", job["canvas"]["frames"])
+    latent_origin = 0
+    # Continuation samples a context-bearing extension, not the full output.
+    # Project its latent chunks into the same output-frame clock as the grants.
+    continuation = compilation.get("continuation_timing")
+    if isinstance(continuation, Mapping):
+        raw = continuation["raw_extension_frames"]
+        frames = continuation["requested_output_frames"]
+        latent_origin = continuation["source_frames"] - continuation["context_frames"]
+    chunks = []
+    if type(raw) is int:
+        cursor = 0
+        while cursor < raw:
+            width = 1 if cursor % 17 == 0 else min(4, 17 - cursor % 17)
+            chunks.append([latent_origin + cursor, latent_origin + min(raw, cursor + width)])
+            cursor += width
+    video_influence = []
+    for grant in job["grants"]:
+        if grant.get("stream") != "video" or grant.get("action") != "generate":
+            continue
+        first, last = grant["interval"]
+        effective = [span for span in chunks if span[0] < last and first < span[1]]
+        video_influence.append({"grant": grant["id"], "requested_frames": [first, last],
+                                "effective_latent_spans": effective})
+
+    def intervals(stream: str, field: str) -> list[list[int]]:
+        schedule = preparation.get("mask_schedule", {}).get(stream, {})
+        clock = 24 if stream == "video" else 48000
+        return [[round(float(a) * clock), round(float(b) * clock)]
+                for a, b in schedule.get(field, [])]
+
+    compiled_references = compilation.get("capabilities", {}).get("conditioning", [])
+    conditioning = {row["occurrence"]: row for row in job.get("conditioning", [])}
+    references = []
+    for reference in compiled_references:
+        row = deepcopy(reference)
+        declared = conditioning.get(row.get("occurrence"), {})
+        row["purpose"] = declared.get("use", "conditioning")
+        row["mechanism"] = "reference_slot"
+        references.append(row)
+    from .contributions import selected_provider_metadata, snapshot_from_job
+    snapshot = snapshot_from_job(job)
+    requested_grants = []
+    for grant in job["grants"]:
+        row = deepcopy(grant)
+        row["interval_units"] = "frames" if grant["stream"] == "video" else "samples"
+        row["interval_semantics"] = "half_open"
+        requested_grants.append(row)
+    view = {
+        "job": deepcopy(job),
+        "requested_grants": requested_grants,
+        "effective_video_latent_spans": video_influence,
+        "delivered_ownership": {
+            "video_frames": {"protected": intervals("video", "protected_intervals"),
+                             "generated": intervals("video", "generated_intervals")},
+            "audio_samples": {"protected": intervals("audio", "protected_intervals"),
+                              "generated": intervals("audio", "generated_intervals")},
+        },
+        "canvas": {"width": job["canvas"]["width"], "height": job["canvas"]["height"]},
+        "raw_sampled_frame_count": raw,
+        "delivered_frame_count": frames,
+        "references": deepcopy(references),
+        "prompt": compilation.get("workflow_inputs", {}).get("prompt", job["prompt"]),
+        "request_digest": preparation["intent_digest"],
+        "job_digest": preparation["job_digest"],
+        "compilation_digest": compilation["compilation_digest"],
+        "contribution_snapshot_digest": job["contribution_snapshot"]["digest"],
+        "providers": selected_provider_metadata(snapshot),
+        "provider_requirements": snapshot.as_dict()["node_requirements"],
+        "provider_model_requirements": snapshot.as_dict()["model_requirements"],
+    }
+    if isinstance(preparation.get("resource_estimate"), Mapping):
+        view["resource_estimate"] = deepcopy(preparation["resource_estimate"])
+    return view
+
+
+def load_compilation_manifest(directory: Path, *, expected_digest: str,
+                              expected_request_digest: str) -> dict[str, Any]:
+    """Load and authenticate the compilation inputs used to derive the settled view."""
+    path = Path(directory) / "plan" / "compile" / "compilation.json"
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError("H3 compilation manifest is missing or unreadable") from exc
+    if not isinstance(manifest, dict):
+        raise ValueError("H3 compilation manifest is malformed")
+    workflow = manifest.get("workflow")
+    if not isinstance(workflow, Mapping) or not all(
+        isinstance(row, Mapping) and isinstance(row.get("sha256"), str)
+        for row in workflow.values()
+    ):
+        raise ValueError("H3 compilation workflow identity is malformed")
+    digest_payload = {key: value for key, value in manifest.items()
+                      if key not in {"workflow", "managed_assets", "compilation_digest", "manifest_path"}}
+    digest_payload["workflow"] = {
+        name: {"sha256": row["sha256"]} for name, row in workflow.items()
+    }
+    assets = manifest.get("managed_assets")
+    if assets is not None:
+        if not isinstance(assets, Mapping) or not isinstance(assets.get("sha256"), str):
+            raise ValueError("H3 compilation managed assets identity is malformed")
+        digest_payload["managed_assets"] = {"sha256": assets["sha256"], "manifest": assets.get("manifest")}
+    from .managed_assets import _canonical_bytes
+    digest = hashlib.sha256(_canonical_bytes(digest_payload)).hexdigest()
+    if (manifest.get("compilation_digest") != expected_digest or digest != expected_digest
+            or manifest.get("request_digest") != expected_request_digest):
+        raise ValueError("H3 compilation manifest differs from its sealed build identity")
+    return manifest
 
 
 def materialize_file_map(request: H3Request, files: Mapping[str, Any], destination: Path,
@@ -171,7 +321,13 @@ def materialize_file_map(request: H3Request, files: Mapping[str, Any], destinati
     destination = destination.resolve()
     paths: dict[str, str] = {}
     identities: list[dict[str, Any]] = []
-    for asset_id in _asset_ids(request):
+    asset_ids = list(_asset_ids(request))
+    if request.value.get("version") == 2:
+        for item in request.value["media"]:
+            alias = f"h3-original:{item['occurrence_id']}"
+            if item.get("role") == "timeline" and item.get("modality") == "video" and alias in files:
+                asset_ids.append(alias)
+    for asset_id in dict.fromkeys(asset_ids):
         value = files.get(asset_id)
         if not isinstance(value, str) or not value:
             raise PreparationError(f"asset {asset_id!r} needs a file in asset_map before task submission")
@@ -192,19 +348,44 @@ def materialize_file_map(request: H3Request, files: Mapping[str, Any], destinati
 
 
 def compile_stages(request: H3Request, files: Mapping[str, Any], destination: Path, *,
-                   frozen_source: Mapping[str, Any] | None = None, publish_source: Any = None):
+                   frozen_source: Mapping[str, Any] | None = None, publish_source: Any = None,
+                   provider_inputs: Any = None):
     """Prepare and compile one request from its file map: CPU only. Returns (paths, preparation, compilation)."""
     from .compile import compile_preparation
     from .prepare import prepare_request
 
+    # An existing conform belongs to the previously sealed request and input bytes.
+    # Check custody before materialization can overwrite any staged asset.
+    preparation_dir = destination
+    if (destination.parent / STATE_NAME).exists() or (destination / "conformed-source").exists():
+        try:
+            previous = load_build_state(destination.parent)
+            identities = previous["preparation"]["input_assets"]
+            expected_ids = list(_asset_ids(request))
+            if request.value.get("version") == 2:
+                expected_ids.extend(f"h3-original:{item['occurrence_id']}" for item in request.value["media"]
+                                    if item.get("role") == "timeline" and item.get("modality") == "video"
+                                    and f"h3-original:{item['occurrence_id']}" in files)
+            same_inputs = {row["asset"] for row in identities} == set(expected_ids) and all(
+                isinstance(files.get(row["asset"]), str)
+                and _file_sha256(Path(files[row["asset"]]).expanduser().resolve(strict=True)) == row["sha256"]
+                for row in identities
+            )
+            if previous["request_digest"] != request.digest or not same_inputs:
+                raise ValueError("different request or input bytes")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise PreparationError("output directory already exists for a different or unsealed build") from exc
+        preparation_dir = Path(tempfile.mkdtemp(prefix="preparation-", dir=destination))
     paths, identities = materialize_file_map(request, files, destination / "assets")
-    preparation = prepare_request(request, asset_map=paths, out_dir=destination, frozen_source=frozen_source)
+    preparation = prepare_request(request, asset_map=paths, out_dir=preparation_dir, frozen_source=frozen_source,
+                                  provider_inputs=provider_inputs)
     paths = {str(item["asset"]): str(item["path"]) for item in preparation["assets"]}
     preparation["input_assets"] = identities
     if publish_source is not None and frozen_source is not None:
         raise PreparationError("worker handoff cannot publish a prepared source again")
     if publish_source is not None and preparation.get("source_conform"):
-        source_id = _authoritative_source_asset_id(request)
+        prepared_request = H3Request(value=preparation["request"], digest=preparation["request_digest"])
+        source_id = _authoritative_source_asset_id(prepared_request)
         source = Path(paths[source_id])
         expected = preparation["source_conform"]["output"]["sha256"]
         published_path, descriptor = publish_source(source, expected)
@@ -251,6 +432,18 @@ def load_build_state(directory: Path) -> dict[str, Any]:
     if request.digest != state["request_digest"]:
         raise ValueError("h3 build state does not match its request digest; rebuild this request")
     preparation = state["preparation"]
+    from .prepare import validate_resolved_job
+    validate_resolved_job(preparation)
+    plan = state.get('plan', {})
+    if plan.get('compilation_digest'):
+        from .contributions import snapshot_from_job, selected_provider_metadata
+        snapshot = snapshot_from_job(preparation['job'])
+        if (plan.get('contribution_snapshot_digest') != snapshot.digest
+                or plan.get('providers') != selected_provider_metadata(snapshot)
+                or plan.get('resolved_job') != preparation['job']
+                or plan.get('provider_requirements') != snapshot.as_dict()['node_requirements']
+                or plan.get('provider_model_requirements') != snapshot.as_dict()['model_requirements']):
+            raise ValueError('H3 build state provider view differs from its admitted contribution snapshot')
     if preparation["request"].get("version") == 2:
         preparation["request"] = read_prepared_request(
             preparation["request"], preparation["request_digest"], require_normalized_v2=True,

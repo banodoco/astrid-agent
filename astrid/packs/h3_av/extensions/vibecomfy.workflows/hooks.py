@@ -24,6 +24,14 @@ from typing import Any, Mapping
 _PACK = "_h3_av_pack"
 
 
+class _SettledOutputs(list):
+    """List-compatible output replacement with optional host-owned evidence."""
+
+    def __init__(self, outputs, producer_evidence):
+        super().__init__(outputs)
+        self.producer_evidence = producer_evidence
+
+
 def _pack():
     """The h3_av package, loaded once from this file's pack root under a private name."""
     module = sys.modules.get(_PACK)
@@ -86,7 +94,7 @@ def _source_av_measurement(preparation: Mapping[str, Any], source: Path, facts: 
 
 
 def _plain_request(inputs: Mapping[str, Any], files: Mapping[str, Any], facts: Any) -> tuple[dict[str, Any], dict[str, str]]:
-    """The request.v1 document and asset map for the kind's plain inputs (a prompt and one media file).
+    """The request.v2 document and asset map for the kind's plain inputs (a prompt and one media file).
 
     An image is the one reference of a source-free generation. A video is regenerated over its whole
     picture and length, keeping its audio. Anything finer (masks, continuation, more references) is a
@@ -97,13 +105,15 @@ def _plain_request(inputs: Mapping[str, Any], files: Mapping[str, Any], facts: A
         raise ValueError("h3 needs a 'request' document with its 'asset_map', or a prompt with exactly one of "
                          "image_ref (i2v) or video_ref (v2v)")
     overrides = {name: int(inputs[name]) for name in ("seed", "steps") if (inputs or {}).get(name) is not None}
-    base = {"version": 1, "content": {"prompt": str(prompt)}, "references": [], "overrides": overrides}
+    base = {"version": 2, "prompt": str(prompt), "settings": overrides}
     if image:
         raw_frames = (inputs or {}).get("frames")
         frames = 120 if raw_frames is None else int(raw_frames)
-        return ({**base, "operation": "generate", "output": {"duration": frames / 24},
-                 "changes": {"video": [], "audio": []},
-                 "references": [{"asset": "image_ref", "purpose": "appearance"}]}, {"image_ref": str(image)})
+        if frames < 5:
+            raise ValueError("h3 frames must be at least 5")
+        return ({**base, "duration": f"{frames}/24", "media": [
+            {"id": "look", "asset": "image_ref", "role": "reference", "modality": "image"}]},
+            {"image_ref": str(image)})
     if (inputs or {}).get("frames") is not None:
         raise ValueError("h3 frames is only supported with image_ref; video_ref uses its full source length")
     # Preserve the exact compliant-input path; for real footage that needs
@@ -112,7 +122,7 @@ def _plain_request(inputs: Mapping[str, Any], files: Mapping[str, Any], facts: A
         duration_frames = int(facts.measure_source_av(video)["video_frames"])
     except ValueError:
         from fractions import Fraction
-        probe = _shared("conform")._probe(Path(str(video)))
+        probe = facts.probe_streams(Path(str(video)))
         stream = next((s for s in probe.get("streams", []) if s.get("codec_type") == "video"), None)
         try:
             duration_frames = int(Fraction(str(stream["duration"])) * 24)
@@ -120,34 +130,40 @@ def _plain_request(inputs: Mapping[str, Any], files: Mapping[str, Any], facts: A
             raise ValueError("h3 video_ref needs a measurable video duration") from exc
     if duration_frames <= 0:
         raise ValueError("h3 video_ref is shorter than one 24 fps frame")
-    duration = duration_frames / 24
-    return ({**base, "operation": "edit", "source": {"asset": "video_ref", "range": [0.0, duration]},
-             "output": {"duration": duration},
-             "changes": {"video": [{"during": [0.0, duration], "area": {"full_frame": True}, "action": "generate"}],
-                         "audio": []}}, {"video_ref": str(video)})
+    duration = f"{duration_frames}/24"
+    return ({**base, "duration": duration, "media": [{
+        "id": "source", "asset": "video_ref", "role": "timeline", "modality": "video",
+        "at": {"frame": 0}, "range": [0.0, duration],
+        "edit": [{"stream": "video", "during": [0.0, duration], "mask": {"full_frame": True}}]}]},
+        {"video_ref": str(video)})
 
 
 def _state_dir(job_dir) -> Path:
     return (Path(job_dir) if job_dir else Path(tempfile.mkdtemp(prefix="astrid-h3-"))) / "h3"
 
 
-def inspect_inputs(inputs):
-    """Declare the controller's project media dependencies before build."""
-    from astrid.core.generation.entries import read_file_map_document
-    from astrid.core.generation.workflows import InputRequirements
-    from astrid.sdk.exceptions import CapabilityValidationError
-    from astrid.sdk.media_handles import is_media_handle
+def capabilities(*, engine):
+    """Expose the builtin admission table using the host's pinned engine facts."""
+    _shared("engine_facts").install(engine)
+    contributions = _shared('contributions')
+    injected = contributions.host_provider_inputs(engine)
+    snapshot = contributions.assemble_snapshot(_shared('generation').LIMITS, injected.contributions,
+        admitted_actions=injected.admitted_actions, available_requirements=injected.available_requirements)
+    return _shared("generation").describe_capabilities(snapshot)
 
-    supplied = read_file_map_document(
+
+def inspect_inputs(inputs, *, host):
+    """Declare the controller's project media dependencies before build."""
+    supplied = host.read_file_map_document(
         inputs.get("asset_map") or {}, allow_output_handles=True, allow_empty=True)
     if isinstance(supplied, Mapping) and "__astrid_h3_prepared__" in supplied:
-        raise CapabilityValidationError("the H3 prepared-source handoff is reserved for the runtime")
+        raise host.validation_error("the H3 prepared-source handoff is reserved for the runtime")
     if not inputs.get("request"):
-        return InputRequirements()
+        return host.input_requirements()
     request = _shared("request")
     value = request.normalize_request(request.load_request_document(inputs["request"]))
-    handles = tuple(asset for asset in request._asset_ids(value) if is_media_handle(asset))
-    return InputRequirements(handle_ids=handles, file_map_port="asset_map", lineage_port="request.asset")
+    handles = tuple(asset for asset in request._asset_ids(value) if host.is_media_handle(asset))
+    return host.input_requirements(handle_ids=handles, file_map_port="asset_map", lineage_port="request.asset")
 
 
 def build(inputs, files, out, *, engine=None, check_runtime=False, publish_source=None):
@@ -189,7 +205,7 @@ def build(inputs, files, out, *, engine=None, check_runtime=False, publish_sourc
         "h3.verification": "verify.json",
     }.items():
         run_logs.declare(work.parent, run_logs.LogDecl(name, "run", str(Path("h3") / relative)))
-    options = {}
+    options = {"provider_inputs": _shared("contributions").host_provider_inputs(facts)}
     if frozen_source is not None:
         options["frozen_source"] = frozen_source
     if publish_source is not None:
@@ -200,7 +216,8 @@ def build(inputs, files, out, *, engine=None, check_runtime=False, publish_sourc
     plan = {**stages._sealed_plan(compilation, preparation=preparation), "request_digest": request.digest}
     if preparation.get("source_conform"):
         plan["source_conform"] = preparation["source_conform"]
-    source_id = stages._authoritative_source_asset_id(request)
+    prepared_request = stages.H3Request(value=preparation["request"], digest=preparation["request_digest"])
+    source_id = stages._authoritative_source_asset_id(prepared_request)
     source = paths[source_id] if source_id else None
     if any(item.get("role") == "timeline" and item.get("modality") == "image" for item in request.value.get("media", [])):
         source = str(work / "plan" / "compile" / "prepared-still-source.mkv")
@@ -230,16 +247,15 @@ def build(inputs, files, out, *, engine=None, check_runtime=False, publish_sourc
     _shared("prepare").write_preparation(work / "preparation.json", preparation)
     stages.save_build_state(work, request=request, document=document, preparation=preparation, source=source, plan=plan, reference_assets=reference_assets)
     runtime_assets = {binding: path for binding, path in assets.items() if binding in bindings}
-    from astrid.core.generation.workflows import BuildTransport, RemoteBuildTransport
     remote = None
     # Remote live builds publish on the controller and check output tools on the worker.
     if publish_source is not None and not check_runtime and source is not None:
         handoff = _shared("handoff")._h3_remote_handoff({"job_dir": work.parent}, work)
         if handoff is not None:
-            remote = RemoteBuildTransport(
+            remote = facts.remote_build_transport(
                 inputs=handoff["inputs"], descriptor=handoff["descriptor"],
                 idempotency={"h3_prepared_source": handoff["lineage"]})
-    transport = BuildTransport(
+    transport = facts.build_transport(
         lineage=stages.source_asset_lineage(plan), preflight_source_video=False, remote=remote)
     return {"workflow": _load_graph(trio), "bindings": bindings, "plan": plan, "assets": runtime_assets,
             "bundle": str(trio), "transport": transport}
@@ -269,6 +285,15 @@ def after_outputs(job_dir, inputs, files, outputs, *, engine=None):
     work = _state_dir(job_dir)
     state = stages.load_build_state(work)
     preparation, source = state["preparation"], state["source"]
+    stored_plan = state.get("plan") if isinstance(state.get("plan"), Mapping) else {}
+    compilation = stages.load_compilation_manifest(
+        work, expected_digest=stored_plan.get("compilation_digest"),
+        expected_request_digest=state["request_digest"],
+    )
+    canonical_plan = stages._sealed_plan(compilation, preparation=preparation)
+    view = canonical_plan.get("resolved_job_view")
+    if not isinstance(view, Mapping) or stored_plan.get("resolved_job_view") != view:
+        raise ValueError("H3 settled resolved-job view differs from its authenticated preparation and compilation")
     composition = compose_candidate(preparation=preparation, generated=outputs[0], source=source,
                                     out_dir=work / "compose")
     verification = verify_candidate(preparation=preparation, composition=composition, source=source,
@@ -276,14 +301,24 @@ def after_outputs(job_dir, inputs, files, outputs, *, engine=None):
     # Keep the path-free sealed view with settled verification. The separate
     # CPU re-decode derives the VHS frame count from the exact managed bytes and
     # leaves the metadata upper-bound estimate distinct.
-    if isinstance(state.get("plan", {}).get("reference_view"), Mapping):
+    if isinstance(canonical_plan.get("reference_view"), Mapping):
         verification["reference_view"] = stages._settled_reference_view(
-            state["plan"]["reference_view"], reference_assets=state.get("reference_assets", {}), workdir=work,
+            canonical_plan["reference_view"], reference_assets=state.get("reference_assets", {}), workdir=work,
             composition=composition.get("composition") if isinstance(composition, Mapping) else None,
         )
+    settled_view = dict(view)
+    if isinstance(verification.get("reference_view"), Mapping):
+        settled_view["references"] = verification["reference_view"].get("references", [])
+        if "audio" in verification["reference_view"]:
+            settled_view["audio"] = verification["reference_view"]["audio"]
+    verification["resolved_job_view"] = settled_view
     facts.write_json_atomic(work / "verify.json", verification)
     _continuation_take(work, state, composition, facts)
-    return [composition["candidate"]["path"], *outputs[1:]]
+    return _SettledOutputs([composition["candidate"]["path"], *outputs[1:]], {
+        "authority": {key: view[key] for key in (
+            "request_digest", "job_digest", "compilation_digest", "contribution_snapshot_digest")},
+        "view": settled_view,
+    })
 
 
 def _continuation_take(work, state, composition, facts) -> None:

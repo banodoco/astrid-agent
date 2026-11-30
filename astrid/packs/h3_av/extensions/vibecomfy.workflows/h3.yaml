@@ -34,4 +34,8 @@ entries:
 build: hooks.py:build
 after_outputs: hooks.py:after_outputs
 inspect_inputs: hooks.py:inspect_inputs
+capabilities: hooks.py:capabilities
+producer_evidence:
+  capability: h3.resolved-job-view.v1
+  max_bytes: 131072
 publish_source: true

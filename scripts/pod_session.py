@@ -75,6 +75,7 @@ import hashlib
 import io
 import json
 import math
+import mimetypes
 import os
 import re
 import secrets
@@ -202,13 +203,10 @@ def load_jobs(path: Path) -> list[dict]:
                 raise SessionError(f"job {jid}: unsafe asset id")
             job["assets"] = {a: local_file(p) for a, p in assets.items()}
             request = json.loads(job["request"].read_bytes())
-            needed = {r.get("asset") for r in request.get("references", []) if isinstance(r, dict)}
-            source = request.get("source")
-            if isinstance(source, dict) and source.get("asset"):
-                needed.add(source["asset"])
+            needed = request_assets(request)
             if needed - job["assets"].keys():
                 raise SessionError(f"job {jid}: missing assets {sorted(needed - job['assets'].keys())}")
-            job.setdefault("prompt", (request.get("content") or {}).get("prompt", ""))
+            job.setdefault("prompt", request.get("prompt", ""))
         else:
             command = job.get("command")
             if isinstance(command, list) and command and all(isinstance(a, str) for a in command):
@@ -310,15 +308,70 @@ class JobBudget:
 # ---------------------------------------------------------------------------------------------
 
 def derive_requests(clip_path: Path) -> tuple[bytes, bytes]:
-    """Return (clip request bytes unchanged, S0 request bytes with output.duration 1)."""
+    """Return (clip request bytes unchanged, S0 request bytes with duration 1)."""
     raw = Path(clip_path).read_bytes()
     clip = json.loads(raw)
-    duration = (clip.get("output") or {}).get("duration") if isinstance(clip, dict) else None
+    duration = clip.get("duration") if isinstance(clip, dict) else None
+    if not isinstance(clip, dict) or clip.get("version") != 2:
+        raise SessionError("the clip request must be public H3 version 2")
     if duration != CLIP_SECONDS or isinstance(duration, bool):
-        raise SessionError(f"the clip request must have output.duration {CLIP_SECONDS}, found {duration!r}")
+        raise SessionError(f"the clip request must have duration {CLIP_SECONDS}, found {duration!r}")
     smoke = copy.deepcopy(clip)
-    smoke["output"]["duration"] = SMOKE_SECONDS
+    smoke["duration"] = SMOKE_SECONDS
     return raw, (json.dumps(smoke, indent=2, ensure_ascii=False) + "\n").encode()
+
+
+def request_asset_id(value: Any) -> str | None:
+    """Read the public string or {id/asset, modality, inspection} asset form."""
+    if isinstance(value, dict):
+        value = value.get("id", value.get("asset"))
+    return value if isinstance(value, str) and value else None
+
+
+def request_assets(request: dict) -> set[str]:
+    """Collect media and edit-mask bindings; guides refer to media occurrence ids."""
+    needed = set()
+    for row in request.get("media", []):
+        if not isinstance(row, dict):
+            continue
+        asset = request_asset_id(row.get("asset"))
+        if asset:
+            needed.add(asset)
+        for edit in row.get("edit", []):
+            if not isinstance(edit, dict):
+                continue
+            mask = edit.get("mask")
+            asset = request_asset_id(mask.get("asset") if isinstance(mask, dict) else mask)
+            if asset:
+                needed.add(asset)
+    return needed
+
+
+def timeline_video_asset(request: dict, assets: dict[str, Path]) -> str | None:
+    """Find the first timeline video using authored, inspected or local modality."""
+    for row in request.get("media", []):
+        if not isinstance(row, dict) or row.get("role") != "timeline":
+            continue
+        binding = row.get("asset")
+        asset = request_asset_id(binding)
+        if asset not in assets:
+            continue
+        details = binding if isinstance(binding, dict) else {}
+        inspection = details.get("inspection")
+        modality = row.get("modality") or details.get("modality")
+        if not modality and isinstance(inspection, dict):
+            modality = inspection.get("modality")
+        if not modality:
+            mime = mimetypes.guess_type(str(assets[asset]))[0]
+            modality = mime.split("/", 1)[0] if mime else None
+        if modality not in {"image", "video", "audio"}:
+            try:
+                modality = "video" if probe_video(assets[asset])["frames"] > 1 else "image"
+            except SessionError:
+                continue
+        if modality == "video":
+            return asset
+    return None
 
 
 def remote_asset_map(local_map: Path, request: dict) -> tuple[dict[str, str], dict[str, Path]]:
@@ -326,7 +379,7 @@ def remote_asset_map(local_map: Path, request: dict) -> tuple[dict[str, str], di
     mapping = json.loads(Path(local_map).read_text(encoding="utf-8"))
     if not isinstance(mapping, dict) or not mapping:
         raise SessionError("the asset map must be a non-empty JSON object")
-    needed = {r.get("asset") for r in request.get("references", []) if isinstance(r, dict)}
+    needed = request_assets(request)
     missing = sorted(a for a in needed if a not in mapping)
     if missing:
         raise SessionError(f"the asset map lacks assets the request references: {', '.join(map(str, missing))}")
@@ -2494,19 +2547,15 @@ class JobListSession(Session):
             # A local review derivative; the verified downloaded MP4 remains the original.
             references = [p for p in (job["packet"] / "inputs" / "assets").iterdir()
                           if p.suffix.lower() in (".mp4", ".png", ".jpg", ".jpeg", ".webp")]
-            if references:
-                reference = references[0]
-                source = json.loads(job["request"].read_bytes()).get("source")
-                if isinstance(source, dict) and source.get("asset") in job["assets"]:
-                    asset = source["asset"]
-                    candidate = job["packet"] / "inputs" / "assets" / (asset + job["assets"][asset].suffix)
-                    if candidate in references:
-                        reference = candidate
+            source = timeline_video_asset(json.loads(job["request"].read_bytes()), job["assets"])
+            if references or source:
+                reference = (job["packet"] / "inputs" / "assets" /
+                             (source + job["assets"][source].suffix)) if source else references[0]
                 dest = job["packet"] / "outputs" / "side-by-side.mp4"
                 filters = ("[0:v]scale=512:288:force_original_aspect_ratio=decrease,"
                            "pad=512:288:(ow-iw)/2:(oh-ih)/2,setsar=1[a];"
                            "[1:v]scale=512:288,setsar=1[b];[a][b]hstack=inputs=2:shortest=1[v]")
-                loop = ["-stream_loop", "-1"] if reference.suffix.lower() == ".mp4" else ["-loop", "1"]
+                loop = ["-stream_loop", "-1"] if source or reference.suffix.lower() == ".mp4" else ["-loop", "1"]
                 done = subprocess.run(["ffmpeg", "-v", "error", *loop, "-i", str(reference), "-i",
                                        str(job["packet"] / "outputs" / "final.mp4"), "-filter_complex", filters,
                                        "-map", "[v]", "-map", "1:a?", "-t", str(CLIP_SECONDS), "-r", "24",

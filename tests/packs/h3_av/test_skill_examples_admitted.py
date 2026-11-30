@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import copy
 import json
-import re
 import subprocess
 from pathlib import Path
 
@@ -13,8 +12,7 @@ from PIL import Image
 
 from astrid.core.generation import entries
 from astrid.core.generation.preflight import GenerationReadinessError
-from astrid.packs.h3_av.shared.request import normalize_request
-from astrid.packs.h3_av.shared.spec import H3SpecError, canonical_spec
+from astrid.packs.h3_av.shared.request import H3RequestError, normalize_request
 from astrid.sdk.generation import generate
 
 pytestmark = pytest.mark.ffmpeg
@@ -24,10 +22,14 @@ EXAMPLES = ("temporal-edit", "first-frame-via-still", "regional-mask")
 
 @pytest.fixture
 def examples():
-    blocks = re.findall(r"```yaml\n# example: ([\w-]+)\n(.*?)\n```", SKILL.read_text(), re.S)
-    assert blocks, "no example found in h3 SKILL.md"
-    assert len(blocks) == len(EXAMPLES) and {name for name, _ in blocks} == set(EXAMPLES)
-    return {name: yaml.safe_load(body) for name, body in blocks}
+    from astrid.core.generation.templates import fill, find
+    prompts = {
+        "temporal-edit": "End state: the same bicycle and wall at dusk, long warm shadows, a street lamp flickers on. Quiet evening ambience.",
+        "first-frame-via-still": "The bicycle begins to roll forward along the wall.",
+        "regional-mask": "The bicycle frame is deep cobalt blue. Everything else is unchanged.",
+    }
+    return {name: fill(find(f"h3:{name}"),
+                       ["prompt=" + json.dumps(prompts[name])]) for name in EXAMPLES}
 
 
 def _ffmpeg(*args):
@@ -101,15 +103,66 @@ def test_skill_example_is_admitted(name, examples, assets, tmp_path, monkeypatch
 
 
 def test_skill_edit_audio_generation_is_rejected(examples, assets, tmp_path):
-    document = copy.deepcopy(examples["temporal-edit"])
-    document["changes"]["audio"] = [{"during": [1.5, 3.0], "action": "generate"}]
-    with pytest.raises(H3SpecError, match="Only video regeneration is supported") as pack_error:
-        canonical_spec(normalize_request(document))
-    assert pack_error.value.code == "h3.spec.unsupported_op"
-    with pytest.raises(GenerationReadinessError, match="Only video regeneration is supported") as public_error:
+    document = {
+        "version": 1, "operation": "edit",
+        "source": {"asset": "bike.mp4", "range": [0.0, 3.0]},
+        "output": {"duration": 3.0},
+        "content": {"prompt": examples["temporal-edit"]["prompt"]},
+        "changes": {
+            "video": [{"during": [1.5, 3.0], "area": {"full_frame": True}, "action": "generate"}],
+            "audio": [{"during": [1.5, 3.0], "action": "generate"}],
+        },
+        "overrides": {"steps": 8, "seed": 42},
+    }
+    message = "Request version 1 is no longer supported; rewrite it as request v2."
+    with pytest.raises(H3RequestError) as pack_error:
+        normalize_request(document)
+    assert str(pack_error.value) == message
+    with pytest.raises(GenerationReadinessError) as public_error:
         generate.video(entry="h3", mode="video-edit", placement="runpod", dry_run=True,
                        request=_request_file(tmp_path, document), asset_map=assets)
-    assert public_error.value.code == "input_rejected"
+    assert message in str(public_error.value)
+    assert public_error.value.code == "h3.request.invalid"
+
+
+def test_skill_v2_joint_audio_video_generation_is_admitted(examples, assets, tmp_path, monkeypatch):
+    document = copy.deepcopy(examples["temporal-edit"])
+    document["media"][0]["edit"].append({"stream": "audio", "during": [1.5, 3.0], "action": "generate"})
+    source = tmp_path / "bike-48000.mp4"
+    _ffmpeg("-i", assets["bike.mp4"], "-c:v", "copy", "-ar", "48000", source)
+    local_assets = {**assets, "bike.mp4": str(source)}
+    observed = {}
+    real_build = entries.build_entry
+
+    def capture_build(*args, **kwargs):
+        built = real_build(*args, **kwargs)
+        observed["graph"] = built["workflow"].compile("api", run_inputs=built["bindings"])
+        observed["grants"] = built["plan"]["resolved_job"]["grants"]
+        observed["audio_mask"] = _ffmpeg(
+            "-i", built["assets"]["audio_time_mask"], "-t", "3", "-vf", "scale=1:1",
+            "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1")
+        return built
+
+    monkeypatch.setattr(entries, "build_entry", capture_build)
+    result = generate.video(entry="h3", mode="video-edit", placement="runpod", dry_run=True,
+                            request=_request_file(tmp_path, document), asset_map=local_assets)
+    assert result["status"] == "ready" and result["issues"] == [] and result["fixes"] == [], result
+    assert {(row["stream"], tuple(row["interval"])) for row in observed["grants"]} == {
+        ("video", (36, 72)), ("audio", (72000, 144000))}
+    graph = observed["graph"]
+    native = [node for node in graph.values() if node["class_type"] == "H3V2VGranularFractionalDenoise"]
+    assert len(native) == 1
+    inputs = native[0]["inputs"]
+    assert inputs["mode"] == "spatial" and inputs["crop"] == "disabled"
+    assert inputs["audio_strength"] == 0 and inputs["outside_strength"] == 0 and inputs["inside_strength"] == 1
+    samplers = [node for node in graph.values() if node["class_type"] == "SamplerCustomAdvanced"]
+    assert len(samplers) == 1
+    av_mask = graph[samplers[0]["inputs"]["latent_image"][0]]
+    assert av_mask["class_type"] == "MiniMaxH3SetAVNoiseMask"
+    audio_mask = graph[av_mask["inputs"]["audio_mask"][0]]
+    assert audio_mask["class_type"] == "CropMask"
+    assert audio_mask["inputs"]["width"] == 1 and audio_mask["inputs"]["height"] == 1
+    assert observed["audio_mask"] == bytes(36) + bytes([255]) * 36
 
 
 @pytest.mark.parametrize(("filename", "size", "asset"), [
@@ -120,6 +173,7 @@ def test_dynamic_size_request_file_compiles(filename, size, asset, tmp_path):
     import json
 
     from PIL import Image
+
     from astrid.packs.h3_av.shared.compile import compile_preparation
     from astrid.packs.h3_av.shared.prepare import prepare_request
 
@@ -141,8 +195,10 @@ def test_dynamic_size_request_file_compiles(filename, size, asset, tmp_path):
 
 @pytest.mark.parametrize("name", ["start-still-speaker", "mouth-mask-speaker"])
 def test_speaker_request_file_is_admitted(name, tmp_path, monkeypatch, capsys):
-    request = SKILL.parent / "recipes" / f"{name}.json"
-    assert f"(recipes/{name}.json)" in SKILL.read_text()
+    from astrid.core.generation.templates import fill, find
+    document = fill(find(f"h3:{name}"), ['prompt=' + json.dumps('The woman at the window is <Subject 1> (S1). <Audio 1> is her voice reference. She says, "I saved you a seat."')])
+    request = tmp_path / "request.json"
+    request.write_text(json.dumps(document))
     start_still = name == "start-still-speaker"
     video = tmp_path / ("speaker-sample.mp4" if start_still else "window-shot.mp4")
     _ffmpeg("-f", "lavfi", "-i", "color=c=blue:s=1024x576:r=24",
@@ -266,6 +322,7 @@ def test_public_plan_accepts_moving_mask(assets, tmp_path, capsys):
 
 def test_near_limit_reference_warnings_and_resources_reach_plan_and_build(assets, tmp_path, capsys):
     import importlib.util
+
     from astrid.core.generation.engine_facts import comfyui_facts
     from astrid.packs.h3_av import cli
 
@@ -297,6 +354,7 @@ def test_near_limit_reference_warnings_and_resources_reach_plan_and_build(assets
 
 def test_public_plan_and_build_accept_mixed_fixed_and_generated_audio_at_44100(tmp_path, capsys):
     import importlib.util
+
     from astrid.core.generation.engine_facts import comfyui_facts
     from astrid.packs.h3_av import cli
 
@@ -325,3 +383,269 @@ def test_public_plan_and_build_accept_mixed_fixed_and_generated_audio_at_44100(t
     spec.loader.exec_module(hooks)
     built = hooks.build({"request": str(request), "asset_map": assets}, {}, tmp_path / "build", engine=comfyui_facts())
     assert "source_audio_prepared" in built["bindings"]
+
+
+@pytest.mark.parametrize("conflict", ["seed", "guides"])
+def test_blocked_joint_plan_retains_inspection_pass_count(conflict, assets, tmp_path, capsys):
+    from astrid.packs.h3_av import cli
+
+    edits = [{"stream": "video", "during": [0, 1]}, {"stream": "video", "during": [1, 2]}]
+    media = [{"asset": "bike.mp4", "role": "timeline", "modality": "video",
+              "at": {"frame": 0}, "range": [0, 3], "edit": edits}]
+    if conflict == "seed":
+        edits[0]["seed"], edits[1]["seed"] = 1, 2
+    else:
+        edits[0]["guides"], edits[1]["guides"] = ["a"], ["b"]
+        media.extend({"id": name, "asset": "frame-mask.png", "role": "reference", "modality": "image"}
+                     for name in ("a", "b"))
+    request = tmp_path / "request.json"
+    request.write_text(json.dumps({"version": 2, "prompt": "Edit", "duration": 3, "media": media}))
+    mapping = tmp_path / "assets.json"
+    mapping.write_text(json.dumps(assets))
+    assert cli.main(["plan", "--spec", str(request), "--asset-map", str(mapping), "--out", str(tmp_path / "plan")]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["pass_count"] == 2
+    assert plan["compilation"]["status"] == "blocked"
+    assert plan["runtime_submission"] == "blocked_until_compilation"
+    assert all(item["source_binding"] == ("original_source" if index == 0 else "deferred_until_previous_verified")
+               for index, item in enumerate(plan["passes"]))
+
+
+@pytest.mark.parametrize('name', ['source-free', 'references', 'character-swap', 'continuation', 'fixed-audio-redub'])
+def test_installed_base_recipes_compile(name, tmp_path, monkeypatch):
+    from astrid.core.generation.templates import fill, find
+
+    video = tmp_path / 'video.mp4'
+    _ffmpeg('-f', 'lavfi', '-i', 'color=c=blue:s=1024x576:r=24:d=3',
+            '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=3',
+            '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+            '-c:a', 'aac', '-shortest', video)
+    image = tmp_path / 'image.png'
+    Image.new('RGB', (1024, 576), 'white').save(image)
+    voice = tmp_path / 'voice.wav'
+    _ffmpeg('-f', 'lavfi', '-i', 'sine=frequency=660:sample_rate=48000:duration=3', voice)
+    refs = [{'id': 'performance', 'asset': 'video', 'role': 'reference', 'modality': 'video', 'range': [0, 2]},
+            {'id': 'replacement', 'asset': 'image', 'role': 'reference', 'modality': 'image'}]
+    values = {'duration': 3, 'prompt': 'In <Video 1> the person says, "Hello." See <Picture 1>.',
+              'references': refs, 'source': 'video', 'source_range': [0, 3],
+              'during': [0, 3], 'mask': 'image', 'voice': 'voice', 'voice_range': [0, 3]}
+    if name not in ('references', 'character-swap'):
+        values['prompt'] = 'The person says, \"Hello.\"'
+    document = find(f'h3:{name}')
+    # A continuation has a shorter retained prefix than its output.
+    if name == 'continuation':
+        values['source_range'] = [0, 2]
+    assignments = [hole['name'] + '=' + json.dumps(values[hole['name']]) for hole in document['template']['holes']]
+    request = fill(document, assignments)
+    path = tmp_path / 'request.json'
+    path.write_text(json.dumps(request))
+    observed = {}
+    real_build = entries.build_entry
+
+    def capture(*args, **kwargs):
+        built = real_build(*args, **kwargs)
+        observed['graph'] = built['workflow'].compile('api', run_inputs=built['bindings'])
+        return built
+
+    monkeypatch.setattr(entries, 'build_entry', capture)
+    result = generate.video(entry='h3', placement='runpod', dry_run=True, request=str(path),
+                            asset_map={'video': str(video), 'image': str(image), 'voice': str(voice)})
+    assert result['status'] == 'ready', result
+    assert observed['graph']
+
+
+def test_installed_template_occurrence_dry_run_and_replay(tmp_path, monkeypatch, capsys):
+    import contextlib
+
+    from astrid.core.generation import cli
+    from astrid.sdk import shot_plan
+
+    source, voice, mask = tmp_path / 'source.mp4', tmp_path / 'voice.wav', tmp_path / 'mask.png'
+    _ffmpeg('-f', 'lavfi', '-i', 'color=c=blue:s=1024x576:r=24:d=4',
+            '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=4',
+            '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', source)
+    _ffmpeg('-f', 'lavfi', '-i', 'sine=frequency=660:sample_rate=48000:duration=3', voice)
+    Image.new('L', (1024, 576), 255).save(mask)
+    shot = {'payload': {'metadata': {'plan': {'line': 'She says, "Hello."',
+            'inputs': {'voice': {'media': 'voice', 'range': [0, 3]}}}}},
+            'internal_timeline': {'tracks': [{'id': 'plate', 'kind': 'visual'}],
+              'clips': [{'id': 'clip', 'clipType': 'media', 'track': 'plate', 'asset': 'a',
+                         'at': 0, 'from': 0, 'to': 4}],
+              'registry': {'assets': {'a': {'media_id': 'source'}}}}}
+    rows = [{'shot_id': 's', 'occurrence_id': 'o1', 'duration_ms': 3000, 'source_offset': 0},
+            {'shot_id': 's', 'occurrence_id': 'o2', 'duration_ms': 3000, 'source_offset': 1000}]
+    monkeypatch.setattr(cli, '_open_client', lambda: contextlib.nullcontext(None))
+    monkeypatch.setattr(shot_plan, '_open', lambda *args: {'shots': {'s': shot}, 'placements': rows})
+    assert cli.main(['templates', 'list']) == 0
+    assert 'h3:shot-fixed-audio-redub' in capsys.readouterr().out
+    assert cli.main(['templates', 'show', 'h3:shot-fixed-audio-redub']) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown['template']['name'] == 'shot-fixed-audio-redub' and shown['request']['version'] == 2
+
+    observed = []
+    real_build = entries.build_entry
+
+    def capture(*args, **kwargs):
+        built = real_build(*args, **kwargs)
+        observed.append(built['workflow'].compile('api', run_inputs=built['bindings']))
+        return built
+
+    monkeypatch.setattr(entries, 'build_entry', capture)
+    common = ['video', '--entry', 'h3', '--template', 'h3:shot-fixed-audio-redub', '--from-shot', 'o2',
+              '--project', 'p', '--timeline', 't', '--set', 'duration=3', '--set', 'during=[0,3]']
+    with pytest.raises(GenerationReadinessError, match="missing fill.*mask.*set"):
+        cli.main([*common, '--dry-run'])
+    assert not observed
+    mapping = {'source': str(source), 'voice': str(voice), 'mask': str(mask)}
+    asset_map = tmp_path / 'asset-map.json'
+    asset_map.write_text(json.dumps(mapping))
+    inputs = tmp_path / 'inputs.json'
+    inputs.write_text(json.dumps({'asset_map': str(asset_map)}))
+    filled = [*common, '--set', 'mask="mask"']
+    assert cli.main([*filled, '--inputs-json', str(inputs), '--placement', 'runpod', '--dry-run']) == 0
+    dry = json.loads(capsys.readouterr().out)
+    assert dry['status'] == 'ready'
+    occurrence = dry['template_source']['occurrence']
+    assert occurrence['occurrence_id'] == 'o2' and occurrence['media'] == 'source' and occurrence['range'] == [1, 4]
+    assert dry['template_source']['resolved_asset'] == str(source)
+    assert len(observed) == 1
+    written = tmp_path / 'written.json'
+    assert cli.main([*filled, '--write', str(written)]) == 0
+    capsys.readouterr()
+    request = json.loads(written.read_text())
+    assert request['media'][0]['asset'] == 'source' and request['media'][0]['range'] == [1, 4]
+    assert request['prompt'] == 'She says, "Hello."'
+    inputs.write_text(json.dumps({'request': str(written), 'asset_map': str(asset_map)}))
+    assert cli.main(['video', '--entry', 'h3', '--inputs-json', str(inputs), '--placement', 'runpod', '--dry-run']) == 0
+    replay = json.loads(capsys.readouterr().out)
+    assert replay['status'] == 'ready' and len(observed) == 2
+    assert observed[0] == observed[1]
+    assert json.loads(written.read_text()) == request
+
+
+def _guard_skill_recipes_and_requests(text, names):
+    """Check linked and qualified recipe names and reject request text anywhere."""
+    import re
+
+    linked = re.findall(r'\[([^]]+)\]\(recipes/([^/)]+)\.json\)', text)
+    assert linked
+    for label, name in linked:
+        assert label == name and name in names, name
+    # Qualified names are meaningful even outside links and code spans. NAME is
+    # the documented metavariable used in command examples.
+    for name in re.findall(r'\bh3:([A-Za-z0-9_-]+)', text):
+        assert name == 'NAME' or name in names, name
+    for name in re.findall(r'\brecipes/([A-Za-z0-9_-]+)\.json\b', text):
+        assert name in names, name
+    assert not re.search(r'```(?:json|ya?ml)\s*\n', text, re.I)
+    # A hole marker is documentation of the fill protocol, not a request.
+    without_holes = re.sub(r'\{\s*["\']\$hole["\']\s*:\s*["\'][^"\']+["\']\s*\}', '', text)
+    assert not re.search(r'["\'](?:version|prompt|media|settings|duration|continuation|output)["\']\s*:', without_holes), 'inline request text'
+    assert not re.search(r'(?<![A-Za-z_])(?:version|prompt|media|settings|duration|continuation|output)\s*:\s*(?=[\[\{0-9\"\'])', without_holes), 'request text'
+
+
+def _guard_skill_prose_fields(text, schema):
+    """Check field notation throughout prose; commands and markup aren't fields."""
+    import re
+
+    defs = schema['$defs']
+    roots = {'settings': defs['settings']['properties'],
+             'output': schema['properties']['output']['properties'],
+             'media': defs['media']['properties'], 'edit': defs['edit']['properties']}
+    for path in re.findall(r'(?<![\w/-])(?:settings|output|media|edit)(?:\.[A-Za-z_][A-Za-z_0-9]*)+', text):
+        root, *parts = path.split('.')
+        props = roots[root]
+        for part in parts:
+            assert part in props, path
+            node = props[part]
+            if '$ref' in node:
+                node = defs[node['$ref'].rsplit('/', 1)[-1]]
+            props = node.get('properties', {})
+    fields = set(schema['properties'])
+    for props in roots.values():
+        fields.update(props)
+    # Backticked bare identifiers in prose are field notation except these
+    # explicitly documented non-fields. Unknown identifiers cannot silently
+    # become invented request fields.
+    nonfields = {'describe', 'end', 'template', 'request'}
+    for token in re.findall(r'`([^`]+)`', text):
+        if re.fullmatch(r'[a-z_][a-z_0-9]*', token):
+            assert token in fields or token in nonfields, token
+        match = re.fullmatch(r'role:\s*([a-z_]+)', token)
+        if match:
+            assert match.group(1) in defs['media']['properties']['role']['enum'], token
+
+
+def test_skill_recipe_links_resolve_to_installed_templates():
+    """The guide names installed recipes and carries no request examples."""
+    import re
+    from astrid.core.generation.templates import find, installed
+
+    rows = {name.removeprefix('h3:'): path for name, path, _ in installed()
+            if name.startswith('h3:')}
+    text = SKILL.read_text()
+    _guard_skill_recipes_and_requests(text, set(rows))
+    assert all(path.is_file() for path in rows.values())
+    for name in re.findall(r'\[[^]]+\]\(recipes/([^/)]+)\.json\)', text):
+        assert find(f'h3:{name}')['template']['name'] == name
+
+
+def test_skill_guards_reject_bad_prose():
+    """Negative controls exercise forms outside the kind table and links."""
+    text = SKILL.read_text()
+    from astrid.core.generation.templates import installed
+    names = {name.removeprefix('h3:') for name, _, _ in installed() if name.startswith('h3:')}
+    schema = json.loads((SKILL.parent.parent / 'schemas/request.v2.json').read_text())
+    _guard_skill_prose_fields(text, schema)
+    for bad in (' Inline request: `{"version": 2, "prompt": "x"}`.',
+                ' Inline version: 2 and prompt: x.',
+                '\nversion: 2\nprompt: x\n',
+                ' Try h3:imaginary-recipe for this shot.'):
+        with pytest.raises(AssertionError):
+            _guard_skill_recipes_and_requests(text + bad, names)
+    for bad in (' Set settings.imaginary to 1.', ' Set settings.turbo.imaginary to 1.', ' Set `imaginary_field` to 1.',
+                ' Use `role: imaginary`.'):
+        with pytest.raises(AssertionError):
+            _guard_skill_prose_fields(text + bad, schema)
+
+
+def test_skill_kind_table_matches_describe_and_schema():
+    """Available kinds and documented request fields track the public contract."""
+    import re
+    from astrid.core.generation.entries import describe_entry
+
+    text = SKILL.read_text()
+    rows = re.findall(r'^\| (\w+) \| (.+?) \| (.+?) \|$', text, re.M)
+    kinds = {name.lower(): left + ' ' + right for name, left, right in rows}
+    capabilities = describe_entry('h3')['capabilities']
+    available = {name.lower() for name, facts in capabilities.items() if facts.get('status') != 'unavailable'}
+    assert available <= kinds.keys()
+    schema = json.loads((SKILL.parent.parent / 'schemas/request.v2.json').read_text())
+    definitions = schema['$defs']
+    _guard_skill_prose_fields(text, schema)
+    properties = {'place': {**schema['properties'], **definitions['media']['properties']},
+                  'reference': {**schema['properties'], **definitions['media']['properties']},
+                  'edit': {**definitions['media']['properties'], **definitions['edit']['properties']},
+                  'settings': {**schema['properties'], **definitions['settings']['properties']},
+                  'lora': definitions['settings']['properties'],
+                  'guide': definitions['edit']['properties'],
+                  'prompt': schema['properties']}
+    for field in re.findall(r'`settings\.([a-z_]+)`', text):
+        assert field in definitions['settings']['properties'], field
+    for field in re.findall(r'`output\.([a-z_]+)`', text):
+        assert field in schema['properties']['output']['properties'], field
+    for kind, fields in kinds.items():
+        if kind not in properties:
+            continue
+        for field in re.findall(r'`([^`]+)`', fields):
+            if field.startswith('role: '):
+                assert field.split(': ', 1)[1] in definitions['media']['properties']['role']['enum']
+            else:
+                assert field.split('.')[-1] in properties[kind], (kind, field)
+
+
+def test_skill_length_leaves_room_for_later_sections():
+    # CC-6 authoring cap, including front matter; Plans 68 and 70 add sections.
+    actual = len(SKILL.read_text().splitlines())
+    allowed = 120
+    assert actual <= allowed, f'H3 skill has {actual} lines; allowed {allowed}'

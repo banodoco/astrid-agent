@@ -69,7 +69,7 @@ def test_h3_plain_request_has_equivalent_v2_intent(reference):
         plain,
         {reference: f"/x/{reference}"}, Facts)
     pack = Path("astrid/packs/h3_av")
-    jsonschema.validate(document, json.loads((pack / "schemas/request.v1.json").read_text()))
+    jsonschema.validate(document, json.loads((pack / "schemas/request.v2.json").read_text()))
     media = ({"id": "look", "asset": reference, "role": "reference", "modality": "image"}
              if reference == "image_ref" else
              {"id": "source", "asset": reference, "role": "timeline", "modality": "video",
@@ -99,3 +99,23 @@ def test_h3_explicit_request_precedes_plain_inputs(tmp_path):
                                      tmp_path / "with-plain")
     assert original["plan"]["request_digest"] == with_plain["plan"]["request_digest"]
     assert original["bindings"] == with_plain["bindings"]
+
+
+def test_plain_source_free_rebuild_refuses_changed_input(tmp_path):
+    import jsonschema
+
+    inputs = _judge_image_inputs(tmp_path)
+    _entry, _hooks, namespace = _plain_judge_hooks()
+    document, _ = namespace["_plain_request"](inputs, {}, None)
+    schema = json.loads(Path("astrid/packs/h3_av/schemas/request.v2.json").read_text())
+    jsonschema.validate(document, schema)
+    assert namespace["_shared"]("request").normalize_request(document).value["duration"] == pytest.approx(5 / 24)
+    entry = entries.find_entry("h3")
+    job = tmp_path / "job"
+    entries.build_entry(entry, inputs, job)
+    state = job / "h3" / "build-state.json"
+    before = state.read_bytes()
+    inputs["prompt"] = "a different kite"
+    with pytest.raises(ValueError, match="output directory already exists"):
+        entries.build_entry(entry, inputs, job)
+    assert state.read_bytes() == before
