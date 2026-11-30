@@ -116,6 +116,7 @@ class DraftSaveAudit:
 def check_every_saved_draft(monkeypatch):
     audit = DraftSaveAudit()
     save_locked = Checkout._save_locked
+    restore_draft = Checkout._restore_draft
 
     def checked_save(checkout, target, **kwargs):
         result = save_locked(checkout, target, **kwargs)
@@ -123,7 +124,14 @@ def check_every_saved_draft(monkeypatch):
         audit.check(result)
         return result
 
+    def checked_restore(checkout, *args, **kwargs):
+        result = restore_draft(checkout, *args, **kwargs)
+        audit.writes += 1
+        audit.check(checkout.path)
+        return result
+
     monkeypatch.setattr(Checkout, '_save_locked', checked_save)
+    monkeypatch.setattr(Checkout, '_restore_draft', checked_restore)
     yield audit
     audit.verify()
 
