@@ -321,7 +321,8 @@ def test_cached_audio_muxes_by_copy(tmp_path: Path) -> None:
             "-b:a", "192k", "output.mp4"]
     cached = ffmpeg._use_cached_audio(argv, tmp_path / "mix.m4a")
     assert cached[-1] == "output.mp4"
-    assert cached[cached.index("-map", cached.index("-i", 2) + 1) + 1] == "1:a:0"
+    assert cached.index(str(tmp_path / "mix.m4a")) < cached.index("-map")
+    assert "1:a:0" in [cached[i + 1] for i, arg in enumerate(cached[:-1]) if arg == "-map"]
     assert cached[cached.index("-c:a") + 1] == "copy"
     assert "aac" not in cached and "192k" not in cached
 

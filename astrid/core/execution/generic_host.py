@@ -12558,11 +12558,11 @@ class GenericPackHost:
             if capability_id == "wan2gp.generate_video":
                 from astrid.core.generation.availability import require_action_available
                 require_action_available(capability_id)
-            requested_selector = _task_selector(task_data)
             # A default or explicit FFmpeg render does not depend on the
             # Remotion toolchain. Default routing checks the hydrated timeline
             # below and performs the full check only if content needs Remotion.
             selected_renderer = getattr(record.adapter, "remotion", "never") == "selected"
+            requested_selector = _task_selector(task_data) if selected_renderer else None
             self.preflight(
                 capability_id,
                 full_remotion=not (

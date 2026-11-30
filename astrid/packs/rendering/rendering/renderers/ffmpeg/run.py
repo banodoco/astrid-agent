@@ -280,8 +280,11 @@ def _use_cached_audio(argv: list[str], cache_path: Path) -> list[str]:
                 i += 2
         else:
             result.append(argv[i]); i += 1
-    result.extend(["-i", str(cache_path), "-map", f"{sum(1 for i, x in enumerate(result[:-1]) if x == '-i')}:a:0",
-                   "-c:a", "copy", out])
+    input_positions = [i for i, value in enumerate(result) if value == "-i"]
+    input_index = len(input_positions)
+    insert_at = input_positions[-1] + 2
+    result[insert_at:insert_at] = ["-i", str(cache_path)]
+    result.extend(["-map", f"{input_index}:a:0", "-c:a", "copy", out])
     return result
 
 
