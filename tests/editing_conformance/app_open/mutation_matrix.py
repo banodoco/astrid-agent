@@ -232,7 +232,14 @@ def original_provider(original, seeds, command, copy_source=None):
         if cfg.get('bundle') is None:
             continue
         seed = {'config': cfg, 'registry': registry, 'bundle': cfg['bundle']}
-        if seed != seeds[name]:
+        # The mapped comparison excludes serializer-derived clip annotations.
+        # Do not count an annotation-only difference as an applicable no-op.
+        def compared_seed(value):
+            value = deepcopy(value)
+            for clip in value['config'].get('clips', []):
+                clip.pop('_timeline', None)
+            return value
+        if compared_seed(seed) != compared_seed(seeds[name]):
             return (name, seed), ''
     if copies:
         return None, 'saved App seeds match their source seeds; the copy IDs live outside provider inputs'
