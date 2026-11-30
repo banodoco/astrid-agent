@@ -212,3 +212,32 @@ def test_protocol_render_reports_its_path(tmp_path: Path, monkeypatch) -> None:
     assert fragment["render_path"] == "concat_copy"
     assert any("concat_copy" in line for line in result.logs)
     assert result.video.duration_frames == total
+
+
+def test_support_child_probe_evidence_is_reused_by_render_child(tmp_path: Path, monkeypatch) -> None:
+    from dataclasses import replace
+
+    request, _timeline, _total = _fixture(tmp_path, [24, 24])
+    real_probe = ffmpeg_run.ffprobe_metadata_strict
+    calls: list[Path] = []
+
+    def counted(path):
+        calls.append(Path(path).resolve())
+        return real_probe(path)
+
+    monkeypatch.setattr(ffmpeg_run, "ffprobe_metadata_strict", counted)
+    monkeypatch.setattr(ffmpeg_run.remotion_backend, "_render_provenance_payload", lambda **kw: {})
+    report = ffmpeg_run.support(request, workspace=tmp_path)
+    # Round-trip exactly as the support response and next protocol request do.
+    evidence = json.loads(json.dumps(report.features.get("input_probes_json", "[]")))
+    request = replace(request, backend_config={ffmpeg_run.BACKEND_ID: {"input_probes_json": evidence} if evidence != "[]" else {}})
+    ffmpeg_run._protocol_render(request, workspace=tmp_path)
+    inputs = {(tmp_path / name).resolve() for name in ("v0.mp4", "v1.mp4", "music.wav")}
+    assert all(calls.count(path) == 1 for path in inputs)
+
+    # A file changed after admission must be freshly probed in the render child.
+    changed = (tmp_path / "v0.mp4").resolve()
+    _clip(changed, 7, 24)
+    ffmpeg_run._protocol_render(request, workspace=tmp_path)
+    assert calls.count(changed) == 2
+    assert calls.count((tmp_path / "v1.mp4").resolve()) == 1

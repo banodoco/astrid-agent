@@ -1925,7 +1925,11 @@ class RenderService:
             payload = replace(payload, backend_config={
                 **payload.backend_config,
                 candidate.id: {**payload.backend_config.get(candidate.id, {}),
-                               "active_pack_order": order},
+                               "active_pack_order": order,
+                               "input_probes_json": (
+                                   self._support_reports[candidate.id].features.get("input_probes_json", "[]")
+                                   if candidate.id in self._support_reports else "[]"
+                               )},
             })
         token = hashlib.sha256(
             f"{candidate.id}:{verb}:{len(list(workspace.iterdir()))}".encode()

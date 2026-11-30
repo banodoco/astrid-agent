@@ -12,7 +12,7 @@ import hashlib
 import json
 import subprocess
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
+from dataclasses import asdict, replace
 from fractions import Fraction
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -113,7 +113,24 @@ def _text_overlay_specs(
 def support(request: RenderRequest, *, workspace: Path) -> SupportReport:
     """Load request files and delegate to the fail-closed evaluator."""
 
-    return _support_with_probe(request, workspace=workspace, probe=ffprobe_metadata_strict)
+    evidence: list[dict[str, Any]] = []
+
+    def record_probe(path: Path) -> MediaProbe:
+        resolved = Path(path).resolve()
+        before = _probe_identity(resolved)
+        result = ffprobe_metadata_strict(resolved)
+        if before == _probe_identity(resolved):
+            evidence.append({"identity": before, "probe": asdict(result)})
+        return result
+
+    report = _support_with_probe(request, workspace=workspace, probe=record_probe)
+    return replace(report, features={**report.features, "input_probes_json": json.dumps(evidence, separators=(",", ":"))})
+
+
+def _probe_identity(path: Path) -> list[Any]:
+    stat = path.stat()
+    return [str(path), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_dev, stat.st_ino]
+
 
 
 def _support_with_probe(request: RenderRequest, *, workspace: Path, probe) -> SupportReport:
@@ -131,6 +148,7 @@ def _support_with_probe(request: RenderRequest, *, workspace: Path, probe) -> Su
     except Exception as exc:  # noqa: BLE001
         return _support_load_failure(str(exc) or type(exc).__name__)
     config = dict(request.backend_config.get(BACKEND_ID, {}))
+    config.pop("input_probes_json", None)
     config.pop("active_pack_order", None)  # Service-supplied provenance, not a render option.
     localized = replace(request, timeline_path=str(timeline_path), assets_registry_path=str(assets_path),
                         backend_config={**request.backend_config, BACKEND_ID: config})
@@ -305,12 +323,32 @@ def _render_in_discovery_scope(
 ) -> RenderResult:
     # Probe evidence is scoped to this render. File identity includes resolved
     # path and stat metadata so edits between renders cannot reuse stale data.
-    probe_cache: dict[tuple[str, int, int], MediaProbe] = {}
+    probe_cache: dict[tuple[Any, ...], MediaProbe] = {}
+    # The service hands off only probe observations, never a support decision.
+    # Re-evaluate the timeline and registry; changed inputs miss this cache.
+    try:
+        evidence = json.loads(request.backend_config.get(BACKEND_ID, {}).get("input_probes_json", "[]"))
+        if not isinstance(evidence, list):
+            evidence = []
+    except (TypeError, ValueError):
+        evidence = []
+    for entry in evidence:
+        try:
+            identity = entry["identity"]
+            path = Path(identity[0])
+            if identity != _probe_identity(path.resolve()):
+                continue
+            values = dict(entry["probe"])
+            for name in ("fps_rational", "time_base", "duration_rational"):
+                if values.get(name) is not None:
+                    values[name] = tuple(values[name])
+            probe_cache[tuple(identity)] = MediaProbe(**values)
+        except (IndexError, KeyError, TypeError, ValueError, OSError):
+            continue  # Missing/stale observations always fall back to a fresh probe.
 
     def probe_once(path: Path) -> MediaProbe:
         resolved = Path(path).resolve()
-        stat = resolved.stat()
-        key = (str(resolved), stat.st_size, stat.st_mtime_ns)
+        key = tuple(_probe_identity(resolved))
         if key not in probe_cache:
             probe_cache[key] = ffprobe_metadata_strict(resolved)
         return probe_cache[key]

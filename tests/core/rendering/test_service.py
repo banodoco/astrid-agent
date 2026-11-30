@@ -446,6 +446,8 @@ def test_qualified_ffmpeg_is_strict(tmp_path: Path, monkeypatch) -> None:
     service = _service(tmp_path, transport)
     order = [{"id": "fixture", "root": str(tmp_path), "source_kind": "source", "priority_index": 0}]
     service.renderers.active_pack_order = order
+    evidence = [{"identity": ["fixture"], "probe": {}}]
+    transport.support["rendering.ffmpeg"] = replace(_support("rendering.ffmpeg"), features={"input_probes_json": json.dumps(evidence)})
     from astrid.core.pack import discovery
     monkeypatch.setattr(discovery, "discover_pack_metadata",
                         lambda **kwargs: pytest.fail("service must reuse discovered pack order"))
@@ -462,6 +464,7 @@ def test_qualified_ffmpeg_is_strict(tmp_path: Path, monkeypatch) -> None:
     ]
 
     assert transport.payloads[-1][2]["backend_config"]["rendering.ffmpeg"]["active_pack_order"] == order
+    assert transport.payloads[-1][2]["backend_config"]["rendering.ffmpeg"]["input_probes_json"] == json.dumps(evidence)
 
 
 def test_direct_renderer_does_not_require_an_executable_finalizer(
@@ -863,6 +866,7 @@ def test_builtin_paths_commit_exactly_one_video_and_sidecar(
             actual_config = dict(payload_data["backend_config"][backend])
             if backend == "rendering.ffmpeg" and _verb == "render":
                 assert isinstance(actual_config.pop("active_pack_order"), list)
+                assert isinstance(actual_config.pop("input_probes_json"), str)
             assert actual_config == backend_config[backend]
     if expect_finalize:
         assert ("finalize", "rendering.ffmpeg-finalizer") in transport.calls
