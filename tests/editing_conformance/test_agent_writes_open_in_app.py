@@ -582,8 +582,10 @@ def test_detached_cli_trim_app_loader(tmp_path):
                                 'bundle': parent['config']['bundle']}))
     result = open_bundle(path)
     assert result.returncode == 0, result.stderr
-    clip = next(row for row in json.loads(result.stdout)['config']['clips'] if row['id'] == 'video')
+    loaded = json.loads(result.stdout)
+    clip = next(row for row in loaded['config']['clips'] if row['id'] == 'video')
     assert (clip['from'], clip['to']) == pytest.approx((0.2, 0.8))
+    assert any(action['id'] == 'video' for row in loaded['rows'] if row['id'] == 'picture' for action in row['actions'])
 
 
 def test_detached_cli_add_media_app_loader(tmp_path, monkeypatch):
@@ -611,6 +613,7 @@ def test_detached_cli_add_media_app_loader(tmp_path, monkeypatch):
     assert 'added-audio' in loaded['clipOrder']['sound']
     added, = [clip for clip in loaded['config']['clips'] if clip['id'] == 'added-audio']
     assert (added['asset'], added['at']) == ('audio', 2)
+    assert any(action['id'] == 'added-audio' for row in loaded['rows'] if row['id'] == 'sound' for action in row['actions'])
 
 
 def test_detached_cli_add_layer_app_loader(tmp_path, monkeypatch):
@@ -1047,6 +1050,7 @@ def test_native_restructure_saved_app_loader(tmp_path):
         loaded_child = json.loads(result.stdout)
         assert loaded_child['config']['clips'] == child['clips']
         assert loaded_child['registry'] == child['registry']
+        assert_app_actions_on_tracks(loaded_child, child['tracks'], child['clips'])
 
 
 @pytest.mark.parametrize('fixture', ['recipe_m1_move.json', 'recipe_m2_scalar_track.json'])
