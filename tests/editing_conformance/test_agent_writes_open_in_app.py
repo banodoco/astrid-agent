@@ -1201,7 +1201,7 @@ def selection_entry(pin):
     return pin['asset'], pin['object_id'], pin['generation_id'], pin['variant_id']
 
 
-def assert_saved_references(saved, expected_registry):
+def assert_saved_references(saved, expected_registry, expected_transcript):
     from astrid.sdk.timeline.commit import _digest
     from astrid.sdk.timeline_transcript_refresh import resolve_asset_ids
 
@@ -1229,6 +1229,12 @@ def assert_saved_references(saved, expected_registry):
                 matches = [capture['document'] for capture in documents if capture['pin'] == pin]
                 assert len(matches) == 1, f'{holder_id}/{clip["id"]}: missing or ambiguous pinned transcript {pin}'
                 document, = matches
+                assert (document.get('document_id'), document.get('version')) == (
+                    expected_transcript['document_id'], expected_transcript['version']), (
+                        f'{holder_id}/{clip["id"]}: captured transcript identity/version mismatch')
+                assert (pin.get('document_id'), pin.get('version')) == (
+                    expected_transcript['document_id'], expected_transcript['version']), (
+                        f'{holder_id}/{clip["id"]}: transcript pin identity/version mismatch')
                 assert _digest(document['content']) == pin['content_digest'], pin
                 word_ids = {word['id'] for segment in document['content']['segments'] for word in segment['words']}
                 assert set(anchor['word_ids']) <= word_ids, f'{holder_id}/{clip["id"]}: unknown transcript word'
@@ -1237,6 +1243,8 @@ def assert_saved_references(saved, expected_registry):
             assert alias in assets, f'{holder_id}: missing pool asset {alias!r}'
 
     for reference in words.reference_rows(saved):
+        assert reference['documentId'] == expected_transcript['document_id'], (
+            f'transcript association documentId does not match fixture identity: {reference}')
         assert reference['assetId'] in resolve_asset_ids(saved, reference['mediaId']), (
             f'transcript association has no matching registry asset: {reference}'
         )
@@ -1659,7 +1667,7 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         with pytest.raises(AssertionError):
             assert_text_binding(corrupted, text_pin)
     parent = saved['parent']
-    assert_saved_references(saved, expected_registry)
+    assert_saved_references(saved, expected_registry, fixture_stored(media, source, fixture_project))
     if operation == 'occurrence.create':
         new_child = saved['shots']['fixture-born-shot']['internal_timeline']
         assert new_child['clips'] == []
