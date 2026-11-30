@@ -4,6 +4,7 @@ from pathlib import Path
 
 from astrid.core import gateway
 from astrid.core.pack import discovery, loader
+from astrid.packs.timeline import cli_visualize
 
 
 def _fixture(tmp_path, monkeypatch):
@@ -56,3 +57,29 @@ def test_same_size_restored_mtime_edit_invalidates_scope(tmp_path, monkeypatch):
         os.utime(manifest, ns=(stat.st_atime_ns, stat.st_mtime_ns))
         second = discovery.discover_pack_metadata(project_root=tmp_path)
         assert next(item.pack.name for item in second if item.id == "demo") == "Dema"
+
+
+def test_visualize_command_reuses_discovery_and_next_command_starts_fresh(tmp_path, monkeypatch):
+    manifest = _fixture(tmp_path, monkeypatch)
+    calls = []
+    original = loader.load_pack_manifest
+
+    def counted(path, *args, **kwargs):
+        if path == manifest:
+            calls.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(loader, "load_pack_manifest", counted)
+    def layers():
+        for _ in range(3):
+            discovery.discover_pack_metadata(project_root=tmp_path)
+        return "layers"
+
+    monkeypatch.setattr(cli_visualize, "_cli", lambda: object())
+    from astrid.packs.rendering.actions.timeline_visualize import layers as layer_module
+    monkeypatch.setattr(layer_module, "layer_help", layers)
+    parsed = type("Parsed", (), {"list_layers": True})()
+    assert cli_visualize.cmd_visualize(parsed) == 0
+    assert len(calls) == 1
+    assert cli_visualize.cmd_visualize(parsed) == 0
+    assert len(calls) == 2
