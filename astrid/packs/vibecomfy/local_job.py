@@ -5,7 +5,7 @@ import json
 import os
 from pathlib import Path
 from types import FrameType
-from typing import Any, NotRequired, TypedDict
+from typing import Any, Mapping, NotRequired, TypedDict
 
 from astrid.core.generation.local_job import JobFileError, JobInputError
 
@@ -269,6 +269,7 @@ def run_prepared_job(entry: str, inputs: dict[str, Any], execution: dict[str, An
     if not isinstance(workflow, str):
         raise JobFileError("a prepared job must ship its workflow")
     files = {name: str(execution[name]) for name in ("managed_assets", "source_video") if execution.get(name)}
+    execution_context = execution.get("build_execution_context")
     if entry == "workflow":
         named = None
     else:
@@ -295,9 +296,12 @@ def run_prepared_job(entry: str, inputs: dict[str, Any], execution: dict[str, An
             return run_named_entry(described, entry, inputs, files if entry == "h3" else {}, out,
                                     task=task, attempt=attempt, mode=mode, align=align, bindings=bindings,
                                     discovery=discovery, resolved=(description, inputs),
-                                    code_approvals=code_approvals, placement_class=placement_class)
+                                    code_approvals=code_approvals, placement_class=placement_class,
+                                    **({"execution_context": execution_context} if execution_context is not None else {}))
         # The facade has already bound this exact graph. Rebinding or rebuilding it
         # would discard its chosen seed, native controls and uploaded media bindings.
+    if execution_context is not None:
+        raise JobInputError("build execution context requires a named workflow build hook")
     from astrid.packs.vibecomfy.shared.bundle_inputs import staged_workflow_path
     with staged_workflow_path(workflow=execution.get("workflow"), python=execution.get("python"),
                               companion=execution.get("companion"), source=execution.get("source")) as (workflow, _):
@@ -311,7 +315,8 @@ def run_named_entry(described: dict[str, Any], named: str, inputs: dict[str, Any
                      out: Path, *, task: str, attempt: str, mode: str | None, align: str,
                      bindings: dict[str, Any] | None = None, discovery: Any = None,
                      resolved: tuple[dict[str, Any], dict[str, Any]] | None = None,
-                     code_approvals=(), placement_class="local") -> dict[str, Any]:
+                     code_approvals=(), placement_class="local",
+                     execution_context: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """A named entry through the contract the controller's facade applies (sdk/generation.py).
 
     * the CLI's own validation of the entry's public inputs; the resolved values (aliases to public
@@ -332,6 +337,11 @@ def run_named_entry(described: dict[str, Any], named: str, inputs: dict[str, Any
     from astrid.core.generation import entries
     from astrid.core.generation.preflight import require_generation_target_readiness
 
+    if execution_context is not None:
+        if (not isinstance(execution_context, Mapping) or execution_context.get("task_id") != task
+                or execution_context.get("attempt_id") != attempt):
+            raise JobInputError("build execution context differs from the current task or attempt")
+        execution_context = dict(execution_context)
     try:
         if resolved is None:
             if discovery is None:
@@ -353,6 +363,8 @@ def run_named_entry(described: dict[str, Any], named: str, inputs: dict[str, Any
     require_generation_target_readiness(prerequisite, mode, None)
     # A contribution's build and after_outputs come from its vibecomfy.workflows entry.
     hooks = entries.entry_hooks(described)
+    if execution_context is not None and not {"build", "after_outputs"}.issubset(hooks):
+        raise JobInputError("build execution context requires build and after_outputs hooks")
     run_files = dict(files)
     if named == "h3":
         # The managed source was verified above. The hook binds its identical
@@ -363,11 +375,18 @@ def run_named_entry(described: dict[str, Any], named: str, inputs: dict[str, Any
     try:
         if "build" in hooks:
             job_dir = Path(tempfile.mkdtemp(prefix="astrid-job-"))
-            built = entries.build_entry(described, inputs, job_dir, check_runtime=True)  # (b) build, once
+            built = entries.build_entry(described, inputs, job_dir, check_runtime=True,
+                **({"execution_context": execution_context} if execution_context is not None else {}))
             if built is None:
                 raise JobFileError(f"entry {named!r} build returned no workflow")
             workflow, workflow_inputs = Path(built["bundle"]) / "workflow.py", dict(built["bindings"])
             if bindings:
+                if execution_context is not None and any(
+                        name not in workflow_inputs or
+                        json.dumps(value, sort_keys=True, allow_nan=False) !=
+                        json.dumps(workflow_inputs[name], sort_keys=True, allow_nan=False)
+                        for name, value in bindings.items()):
+                    raise JobInputError("build commitment forbids replacement of admitted native bindings")
                 # Native bindings belong to the chosen graph, never to the public
                 # entry schema. Replay the controller's resolved seed and controls.
                 for name, value in bindings.items():
@@ -424,7 +443,8 @@ def run_named_entry(described: dict[str, Any], named: str, inputs: dict[str, Any
             # a raise fails the job. It reads the state build left in this job directory.
             job = entries.entry_job(described, inputs, job_dir, hooks={})
             hook_job = {"after_outputs_job": json.dumps(
-                {"entry": described["id"], "job_dir": str(job_dir), "inputs": job["inputs"], "files": job["files"]},
+                {"entry": described["id"], "job_dir": str(job_dir), "inputs": job["inputs"], "files": job["files"],
+                 **({"execution_context": execution_context} if execution_context is not None else {})},
                 sort_keys=True, default=str)}
         result = run_owned_action(
             workflow, out, task_identity=task, attempt_identity=attempt,

@@ -201,7 +201,7 @@ def build(inputs, files, out, *, engine=None, check_runtime=False, publish_sourc
     for name, relative in {
         "h3.preparation": "preparation.json",
         "h3.plan": "build-state.json",
-        "h3.compilation": "plan/compile/compilation.json",
+        "h3.compilation": "retained-compilation/compilation.json",
         "h3.composition": "compose/composition-manifest.json",
         "h3.verification": "verify.json",
     }.items():
@@ -212,6 +212,29 @@ def build(inputs, files, out, *, engine=None, check_runtime=False, publish_sourc
     if publish_source is not None:
         options["publish_source"] = publish_source
     paths, preparation, compilation = stages.compile_stages(request, asset_map, work / "plan", **options)
+    # Compile scratch can be moved or discarded after build. Retain the exact
+    # declared artifacts with the job, independently of the engine's writable
+    # execution copy, so reload never rediscovers or trusts a replacement seal.
+    compiler_root = Path(compilation["manifest_path"]).parent
+    retained = work / "retained-compilation"
+    (retained / "workflow").mkdir(parents=True, exist_ok=True)
+    workflow_members = {}
+    for name, member in compilation["workflow"].items():
+        if Path(name).name != name:
+            raise ValueError("H3 workflow member must be a single filename")
+        target = retained / "workflow" / name
+        shutil.copyfile(member["path"], target)
+        workflow_members[name] = {**member, "path": str(target)}
+    compilation = {**compilation, "workflow": workflow_members,
+                   "manifest_path": str(retained / "compilation.json")}
+    if "managed_assets" in compilation:
+        managed = compilation["managed_assets"]
+        target = retained / "managed-assets.zip"
+        shutil.copyfile(managed["path"], target)
+        compilation["managed_assets"] = {**managed, "path": str(target)}
+    facts.write_json_atomic(retained / "compilation.json", compilation)
+    preparation["compiled"] = {"manifest_path": compilation["manifest_path"],
+                               "compilation_digest": compilation["compilation_digest"]}
     bindings = compilation["workflow_inputs"]
     facts.assert_no_unresolved_placeholders(bindings)
     plan = {**stages._sealed_plan(compilation, preparation=preparation), "request_digest": request.digest}
@@ -222,6 +245,10 @@ def build(inputs, files, out, *, engine=None, check_runtime=False, publish_sourc
     source = paths[source_id] if source_id else None
     if any(item.get("role") == "timeline" and item.get("modality") == "image" for item in request.value.get("media", [])):
         source = str(work / "plan" / "compile" / "prepared-still-source.mkv")
+    if source is not None and Path(source).resolve().is_relative_to(compiler_root.resolve()):
+        target = retained / ("composition-source" + Path(source).suffix)
+        shutil.copyfile(source, target)
+        source = str(target)
     # The archive also carries composition permissions, which stay in job custody.
     assets = {}
     reference_assets = {}

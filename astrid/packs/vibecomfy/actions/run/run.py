@@ -375,8 +375,19 @@ def _materialize_managed_generation_result(
         rebased["path"] = destination.relative_to(managed_root).as_posix()
         rebased["output_port"] = "vibecomfy_run"
         rebased_outputs.append(rebased)
+    output_commitments = {}
     if after_outputs is not None and rebased_outputs:
-        produced = [Path(item) for item in after_outputs([managed_root / row["path"] for row in rebased_outputs])]
+        hook_result = after_outputs([managed_root / row["path"] for row in rebased_outputs])
+        commitments = getattr(hook_result, "build_commitments", None)
+        if commitments is not None:
+            from astrid.core.execution.build_commitment import bind_output_commitments
+            from astrid.core.execution.host_errors import HostError
+            try:
+                output_commitments = bind_output_commitments(
+                    commitments, rebased_outputs, task_id=task_identity, attempt_id=attempt_identity)
+            except HostError as exc:
+                raise AstridValueError(str(exc)) from exc
+        produced = [Path(item) for item in hook_result]
         if len(produced) != len(rebased_outputs):
             raise AstridValueError("after_outputs must return one file per output")
         for row, replacement in zip(rebased_outputs, produced):
@@ -578,6 +589,8 @@ def _materialize_managed_generation_result(
                 "provenance": {
                     "managed_generation_result": envelope_ref,
                     "evidence_namespaces": ["producer", "transport"],
+                    **({"build_commitment": output_commitments[f"vibecomfy_run:{output.ordinal}"]}
+                       if output_commitments else {}),
                 },
             }
         )
@@ -759,6 +772,8 @@ def _after_outputs(spec: Any) -> Any:
     engine = _engine_for({"engine": "comfyui"})
     run_job = {"hooks": hooks, "inputs": job.get("inputs", {}), "files": job.get("files", {}),
                "job_dir": job.get("job_dir")}
+    if job.get("execution_context") is not None:
+        run_job["execution_context"] = job["execution_context"]
     return lambda outputs: engine.finish(run_job, outputs)
 
 

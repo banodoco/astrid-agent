@@ -60,7 +60,7 @@ def test_reopened_build_uses_retained_admission_and_current_attempt(admitted_bui
     assert "verified_build_commitment" not in json.loads((root / stages.STATE_NAME).read_text())
 
 
-@pytest.mark.parametrize("changed", ["workflow_inputs", "resource_estimate", "reference_view"])
+@pytest.mark.parametrize("changed", ["workflow_inputs", "resource_estimate", "reference_view", "socket_assembly"])
 def test_coordinated_mutable_reseal_cannot_replace_retained_admission(admitted_build, changed):
     root, state = admitted_build
     expected = _context(state)
@@ -76,6 +76,13 @@ def test_coordinated_mutable_reseal_cannot_replace_retained_admission(admitted_b
             manifest["workflow_inputs"]["seed"] += 1
         elif changed == "resource_estimate":
             manifest["resource_estimate"] = state["preparation"]["resource_estimate"]
+        elif changed == "socket_assembly":
+            manifest["socket_assembly"] = {
+                "providers": [{"id": "fixture", "lowering": "fixture.lowering",
+                               "node": {"id": "FixtureNode", "revision": "a" * 40},
+                               "ports": {"mask": "permission_mask_0"}, "parameters": {"strength": 0.5}}],
+                "arrangement": "fixture", "frame_map": [0, 2, 4],
+            }
 
     _rewrite_manifest(root, state, mutate)
     # Every scratch-side consistency check succeeds on the rehashed proposal.
