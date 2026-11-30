@@ -811,14 +811,14 @@
     "runtime_publication": "not run"
   },
   "proof": {
-    "agent_sha": "3cbd6481eba9f1ab9eacad2540e7a6db2aa081cb",
+    "agent_sha": "aec1cc2ae58bc52afdae46b6cc47d51031e8b4e5",
     "app_sha": "50c65a173f190c1133d71f4aacb86d0a2b0f99ca",
-    "note": "The historical full harness is a previous receipt; see README.md for the separately measured candidate matrix and its scope.",
+    "note": "Full offline harness ran on this test commit; later changes affect only the standalone mutation driver and evidence documents. Operation-wise mutation results use the separately listed provenance.",
     "new_test_exit": 1,
     "new_test_passed": 109,
     "new_test_failed": 2,
-    "new_test_log": ".git/q17-final/harness.log",
-    "new_test_junit": ".git/q17-final/junit.xml"
+    "new_test_log": ".git/q18-reference/harness.log",
+    "new_test_junit": ".git/q18-reference/junit.xml"
   },
   "mutation_matrix": {
     "operations": 30,
