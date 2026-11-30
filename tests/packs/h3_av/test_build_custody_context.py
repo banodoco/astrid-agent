@@ -41,6 +41,11 @@ def _rewrite_manifest(root, state, mutate):
     state["plan"]["compilation_digest"] = manifest["compilation_digest"]
     state["preparation"]["compiled"]["compilation_digest"] = manifest["compilation_digest"]
     state["plan"]["workflow_inputs_sha256"] = stages.stable_digest(manifest["workflow_inputs"])
+    if "resolved_job_view" in state["plan"]:
+        # A coordinated replacement also rebuilds U9's local view. Refusal
+        # must still depend on the independently retained admission below.
+        state["plan"]["resolved_job_view"] = stages._sealed_plan(
+            manifest, preparation=state["preparation"])["resolved_job_view"]
     (root / stages.STATE_NAME).write_text(json.dumps(state))
 
 
@@ -58,6 +63,20 @@ def test_reopened_build_uses_retained_admission_and_current_attempt(admitted_bui
         assert returned["attempt_id"] == expected["attempt_id"]
         assert returned["output_role"] == "vibecomfy_run:0"
     assert "verified_build_commitment" not in json.loads((root / stages.STATE_NAME).read_text())
+
+
+@pytest.mark.parametrize("change", ["replace", "remove"])
+def test_resolved_view_compilation_identity_is_checked_before_canonical_projection(admitted_build, change):
+    root, state = admitted_build
+    expected = _context(state)
+    view = state["plan"]["resolved_job_view"]
+    if change == "replace":
+        view["compilation_digest"] = "0" * 64
+    else:
+        del view["compilation_digest"]
+    (root / stages.STATE_NAME).write_text(json.dumps(state))
+    with pytest.raises(ValueError, match="resolved.job view compilation identity"):
+        stages.load_build_state(root, execution_context=expected)
 
 
 @pytest.mark.parametrize("changed", ["workflow_inputs", "resource_estimate", "reference_view", "socket_assembly"])

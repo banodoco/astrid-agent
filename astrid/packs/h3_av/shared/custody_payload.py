@@ -277,6 +277,13 @@ def build_payload(state: Mapping[str, Any], compilation: Mapping[str, Any], *,
                           else project(row) for row in assets]
     saved_plan = project(state["plan"])
     saved_plan["compilation_digest"] = semantic_digest
+    if "resolved_job_view" in saved_plan:
+        view = saved_plan["resolved_job_view"]
+        if not isinstance(view, dict) or view.get("compilation_digest") != digest:
+            raise ValueError("H3 resolved-job view compilation identity differs from its manifest")
+        # Preserve the complete view while projecting this verified copy of
+        # the raw packaging seal to the same semantic compilation identity.
+        view["compilation_digest"] = semantic_digest
     saved_plan["workflow_inputs_sha256"] = "sha256:" + hashlib.sha256(json.dumps(
         inputs, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
     ).encode("utf-8")).hexdigest()

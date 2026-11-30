@@ -84,10 +84,13 @@ def test_machine_job_binds_rebuilt_h3_and_returned_output_to_current_admission(
     monkeypatch.setattr(managed_preparation, "preparation_scope", lambda report: contextlib.nullcontext())
     sampled = []
     hook_jobs = []
+    worker_states = []
 
     def settle(workflow, out, **kwargs):
         sampled.append(1)
         hook_jobs.append(json.loads(kwargs["after_outputs_job"]))
+        worker_states.append(json.loads(
+            (Path(hook_jobs[-1]["job_dir"]) / "h3" / "build-state.json").read_text()))
         producer = tmp_path / "producer"
         producer.mkdir()
         payload = _managed_payload(producer)
@@ -114,3 +117,25 @@ def test_machine_job_binds_rebuilt_h3_and_returned_output_to_current_admission(
     verify_output_commitments(retained, [{"output_role": "vibecomfy_run:0", "build_commitment": returned}])
     assert returned["computed_digest"] == transport.build_commitment["digest"]
     assert (tmp_path / "out" / creative[0]["path"]).is_file()
+
+    # The same materialized output must retain both its admitted build identity
+    # and U9's settled view. Validate the actual serialized evidence envelope,
+    # including the task, attempt and post-composition output bytes.
+    from astrid.core.generation.workflows import validate_hook_evidence
+
+    envelope = json.loads((tmp_path / "out" / manifest["managed_generation_result_path"]).read_text())
+    contract = entry["producer_evidence"]
+    evidence = validate_hook_evidence(
+        envelope["evidence"]["producer"]["workflow_hook_evidence"],
+        capability=contract["capability"], max_bytes=contract["max_bytes"],
+        authority={"task_id": "task-1", "attempt_id": "attempt-1",
+                   "primary_output_sha256": creative[0]["content_hash"].removeprefix("sha256:")},
+    )
+    assert not Path(hook_jobs[0]["job_dir"]).exists()
+    worker_state = worker_states[0]
+    expected_view = worker_state["plan"]["resolved_job_view"]
+    assert evidence["value"]["authority"] == {key: expected_view[key] for key in (
+        "request_digest", "job_digest", "compilation_digest", "contribution_snapshot_digest")}
+    assert evidence["value"]["view"]["request_digest"] == state["request_digest"]
+    assert evidence["value"]["view"]["job_digest"] == state["preparation"]["job_digest"]
+    assert evidence["value"]["view"]["compilation_digest"] == worker_state["plan"]["compilation_digest"]

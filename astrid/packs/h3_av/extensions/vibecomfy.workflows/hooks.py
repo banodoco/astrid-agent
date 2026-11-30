@@ -333,7 +333,7 @@ def after_outputs(job_dir, inputs, files, outputs, *, engine=None, execution_con
     stored_plan = state.get("plan") if isinstance(state.get("plan"), Mapping) else {}
     compilation = stages.load_compilation_manifest(
         work, expected_digest=stored_plan.get("compilation_digest"),
-        expected_request_digest=state["request_digest"],
+        expected_request_digest=preparation["request_digest"], preparation=preparation,
     )
     canonical_plan = stages._sealed_plan(compilation, preparation=preparation)
     view = canonical_plan.get("resolved_job_view")

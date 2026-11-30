@@ -282,13 +282,19 @@ def _resolved_job_view(preparation: Mapping[str, Any], compilation: Mapping[str,
 
 
 def load_compilation_manifest(directory: Path, *, expected_digest: str,
-                              expected_request_digest: str) -> dict[str, Any]:
+                              expected_request_digest: str,
+                              preparation: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Load and authenticate the compilation inputs used to derive the settled view."""
-    path = Path(directory) / "plan" / "compile" / "compilation.json"
-    try:
-        manifest = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise ValueError("H3 compilation manifest is missing or unreadable") from exc
+    if preparation is not None:
+        # Build retains this exact handoff independently of compile scratch.
+        # Reconcile its seal before deriving the settled view from its bytes.
+        manifest = _load_compilation(preparation)
+    else:
+        path = Path(directory) / "plan" / "compile" / "compilation.json"
+        try:
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError("H3 compilation manifest is missing or unreadable") from exc
     if not isinstance(manifest, dict):
         raise ValueError("H3 compilation manifest is malformed")
     workflow = manifest.get("workflow")
