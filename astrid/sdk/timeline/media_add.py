@@ -73,17 +73,38 @@ def _selection(session, bundle, source):
                          'variant_id': entry['variantId']}
         else:
             descriptor, _ = resolve_media_handle(session.client, project, source)
-            matches = []
-            for generation in paged_rows(transport.list_generations, project) or []:
-                for variant in paged_rows(transport.list_variants, generation['generation_id']) or []:
-                    if variant.get('object_id') == descriptor['digest']:
-                        matches.append({'asset': variant['variant_id'],
-                                        'generation_id': generation['generation_id'],
-                                        'variant_id': variant['variant_id']})
+            digest = descriptor['digest']
+
+            def catalog_matches():
+                generations = paged_rows(transport.list_generations, project)
+                if generations is None:
+                    raise TimelineEditError('could not read the project media catalog')
+                matches = []
+                for generation in generations:
+                    variants = paged_rows(transport.list_variants, generation['generation_id'])
+                    if variants is None:
+                        raise TimelineEditError('could not read the project media catalog')
+                    for variant in variants:
+                        if variant.get('object_id') == digest:
+                            matches.append({'asset': variant['variant_id'],
+                                            'generation_id': generation['generation_id'],
+                                            'variant_id': variant['variant_id']})
+                return matches
+
+            matches = catalog_matches()
+            if not matches:
+                from .store import catalog_project_object
+
+                catalog_project_object(transport, project, digest)
+                matches = catalog_matches()
             if len(matches) != 1:
                 raise TimelineEditError('media handle needs one exact catalog variant; use a local file '
                                         'or an existing timeline asset key')
             selectors = matches[0]
+            pin = _plain(transport.get_project_media_selection(project, selectors))
+            if not isinstance(pin, Mapping) or pin.get('object_id') != digest:
+                raise TimelineEditError('media handle catalog selection changed its object identity')
+            return _verified(transport, project, pin)
     pin = _plain(transport.get_project_media_selection(project, selectors))
     return _verified(transport, project, pin)
 
