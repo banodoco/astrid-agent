@@ -366,7 +366,7 @@ def collect(*, candidate, app, r15_app, agent, run_root, evidence):
                 routes.update(hosted.release_routes(r15_app, (r15_app / 'public/install-manifest.json').read_bytes()))
                 with hosted.Intercept(routes, python=sys.executable, types=types):
                     admission = live.install_release15(app=r15_app, root=root, data=data,
-                                                       evidence=evidence / stage, origin=hosted.ORIGIN, agent=agent)
+                                                       evidence=evidence / stage, origin=hosted.ORIGIN, served_release=15, served_app_sha=R15['app'], agent=agent)
                 errors = gates.admission({'stages': [{'stage': stage, **admission}]})
                 if errors:
                     raise ValueError('; '.join(errors))

@@ -8,20 +8,20 @@ from scripts.journey_update_start import R15
 
 @pytest.mark.parametrize('mutate', [False, True])
 def test_live_install_uses_served_bytes_and_checks_installed_identity(tmp_path, monkeypatch, mutate):
-    raw = json.dumps({'release': 15, 'agent': {'sha': R15['agent']},
+    raw = json.dumps({'release': 31, 'agent': {'sha': R15['agent']},
                       'runtime': {'sha': R15['runtime']}, 'tools': {'uv': {'version': '1'}}}).encode()
     fetched = []
     def get(url):
         fetched.append(url)
         return json.dumps({'app': R15['app']}).encode() if url.endswith('build.json') else raw
     monkeypatch.setattr(live, '_get', get)
-    def export(app, source, *, served_app_sha):
-        assert served_app_sha == R15['app']
+    def export(app, source, *, release, app_sha, observed_app):
+        assert release == 31 and app_sha == observed_app == R15['app']
         source.mkdir()
         manifest = source / 'install-manifest.json'
         manifest.write_bytes(raw)
         return manifest, {'source': 'pinned'}
-    monkeypatch.setattr(live, 'export_release15', export)
+    monkeypatch.setattr(live, 'export_served', export)
     calls = []
     monkeypatch.setattr(live.journey, 'bootstrap', lambda *args: calls.append(args))
     version_root = tmp_path / 'version'
@@ -34,10 +34,10 @@ def test_live_install_uses_served_bytes_and_checks_installed_identity(tmp_path, 
     (version_root / 'manifest.json').write_bytes(installed_raw)
     monkeypatch.setattr(live.journey, 'installation', lambda root, data: (version_root / 'version.json', data, {'root': str(version_root)}))
     monkeypatch.setattr(live.journey, 'wait_ready', lambda data: None)
-    monkeypatch.setattr(live.journey, 'healthy', lambda data: {'runtime_instance_id': 'live', 'identity': {'release': 15}})
+    monkeypatch.setattr(live.journey, 'healthy', lambda data: {'runtime_instance_id': 'live', 'identity': {'release': 31}})
     evidence = tmp_path / 'evidence'
     args = dict(app=tmp_path / 'app', root=tmp_path / 'root', data=tmp_path / 'data',
-                evidence=evidence, origin='https://astrid.haus')
+                evidence=evidence, origin='https://astrid.haus', served_release=31, served_app_sha=R15['app'])
     if mutate:
         with pytest.raises(ValueError, match='serialized served'):
             live.install_release15(**args)
@@ -53,7 +53,7 @@ def test_live_install_uses_served_bytes_and_checks_installed_identity(tmp_path, 
 def test_foreign_origin_is_rejected_before_network(tmp_path):
     with pytest.raises(ValueError, match='origin'):
         live.install_release15(app=tmp_path, root=tmp_path, data=tmp_path,
-                               evidence=tmp_path, origin='https://example.com')
+                               evidence=tmp_path, origin='https://example.com', served_release=31, served_app_sha=R15['app'])
 
 
 def test_wrong_served_build_stops_before_install(tmp_path, monkeypatch):
@@ -61,7 +61,7 @@ def test_wrong_served_build_stops_before_install(tmp_path, monkeypatch):
     monkeypatch.setattr(live.journey, 'bootstrap', lambda *args: pytest.fail('must not install'))
     with pytest.raises(ValueError, match='identity'):
         live.install_release15(app=tmp_path, root=tmp_path, data=tmp_path,
-                               evidence=tmp_path / 'evidence', origin='https://astrid.haus')
+                               evidence=tmp_path / 'evidence', origin='https://astrid.haus', served_release=31, served_app_sha=R15['app'])
     assert (tmp_path / 'evidence' / 'served-build.json').exists()
 
 
