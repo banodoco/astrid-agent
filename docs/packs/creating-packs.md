@@ -258,6 +258,13 @@ examples, CAS recovery, source-path authority and scaling guidance, follow
   Only exact same-source approved companion pins are eligible for automatic
   selection, with user removal, disable and ownership choices retained.
   Do not put repository URLs, subpaths or version constraints in this field.
+  The release manifest retains its one source-qualified exact `packs` pin map.
+  An optional `requested_packs` list names the roots; without it all pins are
+  requested as before. Companion candidates use the same-named pack directory
+  in that approved repository and commit. The explicit add planner may use full
+  source-qualified records from `ASTRID_RELEASE_PACK_PINS`; legacy commit/digest
+  records alone do not authorize a companion source. Missing approval is shown
+  before consent; removal/disable uses the group removal tombstone.
 - **`secrets`**: pack-level `{name, required, description}` entries naming the
   environment variables the pack reads. Values never go in the manifest.
 - **`astrid_version`**: a compatibility string.

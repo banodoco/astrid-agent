@@ -23,6 +23,7 @@ from typing import Any, Mapping
 import yaml
 
 from astrid.core.pack.canonical import validate_canonical_pack
+from astrid.core.pack.defaults import _exact_pin
 from astrid.core.pack.identity import pack_digest, read_pin
 from astrid.core.pack.install import PackInstallError, _fetch_tree, _git_source
 from astrid.core.pack.personal import resolve_personal_packs_root
@@ -54,14 +55,17 @@ def _consent_details(pack_root: Path, *, source: str, commit: str | None) -> dic
     network = [permission for permission in permissions
                if isinstance(permission, dict) and permission.get("id") in {"network", "external_services"}]
     return {"id": manifest["id"], "name": manifest["name"], "source": source,
-            "commit": commit, "secrets": secrets, "action_secrets": action_secrets,
-            "network": network}
+            "commit": commit, "digest": pack_digest(pack_root), "secrets": secrets,
+            "action_secrets": action_secrets, "network": network, "permissions": permissions}
 
 
 def _show_consent(details: dict[str, Any]) -> None:
     print(f"Pack: {details['id']} ({details['name']})")
     print(f"Source: {details['source']}")
     print(f"Commit: {details['commit'] or '(local folder; unpinned)'}")
+    print(f"Tree digest: {details['digest']}")
+    print("Declared permissions:")
+    print(json.dumps(details["permissions"], indent=2, sort_keys=True) if details["permissions"] else "  none")
     print("Declared secrets:")
     print(json.dumps(details["secrets"], indent=2, sort_keys=True) if details["secrets"] else "  none")
     print("Action-scoped secrets:")
@@ -320,13 +324,31 @@ def _handle_add(args: argparse.Namespace) -> int:
 
     builds, toolchain = _build_inputs(source, args.revision, {pack_id: subpath}, args.toolchain)
 
+    def plan_companion_builds(staged_roots):
+        nonlocal toolchain
+        for companion_id, staged_root in staged_roots.items():
+            build = _editor_build(staged_root)
+            if build is not None:
+                builds[companion_id] = build
+        if builds and toolchain is None:
+            toolchain = _toolchain(args.toolchain)
+        return builds, toolchain
+
     def consent(changes: dict[str, Any]) -> bool:
         staged_root = Path(changes["packs"][pack_id]["staged_root"])
         _check_staged_builds(changes, builds)
-        details = _consent_details(staged_root, source=source, commit=changes["revision"])
-        if details["id"] != pack_id:
-            raise PackInstallError("pack_id_mismatch", "Selected manifest id does not match --pack-id.")
-        _show_consent(details)
+        for selected_id, change in changes["packs"].items():
+            details = _consent_details(Path(change["staged_root"]), source=source, commit=changes["revision"])
+            if details["id"] != selected_id or details["digest"] != change["after_digest"]:
+                raise PackInstallError("pack_id_mismatch", "Selected manifest identity does not match the reviewed staged pack.")
+            if selected_id != pack_id:
+                print(f"Default companion: {selected_id}")
+            _show_consent(details)
+        plan = changes.get("default_addons", {})
+        for host, companion, reason in plan.get("skipped", ()):
+            print(f"Optional companion {companion} for {host} not selected: {reason}.")
+        for host, companion in plan.get("soft_cycles", ()):
+            print(f"Soft companion cycle: {host} -> {companion} (deduplicated).")
         accepted = _confirm("Install this exact staged pack through the dependency-group transaction? [y/N] ",
                              yes=args.yes)
         if accepted and args.revision is None:
@@ -342,8 +364,10 @@ def _handle_add(args: argparse.Namespace) -> int:
                               packs_root=root,
                               selected_roots=_composition_roots(root, include_default=args.packs_root is None),
                               core_root=_core_root(), python_packages=packages, release_pins=pins,
+                              approved_pins={i: pin for i, pin in pins.items() if _exact_pin(pin)},
                               origin="folder" if args.revision is None else "user",
-                              builds=builds, toolchain=toolchain, consent=consent)
+                              builds=builds, toolchain=toolchain, consent=consent,
+                              plan_companion_builds=plan_companion_builds)
     except PackInstallError as exc:
         if exc.code in {"user_cancelled", "source_changed"} and not root_was_present:
             try:
@@ -490,7 +514,7 @@ def _validation_snapshot() -> tuple[Mapping[str, str], Mapping[str, Mapping[str,
             raise PackInstallError("invalid_pin", "The authoritative release pack-pin snapshot must be an object.")
         for pack_id, value in raw_pins.items():
             if (not isinstance(pack_id, str) or not isinstance(value, dict)
-                    or set(value) != {"commit", "digest"}
+                    or (set(value) != {"commit", "digest"} and not _exact_pin(value))
                     or not isinstance(value["commit"], str) or not _OBJECT_ID.fullmatch(value["commit"])
                     or not isinstance(value["digest"], str) or not _SHA256.fullmatch(value["digest"])
                     or value["commit"] != value["commit"].lower()):

@@ -23,7 +23,7 @@ _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 _PIN_FIELDS = {"repo", "commit", "digest_rule", "digest"}
 _GROUP_OPTIONS = {
     "selected", "selected_roots", "core_root", "release_pins", "import_contract", "builds", "toolchain",
-    "refresh", "boundary",
+    "refresh", "consent", "boundary",
 }
 
 
@@ -181,6 +181,18 @@ def _default_pins(release_manifest: Mapping[str, Any]) -> tuple[str, str, dict[s
     return next(iter(repositories)), next(iter(revisions)), packs, digests
 
 
+def _requested_pack_ids(manifest: Mapping[str, Any], packs: Mapping[str, str]) -> tuple[str, ...]:
+    """Legacy frozen manifests request all pins; a subset names install roots."""
+    if "requested_packs" not in manifest:
+        return tuple(sorted(packs))
+    roots = manifest["requested_packs"]
+    if (not isinstance(roots, (list, tuple))
+            or any(not isinstance(i, str) or i not in packs for i in roots)
+            or len(set(roots)) != len(roots)):
+        raise PackInstallError("invalid_release_manifest", "requested_packs must name unique approved pack IDs.")
+    return tuple(sorted(roots))
+
+
 def install_defaults(
     release_manifest: Mapping[str, Any],
     *,
@@ -197,12 +209,14 @@ def install_defaults(
     if set(group_options) - _GROUP_OPTIONS:
         raise PackInstallError("invalid_request", "Defaults accept only the group transaction's validation, build, refresh, and boundary options.")
     source, revision, packs, digests = _default_pins(release_manifest)
+    roots = _requested_pack_ids(release_manifest, packs)
     if not packs:
         return None
     return install_group(
         source=source,
         revision=revision,
-        packs=packs,
+        packs={pack_id: packs[pack_id] for pack_id in roots},
+        approved_pins=release_manifest["packs"],
         packs_root=packs_root,
         python_packages=python_packages,
         origin="default",
