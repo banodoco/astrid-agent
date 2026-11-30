@@ -1235,6 +1235,16 @@ def test_native_params_saved_child_loader(tmp_path):
         ], shot_id
 
 
+def assert_dependencies(record):
+    dependencies = record['dependencies']
+    assert isinstance(dependencies, list) and dependencies
+    assert all(isinstance(item, dict) for item in dependencies)
+
+
+def assert_qualifier(loaded):
+    assert json_equal(loaded['config'].get('qualifier'), {'value': 1})
+
+
 def assert_requested_parent_edit(operation, loaded):
     """Check the requested result, independently of the writer's output."""
     clips = {clip['id']: clip for clip in loaded['config']['clips']}
@@ -1697,10 +1707,14 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         assert plan.records[0]['writes'] == []
     if operation == 'media.admit':
         assert plan.records[0]['writes'] == []
-        assert plan.records[0]['dependencies']
+        assert_dependencies(plan.records[0])
+        with pytest.raises(AssertionError):
+            assert_dependencies({'dependencies': 'invalid'})
     if operation == 'producer.guard':
         assert plan.records[0]['writes'] == []
-        assert plan.records[0]['dependencies']
+        assert_dependencies(plan.records[0])
+        with pytest.raises(AssertionError):
+            assert_dependencies({'dependencies': 'invalid'})
     (tmp_path / 'native-command-output.json').write_text(json.dumps(plan.bundle, sort_keys=True))
     authored = copy.deepcopy(plan.bundle['parent']['config'])
     authored_children = {
@@ -1857,11 +1871,27 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     for association in loaded['transcriptReferences']['associations']:
         assert association['documentId'] == fixture_stored(media, source, fixture_project)['document_id']
     assert_requested_parent_edit(operation, loaded)
+    if operation in ('clip.set-params', 'clip.trim', 'clip.add'):
+        corrupt = copy.deepcopy(loaded)
+        clip_id = 'extra-image' if operation == 'clip.add' else 'video'
+        clip = next(c for c in corrupt['config']['clips'] if c['id'] == clip_id)
+        if operation == 'clip.set-params':
+            clip['params']['fixture'] = True
+        elif operation == 'clip.trim':
+            clip['at'] = True
+        else:
+            clip['hold'] = True
+        with pytest.raises(AssertionError):
+            assert_requested_parent_edit(operation, corrupt)
     if operation == 'timeline.init':
         assert (parent['name'], parent['slug']) == ('Fixture init', 'fixture-init')
         assert loaded['config']['output'] == GOLDEN['app_parent']['config']['output']
     if operation == 'doc.patch':
-        assert json_equal(loaded['config'].get('qualifier'), {'value': 1})
+        assert_qualifier(loaded)
+        corrupt = copy.deepcopy(loaded)
+        corrupt['config']['qualifier']['value'] = True
+        with pytest.raises(AssertionError):
+            assert_qualifier(corrupt)
     if operation == 'producer.guard':
         assert next(c for c in loaded['config']['clips'] if c['id'] == 'video')['at'] == 2
     if operation == 'clip.anchor':
