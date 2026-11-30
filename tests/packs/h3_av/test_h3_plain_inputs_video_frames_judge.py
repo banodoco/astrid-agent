@@ -1,6 +1,6 @@
 """Video frame overrides cannot be accepted while using the full source."""
 import pytest
-from types import SimpleNamespace
+from dataclasses import replace
 from astrid.core.generation import entries
 from astrid.core.generation.preflight import GenerationReadinessError
 from astrid.sdk.generation import generate
@@ -39,9 +39,14 @@ def test_h3_plain_video_rejects_an_ignored_frame_override():
 @pytest.mark.parametrize('selector', [{}, {'entry': 'h3'}], ids=['automatic', 'explicit'])
 def test_h3_video_frame_override_has_typed_public_input_error(tmp_path, monkeypatch, selector):
     namespace = entries.entry_hooks(entries.find_entry("h3"))["build"].__globals__
+    from astrid.core.generation.engine_facts import comfyui_facts
+
     facts = namespace["_shared"]("engine_facts")
-    monkeypatch.setattr(facts, "facts", lambda: SimpleNamespace(
-        measure_source_av=lambda *a, **k: pytest.fail("unsupported frames reached source inspection")))
+    monkeypatch.setattr(facts, "_FACTS", None)
+    facts.install(replace(
+        comfyui_facts(),
+        measure_source_av=lambda *a, **k: pytest.fail("unsupported frames reached source inspection"),
+    ))
     with pytest.raises(GenerationReadinessError, match="frames.*image_ref|frames.*source") as caught:
         generate.video(placement="runpod", dry_run=True, mode="v2v",
                        prompt="a kite", video_ref=str(tmp_path / "clip.mp4"), frames=6, **selector)

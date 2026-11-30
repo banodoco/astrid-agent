@@ -30,7 +30,20 @@
         {"type": "object", "additionalProperties": false, "required": ["id"], "properties": {"id": {"type": "string", "minLength": 1}, "asset": {"type": "string", "minLength": 1}, "modality": {"enum": ["image", "video", "audio"]}, "inspection": {"type": "object"}}}
       ]
     },
-    "at": {"type": "object", "additionalProperties": false, "minProperties": 1, "maxProperties": 1, "properties": {"frame": {"type": "integer", "minimum": 0}, "seconds": {"type": ["number", "string"], "minimum": 0}}},
+    "time": {
+      "oneOf": [
+        {"type": "number"},
+        {"type": "string", "pattern": "^(?:end|[+-]?[0-9]+(?:/[0-9]+)?)$"},
+        {"type": "object", "additionalProperties": false, "minProperties": 1, "maxProperties": 1, "properties": {
+          "frame": {"oneOf": [{"type": "integer"}, {"type": "string", "pattern": "^(?:end|[+-]?[0-9]+(?:/[0-9]+)?)$"}]},
+          "frames": {"oneOf": [{"type": "integer"}, {"type": "string", "pattern": "^(?:end|[+-]?[0-9]+(?:/[0-9]+)?)$"}]},
+          "seconds": {"type": ["number", "string"]},
+          "sample": {"oneOf": [{"type": "integer"}, {"type": "string", "pattern": "^(?:end|[+-]?[0-9]+(?:/[0-9]+)?)$"}]},
+          "samples": {"oneOf": [{"type": "integer"}, {"type": "string", "pattern": "^(?:end|[+-]?[0-9]+(?:/[0-9]+)?)$"}]}
+        }}
+      ]
+    },
+    "at": {"$ref": "#/$defs/time"},
     "mask": {
       "if": {"type": "object", "required": ["canvas"]},
       "then": {
@@ -40,8 +53,8 @@
         }
       }
     },
-    "edit": {"type": "object", "additionalProperties": false, "required": ["stream"], "properties": {"stream": {"enum": ["video", "audio"]}, "during": {"type": "array", "minItems": 2, "maxItems": 2}, "mask": {"$ref": "#/$defs/mask"}, "guides": {}, "channels": {}, "action": {"enum": ["generate", "preserve"]}, "keep": {"type": "boolean"}, "strength": {"type": "number", "minimum": 0, "maximum": 1}, "seed": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}}},
-    "media": {"type": "object", "additionalProperties": false, "required": ["asset", "role"], "properties": {"id": {"type": "string", "minLength": 1}, "asset": {"$ref": "#/$defs/asset"}, "role": {"enum": ["timeline", "reference"]}, "modality": {"enum": ["image", "video", "audio"]}, "at": {"$ref": "#/$defs/at"}, "range": {"type": "array", "minItems": 2, "maxItems": 2}, "edit": {"type": "array", "items": {"$ref": "#/$defs/edit"}}, "audio": {"type": "boolean"}, "hard": {"type": "boolean"}}},
+    "edit": {"type": "object", "additionalProperties": false, "required": ["stream"], "properties": {"stream": {"enum": ["video", "audio"]}, "during": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"$ref": "#/$defs/time"}}, "mask": {"$ref": "#/$defs/mask"}, "guides": {}, "channels": {}, "action": {"enum": ["generate", "preserve"]}, "keep": {"type": "boolean"}, "strength": {"type": "number", "minimum": 0, "maximum": 1}, "seed": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}}},
+    "media": {"type": "object", "additionalProperties": false, "required": ["asset", "role"], "properties": {"id": {"type": "string", "minLength": 1}, "asset": {"$ref": "#/$defs/asset"}, "role": {"enum": ["timeline", "reference", "control"]}, "modality": {"enum": ["image", "video", "audio"]}, "at": {"$ref": "#/$defs/at"}, "range": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"$ref": "#/$defs/time"}}, "edit": {"type": "array", "items": {"$ref": "#/$defs/edit"}}, "audio": {"type": "boolean"}, "hard": {"type": "boolean"}}},
     "settings": {
       "type": "object",
       "additionalProperties": false,
@@ -70,7 +83,8 @@
           "additionalProperties": false,
           "required": ["id"],
           "properties": {
-            "id": {"const": "character_swap_v1"},
+            "id": {"type": "string", "minLength": 1},
+            "phase": {},
             "strength": {"type": "number", "minimum": 0, "maximum": 2}
           }
         }

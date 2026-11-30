@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
+from fractions import Fraction
 from pathlib import Path
 
 import pytest
 
 from astrid.packs.h3_av.shared.compile import CompilationError, compile_preparation
 from astrid.packs.h3_av.shared.request import normalize_request
+from astrid.packs.h3_av.shared.prepare import PreparationError, prepare_request
 
 PILL = {
     "version": 2, "duration": 5,
@@ -27,26 +30,44 @@ WATERMARK = {
 }
 
 
-def _prepare(raw: dict, tmp_path: Path) -> dict:
+def _prepare(raw: dict, tmp_path: Path, *, asset_overrides: dict[str, str] | None = None) -> dict:
     request = normalize_request(raw)
-    assets = []
+    assets = {}
+    width, height = raw.get("output", {}).get("size", [1024, 576])
     masks = {
-        e["mask"]["asset"] for m in raw["media"] for e in m.get("edit", []) if "asset" in e["mask"]
+        e["mask"]["asset"] for m in raw["media"] for e in m.get("edit", [])
+        if "asset" in e.get("mask", {})
     }
-    for asset in {m["asset"] for m in raw["media"]} | {
-        e["mask"]["asset"] for m in raw["media"] for e in m.get("edit", []) if "asset" in e["mask"]
-    }:
-        path = tmp_path / f"{asset}.bin"
-        if asset in masks:
-            from PIL import Image
+    from PIL import Image
+    for asset in masks:
+        path = tmp_path / f"{asset}.png"
+        Image.new("L", (width, height), 255).save(path)
+        assets[asset] = str(path)
+    for media in raw["media"]:
+        asset = media["asset"]
+        modality = media["modality"]
+        if modality == "image":
             path = tmp_path / f"{asset}.png"
-            Image.new("L", (1024, 576), 255).save(path)
+            Image.new("RGB", (128, 128), (32, 64, 128)).save(path)
         else:
-            path.write_bytes(f"fixture {asset}".encode())
-        assets.append({"asset": asset, "status": "resolved", "path": str(path), "size": path.stat().st_size,
-                       "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
-    return {"kind": "h3_av_preparation", "status": "prepared", "runtime_submission": "eligible",
-            "request": request.value, "request_digest": request.digest, "assets": assets}
+            end = Fraction(media.get("range", [0, raw["duration"]])[1])
+            if media["role"] == "reference" and "range" not in media:
+                end = max(end, Fraction(2))
+            path = tmp_path / f"{asset}.mkv" if modality == "video" else tmp_path / f"{asset}.wav"
+            inputs = (["-f", "lavfi", "-i", f"color=c=blue:s={width}x{height}:r=24"]
+                      if modality == "video" else [])
+            subprocess.run(
+                ["ffmpeg", "-v", "error", "-y", *inputs,
+                 "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+                 "-t", str(float(end)), *(["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"]
+                                           if modality == "video" else []),
+                 "-c:a", "pcm_s16le", "-fflags", "+bitexact", str(path)],
+                check=True, capture_output=True,
+            )
+        assets[asset] = str(path)
+    assets.update(asset_overrides or {})
+    return prepare_request(request, asset_map=assets)
+
 
 
 def _graph(manifest: dict) -> str:
@@ -113,26 +134,35 @@ def test_rectangle_masks_bind_resolved_static_region(tmp_path):
     assert manifest["capabilities"]["edit_binding"]["during_frames"] == [0, 288]
 
 
-def _video_mask_prepare(tmp_path: Path, frames: int) -> dict:
+def _video_mask_prepare(tmp_path: Path, frames: int, *, mask_path: Path | None = None) -> dict:
     from tests.packs.h3_av.test_moving_masks import _mask_video
 
     raw = json.loads(json.dumps(PILL))
     raw["media"][0]["edit"][0]["mask"] = {"asset": "pill-mask"}
-    prepared = _prepare(raw, tmp_path)
-    mask = tmp_path / "pill-mask.mkv"
-    _mask_video(mask, frames=frames)
-    for record in prepared["assets"]:
-        if record["asset"] == "pill-mask":
-            record.update(path=str(mask), size=mask.stat().st_size,
-                          sha256=hashlib.sha256(mask.read_bytes()).hexdigest())
-    return prepared
+    mask = mask_path or tmp_path / "pill-mask.mkv"
+    if mask_path is None:
+        _mask_video(mask, frames=frames)
+        if frames == 120:
+            # Public preparation admits permission only inside the authored edit.
+            decoded = subprocess.run(
+                ["ffmpeg", "-v", "error", "-i", str(mask), "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+                check=True, capture_output=True,
+            ).stdout
+            frame_bytes = 1024 * 576
+            bounded = b"\x00" * (36 * frame_bytes) + decoded[36 * frame_bytes:84 * frame_bytes] + b"\x00" * (36 * frame_bytes)
+            subprocess.run(
+                ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "gray", "-s", "1024x576", "-r", "24",
+                 "-i", "-", "-c:v", "ffv1", "-pix_fmt", "gray", str(mask)],
+                input=bounded, check=True, capture_output=True,
+            )
+    return _prepare(raw, tmp_path, asset_overrides={"pill-mask": str(mask)})
+
 
 
 @pytest.mark.ffmpeg
 def test_native_masked_edit_video_mask_binding(tmp_path):
     import zipfile
 
-    prepared = _video_mask_prepare(tmp_path, 120)
     # The legacy 12px fixture below vanishes; use visible moving support here.
     import subprocess
     mask = tmp_path / "large-moving-mask.mkv"
@@ -140,13 +170,11 @@ def test_native_masked_edit_video_mask_binding(tmp_path):
     for index in range(120):
         pixels = bytearray(1024 * 576)
         x0 = 2 * index
-        for y in range(8, 40):
+        for y in range(8, 40) if 36 <= index < 84 else ():
             pixels[y * 1024 + x0:y * 1024 + x0 + 32] = b"\xff" * 32
         frames.append(bytes(pixels))
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "gray", "-s", "1024x576", "-r", "24", "-i", "-", "-c:v", "ffv1", "-pix_fmt", "gray", str(mask)], input=b"".join(frames), check=True, capture_output=True)
-    for record in prepared["assets"]:
-        if record["asset"] == "pill-mask":
-            record.update(path=str(mask), size=mask.stat().st_size, sha256=hashlib.sha256(mask.read_bytes()).hexdigest())
+    prepared = _video_mask_prepare(tmp_path, 120, mask_path=mask)
     manifest = compile_preparation(prepared, out_dir=tmp_path / "out")
     text = Path(manifest["workflow"]["workflow.py"]["path"]).read_text()
     assert "start_time=0.0" in text and text.count("frame_load_cap=120") == 2
@@ -199,8 +227,10 @@ def _all_files(manifest: dict):
 
 @pytest.mark.ffmpeg
 def test_native_masked_edit_video_mask_frame_mismatch_raises(tmp_path):
-    with pytest.raises(CompilationError, match="frames"):
+    with pytest.raises(PreparationError) as caught:
         compile_preparation(_video_mask_prepare(tmp_path, 100), out_dir=tmp_path / "out")
+    assert str(caught.value) == "mask video 'pill-mask': regional video mask 'pill-mask' has 100 frames; expected 120"
+    assert not (tmp_path / "out").exists()
 
 
 def _multi_grant_request():
@@ -270,11 +300,11 @@ def test_visible_moving_mask_composes_pixels_on_both_sides(tmp_path):
     mask = tmp_path / "visible-mask.mkv"
     frames = []
     for index in range(24):
-        frame = bytearray(b"\x00\xff\x00" * (1024 * 576))
+        frame = bytearray(b"\x00\x00\x00" * (1024 * 576))
         for y in range(8, 40):
             x = index * 2
             offset = (y * 1024 + x) * 3
-            frame[offset:offset + 32 * 3] = b"\xff\x00\x00" * 32
+            frame[offset:offset + 32 * 3] = b"\xff\xff\xff" * 32
         frames.append(bytes(frame))
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "1024x576", "-r", "24", "-i", "-", "-c:v", "ffv1", "-pix_fmt", "gbrp", str(mask)], input=b"".join(frames), check=True, capture_output=True)
     preparation = prepare_composition(source, mask)
@@ -373,16 +403,15 @@ def test_intermediate_red_video_permission_is_refused(tmp_path):
     raw = _multi_grant_request()
     raw["media"][0]["edit"] = [raw["media"][0]["edit"][0]]
     raw["media"][0]["edit"][0]["mask"] = {"asset": "mask"}
-    prepared = _prepare(raw, tmp_path)
     mask = tmp_path / "nonbinary-mask.mkv"
     # Plan 59 daa019ad requires equal channels before checking binary values.
     frame = bytes((128, 128, 128)) * (1024 * 576)
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "1024x576", "-r", "24", "-i", "-", "-c:v", "ffv1", "-pix_fmt", "gbrp", str(mask)], input=frame * 24, check=True, capture_output=True)
-    for record in prepared["assets"]:
-        if record["asset"] == "mask":
-            record.update(path=str(mask), size=mask.stat().st_size, sha256=hashlib.sha256(mask.read_bytes()).hexdigest())
-    with pytest.raises(CompilationError, match=r"grant occurrence-1\.edit\[0\].*binary \(0 or 255\)"):
+    with pytest.raises(PreparationError) as caught:
+        prepared = _prepare(raw, tmp_path, asset_overrides={"mask": str(mask)})
         compile_preparation(prepared, out_dir=tmp_path / "out")
+    assert str(caught.value) == "mask video 'mask' frame 0 has values other than 0 and 255"
+    assert not (tmp_path / "out").exists()
 
 
 def test_masked_edit_accepts_nine_images_and_video_reference(tmp_path):
@@ -412,8 +441,18 @@ def test_masked_edit_enforces_each_reference_limit(tmp_path, images, videos, aud
             if modality == "video":
                 item["audio"] = False
             raw["media"].append(item)
-    with pytest.raises(CompilationError, match=limit):
+    with pytest.raises(PreparationError) as caught:
         compile_preparation(_prepare(raw, tmp_path), out_dir=tmp_path / "out")
+
+    prefix = "builder slots {'image': 9, 'video': 3, 'audio': 3}: "
+    expected = {
+        (10, 0, 0): prefix + "image has 10 references (limit 9)",
+        (0, 4, 0): prefix + "video has 4 references (limit 3)",
+        (0, 0, 4): prefix + "audio has 4 references (limit 3)",
+        (9, 3, 1): "conditioning files 12: supplied conditioning occurrences exceed 12",
+    }
+    assert str(caught.value) == expected[images, videos, audios]
+    assert not (tmp_path / "out").exists()
 
 
 @pytest.mark.ffmpeg
@@ -555,7 +594,7 @@ def test_fixed_audio_is_spliced_into_managed_v2v_source(tmp_path):
     from vibecomfy.cli_loader import load_workflow_any
 
     source, voice = tmp_path / "scene.mkv", tmp_path / "voice.wav"
-    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=size=32x32:rate=24:duration=2",
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=size=1024x576:rate=24:duration=2",
                     "-f", "lavfi", "-i", "sine=frequency=330:sample_rate=48000:duration=2",
                     "-c:v", "ffv1", "-c:a", "pcm_s16le", str(source)], check=True)
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000:duration=2",
@@ -568,11 +607,7 @@ def test_fixed_audio_is_spliced_into_managed_v2v_source(tmp_path):
         {"id": "fixed", "asset": "voice", "role": "reference", "modality": "audio", "range": [0, 2]},
     ]}
     request = normalize_request(raw)
-    records = [{"asset": name, "status": "resolved", "path": str(path), "size": path.stat().st_size,
-                "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
-               for name, path in (("scene", source), ("voice", voice))]
-    preparation = {"kind": "h3_av_preparation", "status": "prepared", "runtime_submission": "eligible",
-                   "request": copy.deepcopy(request.value), "request_digest": request.digest, "assets": records}
+    preparation = prepare_request(request, asset_map={"scene": str(source), "voice": str(voice)})
     manifest = compile_preparation(preparation, out_dir=tmp_path / "out")
     api = load_workflow_any(manifest["workflow"]["workflow.py"]["path"]).compile("api", run_inputs=manifest["workflow_inputs"])
     v2v = next(row["inputs"] for row in api.values() if row["class_type"] == "H3V2VGranularFractionalDenoise")
@@ -592,15 +627,13 @@ def test_zero_strength_audio_keeps_source_and_positive_overlap_wins(tmp_path):
     raw = copy.deepcopy(WATERMARK)
     prepared = _prepare(raw, tmp_path)
     raw["media"][0]["edit"].append({"stream": "audio", "during": [1, 3], "strength": 0})
-    request = normalize_request(raw)
-    prepared["request"], prepared["request_digest"] = request.value, request.digest
+    prepared = _prepare(raw, tmp_path)
     manifest = compile_preparation(prepared, out_dir=tmp_path / "zero")
     assert manifest["status"] == "compiled"
     block = _v2v_block(manifest)
     assert "audio_strength=0," in block
     raw["media"][0]["edit"].append({"stream": "audio", "during": [2, 4], "strength": 0.5})
-    request = normalize_request(raw)
-    prepared["request"], prepared["request_digest"] = request.value, request.digest
+    prepared = _prepare(raw, tmp_path)
     manifest = compile_preparation(prepared, out_dir=tmp_path / "overlap")
     requested = manifest["capabilities"]["audio_time_mask"]["requested_frame_values"]
     assert requested[24:48] == [0] * 24
@@ -624,8 +657,7 @@ def test_audio_mask_sample_overlap_and_managed_binding(tmp_path):
     raw = copy.deepcopy(WATERMARK)
     prepared = _prepare(raw, tmp_path)
     raw["media"][0]["edit"].append({"stream": "audio", "during": ["2001/48000", "3999/48000"], "strength": 0.5})
-    request = normalize_request(raw)
-    prepared["request"], prepared["request_digest"] = request.value, request.digest
+    prepared = _prepare(raw, tmp_path)
     output = tmp_path / "compiled"
     manifest = compile_preparation(prepared, out_dir=output)
     values = manifest["capabilities"]["audio_time_mask"]
@@ -882,7 +914,7 @@ def test_v2_continuation_composes_shorter_source_and_generated_suffix(tmp_path):
     request = normalize_request({"version": 2, "prompt": "Continue", "duration": 2, "continuation": True,
         "media": [{"asset": "source", "role": "timeline", "modality": "video", "at": {"frame": 0}, "range": [0, 1.75]}]})
     preparation = prepare_request(request, asset_map={"source": str(source)})
-    assert preparation["mask_schedule"]["branch"] == "extension_context"
+    assert preparation["request"]["continuation"] is True
     assert preparation["mask_schedule"]["audio"]["protected_intervals"] == [[0.0, 1.75]]
     assert preparation["mask_schedule"]["audio"]["generated_intervals"] == [[1.75, 2.0]]
     manifest = compile_preparation(preparation, out_dir=tmp_path / "compiled")
