@@ -890,10 +890,10 @@
     {
       "name": "discard",
       "status": "no-bundle",
-      "reason": "Established: The CLI clears the seeded unsent connected-session commands without a transport call. Not established: Deletion of an existing local draft and other discard variants.",
+      "reason": "Established: The CLI clears the seeded unsent connected-session commands with no recorded commit_timeline call. Not established: Deletion of an existing local draft and other discard variants.",
       "test_id": "tests/packs/timeline/test_cli_commit_move.py::test_discard_clears_unsent_connected_commands",
       "established": [
-        "The CLI clears the seeded unsent connected-session commands without a transport call."
+        "The CLI clears the seeded unsent connected-session commands with no recorded commit_timeline call."
       ],
       "not_established": [
         "Deletion of an existing local draft and other discard variants."
@@ -1040,9 +1040,9 @@
       "name": "Checkout.discard",
       "source": "astrid/sdk/timeline/checkout.py",
       "status": "no-bundle",
-      "reason": "Established: The related CLI test clears the seeded unsent connected-session commands without a transport call. Not established: Invocation of Checkout.discard and deletion of an existing local draft.",
+      "reason": "Established: The related CLI test clears the seeded unsent connected-session commands with no recorded commit_timeline call. Not established: Invocation of Checkout.discard and deletion of an existing local draft.",
       "established": [
-        "The related CLI test clears the seeded unsent connected-session commands without a transport call."
+        "The related CLI test clears the seeded unsent connected-session commands with no recorded commit_timeline call."
       ],
       "not_established": [
         "Invocation of Checkout.discard and deletion of an existing local draft."
