@@ -22,12 +22,11 @@ def test_real_runtime_cli_import_handle_placement(real_runtime, tmp_path, capsys
     service = daemon.service
     project = service.create_project(
         {"slug": "lm3", "name": "LM-3"}, idempotency_key="lm3-project")["id"]
-    client = AstridClient.open(
+    with AstridClient.open(
         endpoint=daemon.endpoint, credential=daemon.credential_path,
         realm_id=service.realm["id"], actor_id="owner", client_name="lm3-proof",
         client_version="1", protocol_version="workspace.v1",
-    )
-    try:
+    ) as client:
         created = client.timelines.create_empty(project=project, timeline_id="main",
                                                 idempotency_key="lm3-timeline")
         assert created.ok, created.error
@@ -64,5 +63,3 @@ def test_real_runtime_cli_import_handle_placement(real_runtime, tmp_path, capsys
         assert session.add_media(digest, on=0, duration=1, clip_id="placed",
                                  idempotency_key="lm3-place")["receipt"] == result["receipt"]
         assert len(service.list_generations(project)["items"]) == 1
-    finally:
-        client.close()
