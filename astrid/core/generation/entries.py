@@ -91,6 +91,8 @@ def contributed_entries(*, exclude: Any = ()) -> list[dict[str, Any]]:
                     bundle = Path(str(raw.get("bundle", "")))
                     declared = [name for name in ("build", "after_outputs") if data.get(name)]
                     rows.append({"needs": [], "binds": {}, "defaults": {}, **raw,
+                                 **({"producer_evidence": dict(data["producer_evidence"])}
+                                    if isinstance(data.get("producer_evidence"), Mapping) else {}),
                                  **({"hooks_declared": declared} if declared else {}),
                                  **({"inspect_inputs_declared": True} if data.get("inspect_inputs") else {}),
                                  **({"capabilities_declared": True} if data.get("capabilities") else {}),
