@@ -233,6 +233,10 @@ def build(inputs, files, out, *, engine=None, check_runtime=False, publish_sourc
         shutil.copyfile(managed["path"], target)
         compilation["managed_assets"] = {**managed, "path": str(target)}
     facts.write_json_atomic(retained / "compilation.json", compilation)
+    # Keep the established compilation evidence location byte-identical to the
+    # retained manifest. Existing log consumers may snapshot that location
+    # before cleanup; both names describe the same sealed build and locators.
+    shutil.copyfile(retained / "compilation.json", compiler_root / "compilation.json")
     preparation["compiled"] = {"manifest_path": compilation["manifest_path"],
                                "compilation_digest": compilation["compilation_digest"]}
     bindings = compilation["workflow_inputs"]
