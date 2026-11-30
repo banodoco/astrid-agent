@@ -150,3 +150,43 @@ def test_registry_resolves_metadata_only_and_native_snapshot_stays_unchanged(tmp
                                discover=lambda **kwargs: records[:1]).load()
     with pytest.raises(ExtensionUnavailable, match=ID):
         absent.resolve(POINT, ID)
+
+
+def test_normal_discovery_admits_package_metadata_and_quarantines_incompatible_api(tmp_path, monkeypatch):
+    from astrid.core.pack.discovery import discover_pack_metadata
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.delenv("ASTRID_PACKS_PATH", raising=False)
+    monkeypatch.setenv("ASTRID_SOURCE_STATE", str(tmp_path / "source-state.json"))
+    monkeypatch.setattr(reg, "disabled_ids", lambda: frozenset())
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("metadata discovery attempted to import a contribution")
+
+    monkeypatch.setattr(reg, "_import_ref", forbidden)
+    collection = home / "Astrid" / "packs"
+    installed = collection / PACK.name
+    shutil.copytree(PACK, installed)
+
+    def discover(**kwargs):
+        return discover_pack_metadata(project_root=tmp_path,
+                                      personal_packs_root=tmp_path / "personal-packs",
+                                      **kwargs)
+
+    inventory = {item.id: item for item in discover()}
+    assert {"h3_av", "h3_nkd_steering"} <= set(inventory)
+    assert inventory["h3_nkd_steering"].pack_dir == installed
+    assert inventory["h3_nkd_steering"].pack.actions == {}
+    roots = [Root("built-in", H3.parent, True, "source tree"),
+             Root("installed", collection, True, "isolated collection")]
+    registry = ExtensionRegistry(roots=roots, sdk_root=tmp_path / "sdk", discover=discover).load()
+    assert registry.resolve(POINT, ID).entry is None
+
+    raw = _manifest(installed)
+    (installed / "pack.yaml").write_text(yaml.safe_dump({**raw, "pack_api": "99.0"}))
+    after = {item.id for item in discover()}
+    assert "h3_av" in after and "h3_nkd_steering" not in after
+    with pytest.raises(ExtensionUnavailable, match=ID):
+        registry.load(refresh=True).resolve(POINT, ID)
