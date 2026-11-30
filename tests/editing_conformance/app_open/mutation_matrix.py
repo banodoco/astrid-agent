@@ -6,7 +6,7 @@ python -m tests.editing_conformance.app_open.mutation_matrix --output matrix.jso
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import contextmanager, redirect_stdout
 from copy import deepcopy
 from dataclasses import asdict, dataclass
@@ -21,7 +21,7 @@ import traceback
 
 import pytest
 
-from astrid.sdk.timeline import commands
+from astrid.sdk.timeline import commands, store
 from tests import conftest
 from tests.editing_conformance import test_agent_writes_open_in_app as harness
 
@@ -237,6 +237,8 @@ def run_operation(operation, workspace, runner=subprocess.run):
         return plan
 
     def run(argv, *args, **kwargs):
+        if 'astrid_runtime' in argv or Path(argv[0]).name == 'astrid-runtime':
+            raise RuntimeError('the offline mutation matrix must not start Runtime')
         if argv[0] != 'ffmpeg':
             return runner(argv, *args, **kwargs)
         key = tuple(argv)
@@ -274,6 +276,9 @@ def run_operation(operation, workspace, runner=subprocess.run):
                   SimpleNamespace(path=Path(harness.__file__)), patch)):
             harness.network_and_preflight.__wrapped__(patch)
             patch.setattr(commands, 'execute', execute)
+            # A dangling alias has no offline source duration. Draft reflow
+            # otherwise consults Runtime when registry metadata is absent.
+            patch.setattr(store, 'media_seconds', lambda *args, **kwargs: None)
             patch.setattr(harness, 'open_bundle', open_bundle)
             patch.setattr(subprocess, 'run', run)
             if restructure:
@@ -346,14 +351,21 @@ def main():
     parser.add_argument('--jobs', type=int, default=4)
     parser.add_argument('--operation', choices=BASELINE_COVERED, action='append')
     args = parser.parse_args()
-    operations = args.operation or BASELINE_COVERED
+    if args.jobs < 1:
+        parser.error('--jobs must be positive')
+    operations = tuple(dict.fromkeys(args.operation or BASELINE_COVERED))
     cells = []
-    # Write after each complete operation so an interrupted run leaves only
-    # measured rows and never fills omitted cells with invented outcomes.
+    # Persist completed operations even if another operation is slow or the
+    # run is interrupted. A partial file never implies that omitted cells ran.
     with ProcessPoolExecutor(max_workers=args.jobs) as pool:
-        for results in pool.map(operation_results, operations):
+        futures = [pool.submit(operation_results, operation) for operation in operations]
+        for future in as_completed(futures):
+            results = future.result()
             cells.extend(results)
-            args.output.write_text(json.dumps([asdict(row) for row in cells], indent=2) + '\n')
+            report = sorted(cells, key=lambda cell: operations.index(cell.operation))
+            pending_output = args.output.with_suffix(args.output.suffix + '.tmp')
+            pending_output.write_text(json.dumps([asdict(row) for row in report], indent=2) + '\n')
+            pending_output.replace(args.output)
             print(results[0].operation, ', '.join(
                 f'{status}={sum(row.status == status for row in results)}'
                 for status in ('rejected', 'n/a', 'accepted', 'error')
