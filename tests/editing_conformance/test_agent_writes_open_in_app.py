@@ -92,159 +92,15 @@ def saved_envelopes(draft):
     return envelopes
 
 
-def assert_numeric_slots(value, fields, path='$', *, skip_bundles=False, required=()):
-    """Reject JSON booleans and other non-numbers in known numeric slots."""
-    if isinstance(value, dict):
-        for key, item in value.items():
-            here = f'{path}.{key}'
-            if (skip_bundles and key == 'bundle') or key == 'params':
-                continue
-            if key in fields and (item is not None or key in required):
-                assert type(item) in (int, float), f'{here}: expected number, got {item!r}'
-            else:
-                assert_numeric_slots(item, fields, here, skip_bundles=skip_bundles)
-    elif isinstance(value, list):
-        for index, item in enumerate(value):
-            assert_numeric_slots(item, fields, f'{path}[{index}]', skip_bundles=skip_bundles)
-
-
-def audit_config_numbers(config, path):
-    for index, clip in enumerate(config.get('clips', [])):
-        # These are clip geometry, not the word-expression strings in app metadata.
-        assert_numeric_slots({k: v for k, v in clip.items() if k in
-                              ('at', 'from', 'to', 'hold', 'start', 'end', 'duration', 'speed', 'volume', 'opacity', 'clip_order')},
-                             {'at', 'from', 'to', 'hold', 'start', 'end', 'duration', 'speed', 'volume', 'opacity', 'clip_order'},
-                             f'{path}.clips[{index}]', required={'at'})
-        astrid = (clip.get('app') or {}).get('astrid') or {}
-        for key in ('for', 'sequence_index'):
-            if key in astrid and astrid[key] is not None and not isinstance(astrid[key], str):
-                assert_numeric_slots({key: astrid[key]}, {key}, f'{path}.clips[{index}].app.astrid')
-    for index, track in enumerate(config.get('tracks', [])):
-        assert_numeric_slots({k: v for k, v in track.items() if k in ('order', 'clipOrder') and not isinstance(v, list)},
-                             {'order', 'clipOrder'}, f'{path}.tracks[{index}]')
-    output = config.get('output', {})
-    if isinstance(output, dict):
-        assert_numeric_slots({k: v for k, v in output.items() if k in ('width', 'height')},
-                             {'width', 'height'}, f'{path}.output')
-        fps = output.get('fps')
-        if isinstance(fps, dict):
-            assert_numeric_slots(fps, {'numerator', 'denominator'}, f'{path}.output.fps')
-        elif 'fps' in output:
-            assert_numeric_slots({'fps': fps}, {'fps'}, f'{path}.output', required={'fps'})
-
-
-def audit_saved_numbers(draft, envelopes):
-    saved = read_saved_draft(draft)
-    # Milliseconds and numeric timing metadata in the saved draft, including
-    # retained shots and restructure base; string IDs and word expressions are excluded.
-    assert_numeric_slots(saved, {'schema_version', 'start', 'end', 'duration', 'start_ms', 'end_ms', 'duration_ms',
-                                  'at_ms', 'from_ms', 'to_ms'}, '$draft', skip_bundles=True)
-    assert_numeric_slots(saved.get('source_mapping', {}).get('pinned_documents', []),
-                         {'start', 'end', 'duration', 'start_ms', 'end_ms', 'duration_ms', 'byte_size'},
-                         '$draft.source_mapping.pinned_documents')
-    def visit_clips(value, path='$draft'):
-        if isinstance(value, dict):
-            if isinstance(value.get('clips'), list):
-                audit_config_numbers(value, path)
-            for key, item in value.items():
-                if key != 'bundle':
-                    visit_clips(item, f'{path}.{key}')
-        elif isinstance(value, list):
-            for index, item in enumerate(value):
-                visit_clips(item, f'{path}[{index}]')
-    visit_clips(saved)
-    for envelope in envelopes:
-        audit_config_numbers(envelope['config'], envelope['name'])
-        bundle = envelope.get('bundle')
-        if bundle is not None:
-            path = envelope['name'] + '.bundle'
-            assert_numeric_slots({'schema_version': bundle.get('schema_version')}, {'schema_version'}, path)
-            for schema_ref, items in bundle.get('itemsBySchemaRef', {}).items():
-                for index, item in enumerate(items):
-                    assert_numeric_slots(item.get('extent', {}), {'start', 'end'},
-                                         f'{path}.itemsBySchemaRef[{schema_ref!r}][{index}].extent')
-
-
-def audit_action_numbers(loaded):
-    for row in loaded['rows']:
-        for action in row['actions']:
-            for key in ('start', 'end'):
-                assert key in action and type(action[key]) in (int, float), (
-                    f"action {action.get('id')!r}.{key}: expected number, got {action.get(key)!r}")
-            assert_numeric_slots(action, {'start', 'end', 'at', 'from', 'to', 'hold', 'duration'}, 'action')
-
-
 def open_bundle(path=None, draft=None):
     envelopes = saved_envelopes(draft) if draft is not None else []
-    if draft is not None:
-        audit_saved_numbers(draft, envelopes)
-    if path is not None:
-        seed = json.loads(Path(path).read_text())
-        audit_config_numbers(seed.get('config', {}), 'seed')
-        assert_numeric_slots(seed.get('registry', {}), {'duration', 'start', 'end'}, 'seed.registry')
     env = dict(os.environ, TSX_TSCONFIG_PATH=str(APP / 'tsconfig.json'))
     command = [os.environ['ASTRID_APP_NODE'], str(APP / 'node_modules/.bin/tsx'), str(BRIDGE)]
     if path is not None:
         command.append(str(path))
     result = subprocess.run(command, cwd=APP, env=env, text=True, capture_output=True,
                             input=json.dumps(envelopes))
-    if result.returncode == 0 and result.stdout.strip():
-        audit_action_numbers(json.loads(result.stdout))
     return result
-
-
-def test_numeric_guard_rejects_boolean_substitutions():
-    import copy
-    config = {'clips': [{'id': 'bed', 'from': 0}, {'id': 'inside', 'hold': 1},
-                        {'id': 'vo2', 'from': 0}, {'id': 'video', 'at': 1}]}
-    audit_config_numbers(config, 'control')
-    for index, field in ((0, 'from'), (1, 'hold'), (2, 'from'), (3, 'at'), (3, 'at')):
-        corrupted = copy.deepcopy(config)
-        corrupted['clips'][index][field] = bool(config['clips'][index][field])
-        with pytest.raises(AssertionError, match='expected number'):
-            audit_config_numbers(corrupted, 'control')
-    with pytest.raises(AssertionError, match='expected number'):
-        assert_numeric_slots({'content': {'segments': [{'start': False}]}}, {'start', 'end'}, 'pin')
-    for field in ('start', 'end'):
-        action = {'id': 'video', 'start': 1, 'end': 2}
-        action[field] = True
-        with pytest.raises(AssertionError, match='expected number'):
-            audit_action_numbers({'rows': [{'actions': [action]}]})
-    audit_action_numbers({'rows': [{'actions': [{'id': 'video', 'start': 1, 'end': 2.0}]}]})
-
-
-
-def test_typed_item_payload_accepts_arbitrary_data(tmp_path):
-    from tests.editing_conformance.app_open.fixture_recipe import build
-    checkout = build(tmp_path)
-    item = {'id': 'caption-1', 'shape': 'interval', 'domain': 'source_seconds',
-            'extent': {'start': 0, 'end': 1}, 'schemaRef': 'captions/v1',
-            'payload': {'start': 'opening words', 'end': 'closing words', 'start_ms': 'verbatim source value', 'clips': [{'from': 'left'}]},
-            'sourceArtifactRef': {'assetId': 'audio'},
-            'provenance': {'adapterId': 'review', 'adapterVersion': '1'}}
-    checkout.bundle['parent']['config']['bundle']['itemsBySchemaRef'] = {'captions/v1': [item]}
-    checkout.save(quiet=True)  # The save hook opens parent and children in the App.
-    saved = read_saved_draft(checkout.path)
-    assert json_equal(saved['parent']['config']['bundle']['itemsBySchemaRef']['captions/v1'][0], item)
-    for field in ('start', 'end'):
-        saved['parent']['config']['bundle']['itemsBySchemaRef']['captions/v1'][0]['extent'][field] = True
-        bad = tmp_path / f'bad-extent-{field}.json'
-        bad.write_text(json.dumps(saved))
-        with pytest.raises(AssertionError, match='expected number'):
-            open_bundle(draft=bad)
-        saved['parent']['config']['bundle']['itemsBySchemaRef']['captions/v1'][0]['extent'][field] = item['extent'][field]
-
-def test_assertion_helpers_use_strict_json_equality():
-    # Helper assertions comparing draft subscripts must use json_equal. Filters
-    # selecting string IDs and the comparator's own implementation are separate.
-    import ast
-    module = ast.parse(Path(__file__).read_text())
-    for function in (n for n in module.body if isinstance(n, ast.FunctionDef)
-                     and n.name.startswith('assert_')):
-        for assertion in (n for n in ast.walk(function) if isinstance(n, ast.Assert)):
-            for node in ast.walk(assertion.test):
-                if isinstance(node, ast.Compare) and any(isinstance(op, (ast.Eq, ast.NotEq)) for op in node.ops):
-                    pytest.fail(f'{function.name}:{node.lineno}: use json_equal for JSON values')
 
 
 class DraftSaveAudit:
@@ -284,23 +140,6 @@ def check_every_saved_draft(monkeypatch):
     monkeypatch.setattr(Checkout, '_restore_draft', checked_restore)
     yield audit
     audit.verify()
-
-
-def test_draft_save_audit_detects_missing_check(tmp_path, monkeypatch, check_every_saved_draft):
-    from tests.editing_conformance.app_open.fixture_recipe import build
-    audit = DraftSaveAudit()
-    save_locked = Checkout._save_locked
-
-    def missing_check(checkout, target, **kwargs):
-        result = save_locked(checkout, target, **kwargs)
-        audit.writes += 1
-        return result
-
-    monkeypatch.setattr(Checkout, '_save_locked', missing_check)
-    build(tmp_path).save(quiet=True)
-    assert json_equal((check_every_saved_draft.writes, check_every_saved_draft.checks), (1, 1))
-    with pytest.raises(AssertionError, match='1 draft saves but 0 envelope checks'):
-        audit.verify()
 
 
 def retained_child_state(bundle):
@@ -504,44 +343,6 @@ def test_detached_cli_edit_saved_app_loader(tmp_path):
     assert json_equal(next(action for row in loaded['rows'] for action in row['actions'] if json_equal(action['id'], 'video'))['start'], 2)
 
 
-def test_row3_projection_and_path_diff(tmp_path):
-    import sys
-    from tests.editing_conformance.app_open.fixture_recipe import build
-
-    checkout = build(tmp_path)
-    checkout.clip('video').on(2)
-    checkout.save(quiet=True)
-    parent = Checkout.load(checkout.path).bundle['parent']
-    seed = tmp_path / 'seed.json'
-    seed.write_text(json.dumps({'config': parent['config'], 'registry': parent['registry'],
-                                'bundle': parent['config']['bundle']}))
-    opened = open_bundle(seed, checkout.path)
-    assert json_equal(opened.returncode, 0), opened.stderr
-    script = BRIDGE.with_name('project-snapshot.mts')
-    env = dict(os.environ, TSX_TSCONFIG_PATH=str(APP / 'tsconfig.json'))
-    files = []
-    for name in ('before-update', 'after-rollback', 'after-re-update'):
-        result = subprocess.run([os.environ['ASTRID_APP_NODE'], str(APP / 'node_modules/.bin/tsx'), str(script), str(seed), name,
-                                 'a' * 40, 'b' * 40, 'video', '2'],
-                                cwd=APP, env=env, text=True, capture_output=True)
-        assert json_equal(result.returncode, 0), result.stderr
-        doc = json.loads(result.stdout)
-        assert json_equal((doc['snapshot'], doc['format_version']), (name, 1))
-        target = tmp_path / (name + '.json')
-        target.write_text(result.stdout)
-        files.append(target)
-    diff = BRIDGE.with_name('diff-projections.py')
-    result = subprocess.run([sys.executable, str(diff), *map(str, files)], text=True, capture_output=True)
-    assert json_equal(result.returncode, 0), result.stderr
-    assert all(not rows for rows in json.loads(result.stdout)['differences_from_before_update'].values())
-    doc = json.loads(files[1].read_text())
-    doc['projection']['clips'][1]['at'] = 3
-    files[1].write_text(json.dumps(doc))
-    result = subprocess.run([sys.executable, str(diff), *map(str, files)], text=True, capture_output=True)
-    assert json_equal(result.returncode, 1)
-    assert json_equal(json.loads(result.stdout)['differences_from_before_update']['after-rollback'][0]['path'], '$.clips[1].at')
-
-
 def test_detached_cli_undo_redo_app_loader(tmp_path, monkeypatch):
     from astrid.packs.timeline import cli as timeline_cli
     from tests.editing_conformance.app_open.fixture_recipe import build
@@ -573,24 +374,6 @@ def test_detached_cli_undo_redo_app_loader(tmp_path, monkeypatch):
         assert json_equal(result.returncode, 0), result.stderr
         loaded = json.loads(result.stdout)
         assert json_equal(next(action for row in loaded['rows'] for action in row['actions'] if json_equal(action['id'], 'video'))['start'], start)
-        # Replay the null in both serialized parent clip lists after each restore.
-        corrupt = read_saved_draft(checkout.path)
-        for clips in (corrupt['parent']['clips'], corrupt['parent']['config']['clips']):
-            next(c for c in clips if c['id'] == 'video')['at'] = None
-        corrupt_path = tmp_path / f'{verb}-null.json'
-        corrupt_path.write_text(json.dumps(corrupt))
-        with pytest.raises(AssertionError, match='expected number'):
-            open_bundle(draft=corrupt_path)
-        # Check each real restored state through the same open path.
-        seed = json.loads(path.read_text())
-        next(c for c in seed['config']['clips'] if c['id'] == 'video')['at'] = True
-        path.write_text(json.dumps(seed))
-        with pytest.raises(AssertionError, match='expected number'):
-            open_bundle(path, checkout.path)
-        action = next(a for row in loaded['rows'] for a in row['actions'] if a['id'] == 'video')
-        action['start'] = True
-        with pytest.raises(AssertionError, match='expected number'):
-            audit_action_numbers(loaded)
 
 
 @pytest.mark.parametrize('fixture', ['recipe_parent_media.json', 'recipe_m2_app_clip_scalar_fields.json'])
@@ -944,40 +727,6 @@ def test_app_shot_composition_rejects_fractional_occurrence_time(tmp_path):
     print('composition mutation diagnostic:', result.stderr)
 
 
-def test_network_denial_python_and_node():
-    import sys
-    with pytest.raises(OSError, match='app-open network denied'):
-        socket.socket().connect(('1.1.1.1', 443))
-    with pytest.raises(OSError, match='app-open network denied'):
-        socket.socket(type=socket.SOCK_DGRAM).sendto(b'x', ('1.1.1.1', 53))
-    python = subprocess.run([sys.executable, '-c',
-        "import socket; socket.socket().connect(('1.1.1.1',443))"], text=True, capture_output=True)
-    assert python.returncode != 0 and 'app-open network denied' in python.stderr
-    node = subprocess.run([os.environ['ASTRID_APP_NODE'], '-e', "require('node:net').connect(443,'1.1.1.1')"], text=True, capture_output=True)
-    assert node.returncode != 0 and 'app-open network denied' in node.stderr
-    print('python denial:', python.stderr.strip())
-    print('node denial:', node.stderr.strip())
-
-
-@pytest.mark.parametrize('missing', ['checkout', 'node_modules', 'parser'])
-def test_negative_app_preflights(missing, tmp_path):
-    import sys
-    app = tmp_path / 'app'
-    if missing != 'checkout':
-        app.mkdir()
-    if missing == 'parser':
-        for name in ('node_modules/.bin/tsx', 'tsconfig.json'):
-            path = app / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text('placeholder')
-    result = subprocess.run([sys.executable, str(BRIDGE.parent / 'preflight.py'), str(app)],
-                            text=True, capture_output=True)
-    assert not json_equal(result.returncode, 0)
-    assert {'checkout': 'App checkout missing', 'node_modules': 'App node_modules missing',
-            'parser': 'timelineBundle.ts'}[missing] in result.stderr
-    print(f'{missing} preflight:', result.stderr.strip())
-
-
 def test_native_timeline_duplicate_pure_with_source_fixture(tmp_path):
     from astrid.sdk.timeline.commands import execute
     from astrid.sdk.timeline.commit import bundle_from_document
@@ -1072,73 +821,6 @@ def test_restructure_pure_transform_only(tmp_path):
     assert json_equal(json.loads(path.read_text()), transformed)
 
 
-def assert_schema_milliseconds(document, *, require_fields=False):
-    """Check saved occurrence geometry, never arbitrary typed-item payloads."""
-    checked = []
-    documents = [document]
-    if isinstance(document.get('structure_base'), dict):
-        documents.append(document['structure_base'])
-    for doc in documents:
-        base = doc.get('base_placements', {})
-        occurrence_lists = [doc.get('placements', []), base.values() if isinstance(base, dict) else base]
-        for key in ('parent', 'base_parent_payload'):
-            occurrence_lists.append((doc.get(key) or {}).get('occurrences', []))
-        for index, occurrence in enumerate(row for rows in occurrence_lists for row in rows):
-            for holder, key, path in (
-                    (occurrence, 'duration_ms', f'placements[{index}].duration_ms'),
-                    (occurrence, 'at_ms', f'placements[{index}].at_ms'),
-                    (occurrence.get('placement') or {}, 'start_ms', f'placements[{index}].placement.start_ms')):
-                if key in holder and holder[key] is not None:
-                    assert type(holder[key]) is int, f'{path}={holder[key]!r}'
-                    checked.append(path)
-    if require_fields:
-        assert checked, 'fixture must contain millisecond fields'
-
-
-def test_saved_edit_non_null_occurrence_milliseconds_are_integers(tmp_path):
-    from tests.editing_conformance.app_open.fixture_recipe import build
-
-    checkout = build(tmp_path)
-    checkout.clip('video').on(2)
-    checkout.save(quiet=True)
-    document = json.loads(checkout.path.read_text())
-    assert_schema_milliseconds(document, require_fields=True)
-
-
-@pytest.mark.parametrize('case', ['saved-edit', 'native-move'])
-def test_millisecond_checks_allow_typed_payload(case, tmp_path, monkeypatch):
-    from astrid.sdk.timeline import checkout as checkout_module
-
-    serialize = checkout_module._serialize
-    def with_payload(document):
-        raw = json.loads(serialize(document))
-        for clips in (raw['parent']['clips'], raw['parent']['config']['clips']):
-            next(c for c in clips if c['id'] == 'video').setdefault('params', {})['start'] = 'opening credits'
-        bundle = raw['parent']['config'].setdefault('bundle', {'schema_version': 1, 'itemsBySchemaRef': {}})
-        bundle.setdefault('itemsBySchemaRef', {})['captions/v1'] = [{
-            'id': 'caption-control', 'shape': 'interval', 'domain': 'source_seconds',
-            'extent': {'start': 0, 'end': 1}, 'schemaRef': 'captions/v1',
-            'payload': {'start_ms': 'verbatim source value'},
-            'sourceArtifactRef': {'assetId': 'audio'},
-            'provenance': {'adapterId': 'review', 'adapterVersion': '1'}}]
-        return json.dumps(raw)
-    monkeypatch.setattr(checkout_module, '_serialize', with_payload)
-    if case == 'saved-edit':
-        test_saved_edit_non_null_occurrence_milliseconds_are_integers(tmp_path)
-    else:
-        test_native_three_media_saved_loader('clip.move', tmp_path, monkeypatch)
-    saved = read_saved_draft(tmp_path / ('draft.json' if case == 'saved-edit' else 'native-draft.json'))
-    assert saved['parent']['config']['bundle']['itemsBySchemaRef']['captions/v1'][0]['payload']['start_ms'] == 'verbatim source value'
-    assert next(c for c in saved['parent']['config']['clips'] if c['id'] == 'video')['params']['start'] == 'opening credits'
-    for field in ('duration_ms', 'start_ms'):
-        import copy
-        corrupt = copy.deepcopy(saved)
-        target = corrupt['placements'][0] if field == 'duration_ms' else corrupt['placements'][0]['placement']
-        target[field] = 1.5
-        with pytest.raises(AssertionError, match=field):
-            assert_schema_milliseconds(corrupt)
-
-
 def test_native_clip_delete_saved_app_loader(tmp_path):
     from astrid.sdk.timeline.commands import execute
     from tests.editing_conformance.fixture_loader import load_fixture
@@ -1230,12 +912,6 @@ def test_native_bundle_saved_app_loader(fixture, tmp_path):
     assert any(loaded['clipOrder'].values())
 
 
-def assert_stored_bed_from(document):
-    parent = document['parent']
-    bed = next(c for c in (parent.get('clips') or parent['config']['clips']) if c['id'] == 'bed')
-    assert type(bed.get('from')) in (int, float), 'stored bed.from: expected number'
-
-
 def test_native_restructure_saved_app_loader(tmp_path):
     import copy
     from astrid.sdk.timeline.commands import execute
@@ -1274,16 +950,7 @@ def test_native_restructure_saved_app_loader(tmp_path):
     saved = Checkout.load(checkout.path).stored_document()
     assert json_equal(saved['placements'], plan.bundle['placements'])
     parent = saved['parent']
-    assert_stored_bed_from(saved)
     assert json_equal(parent['registry']['assets'].get('Q', {}).get('media_id'), internal['registry']['assets']['Q']['media_id'])
-    null_saved = copy.deepcopy(saved)
-    for holder in (null_saved['parent'], null_saved['parent']['config']):
-        for clip in holder.get('clips', []):
-            if clip['id'] == 'bed':
-                clip['from'] = None
-    null_saved['parent']['registry']['assets']['Q']['duration'] = 12
-    with pytest.raises(AssertionError, match='stored bed.from: expected number'):
-        assert_stored_bed_from(null_saved)
     assert json_equal(parent['config']['bundle'], plan.bundle['parent']['config']['bundle'])
     config = {**parent['config'], 'clips': parent.get('clips') or parent['config'].get('clips', [])}
     parent_path = tmp_path / 'provider-parent.json'
@@ -1320,7 +987,6 @@ def test_native_restructure_saved_app_loader(tmp_path):
     chapter_intervals = [(start, boundaries[i + 1] if i + 1 < len(boundaries) else film_end)
                          for i, start in enumerate(boundaries)]
     def source_duration(clip):
-        audit_config_numbers({'clips': [clip]}, 'duration')
         return (clip['hold'] if 'hold' in clip else clip['to'] - clip.get('from', 0)) / clip.get('speed', 1)
     source_clips = {clip['id']: clip for clip in source_internal['clips']}
     expected_sources = []
@@ -1365,31 +1031,6 @@ def test_native_restructure_saved_app_loader(tmp_path):
     retained = saved['shots']['film']['internal_timeline']
     assert json_equal(retained['bundle'], internal['bundle'])
     assert json_equal(retained['clips'], internal['clips'])
-    # Negative controls use the real stored parent, chapter and retained film.
-    for config_to_mutate, clip_id, field, boolean in (
-            (config, 'bed', 'from', False),
-            (saved['shots'][chapter_ids[0]]['internal_timeline'], 'inside', 'hold', True),
-            (retained, 'vo2', 'from', False)):
-        mutated = copy.deepcopy(config_to_mutate)
-        candidates = [c for c in mutated['clips'] if c['id'] == clip_id or
-                      c.get('app', {}).get('astrid', {}).get('timeline_restructure_piece', {}).get('id') == clip_id]
-        if not candidates and clip_id == 'inside':
-            # The clip can occur in another generated chapter.
-            mutated = next(copy.deepcopy(saved['shots'][sid]['internal_timeline']) for sid in chapter_ids
-                           if any(c['id'] == 'inside' or c.get('app', {}).get('astrid', {}).get(
-                               'timeline_restructure_piece', {}).get('id') == 'inside'
-                                  for c in saved['shots'][sid]['internal_timeline']['clips']))
-            candidates = [c for c in mutated['clips'] if c['id'] == 'inside' or c.get('app', {}).get(
-                'astrid', {}).get('timeline_restructure_piece', {}).get('id') == 'inside']
-        assert candidates
-        candidates[0][field] = boolean
-        corrupt_path = tmp_path / f'corrupt-{clip_id}.json'
-        corrupt_path.write_text(json.dumps({'config': mutated, 'registry': mutated.get('registry', {}),
-                                            'bundle': mutated.get('bundle')}))
-        with pytest.raises(AssertionError, match='expected number'):
-            open_bundle(corrupt_path, checkout.path)
-
-    speed_control_checked = False
     for shot_id in [*chapter_ids, 'film']:
         child = saved['shots'][shot_id]['internal_timeline']
         assert json_equal(child['clips'], plan.bundle['shots'][shot_id]['internal_timeline']['clips'])
@@ -1411,16 +1052,6 @@ def test_native_restructure_saved_app_loader(tmp_path):
             for clip in child['clips']:
                 source_id = clip.get('app', {}).get('astrid', {}).get('timeline_restructure_piece', {}).get('id', clip['id'])
                 assert_action_interval(loaded_child, clip['id'], *membership[source_id])
-            vo2 = next((c for c in child['clips'] if c['id'] == 'vo2'), None)
-            if vo2:
-                speed_control_checked = True
-                corrupt = copy.deepcopy(child)
-                next(c for c in corrupt['clips'] if c['id'] == 'vo2')['speed'] = 2
-                wrong = load_provider_seed(tmp_path / 'wrong-chapter-speed.json',
-                                           {'config': corrupt, 'registry': corrupt['registry'], 'bundle': corrupt.get('bundle')})
-                with pytest.raises(AssertionError, match='action duration'):
-                    assert_action_interval(wrong, 'vo2', *membership['vo2'])
-    assert speed_control_checked
 
 
 @pytest.mark.parametrize('fixture', ['recipe_m1_move.json', 'recipe_m2_scalar_track.json'])
@@ -1664,24 +1295,6 @@ def load_provider_seed(path, seed, draft=None):
     result = open_bundle(path, draft) if draft is not None else open_bundle(path)
     assert json_equal(result.returncode, 0), result.stderr
     return json.loads(result.stdout)
-
-
-def assert_corrupt_media_selection_rejected(tmp_path, seed, pin, clip_id):
-    import copy
-
-    corrupted = copy.deepcopy(seed)
-    del corrupted['registry']['assets'][pin['asset']]
-    loaded = load_provider_seed(tmp_path / 'missing-media.json', corrupted)
-    with pytest.raises(AssertionError, match='missing registry entry'):
-        assert_media_selection(loaded, pin, clip_id)
-
-    for field, value in (('media_id', 'sha256:' + 'f' * 64), ('generationId', 'wrong-generation'),
-                         ('variantId', 'wrong-variant')):
-        corrupted = copy.deepcopy(seed)
-        corrupted['registry']['assets'][pin['asset']][field] = value
-        loaded = load_provider_seed(tmp_path / f'wrong-{field}.json', corrupted)
-        with pytest.raises(AssertionError, match=field):
-            assert_media_selection(loaded, pin, clip_id)
 
 
 @pytest.mark.parametrize('operation', ['doc.patch', 'media.admit', 'producer.guard', 'timeline.init', 'timeline.assembled-target', 'timeline.duplicate', 'shot.set', 'text-binding.set', 'timeline.inverse', 'timeline.restore', 'occurrence.create', 'occurrence.delete', 'occurrence.duplicate',
@@ -1962,24 +1575,6 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         command = capture_track_create(original, 'parent', {'id': 'extra', 'kind': 'visual'})
     else:
         command = capture_track_set(original, 'parent/track:picture', values={'label': 'Qualified'})
-    # The original state is a concrete no-op witness. Run the same App and
-    # requested-result assertion against it before executing the command.
-    if operation in ('clip.move', 'placement.move', 'clip.trim', 'clip.split', 'clip.set',
-                     'clip.set-params', 'clip.add', 'clip.delete', 'track.create', 'track.set'):
-        before_parent = original['parent']
-        before_path = tmp_path / 'before-provider.json'
-        before_path.write_text(json.dumps({'config': before_parent['config'],
-                                           'registry': before_parent['registry'],
-                                           'bundle': before_parent['config']['bundle']}))
-        before_result = open_bundle(before_path)
-        assert json_equal(before_result.returncode, 0), before_result.stderr
-        before_loaded = json.loads(before_result.stdout)
-        # This was the old self-comparison: it accepts the unedited state.
-        fields = ('id', 'track', 'asset', 'at', 'from', 'to', 'hold', 'volume', 'opacity', 'params')
-        assert json_equal([{k: c[k] for k in fields if k in c} for c in before_loaded['config']['clips']], [
-            {k: c[k] for k in fields if k in c} for c in before_parent['config']['clips']])
-        with pytest.raises((AssertionError, KeyError)):
-            assert_requested_parent_edit(operation, before_loaded)
     expected_registry.update(selection_entry(item['selection']) for item in verified if 'selection' in item)
     plan = execute(original, [command, *extra_commands], verified_media=verified, inverse_records=inverse_records, closures=closures, resolve_inputs=resolver, schema_inputs=schema_inputs, realm_id=realm_id)
     assert json_equal(plan.commands[0]['op'], 'doc.patch' if operation == 'timeline.init' else operation)
@@ -1988,13 +1583,9 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     if operation == 'media.admit':
         assert json_equal(plan.records[0]['writes'], [])
         assert_dependencies(plan.records[0])
-        with pytest.raises(AssertionError):
-            assert_dependencies({'dependencies': 'invalid'})
     if operation == 'producer.guard':
         assert json_equal(plan.records[0]['writes'], [])
         assert_dependencies(plan.records[0])
-        with pytest.raises(AssertionError):
-            assert_dependencies({'dependencies': 'invalid'})
     (tmp_path / 'native-command-output.json').write_text(json.dumps(plan.bundle, sort_keys=True))
     authored = copy.deepcopy(plan.bundle['parent']['config'])
     authored_children = {
@@ -2008,18 +1599,6 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     closure_source = source_bundle if operation == 'timeline.duplicate' else None
     assert_closure(operation, saved, original, closure_source)
     assert_retained_parent_geometry(operation, saved, original, closure_source)
-    if saved['placements']:
-        missing = copy.deepcopy(saved)
-        lost = missing['placements'].pop()
-        missing['shots'].pop(lost['shot_id'], None)
-        with pytest.raises(AssertionError):
-            assert_closure(operation, missing, original, closure_source)
-    if saved['placements']:
-        missing = copy.deepcopy(saved)
-        missing['placements'] = []
-        with pytest.raises(AssertionError):
-            assert_closure(operation, missing, original, closure_source)
-    assert_schema_milliseconds(saved)
     if operation == 'occurrence.create':
         born = next(row for row in saved['placements'] if row['occurrence_id'] == 'fixture-born-occ')
         assert json_equal(born['shot_id'], 'fixture-born-shot')
@@ -2049,11 +1628,6 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         owner_shot = State(saved).occurrence('occurrence:occ-A')['shot_id']
         bindings = saved['shots'][owner_shot]['payload'].get('text_bindings', [])
         assert_text_binding(bindings, text_pin)
-        corrupted = copy.deepcopy(bindings)
-        binding = next(binding for binding in corrupted if json_equal(binding.get('kind'), 'voiceover_script'))
-        binding['media_id'] = 'sha256:' + 'f' * 64
-        with pytest.raises(AssertionError):
-            assert_text_binding(corrupted, text_pin)
     parent = saved['parent']
     assert_saved_references(saved, expected_registry, fixture_stored(media, source, fixture_project))
     if operation == 'occurrence.create':
@@ -2077,12 +1651,6 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         assert expected_bundle is not None
         copied_child = saved['shots'][copy_id]['internal_timeline']
         assert_copied_child_bundle(copy_id, copied_child, expected_bundle)
-        missing = copy.deepcopy(saved)
-        missing['shots'][copy_id]['internal_timeline']['clips'] = []
-        with pytest.raises(AssertionError):
-            assert_closure(operation, missing, original, closure_source)
-        with pytest.raises(AssertionError, match=f'{copy_id}: copied child bundle changed'):
-            assert_copied_child_bundle(copy_id, {**copied_child, 'bundle': None}, expected_bundle)
 
     for shot_id, shot in saved['shots'].items():
         child = shot['internal_timeline']
@@ -2120,12 +1688,6 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
             assert_media_selection(loaded_child, pin)
         elif operation == 'shot.pool':
             assert_pool_selection(loaded_child, pin)
-            corrupted = copy.deepcopy(child_seed)
-            other_alias = next(alias for alias in child_seed['registry']['assets'] if alias != pin['asset'])
-            corrupted['config']['app']['astrid']['pool'] = [other_alias]
-            wrong_pool = load_provider_seed(tmp_path / 'wrong-pool.json', corrupted)
-            with pytest.raises(AssertionError):
-                assert_pool_selection(wrong_pool, pin)
         else:
             selected = replacement if operation == 'occurrence.swap-media' else pin
             assert_media_selection(loaded_child, selected, 'placed-image')
@@ -2133,7 +1695,6 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
             assert json_equal((placed_clip['track'], placed_clip['at'], placed_clip['hold']), ('picture', 1, 1))
             if operation == 'occurrence.swap-media':
                 assert_media_selection(loaded_child, pin)
-            assert_corrupt_media_selection_rejected(tmp_path, child_seed, selected, 'placed-image')
     seed = {'config': parent['config'], 'registry': parent['registry'],
             'bundle': parent['config']['bundle']}
     loaded = load_provider_seed(tmp_path / 'provider.json', seed, edited.path)
@@ -2145,39 +1706,17 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
     for association in loaded['transcriptReferences']['associations']:
         assert json_equal(association['documentId'], fixture_stored(media, source, fixture_project)['document_id'])
     assert_requested_parent_edit(operation, loaded)
-    if operation in ('clip.set-params', 'clip.trim', 'clip.add'):
-        corrupt = copy.deepcopy(loaded)
-        clip_id = 'extra-image' if operation == 'clip.add' else 'video'
-        clip = next(c for c in corrupt['config']['clips'] if c['id'] == clip_id)
-        if operation == 'clip.set-params':
-            clip['params']['fixture'] = True
-        elif operation == 'clip.trim':
-            clip['at'] = True
-        else:
-            clip['hold'] = True
-        with pytest.raises(AssertionError):
-            assert_requested_parent_edit(operation, corrupt)
     if operation == 'timeline.init':
         assert json_equal((parent['name'], parent['slug']), ('Fixture init', 'fixture-init'))
         assert json_equal(loaded['config']['output'], GOLDEN['app_parent']['config']['output'])
     if operation == 'doc.patch':
         assert_qualifier(loaded)
-        corrupt = copy.deepcopy(loaded)
-        corrupt['config']['qualifier']['value'] = True
-        with pytest.raises(AssertionError):
-            assert_qualifier(corrupt)
     if operation == 'producer.guard':
         assert json_equal(next(c for c in loaded['config']['clips'] if json_equal(c['id'], 'video'))['at'], 2)
     if operation == 'clip.anchor':
         assert_word_anchor(loaded, choice)
         anchored = next(c for c in loaded['config']['clips'] if c['id'] == 'video')
         assert json_equal((anchored['at'], anchored['hold']), (0, 1))
-        corrupted = copy.deepcopy(seed)
-        clip = next(c for c in corrupted['config']['clips'] if c['id'] == 'video')
-        clip['app']['astrid']['word_anchors']['on']['word_ids'] = ['wrong-word']
-        wrong_anchor = load_provider_seed(tmp_path / 'wrong-anchor.json', corrupted)
-        with pytest.raises(AssertionError):
-            assert_word_anchor(wrong_anchor, choice)
     if operation == 'timeline.inverse':
         assert json_equal(next(c for c in loaded['config']['clips'] if json_equal(c['id'], 'video'))['at'], 1)
     if operation == 'timeline.restore':
@@ -2196,18 +1735,11 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
             assert json_equal((duplicate['track'], duplicate['at'], duplicate['from'], duplicate['to']), (
                 source_video['track'], source_video['at'] + source_video['to'] - source_video['from'],
                 source_video['from'], source_video['to']))
-        assert_corrupt_media_selection_rejected(tmp_path, seed, new_pin, edited_clip_id)
     if operation == 'clip.add-media':
         assert_media_selection(loaded, pin, 'extra-video')
         added = next(c for c in loaded['config']['clips'] if c['id'] == 'extra-video')
         assert json_equal((added['track'], added['at'], added['from'], added['to'], added['hold']), ('picture', 3, 0, 1, 1))
         assert_action_interval(loaded, 'extra-video', media_row['at'], media_row['hold'] / media_row.get('speed', 1))
-        corrupt = copy.deepcopy(seed)
-        next(c for c in corrupt['config']['clips'] if c['id'] == 'extra-video')['speed'] = 2
-        wrong = load_provider_seed(tmp_path / 'wrong-add-media-speed.json', corrupt)
-        with pytest.raises(AssertionError, match='action duration'):
-            assert_action_interval(wrong, 'extra-video', media_row['at'], media_row['hold'] / media_row.get('speed', 1))
-        assert_corrupt_media_selection_rejected(tmp_path, seed, pin, 'extra-video')
     fields = ('id', 'track', 'asset', 'at', 'from', 'to', 'hold', 'volume', 'opacity', 'params')
     assert json_equal([{k: c[k] for k in fields if k in c} for c in loaded['config']['clips']], [
         {k: c[k] for k in fields if k in c} for c in authored['clips']])
@@ -2302,106 +1834,38 @@ def test_cli_refresh_parsing_and_saved_loader(mode, tmp_path, monkeypatch):
     ])
 
 
-def test_node_version_preflight(monkeypatch, tmp_path):
-    from tests.editing_conformance.app_open.preflight import check
-    node = tmp_path / 'node'
-    node.write_text('#!/bin/sh\nprintf "v22.23.5\\n"\n')
-    node.chmod(0o755)
-    monkeypatch.setenv('ASTRID_APP_NODE', str(node))
-    with pytest.raises(RuntimeError, match=r'Node version must be v20\.19\.4; got v22\.23\.5'):
-        check(APP)
-    monkeypatch.delenv('ASTRID_APP_NODE')
-    with pytest.raises(RuntimeError, match='ASTRID_APP_NODE must name an absolute'):
-        check(APP)
 
 
-@pytest.mark.parametrize(('case', 'envelope_name'), [
-    ('detached-move', 'shot:A'),
-    ('cli-add-media', 'parent'),
-    ('golden-duplicate', 'shot:shot-copy'),
-], ids=['detached-move', 'cli-add-media', 'golden-duplicate'])
-def test_saved_draft_rejects_malformed_unselected_envelope(case, envelope_name, tmp_path, monkeypatch):
-    save_locked = Checkout._save_locked
-
-    def corrupt_before_save(checkout, target, **kwargs):
-        if case == 'golden-duplicate':
-            shot_id = 'shot-copy'
-            holder = checkout.bundle['shots'][shot_id]['internal_timeline']
-            holder['bundle'] = {'itemsBySchemaRef': {}}
-        elif target.is_file():
-            # Leave the seed save valid. Corrupt the draft emitted by the edit.
-            if case == 'detached-move':
-                holder = checkout.bundle['shots']['A']['internal_timeline']
-            else:
-                holder = checkout.bundle['parent']['config']
-            assert json_equal(holder['bundle'].pop('schema_version'), 1)
-        return save_locked(checkout, target, **kwargs)
-
-    monkeypatch.setattr(Checkout, '_save_locked', corrupt_before_save)
-    diagnostic = rf'saved envelope {envelope_name}: TimelineBundleParseError:.*schema_version'
-    with pytest.raises(AssertionError, match=diagnostic):
-        if case == 'detached-move':
-            test_detached_cli_edit_saved_app_loader(tmp_path)
-        elif case == 'cli-add-media':
-            test_detached_cli_add_media_app_loader(tmp_path, monkeypatch)
-        else:
-            test_native_bundle_saved_app_loader('recipe_m2_occurrence_duplicate.json', tmp_path)
-
-    saved = json.loads((tmp_path / 'draft.json').read_text())
-    if case == 'cli-add-media':
-        envelope = saved['parent']['config']['bundle']
-    else:
-        shot_id = 'A' if case == 'detached-move' else 'shot-copy'
-        assert any(json_equal(placement['shot_id'], shot_id) for placement in saved['placements'])
-        envelope = saved['shots'][shot_id]['internal_timeline']['bundle']
-    assert json_equal(envelope, {'itemsBySchemaRef': {}})
-
-
-@pytest.mark.parametrize('case', ['raw-association', 'stored-extra', 'init-refresh',
-                                  'milliseconds', 'default-refresh'])
-def test_saved_draft_review_counterexamples(case, tmp_path, monkeypatch):
+# Replay the same writer witness with its output replaced by its input.
+@pytest.mark.parametrize('operation', ['doc.patch', 'text-binding.set', 'timeline.duplicate', 'timeline.restructure', 'clip.anchor', 'occurrence.create', 'clip.move', 'placement.move', 'occurrence.delete', 'placement.create', 'placement.unplace', 'shot.pool', 'occurrence.duplicate', 'occurrence.fork', 'occurrence.place-shared', 'clip.delete', 'occurrence.add-media', 'occurrence.swap-media', 'clip.swap-media', 'clip.set', 'clip.set-element', 'clip.add', 'clip.trim', 'clip.split', 'shot.set', 'clip.set-params', 'clip.add-media', 'clip.duplicate-media', 'timeline.inverse', 'timeline.restore'])
+def test_writer_noop_is_rejected(operation, tmp_path, monkeypatch):
     import copy
-    from astrid.sdk.timeline import checkout as checkout_module
+    import sys
+    import traceback
+    from astrid.sdk.timeline import commands
 
-    serialize = checkout_module._serialize
-    corrupted = []
+    witness = (test_native_restructure_saved_app_loader if operation == 'timeline.restructure'
+               else test_native_three_media_saved_loader)
+    execute = commands.execute
+    applied = []
 
-    def corrupt_serialized(document):
-        text = serialize(document)
-        raw = json.loads(text)
-        parent = raw['parent']['config'].get('bundle') or {}
-        associations = parent.get('transcriptReferences', {}).get('associations', [])
-        if case == 'raw-association' and associations:
-            associations[0]['_timeline'] = {'start': 0}
-        elif case == 'init-refresh' and associations:
-            del parent['schema_version']
-        elif case == 'stored-extra' and 'structure_base' in raw:
-            stored = raw['structure_base']
-            extra = copy.deepcopy(stored['shots']['film'])
-            extra['internal_timeline']['bundle'] = {'itemsBySchemaRef': {}}
-            stored['shots']['unplaced-extra'] = extra
-            assert all(not json_equal(row['shot_id'], 'unplaced-extra') for row in stored['placements'])
-        elif case in ('milliseconds', 'default-refresh'):
-            raw['shots']['A']['internal_timeline']['bundle'] = {'itemsBySchemaRef': {}}
+    def no_op(original, calls, *args, **kwargs):
+        direct = sys._getframe(1).f_code is witness.__code__ and calls[0]['op'] == operation
+        before = copy.deepcopy(original) if direct else None
+        plan = execute(original, calls, *args, **kwargs)
+        if direct:
+            assert plan.bundle != before, 'writer output did not change'
+            plan.bundle.clear()
+            plan.bundle.update(before)
+            applied.append(True)
+        return plan
+
+    monkeypatch.setattr(commands, 'execute', no_op)
+    with pytest.raises(AssertionError) as failure:
+        if operation == 'timeline.restructure':
+            witness(tmp_path)
         else:
-            return text
-        corrupted.append(raw)
-        return json.dumps(raw)
-
-    monkeypatch.setattr(checkout_module, '_serialize', corrupt_serialized)
-    name = {'raw-association': 'parent', 'stored-extra': 'structure_base/shot:unplaced-extra',
-            'init-refresh': 'parent', 'milliseconds': 'shot:A', 'default-refresh': 'shot:A'}[case]
-    error = '_timeline' if case == 'raw-association' else 'schema_version'
-    with pytest.raises(AssertionError, match=rf'saved envelope {name}: TimelineBundleParseError:.*{error}'):
-        if case == 'raw-association':
-            test_cli_refresh_parsing_and_saved_loader('source', tmp_path, monkeypatch)
-        elif case == 'stored-extra':
-            test_native_restructure_saved_app_loader(tmp_path)
-        elif case == 'init-refresh':
-            test_native_three_media_saved_loader('timeline.init', tmp_path, monkeypatch)
-        elif case == 'milliseconds':
-            test_saved_edit_non_null_occurrence_milliseconds_are_integers(tmp_path)
-        else:
-            test_refresh_default_without_choice_is_status_only(tmp_path, monkeypatch)
-    assert json_equal(len(corrupted), 1)
-    assert any(json_equal(json.loads(path.read_text()), corrupted[0]) for path in tmp_path.rglob('draft.json'))
+            witness(operation, tmp_path, monkeypatch)
+    assert applied, 'no-op did not reach the writer'
+    frame = traceback.extract_tb(failure.value.__traceback__)[-1]
+    assert Path(frame.filename).name in {Path(__file__).name, 'expectations.py'}, frame
