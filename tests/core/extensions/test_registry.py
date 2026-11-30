@@ -212,6 +212,20 @@ def test_staged_candidate_uses_only_own_sdk_and_admitted_core_exceptions(tmp_pat
     assert "generation" in problems[0].fix and "dependencies.packs" in problems[0].fix
 
 
+def test_staged_admission_requires_dependency_on_bundled_noncore_owner(tmp_path):
+    provider = _pack(tmp_path / "candidate", "provider")
+    owner = _pack(tmp_path / "bundled", "h3_av")
+    _write(owner / "extensions/points/provider.yaml", POINT_DATA)
+    target = _write(provider / "extensions/h3_av.provider/item.yaml", _contribution())
+    packs = {"provider": (provider, {"dependencies": {"packs": []}})}
+    problems = reg.parse_staged_candidate(packs, core_points={"h3_av": owner})
+    assert len(problems) == 1
+    assert problems[0].path == target
+    assert "h3_av" in problems[0].fix and "dependencies.packs" in problems[0].fix
+    packs["provider"][1]["dependencies"]["packs"].append("h3_av")
+    assert reg.parse_staged_candidate(packs, core_points={"h3_av": owner}) == ()
+
+
 def test_valid_point_and_contribution(roots, tmp_path):
     alpha = _pack(roots["installed"].path, "alpha")
     _write(alpha / "extensions" / "points" / "widget.yaml", POINT_DATA)

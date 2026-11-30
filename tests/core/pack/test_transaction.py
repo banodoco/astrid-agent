@@ -358,6 +358,272 @@ def test_admitted_retained_extension_bytes_cannot_change_before_publication(
     assert tree_snapshot(packs_root) == before
 
 
+@pytest.mark.parametrize("operation", ["update", "remove", "defaults", "rollback"])
+@pytest.mark.parametrize("defect", ["missing_edge", "yaml"])
+def test_personal_sidecars_do_not_gate_group_transactions(repo, packs_root, operation, defect):
+    from astrid.core.pack.personal import ensure_personal_pack
+    from astrid.core.pack.transaction import rollback_group
+
+    _provider_point(repo.work / "packs/shared")
+    repo.publish()
+    install(repo, packs_root, refresh=accepted_refresh)
+    repo.next_revision()
+    install(repo, packs_root, intent="update", refresh=accepted_refresh)
+    personal = ensure_personal_pack(packs_root)
+    sidecar = _provider_contribution(personal)
+    if defect == "yaml":
+        sidecar.write_text("api: [\n", encoding="utf-8")
+    before = tree_snapshot(personal)
+    previous_revision = read_group(packs_root).revision
+    if operation == "rollback":
+        result = rollback_group(packs_root=packs_root, pack_ids=("shared",))
+        assert (packs_root / "shared/payload.txt").read_text() == "shared-v1\n"
+    elif operation == "remove":
+        result = install(repo, packs_root, packs={}, remove=("alpha",))
+        assert not (packs_root / "alpha").exists()
+    elif operation == "defaults":
+        repo.write_pack("addon", "new-default\n")
+        repo.publish()
+        result = install(repo, packs_root, packs={"addon": "packs/addon"},
+                         origin="default", reconcile_defaults=True,
+                         expected_digests={"addon": pack_digest(repo.work / "packs/addon")})
+        assert read_pin(packs_root / "addon/PIN")["origin"] == "default"
+    else:
+        repo.write_pack("shared", "shared-v3\n")
+        repo.publish()
+        result = install(repo, packs_root, packs={"shared": "packs/shared"}, intent="update")
+        assert (packs_root / "shared/payload.txt").read_text() == "shared-v3\n"
+    assert result.revision == previous_revision + 1
+    assert tree_snapshot(personal) == before
+
+
+@pytest.mark.parametrize("phase", ["built", "before_swap"])
+@pytest.mark.parametrize("has_point", [False, True])
+def test_install_seals_retained_pack_without_extension_directory(
+        repo, packs_root, monkeypatch, phase, has_point):
+    from astrid.core.pack import transaction
+
+    if has_point:
+        _provider_point(repo.work / "packs/shared")
+        repo.publish()
+    install(repo, packs_root, refresh=accepted_refresh)
+    assert not (packs_root / "alpha/extensions").exists()
+    before = tree_snapshot(packs_root)
+    repo.next_revision()
+    staged = []
+    builder = transaction.build_pack_assets
+
+    def observe_build(request):
+        staged.append(Path(request["stage_root"]).parent)
+        return builder(request)
+
+    def boundary(current):
+        if current == phase:
+            _provider_contribution(staged[0] / "alpha", api=999)
+
+    monkeypatch.setattr(transaction, "build_pack_assets", observe_build)
+    with pytest.raises(PackInstallError) as caught:
+        install(repo, packs_root, packs={"shared": "packs/shared"}, intent="update", boundary=boundary)
+    assert caught.value.code == "pin_mismatch"
+    assert "alpha" in str(caught.value)
+    assert tree_snapshot(packs_root) == before
+    assert not staged[0].exists()
+
+
+def test_staged_admission_requires_dependency_on_bundled_noncore_owner(repo, packs_root, tmp_path):
+    core = tmp_path / "core"
+    owner = core / "h3_av"
+    owner.mkdir(parents=True)
+    (owner / "pack.yaml").write_text(manifest("h3_av"), encoding="utf-8")
+    _provider_point(owner)
+    _provider_contribution(repo.work / "packs/alpha", "h3_av")
+    repo.publish()
+    owner_before = tree_snapshot(core)
+    with pytest.raises(PackInstallError) as caught:
+        install(repo, packs_root, core_root=core)
+    assert caught.value.code == "invalid_extension"
+    assert "h3_av" in str(caught.value) and "dependencies.packs" in str(caught.value)
+    assert tree_snapshot(packs_root) == {}
+    repo.write_pack("alpha", "with-owner\n", dependencies=("shared", "h3_av"))
+    repo.publish()
+    result = install(repo, packs_root, core_root=core)
+    assert set(result.paths) == set(GROUP)
+    assert read_pin(packs_root / "alpha/PIN")["digest"] == pack_digest(packs_root / "alpha")
+    assert tree_snapshot(core) == owner_before
+
+
+@pytest.mark.parametrize("operation", ["update", "remove", "defaults", "rollback"])
+@pytest.mark.parametrize("defect", ["missing_edge", "yaml", "unknown_point", "broken_point"])
+def test_unchanged_retained_extension_problems_do_not_gate_unrelated_transactions(
+        repo, packs_root, operation, defect):
+    from astrid.core.pack.transaction import rollback_group
+
+    _provider_point(repo.work / "packs/shared")
+    repo.write_pack("middle", "middle\n", dependencies=("shared",))
+    repo.write_pack("alpha", "legacy-provider\n", dependencies=("middle",))
+    repo.write_pack("unrelated", "unrelated-v1\n")
+    group = {**GROUP, "middle": "packs/middle", "unrelated": "packs/unrelated"}
+    repo.publish()
+    install(repo, packs_root, packs=group, refresh=accepted_refresh)
+    repo.write_pack("unrelated", "unrelated-v2\n")
+    repo.publish()
+    install(repo, packs_root, packs={"unrelated": "packs/unrelated"}, refresh=accepted_refresh)
+    # Model a legacy/local edit with real source bytes and matching provenance.
+    # No admission code or existing fixture is disabled to seed this state.
+    source = repo.work / "packs/alpha"
+    sidecar = _provider_contribution(source, "absent" if defect == "unknown_point" else "shared")
+    if defect == "yaml":
+        sidecar.write_text("api: [\n", encoding="utf-8")
+    elif defect == "broken_point":
+        sidecar.unlink()
+        sidecar = _extension_file(source, "points/broken.yaml", "version: [\n")
+    repo.publish()
+    _extension_file(packs_root / "alpha", sidecar.relative_to(source / "extensions").as_posix(),
+                    sidecar.read_text())
+    pin = read_pin(packs_root / "alpha/PIN")
+    pin.update(commit=repo.commit, digest=pack_digest(packs_root / "alpha"))
+    write_pin(packs_root / "alpha/PIN", pin)
+    assert pin["digest"] == pack_digest(source)
+    before = tree_snapshot(packs_root / "alpha")
+    previous_revision = read_group(packs_root).revision
+    if operation == "rollback":
+        result = rollback_group(packs_root=packs_root, pack_ids=("unrelated",))
+        assert (packs_root / "unrelated/payload.txt").read_text() == "unrelated-v1\n"
+    elif operation == "remove":
+        result = install(repo, packs_root, packs={}, remove=("unrelated",))
+        assert not (packs_root / "unrelated").exists()
+    elif operation == "defaults":
+        repo.write_pack("addon", "new-default\n")
+        # An unrelated known point must not alter an existing unknown-point result.
+        _provider_point(repo.work / "packs/addon")
+        repo.publish()
+        result = install(repo, packs_root, packs={"addon": "packs/addon"}, origin="default",
+                         reconcile_defaults=True,
+                         expected_digests={"addon": pack_digest(repo.work / "packs/addon")})
+        assert read_pin(packs_root / "addon/PIN")["origin"] == "default"
+    else:
+        repo.write_pack("unrelated", "unrelated-v3\n")
+        repo.publish()
+        result = install(repo, packs_root, packs={"unrelated": "packs/unrelated"}, intent="update")
+        assert (packs_root / "unrelated/payload.txt").read_text() == "unrelated-v3\n"
+    assert result.revision == previous_revision + 1
+    assert tree_snapshot(packs_root / "alpha") == before
+
+
+@pytest.mark.parametrize(("operation", "defect"), [
+    ("update", "removed"), ("update", "incompatible"),
+    ("defaults", "removed"), ("defaults", "incompatible"),
+    ("rollback", "incompatible"), ("changed_provider", "unchanged_error"),
+])
+def test_staged_admission_refuses_new_or_worsened_retained_extension_problems(
+        repo, packs_root, operation, defect):
+    from astrid.core.pack.transaction import rollback_group
+
+    owner = repo.work / "packs/shared"
+    _provider_point(owner)
+    _provider_contribution(repo.work / "packs/alpha")
+    repo.publish()
+    install(repo, packs_root, packs={"shared": "packs/shared"}, origin="default",
+            expected_digests={"shared": pack_digest(owner)}, refresh=accepted_refresh)
+    install(repo, packs_root, packs={"alpha": "packs/alpha"}, refresh=accepted_refresh)
+    _provider_point(owner, version=2, minimum=1)
+    repo.publish()
+    install(repo, packs_root, packs={"shared": "packs/shared"}, origin="default",
+            expected_digests={"shared": pack_digest(owner)}, refresh=accepted_refresh)
+    # Retain a pre-existing problem beside a currently valid contribution.
+    legacy = "api: [\n"
+    _provider_contribution(repo.work / "packs/alpha", api=2)
+    _extension_file(repo.work / "packs/alpha", "shared.provider/legacy.yaml", legacy)
+    repo.publish()
+    _provider_contribution(packs_root / "alpha", api=2)
+    _extension_file(packs_root / "alpha", "shared.provider/legacy.yaml", legacy)
+    pin = read_pin(packs_root / "alpha/PIN")
+    pin.update(commit=repo.commit, digest=pack_digest(packs_root / "alpha"))
+    write_pin(packs_root / "alpha/PIN", pin)
+    before = tree_snapshot(packs_root)
+    called = []
+    options = {"consent": lambda _preview: called.append("consent") or True}
+    with pytest.raises(PackInstallError) as caught:
+        if operation == "rollback":
+            rollback_group(packs_root=packs_root, pack_ids=("shared",), **options)
+        elif operation == "changed_provider":
+            # Updating the problematic pack itself cannot grandfather its old error.
+            repo.write_pack("alpha", "changed-provider\n", dependencies=("shared",))
+            repo.publish()
+            install(repo, packs_root, packs={"alpha": "packs/alpha"}, intent="update", **options)
+        else:
+            if defect == "removed":
+                (owner / "extensions/points/provider.yaml").unlink()
+            else:
+                _provider_point(owner, version=3, minimum=3)
+            repo.publish()
+            install(repo, packs_root, packs={"shared": "packs/shared"}, origin="default",
+                    expected_digests={"shared": pack_digest(owner)},
+                    reconcile_defaults=operation == "defaults", **options)
+    assert caught.value.code == "invalid_extension"
+    assert "alpha" in str(caught.value)
+    assert called == []
+    assert tree_snapshot(packs_root) == before
+
+
+def test_staged_admission_refuses_changed_baseline_evidence(repo, packs_root, tmp_path, monkeypatch):
+    from astrid.core.extensions import registry
+
+    core = tmp_path / "core"
+    owner = core / "generation"
+    owner.mkdir(parents=True)
+    (owner / "pack.yaml").write_text(manifest("generation"), encoding="utf-8")
+    _provider_point(owner)
+    _provider_contribution(repo.work / "packs/alpha", "generation")
+    repo.publish()
+    install(repo, packs_root, core_root=core, refresh=accepted_refresh)
+    legacy = "api: [\n"
+    _extension_file(repo.work / "packs/alpha", "generation.provider/legacy.yaml", legacy)
+    repo.publish()
+    _extension_file(packs_root / "alpha", "generation.provider/legacy.yaml", legacy)
+    pin = read_pin(packs_root / "alpha/PIN")
+    pin.update(commit=repo.commit, digest=pack_digest(packs_root / "alpha"))
+    write_pin(packs_root / "alpha/PIN", pin)
+    before = tree_snapshot(packs_root)
+    parse = registry.parse_staged_candidate
+    calls = []
+
+    def change_point_after_parse(*args, **kwargs):
+        problems = parse(*args, **kwargs)
+        calls.append("parse")
+        if len(calls) == 1:
+            _provider_point(owner, version=2, minimum=2)
+        return problems
+
+    monkeypatch.setattr(registry, "parse_staged_candidate", change_point_after_parse)
+    with pytest.raises(PackInstallError) as caught:
+        install(repo, packs_root, packs={"shared": "packs/shared"}, core_root=core)
+    assert caught.value.code == "pin_mismatch"
+    assert "generation" in str(caught.value)
+    assert tree_snapshot(packs_root) == before
+
+
+@pytest.mark.parametrize("defect", ["yaml", "missing_edge", "broken_point"])
+def test_staged_admission_reports_pack_relative_paths(repo, packs_root, defect):
+    _provider_point(repo.work / "packs/shared")
+    repo.write_pack("alpha", "provider\n")
+    source = repo.work / "packs/alpha"
+    path = _provider_contribution(source)
+    if defect == "yaml":
+        path.write_text("api: [\n", encoding="utf-8")
+    elif defect == "broken_point":
+        path = _extension_file(source, "points/broken.yaml", "version: [\n")
+    repo.publish()
+    with pytest.raises(PackInstallError) as caught:
+        install(repo, packs_root)
+    message = str(caught.value)
+    assert caught.value.code == "invalid_extension"
+    assert "alpha/" + path.relative_to(source).as_posix() in message
+    assert ".astrid-retired" not in message
+    assert str(packs_root.parent) not in message
+    assert tree_snapshot(packs_root) == {}
+
+
 def assert_group_pins(root: Path, expected_commit: str, expected_payloads: dict[str, bytes]) -> None:
     snapshot = read_group(root)
     assert set(snapshot.paths) == set(expected_payloads)
