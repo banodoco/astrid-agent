@@ -92,14 +92,14 @@ def saved_envelopes(draft):
     return envelopes
 
 
-def assert_numeric_slots(value, fields, path='$', *, skip_bundles=False):
+def assert_numeric_slots(value, fields, path='$', *, skip_bundles=False, required=()):
     """Reject JSON booleans and other non-numbers in known numeric slots."""
     if isinstance(value, dict):
         for key, item in value.items():
             here = f'{path}.{key}'
             if skip_bundles and key == 'bundle':
                 continue
-            if key in fields and item is not None:
+            if key in fields and (item is not None or key in required):
                 assert type(item) in (int, float), f'{here}: expected number, got {item!r}'
             else:
                 assert_numeric_slots(item, fields, here, skip_bundles=skip_bundles)
@@ -114,7 +114,7 @@ def audit_config_numbers(config, path):
         assert_numeric_slots({k: v for k, v in clip.items() if k in
                               ('at', 'from', 'to', 'hold', 'start', 'end', 'duration', 'speed', 'volume', 'opacity', 'clip_order')},
                              {'at', 'from', 'to', 'hold', 'start', 'end', 'duration', 'speed', 'volume', 'opacity', 'clip_order'},
-                             f'{path}.clips[{index}]')
+                             f'{path}.clips[{index}]', required={'at'})
         astrid = (clip.get('app') or {}).get('astrid') or {}
         for key in ('for', 'sequence_index'):
             if key in astrid and astrid[key] is not None and not isinstance(astrid[key], str):
@@ -129,8 +129,8 @@ def audit_config_numbers(config, path):
         fps = output.get('fps')
         if isinstance(fps, dict):
             assert_numeric_slots(fps, {'numerator', 'denominator'}, f'{path}.output.fps')
-        elif fps is not None:
-            assert_numeric_slots({'fps': fps}, {'fps'}, f'{path}.output')
+        elif 'fps' in output:
+            assert_numeric_slots({'fps': fps}, {'fps'}, f'{path}.output', required={'fps'})
 
 
 def audit_saved_numbers(draft, envelopes):
@@ -219,7 +219,7 @@ def test_typed_item_payload_accepts_arbitrary_data(tmp_path):
     checkout = build(tmp_path)
     item = {'id': 'caption-1', 'shape': 'interval', 'domain': 'source_seconds',
             'extent': {'start': 0, 'end': 1}, 'schemaRef': 'captions/v1',
-            'payload': {'start': 'opening words', 'end': 'closing words', 'clips': [{'from': 'left'}]},
+            'payload': {'start': 'opening words', 'end': 'closing words', 'start_ms': 'verbatim source value', 'clips': [{'from': 'left'}]},
             'sourceArtifactRef': {'assetId': 'audio'},
             'provenance': {'adapterId': 'review', 'adapterVersion': '1'}}
     checkout.bundle['parent']['config']['bundle']['itemsBySchemaRef'] = {'captions/v1': [item]}
@@ -565,6 +565,14 @@ def test_detached_cli_undo_redo_app_loader(tmp_path, monkeypatch):
         assert json_equal(result.returncode, 0), result.stderr
         loaded = json.loads(result.stdout)
         assert json_equal(next(action for row in loaded['rows'] for action in row['actions'] if json_equal(action['id'], 'video'))['start'], start)
+        # Replay the null in both serialized parent clip lists after each restore.
+        corrupt = read_saved_draft(checkout.path)
+        for clips in (corrupt['parent']['clips'], corrupt['parent']['config']['clips']):
+            next(c for c in clips if c['id'] == 'video')['at'] = None
+        corrupt_path = tmp_path / f'{verb}-null.json'
+        corrupt_path.write_text(json.dumps(corrupt))
+        with pytest.raises(AssertionError, match='expected number'):
+            open_bundle(draft=corrupt_path)
         # Check each real restored state through the same open path.
         seed = json.loads(path.read_text())
         next(c for c in seed['config']['clips'] if c['id'] == 'video')['at'] = True
@@ -1056,6 +1064,25 @@ def test_restructure_pure_transform_only(tmp_path):
     assert json_equal(json.loads(path.read_text()), transformed)
 
 
+def assert_schema_milliseconds(document, *, require_fields=False):
+    """Check saved occurrence geometry, never arbitrary typed-item payloads."""
+    checked = []
+    documents = [document]
+    if isinstance(document.get('structure_base'), dict):
+        documents.append(document['structure_base'])
+    for doc in documents:
+        for index, occurrence in enumerate(doc.get('placements', [])):
+            for holder, key, path in (
+                    (occurrence, 'duration_ms', f'placements[{index}].duration_ms'),
+                    (occurrence, 'at_ms', f'placements[{index}].at_ms'),
+                    (occurrence.get('placement') or {}, 'start_ms', f'placements[{index}].placement.start_ms')):
+                if key in holder and holder[key] is not None:
+                    assert type(holder[key]) is int, f'{path}={holder[key]!r}'
+                    checked.append(path)
+    if require_fields:
+        assert checked, 'fixture must contain millisecond fields'
+
+
 def test_saved_edit_all_millisecond_fields_are_integers(tmp_path):
     from tests.editing_conformance.app_open.fixture_recipe import build
 
@@ -1063,20 +1090,38 @@ def test_saved_edit_all_millisecond_fields_are_integers(tmp_path):
     checkout.clip('video').on(2)
     checkout.save(quiet=True)
     document = json.loads(checkout.path.read_text())
-    checked = []
-    def walk(value, path='$'):
-        if isinstance(value, dict):
-            for key, item in value.items():
-                next_path = f'{path}.{key}'
-                if key.endswith('_ms') and item is not None:
-                    assert type(item) is int, f'{next_path}={item!r} ({type(item).__name__})'
-                    checked.append(next_path)
-                walk(item, next_path)
-        elif isinstance(value, list):
-            for index, item in enumerate(value):
-                walk(item, f'{path}[{index}]')
-    walk(document)
-    assert checked, 'fixture must contain millisecond fields'
+    assert_schema_milliseconds(document, require_fields=True)
+
+
+@pytest.mark.parametrize('case', ['saved-edit', 'native-move'])
+def test_millisecond_checks_allow_typed_payload(case, tmp_path, monkeypatch):
+    from astrid.sdk.timeline import checkout as checkout_module
+
+    serialize = checkout_module._serialize
+    def with_payload(document):
+        raw = json.loads(serialize(document))
+        bundle = raw['parent']['config'].setdefault('bundle', {'schema_version': 1, 'itemsBySchemaRef': {}})
+        bundle.setdefault('itemsBySchemaRef', {})['captions/v1'] = [{
+            'id': 'caption-control', 'shape': 'interval', 'domain': 'source_seconds',
+            'extent': {'start': 0, 'end': 1}, 'schemaRef': 'captions/v1',
+            'payload': {'start_ms': 'verbatim source value'},
+            'sourceArtifactRef': {'assetId': 'audio'},
+            'provenance': {'adapterId': 'review', 'adapterVersion': '1'}}]
+        return json.dumps(raw)
+    monkeypatch.setattr(checkout_module, '_serialize', with_payload)
+    if case == 'saved-edit':
+        test_saved_edit_all_millisecond_fields_are_integers(tmp_path)
+    else:
+        test_native_three_media_saved_loader('clip.move', tmp_path, monkeypatch)
+    saved = read_saved_draft(tmp_path / ('draft.json' if case == 'saved-edit' else 'native-draft.json'))
+    assert saved['parent']['config']['bundle']['itemsBySchemaRef']['captions/v1'][0]['payload']['start_ms'] == 'verbatim source value'
+    for field in ('duration_ms', 'start_ms'):
+        import copy
+        corrupt = copy.deepcopy(saved)
+        target = corrupt['placements'][0] if field == 'duration_ms' else corrupt['placements'][0]['placement']
+        target[field] = 1.5
+        with pytest.raises(AssertionError, match=field):
+            assert_schema_milliseconds(corrupt)
 
 
 def test_native_clip_delete_saved_app_loader(tmp_path):
@@ -1170,6 +1215,12 @@ def test_native_bundle_saved_app_loader(fixture, tmp_path):
     assert any(loaded['clipOrder'].values())
 
 
+def assert_stored_bed_from(document):
+    parent = document['parent']
+    bed = next(c for c in (parent.get('clips') or parent['config']['clips']) if c['id'] == 'bed')
+    assert type(bed.get('from')) in (int, float), 'stored bed.from: expected number'
+
+
 def test_native_restructure_saved_app_loader(tmp_path):
     import copy
     from astrid.sdk.timeline.commands import execute
@@ -1208,6 +1259,15 @@ def test_native_restructure_saved_app_loader(tmp_path):
     saved = Checkout.load(checkout.path).stored_document()
     assert json_equal(saved['placements'], plan.bundle['placements'])
     parent = saved['parent']
+    assert_stored_bed_from(saved)
+    null_saved = copy.deepcopy(saved)
+    for holder in (null_saved['parent'], null_saved['parent']['config']):
+        for clip in holder.get('clips', []):
+            if clip['id'] == 'bed':
+                clip['from'] = None
+    null_saved['parent']['registry']['assets']['Q']['duration'] = 12
+    with pytest.raises(AssertionError, match='stored bed.from: expected number'):
+        assert_stored_bed_from(null_saved)
     assert json_equal(parent['config']['bundle'], plan.bundle['parent']['config']['bundle'])
     config = {**parent['config'], 'clips': parent.get('clips') or parent['config'].get('clips', [])}
     parent_path = tmp_path / 'provider-parent.json'
@@ -1943,17 +2003,7 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         missing['placements'] = []
         with pytest.raises(AssertionError):
             assert_closure(operation, missing, original, closure_source)
-    def check_ms(value, path='$'):
-        if isinstance(value, dict):
-            for key, item in value.items():
-                current = f'{path}.{key}'
-                if key.endswith('_ms') and item is not None:
-                    assert type(item) is int, f'{current}={item!r}'
-                check_ms(item, current)
-        elif isinstance(value, list):
-            for index, item in enumerate(value):
-                check_ms(item, f'{path}[{index}]')
-    check_ms(saved)
+    assert_schema_milliseconds(saved)
     if operation == 'occurrence.create':
         born = next(row for row in saved['placements'] if row['occurrence_id'] == 'fixture-born-occ')
         assert json_equal(born['shot_id'], 'fixture-born-shot')
