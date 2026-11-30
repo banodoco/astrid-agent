@@ -1071,7 +1071,8 @@ def assert_schema_milliseconds(document, *, require_fields=False):
     if isinstance(document.get('structure_base'), dict):
         documents.append(document['structure_base'])
     for doc in documents:
-        occurrence_lists = [doc.get('placements', []), doc.get('base_placements', [])]
+        base = doc.get('base_placements', {})
+        occurrence_lists = [doc.get('placements', []), base.values() if isinstance(base, dict) else base]
         for key in ('parent', 'base_parent_payload'):
             occurrence_lists.append((doc.get(key) or {}).get('occurrences', []))
         for index, occurrence in enumerate(row for rows in occurrence_lists for row in rows):
