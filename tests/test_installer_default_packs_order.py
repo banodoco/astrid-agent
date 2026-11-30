@@ -1,14 +1,22 @@
 """Delivery joins existing lifecycle fences; it never creates stop authority."""
 from __future__ import annotations
 
-from pathlib import Path
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from astrid.installer.core import Installer, RuntimeOperationError, Version, current, read_json, switch, write_json
-from tests.test_boundary_handoff import case, state, upgrade  # original real-adoption fixture
+from astrid.installer.core import (
+    Installer,
+    RuntimeOperationError,
+    Version,
+    current,
+    read_json,
+    switch,
+    write_json,
+)
+from tests.test_boundary_handoff import state, upgrade  # original real-adoption fixture
 
 
 @pytest.mark.parametrize("fail", [None, "stop", "activation"])

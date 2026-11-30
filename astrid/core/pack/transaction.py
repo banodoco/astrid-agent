@@ -26,13 +26,13 @@ from uuid import uuid4
 
 from astrid import pack_api, sdk
 from astrid.core.pack import _filelock
-from astrid.installer._pack_cleanup import remove_pack_tree
 from astrid.core.pack.canonical import validate_canonical_pack
-from astrid.core.pack.identity import _validate_pin, pack_digest, read_pin
 from astrid.core.pack.definitions import definitions_record, pack_definitions
+from astrid.core.pack.identity import _validate_pin, pack_digest, read_pin
 from astrid.core.pack.install import (
     _ID,
     _SHA,
+    LockedPythonEnvironment,
     PackInstallError,
     _copy_folder,
     _directory,
@@ -42,9 +42,9 @@ from astrid.core.pack.install import (
     _relative,
     _sync_tree,
     _tree,
-    LockedPythonEnvironment,
     install_pack,
 )
+from astrid.installer._pack_cleanup import remove_pack_tree
 from astrid.pack_build import build_pack_assets
 from astrid.pack_imports import ImportContract, check_pack_imports
 from astrid.pack_validation import PackFacts, PinFacts, validate_pack

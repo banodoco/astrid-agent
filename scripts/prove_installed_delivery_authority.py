@@ -9,14 +9,14 @@ transaction. No prefix, loader, builder, publication, or module substitution.
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
 import hashlib
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import traceback
+from contextlib import contextmanager
+from pathlib import Path
 
 
 def main():
@@ -34,7 +34,9 @@ def main():
     from astrid.core.pack.install import PackInstallError
     from astrid.installer import default_packs as delivery
     from astrid.installer.core import Version, current, read_json
-    from astrid.packs.rendering.rendering.renderers.remotion.pack_revisions import resolved_pack_revisions
+    from astrid.packs.rendering.rendering.renderers.remotion.pack_revisions import (
+        resolved_pack_revisions,
+    )
 
     folder, manifest = release_manifest.installed_release_manifest()
     version = Version.load(read_json(folder / "version.json"))
@@ -197,7 +199,7 @@ def main():
                 with isolated(name) as root:
                     checkout = root.parent.parent / "source"
                     if origin == "folder":
-                        from urllib.parse import urlsplit, unquote
+                        from urllib.parse import unquote, urlsplit
                         mirror = Path(unquote(urlsplit(selected_pin["repo"]).path))
                         command = ["git", "-C", str(mirror), "worktree", "add", "--detach", str(checkout), selected_pin["commit"]]
                         ran = subprocess.run(command, capture_output=True, text=True, timeout=60)

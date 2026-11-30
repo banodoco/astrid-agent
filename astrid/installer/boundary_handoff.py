@@ -10,19 +10,26 @@ which ``--rollback`` can still use until Astrid is updated.
 """
 from __future__ import annotations
 
-from contextlib import nullcontext
-
 import hashlib
 import json
 import os
-from pathlib import Path
 import secrets
+from contextlib import nullcontext
+from pathlib import Path
 
-from . import adoption_receipt, boundary_registration as registration, r0_stop
-from .core import Version, absolute, current, pending_transaction, read_json, separate_roots, version_id
+from . import adoption_receipt, r0_stop
+from . import boundary_registration as registration
+from .core import (
+    Version,
+    absolute,
+    current,
+    pending_transaction,
+    read_json,
+    separate_roots,
+    version_id,
+)
 from .installation import HANDOFF_ARCHIVE
-from .service import LABEL, bootstrap_root
-
+from .service import LABEL
 
 UPGRADE_UNINSTALL_REFUSAL = (
     "Astrid was upgraded from an earlier version; automatic uninstall after an upgrade isn't supported yet. "

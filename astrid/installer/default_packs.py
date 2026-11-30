@@ -22,8 +22,12 @@ from typing import Any
 from astrid.core.pack.identity import _validate_pin, pack_digest, read_pin
 from astrid.core.pack.install import PackInstallError, _git_source
 from astrid.core.pack.release_manifest import (
-    _default_pins, install_release_manifest, installed_release_manifest,
-    load_release_manifest, release_pins, verify_release_default,
+    _default_pins,
+    install_release_manifest,
+    installed_release_manifest,
+    load_release_manifest,
+    release_pins,
+    verify_release_default,
 )
 from astrid.core.pack.transaction import group_read_lock, read_group, rollback_group
 from astrid.installer.core import absolute
@@ -81,8 +85,12 @@ def _write_record(path: Path, value: dict) -> None:
 
 
 def _packages() -> dict[str, str]:
-    return {dist.metadata["Name"].lower().replace("_", "-").replace(".", "-"): dist.version
-            for dist in metadata.distributions() if dist.metadata.get("Name")}
+    found: dict[str, str] = {}
+    for dist in metadata.distributions():
+        name = dist.metadata["Name"]
+        if name:
+            found[name.lower().replace("_", "-").replace(".", "-")] = dist.version
+    return found
 
 
 def _manifest_hash(folder: Path) -> str:
@@ -147,7 +155,12 @@ def _rendering_proof(root: Path) -> list[dict[str, Any]]:
 
 
 def _install(manifest: dict, root: Path, *, on_prepared=None, boundary=None):
-    from astrid.core.pack.cli_manage import _build_inputs, _check_staged_builds, _consent_details, TOOLCHAIN_ENV
+    from astrid.core.pack.cli_manage import (
+        TOOLCHAIN_ENV,
+        _build_inputs,
+        _check_staged_builds,
+        _consent_details,
+    )
 
     source, revision, packs, _digests = _default_pins(manifest)
     builds, toolchain = (_build_inputs(source, revision, packs, os.environ.get(TOOLCHAIN_ENV))

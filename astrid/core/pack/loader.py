@@ -11,6 +11,7 @@ from typing import Any
 
 import yaml
 
+from astrid import pack_api
 from astrid.core.env_vars import ASTRID_PACKS_PATH
 from astrid.core.pack._common import (
     PackValidationError,
@@ -27,7 +28,6 @@ from astrid.core.pack.permissions import (
     _normalize_pack_permissions,
     _optional_pack_extensions,
 )
-from astrid import pack_api
 from astrid.pack_api import VERSION as PACK_API_VERSION
 from astrid.pack_imports import ImportContract, check_pack_imports
 from astrid.pack_validation import validate_pack as validate_pack_compatibility
@@ -312,12 +312,17 @@ def _isolate_incompatible_packs(
     python_environment = dict(default_environment())
     # Managed installs consume their own selected version manifest. Acquisition
     # declarations remain the explicit source-checkout/legacy policy only.
-    from astrid.core.pack.source_setup import declarations_from_json
-    from astrid.core.pack.release_manifest import (
-        admitted_pack_pin, installed_release_manifest, release_pins as manifest_pins, verify_release_default,
-    )
     from astrid.core.pack.identity import read_pin
     from astrid.core.pack.install import PackInstallError
+    from astrid.core.pack.release_manifest import (
+        admitted_pack_pin,
+        installed_release_manifest,
+        verify_release_default,
+    )
+    from astrid.core.pack.release_manifest import (
+        release_pins as manifest_pins,
+    )
+    from astrid.core.pack.source_setup import declarations_from_json
     installed = installed_release_manifest()
     installed_pins = manifest_pins(installed[1]) if installed is not None and "packs" in installed[1] else None
     release_pins = (installed_pins if installed_pins is not None else

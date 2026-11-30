@@ -41,9 +41,10 @@ def installed_release_manifest(*, selected: bool = True) -> tuple[Path, dict[str
             or prefix.parent.parent.name != "versions"
             or not module.is_absolute() or not module.is_relative_to(prefix)):
         return None
+    from runtime_protocol import platform
+
     from astrid.installer.core import Version, current, read_json
     from astrid.installer.tools import validate_manifest
-    from runtime_protocol import platform
 
     folder = prefix.parent
     root = folder.parent.parent
@@ -102,7 +103,10 @@ def admitted_pack_pin(path: Path) -> dict[str, Any] | None:
     """
     from astrid.core.pack.identity import _validate_pin
     from astrid.core.pack.transaction import (
-        group_read_lock, read_group, _retained_build_records, _verify_admitted_pins,
+        _retained_build_records,
+        _verify_admitted_pins,
+        group_read_lock,
+        read_group,
     )
 
     path = Path(path)
@@ -137,7 +141,7 @@ def verify_release_default(path: Path, expected: Mapping[str, str]) -> dict[str,
     """
     from astrid.core.pack.identity import pack_digest, read_pin
     from astrid.core.pack.install import _git_source
-    from astrid.core.pack.transaction import group_read_lock, read_group, _retained_build_records
+    from astrid.core.pack.transaction import _retained_build_records, group_read_lock, read_group
 
     path = Path(path)
     with group_read_lock(path.parent):

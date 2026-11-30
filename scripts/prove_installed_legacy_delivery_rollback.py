@@ -6,9 +6,9 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
 
 def main():
@@ -23,7 +23,11 @@ def main():
                       ASTRID_HOME=str(args.home / ".astrid"), XDG_STATE_HOME=str(args.home / "state"),
                       XDG_DATA_HOME=str(args.home / "data"),
                       ASTRID_WORKSPACE_CONFIG_DIR=str(args.home / "config"))
-    from astrid.core.pack.release_manifest import installed_release_manifest, install_release_manifest, release_pins
+    from astrid.core.pack.release_manifest import (
+        install_release_manifest,
+        installed_release_manifest,
+        release_pins,
+    )
     from astrid.core.pack.transaction import read_group, rollback_group
     from astrid.installer.default_packs import _packages
     folder, selected = installed_release_manifest()

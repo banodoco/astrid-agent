@@ -13,9 +13,9 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
 
 def main() -> None:
@@ -30,16 +30,22 @@ def main() -> None:
     if not args.resume:
         assert not (folder.parent.parent / "current").exists(), "use an unselected isolated stage"
         assert not (args.home / "Astrid/packs").exists(), "use an empty isolated home"
-    from astrid.installer.core import Version, current, read_json, switch
-    from astrid.installer.backend import Backend
-    from astrid.installer import default_packs as delivery
     from astrid.core.pack import loader
     from astrid.core.pack.cli_manage import _validation_snapshot
     from astrid.core.pack.identity import pack_digest, read_pin, write_pin
-    from astrid.core.pack.release_manifest import installed_release_manifest, installed_release_pins, verify_release_default
+    from astrid.core.pack.release_manifest import (
+        installed_release_manifest,
+        installed_release_pins,
+        verify_release_default,
+    )
     from astrid.core.pack.transaction import install_group, read_group
+    from astrid.installer import default_packs as delivery
     from astrid.installer._pack_cleanup import remove_pack_tree
-    from astrid.packs.rendering.rendering.renderers.remotion.pack_revisions import resolved_pack_revisions
+    from astrid.installer.backend import Backend
+    from astrid.installer.core import Version, current, read_json, switch
+    from astrid.packs.rendering.rendering.renderers.remotion.pack_revisions import (
+        resolved_pack_revisions,
+    )
 
     for module in (delivery, loader):
         assert Path(module.__file__).is_relative_to(Path(sys.prefix))

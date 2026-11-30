@@ -628,7 +628,7 @@ class Installer:
                 if is_lifecycle_refusal(failure):
                     try:
                         self._save_update(transaction, "complete", outcome="stop_refused")
-                    except (Exception, KeyboardInterrupt) as journal_failure:
+                    except (Exception, KeyboardInterrupt) as journal_failure:  # noqa: BLE001 - note the journal failure on the original refusal
                         failure.add_note(
                             f"Could not durably cancel the staged update after the stop refusal: {journal_failure!r}")
                 else:
