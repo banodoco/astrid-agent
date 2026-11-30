@@ -76,6 +76,11 @@ from astrid.core.execution.platform_helpers import (
     process_control_support,
 )
 from astrid.core.execution.stall_diagnostics import process_stall_diagnostics
+from astrid.core.execution.worker_admission import (
+    _capability_digest,
+    _source_digest_for_roots,
+    _verify_action_admission,
+)
 from astrid.core.rendering.revision_notice import (
     NOTICE_ACK_NAME,
     pending_notice_phase,
@@ -1681,11 +1686,6 @@ class AdapterRegistry:
 
 
 
-def _capability_digest(value: Any) -> str:
-    """Return the wire-format digest required by the Runtime capability contract."""
-    return "sha256:" + _canonical_digest(value)
-
-
 def _json_safe(value: Any) -> Any:
     """Convert request values to the small JSON wire format used by workers."""
     if value is None or isinstance(value, (str, int, float, bool)):
@@ -1854,8 +1854,9 @@ def _renderer_selection(record: "CapabilityRecord", task_data: Mapping[str, Any]
     from astrid.core.rendering.contracts import FFMPEG_RENDERER_ID, REMOTION_RENDERER_ID
     check = record.preflight.get("remotion")
     check = check if isinstance(check, Mapping) else {}
-    remotion_ok = check.get("ok") is True
-    reason = None if remotion_ok else str(check.get("reason") or "remotion check failed")
+    deferred = check.get("pending") is True
+    remotion_ok = None if deferred else check.get("ok") is True
+    reason = None if remotion_ok or deferred else str(check.get("reason") or "remotion check failed")
     requested = _task_selector(task_data)
     if requested is None:
         selector, chosen_by = (REMOTION_RENDERER_ID if remotion_ok else FFMPEG_RENDERER_ID), "host"
@@ -1872,29 +1873,33 @@ def _renderer_selection(record: "CapabilityRecord", task_data: Mapping[str, Any]
     return {"selector": selector, "chosen_by": chosen_by, "remotion_ok": remotion_ok, "remotion_reason": reason}
 
 
-def _route_omitted_selector(selection: dict[str, Any], timeline: Any) -> None:
-    """Refine a host-chosen selection with the timeline content, in place.
+def _route_omitted_selector(selection: dict[str, Any], timeline: Any) -> bool:
+    """Refine a host-chosen selection and report whether availability must be checked.
 
     Admission only knows whether this host can run Remotion; the config arrives
     with the materialized inputs. FFmpeg when its structural check accepts the
     timeline, Remotion (when runnable) otherwise. An unreadable timeline keeps
     the availability default.
     """
-    if selection.get("chosen_by") != "host" or not isinstance(timeline, (str, os.PathLike)):
-        return
+    if selection.get("chosen_by") != "host":
+        return False
+    if not isinstance(timeline, (str, os.PathLike)):
+        return True
     try:
         config = json.loads(Path(timeline).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return
+        return True
     if not isinstance(config, Mapping):
-        return
-    from astrid.core.rendering.routing import choose_renderer
+        return True
+    from astrid.core.rendering.routing import choose_renderer, remotion_routing_reasons
 
+    reasons = remotion_routing_reasons(config)
     selector, reason = choose_renderer(config, remotion_ok=bool(selection.get("remotion_ok")))
     selection["selector"] = selector
     selection["chosen_by"] = "content" if reason else "host"
     if reason:
         selection["selector_reason"] = reason
+    return bool(reasons)
 
 
 def _gated_remotion_faults(records: Any) -> dict[str, str]:
@@ -4483,18 +4488,6 @@ def _admitted_python_roots(root: Path, definition: Any) -> tuple[Path, ...]:
     return (pack_root.resolve(),)
 
 
-def _source_digest_for_roots(
-    roots: tuple[Path, ...] | list[Path], *, captured_roots: Mapping[Path, Path] | None = None,
-) -> str:
-    from astrid.core.pack.identity import pack_digest
-
-    # Relocation preserves legacy multi-root identity labels while measuring
-    # independent captured bytes with the same pack-tree-v1 identity function.
-    measured = [{"root": str(root.resolve()),
-                 "digest": pack_digest((captured_roots or {}).get(root, root).resolve())} for root in roots]
-    return measured[0]["digest"] if len(measured) == 1 else _canonical_digest(measured)
-
-
 def _run_source_digest(record: "CapabilityRecord") -> str:
     """Observe an action's live source and validate its declared import route."""
     if not record.definition.metadata.get("action_invocation"):
@@ -4837,40 +4830,6 @@ def _run_pack_provenance(
         "observed_digest": observed_digest,
         "modified": installed_digest != observed_digest if installed_digest is not None else None,
     }]
-
-
-def _verify_action_admission(definition: Mapping[str, Any], admission: Mapping[str, Any]) -> None:
-    """Tie Python source authority to the exact admitted whole-pack root."""
-    metadata = definition.get("metadata", {})
-    invocation = metadata.get("action_invocation") if isinstance(metadata, Mapping) else None
-    if not isinstance(invocation, Mapping) or invocation.get("kind") != "python":
-        return
-    raw_root = metadata.get("pack_root")
-    if not isinstance(raw_root, str) or not raw_root:
-        raise HostError("Python action requires an admitted pack root")
-    root = Path(raw_root).expanduser().resolve()
-    roots = tuple(Path(str(value)).expanduser().resolve() for value in admission.get("source_roots", ()))
-    if (not root.is_dir() or roots != (root,)
-            or Path(str(admission.get("source_root") or "")).expanduser().resolve() != root):
-        raise HostError("Python action pack root does not match the admitted source selection")
-    if (not admission.get("source_digest") or not admission.get("capability_digest")
-            or _capability_digest(definition) != admission["capability_digest"]):
-        raise HostError("Python action requires a matching admitted definition digest")
-    if admission.get("python_path_roots"):
-        raise HostError("Python action pack imports must use the selected canonical namespace")
-    selected = admission.get("selected_pack_map")
-    if selected is not None:
-        from astrid.core.pack.imports import validate_selected_pack_map
-
-        try:
-            selected = validate_selected_pack_map(selected, verify_digests=False,
-                                                  verified_relocations=admission.get("verified_pack_relocations"))
-        except (OSError, ValueError) as exc:
-            raise HostError(str(exc)) from exc
-        if selected.get(str(metadata.get("source_pack") or root.name)) != {
-                "root": str(root), "source_digest": admission["source_digest"]}:
-            raise HostError("Python action differs from the admitted pack map")
-
 
 
 def _verify_admitted_source(admission: Mapping[str, Any]) -> None:
@@ -7886,11 +7845,15 @@ class GenericPackHost:
             if context is not None and prior is not None and prior[0] == context:
                 owner._remotion_full_preflight.pop(capability_id, None)
 
-    def preflight(self, capability_id: str | None = None) -> tuple[CapabilityRecord, ...]:
-        """Full readiness validation for initial/explicit registration or work."""
-        return self._preflight(capability_id, full_remotion=not (
-            capability_id is None and getattr(self, "_defer_startup_remotion", False)
-        ))
+    def preflight(
+        self, capability_id: str | None = None, *, full_remotion: bool | None = None,
+    ) -> tuple[CapabilityRecord, ...]:
+        """Readiness validation, optionally deferring the Remotion toolchain check."""
+        if full_remotion is None:
+            full_remotion = not (
+                capability_id is None and getattr(self, "_defer_startup_remotion", False)
+            )
+        return self._preflight(capability_id, full_remotion=full_remotion)
 
     def _preflight(self, capability_id: str | None = None, *, full_remotion: bool) -> tuple[CapabilityRecord, ...]:
         from astrid.core.generation.gpu_environment import windows_gpu_status
@@ -8022,7 +7985,7 @@ class GenericPackHost:
                             "remotion" not in record.preflight
                             or record.preflight["remotion"].get("pending")
                         ) else {
-                            "ok": False,
+                            "ok": False, "pending": True,
                             "reason": "full Remotion validation required for current host context",
                         }
                     )
@@ -8080,7 +8043,11 @@ class GenericPackHost:
             ready = all(
                 value is True or (isinstance(value, dict) and value.get("ok") is True)
                 for name, value in checks.items()
-                if not (name == "remotion" and adapter.remotion == "selected")
+                if not (
+                    name == "remotion"
+                    and adapter.remotion == "selected"
+                    and (not full_remotion or checks[name].get("gates") == REMOTION_GATE_DESCRIPTION)
+                )
             )
             updated[record.id] = CapabilityRecord(**{**record.__dict__, "preflight": checks, "ready": ready})
         self.capabilities = updated
@@ -9815,6 +9782,8 @@ class GenericPackHost:
         align: str | None = None,
         generation_entry: str | None = None,
         managed_preparation: Mapping[str, Any] | None = None,
+        remotion_selected: bool | None = None,
+        deferred_readiness: list | None = None,
     ) -> tuple[dict[str, str], dict[str, str]]:
         """Build a redacted, manifest-scoped child environment.
 
@@ -9822,7 +9791,19 @@ class GenericPackHost:
         callers clear it in their ``finally`` block.  No credential is placed
         in request JSON, evidence, or diagnostics.
         """
-        if _record_may_render(record):
+        defer = record.id == "rendering.timeline_visualize" and deferred_readiness is not None
+        if defer:
+            # Rebuild the same admitted worker projection only when the child
+            # requests a renderer.  Preparation can publish the launch reference.
+            arguments = dict(locals())
+            for key in ("self", "record", "attempt", "deferred_readiness", "defer"):
+                arguments.pop(key, None)
+            def prepare_readiness():
+                ready_env, ready_secrets = self._child_environment(record, attempt, **arguments)
+                ready_secrets.clear()
+                return ready_env
+            deferred_readiness.append(prepare_readiness)
+        if _record_may_render(record) and remotion_selected is not False and not defer:
             from astrid.core.rendering.remotion_runtime import ensure_remotion_validation
 
             ensure_remotion_validation()
@@ -10027,6 +10008,7 @@ class GenericPackHost:
                 env.pop(name, None)
         if ASTRID_REMOTION_VALIDATION_ROLE in env:
             env[ASTRID_REMOTION_VALIDATION_ROLE] = "worker"
+        if ASTRID_REMOTION_VALIDATION_ROLE in env and not defer:
             # Verify the launch-known import context without replacing the
             # actual command environment's host-installed network-policy hook.
             readiness_env = dict(env)
@@ -10469,15 +10451,22 @@ class GenericPackHost:
         package_parent = str(Path(__file__).resolve().parents[3])
         selected_map = ((admission or {}).get("selected_pack_map") or self._selected_pack_map(record)) if record.definition.metadata.get("action_invocation") else None
         selected_relocations = (admission or {}).get("verified_pack_relocations", {}) if selected_map is not None else None
+        deferred_readiness = []
         env, secrets = self._child_environment(
             record,
             attempt,
+            **({"deferred_readiness": deferred_readiness} if record.id == "rendering.timeline_visualize" else {}),
             authority_context=authority_context,
             admission=admission,
             network_broker=network_broker,
             align=align,
             generation_entry=generation_entry,
             managed_preparation=managed_preparation,
+            remotion_selected=(
+                inputs.get("selector") == "rendering.remotion"
+                if getattr(getattr(record, "adapter", None), "remotion", "never") == "selected"
+                else None
+            ),
             readiness_worker_kind="command",
             selected_command_map=selected_map,
             selected_command_relocations=selected_relocations,
@@ -10607,8 +10596,13 @@ class GenericPackHost:
         if record.id == "rendering.timeline_visualize":
             if not argv or Path(argv[0]).resolve() != Path(sys.executable).resolve():
                 raise HostError("renderer command requires the admitted Python interpreter")
-            remotion_lease = self._renderer_task_lease(
-                env, attempt, source=getattr(prepared_inputs, "timeline_source", None))
+            from .remotion_host_session import DeferredRemotionLease
+
+            def acquire_visualize_lease():
+                ready_env = deferred_readiness[0]()
+                env.update({k: v for k, v in ready_env.items() if k.startswith("ASTRID_REMOTION_VALIDATION_")})
+                return self._renderer_task_lease(env, attempt, source=getattr(prepared_inputs, "timeline_source", None))
+            remotion_lease = DeferredRemotionLease(acquire_visualize_lease)
         import_receipt = None
         if record.id == "vibecomfy.validate":
             from ._child_import_receipt import ChildImportReceipt
@@ -10898,6 +10892,7 @@ class GenericPackHost:
         storage_estimate: Mapping[str, int] | None = None,
         child_bridge: Any | None = None,
         captured_record: CapabilityRecord | None = None,
+        deferred_readiness: list | None = None,
     ) -> Any:
         """Run one pack capability in a dedicated child process.
 
@@ -11005,8 +11000,15 @@ class GenericPackHost:
                 argv[worker_index:worker_index] = ["--external-source-fd", str(source_channel.fileno())]
         try:
             if capability_kind == "executor" and capability_id == "rendering.timeline_visualize":
-                remotion_lease = self._renderer_task_lease(env, attempt_path)
-                inherited_fds = (remotion_lease.inherited_fd(),)
+                from .remotion_host_session import DeferredRemotionLease
+
+                def acquire_visualize_lease():
+                    if deferred_readiness:
+                        ready_env = deferred_readiness[0]()
+                        env.update({k: v for k, v in ready_env.items() if k.startswith("ASTRID_REMOTION_VALIDATION_")})
+                    return self._renderer_task_lease(env, attempt_path)
+                remotion_lease = DeferredRemotionLease(acquire_visualize_lease)
+                inherited_fds += (remotion_lease.inherited_fd(),)
                 payload["remotion_host_fd"] = remotion_lease.inherited_fd()
             request_path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
             if child_bridge is not None:
@@ -12539,7 +12541,18 @@ class GenericPackHost:
             if capability_id == "wan2gp.generate_video":
                 from astrid.core.generation.availability import require_action_available
                 require_action_available(capability_id)
-            self.preflight(capability_id)
+            # A default or explicit FFmpeg render does not depend on the
+            # Remotion toolchain. Default routing checks the hydrated timeline
+            # below and performs the full check only if content needs Remotion.
+            selected_renderer = getattr(record.adapter, "remotion", "never") == "selected"
+            requested_selector = _task_selector(task_data) if selected_renderer else None
+            self.preflight(
+                capability_id,
+                full_remotion=not (
+                    selected_renderer
+                    and requested_selector is None
+                ),
+            )
             live_record = self.capabilities[capability_id]
             record = (replace(captured_record, preflight=live_record.preflight, ready=live_record.ready)
                       if captured_record is not None else live_record)
@@ -13236,7 +13249,15 @@ class GenericPackHost:
             if renderer_selection is not None and not inputs.get("selector"):
                 # The timeline exists only now (admission carries a snapshot ref),
                 # so an omitted selector is decided by content here, before the child.
-                _route_omitted_selector(renderer_selection, inputs.get("timeline"))
+                needs_remotion = _route_omitted_selector(renderer_selection, inputs.get("timeline"))
+                if needs_remotion:
+                    # Unsupported or unreadable content needs the availability
+                    # default, backed by server-owned validation.
+                    self.preflight(capability_id, full_remotion=True)
+                    record = self.capabilities[capability_id]
+                    _terminal["record"] = record
+                    renderer_selection = _renderer_selection(record, task_data)
+                    _route_omitted_selector(renderer_selection, inputs.get("timeline"))
                 # The child never relies on its own default renderer.
                 inputs["selector"] = renderer_selection["selector"]
             _iteration_video_discovery(
@@ -13493,8 +13514,10 @@ class GenericPackHost:
                     if private_runtime_context:
                         worker_admission = {key: value for key, value in network_admission.items()
                                             if key not in {"task_id", "attempt_id", "fence", "network_nonce", "allowed_routes"}}
+                    deferred_readiness = []
                     worker_env, worker_secrets = self._child_environment(
                         record, root, admission=network_admission, network_broker=network_broker,
+                        **({"deferred_readiness": deferred_readiness} if record.id == "rendering.timeline_visualize" else {}),
                         allow_runtime_connection=not private_runtime_context)
                     try:
                         result = self.invoke_capability(
@@ -13515,6 +13538,7 @@ class GenericPackHost:
                             definition=record.definition.to_dict(),
                             admission=worker_admission,
                             child_env=worker_env,
+                            **({"deferred_readiness": deferred_readiness} if record.id == "rendering.timeline_visualize" else {}),
                             require_network_startup=private_runtime_context and _network_policy(record) is not None,
                             network_broker_required=network_broker is not None,
                             storage_estimate=storage_estimate,

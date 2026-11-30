@@ -158,10 +158,25 @@ def _validate_source_video(video_path: Path) -> None:
         )
 
 
+def _video_identity(path: Path) -> tuple[int, ...]:
+    stat = path.stat()
+    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+
 def read_committed_provenance(
     video_path: str | Path,
     *,
     sidecar_path: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Read and independently verify a published video and its marker."""
+    return _read_committed_provenance(video_path, sidecar_path=sidecar_path)
+
+
+def _read_committed_provenance(
+    video_path: str | Path,
+    *,
+    sidecar_path: str | Path | None = None,
+    observed_hash: tuple[Path, tuple[int, ...], str] | None = None,
 ) -> dict[str, Any] | None:
     """Return provenance only when *video_path* and its marker form a valid pair.
 
@@ -204,7 +219,14 @@ def read_committed_provenance(
     if not isinstance(recorded_sha256, str) or _SHA256_RE.fullmatch(recorded_sha256) is None:
         return None
     try:
-        if sha256_file(video) != recorded_sha256:
+        # Only publication's own hash of the destination can be reused.
+        # Public readers always hash independently; a changed identity also
+        # forces a fresh hash even while the publication lock is held.
+        if observed_hash is not None and observed_hash[:2] == (video, _video_identity(video)):
+            actual_sha256 = observed_hash[2]
+        else:
+            actual_sha256 = sha256_file(video)
+        if actual_sha256 != recorded_sha256:
             return None
     except OSError:
         return None
@@ -358,7 +380,10 @@ def publish_render_result(
         # can never leave a stale marker claiming the new bytes are committed.
         sidecar.unlink(missing_ok=True)
         os.replace(source, output)
+        before_hash = _video_identity(output)
         digest = sha256_file(output)
+        after_hash = _video_identity(output)
+        observed_hash = (output, after_hash, digest) if before_hash == after_hash else None
         committed_payload = dict(provenance_payload)
         committed_payload["output"] = str(output)
         committed_payload["sha256"] = digest
@@ -374,7 +399,7 @@ def publish_render_result(
 
         # Do not report success unless the bytes and marker we just wrote are
         # still a complete pair under the same lock.
-        if read_committed_provenance(output, sidecar_path=sidecar) is None:
+        if _read_committed_provenance(output, sidecar_path=sidecar, observed_hash=observed_hash) is None:
             _invalid_video(
                 output,
                 reason="uncommitted_artifact",

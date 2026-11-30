@@ -27,6 +27,7 @@ capabilities:
     static_image_overlay: true
   supports_full_timeline: true
   supports_windows: false
+  support_during_render: true
   output_profiles:
     - video/mp4
   audio_ownership:

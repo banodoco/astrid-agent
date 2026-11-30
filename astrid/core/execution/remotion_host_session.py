@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from contextvars import copy_context
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -416,6 +417,8 @@ class HostRemotionSession:
                 raise RuntimeError("renderer task lease is not active")
             if self.uncertain:
                 raise RuntimeError(self._with_stderr("original host renderer cleanup is unresolved")) from self.uncertain
+            if frame == {"type": "prepare"}:
+                return {"ok": True}
             if set(frame) != {"identity", "request"} or not isinstance(frame["identity"], str):
                 raise ValueError("invalid renderer lease request")
             request = frame["request"]
@@ -571,15 +574,72 @@ class _HostLease:
             raise RuntimeError("original renderer lease handler remains active")
 
 
+class DeferredRemotionLease:
+    """An inherited task channel; acquire the host lease before the render lock.
+
+    The factory and all renderer authority stay in the host. No task-selected
+    source or environment is accepted by the preparation handshake.
+    """
+    def __init__(self, acquire):
+        self.acquire = acquire
+        self.context = copy_context()
+        self.lease = None
+        self.parent, self.child = socket.socketpair()
+        self.parent.settimeout(300.0)
+        self.child.settimeout(300.0)
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    inherited_fd = _HostLease.inherited_fd
+    launched = _HostLease.launched
+    close = _HostLease.close
+
+    def _serve(self):
+        try:
+            while True:
+                frame = _read(self.parent)
+                try:
+                    if frame == {"type": "prepare"}:
+                        if self.lease is None:
+                            self.lease = self.context.run(self.acquire)
+                        response = {"ok": True}
+                    elif self.lease is None:
+                        raise ValueError("renderer lease must be prepared before taking the render lock")
+                    else:
+                        # Forward through the original lease's host-owned channel.
+                        _write(self.lease.child, frame)
+                        response = _read(self.lease.child)
+                except BaseException as error:
+                    response = {"ok": False, "error": str(error)}
+                _write(self.parent, response)
+        except (EOFError, OSError):
+            pass
+        finally:
+            self.parent.close()
+            if self.lease is not None:
+                self.lease.close()
+
+
 class HostRemotionClient:
     def __init__(self, channel):
         self.channel, self.lock = channel, threading.RLock()
+        self.prepared = False
 
     def close(self):
         global _client
         self.channel.close()
         if _client is self:
             _client = None
+
+    def prepare(self):
+        with self.lock:
+            if self.prepared:
+                return
+            _write(self.channel, {"type": "prepare"})
+            response = _read(self.channel)
+            if response.get("ok") is not True:
+                raise RuntimeError(response.get("error", "renderer lease preparation failed"))
+            self.prepared = True
 
     def request(self, identity, request, parser):
         with self.lock:

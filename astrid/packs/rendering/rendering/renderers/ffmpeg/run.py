@@ -11,7 +11,7 @@ import argparse
 import json
 import subprocess
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
+from dataclasses import asdict, replace
 from fractions import Fraction
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -111,6 +111,27 @@ def _text_overlay_specs(
 def support(request: RenderRequest, *, workspace: Path) -> SupportReport:
     """Load request files and delegate to the fail-closed evaluator."""
 
+    evidence: list[dict[str, Any]] = []
+
+    def record_probe(path: Path) -> MediaProbe:
+        resolved = Path(path).resolve()
+        before = _probe_identity(resolved)
+        result = ffprobe_metadata_strict(resolved)
+        if before == _probe_identity(resolved):
+            evidence.append({"identity": before, "probe": asdict(result)})
+        return result
+
+    report = _support_with_probe(request, workspace=workspace, probe=record_probe)
+    return replace(report, features={**report.features, "input_probes_json": json.dumps(evidence, separators=(",", ":"))})
+
+
+def _probe_identity(path: Path) -> list[Any]:
+    stat = path.stat()
+    return [str(path), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_dev, stat.st_ino]
+
+
+
+def _support_with_probe(request: RenderRequest, *, workspace: Path, probe) -> SupportReport:
     if request.metadata.get("review") is not None:
         return _support_load_failure("Review overlay requires rendering.remotion or rendering.threejs")
     timeline_path = _input_path(request.timeline_path, workspace)
@@ -122,19 +143,18 @@ def support(request: RenderRequest, *, workspace: Path) -> SupportReport:
         if not isinstance(timeline_data, dict):
             raise ValueError("timeline must contain a JSON object")
         assets = load_registry(assets_path)
-    except Exception as exc:  # noqa: BLE001 - support reports normalize adapter failures
+    except Exception as exc:  # noqa: BLE001
         return _support_load_failure(str(exc) or type(exc).__name__)
-
-    localized = replace(
-        request,
-        timeline_path=str(timeline_path),
-        assets_registry_path=str(assets_path),
-    )
+    config = dict(request.backend_config.get(BACKEND_ID, {}))
+    config.pop("input_probes_json", None)
+    config.pop("active_pack_order", None)  # Service-supplied provenance, not a render option.
+    localized = replace(request, timeline_path=str(timeline_path), assets_registry_path=str(assets_path),
+                        backend_config={**request.backend_config, BACKEND_ID: config})
     return strict_support(
         localized,
         timeline_data,
         assets,
-        probe=ffprobe_metadata_strict,
+        probe=probe,
     )
 
 
@@ -225,12 +245,51 @@ def _duration_frames(probe: MediaProbe, profile: RenderProfile) -> int:
     return max(1, int(frames + Fraction(1, 2)))
 
 
-def _protocol_render(
+def _protocol_render(request: RenderRequest, *, workspace: Path) -> RenderResult:
+    from astrid.core.pack.discovery import pack_discovery_scope
+
+    with pack_discovery_scope():
+        return _render_in_discovery_scope(request, workspace=workspace)
+
+
+def _render_in_discovery_scope(
     request: RenderRequest,
     *,
     workspace: Path,
 ) -> RenderResult:
-    report = support(request, workspace=workspace)
+    # Probe evidence is scoped to this render. File identity includes resolved
+    # path and stat metadata so edits between renders cannot reuse stale data.
+    probe_cache: dict[tuple[Any, ...], MediaProbe] = {}
+    # The service hands off only probe observations, never a support decision.
+    # Re-evaluate the timeline and registry; changed inputs miss this cache.
+    try:
+        evidence = json.loads(request.backend_config.get(BACKEND_ID, {}).get("input_probes_json", "[]"))
+        if not isinstance(evidence, list):
+            evidence = []
+    except (TypeError, ValueError):
+        evidence = []
+    for entry in evidence:
+        try:
+            identity = entry["identity"]
+            path = Path(identity[0])
+            if identity != _probe_identity(path.resolve()):
+                continue
+            values = dict(entry["probe"])
+            for name in ("fps_rational", "time_base", "duration_rational"):
+                if values.get(name) is not None:
+                    values[name] = tuple(values[name])
+            probe_cache[tuple(identity)] = MediaProbe(**values)
+        except (IndexError, KeyError, TypeError, ValueError, OSError):
+            continue  # Missing/stale observations always fall back to a fresh probe.
+
+    def probe_once(path: Path) -> MediaProbe:
+        resolved = Path(path).resolve()
+        key = tuple(_probe_identity(resolved))
+        if key not in probe_cache:
+            probe_cache[key] = ffprobe_metadata_strict(resolved)
+        return probe_cache[key]
+
+    report = _support_with_probe(request, workspace=workspace, probe=probe_once)
     if not report.supported:
         raise_unsupported_error(
             backend=BACKEND_ID,
@@ -281,6 +340,7 @@ def _protocol_render(
                     workspace,
                     text_overlays=text_overlays,
                     scratch_dir=Path(overlay_tmp),
+                    support_report=report,
                 )
                 if "concat" in argv[: argv.index("-i") + 1]:
                     render_path = "concat_copy"
@@ -304,7 +364,8 @@ def _protocol_render(
             composition_id="TimelineComposition",
             theme_path=None,
             active_theme=None,
-            registry_state=remotion_backend._effective_registry_state(None),
+            registry_state={"hash": None, "reason": "rendering.ffmpeg uses no Remotion elements"},
+            active_pack_order=request.backend_config.get(BACKEND_ID, {}).get("active_pack_order"),
             stage_summary={"root": None, "effects": []},
         )
         fragment: dict[str, Any] = {

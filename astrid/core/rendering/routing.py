@@ -26,7 +26,7 @@ def remotion_routing_reasons(config: Mapping[str, Any]) -> list[str]:
     media, not the timeline's shape; the backend reports it itself rather than
     silently re-routing a film to a far slower engine.
     """
-    from astrid.packs.rendering.rendering.renderers.ffmpeg.support import structural_reasons
+    from astrid.packs.rendering.rendering.renderers.ffmpeg import structural_reasons
 
     return structural_reasons(config, allow_audio_reactive=False)
 
