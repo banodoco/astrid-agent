@@ -48,3 +48,16 @@ def test_composition_mismatch_keeps_source_checkout_recovery():
     )
     assert "npm ci" in message
     assert "/source/remotion" in message
+
+
+def test_changed_runtime_inputs_name_stale_validation_and_restart():
+    reason = "runtime validation installed inputs changed"
+    message = render_failure_message(
+        f"render refused: {reason}",
+        remotion_reason=reason,
+        environment={"ASTRID_REMOTION_PROJECT_DIR": "/source/remotion"},
+    )
+
+    assert message.startswith("Headline: Remotion's installed inputs changed since validation\n")
+    assert f"Detail: render refused: {reason}\n" in message
+    assert "Restart the Astrid source host to rerun validation" in message
