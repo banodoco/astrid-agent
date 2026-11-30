@@ -1059,7 +1059,8 @@
               "media_id": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
               "type": "video",
               "generationId": "generation-0",
-              "variantId": "variant-0"
+              "variantId": "variant-0",
+              "duration": 2.5
             }
           }
         },
@@ -1553,7 +1554,8 @@
               "media_id": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
               "type": "video",
               "generationId": "generation-1",
-              "variantId": "variant-1"
+              "variantId": "variant-1",
+              "duration": 2.5
             }
           }
         },
@@ -1979,13 +1981,15 @@
             "media_id": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
             "type": "video",
             "generationId": "generation-0",
-            "variantId": "variant-0"
+            "variantId": "variant-0",
+            "duration": 2.5
           },
           "continuation-8a4407f84b6809af497fd04e-asset-1": {
             "media_id": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
             "type": "video",
             "generationId": "generation-1",
-            "variantId": "variant-1"
+            "variantId": "variant-1",
+            "duration": 2.5
           }
         }
       },
