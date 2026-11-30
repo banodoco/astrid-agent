@@ -16,7 +16,7 @@ The bridge accepts a JSON object with a saved `bundle` and optional `config`, `r
 
 ## Row 3 snapshot projection (v1)
 
-Input `SEED.json` must be captured from one real revision and contain its saved App-provider `config`, `registry` (`{ "assets": ... }`) and `bundle` (the `parent.config.bundle` envelope). The adapter that exports these from an installed project is owned by row 3 and has not been verified here. This tool does not create journey snapshots. It fails on missing input, invalid bundle, missing image/video/audio clips or an absent/mispositioned edited clip. The supplied SHAs must identify the actual installed snapshot sources, not the worker's arbitrary checkout. Run offline with `ASTRID_APP_ROOT` naming the App checkout supplying the parser, provider and loader:
+Input `SEED.json` must be captured from one real revision and contain its saved App-provider `config`, `registry` (`{ "assets": ... }`) and `bundle` (the `parent.config.bundle` envelope). The adapter that exports these from an installed project is owned by row 3 and has not been verified here. This tool does not create journey snapshots. It fails on missing input, invalid bundle, missing image/video/audio config clips or an absent/mispositioned edited clip in config and clipOrder. It does not require an App action for the edited clip. The supplied SHAs must identify the actual installed snapshot sources, not the worker's arbitrary checkout. Run offline with `ASTRID_APP_ROOT` naming the App checkout supplying the parser, provider and loader:
 
 ```sh
 cd /home/user/codex/q5/astrid-app
@@ -39,7 +39,7 @@ The placement create/unplace variants use `placement_ready=True`, which adds a v
 
 Parent media swap/duplicate uses `no_video_file=True`: the same generated video remains on disk and is identified by its digest, while the registry omits the local file codec because the native duplicate contract rejects that codec. Old and replacement catalog selections are synthetic; the results do not prove Runtime admission.
 
-`timeline.init` starts with a pristine empty document, then deliberately creates the two tracks, adds all three generated media via native media-add commands using synthetic catalog selections, and copies the actual locally refreshed transcript envelope before saving and opening. The initialization is not itself a publication, and the following media selections are not Runtime-authenticated.
+`timeline.init` starts with a pristine empty document, then deliberately creates the two tracks, adds all three generated media via native media-add commands using synthetic catalog selections, and constructs a new transcript envelope using `record_choice` before saving and opening. The earlier refresh has associations for `audio` and `Q`; this independently constructed envelope has `audio` only. The initialization is not itself a publication, and the following media selections are not Runtime-authenticated.
 
 The producer-guard three-media witness deliberately reuses a portable synthetic guard pin and follows it with a real move. It checks the guard record has a dependency and no writes and then opens the saved resulting draft. Its pin is not verified against the fixture by Runtime; it does not prove an accepted producer publication.
 
