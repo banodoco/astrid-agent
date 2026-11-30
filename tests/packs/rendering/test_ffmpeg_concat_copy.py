@@ -119,6 +119,59 @@ def test_conformant_cut_list_is_stream_copied(tmp_path: Path) -> None:
     assert _stream_md5(out) == _concat_source_md5(tmp_path, len(counts))
 
 
+def test_protocol_render_probes_each_input_once_and_reuses_support(tmp_path: Path, monkeypatch) -> None:
+    counts = [30, 24, 36, 12, 48, 24, 24, 30, 18, 24, 36]
+    request, _timeline, _total = _fixture(tmp_path, counts)
+    real_probe = ffmpeg_run.ffprobe_metadata_strict
+    real_support = ffmpeg_run.strict_support
+    calls: list[Path] = []
+    support_calls = 0
+
+    def counted(path):
+        calls.append(Path(path).resolve())
+        return real_probe(path)
+
+    def counted_support(*args, **kwargs):
+        nonlocal support_calls
+        support_calls += 1
+        return real_support(*args, **kwargs)
+
+    monkeypatch.setattr(ffmpeg_run, "ffprobe_metadata_strict", counted)
+    monkeypatch.setattr(ffmpeg_run, "strict_support", counted_support)
+    monkeypatch.setattr(ffmpeg_run.remotion_backend, "_render_provenance_payload", lambda **_kw: {})
+    monkeypatch.setattr(ffmpeg_run.remotion_backend, "_effective_registry_state", lambda *_a, **_kw: None)
+
+    ffmpeg_run._protocol_render(request, workspace=tmp_path)
+
+    inputs = {(tmp_path / f"v{i}.mp4").resolve() for i in range(len(counts))}
+    inputs.add((tmp_path / "music.wav").resolve())
+    output = (tmp_path / "outputs/out.mp4").resolve()
+    assert set(calls) == inputs | {output}
+    assert all(calls.count(path) == 1 for path in inputs)
+    assert calls.count(output) == 1  # output validation remains fresh
+    assert support_calls == 1
+
+
+def test_protocol_render_reprobes_changed_clip_on_next_render(tmp_path: Path, monkeypatch) -> None:
+    request, _timeline, _total = _fixture(tmp_path, [24] * 11)
+    real_probe = ffmpeg_run.ffprobe_metadata_strict
+    calls: list[Path] = []
+
+    def counted(path):
+        calls.append(Path(path).resolve())
+        return real_probe(path)
+
+    monkeypatch.setattr(ffmpeg_run, "ffprobe_metadata_strict", counted)
+    monkeypatch.setattr(ffmpeg_run.remotion_backend, "_render_provenance_payload", lambda **_kw: {})
+    monkeypatch.setattr(ffmpeg_run.remotion_backend, "_effective_registry_state", lambda *_a, **_kw: None)
+    ffmpeg_run._protocol_render(request, workspace=tmp_path)
+    changed = (tmp_path / "v0.mp4").resolve()
+    _clip(changed, 7, 24)
+    ffmpeg_run._protocol_render(request, workspace=tmp_path)
+
+    assert calls.count(changed) == 2
+
+
 def test_a_different_size_falls_back_to_the_filter_graph(tmp_path: Path) -> None:
     counts = [24, 24, 24]
     request, _timeline, total = _fixture(tmp_path, counts, odd=1)
