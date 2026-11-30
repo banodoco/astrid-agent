@@ -156,7 +156,7 @@ def test_normal_discovery_admits_package_metadata_and_quarantines_incompatible_a
     from astrid.core.pack.discovery import discover_pack_metadata
 
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(exist_ok=True)
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     monkeypatch.delenv("ASTRID_PACKS_PATH", raising=False)
     monkeypatch.setenv("ASTRID_SOURCE_STATE", str(tmp_path / "source-state.json"))
