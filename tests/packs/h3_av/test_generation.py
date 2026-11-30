@@ -697,6 +697,43 @@ def test_resolved_job_view_separates_requested_latent_and_delivered_occurrences(
     assert view["resource_estimate"] == preparation["resource_estimate"]
 
 
+
+def test_resolved_job_view_reports_continuation_timing_on_output_frame_clock(monkeypatch):
+    from fractions import Fraction
+    from types import SimpleNamespace
+    from astrid.packs.h3_av.shared import contributions
+    from astrid.packs.h3_av.shared.stages import _resolved_job_view
+    from astrid.packs.h3_av.shared.timing import plan_continuation
+
+    snapshot = SimpleNamespace(as_dict=lambda: {"node_requirements": [], "model_requirements": []})
+    monkeypatch.setattr(contributions, "snapshot_from_job", lambda job: snapshot)
+    monkeypatch.setattr(contributions, "selected_provider_metadata", lambda snapshot: [])
+    timing = plan_continuation(source_end=Fraction(57, 24), output_duration=4).to_dict()
+    job = {
+        "canvas": {"width": 1024, "height": 576, "frames": 96},
+        "placed": [], "conditioning": [], "prompt": "continue",
+        "contribution_snapshot": {"digest": "a" * 64},
+        # Projection-only witness, not a claim that continuation edits are admitted.
+        "grants": [{"id": "edit", "stream": "video", "interval": [58, 62],
+                    "action": "generate"}],
+    }
+    preparation = {"job": job, "job_digest": "b" * 64, "intent_digest": "c" * 64,
+                   "mask_schedule": {}}
+    compilation = {"compilation_digest": "d" * 64, "continuation_timing": timing,
+                   "workflow_inputs": {"prompt": "continue"}, "capabilities": {}}
+    view = _resolved_job_view(preparation, compilation)
+    assert timing["context_frames"] == 39
+    assert timing["source_frames"] == 57
+    assert view["raw_sampled_frame_count"] == 90
+    assert view["delivered_frame_count"] == 96
+    # Raw chunk boundaries 39, 43, 47 map to output 57, 61, 65.
+    assert view["effective_video_latent_spans"] == [{
+        "grant": "edit", "requested_frames": [58, 62],
+        "effective_latent_spans": [[57, 61], [61, 65]],
+    }]
+    assert view["requested_grants"][0]["interval"] == [58, 62]
+
+
 def test_character_swap_sealed_view_uses_compilation_level_timing(tmp_path, monkeypatch):
     import subprocess
     from astrid.packs.h3_av.shared import generation

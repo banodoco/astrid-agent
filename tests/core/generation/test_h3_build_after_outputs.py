@@ -60,6 +60,8 @@ def test_h3_contribution_build_and_after_outputs_end_to_end(tmp_path):
     assert built["plan"]["resolved_job_view"]["contribution_snapshot_digest"] == built["plan"]["contribution_snapshot_digest"]
     assert built["plan"]["resolved_job_view"]["providers"] == built["plan"]["providers"]
     assert built["plan"]["resolved_job_view"]["provider_requirements"] == built["plan"]["provider_requirements"]
+    assert built["plan"]["resolved_job_view"]["raw_sampled_frame_count"] == 90
+    assert built["plan"]["resolved_job_view"]["delivered_frame_count"] == 96
     state = job_dir / "h3" / "build-state.json"
     assert state.is_file()
 
@@ -205,8 +207,11 @@ def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_rem
     # Model the Runtime CAS boundary: read back the exact bytes by the settled
     # object digest after local scratch is gone, then parse those stored bytes.
     cas = {association["content_hash"]: stored_envelope}
-    stored_manifest = json.loads(cas[association["content_hash"]])
     shutil.rmtree(job_dir)
+    shutil.rmtree(host_root)
+    shutil.rmtree(producer_root)
+    assert not any(root.exists() for root in (job_dir, host_root, producer_root))
+    stored_manifest = json.loads(cas[association["content_hash"]])
     primary_output = next(row for row in stored_manifest["outputs"] if row.get("ordinal") == 0)
     primary_association = {"output_port": "vibecomfy_run", "ordinal": 0, "role": "artifact",
                            "content_hash": f"sha256:{primary_output['sha256']}", "task_id": "task-1",
@@ -227,6 +232,13 @@ def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_rem
     assert built["plan"]["resolved_job_view"]["prompt"] == prompt
     assert view["resource_estimate"] == built["plan"]["resource_estimate"]
     assert view["providers"] == built["plan"]["providers"]
+    dry_view = built["plan"]["resolved_job_view"]
+    # The sealed view must survive settlement unchanged; only decoded
+    # reference measurements and actual delivered audio spans may enrich it.
+    assert {key: value for key, value in view.items() if key not in {"references", "audio"}} == {
+        key: value for key, value in dry_view.items() if key not in {"references", "audio"}}
+    assert {key: value for key, value in view.get("audio", {}).items()
+            if key != "actual_delivered_sample_spans"} == dry_view.get("audio", {})
     assert len(view["references"]) == len(built["plan"]["resolved_job_view"]["references"])
     for settled, dry_run in zip(view["references"], built["plan"]["resolved_job_view"]["references"]):
         assert all(settled.get(key) == value for key, value in dry_run.items())

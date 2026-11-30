@@ -206,12 +206,20 @@ def _resolved_job_view(preparation: Mapping[str, Any], compilation: Mapping[str,
     timing = compilation.get("generation_timing") or compilation.get("capabilities", {}).get("generation_timing") or {}
     raw = timing.get("raw_frames")
     frames = timing.get("requested_frames", job["canvas"]["frames"])
+    latent_origin = 0
+    # Continuation samples a context-bearing extension, not the full output.
+    # Project its latent chunks into the same output-frame clock as the grants.
+    continuation = compilation.get("continuation_timing")
+    if isinstance(continuation, Mapping):
+        raw = continuation["raw_extension_frames"]
+        frames = continuation["requested_output_frames"]
+        latent_origin = continuation["source_frames"] - continuation["context_frames"]
     chunks = []
     if type(raw) is int:
         cursor = 0
         while cursor < raw:
             width = 1 if cursor % 17 == 0 else min(4, 17 - cursor % 17)
-            chunks.append([cursor, min(raw, cursor + width)])
+            chunks.append([latent_origin + cursor, latent_origin + min(raw, cursor + width)])
             cursor += width
     video_influence = []
     for grant in job["grants"]:
