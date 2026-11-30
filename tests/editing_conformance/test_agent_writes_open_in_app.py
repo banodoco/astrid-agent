@@ -1084,9 +1084,29 @@ def assert_media_selection(loaded, pin, clip_id=None):
     assert asset.get('variantId') == pin['variant_id'], f'{alias} variantId'
 
 
-def assert_saved_references(saved):
+def registry_entries(bundle):
+    parent = bundle['parent']
+    scopes = [('parent', parent), ('parent/config', parent.get('config', {})),
+              *((f'shot:{shot_id}', shot['internal_timeline']) for shot_id, shot in bundle['shots'].items())]
+    for scope, timeline in scopes:
+        for alias, asset in timeline.get('registry', {}).get('assets', {}).items():
+            yield scope, (alias, asset.get('media_id'), asset.get('generationId'), asset.get('variantId'))
+
+
+def selection_entry(pin):
+    return pin['asset'], pin['object_id'], pin['generation_id'], pin['variant_id']
+
+
+def assert_saved_references(saved, expected_registry):
     from astrid.sdk.timeline.commit import _digest
     from astrid.sdk.timeline_transcript_refresh import resolve_asset_ids
+
+    catalog_media = {(alias, media) for alias, media, generation, variant in expected_registry
+                     if generation or variant}
+    for scope, entry in registry_entries(saved):
+        alias, media, generation, variant = entry
+        if generation is not None or variant is not None or (alias, media) in catalog_media:
+            assert entry in expected_registry, f'{scope}/{alias}: unexpected generation/variant reference {entry[1:]}'
 
     parent = saved['parent']
     holders = {'parent': parent, **{
@@ -1194,6 +1214,7 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
                      placement=None, dry_run=False, draft=None, use_source=source, use_document=None)
     assert cli_working._cmd_transcripts_refresh(args) == 0
     original = Checkout.load(checkout.path).bundle
+    expected_registry = {entry for _, entry in registry_entries(original)}
     ref = 'parent/clip:video'
     row = {'id': 'extra-image', 'clipType': 'text', 'track': 'picture',
            'at': 3, 'hold': 1, 'params': {'text': 'fixture'}}
@@ -1223,6 +1244,7 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         bootstrap = empty_document()
         bootstrap.update(project_id='p', timeline_id='fixture-init')
         original = bundle_from_document(bootstrap)
+        expected_registry.clear()
         init = capture_initialize(original, name='Fixture init', slug='fixture-init',
                                   output=GOLDEN['app_parent']['config']['output'])
         initial_plan = execute(original, [init])
@@ -1249,6 +1271,7 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
             pin = {'asset': identity, 'generation_id': 'fixture-' + identity, 'variant_id': 'fixture-' + identity,
                    'object_id': media_id, 'catalog_digest': 'sha256:' + {'image': 'a', 'video': 'b', 'audio': 'c'}[identity] * 64}
             item = {'selection': pin, 'media_type': mime, 'size': (tmp_path / filename).stat().st_size}
+            expected_registry.add(selection_entry(pin))
             if kind != 'image':
                 item['duration_seconds'] = 1
             media_row = {'id': identity, 'clipType': kind, 'track': track, 'asset': identity, 'at': at, 'hold': 1}
@@ -1366,6 +1389,7 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
                                                     pin, replacement, verified_media=verified)
         if operation == 'placement.unplace':
             created = command
+            expected_registry.add(selection_entry(pin))
             original = execute(original, [created], verified_media=verified).bundle
             command = capture_placement_unplace(original, 'occurrence:occ-A', 'placed-image', ownership='occurrence')
             verified = ()
@@ -1454,6 +1478,7 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
             {k: c[k] for k in fields if k in c} for c in before_parent['config']['clips']]
         with pytest.raises((AssertionError, KeyError)):
             assert_requested_parent_edit(operation, before_loaded)
+    expected_registry.update(selection_entry(item['selection']) for item in verified if 'selection' in item)
     plan = execute(original, [command, *extra_commands], verified_media=verified, inverse_records=inverse_records, closures=closures, resolve_inputs=resolver, schema_inputs=schema_inputs, realm_id=realm_id)
     assert plan.commands[0]['op'] == ('doc.patch' if operation == 'timeline.init' else operation)
     if operation == 'timeline.assembled-target':
@@ -1530,7 +1555,7 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         with pytest.raises(AssertionError):
             assert_text_binding(corrupted, text_pin)
     parent = saved['parent']
-    assert_saved_references(saved)
+    assert_saved_references(saved, expected_registry)
     if operation == 'occurrence.create':
         new_child = saved['shots']['fixture-born-shot']['internal_timeline']
         assert new_child['clips'] == []
