@@ -16,7 +16,7 @@ def setup():
 
 
 def run(tmp_path, receipt, collectors, validators, cleanup=lambda: None):
-    return execute(candidate=receipt['candidate'], expected=receipt['expected'], collectors=collectors,
+    return execute(candidate=receipt['candidate'], served=receipt['served'], expected=receipt['expected'], collectors=collectors,
                    validators=validators, evidence=tmp_path, cleanup=cleanup)
 
 
@@ -83,7 +83,7 @@ def test_independent_stage_runs_after_projection_failure_and_dependents_skip(tmp
     for name in ('failure', 'rollback'):
         original = collectors[name]
         collectors[name] = lambda receipt, name=name, original=original: (calls.append(name), original(receipt))[1]
-    report = execute(candidate=receipt['candidate'], expected=receipt['expected'], collectors=collectors,
+    report = execute(candidate=receipt['candidate'], served=receipt['served'], expected=receipt['expected'], collectors=collectors,
                      validators=validators, dependencies=dependencies, evidence=tmp_path, cleanup=lambda: None)
     assert calls == ['failure', 'rollback']
     assert report['stages']['before_projection'] == 'failed'
@@ -99,7 +99,7 @@ def test_independent_failures_are_all_recorded(tmp_path):
     dependencies['failure'] = ('admission', 'fixture')
     validators['before_projection'] = lambda _: ['missing bundle']
     validators['failure'] = lambda _: ['missing witness']
-    report = execute(candidate=receipt['candidate'], expected=receipt['expected'], collectors=collectors,
+    report = execute(candidate=receipt['candidate'], served=receipt['served'], expected=receipt['expected'], collectors=collectors,
                      validators=validators, dependencies=dependencies, evidence=tmp_path, cleanup=lambda: None)
     assert 'missing bundle' in report['failures']['before_projection']
     assert 'missing witness' in report['failures']['failure']

@@ -8,10 +8,8 @@ from __future__ import annotations
 import re
 
 if __package__:
-    from .journey_update_start import R15
     from .journey_ur_evidence import compare_stamps
 else:
-    from journey_update_start import R15
     from journey_ur_evidence import compare_stamps
 
 OPERATION = re.compile(r'^[0-9a-f]{32}$')
@@ -72,7 +70,7 @@ def failed_hosted_attempt_errors(record: dict, journal: dict, candidate: dict, s
         errors.append('staged version is not the candidate in the hosted transaction')
     installed, health = staged.get('tuple'), staged.get('health')
     health_identity = health.get('identity') if isinstance(health, dict) else None
-    if (type(candidate.get('release')) is not int or candidate['release'] <= 15
+    if (type(candidate.get('release')) is not int or (type(candidate.get('served_release')) is not int or candidate['release'] <= candidate['served_release'])
             or not isinstance(installed, dict) or installed.get('release') != candidate['release']
             or any(not isinstance(candidate.get(key), str) or re.fullmatch(r'[0-9a-f]{40}', candidate[key]) is None
                    or installed.get(key) != candidate[key] for key in ('agent', 'runtime'))
@@ -87,9 +85,9 @@ def failed_hosted_attempt_errors(record: dict, journal: dict, candidate: dict, s
     return errors
 
 
-def rollback_errors(*, request: dict, job: dict, journal: dict, before: dict, after: dict) -> list[str]:
+def rollback_errors(*, request: dict, job: dict, journal: dict, before: dict, after: dict, served: dict) -> list[str]:
     """Bind an accepted hosted request to its own rolled-back transaction and R15 identity."""
-    if any(not isinstance(value, dict) for value in (request, job, journal, before, after)):
+    if any(not isinstance(value, dict) for value in (request, job, journal, before, after, served)):
         return ['hosted request, job, journal and both installation observations are required']
     errors = []
     operation = request.get('operation_id')
@@ -112,9 +110,11 @@ def rollback_errors(*, request: dict, job: dict, journal: dict, before: dict, af
     else:
         errors.append('both Runtime health observations are required')
     prior_tuple, restored_tuple = before.get('tuple'), after.get('tuple')
-    if (not isinstance(prior_tuple, dict) or not isinstance(restored_tuple, dict)
+    if (type(served.get('release')) is not int or served['release'] < 1
+            or any(not isinstance(served.get(k), str) or not re.fullmatch(r'[0-9a-f]{40}', served[k]) for k in ('agent', 'runtime'))
+            or not isinstance(prior_tuple, dict) or not isinstance(restored_tuple, dict)
             or any(prior_tuple.get(k) != v or restored_tuple.get(k) != v
-                   for k, v in {'release': 15, 'agent': R15['agent'], 'runtime': R15['runtime']}.items())):
+                   for k, v in {k: served.get(k) for k in ('release', 'agent', 'runtime')}.items())):
         errors.append('restored release, Agent and Runtime are not the admitted R15 tuple')
     old = journal.get('old')
     candidate = journal.get('candidate')
@@ -135,7 +135,7 @@ def rollback_errors(*, request: dict, job: dict, journal: dict, before: dict, af
             errors.append(f'{phase} Runtime instance is missing')
         health = observation.get('health')
         identity = health.get('identity') if isinstance(health, dict) else None
-        if not isinstance(health, dict) or health.get('status') != 'ok' or not isinstance(identity, dict) or identity.get('release') != 15:
+        if not isinstance(health, dict) or health.get('status') != 'ok' or not isinstance(identity, dict) or identity.get('release') != served.get('release'):
             errors.append(f'{phase} R15 Runtime health is missing or unhealthy')
     return errors
 
@@ -169,7 +169,7 @@ def hosted_reupdate_errors(record: dict, candidate: dict, final: dict, first_ope
     health = final.get('health')
     identity = health.get('identity') if isinstance(health, dict) else None
     if (not isinstance(installed, dict) or type(candidate.get('release')) is not int
-            or candidate['release'] <= 15 or installed.get('release') != candidate['release']
+            or (type(candidate.get('served_release')) is not int or candidate['release'] <= candidate['served_release']) or installed.get('release') != candidate['release']
             or any(installed.get(key) != candidate.get(key) or not isinstance(candidate.get(key), str)
                    or re.fullmatch(r'[0-9a-f]{40}', candidate[key]) is None for key in ('agent', 'runtime'))
             or installed_hash(candidate) is None or final.get('manifest_sha256') != installed_hash(candidate)
@@ -181,7 +181,7 @@ def hosted_reupdate_errors(record: dict, candidate: dict, final: dict, first_ope
     return errors
 
 
-def projection_chain_errors(before: dict, saved: dict, rollback: dict, reupdate: dict, *, candidate: dict) -> list[str]:
+def projection_chain_errors(before: dict, saved: dict, rollback: dict, reupdate: dict, *, candidate: dict, served: dict) -> list[str]:
     """Check the saved candidate view, old Runtime reopen and the two explicit moves.
 
     Call only with snapshots individually validated against their captured seeds
@@ -191,13 +191,13 @@ def projection_chain_errors(before: dict, saved: dict, rollback: dict, reupdate:
         from .journey_update_projection import differences, expected_move
     else:
         from journey_update_projection import differences, expected_move
-    if not all(isinstance(value, dict) for value in (before, saved, rollback, reupdate, candidate)):
+    if not all(isinstance(value, dict) for value in (before, saved, rollback, reupdate, candidate, served)):
         return ['four projection snapshots and candidate are required']
     errors = []
     for name, snap, agent, app in (
-            ('before-update', before, R15['agent'], R15['app']),
+            ('before-update', before, served.get('agent'), served.get('app')),
             ('after-rollback', saved, candidate.get('agent'), candidate.get('app')),
-            ('after-rollback', rollback, R15['agent'], R15['app']),
+            ('after-rollback', rollback, served.get('agent'), served.get('app')),
             ('after-re-update', reupdate, candidate.get('agent'), candidate.get('app'))):
         if (type(snap.get('format_version')) is not int or snap['format_version'] != 1
                 or snap.get('snapshot') != name or snap.get('agent_sha') != agent or snap.get('app_sha') != app
@@ -235,10 +235,12 @@ def receipt_errors(receipt: dict) -> list[str]:
     import subprocess
     from pathlib import Path
     if __package__:
-        from .journey_update_start import admit_served_manifest, installed_manifest_bytes
+        from .journey_update_start import installed_manifest_bytes
+        from .journey_update_inputs import admit_served
         from .journey_update_projection import load_snapshot, compare
     else:
-        from journey_update_start import admit_served_manifest, installed_manifest_bytes
+        from journey_update_start import installed_manifest_bytes
+        from journey_update_inputs import admit_served
         from journey_update_projection import load_snapshot, compare
     if not isinstance(receipt, dict) or receipt.get('format') != 'astrid-r16-journey/v1':
         return ['missing or unsupported journey receipt']
@@ -252,7 +254,10 @@ def receipt_errors(receipt: dict) -> list[str]:
         if not isinstance(candidate, dict) or not re.fullmatch(r'[0-9a-f]{40}', candidate['app']):
             raise ValueError('candidate App identity missing')
         admission = s['admission']
-        admitted = admit_served_manifest(admission['manifest'].encode('utf-8'), served_app_sha=admission['served_app_sha'])
+        served_input = receipt['served']
+        admitted = admit_served(admission['manifest'].encode('utf-8'), release=served_input['release'], app=served_input['app'], observed_app=admission['served_app_sha'])
+        if candidate.get('served_release') != admitted['release']:
+            raise ValueError('candidate served release differs from admission')
         if admission['installed'] != admitted:
             raise ValueError('installed R15 identity differs from served admission')
         fixture = s['fixture']
@@ -295,7 +300,7 @@ def receipt_errors(receipt: dict) -> list[str]:
             installer_log=proof['installer_log'], port=proof['port'],
             candidate_instance=failed['staged']['runtime_instance_id'], candidate_release=candidate['release'], served_release=admitted['release']))
         errors.extend('rollback: ' + e for e in rollback_errors(request=failed['record']['request'], job=rollback['job'],
-                      journal=journal, before=baseline['installed'], after=rollback['installed']))
+                      journal=journal, before=baseline['installed'], after=rollback['installed'], served=admitted))
         import hashlib
         r15_installed_hash = hashlib.sha256(installed_manifest_bytes(admission['manifest'].encode('utf-8'))).hexdigest()
         for observation in (baseline['installed'], rollback['installed']):
@@ -326,7 +331,7 @@ def receipt_errors(receipt: dict) -> list[str]:
                 seed.write_text(json.dumps(item['seed']), encoding='utf-8')
                 output.write_text(json.dumps(item['snapshot']), encoding='utf-8')
                 snapshots.append(load_snapshot(output, snapshot=snapshot, agent_sha=identity['agent'], app_sha=identity['app'], seed=seed))
-        errors.extend(projection_chain_errors(*snapshots, candidate=candidate))
+        errors.extend(projection_chain_errors(*snapshots, candidate=candidate, served=admitted))
         comparison = compare([snapshots[0], snapshots[2], snapshots[3]], expected=receipt['expected'], candidate_saved=snapshots[1]['projection'])
         if not comparison['ok']:
             errors.append('projection differs from independently captured expected state')

@@ -30,14 +30,14 @@ class JourneyError(RuntimeError):
     """A stage or complete receipt failed; no successful result is returned."""
 
 
-def run(*, candidate, expected, installer, hosted, runtime, projection):
+def run(*, candidate, served, expected, installer, hosted, runtime, projection):
     """Execute all stages exactly once in order and validate the resulting receipt."""
     collaborators = {'admission': installer, 'fixture': runtime, 'before_projection': projection,
                      'update': hosted, 'candidate_save': runtime, 'candidate_projection': projection,
                      'baseline': installer, 'failure': hosted, 'rollback': runtime,
                      'rollback_projection': projection, 'old_edit': runtime, 'reupdate': hosted,
                      'final_projection': projection}
-    receipt = {'format': 'astrid-r16-journey/v1', 'candidate': deepcopy(candidate),
+    receipt = {'format': 'astrid-r16-journey/v1', 'candidate': deepcopy(candidate), 'served': deepcopy(served),
                'expected': deepcopy(expected), 'stages': []}
     for name in STAGES:
         try:

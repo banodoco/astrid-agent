@@ -53,7 +53,7 @@ def complete_receipt():
         'reupdate': {'record': final['record'], 'installed': final['final'], 'served_app_sha': candidate['app']},
         'final_projection': projection('reupdate', 'r3'),
     }
-    return {'format': 'astrid-r16-journey/v1', 'candidate': candidate,
+    return {'format': 'astrid-r16-journey/v1', 'candidate': candidate, 'served': {'release': 15, 'app': R15['app']},
             'stages': [{'stage': k, **records[k]} for k in STAGES],
             'expected': {'before-update': projections['before']['projection'], 'after-rollback': projections['rollback']['projection'], 'after-re-update': projections['reupdate']['projection']}}
 
@@ -110,4 +110,41 @@ def test_candidate_save_and_forced_rollback_share_one_update():
 def test_malformed_projection_seed_fails_closed():
     data = complete_receipt()
     data['stages'][STAGES.index('final_projection')]['seed'] = {}
+    assert receipt_errors(data)
+
+
+def test_receipt_binds_selected_release_for_another_upgrade():
+    data = complete_receipt()
+    # Rebuild the candidate and served manifest hashes after changing releases.
+    candidate = data['candidate']
+    candidate['served_release'], candidate['release'] = 31, 32
+    candidate_manifest = json.loads(candidate['manifest'])
+    candidate_manifest['release'] = 32
+    candidate['manifest'] = json.dumps(candidate_manifest)
+    candidate['manifest_sha256'] = hashlib.sha256(candidate['manifest'].encode()).hexdigest()
+    data['served']['release'] = 31
+    stages = {row['stage']: row for row in data['stages']}
+    admission = stages['admission']
+    manifest = json.loads(admission['manifest'])
+    manifest['release'] = 31
+    admission['manifest'] = json.dumps(manifest)
+    admission['installed']['release'] = 31
+    admission['installed']['manifest_sha256'] = hashlib.sha256(admission['manifest'].encode()).hexdigest()
+    from scripts.journey_update_start import installed_manifest_bytes
+    old_hash = hashlib.sha256(installed_manifest_bytes(admission['manifest'].encode())).hexdigest()
+    new_hash = hashlib.sha256(installed_manifest_bytes(candidate['manifest'].encode())).hexdigest()
+    for observation in (stages['baseline']['installed'], stages['rollback']['installed']):
+        observation['tuple']['release'] = observation['health']['identity']['release'] = 31
+        observation['manifest_sha256'] = old_hash
+    for stage, key in (('update', 'installed'), ('failure', 'staged'), ('reupdate', 'installed')):
+        observation = stages[stage][key]
+        observation['tuple']['release'] = observation['health']['identity']['release'] = 32
+        observation['manifest_sha256'] = new_hash
+    stages['failure']['journal']['candidate']['identity']['release'] = 32
+    job = stages['rollback']['job']
+    job['old_identity']['release'], job['target_release'] = 31, 32
+    proof = stages['failure']['fault']['proof']
+    proof['installer_log'] = proof['installer_log'].replace('Release 15.', 'Release 31.')
+    assert receipt_errors(data) == []
+    data['served']['release'] = 30
     assert receipt_errors(data)

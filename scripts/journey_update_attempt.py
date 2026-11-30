@@ -108,7 +108,7 @@ def forced_cycle(*, root, data, evidence, fixture, before, baseline, app, r15_ap
     """Save inside one forced update, then verify and edit the restored R15."""
     fault_dir, evidence = evidence / 'fault', evidence / 'failure'
     state = {}
-    candidate = {**candidate, 'release': json.loads(raw)['release'], 'manifest': raw.decode('utf-8')}
+    candidate = {**candidate, 'served_release': baseline['tuple']['release'], 'release': json.loads(raw)['release'], 'manifest': raw.decode('utf-8')}
 
     def save_and_project():
         report['active_stage'] = 'candidate_save'
@@ -187,7 +187,7 @@ def forced_cycle(*, root, data, evidence, fixture, before, baseline, app, r15_ap
         journey.wait_ready(data)
         restored = observe(root, data)
         errors = rollback_errors(request=record['request'], job=job, journal=journal,
-                                 before=baseline, after=restored)
+                                 before=baseline, after=restored, served=baseline['tuple'])
         routes, types = hosted.page_routes(r15_app / 'dist')
         routes.update(hosted.release_routes(r15_app, (r15_app / 'public/install-manifest.json').read_bytes()))
         with hosted.Intercept(routes, python=sys.executable, types=types):
@@ -272,7 +272,7 @@ def forced_cycle(*, root, data, evidence, fixture, before, baseline, app, r15_ap
 def assemble_receipt(*, evidence, admission, fixture, baseline, state, candidate, raw, reupdate, final):
     """Assemble the complete receipt only from retained stage observations."""
     from .journey_update_receipts import receipt_errors
-    identity = {**candidate, 'release': json.loads(raw)['release'], 'manifest': raw.decode('utf-8')}
+    identity = {**candidate, 'served_release': admission['installed']['release'], 'release': json.loads(raw)['release'], 'manifest': raw.decode('utf-8')}
     saved, edited = state['candidate_fixture'], state['old_fixture']
     def projection(name, revision):
         folder = evidence / name
@@ -311,7 +311,7 @@ def assemble_receipt(*, evidence, admission, fixture, baseline, state, candidate
         'reupdate': {'record': reupdate, 'installed': final, 'served_app_sha': identity['app']},
         'final_projection': final_projection,
     }
-    receipt = {'format': 'astrid-r16-journey/v1', 'candidate': identity,
+    receipt = {'format': 'astrid-r16-journey/v1', 'candidate': identity, 'served': {'release': admission['installed']['release'], 'app': admission['installed']['app']},
                'expected': {'before-update': initial_projection, 'after-rollback': expected_candidate,
                             'after-re-update': expected_final},
                'stages': [{'stage': name, **rows[name]} for name in STAGES]}
@@ -421,7 +421,7 @@ def collect(*, candidate, app, r15_app, agent, run_root, evidence):
                 from .journey_update_receipts import hosted_reupdate_errors
                 journey.wait_ready(data)
                 final = observe(root, data)
-                candidate_identity = {**candidate, 'release': manifest['release'], 'manifest': raw.decode('utf-8')}
+                candidate_identity = {**candidate, 'served_release': admission['installed']['release'], 'release': manifest['release'], 'manifest': raw.decode('utf-8')}
                 errors = hosted_reupdate_errors(reupdate, candidate_identity, final,
                                                 state['record']['request']['operation_id'])
                 if errors:

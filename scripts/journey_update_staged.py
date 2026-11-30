@@ -18,7 +18,7 @@ def _write(path: Path, value: dict) -> None:
     os.replace(temporary, path)
 
 
-def execute(*, candidate, expected, collectors, validators, evidence: Path, cleanup,
+def execute(*, candidate, served, expected, collectors, validators, evidence: Path, cleanup,
             dependencies=None):
     """Run stages whose dependencies passed, retaining evidence and failures.
 
@@ -27,7 +27,7 @@ def execute(*, candidate, expected, collectors, validators, evidence: Path, clea
     The complete receipt checker remains the only route to a pass.
     """
     evidence.mkdir(parents=True, exist_ok=True)
-    receipt = {'format': 'astrid-r16-journey/v1', 'candidate': deepcopy(candidate),
+    receipt = {'format': 'astrid-r16-journey/v1', 'candidate': deepcopy(candidate), 'served': deepcopy(served),
                'expected': deepcopy(expected), 'stages': []}
     legacy_order = dependencies is None
     if legacy_order:

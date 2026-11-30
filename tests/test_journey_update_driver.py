@@ -31,7 +31,7 @@ def invoke(*, fail=None, invalid=None, corrupt=None):
         data['stages'][STAGES.index(corrupt)] = {'stage': corrupt}
     fake = Fake(data, calls, fail=fail, invalid=invalid)
     def run_it():
-        return run(candidate=data['candidate'], expected=data['expected'], installer=fake,
+        return run(candidate=data['candidate'], served=data['served'], expected=data['expected'], installer=fake,
                    hosted=fake, runtime=fake, projection=fake)
     return data, calls, run_it
 

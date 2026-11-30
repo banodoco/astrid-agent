@@ -21,7 +21,7 @@ def evidence():
               'runtime_instance_id': 'first', 'health': health}
     after = copy.deepcopy(before)
     after['runtime_instance_id'] = 'second'
-    return dict(request=request, job=job, journal=journal, before=before, after=after)
+    return dict(request=request, job=job, journal=journal, before=before, after=after, served={**R15, 'release': 15})
 
 
 def test_exact_hosted_operation_and_restored_tuple_pass():
@@ -59,7 +59,7 @@ def reupdate_evidence():
     data = evidence()
     request = {**data['request'], 'operation_id': 'e' * 32}
     raw = json.dumps({'release': 16, 'agent': {'sha': 'f' * 40}, 'runtime': {'sha': '9' * 40}})
-    candidate = {'release': 16, 'agent': 'f' * 40, 'runtime': '9' * 40,
+    candidate = {'served_release': 15, 'release': 16, 'agent': 'f' * 40, 'runtime': '9' * 40,
                  'manifest': raw, 'manifest_sha256': hashlib.sha256(raw.encode()).hexdigest()}
     record = {'request': request, 'final': {'state': 'terminal', 'operation_id': 'e' * 32, 'outcome': 'updated'},
               'served': {'/install': 1, '/install-manifest.json': 1}, 'intercept_reverted': True}
@@ -118,7 +118,7 @@ def projection_evidence():
             'saved': snap('after-rollback', candidate['agent'], candidate['app'], edit1),
             'rollback': snap('after-rollback', R15['agent'], R15['app'], copy.deepcopy(edit1)),
             'reupdate': snap('after-re-update', candidate['agent'], candidate['app'], edit2),
-            'candidate': candidate}
+            'candidate': candidate, 'served': R15}
 
 
 def test_projection_chain_checks_the_two_documented_moves():

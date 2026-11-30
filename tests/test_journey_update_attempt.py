@@ -43,7 +43,7 @@ def setup_attempt(tmp_path, monkeypatch, fail=None):
     monkeypatch.setattr(attempt.hosted, 'Intercept', lambda *args, **kwargs: nullcontext())
     (tmp_path / 'r15/public').mkdir(parents=True)
     (tmp_path / 'r15/public/install-manifest.json').write_text('{}')
-    monkeypatch.setattr(attempt.live, 'install_release15', lambda **kwargs: {'ok': True})
+    monkeypatch.setattr(attempt.live, 'install_release15', lambda **kwargs: {'ok': True, 'installed': {'release': 15, 'app': attempt.R15['app']}})
     monkeypatch.setattr(attempt.gates, 'admission', lambda x: [])
     monkeypatch.setattr(attempt, 'media_files', lambda *args: None)
     def fixture(**kwargs):
