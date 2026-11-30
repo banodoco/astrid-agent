@@ -24,6 +24,14 @@ from typing import Any, Mapping
 _PACK = "_h3_av_pack"
 
 
+class _SettledOutputs(list):
+    """List-compatible output replacement with optional host-owned evidence."""
+
+    def __init__(self, outputs, producer_evidence):
+        super().__init__(outputs)
+        self.producer_evidence = producer_evidence
+
+
 def _pack():
     """The h3_av package, loaded once from this file's pack root under a private name."""
     module = sys.modules.get(_PACK)
@@ -277,6 +285,15 @@ def after_outputs(job_dir, inputs, files, outputs, *, engine=None):
     work = _state_dir(job_dir)
     state = stages.load_build_state(work)
     preparation, source = state["preparation"], state["source"]
+    stored_plan = state.get("plan") if isinstance(state.get("plan"), Mapping) else {}
+    compilation = stages.load_compilation_manifest(
+        work, expected_digest=stored_plan.get("compilation_digest"),
+        expected_request_digest=state["request_digest"],
+    )
+    canonical_plan = stages._sealed_plan(compilation, preparation=preparation)
+    view = canonical_plan.get("resolved_job_view")
+    if not isinstance(view, Mapping) or stored_plan.get("resolved_job_view") != view:
+        raise ValueError("H3 settled resolved-job view differs from its authenticated preparation and compilation")
     composition = compose_candidate(preparation=preparation, generated=outputs[0], source=source,
                                     out_dir=work / "compose")
     verification = verify_candidate(preparation=preparation, composition=composition, source=source,
@@ -284,14 +301,24 @@ def after_outputs(job_dir, inputs, files, outputs, *, engine=None):
     # Keep the path-free sealed view with settled verification. The separate
     # CPU re-decode derives the VHS frame count from the exact managed bytes and
     # leaves the metadata upper-bound estimate distinct.
-    if isinstance(state.get("plan", {}).get("reference_view"), Mapping):
+    if isinstance(canonical_plan.get("reference_view"), Mapping):
         verification["reference_view"] = stages._settled_reference_view(
-            state["plan"]["reference_view"], reference_assets=state.get("reference_assets", {}), workdir=work,
+            canonical_plan["reference_view"], reference_assets=state.get("reference_assets", {}), workdir=work,
             composition=composition.get("composition") if isinstance(composition, Mapping) else None,
         )
+    settled_view = dict(view)
+    if isinstance(verification.get("reference_view"), Mapping):
+        settled_view["references"] = verification["reference_view"].get("references", [])
+        if "audio" in verification["reference_view"]:
+            settled_view["audio"] = verification["reference_view"]["audio"]
+    verification["resolved_job_view"] = settled_view
     facts.write_json_atomic(work / "verify.json", verification)
     _continuation_take(work, state, composition, facts)
-    return [composition["candidate"]["path"], *outputs[1:]]
+    return _SettledOutputs([composition["candidate"]["path"], *outputs[1:]], {
+        "authority": {key: view[key] for key in (
+            "request_digest", "job_digest", "compilation_digest", "contribution_snapshot_digest")},
+        "view": settled_view,
+    })
 
 
 def _continuation_take(work, state, composition, facts) -> None:
