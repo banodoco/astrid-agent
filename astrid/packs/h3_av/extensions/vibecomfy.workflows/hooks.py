@@ -330,6 +330,15 @@ def after_outputs(job_dir, inputs, files, outputs, *, engine=None, execution_con
     state = stages.load_build_state(work, **({"execution_context": execution_context}
                                             if execution_context is not None else {}))
     preparation, source = state["preparation"], state["source"]
+    stored_plan = state.get("plan") if isinstance(state.get("plan"), Mapping) else {}
+    compilation = stages.load_compilation_manifest(
+        work, expected_digest=stored_plan.get("compilation_digest"),
+        expected_request_digest=state["request_digest"],
+    )
+    canonical_plan = stages._sealed_plan(compilation, preparation=preparation)
+    view = canonical_plan.get("resolved_job_view")
+    if not isinstance(view, Mapping) or stored_plan.get("resolved_job_view") != view:
+        raise ValueError("H3 settled resolved-job view differs from its authenticated preparation and compilation")
     composition = compose_candidate(preparation=preparation, generated=outputs[0], source=source,
                                     out_dir=work / "compose")
     verification = verify_candidate(preparation=preparation, composition=composition, source=source,
@@ -337,20 +346,31 @@ def after_outputs(job_dir, inputs, files, outputs, *, engine=None, execution_con
     # Keep the path-free sealed view with settled verification. The separate
     # CPU re-decode derives the VHS frame count from the exact managed bytes and
     # leaves the metadata upper-bound estimate distinct.
-    if isinstance(state.get("plan", {}).get("reference_view"), Mapping):
+    if isinstance(canonical_plan.get("reference_view"), Mapping):
         verification["reference_view"] = stages._settled_reference_view(
-            state["plan"]["reference_view"], reference_assets=state.get("reference_assets", {}), workdir=work,
+            canonical_plan["reference_view"], reference_assets=state.get("reference_assets", {}), workdir=work,
             composition=composition.get("composition") if isinstance(composition, Mapping) else None,
         )
+    settled_view = dict(view)
+    if isinstance(verification.get("reference_view"), Mapping):
+        settled_view["references"] = verification["reference_view"].get("references", [])
+        if "audio" in verification["reference_view"]:
+            settled_view["audio"] = verification["reference_view"]["audio"]
+    verification["resolved_job_view"] = settled_view
     facts.write_json_atomic(work / "verify.json", verification)
     _continuation_take(work, state, composition, facts)
     paths = [composition["candidate"]["path"], *outputs[1:]]
-    if execution_context is None:
-        return paths
-    # Recheck before returning publication evidence as well as before compose.
-    # A worker-saved context or replacement digest is never consulted.
-    commitment = stages.verify_build_execution_context(state, execution_context)
-    return _SettledOutputs(paths, build_commitments={commitment["output_role"]: commitment})
+    build_commitments = None
+    if execution_context is not None:
+        # Recheck before returning publication evidence as well as before compose.
+        # A worker-saved context or replacement digest is never consulted.
+        commitment = stages.verify_build_execution_context(state, execution_context)
+        build_commitments = {commitment["output_role"]: commitment}
+    return _SettledOutputs(paths, {
+        "authority": {key: view[key] for key in (
+            "request_digest", "job_digest", "compilation_digest", "contribution_snapshot_digest")},
+        "view": settled_view,
+    }, build_commitments=build_commitments)
 
 
 def _continuation_take(work, state, composition, facts) -> None:

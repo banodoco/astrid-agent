@@ -376,8 +376,17 @@ def _materialize_managed_generation_result(
         rebased["output_port"] = "vibecomfy_run"
         rebased_outputs.append(rebased)
     output_commitments = {}
+    workflow_hook_evidence = None
+    evidence_contract = getattr(after_outputs, "producer_evidence", None) if after_outputs is not None else None
+    if evidence_contract is not None:
+        rebased_payload["evidence"]["producer"]["workflow_hook_evidence_required"] = dict(evidence_contract)
     if after_outputs is not None and rebased_outputs:
         hook_result = after_outputs([managed_root / row["path"] for row in rebased_outputs])
+        workflow_hook_evidence = getattr(hook_result, "producer_evidence", None)
+        if evidence_contract is None and workflow_hook_evidence is not None:
+            raise AstridValueError("workflow hook returned producer evidence without an entry opt-in")
+        if evidence_contract is not None and workflow_hook_evidence is None:
+            raise AstridValueError("workflow hook omitted producer evidence required by its entry opt-in")
         commitments = getattr(hook_result, "build_commitments", None)
         if commitments is not None:
             from astrid.core.execution.build_commitment import bind_output_commitments
@@ -402,6 +411,23 @@ def _materialize_managed_generation_result(
             row.update(sha256=hashlib.sha256(data).hexdigest(), bytes=len(data))
             row.pop("hash_check", None)  # compared the producer's bytes, not the hook's
     rebased_payload["outputs"] = rebased_outputs
+    if workflow_hook_evidence is not None:
+        from astrid.core.generation.workflows import seal_hook_evidence
+        authority = {
+            "task_id": result.task_id,
+            "attempt_id": result.attempt_id,
+            "primary_output_sha256": next((row["sha256"] for row in rebased_outputs
+                                            if row.get("ordinal") == 0), None),
+        }
+        if not authority["primary_output_sha256"]:
+            raise AstridValueError("workflow producer evidence has no settled primary output authority")
+        try:
+            # The digest binds both the hook value and its host-established output authority.
+            sealed = seal_hook_evidence(workflow_hook_evidence, capability=evidence_contract["capability"],
+                                        max_bytes=evidence_contract["max_bytes"], authority=authority)
+        except (TypeError, ValueError) as exc:
+            raise AstridValueError(f"workflow producer evidence is invalid: {exc}") from exc
+        workflow_hook_evidence = sealed
     if source_snapshot is None and "source" not in result.inputs and workflow_path.is_file():
         original = workflow_path.with_name("source.json") if workflow_path.suffix == ".py" else workflow_path
         if original.is_file():
@@ -543,7 +569,13 @@ def _materialize_managed_generation_result(
     ]
     # Exact source/settings bytes are opaque artifacts; only observations are
     # redacted. Do not rewrite source bytes to hide facts or claim a new hash.
-    rebased_payload["evidence"] = redact_evidence(rebased_payload["evidence"])
+    redacted_evidence = redact_evidence(rebased_payload["evidence"])
+    if workflow_hook_evidence is not None:
+        producer_evidence = redacted_evidence.setdefault("producer", {})
+        if not isinstance(producer_evidence, dict):
+            raise AstridValueError("redacted producer evidence is malformed")
+        producer_evidence["workflow_hook_evidence"] = workflow_hook_evidence
+    rebased_payload["evidence"] = redacted_evidence
     staged_envelope = managed_storage_root / "managed-generation-result.json"
     staged_envelope.parent.mkdir(parents=True, exist_ok=True)
     staged_envelope.write_text(
@@ -627,6 +659,8 @@ def _materialize_managed_generation_result(
             warnings=list(staged.warnings),
             managed_generation_result=rebased_payload,
             managed_generation_result_path=envelope_ref,
+            **({"producer_hook_evidence_required": dict(evidence_contract)}
+               if evidence_contract is not None else {}),
         ),
     )
 
@@ -774,7 +808,9 @@ def _after_outputs(spec: Any) -> Any:
                "job_dir": job.get("job_dir")}
     if job.get("execution_context") is not None:
         run_job["execution_context"] = job["execution_context"]
-    return lambda outputs: engine.finish(run_job, outputs)
+    callback = lambda outputs: engine.finish(run_job, outputs)
+    callback.producer_evidence = row.get("producer_evidence") if row else None
+    return callback
 
 
 class _AttachedServer:
