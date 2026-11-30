@@ -6,6 +6,8 @@ Attempt 1 of hosted run `46438620813` on 30 November 2026 tested Agent `e25d5753
 
 The artifact's `coverage.json` is a byte-for-byte copy of the historical offline inventory for Agent `f2d7797cae2ac850224f03948e82b62c8d93b27b`. That offline run also recorded 109 passed and 2 failed. The additional restructure parent-envelope assertion at `41584528` passed a focused rerun. The hosted results predate the review fixes for missed edits, child-envelope coverage and media identity assertions.
 
+The workflow's `by-id.json` maps pytest node IDs to pytest outcomes. A passing outcome alone does not establish that a writer entrypoint ran or that a write persisted; the artifact is not a writer-entry record.
+
 ## Previous hosted run after round 1
 
 [Hosted run 46443819944](https://github.com/banodoco/astrid-agent/actions/runs/46443819944) tested Agent `1e6e86c3bdea2a5fbabeb498af82c1b531fd956d` with App `50c65a173f190c1133d71f4aacb86d0a2b0f99ca`: 109 passed and the same two track failures. It predates the round 2 changes.

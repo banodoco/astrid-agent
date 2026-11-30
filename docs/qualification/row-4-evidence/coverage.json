@@ -835,5 +835,26 @@
       "aec1cc2ae58bc52afdae46b6cc47d51031e8b4e5",
       "2938eb243eca75bb69f78d6cce8a88d3a87c4fdc"
     ]
+  },
+  "reporting_provenance": {
+    "sha_field_meanings": {
+      "agent_sha": "Agent candidate revision associated with this checked-in coverage inventory.",
+      "proof.agent_sha": "Agent revision on which the aggregate offline harness recorded proof.new_test_passed and proof.new_test_failed."
+    },
+    "coverage_inventory": {
+      "source": "checked-in docs/qualification/row-4-evidence/coverage.json",
+      "behavior": "The workflow copies this file unchanged into each artifact; it is a static evidence inventory, not generated from that workflow run.",
+      "historical_run_fields": [
+        "agent_sha",
+        "app_sha",
+        "environment",
+        "proof",
+        "mutation_matrix"
+      ]
+    },
+    "by_id_artifact": {
+      "source": "pytest collection and per-phase reports from the workflow run",
+      "meaning": "Flat node ID to pytest outcome mapping; pass does not establish writer entrypoint execution or persistence."
+    }
   }
 }

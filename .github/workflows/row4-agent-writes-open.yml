@@ -140,6 +140,7 @@ jobs:
         shell: bash
         run: |
           {
+            printf 'by-id.json records pytest node outcomes; it is not a record of writer entrypoint execution or persistence.\n'
             printf 'Agent commit: %s\n' "$(git rev-parse HEAD)"
             printf 'App commit: %s\n' "$(git -C "$ASTRID_APP_ROOT" rev-parse HEAD)"
             node --version
