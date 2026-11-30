@@ -656,6 +656,23 @@ class RenderService:
             target,
             kind=policy.kind,
         )
+        if (
+            policy.kind == "renderer"
+            and candidate.manifest.capabilities.get("support_during_render") is True
+        ):
+            # This renderer re-evaluates support before it writes any output.
+            # Defer the dynamic check to that same render child.
+            report = SupportReport(
+                schema_version=SCHEMA_VERSION,
+                supported=True,
+                reasons=[],
+                features={},
+                alternatives=[],
+                backend=candidate.id,
+                backend_version=candidate.manifest.version,
+            )
+            self._support_reports[candidate.id] = report
+            return _ResolvedCapability(candidate, evidence, report)
         report = self._support(
             candidate,
             request=request,
@@ -1031,12 +1048,28 @@ class RenderService:
             selected.candidate.id
         )
         self._observe("invoke", backend=selected.candidate.id, verb="render")
-        response = self._run_command(
-            selected.candidate,
-            "render",
-            backend_request,
-            workspace=workspace,
-        )
+        try:
+            response = self._run_command(
+                selected.candidate,
+                "render",
+                backend_request,
+                workspace=workspace,
+            )
+        except RendererException as exc:
+            if (
+                exc.error.kind == "unsupported"
+                and selected.candidate.manifest.capabilities.get("support_during_render") is True
+            ):
+                alternatives = self._alternatives(self.renderers, exclude=selected.candidate.id)
+                details = dict(exc.error.details)
+                details["alternatives"] = alternatives
+                raise_unsupported_error(
+                    backend=selected.candidate.id,
+                    message=f"{selected.candidate.id} does not support this render request",
+                    recovery_command=self._recovery_for(alternatives),
+                    details=details,
+                )
+            raise
         if not isinstance(response, RenderResult):
             raise_protocol_error(
                 backend=selected.candidate.id,
