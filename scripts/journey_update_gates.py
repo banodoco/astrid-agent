@@ -1,5 +1,5 @@
 """Early-stage receipt gates; later stages intentionally have no gate yet."""
-from .journey_r16_start import admit_served_manifest
+from .journey_update_start import admit_served_manifest
 
 
 def admission(receipt):

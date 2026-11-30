@@ -1,7 +1,7 @@
 import copy
 
 from scripts.check_journey_evidence import _release1_row_errors
-from tests.test_journey_r16_complete_receipt import complete_receipt
+from tests.test_journey_update_complete_receipt import complete_receipt
 
 
 def test_r16_lifecycle_boundary_requires_complete_candidate_bound_receipt():

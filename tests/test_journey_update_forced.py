@@ -1,6 +1,6 @@
 import pytest
 
-from scripts import journey_r16_forced as forced
+from scripts import journey_update_forced as forced
 
 
 @pytest.mark.parametrize('fail', [False, True])

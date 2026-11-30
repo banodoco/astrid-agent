@@ -6,8 +6,8 @@ import json
 from pathlib import Path
 
 from . import journey_hosted_update as hosted
-from .journey_r16_fault import WorkerDoorFault
-from .journey_r16_fault_evidence import JournalWatch, capture
+from .journey_update_fault import WorkerDoorFault
+from .journey_update_fault_evidence import JournalWatch, capture
 
 
 def wait_for_installer_outcome(root, *, timeout=15):

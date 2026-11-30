@@ -13,22 +13,22 @@ from pathlib import Path
 
 from . import ci_journey as journey
 from . import journey_hosted_update as hosted
-from . import journey_r16_gates as gates
-from . import journey_r16_live as live
-from .journey_r16_receipts import STAGES
-from .journey_r16_start import admit_candidate, installed_manifest_bytes
-from .journey_r16_staged import _write
+from . import journey_update_gates as gates
+from . import journey_update_live as live
+from .journey_update_receipts import STAGES
+from .journey_update_start import admit_candidate, installed_manifest_bytes
+from .journey_update_staged import _write
 from .journey_ur_stack import observe
 from . import journey_live_workspace as workspace
-from .journey_r16_seed import export_provider_seed
-from .journey_r16_projection import project, expected_move, differences
-from .journey_r16_fixture import move_video
-from .journey_r16_start import R15
-from .journey_r16_fault import unwind_on_sigterm
-from . import journey_r16_forced as forced
-from .journey_r16_window import CandidateWindow
-from .journey_r16_fault_evidence import proof_errors
-from .journey_r16_receipts import failed_hosted_attempt_errors, rollback_errors
+from .journey_update_seed import export_provider_seed
+from .journey_update_projection import project, expected_move, differences
+from .journey_update_fixture import move_video
+from .journey_update_start import R15
+from .journey_update_fault import unwind_on_sigterm
+from . import journey_update_forced as forced
+from .journey_update_window import CandidateWindow
+from .journey_update_fault_evidence import proof_errors
+from .journey_update_receipts import failed_hosted_attempt_errors, rollback_errors
 from .journey_ur_stack import runtime_read
 from .journey_ur_evidence import compare_reads
 
@@ -271,7 +271,7 @@ def forced_cycle(*, root, data, evidence, fixture, before, baseline, app, r15_ap
 
 def assemble_receipt(*, evidence, admission, fixture, baseline, state, candidate, raw, reupdate, final):
     """Assemble the complete receipt only from retained stage observations."""
-    from .journey_r16_receipts import receipt_errors
+    from .journey_update_receipts import receipt_errors
     identity = {**candidate, 'release': json.loads(raw)['release'], 'manifest': raw.decode('utf-8')}
     saved, edited = state['candidate_fixture'], state['old_fixture']
     def projection(name, revision):
@@ -418,7 +418,7 @@ def collect(*, candidate, app, r15_app, agent, run_root, evidence):
                                                     door_base=journey.HEALTH_URL, root=root,
                                                     evidence=evidence / stage, dist=app / 'dist')
                 _write(evidence / 'reupdate.json', reupdate)
-                from .journey_r16_receipts import hosted_reupdate_errors
+                from .journey_update_receipts import hosted_reupdate_errors
                 journey.wait_ready(data)
                 final = observe(root, data)
                 candidate_identity = {**candidate, 'release': manifest['release'], 'manifest': raw.decode('utf-8')}

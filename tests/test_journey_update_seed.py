@@ -1,7 +1,7 @@
 import json
 
 import pytest
-from scripts.journey_r16_seed import export_provider_seed
+from scripts.journey_update_seed import export_provider_seed
 
 
 class Client:

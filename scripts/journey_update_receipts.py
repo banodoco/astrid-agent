@@ -8,10 +8,10 @@ from __future__ import annotations
 import re
 
 if __package__:
-    from .journey_r16_start import R15
+    from .journey_update_start import R15
     from .journey_ur_evidence import compare_stamps
 else:
-    from journey_r16_start import R15
+    from journey_update_start import R15
     from journey_ur_evidence import compare_stamps
 
 OPERATION = re.compile(r'^[0-9a-f]{32}$')
@@ -22,9 +22,9 @@ def installed_hash(candidate: dict) -> str | None:
     import hashlib
     import json
     if __package__:
-        from .journey_r16_start import installed_manifest_bytes
+        from .journey_update_start import installed_manifest_bytes
     else:
-        from journey_r16_start import installed_manifest_bytes
+        from journey_update_start import installed_manifest_bytes
     try:
         raw = candidate['manifest'].encode('utf-8')
         manifest = json.loads(raw)
@@ -185,12 +185,12 @@ def projection_chain_errors(before: dict, saved: dict, rollback: dict, reupdate:
     """Check the saved candidate view, old Runtime reopen and the two explicit moves.
 
     Call only with snapshots individually validated against their captured seeds
-    by journey_r16_projection.load_snapshot; this check cannot prove provenance.
+    by journey_update_projection.load_snapshot; this check cannot prove provenance.
     """
     if __package__:
-        from .journey_r16_projection import differences, expected_move
+        from .journey_update_projection import differences, expected_move
     else:
-        from journey_r16_projection import differences, expected_move
+        from journey_update_projection import differences, expected_move
     if not all(isinstance(value, dict) for value in (before, saved, rollback, reupdate, candidate)):
         return ['four projection snapshots and candidate are required']
     errors = []
@@ -235,11 +235,11 @@ def receipt_errors(receipt: dict) -> list[str]:
     import subprocess
     from pathlib import Path
     if __package__:
-        from .journey_r16_start import admit_served_manifest, installed_manifest_bytes
-        from .journey_r16_projection import load_snapshot, compare
+        from .journey_update_start import admit_served_manifest, installed_manifest_bytes
+        from .journey_update_projection import load_snapshot, compare
     else:
-        from journey_r16_start import admit_served_manifest, installed_manifest_bytes
-        from journey_r16_projection import load_snapshot, compare
+        from journey_update_start import admit_served_manifest, installed_manifest_bytes
+        from journey_update_projection import load_snapshot, compare
     if not isinstance(receipt, dict) or receipt.get('format') != 'astrid-r16-journey/v1':
         return ['missing or unsupported journey receipt']
     stages = receipt.get('stages')
@@ -286,9 +286,9 @@ def receipt_errors(receipt: dict) -> list[str]:
             raise ValueError('forced health failure and cleanup not established')
         rollback = s['rollback']
         if __package__:
-            from .journey_r16_fault_evidence import proof_errors
+            from .journey_update_fault_evidence import proof_errors
         else:
-            from journey_r16_fault_evidence import proof_errors
+            from journey_update_fault_evidence import proof_errors
         proof = fault['proof']
         errors.extend('fault proof: ' + e for e in proof_errors(
             job=rollback['job'], journal=journal, phases=proof['phases'], witness=proof['witness'],

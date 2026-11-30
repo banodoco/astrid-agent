@@ -2,9 +2,9 @@ import json
 
 import pytest
 
-from scripts.journey_r16_receipts import STAGES
-from scripts.journey_r16_staged import execute
-from tests.test_journey_r16_complete_receipt import complete_receipt
+from scripts.journey_update_receipts import STAGES
+from scripts.journey_update_staged import execute
+from tests.test_journey_update_complete_receipt import complete_receipt
 
 
 def setup():

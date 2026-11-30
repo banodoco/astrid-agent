@@ -1,6 +1,6 @@
 import json
 
-from scripts.journey_r16_window import CandidateWindow
+from scripts.journey_update_window import CandidateWindow
 
 
 def test_candidate_save_is_only_accepted_while_same_transaction_is_switched(tmp_path):

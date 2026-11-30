@@ -9,7 +9,7 @@ import os
 from copy import deepcopy
 from pathlib import Path
 
-from .journey_r16_receipts import STAGES, receipt_errors
+from .journey_update_receipts import STAGES, receipt_errors
 
 
 def _write(path: Path, value: dict) -> None:

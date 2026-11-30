@@ -2,9 +2,9 @@ import copy
 
 import pytest
 
-from scripts.journey_r16_driver import JourneyError, run
-from scripts.journey_r16_receipts import STAGES
-from tests.test_journey_r16_complete_receipt import complete_receipt
+from scripts.journey_update_driver import JourneyError, run
+from scripts.journey_update_receipts import STAGES
+from tests.test_journey_update_complete_receipt import complete_receipt
 
 
 class Fake:

@@ -1,6 +1,6 @@
 import json
 import pytest
-from scripts.journey_r16_start import R15, admit_served_manifest
+from scripts.journey_update_start import R15, admit_served_manifest
 
 
 def served():
@@ -31,7 +31,7 @@ def test_rejects_invalid_manifest():
 
 def test_candidate_requires_newer_release_and_exact_manifest():
     import hashlib
-    from scripts.journey_r16_start import admit_candidate
+    from scripts.journey_update_start import admit_candidate
     manifest = {'release': 16, 'agent': {'sha': 'a' * 40}, 'runtime': {'sha': 'b' * 40}}
     raw = json.dumps(manifest).encode()
     candidate = {'app': 'c' * 40, 'agent': 'a' * 40, 'runtime': 'b' * 40,
@@ -51,7 +51,7 @@ def test_candidate_requires_newer_release_and_exact_manifest():
 
 def test_export_release15_binds_checkout_and_separate_served_identity(tmp_path, monkeypatch):
     from types import SimpleNamespace
-    from scripts import journey_r16_start as start
+    from scripts import journey_update_start as start
     app = tmp_path / 'app'
     app.mkdir()
     blobs = {'public/install-manifest.json': json.dumps(served()).encode(),

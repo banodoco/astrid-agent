@@ -4,9 +4,9 @@ import json
 
 import pytest
 
-from scripts.journey_r16_receipts import STAGES, receipt_errors
-from scripts.journey_r16_start import R15
-from tests.test_journey_r16_receipts import evidence, failed_attempt_evidence, projection_evidence, reupdate_evidence
+from scripts.journey_update_receipts import STAGES, receipt_errors
+from scripts.journey_update_start import R15
+from tests.test_journey_update_receipts import evidence, failed_attempt_evidence, projection_evidence, reupdate_evidence
 
 
 def complete_receipt():
@@ -17,7 +17,7 @@ def complete_receipt():
     rollback = evidence()
     rollback['journal']['candidate']['identity'] = {'release': 16}
     for item in (rollback['before'], rollback['after']):
-        from scripts.journey_r16_start import installed_manifest_bytes
+        from scripts.journey_update_start import installed_manifest_bytes
         item['manifest_sha256'] = hashlib.sha256(installed_manifest_bytes(manifest.encode())).hexdigest()
         item['served_app_sha'] = R15['app']
     final = reupdate_evidence()

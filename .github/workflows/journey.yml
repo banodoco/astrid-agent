@@ -551,7 +551,7 @@ jobs:
           PYTHONPATH="$PWD/agent" python - <<'PYCODE'
           import json, os
           from pathlib import Path
-          from scripts.journey_r16_receipts import STAGES
+          from scripts.journey_update_receipts import STAGES
           report = {'status': 'failed', 'stages': {name: 'not-run' for name in STAGES},
                     'post_update_identity': 'not-run', 'failure': 'prerequisites: not completed', 'cleanup': 'not-run'}
           Path(os.environ['RUNNER_TEMP'], 'r16-attempt', 'report.json').write_text(json.dumps(report, indent=2) + '\n')
@@ -937,7 +937,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y ffmpeg
-          python -c 'import sys; from pathlib import Path; from scripts.journey_r16_attempt import media_files; media_files(Path(sys.argv[1]))' "$RUNNER_TEMP/r16-media-preflight"
+          python -c 'import sys; from pathlib import Path; from scripts.journey_update_attempt import media_files; media_files(Path(sys.argv[1]))' "$RUNNER_TEMP/r16-media-preflight"
       - name: Run early Release 15 hosted journey
         if: matrix.leg == 'release15-then-update-now'
         shell: bash
@@ -945,7 +945,7 @@ jobs:
           ASTRID_CI_EXPECTED_RUNNER: ubuntu-24.04
           PYTHONPATH: ${{ github.workspace }}/agent
         run: |
-          python -u -m scripts.journey_r16_attempt \
+          python -u -m scripts.journey_update_attempt \
             --candidate "$RUNNER_TEMP/candidate.json" --app "$PWD/app" --r15-app "$PWD/release15-app" --agent "$PWD/candidate-agent" \
             --run-root "$RUNNER_TEMP/$JOURNEY_ROOT_NAME" --evidence "$RUNNER_TEMP/r16-attempt"
       - name: Clean up Release 15 worker fault
@@ -954,7 +954,7 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/agent
         run: |
-          python -m scripts.journey_r16_fault cleanup --artifacts "$RUNNER_TEMP/r16-attempt/fault"
+          python -m scripts.journey_update_fault cleanup --artifacts "$RUNNER_TEMP/r16-attempt/fault"
       - name: Retain early Release 15 receipts
         if: always() && matrix.leg == 'release15-then-update-now'
         uses: actions/upload-artifact@v4

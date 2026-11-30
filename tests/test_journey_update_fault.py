@@ -14,7 +14,7 @@ import time
 
 import pytest
 
-from scripts.journey_r16_fault import DROPIN, WorkerDoorFault, build_library
+from scripts.journey_update_fault import DROPIN, WorkerDoorFault, build_library
 
 
 OPERATION = "a" * 32
@@ -292,7 +292,7 @@ def test_prepare_refuses_ambiguous_baseline(controller, bad):
 
 def test_sigterm_unwinds_and_restores_handler():
     import signal
-    from scripts.journey_r16_fault import unwind_on_sigterm
+    from scripts.journey_update_fault import unwind_on_sigterm
     before = signal.getsignal(signal.SIGTERM)
     events = []
     with pytest.raises(SystemExit) as exc:
@@ -307,7 +307,7 @@ def test_sigterm_unwinds_and_restores_handler():
 
 
 def test_persisted_cleanup_absent_or_incomplete_plan(tmp_path):
-    from scripts.journey_r16_fault import cleanup_persisted
+    from scripts.journey_update_fault import cleanup_persisted
     path = tmp_path / 'fault'
     assert cleanup_persisted(path) is False
     path.mkdir()
@@ -316,7 +316,7 @@ def test_persisted_cleanup_absent_or_incomplete_plan(tmp_path):
 
 
 def test_workflow_cleanup_uses_persisted_plan(controller):
-    from scripts.journey_r16_fault import cleanup_persisted
+    from scripts.journey_update_fault import cleanup_persisted
     fault, commands, _, _, artifacts = controller
     fault.arm()
     assert cleanup_persisted(artifacts, run=lambda argv: commands.append(argv)) is True

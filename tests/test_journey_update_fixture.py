@@ -1,7 +1,7 @@
 import json
 
 import pytest
-from scripts import journey_r16_fixture as fixture
+from scripts import journey_update_fixture as fixture
 
 
 def test_installed_fixture_saves_and_reads_all_media(tmp_path, monkeypatch):

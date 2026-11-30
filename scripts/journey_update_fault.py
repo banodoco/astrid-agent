@@ -44,7 +44,7 @@ def build_library(artifacts: Path, config: dict, *, run=_command) -> Path:
                               for name, key in names.items()), encoding="ascii")
     library = artifacts / "q12-connect.so"
     run(["gcc", "-std=c11", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror",
-         "-include", str(header), str(Path(__file__).with_name("journey_r16_fault_connect.c")),
+         "-include", str(header), str(Path(__file__).with_name("journey_update_fault_connect.c")),
          "-o", str(library), "-ldl"])
     return library
 

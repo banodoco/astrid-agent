@@ -2,8 +2,8 @@ import copy
 
 import pytest
 
-from scripts.journey_r16_receipts import rollback_errors
-from scripts.journey_r16_start import R15
+from scripts.journey_update_receipts import rollback_errors
+from scripts.journey_update_start import R15
 
 
 def evidence():
@@ -55,7 +55,7 @@ def test_rejects_non_object_inputs():
 def reupdate_evidence():
     import hashlib
     import json
-    from scripts.journey_r16_start import installed_manifest_bytes
+    from scripts.journey_update_start import installed_manifest_bytes
     data = evidence()
     request = {**data['request'], 'operation_id': 'e' * 32}
     raw = json.dumps({'release': 16, 'agent': {'sha': 'f' * 40}, 'runtime': {'sha': '9' * 40}})
@@ -69,12 +69,12 @@ def reupdate_evidence():
 
 
 def test_reupdate_binds_new_hosted_operation_and_candidate():
-    from scripts.journey_r16_receipts import hosted_reupdate_errors
+    from scripts.journey_update_receipts import hosted_reupdate_errors
     assert hosted_reupdate_errors(**reupdate_evidence()) == []
 
 
 def test_raw_manifest_must_bind_both_hash_and_candidate_pins():
-    from scripts.journey_r16_receipts import hosted_reupdate_errors
+    from scripts.journey_update_receipts import hosted_reupdate_errors
     data = reupdate_evidence()
     assert data['candidate']['manifest_sha256'] != data['final']['manifest_sha256']
     data['candidate']['manifest'] += ' '
@@ -88,7 +88,7 @@ def test_raw_manifest_must_bind_both_hash_and_candidate_pins():
 @pytest.mark.parametrize('field', ['same-operation', 'wrong-outcome', 'wrong-terminal-operation', 'manifest-not-served',
                                     'bootstrap-not-served', 'cleanup', 'release', 'agent', 'runtime', 'hash', 'health'])
 def test_reupdate_rejects_unproven_state(field):
-    from scripts.journey_r16_receipts import hosted_reupdate_errors
+    from scripts.journey_update_receipts import hosted_reupdate_errors
     data = reupdate_evidence()
     record, final = data['record'], data['final']
     if field == 'same-operation': record['request']['operation_id'] = data['first_operation']
@@ -106,7 +106,7 @@ def test_reupdate_rejects_unproven_state(field):
 
 
 def projection_evidence():
-    from scripts.journey_r16_projection import expected_move
+    from scripts.journey_update_projection import expected_move
     initial = {'clips': [{'id': 'video', 'at': 1}],
                'rows': [{'id': 'v', 'actions': [{'id': 'video', 'start': 1, 'end': 2}]}]}
     edit1 = expected_move(initial, clip_id='video', old_start=1, new_start=2)
@@ -122,13 +122,13 @@ def projection_evidence():
 
 
 def test_projection_chain_checks_the_two_documented_moves():
-    from scripts.journey_r16_receipts import projection_chain_errors
+    from scripts.journey_update_receipts import projection_chain_errors
     assert projection_chain_errors(**projection_evidence()) == []
 
 
 @pytest.mark.parametrize('field', ['identity', 'candidate-edit', 'rollback-edit', 'reupdate-edit', 'missing'])
 def test_projection_chain_rejects_unexplained_changes(field):
-    from scripts.journey_r16_receipts import projection_chain_errors
+    from scripts.journey_update_receipts import projection_chain_errors
     data = projection_evidence()
     if field == 'identity': data['rollback']['app_sha'] = 'f' * 40
     if field == 'candidate-edit': data['saved']['projection']['clips'][0]['at'] = 5
@@ -151,7 +151,7 @@ def failed_attempt_evidence():
 
 
 def test_failed_attempt_binds_hosted_operation_and_live_candidate():
-    from scripts.journey_r16_receipts import failed_hosted_attempt_errors
+    from scripts.journey_update_receipts import failed_hosted_attempt_errors
     assert failed_hosted_attempt_errors(**failed_attempt_evidence()) == []
 
 
@@ -165,7 +165,7 @@ def test_failed_attempt_binds_hosted_operation_and_live_candidate():
     ('staged', 'manifest_sha256', '0' * 64),
 ])
 def test_failed_attempt_rejects_missing_or_mismatched_fields(section, key, value):
-    from scripts.journey_r16_receipts import failed_hosted_attempt_errors
+    from scripts.journey_update_receipts import failed_hosted_attempt_errors
     data = failed_attempt_evidence()
     data[section][key] = value
     assert failed_hosted_attempt_errors(**data)
@@ -180,14 +180,14 @@ def test_failed_attempt_rejects_missing_or_mismatched_fields(section, key, value
     ('served', '/install', 0), ('served', '/install-manifest.json', True),
 ])
 def test_failed_attempt_rejects_bad_hosted_record(section, key, value):
-    from scripts.journey_r16_receipts import failed_hosted_attempt_errors
+    from scripts.journey_update_receipts import failed_hosted_attempt_errors
     data = failed_attempt_evidence()
     data['record'][section][key] = value
     assert failed_hosted_attempt_errors(**data)
 
 
 def test_failed_attempt_rejects_non_object_evidence():
-    from scripts.journey_r16_receipts import failed_hosted_attempt_errors
+    from scripts.journey_update_receipts import failed_hosted_attempt_errors
     data = failed_attempt_evidence()
     data['staged'] = None
     assert failed_hosted_attempt_errors(**data)

@@ -1331,9 +1331,9 @@ def _release1_row_errors(candidate, contract, row):
             errors.extend(_fix17_browser_errors(job_id, contract, row, candidate))
         elif contract.get("leg") == "release15-then-update-now":
             if __package__:
-                from .journey_r16_receipts import receipt_errors
+                from .journey_update_receipts import receipt_errors
             else:
-                from journey_r16_receipts import receipt_errors
+                from journey_update_receipts import receipt_errors
             receipt = row.get("r16_receipt")
             errors.extend(f"{job_id}: {error}" for error in receipt_errors(receipt))
             embedded = receipt.get('candidate') if isinstance(receipt, dict) else None

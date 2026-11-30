@@ -1,7 +1,7 @@
 import json
 import subprocess
 
-from scripts.journey_r16_fault_evidence import JournalWatch, capture, proof_errors
+from scripts.journey_update_fault_evidence import JournalWatch, capture, proof_errors
 
 
 def test_preserves_worker_records_and_actual_installer_last_run(tmp_path):

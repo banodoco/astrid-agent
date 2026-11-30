@@ -2,8 +2,8 @@ import json
 
 import pytest
 
-from scripts import journey_r16_live as live
-from scripts.journey_r16_start import R15
+from scripts import journey_update_live as live
+from scripts.journey_update_start import R15
 
 
 @pytest.mark.parametrize('mutate', [False, True])

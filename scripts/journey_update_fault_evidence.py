@@ -13,7 +13,7 @@ def proof_errors(*, job, journal, phases, witness, installer_log, port, candidat
     """Require independent product records and native witness for the same failure.
 
     This supplements, rather than replaces, the hosted operation, candidate,
-    restored identity and projection checks in journey_r16_receipts.
+    restored identity and projection checks in journey_update_receipts.
     """
     errors = []
     if not all(isinstance(x, dict) for x in (job, journal)):

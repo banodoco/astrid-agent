@@ -8,8 +8,8 @@ from pathlib import Path
 import urllib.request
 
 from . import ci_journey as journey
-from .journey_r16_fixture import save_fixture
-from .journey_r16_start import admit_served_manifest, export_release15, installed_manifest_bytes
+from .journey_update_fixture import save_fixture
+from .journey_update_start import admit_served_manifest, export_release15, installed_manifest_bytes
 
 
 def _get(url):

@@ -6,8 +6,8 @@ from contextlib import nullcontext
 
 import pytest
 
-from scripts import journey_r16_attempt as attempt
-from scripts.journey_r16_receipts import STAGES
+from scripts import journey_update_attempt as attempt
+from scripts.journey_update_receipts import STAGES
 
 
 def test_media_generator_needs_provisioned_ffmpeg_and_creates_all_media(tmp_path, monkeypatch):
@@ -119,7 +119,7 @@ def test_wrong_baseline_identity_stops_before_fault(tmp_path, monkeypatch):
 
 
 def test_normal_reupdate_runs_after_forced_cycle_and_remains_fail_closed_without_receipt(tmp_path, monkeypatch):
-    from scripts import journey_r16_receipts
+    from scripts import journey_update_receipts
     args = setup_attempt(tmp_path, monkeypatch)
     order = []
     def forced_cycle(**kwargs):
@@ -137,7 +137,7 @@ def test_normal_reupdate_runs_after_forced_cycle_and_remains_fail_closed_without
     monkeypatch.setattr(attempt, 'assemble_receipt', lambda **kwargs: [])
     monkeypatch.setattr(attempt, 'lifecycle_observation', lambda **kwargs: (_ for _ in ()).throw(ValueError('missing lifecycle provenance')))
     monkeypatch.setattr(attempt.hosted, 'run_hosted_update', update)
-    monkeypatch.setattr(journey_r16_receipts, 'hosted_reupdate_errors', lambda *args: [])
+    monkeypatch.setattr(journey_update_receipts, 'hosted_reupdate_errors', lambda *args: [])
     monkeypatch.setattr(attempt, 'expected_move', lambda *args, **kwargs: {'state': 3})
     report = attempt.collect(**args)
     assert order == ['forced-and-restored', 'normal-reupdate']
@@ -147,8 +147,8 @@ def test_normal_reupdate_runs_after_forced_cycle_and_remains_fail_closed_without
 
 
 def test_complete_receipt_and_lifecycle_boundary_are_required_for_pass(tmp_path, monkeypatch):
-    from scripts import journey_r16_receipts
-    from tests.test_journey_r16_complete_receipt import complete_receipt
+    from scripts import journey_update_receipts
+    from tests.test_journey_update_complete_receipt import complete_receipt
     args = setup_attempt(tmp_path, monkeypatch)
     receipt = complete_receipt()
     candidate = {**receipt['candidate'], 'pinokio': '8' * 40}
@@ -178,7 +178,7 @@ def test_complete_receipt_and_lifecycle_boundary_are_required_for_pass(tmp_path,
     monkeypatch.setattr(attempt, 'forced_cycle', forced_cycle)
     monkeypatch.setattr(attempt, 'assemble_receipt', assemble_receipt)
     monkeypatch.setattr(attempt, 'lifecycle_observation', boundary)
-    monkeypatch.setattr(journey_r16_receipts, 'hosted_reupdate_errors', lambda *args: [])
+    monkeypatch.setattr(journey_update_receipts, 'hosted_reupdate_errors', lambda *args: [])
     monkeypatch.setattr(attempt, 'expected_move', lambda *args, **kwargs: {'state': 3})
     report = attempt.collect(**args)
     assert report['status'] == 'pass' and report['cleanup'] == 'pass'
@@ -190,7 +190,7 @@ def test_complete_receipt_and_lifecycle_boundary_are_required_for_pass(tmp_path,
                          [(False, False, False, False), (True, False, False, False),
                           (False, True, False, False), (False, False, True, False), (False, False, False, True)])
 def test_forced_cycle_saves_before_product_rollback_then_edits_r15(tmp_path, monkeypatch, missing_witness, missed_window, projection_failure, rollback_failure):
-    from tests.test_journey_r16_receipts import evidence, failed_attempt_evidence
+    from tests.test_journey_update_receipts import evidence, failed_attempt_evidence
     old, failed = evidence(), failed_attempt_evidence()
     candidate = failed['candidate']
     journal = old['journal']
@@ -343,7 +343,7 @@ def test_lifecycle_observation_binds_checkouts_and_installed_origins(tmp_path, m
 
 
 def test_assemble_receipt_validates_real_saved_projection_inputs(tmp_path):
-    from tests.test_journey_r16_complete_receipt import complete_receipt
+    from tests.test_journey_update_complete_receipt import complete_receipt
     receipt = complete_receipt()
     stages = {item['stage']: item for item in receipt['stages']}
     for name in ('before_projection', 'candidate_projection', 'rollback_projection', 'final_projection'):

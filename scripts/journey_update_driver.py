@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 
-from .journey_r16_receipts import STAGES, receipt_errors
+from .journey_update_receipts import STAGES, receipt_errors
 
 
 def admission(installer, context): return installer.admission(context)

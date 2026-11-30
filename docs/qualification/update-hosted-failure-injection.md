@@ -6,8 +6,8 @@ to the installed R15 port, even if it reaches that process. `service-env.json`
 does not admit a door-port setting (`service.py:41`). The alternatives below
 remain historical designs, not established mechanisms.
 
-The test-only `scripts/journey_r16_fault.py` and
-`scripts/journey_r16_fault_connect.c` now prototype worker-cgroup-scoped native
+The test-only `scripts/journey_update_fault.py` and
+`scripts/journey_update_fault_connect.c` now prototype worker-cgroup-scoped native
 connection refusal gated on the real journal's `switched` phase. Every connect
 rereads that phase; `recovering` makes the fault inert before workspace restore,
 without polling to remove a network rule. Offline tests cover its barrier and

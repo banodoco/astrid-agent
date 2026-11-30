@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from scripts import journey_r16_projection as projection
+from scripts import journey_update_projection as projection
 
 
 @pytest.fixture

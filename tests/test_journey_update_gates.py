@@ -2,8 +2,8 @@ import copy
 
 import pytest
 
-from scripts import journey_r16_gates as gates
-from tests.test_journey_r16_complete_receipt import complete_receipt
+from scripts import journey_update_gates as gates
+from tests.test_journey_update_complete_receipt import complete_receipt
 
 
 @pytest.mark.parametrize('stage', ['admission', 'fixture'])
