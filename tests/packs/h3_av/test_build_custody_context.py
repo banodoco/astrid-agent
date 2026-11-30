@@ -91,6 +91,50 @@ def test_coordinated_mutable_reseal_cannot_replace_retained_admission(admitted_b
         stages.load_build_state(root, execution_context=expected)
 
 
+def test_rehashed_permission_archive_still_requires_the_original_admission(admitted_build):
+    import zipfile
+
+    from PIL import Image
+
+    root, state = admitted_build
+    expected = _context(state)
+    original_job = state["preparation"]["job_digest"]
+    permission = next(row for row in state["preparation"]["assets"]
+                      if row.get("binding", "").startswith("permission_mask_"))
+    assert Image.open(permission["path"]).convert("L").getpixel((48, 32)) == 0
+    Image.new("L", (64, 64), 255).save(permission["path"])
+    data = Path(permission["path"]).read_bytes()
+    permission.update(sha256=hashlib.sha256(data).hexdigest(), size=len(data))
+
+    def reseal(manifest):
+        managed = manifest["managed_assets"]
+        with zipfile.ZipFile(managed["path"]) as archive:
+            members = {name: archive.read(name) for name in archive.namelist()}
+        member = next(row["member"] for row in managed["manifest"]["assets"]
+                      if row["binding"] == permission["binding"])
+        # Sampling and composition may bind the same archived raster twice.
+        for record in managed["manifest"]["assets"]:
+            if record["member"] == member:
+                record.update(sha256=permission["sha256"], size=permission["size"])
+                if record.get("lineage", {}).get("kind") == "source_bytes":
+                    record["lineage"]["sha256"] = "sha256:" + permission["sha256"]
+        members[member] = data
+        members["manifest.json"] = compiler._canonical_bytes(managed["manifest"])
+        with zipfile.ZipFile(managed["path"], "w") as archive:
+            for name, payload in members.items():
+                archive.writestr(name, payload)
+        managed["sha256"] = hashlib.sha256(Path(managed["path"]).read_bytes()).hexdigest()
+
+    _rewrite_manifest(root, state, reseal)
+    # The raster, archive, byte metadata and compilation have been coordinated,
+    # so consistency alone cannot authenticate the original half-frame grant.
+    rebuilt = stages.load_build_state(root)
+    assert state["preparation"]["job_digest"] == original_job
+    assert stages.build_commitment_proposal(rebuilt)["digest"] != expected["expected_digest"]
+    with pytest.raises(ValueError, match="admitted build commitment"):
+        stages.load_build_state(root, execution_context=expected)
+
+
 @pytest.mark.parametrize("field", ["compiled", "plan"])
 def test_admitted_reload_cannot_downgrade_to_an_uncompiled_proposal(admitted_build, field):
     root, state = admitted_build
@@ -220,7 +264,8 @@ def test_admitted_hook_composition_preserves_protected_pixels_and_returns_comput
     ], check=True, capture_output=True, timeout=60)
     result = hooks["after_outputs"](job, {}, {}, [str(candidate)], engine=comfyui_facts(),
                                     execution_context=retained.for_role("vibecomfy_run:0"))
-    returned = result["build_commitments"]["vibecomfy_run:0"]
+    assert isinstance(result, list)
+    returned = result.build_commitments["vibecomfy_run:0"]
     verify_output_commitments(retained, [{"output_role": "vibecomfy_run:0", "build_commitment": returned}])
     assert "expected_digest" not in returned
     saved = json.loads((job / "h3" / stages.STATE_NAME).read_text())
@@ -231,7 +276,7 @@ def test_admitted_hook_composition_preserves_protected_pixels_and_returns_comput
                               check=True, capture_output=True, timeout=60).stdout
         return Image.frombytes("RGB", (64, 64), data)
 
-    original, composed = picture(saved["source"]), picture(result["outputs"][0])
+    original, composed = picture(saved["source"]), picture(result[0])
     assert original.crop((32, 0, 64, 64)).tobytes() == composed.crop((32, 0, 64, 64)).tobytes()
     assert original.crop((0, 0, 32, 64)).tobytes() != composed.crop((0, 0, 32, 64)).tobytes()
 

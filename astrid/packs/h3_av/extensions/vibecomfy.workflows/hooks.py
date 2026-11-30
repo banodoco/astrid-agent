@@ -24,6 +24,15 @@ from typing import Any, Mapping
 _PACK = "_h3_av_pack"
 
 
+class _SettledOutputs(list):
+    """Keep output paths list-compatible while carrying optional hook evidence."""
+
+    def __init__(self, outputs, producer_evidence=None, *, build_commitments=None):
+        super().__init__(outputs)
+        self.producer_evidence = producer_evidence
+        self.build_commitments = build_commitments
+
+
 def _pack():
     """The h3_av package, loaded once from this file's pack root under a private name."""
     module = sys.modules.get(_PACK)
@@ -213,7 +222,6 @@ def build(inputs, files, out, *, engine=None, check_runtime=False, publish_sourc
     source = paths[source_id] if source_id else None
     if any(item.get("role") == "timeline" and item.get("modality") == "image" for item in request.value.get("media", [])):
         source = str(work / "plan" / "compile" / "prepared-still-source.mkv")
-    trio = Path(compilation["workflow"]["workflow.py"]["path"]).parent
     # The archive also carries composition permissions, which stay in job custody.
     assets = {}
     reference_assets = {}
@@ -241,6 +249,15 @@ def build(inputs, files, out, *, engine=None, check_runtime=False, publish_sourc
     state = stages.load_build_state(work, **({"execution_context": execution_context}
                                             if execution_context is not None else {}))
     commitment = stages.build_commitment_proposal(state)
+    # Engine binding preparation owns its execution copy. It must not overwrite
+    # the compiler artifacts which reload independently verifies. In particular
+    # legacy, unadmitted local jobs may replay native controls on that copy.
+    trio = work / "execution-bundle"
+    trio.mkdir(exist_ok=True)
+    for name, member in compilation["workflow"].items():
+        if Path(name).name != name:
+            raise ValueError("H3 workflow member must be a single filename")
+        shutil.copyfile(member["path"], trio / name)
     runtime_assets = {binding: path for binding, path in assets.items() if binding in bindings}
     remote = None
     # Remote live builds publish on the controller and check output tools on the worker.
@@ -302,7 +319,7 @@ def after_outputs(job_dir, inputs, files, outputs, *, engine=None, execution_con
     # Recheck before returning publication evidence as well as before compose.
     # A worker-saved context or replacement digest is never consulted.
     commitment = stages.verify_build_execution_context(state, execution_context)
-    return {"outputs": paths, "build_commitments": {commitment["output_role"]: commitment}}
+    return _SettledOutputs(paths, build_commitments={commitment["output_role"]: commitment})
 
 
 def _continuation_take(work, state, composition, facts) -> None:

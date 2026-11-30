@@ -32,8 +32,9 @@ class CustodyPayload(TypedDict):
 # particular a permission row needs its digest AND grant/occurrence/selector
 # association, not only a digest set. Workflow member rows bind role to digest;
 # workflow inputs replace media locators with those same content identities.
-# request_relationship names original/prepared identity and conform transform,
-# plus explicit parent commitment and child identity for retained ordered plans.
+# request_relationship names original/prepared identity and conform transform.
+# An ordered child binds its own request here; predecessor execution custody
+# needs a separate authenticated relationship and is not established by reload.
 # Task and attempt identity are host authority, not part of this admission
 # digest: a retry uses the same admission and a distinct host attempt.
 _SECTIONS = frozenset(CustodyPayload.__annotations__)
