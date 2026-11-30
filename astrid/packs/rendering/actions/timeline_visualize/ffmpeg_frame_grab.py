@@ -145,6 +145,8 @@ def _managed_asset_path(entry: Mapping[str, Any], *, media_id: str,
     """Resolve only a digest-verified host materialization, never a registry locator/CAS."""
     expected = (entry.get("sha256") or entry.get("digest") or entry.get("content_sha256")
                 or entry.get("content_hash") or entry.get("object_id"))
+    if not isinstance(expected, str) and media_id.startswith("sha256:"):
+        expected = media_id  # a content-addressed media id is its own digest
     if not isinstance(expected, str):
         raise ValueError("managed asset has no digest")
     expected = expected.removeprefix("sha256:")

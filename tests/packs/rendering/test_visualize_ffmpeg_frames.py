@@ -275,3 +275,25 @@ def test_grab_plan_builds_no_render_request_inside_a_verified_source_task(tmp_pa
     capture = provider.capture([{"frame": 20 * FPS, "image": "frames/task.png"}], tmp_path / "task-out", None)
     assert capture["ffmpeg_frame_grabs"]["fresh"] == 1, capture["ffmpeg_frame_grabs"]
     assert provider.worker.started is False
+
+
+def test_managed_media_whose_only_digest_is_its_media_id(tmp_path: Path, monkeypatch) -> None:
+    """A Runtime project's registry entry carries only ``media_id: sha256:<hex>``."""
+    monkeypatch.setattr(composed_frame, "frame_cache_key", lambda *a, **k: "ab" * 32)
+    monkeypatch.setattr(composed_frame, "_render_registry_cache_inputs", lambda *a, **k: ([], "test-registry"))
+    timeline, sources = _media_project(tmp_path)
+    provider = _provider(tmp_path, timeline, sources, FrameCaptureCache(tmp_path / "cache"))
+    registry = json.loads(provider.assets_path.read_text())
+    raw = (provider.assets_path.parent / sources["v2"]["file"]).read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    registry["assets"]["v2"] = {"media_id": "sha256:" + digest, "type": "video", "resolution": "320x180"}
+    provider.assets_path.write_text(json.dumps(registry))
+    root = tmp_path / "managed-objects"
+    root.mkdir()
+    staged = root / "object"
+    staged.write_bytes(raw)
+    provider.materialized_root = root
+    provider.materialized_objects = {"sha256:" + digest: str(staged)}
+    capture = provider.capture([{"frame": 20 * FPS, "image": "frames/only-id.png"}], tmp_path / "only-id-out", None)
+    assert capture["ffmpeg_frame_grabs"]["fresh"] == 1, capture["ffmpeg_frame_grabs"]
+    assert provider.worker.started is False
