@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 
-def proof_errors(*, job, journal, phases, witness, installer_log, port, candidate_instance, candidate_release):
+def proof_errors(*, job, journal, phases, witness, installer_log, port, candidate_instance, candidate_release, served_release):
     """Require independent product records and native witness for the same failure.
 
     This supplements, rather than replaces, the hosted operation, candidate,
@@ -53,11 +53,11 @@ def proof_errors(*, job, journal, phases, witness, installer_log, port, candidat
         errors.append('candidate verification traceback and matching endpoint/instance are missing')
     old = job.get('old_identity')
     if (job.get('format') != 'astrid-update-job/v1' or not isinstance(old, dict)
-            or old.get('release') != 15 or type(candidate_release) is not int or candidate_release <= 15
+            or type(served_release) is not int or served_release < 1 or old.get('release') != served_release or type(candidate_release) is not int or candidate_release <= served_release
             or job.get('target_release') != candidate_release
             or not isinstance(installer_log, str)
-            or "Astrid did NOT update: the new version didn't start.\nAstrid went back to Release 15." not in installer_log):
-        errors.append('worker record and installer outcome do not corroborate rollback from R15')
+            or f"Astrid did NOT update: the new version didn't start.\nAstrid went back to Release {served_release}." not in installer_log):
+        errors.append('worker record and installer outcome do not corroborate rollback from the served release')
     return errors
 
 

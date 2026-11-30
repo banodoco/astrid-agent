@@ -61,7 +61,7 @@ class WorkerDoorFault:
         self.state = "prepared"
 
     @classmethod
-    def prepare(cls, root, unit_config, artifacts, *, ttl=3600, run=_command,
+    def prepare(cls, root, unit_config, artifacts, *, served_release, ttl=3600, run=_command,
                 now=lambda: time.clock_gettime(time.CLOCK_BOOTTIME)):
         root, unit_config, artifacts = map(_path, (root, unit_config, artifacts))
         if not 1 <= ttl <= 7200:
@@ -72,13 +72,14 @@ class WorkerDoorFault:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", old):
             raise ValueError("Invalid baseline current pointer.")
         version = _read(root / "versions" / old / "version.json")
-        if (version.get("identity") != {"release": 15, "managed_by": None}
+        if (type(served_release) is not int or served_release < 1
+                or version.get("identity") != {"release": served_release, "managed_by": None}
                 or Path(version["root"]) != root / "versions" / old):
-            raise ValueError("Admit an installed, direct R15 baseline before preparing the fault.")
+            raise ValueError("Admit an installed, direct served-release baseline before preparing the fault.")
         env = version["env"]
         port = int(env["ASTRID_RUNTIME_DOOR_PORT"])
         if not 1 <= port <= 65535 or "LD_PRELOAD" in env:
-            raise ValueError("R15 must have a fixed healthy door port and no saved preload.")
+            raise ValueError("The served install must have a fixed healthy door port and no saved preload.")
         marker = _read(root / "install.json")
         if marker.get("update_job", {}).get("state") in {"accepted", "launching", "active"}:
             raise ValueError("An update is already in progress.")
@@ -178,11 +179,12 @@ def main(argv=None):
     prepare.add_argument("--unit-config", required=True, type=Path)
     prepare.add_argument("--artifacts", required=True, type=Path)
     prepare.add_argument("--ttl", type=int, default=3600)
+    prepare.add_argument("--served-release", type=int, required=True)
     for name in ("arm", "cleanup"):
         sub.add_parser(name).add_argument("--artifacts", required=True, type=Path)
     args = parser.parse_args(argv)
     if args.command == "prepare":
-        fault = WorkerDoorFault.prepare(args.root, args.unit_config, args.artifacts, ttl=args.ttl)
+        fault = WorkerDoorFault.prepare(args.root, args.unit_config, args.artifacts, served_release=args.served_release, ttl=args.ttl)
     elif args.command == "cleanup":
         cleaned = cleanup_persisted(args.artifacts)
         print(json.dumps({"state": "clean" if cleaned else "not-prepared", "artifacts": str(args.artifacts)}))

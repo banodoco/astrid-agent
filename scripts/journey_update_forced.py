@@ -10,7 +10,7 @@ from .journey_update_fault import WorkerDoorFault
 from .journey_update_fault_evidence import JournalWatch, capture
 
 
-def wait_for_installer_outcome(root, *, timeout=15):
+def wait_for_installer_outcome(root, *, served_release, timeout=15):
     """The job becomes terminal before its bootstrap prints the outcome."""
     try:
         job = json.loads((root / 'install.json').read_text())['update_job']
@@ -23,7 +23,7 @@ def wait_for_installer_outcome(root, *, timeout=15):
     deadline = time.monotonic() + timeout
     while True:
         try:
-            if "Astrid went back to Release 15." in path.read_text(errors='replace'):
+            if f"Astrid went back to Release {served_release}." in path.read_text(errors='replace'):
                 return
         except OSError:
             pass
@@ -33,12 +33,12 @@ def wait_for_installer_outcome(root, *, timeout=15):
 
 
 def run(*, root, unit_config, fault_dir, evidence, window, python, app, manifest, door_base, dist,
-        after_rollback=None, prepare=WorkerDoorFault.prepare, hosted_update=hosted.run_hosted_update):
+        served_release, after_rollback=None, prepare=WorkerDoorFault.prepare, hosted_update=hosted.run_hosted_update):
     """Arm only around the real hosted click; leave validation to the receipt gates."""
     root, unit_config, fault_dir, evidence = map(Path, (root, unit_config, fault_dir, evidence))
     evidence.mkdir(parents=True, exist_ok=True)
     unit_config.mkdir(parents=True, exist_ok=True)
-    fault = prepare(root, unit_config, fault_dir)
+    fault = prepare(root, unit_config, fault_dir, served_release=served_release)
     samples, last = 0, 0.0
 
     def tick(status=None, final=False):
@@ -56,7 +56,7 @@ def run(*, root, unit_config, fault_dir, evidence, window, python, app, manifest
                                        root=root, evidence=evidence, dist=dist, expected_outcome='rolled_back',
                                        tick=tick, tick_every=1)
                 window(final=True)
-                wait_for_installer_outcome(root)
+                wait_for_installer_outcome(root, served_release=served_release)
                 capture(root, fault_dir, evidence / 'worker-terminal')
                 if after_rollback is not None:
                     after_rollback(result)

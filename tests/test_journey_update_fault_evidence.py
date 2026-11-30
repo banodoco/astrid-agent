@@ -68,17 +68,17 @@ def test_fault_proof_requires_linked_worker_phases_traceback_and_native_refusal(
     op, tx = 'a' * 32, 'b' * 32
     journal = {'format': 'astrid-install-update/v1', 'operation_id': tx, 'step': 'rolled_back',
                'update_job': {'operation_id': op}, 'log_path': '/program/logs/update.log', 'candidate': {'root': '/program/versions/new'}}
-    data = {'job': {'operation_id': op, 'transaction_id': tx, 'state': 'rolled_back', 'format': 'astrid-update-job/v1', 'old_identity': {'release': 15}, 'target_release': 16, 'log_path': '/program/logs/update.log'},
+    data = {'job': {'operation_id': op, 'transaction_id': tx, 'state': 'rolled_back', 'format': 'astrid-update-job/v1', 'old_identity': {'release': 31}, 'target_release': 32, 'log_path': '/program/logs/update.log'},
             'journal': journal, 'phases': [{**journal, 'step': step} for step in ('switched', 'rollback_selected', 'rolled_back')],
             'witness': f'reject epoch=1 boot=1 pid=42 operation={op} step=switched current=new port=17340 errno=ECONNREFUSED\n',
-            'installer_log': 'Traceback (most recent call last)\nverify\nVerificationError: expected endpoint: http://127.0.0.1:17340; discovery runtime_instance_id: candidate\nAstrid did NOT update: the new version didn\'t start.\nAstrid went back to Release 15.',
-            'port': 17340, 'candidate_instance': 'candidate', 'candidate_release': 16}
+            'installer_log': 'Traceback (most recent call last)\nverify\nVerificationError: expected endpoint: http://127.0.0.1:17340; discovery runtime_instance_id: candidate\nAstrid did NOT update: the new version didn\'t start.\nAstrid went back to Release 31.',
+            'port': 17340, 'candidate_instance': 'candidate', 'candidate_release': 32, 'served_release': 31}
     assert proof_errors(**data) == []
     for field, replacement in [('phases', [data['phases'][0], data['phases'][2]]),
                                ('witness', data['witness'].replace(op, 'c' * 32)),
                                ('installer_log', data['installer_log'].replace('VerificationError', 'OtherError')),
-                               ('job', {**data['job'], 'target_release': 17}),
-                               ('installer_log', data['installer_log'].replace('Release 15', 'Release 14'))]:
+                               ('job', {**data['job'], 'target_release': 33}),
+                               ('installer_log', data['installer_log'].replace('Release 31', 'Release 30'))]:
         bad = copy.deepcopy(data)
         bad[field] = replacement
         assert proof_errors(**bad), field

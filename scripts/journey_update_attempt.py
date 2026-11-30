@@ -183,7 +183,7 @@ def forced_cycle(*, root, data, evidence, fixture, before, baseline, app, r15_ap
         fault_errors += proof_errors(job=job, journal=journal, phases=phases,
                                witness=witness, installer_log=installer_log,
                                port=plan['config']['port'], candidate_instance=staged.get('runtime_instance_id'),
-                               candidate_release=candidate['release'])
+                               candidate_release=candidate['release'], served_release=baseline['tuple']['release'])
         journey.wait_ready(data)
         restored = observe(root, data)
         errors = rollback_errors(request=record['request'], job=job, journal=journal,
@@ -261,7 +261,7 @@ def forced_cycle(*, root, data, evidence, fixture, before, baseline, app, r15_ap
     unit_config = manager_unit_config(evidence)
     record = forced.run(root=root, unit_config=unit_config, fault_dir=fault_dir,
                         evidence=evidence, window=window, python=version['python'], app=app, manifest=raw,
-                        door_base=journey.HEALTH_URL, dist=app / 'dist', after_rollback=after_rollback)
+                        door_base=journey.HEALTH_URL, dist=app / 'dist', served_release=baseline['tuple']['release'], after_rollback=after_rollback)
     report['active_stage'] = 'fault_cleanup'
     verify_fault_cleanup(fault_dir, record['request']['operation_id'], evidence)
     report['active_stage'] = None

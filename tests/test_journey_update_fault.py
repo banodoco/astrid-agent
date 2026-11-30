@@ -203,7 +203,7 @@ def controller(tmp_path):
     root.mkdir()
     (root / "current").write_text("r15-original\n")
     version = {"root": str(root / "versions/r15-original"),
-               "identity": {"release": 15, "managed_by": None},
+               "identity": {"release": 31, "managed_by": None},
                "env": {"ASTRID_RUNTIME_DOOR_PORT": "17340"}}
     write_json(root / "versions/r15-original/version.json", version)
     write_json(root / "install.json", {})
@@ -213,7 +213,7 @@ def controller(tmp_path):
         commands.append(argv)
         # Fake only gcc and systemd, never a product check or response.
 
-    fault = WorkerDoorFault.prepare(root, units, artifacts, run=run)
+    fault = WorkerDoorFault.prepare(root, units, artifacts, served_release=31, run=run)
     return fault, commands, root, units, artifacts
 
 
@@ -280,14 +280,14 @@ def test_prepare_refuses_ambiguous_baseline(controller, bad):
     elif bad == "saved-preload":
         version["env"]["LD_PRELOAD"] = "other.so"
     elif bad == "wrong-release":
-        version["identity"]["release"] = 16
+        version["identity"]["release"] = 32
     elif bad == "active":
         write_json(root / "install.json", {"update_job": {"state": "active"}})
     elif bad == "dropin-exists":
         (units / DROPIN).parent.mkdir()
     write_json(path, version)
     with pytest.raises((ValueError, FileExistsError)):
-        WorkerDoorFault.prepare(root, units, artifacts.with_name("refused"), run=lambda _: None)
+        WorkerDoorFault.prepare(root, units, artifacts.with_name("refused"), served_release=31, run=lambda _: None)
 
 
 def test_sigterm_unwinds_and_restores_handler():

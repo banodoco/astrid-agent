@@ -293,7 +293,7 @@ def receipt_errors(receipt: dict) -> list[str]:
         errors.extend('fault proof: ' + e for e in proof_errors(
             job=rollback['job'], journal=journal, phases=proof['phases'], witness=proof['witness'],
             installer_log=proof['installer_log'], port=proof['port'],
-            candidate_instance=failed['staged']['runtime_instance_id'], candidate_release=candidate['release']))
+            candidate_instance=failed['staged']['runtime_instance_id'], candidate_release=candidate['release'], served_release=admitted['release']))
         errors.extend('rollback: ' + e for e in rollback_errors(request=failed['record']['request'], job=rollback['job'],
                       journal=journal, before=baseline['installed'], after=rollback['installed']))
         import hashlib
