@@ -68,7 +68,7 @@ def assert_retained_parent_geometry(operation, saved, original, source_bundle=No
         'clip.move': {'video': {'at'}}, 'placement.move': {'video': {'at'}},
         'clip.trim': {'video': {'at', 'from', 'to', 'hold'}},
         'clip.split': {'video': {'to'}}, 'clip.set': {'video': {'hold'}},
-        'clip.anchor': {'video': {'at'}}, 'timeline.inverse': {'video': {'at'}},
+        'clip.anchor': {'video': {'at', 'hold'}}, 'timeline.inverse': {'video': {'at'}},
         'timeline.restore': {'video': {'at'}}, 'producer.guard': {'video': {'at'}},
     }.get(operation, {})
     if operation == 'timeline.assembled-target':
