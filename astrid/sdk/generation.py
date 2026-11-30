@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 WorkflowFile = str | Path | Mapping[str, Any]
 
 # Accepted for explicit use while its default-route qualification is pending.
-_EXPLICIT_ONLY_ENTRIES = frozenset({"hunyuan-foley-local", "audio/hunyuan_foley_v2a"})
+_EXPLICIT_ONLY_ENTRIES = frozenset({"hunyuan-foley-local", "audio/hunyuan_video_foley"})
 # Default entries are data: packs declare them (generation.defaults, entries[].default_for) and the
 # user pins them in the generation settings document; see astrid.core.generation.defaults.
 
