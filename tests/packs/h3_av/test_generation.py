@@ -1081,10 +1081,15 @@ def test_timed_image_guide_binds_positive_delivered_index(tmp_path, at, frame):
     assert job["guides"][0]["status"] == "soft"
     assert job["guides"][0]["requested_at"] == at
     assert job["guides"][0]["resolved_frame"] == frame
+    assert prepared["resource_estimate"]["guide_rows"] == 1
     compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
     assert compiled["capabilities"]["generation_timing"]["raw_frames"] == 39
+    assert "no source-free masks" in compiled["limitations"]
+    assert "timed guides are soft conditioning; live adherence is untested" in compiled["limitations"]
+    assert not any("no timed keyframes" in row for row in compiled["limitations"])
     view = _resolved_job_view(prepared, compiled)
     assert view["guides"] == job["guides"]
+    assert view["resource_estimate"]["guide_rows"] == 1
     assert view["delivered_frame_count"] == 24
     assert view["references"] == []
     workflow = load_workflow_any(compiled["workflow"]["workflow.py"]["path"])
@@ -1112,6 +1117,7 @@ def test_timed_guides_image_and_audio_chain_at_same_frame(tmp_path):
     ]})
     prepared = prepare_request(request, asset_map={"image": str(image), "sound": str(sound)})
     rows = prepared["job"]["guides"]
+    assert prepared["resource_estimate"]["guide_rows"] == 2
     assert [row["modality"] for row in rows] == ["image", "audio"]
     assert rows[1]["audio_crop"]["cropped"] is True
     assert rows[1]["audio_crop"]["remaining_ticks"] == 6
@@ -1189,3 +1195,25 @@ def test_timed_guide_snapshot_selects_only_its_native_capability_and_loader(tmp_
         classes = {cls for row in snapshot["node_requirements"] for cls in row["classes"]}
         assert ("VHS_LoadVideoFFmpeg" in classes) == (modality == "video")
         assert "VHS_VideoCombine" in classes
+
+
+
+def test_guide_rows_counts_timed_occurrences_and_legacy_edit_references(tmp_path):
+    source, image = tmp_path / "source.mkv", tmp_path / "look.png"
+    _reference_media(source, "video", timeline=True)
+    Image.new("RGB", (32, 32)).save(image)
+    reference = {"id": "look", "asset": "image", "role": "reference", "modality": "image"}
+    timeline = {"asset": "source", "role": "timeline", "modality": "video", "at": {"frame": 0},
+                "range": [0, 6], "edit": [{"stream": "video", "during": [0, 6],
+                                          "mask": {"full_frame": True}, "guides": ["look"]}]}
+    assets = {"source": str(source), "image": str(image)}
+    for timed_count in (0, 2):
+        timed = [{"asset": "image", "role": "guide", "modality": "image", "at": frame}
+                 for frame in range(1, 1 + timed_count)]
+        request = normalize_request({"version": 2, "prompt": "A scene.", "duration": 6,
+                                     "media": [reference, timeline, *timed]})
+        prepared = prepare_request(request, asset_map=assets)
+        assert prepared["resource_estimate"]["guide_rows"] == 1 + timed_count
+        assert len(prepared["job"].get("guides", [])) == timed_count
+        assert len(prepared["job"]["conditioning"]) == 1
+        assert prepared["job"]["grants"][0]["references"] == [{"id": "look", "occurrence": "occurrence-1"}]

@@ -1533,7 +1533,7 @@ def _lower_job_compose(state: dict[str, Any]) -> dict[str, Any]:
             "public_generation": {"modality": "video", "selectors": [{"selector": "main-0", "ordinal": 0,
                 "variant_key": "original", "required": True}], "internal_outputs": []},
             "validation": "CPU structural; live GPU acceptance pending"},
-        limitations=["no timed keyframes or source-free masks", "single pass, up to 3592 frames at 24 fps; outside 124–362 frames is untested"],
+        limitations=["no source-free masks", "timed guides are soft conditioning; live adherence is untested", "single pass, up to 3592 frames at 24 fps; outside 124–362 frames is untested"],
         extra_manifest={"effective_settings": settings})
 
 
