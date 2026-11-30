@@ -158,3 +158,22 @@ def test_validator_success_is_deterministic_and_caret_compatible():
     assert first == second
     assert first == {"version": 1, "pack_id": "demo", "ok": True, "code": "compatible",
                      "reason": "", "fix": "", "dependencies": [], "warnings": []}
+
+
+@pytest.mark.parametrize("addons", [
+    None, "audio", ["../audio"], ["audio", "audio"], ["personal"], ["audio\n"],
+])
+def test_default_addons_invalid_manifest(addons):
+    assert _run(manifest=_manifest(default_addons=addons))["code"] == "invalid_manifest"
+
+
+def test_soft_companion_is_not_a_hard_dependency_or_cycle():
+    assert _run(manifest=_manifest(default_addons=["audio"]))["ok"]
+    assert _run(
+        manifest=_manifest(dependencies={"packs": ["audio"]}),
+        selected={"audio": {"id": "audio", "default_addons": ["demo"], "dependencies": {"packs": []}}},
+    )["ok"]
+    assert _run(
+        manifest=_manifest(dependencies={"packs": ["audio"]}),
+        selected={"audio": {"id": "audio", "dependencies": {"packs": ["demo"]}}},
+    )["code"] == "cycle"

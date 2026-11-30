@@ -182,3 +182,106 @@ def test_user_removal_tombstone_survives_default_reconciliation(repo, packs_root
     snapshot = read_group(packs_root)
     assert "default_one" not in snapshot.paths
     assert snapshot.removals == ("default_one",)
+
+
+def _companion_manifest(pack_id, *addons):
+    return {"id": pack_id, "default_addons": list(addons)}
+
+
+def _companion_pins(*pack_ids):
+    return {
+        pack_id: {
+            "repo": "https://example.invalid/fixture.git", "commit": "1" * 40,
+            "digest_rule": "pack-tree-v1", "digest": f"{index:064x}",
+        }
+        for index, pack_id in enumerate(sorted(pack_ids), start=1)
+    }
+
+
+def _select_companions(hosts, candidates, *, requested=(), pins=None, **options):
+    from astrid.core.pack.defaults import select_default_addons
+
+    approved = _companion_pins(*candidates) if pins is None else pins
+    observed = _companion_pins(*candidates)
+    return select_default_addons(
+        requested=requested, hosts=hosts, approved_pins=approved,
+        staged={key: (manifest, observed[key]) for key, manifest in candidates.items()},
+        source="https://example.invalid/fixture.git", revision="1" * 40,
+        **{"origin": "default", "installed_origins": {}, **options},
+    )
+
+
+def test_default_addon_selection_two_hosts_fanout_shared_descendant_and_soft_cycles():
+    hosts = {
+        "builtin_host": _companion_manifest("builtin_host", "first", "second"),
+        "ordinary_host": _companion_manifest("ordinary_host", "second", "third"),
+    }
+    candidates = {
+        "first": _companion_manifest("first", "shared"),
+        "second": _companion_manifest("second", "shared"),
+        "third": _companion_manifest("third", "third"),
+        "shared": _companion_manifest("shared", "first"),
+        "unrequested": _companion_manifest("unrequested"),
+    }
+    result = _select_companions(hosts, candidates, requested=("ordinary_host",))
+    assert result.pack_ids == ("first", "ordinary_host", "second", "shared", "third")
+    assert result.skipped == ()
+    assert result.soft_cycles == (("shared", "first"), ("third", "third"))
+    assert _select_companions(
+        dict(reversed(list(hosts.items()))), dict(reversed(list(candidates.items()))),
+        requested=("ordinary_host",),
+    ) == result
+
+
+def test_default_addon_selection_skips_missing_unapproved_and_cross_source_pins():
+    hosts = {"host": _companion_manifest("host", "missing", "foreign", "moving", "valid")}
+    candidates = {key: _companion_manifest(key) for key in ("foreign", "moving", "valid")}
+    pins = _companion_pins(*candidates)
+    pins["foreign"]["repo"] = "https://example.invalid/other.git"
+    pins["moving"]["commit"] = "main"
+    result = _select_companions(hosts, candidates, pins=pins, requested=("host",))
+    assert result.pack_ids == ("host", "valid")
+    assert result.skipped == (
+        ("host", "foreign", "different_source"),
+        ("host", "missing", "missing_approved_pin"),
+        ("host", "moving", "missing_approved_pin"),
+    )
+
+
+def test_default_addon_selection_rejects_mismatched_staged_pin():
+    hosts = {"host": _companion_manifest("host", "toolkit")}
+    candidates = {"toolkit": _companion_manifest("toolkit")}
+    pins = _companion_pins(*candidates)
+    pins["toolkit"]["digest"] = "f" * 64
+    with pytest.raises(PackInstallError) as failure:
+        _select_companions(hosts, candidates, pins=pins, requested=("host",))
+    assert failure.value.code == "pin_mismatch"
+
+
+def test_default_addon_selection_honors_user_choices_without_following_skipped_hosts():
+    hosts = {"host": _companion_manifest("host", "opted_out", "disabled", "user_owned", "new")}
+    candidates = {
+        key: _companion_manifest(key, "descendant")
+        for key in ("opted_out", "disabled", "user_owned")
+    }
+    candidates.update(new=_companion_manifest("new"), descendant=_companion_manifest("descendant"))
+    result = _select_companions(
+        hosts, candidates, requested=("host",), removed=frozenset({"opted_out"}),
+        disabled=frozenset({"disabled"}), installed_origins={"user_owned": "user"},
+    )
+    assert result.pack_ids == ("host", "new")
+    assert result.skipped == (
+        ("host", "disabled", "disabled"),
+        ("host", "opted_out", "removed"),
+        ("host", "user_owned", "retained_origin"),
+    )
+
+
+def test_default_addon_selection_does_not_take_over_existing_default_during_explicit_add():
+    hosts = {"host": _companion_manifest("host", "old", "new")}
+    candidates = {key: _companion_manifest(key) for key in ("old", "new")}
+    result = _select_companions(
+        hosts, candidates, requested=("host",), origin="user", installed_origins={"old": "default"},
+    )
+    assert result.pack_ids == ("host", "new")
+    assert result.skipped == (("host", "old", "retained_origin"),)

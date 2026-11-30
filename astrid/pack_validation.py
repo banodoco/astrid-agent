@@ -80,6 +80,17 @@ def _dep_ids(manifest: Mapping[str, object]) -> list[str] | None:
     return sorted(set(raw))
 
 
+def default_addon_ids(manifest: Mapping[str, object]) -> tuple[str, ...]:
+    """Read soft companion IDs, without treating them as hard dependencies."""
+    raw = manifest.get("default_addons", [])
+    if (not isinstance(raw, (list, tuple))
+            or any(not isinstance(item, str) or not re.fullmatch(r"[a-z][a-z0-9_]*", item)
+                   or item in {"core", "astrid", "personal"} for item in raw)
+            or len(raw) != len(set(raw))):
+        raise ValueError("default_addons must be a list of unique, non-reserved pack IDs.")
+    return tuple(sorted(raw))
+
+
 _MARKER_FIELDS = frozenset({
     "implementation_name", "implementation_version", "os_name", "platform_machine",
     "platform_release", "platform_system", "platform_version", "python_full_version",
@@ -255,6 +266,12 @@ def validate_pack(*, mode: Literal["install", "inventory", "execute"],
             fail("api_major")
         elif api[1] > core_api[1]:
             fail("api_minor")
+    if code == "compatible":
+        try:
+            default_addon_ids(manifest)
+        except ValueError as exc:
+            fail("invalid_manifest")
+            detail = str(exc)
     if code == "compatible":
         parsed = _dep_ids(manifest)
         if parsed is None:

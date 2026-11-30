@@ -251,6 +251,13 @@ examples, CAS recovery, source-path authority and scaling guidance, follow
   authors and are excluded from the Runtime projection.
 - **`dependencies`**: `python`, `npm` and `system` lists. Declaring them does
   not install them.
+- **`default_addons`** (v3): unique canonical companion pack IDs, for example
+  `default_addons: [my_toolkit]`. This soft preference does not install or
+  authorize anything by itself. A companion may hard-require this pack
+  with `dependencies.packs`; the host need not require the companion.
+  Only exact same-source approved companion pins are eligible for automatic
+  selection, with user removal, disable and ownership choices retained.
+  Do not put repository URLs, subpaths or version constraints in this field.
 - **`secrets`**: pack-level `{name, required, description}` entries naming the
   environment variables the pack reads. Values never go in the manifest.
 - **`astrid_version`**: a compatibility string.
