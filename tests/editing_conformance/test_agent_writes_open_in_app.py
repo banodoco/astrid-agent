@@ -1382,22 +1382,43 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         owner_shot = State(saved).occurrence('occurrence:occ-A')['shot_id']
         assert saved['shots'][owner_shot]['payload']['text_bindings']
     parent = saved['parent']
-    if operation in ('occurrence.create', 'occurrence.delete', 'occurrence.duplicate', 'occurrence.fork', 'occurrence.place-shared', 'shot.set', 'text-binding.set', 'timeline.duplicate', 'timeline.inverse', 'timeline.restore'):
-        for shot_id, shot in saved['shots'].items():
-            child = shot['internal_timeline']
-            if 'bundle' not in child:
-                assert operation == 'occurrence.create' and child['clips'] == []
-                print(f'{shot_id}: empty newly created child has no emitted bundle')
-                continue
-            child_path = tmp_path / f'child-{shot_id}.json'
-            child_path.write_text(json.dumps({'config': child, 'registry': child['registry'], 'bundle': child['bundle']}))
-            child_result = open_bundle(child_path)
-            assert child_result.returncode == 0, f'{shot_id}: {child_result.stderr}'
-            assert len(json.loads(child_result.stdout)['config']['clips']) == len(child['clips'])
-            loaded_child = json.loads(child_result.stdout)
-            assert [c['id'] for c in loaded_child['config']['clips']] == [c['id'] for c in child['clips']]
-            for track in child['tracks']:
-                assert loaded_child['clipOrder'][track['id']] == [c['id'] for c in child['clips'] if c['track'] == track['id']]
+    if operation == 'occurrence.create':
+        new_child = saved['shots']['fixture-born-shot']['internal_timeline']
+        assert new_child['clips'] == []
+        assert 'bundle' not in new_child
+
+    copied_shots = {}
+    copy_source = original
+    if operation in ('occurrence.duplicate', 'occurrence.fork'):
+        source_shot = next(row['shot_id'] for row in original['placements'] if row['occurrence_id'] == 'occ-A')
+        copied_shots = {source_shot: 'copy-shot' if operation == 'occurrence.duplicate' else 'fork-shot'}
+    elif operation == 'timeline.duplicate':
+        copy_source = source_bundle
+        copied_shots = command['args']['shots']
+    def assert_copied_child_bundle(copy_id, child, expected_bundle):
+        assert child.get('bundle') == expected_bundle, f'{copy_id}: copied child bundle changed'
+
+    for source_id, copy_id in copied_shots.items():
+        expected_bundle = copy_source['shots'][source_id]['internal_timeline']['bundle']
+        assert expected_bundle is not None
+        copied_child = saved['shots'][copy_id]['internal_timeline']
+        assert_copied_child_bundle(copy_id, copied_child, expected_bundle)
+        with pytest.raises(AssertionError, match=f'{copy_id}: copied child bundle changed'):
+            assert_copied_child_bundle(copy_id, {**copied_child, 'bundle': None}, expected_bundle)
+
+    for shot_id, shot in saved['shots'].items():
+        child = shot['internal_timeline']
+        if operation != 'occurrence.create' or shot_id != 'fixture-born-shot':
+            assert child.get('bundle') is not None, f'{shot_id}: child bundle missing'
+        child_path = tmp_path / f'child-{shot_id}.json'
+        child_path.write_text(json.dumps({'config': child, 'registry': child['registry'],
+                                          'bundle': child.get('bundle')}))
+        child_result = open_bundle(child_path)
+        assert child_result.returncode == 0, f'{shot_id}: {child_result.stderr}'
+        loaded_child = json.loads(child_result.stdout)
+        assert [c['id'] for c in loaded_child['config']['clips']] == [c['id'] for c in child['clips']]
+        for track in child['tracks']:
+            assert loaded_child['clipOrder'][track['id']] == [c['id'] for c in child['clips'] if c['track'] == track['id']]
     if placement_case:
         from astrid.sdk.timeline._command_state import State
         shot_id = State(saved).occurrence('occurrence:occ-A')['shot_id']
