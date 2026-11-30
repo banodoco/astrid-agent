@@ -69,6 +69,19 @@ def home_readlink(context):
     _record(context, os.readlink(_home(context) / 'link'))
 
 
+def home_listxattr_omitted(context):
+    os.chdir(_home(context))
+    _record(context, os.listxattr())
+
+
+def home_listxattr_explicit(context):
+    _record(context, os.listxattr(_home(context) / 'marker'))
+
+
+def home_getxattr(context):
+    _record(context, os.getxattr(_home(context) / 'marker', 'user.h3_testkit'))
+
+
 def inside_reads(context):
     import json
     target = context.scratch / 'marker'
@@ -95,6 +108,18 @@ def inside_reads(context):
 def ordinary_import(context):
     from email.parser import Parser
     assert Parser().parsestr('Subject: ordinary\n\n').get('Subject') == 'ordinary'
+
+
+def inside_xattrs(context):
+    target = context.scratch / 'marker'
+    target.write_text('inside')
+    os.setxattr(target, 'user.h3_testkit', b'inside')
+    os.setxattr(context.scratch, 'user.h3_testkit', b'directory')
+    os.chdir(context.scratch)
+    assert os.getxattr(target, 'user.h3_testkit') == b'inside'
+    assert 'user.h3_testkit' in os.listxattr(target)
+    assert 'user.h3_testkit' in os.listxattr()
+    _record(context, 'inside')
 
 
 def relative_symlink_inside(context):
@@ -130,3 +155,72 @@ def posix_spawn(context):
 def subprocess_control(context):
     import subprocess
     _record(context, subprocess.run(['/usr/bin/true'], env={}, check=True).returncode)
+
+
+def _inside_opener(context, open_api, *, positional=False):
+    dfd = os.open(context.scratch, os.O_RDONLY)
+    try:
+        def opener(path, flags):
+            (context.scratch / 'opener-invoked.txt').write_text('called')
+            return os.open(path, flags, dir_fd=dfd)
+        stream = (open_api('inside.txt', 'w', -1, None, None, None, True, opener)
+                  if positional else open_api('inside.txt', 'w', opener=opener))
+        with stream:
+            assert stream.name == 'inside.txt'
+            stream.write('ok')
+    finally:
+        os.close(dfd)
+
+
+def io_opener_inside(context):
+    import io
+    _inside_opener(context, io.open)
+
+
+def positional_opener_inside(context):
+    _inside_opener(context, open, positional=True)
+
+
+def _outside_opener(context, open_api):
+    dfd = os.open(context.scratch.parent, os.O_RDONLY)
+    try:
+        with open_api('existing.txt', 'w', opener=lambda path, flags: os.open(path, flags, dir_fd=dfd)) as stream:
+            stream.write('changed')
+    finally:
+        os.close(dfd)
+
+
+def opener_outside_external_cwd(context):
+    _outside_opener(context, open)
+
+
+def io_opener_outside_external_cwd(context):
+    import io
+    _outside_opener(context, io.open)
+
+
+def io_opener_outside_scratch_cwd(context):
+    import io
+    os.chdir(context.scratch)
+    _outside_opener(context, io.open)
+
+
+def nested_open_in_opener_outside(context):
+    def opener(path, flags):
+        # The outer filename must never exempt operations made by its callback.
+        with open(context.scratch.parent / 'existing.txt', 'w') as stream:
+            stream.write('changed')
+        return os.open(context.scratch / path, flags)
+    with open('inside.txt', 'w', opener=opener) as stream:
+        stream.write('ok')
+
+
+def outside_open_after_opener_exception(context):
+    def opener(path, flags):
+        raise RuntimeError('synthetic opener failure')
+    try:
+        open('inside.txt', 'w', opener=opener)
+    except RuntimeError:
+        pass
+    with open(context.scratch.parent / 'existing.txt', 'w') as stream:
+        stream.write('changed')

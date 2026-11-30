@@ -331,6 +331,14 @@ class _Observer:
         writing = False
         dir_fd = None
         if event == 'open':
+            pending = getattr(getattr(self, '_custom_open', None), 'pending', None)
+            if (pending is not None and pending[0] is sys._getframe(1)
+                    and arguments[0] == pending[1] and isinstance(arguments[1], str)):
+                # This exact outer call names the opener's argument, not its
+                # eventual target. Consume the deferral before the callback;
+                # all callback I/O and its returned descriptor are checked.
+                self._custom_open.pending = None
+                return
             path, mode, flags = arguments
             writing = (isinstance(mode, str) and any(c in mode for c in 'wax+')) or bool(flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC))
         elif event == 'sqlite3.connect':
@@ -341,7 +349,7 @@ class _Observer:
             if os.fsdecode(path).startswith('file:'):
                 self.findings.add('unsupported sqlite URI: ' + os.fsdecode(path))
                 raise PermissionError(os.fsdecode(path))
-        elif event in ('os.listdir', 'os.scandir'):
+        elif event in ('os.listdir', 'os.scandir', 'os.listxattr', 'os.getxattr'):
             # Omitted paths are audited as None, but still read the actual cwd.
             path = arguments[0] if arguments[0] is not None else '.'
         elif event in ('os.remove', 'os.rmdir', 'os.mkdir', 'os.rename', 'os.link', 'os.symlink', 'os.chmod', 'os.truncate',
@@ -398,6 +406,7 @@ class _Observer:
         import os as os_module
         import builtins
         import io
+        from threading import local
 
         import comfy.patcher_extension as extension
         import torch.nn.modules.module as module_api
@@ -405,10 +414,12 @@ class _Observer:
         original_route = RouteTableDef.route
         original_static = RouteTableDef.static
         original_open = os_module.open
+        original_readlink = os_module.readlink
         original_builtin_open = builtins.open
         original_wrappers = extension.get_all_wrappers
         original_getitem = os_module._Environ.__getitem__
         observer = self
+        self._custom_open = local()
 
         def getenv(env, key):
             if observer.active:
@@ -428,23 +439,42 @@ class _Observer:
             observer.capture()
             return original_wrappers(kind, options, is_model_options)
 
-        def open_with_opener(file, *args, **kwargs):
-            # A custom opener may reinterpret a relative filename. CPython
-            # audits the outer open before invoking it, without its dir_fd.
-            # Never suppress that event or run an ambiguous callback first.
-            if observer.active and kwargs.get('opener') is not None:
-                path = Path(os.fsdecode(file))
-                if not path.is_absolute() and not path.resolve().is_relative_to(observer.context.scratch):
-                    observer.findings.add(f'unresolvable relative open: {os.fsdecode(file)} (custom opener)')
-                    raise PermissionError(os.fsdecode(file))
-            return original_builtin_open(file, *args, **kwargs)
+        def open_with_opener(file, mode='r', buffering=-1, encoding=None,
+                             errors=None, newline=None, closefd=True, opener=None):
+            if not observer.active or opener is None or isinstance(file, int):
+                return original_builtin_open(file, mode, buffering, encoding,
+                                             errors, newline, closefd, opener)
+            # Convert PathLike inputs while observation is still unrestricted.
+            filename = os.fspath(file)
+
+            def checked_opener(path, flags):
+                descriptor = opener(path, flags)
+                if isinstance(descriptor, int) and descriptor >= 0:
+                    try:
+                        writing = bool(flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC))
+                        observer._file(descriptor, writing)
+                    except BaseException:
+                        os.close(descriptor)
+                        raise
+                return descriptor
+
+            # Match just this frame's one nominal audit event, on this thread.
+            # The real builtin retains validation, stream.name and closefd
+            # semantics. Its callback runs with all ordinary guards active.
+            previous = getattr(observer._custom_open, 'pending', None)
+            observer._custom_open.pending = (sys._getframe(), filename)
+            try:
+                return original_builtin_open(filename, mode, buffering, encoding,
+                                             errors, newline, closefd, checked_opener)
+            finally:
+                observer._custom_open.pending = previous
 
         def open_relative(path, flags, mode=0o777, *, dir_fd=None):
             # The CPython open audit event omits dir_fd. Resolve before calling
             # the native open, then pass an absolute path so its audit agrees.
             if observer.active and dir_fd is not None and not os.path.isabs(path):
                 try:
-                    path = str(Path(os.readlink(f'/proc/self/fd/{dir_fd}')) / os.fsdecode(path))
+                    path = str(Path(original_readlink(f'/proc/self/fd/{dir_fd}')) / os.fsdecode(path))
                 except OSError as exc:
                     observer.findings.add(f'unresolvable relative open: {os.fsdecode(path)}')
                     raise PermissionError(os.fsdecode(path)) from exc

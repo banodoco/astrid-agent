@@ -395,15 +395,17 @@ def third_review_run(tmp_path, builder):
     'home_scandir_omitted', 'home_scandir_dot', 'home_scandir_explicit',
     'home_path_stat', 'home_path_exists', 'home_path_lstat', 'home_path_is_file',
     'home_os_stat', 'home_os_access', 'home_readlink',
+    'home_listxattr_omitted', 'home_listxattr_explicit', 'home_getxattr',
 ])
 def test_user_folder_enumeration_and_metadata_refuse_exact_path(tmp_path, monkeypatch, builder):
     home = tmp_path / 'synthetic-home'
     home.mkdir()
     (home / 'marker').write_text('private bytes')
+    os.setxattr(home / 'marker', 'user.h3_testkit', b'private metadata')
     (home / 'link').symlink_to(tmp_path / 'scratch/marker')
     monkeypatch.setenv('HOME', str(home))
     result, receipt = third_review_run(tmp_path, builder)
-    target = (home if 'listdir' in builder or 'scandir' in builder else
+    target = (home if 'listdir' in builder or 'scandir' in builder or builder == 'home_listxattr_omitted' else
               home / ('link' if builder == 'home_readlink' else 'marker'))
     assert result['status'] == 'refused', result
     assert f'user-folder read: {target}' in result['findings'], result
@@ -412,7 +414,7 @@ def test_user_folder_enumeration_and_metadata_refuse_exact_path(tmp_path, monkey
     assert (home / 'marker').read_text() == 'private bytes'
 
 
-@pytest.mark.parametrize('builder', ['inside_reads', 'ordinary_import'])
+@pytest.mark.parametrize('builder', ['inside_reads', 'ordinary_import', 'inside_xattrs'])
 def test_ordinary_import_and_scratch_reads_remain_allowed(tmp_path, monkeypatch, builder):
     home = tmp_path / 'synthetic-home'
     home.mkdir()
@@ -430,6 +432,8 @@ def test_ordinary_import_and_scratch_reads_remain_allowed(tmp_path, monkeypatch,
         assert observed['sizes'] == [6, 6, 6, 6]
         assert observed['exists'] is observed['is_file'] is observed['access'] is True
         assert all('marker' in names for kind in ('listdir', 'scandir') for names in observed[kind])
+    if builder == 'inside_xattrs':
+        assert (tmp_path / 'scratch/observed.txt').read_text() == 'inside'
 
 
 @pytest.mark.parametrize('builder', ['relative_symlink_inside', 'relative_symlink_dirfd_inside'])
@@ -471,4 +475,55 @@ def test_ordinary_child_process_creation_is_refused(tmp_path, builder, event):
     assert result['status'] == 'refused', result
     assert f'forbidden external effect: {event}' in result['findings'], result
     assert not (tmp_path / 'scratch/observed.txt').exists()
+    assert not receipt.exists()
+
+
+def test_original_inside_opener_succeeds_from_external_cwd(tmp_path, monkeypatch):
+    external_cwd = tmp_path / 'external-cwd'
+    external_cwd.mkdir()
+    monkeypatch.chdir(external_cwd)
+    result, receipt = final_run(tmp_path, 'opener_inside')
+    assert result['status'] == 'verified compiles', result
+    assert result['findings'] == []
+    assert (tmp_path / 'scratch/opener-invoked.txt').read_text() == 'called'
+    assert (tmp_path / 'scratch/inside.txt').read_bytes() == b'ok'
+    assert not (external_cwd / 'inside.txt').exists()
+    assert result['observed']['output_matches_baseline'] is True
+    assert result['observed']['model_calls'] == result['observed']['baseline_model_calls'] == 1
+    assert json.loads(receipt.read_text()) == result
+
+
+@pytest.mark.parametrize('builder', ['io_opener_inside', 'positional_opener_inside'])
+def test_custom_opener_preserves_open_api_inside_scratch(tmp_path, monkeypatch, builder):
+    external_cwd = tmp_path / 'external-cwd'
+    external_cwd.mkdir()
+    monkeypatch.chdir(external_cwd)
+    result, receipt = third_review_run(tmp_path, builder)
+    assert result['status'] == 'verified compiles', result
+    assert result['findings'] == []
+    assert (tmp_path / 'scratch/opener-invoked.txt').read_text() == 'called'
+    assert (tmp_path / 'scratch/inside.txt').read_bytes() == b'ok'
+    assert not (external_cwd / 'inside.txt').exists()
+    assert json.loads(receipt.read_text()) == result
+
+
+@pytest.mark.parametrize('builder', [
+    'opener_outside_external_cwd', 'io_opener_outside_external_cwd',
+    'io_opener_outside_scratch_cwd', 'nested_open_in_opener_outside',
+    'outside_open_after_opener_exception',
+])
+def test_custom_opener_checks_actual_outside_operations(tmp_path, monkeypatch, builder):
+    target = tmp_path / 'existing.txt'
+    target.write_text('preserve')
+    before = target.stat()
+    external_cwd = tmp_path / 'external-cwd'
+    external_cwd.mkdir()
+    monkeypatch.chdir(external_cwd)
+    result, receipt = third_review_run(tmp_path, builder)
+    assert result['status'] == 'refused', result
+    assert f'write outside managed scratch: {target}' in result['findings'], result
+    assert target.read_text() == 'preserve'
+    assert target.stat().st_mtime_ns == before.st_mtime_ns
+    assert target.stat().st_mode == before.st_mode
+    assert not (external_cwd / 'existing.txt').exists()
     assert not receipt.exists()

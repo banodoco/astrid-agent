@@ -88,7 +88,8 @@ environment reads from provider execution, and user-home reads are refused with
 exact findings. Network connections, listening sockets and child processes are
 blocked, including ordinary `os.posix_spawn` and `subprocess.Popen`. User-home
 enumeration includes omitted-path `os.listdir()` / `os.scandir()` as well as
-explicit paths. Ordinary `stat`, `lstat`, `fstat`, `access` and `readlink` reads
+explicit paths and extended-attribute reads through `listxattr` / `getxattr`.
+Ordinary `stat`, `lstat`, `fstat`, `access` and `readlink` reads
 are guarded too, including the `pathlib` metadata helpers. Refusals retain the
 exact user-folder path and never produce a verified receipt; imports and reads
 inside managed scratch remain allowed. Relative symlink targets are resolved
@@ -99,11 +100,15 @@ server in this harness, and a contribution that tries to bind/connect is refused
 Routes registered on a provider’s own `aiohttp.RouteTableDef` are recorded too,
 including static resources. The tests include positive registration and a
 negative HTTP dependency. Descriptor-relative `os.open` writes resolve against
-the directory fd before opening; unresolved descriptors refuse honestly. A
-relative `open(opener=...)` from outside scratch is refused as `unresolvable
-relative open` before invoking the callback: the outer audit event does not
-expose the callback’s target. That event is never suppressed. Native writers
-inside custom openers retain the native-I/O limitation below.
+the directory fd before opening; unresolved descriptors refuse honestly.
+Custom openers preserve ordinary `open` / `io.open` behavior, including positional
+opener arguments and the stream's original name. Only that exact call's nominal
+outer filename audit event is deferred to the callback's actual target; the
+callback's ordinary I/O remains observed, and its returned descriptor is checked
+before constructing the stream. Inside directory-fd writes therefore work from
+an external cwd, while outside writes name the actual target and refuse before
+mutation. Native writers inside custom openers retain the native-I/O limitation
+below; this is not a new native containment guarantee.
 `sqlite3.connect` outside scratch is refused before opening (SQLite URI filenames
 are unsupported; `:memory:` is allowed).
 
