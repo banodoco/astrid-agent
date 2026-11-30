@@ -1615,13 +1615,13 @@
     "not_applicable": 282,
     "accepted": 0,
     "errors": 0,
-    "scope": "One deterministic target per operation, mutation and boundary. All 720 statuses match the prior 438/282 run, including all 30 writer no-ops rejected.",
+    "scope": "One deterministic target per operation, mutation and boundary. All 720 statuses match round 8, including all 30 writer no-ops rejected.",
     "driver": "tests/editing_conformance/app_open/mutation_matrix.py",
     "provenance": [
-      "4ad013f2881c01c8f53ad6d0d1c08494896bb620"
+      "d2e9ca5c3a0aae99c32534b9d19b0d436c0175a8"
     ],
     "anchor_scope": "Wrong-anchor-position selects nonempty pinned app.astrid.word_anchors with authored at; authored word expressions such as app.astrid.on are excluded.",
-    "local_results": ".git/q39/matrix-review8h.json"
+    "local_results": ".git/q39/matrix-review9.json"
   },
   "reporting_provenance": {
     "sha_field_meanings": {
@@ -1645,15 +1645,15 @@
     }
   },
   "latest_local_proof": {
-    "agent_sha": "4ad013f2881c01c8f53ad6d0d1c08494896bb620",
+    "agent_sha": "d2e9ca5c3a0aae99c32534b9d19b0d436c0175a8",
     "app_sha": "50c65a173f190c1133d71f4aacb86d0a2b0f99ca",
-    "scope": "Complete offline App harness with numeric type and strict equality controls; only track.create and track.set failed at detached save.",
-    "passed": 120,
+    "scope": "Complete offline App harness with speed-aware action duration and schema-scoped typed-bundle controls; only track.create and track.set failed at detached save.",
+    "passed": 121,
     "failed": 2,
     "skipped": 0,
     "exit": 1,
-    "log": ".git/q39/harness-review8h.log",
-    "junit": ".git/q39/junit-review8h.xml"
+    "log": ".git/q39/harness-review9.log",
+    "junit": ".git/q39/junit-review9.xml"
   },
   "claim_schema": {
     "source": "Each entry\u2019s established and not_established lists are the authoritative claim; reason and counts are derived and checked by tests/editing_conformance/app_open/check_coverage_claims.py.",
