@@ -1039,7 +1039,7 @@ def assert_requested_parent_edit(operation, loaded):
     if operation in ('clip.move', 'placement.move'):
         assert clips['video']['at'] == 2
     elif operation == 'clip.trim':
-        assert tuple(clips['video'][k] for k in ('at', 'from', 'to', 'hold')) == (1, 0.2, 0.8, 0.6)
+        assert tuple(clips['video'].get(k) for k in ('at', 'from', 'to', 'hold')) == (1, 0.2, 0.8, 0.6)
     elif operation == 'clip.split':
         assert tuple(clips['video'][k] for k in ('at', 'from', 'to')) == (1, 0, 0.5)
         assert tuple(clips['video-right'][k] for k in ('at', 'from', 'to')) == (1.5, 0.5, 1)
