@@ -99,6 +99,16 @@ def test_wait_terminal_tolerates_the_restart_and_returns_on_updated(door):
     assert all(method == "GET" and path == "/api/runtime/v1/update/status" for method, path, _ in server.requests)
 
 
+def test_wait_terminal_requires_the_specified_rollback_outcome(door):
+    assert hosted.wait_terminal(door((200, terminal('rolled_back'))).url, OPERATION, timeout=30,
+                                interval=0, expected_outcome='rolled_back')['outcome'] == 'rolled_back'
+    with pytest.raises(RuntimeError):
+        hosted.wait_terminal(door((200, terminal('failed'))).url, OPERATION, timeout=30,
+                             interval=0, expected_outcome='rolled_back')
+    with pytest.raises(ValueError):
+        hosted.wait_terminal('http://unused', OPERATION, timeout=1, expected_outcome='failed')
+
+
 @pytest.mark.parametrize("outcome", ["failed", "rolled_back"])
 def test_wait_terminal_fails_on_any_other_outcome(door, outcome):
     with pytest.raises(RuntimeError, match=outcome):
@@ -210,6 +220,29 @@ class FakeIntercept:
         return list(self.log)
 
 
+def test_hosted_rollback_keeps_failure_evidence_and_observes_frequently(tmp_path, monkeypatch):
+    make_app(tmp_path, monkeypatch)
+    FakeIntercept.instances.clear()
+    seen = {}
+    def post(base):
+        FakeIntercept.instances[0].log += [{'path': '/install-manifest.json', 'status': 200},
+                                          {'path': '/install', 'status': 200}]
+        return {'status': 202, 'operation_id': OPERATION}
+    def wait(base, operation, **kwargs):
+        seen.update(kwargs)
+        return terminal('rolled_back')
+    monkeypatch.setattr(hosted, 'post_update', post)
+    monkeypatch.setattr(hosted, 'wait_terminal', wait)
+    monkeypatch.setattr(hosted, 'capture_update_evidence', lambda root, evidence, *, failed: seen.update(failed=failed))
+    tick = lambda status: None
+    result = hosted.run_hosted_update(python='p', app=tmp_path, manifest=b'{}', door_base='http://127.0.0.1:1/x',
+                                      root=tmp_path, evidence=tmp_path, intercept=FakeIntercept,
+                                      expected_outcome='rolled_back', tick=tick, tick_every=1)
+    assert result['final']['outcome'] == 'rolled_back'
+    assert seen['failed'] is True and seen['expected_outcome'] == 'rolled_back'
+    assert seen['tick'] is tick and seen['tick_every'] == 1
+
+
 def make_app(tmp_path, monkeypatch):
     (tmp_path / "public").mkdir(exist_ok=True)
     (tmp_path / "public" / "install").write_bytes(b"#!/bin/sh\n")
@@ -256,6 +289,10 @@ def test_run_fails_when_runtime_never_fetched_the_stand_in(tmp_path, monkeypatch
     with pytest.raises(RuntimeError, match="did not fetch the stand-in release"):
         hosted.run_hosted_update(python="p", app=tmp_path, manifest=b"{}", door_base="http://127.0.0.1:1/x",
                                  root=tmp_path, evidence=tmp_path, timeout=5, intercept=FakeIntercept)
+    partial = json.loads((tmp_path / 'hosted-update-partial.json').read_text())
+    assert partial['request']['operation_id'] == OPERATION
+    assert partial['final']['outcome'] == 'updated'
+    assert partial['intercept_reverted'] is True
 
 
 def test_run_reverts_the_intercept_when_the_door_refuses(tmp_path, monkeypatch):
@@ -566,12 +603,16 @@ def test_the_button_evidence_names_are_allowlisted_everywhere():
     assert all(f"'{name}'" in workflow for name in names)
 
 
-def test_only_the_fresh_linux_row_builds_the_hosted_app_and_hands_it_to_the_driver():
+def test_fresh_linux_and_update_job_build_hosted_apps_and_fresh_hands_it_to_driver():
     import yaml
     workflow = yaml.safe_load((Path(__file__).resolve().parents[1] / ".github/workflows/journey.yml").read_text())
     steps = workflow["jobs"]["journey"]["steps"]
     build = next(step for step in steps if step.get("name", "").startswith("Build the candidate's hosted App"))
-    assert build["if"] == "matrix.job_id == 'direct-linux-fresh'" and build["working-directory"] == "app"
+    assert build["if"] == "matrix.job_id == 'direct-linux-fresh'"
+    update_steps = workflow["jobs"]["update_rollback"]["steps"]
+    update_build = next(step for step in update_steps if step.get("name") == "Build candidate hosted App and browser")
+    assert "npm run build:hosted" in update_build["run"] and "playwright install --with-deps chromium" in update_build["run"]
+    assert build["working-directory"] == "app"
     assert "npm run build:hosted" in build["run"] and "playwright install --with-deps chromium" in build["run"]
     driver = next(step for step in steps if step.get("name") == "Run the matrix-owned lifecycle driver")
     assert driver["env"]["ASTRID_CI_HOSTED_APP_DIST"] == (

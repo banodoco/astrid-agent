@@ -416,7 +416,7 @@ def test_explicit_pinokio_backend_mode_uses_backend_executor(tmp_path, monkeypat
 
 def test_journey_workflow_uses_astrid_app_for_all_candidate_checkouts():
     workflow = (journey.ROOT / ".github" / "workflows" / "journey.yml").read_text()
-    # Candidate App, frozen App candidate checkouts, and pinned Release 9/11/13 Apps.
+    # Candidate App, frozen App candidate checkouts, and pinned predecessor Apps.
     assert workflow.count("repository: banodoco/astrid-app") == 7
     assert workflow.count("name: Check out frozen App candidate") == 3
     for release, commit, path in (
@@ -1394,6 +1394,13 @@ def test_journey_workflow_selects_five_direct_rows_and_keeps_full_gate(tmp_path)
         return json.loads(values["matrix"])["include"]
 
     unrestricted = matrix("false")
+    attempt = workflow.split("      - name: Run hosted update and rollback journey\n", 1)[1].split("      - name:", 1)[0]
+    assert "scripts.journey_hosted_update run-journey" in attempt
+    preflight = workflow.split("      - name: Prepare fixture media\n", 1)[1].split("      - name:", 1)[0]
+    assert "apt-get install -y ffmpeg" in preflight and "media_files(" in preflight
+    assert workflow.index("      - name: Prepare fixture media\n") < workflow.index("      - name: Run hosted update and rollback journey\n")
+    upload = workflow.split("      - name: Retain update receipts\n", 1)[1].split("      - name:", 1)[0]
+    assert "always()" in upload and "update-attempt" in upload
     expected_direct = {
         ("direct-linux", "direct", "ubuntu-24.04", "r0-handoff-then-update"),
         ("direct-macos", "direct", "macos-15", "r0-handoff-then-update"),

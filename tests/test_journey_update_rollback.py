@@ -152,7 +152,8 @@ def test_workflow_exposes_only_the_dispatch_input_and_one_new_job():
     assert job["runs-on"] == "ubuntu-24.04" and "update_rollback" in workflow["jobs"]["gate"]["needs"]
     assert "update_rollback_only != 'true'" in workflow["jobs"]["journey"]["if"]
     steps = json.dumps(job["steps"])
-    assert ev.R14["app"] in steps and ev.R14["agent"] in steps and "journey_update_rollback.py" in steps
+    assert "inputs.served_app_sha" in steps and "journey_hosted_update run-journey" in steps
+    assert (ROOT / "scripts/journey_update_rollback.py").is_file()
 
 
 def test_job_level_env_uses_no_runner_context():
@@ -182,9 +183,9 @@ def run_config(tmp_path, **overrides):
     return done, dict(line.split("=", 1) for line in output.read_text().splitlines()) if output.exists() else {}
 
 
-def test_config_accepts_the_update_rollback_dispatch_without_release1_launcher_inputs(tmp_path, tmp_path_factory):
+def test_config_accepts_the_update_rollback_dispatch_with_selected_inputs(tmp_path, tmp_path_factory):
     # `row` defaults to "direct" on a dispatch, so that default must not count as another leg selection.
-    done, outputs = run_config(tmp_path, UPDATE_ROLLBACK_ONLY="true", JOURNEY_ROW="direct")
+    done, outputs = run_config(tmp_path, UPDATE_ROLLBACK_ONLY="true", JOURNEY_ROW="direct", EXPLICIT_CANDIDATE="present", SERVED_RELEASE="31", SERVED_APP_SHA="f" * 40, OLD_LAUNCHER_REF="a" * 40, STOPPED_PATH_AGENT_REF="b" * 40)
     assert done.returncode == 0, done.stderr
     assert outputs["update_rollback_only"] == "true" and outputs["m4_5_only"] == "false"
     plain, _ = run_config(tmp_path_factory.mktemp("plain"))
@@ -213,3 +214,14 @@ def test_each_module_stays_small():
     for name in ("journey_update_rollback", "journey_ur_evidence", "journey_ur_receipts", "journey_ur_stack",
                  "journey_ur_steps"):
         assert len((ROOT / "scripts" / f"{name}.py").read_text(encoding="utf-8").splitlines()) <= 250, name
+
+
+def test_update_dispatch_requires_explicit_candidate_and_served_inputs(tmp_path, tmp_path_factory):
+    base = dict(UPDATE_ROLLBACK_ONLY='true', JOURNEY_ROW='direct', SERVED_RELEASE='31',
+                SERVED_APP_SHA='a' * 40, OLD_LAUNCHER_REF='b' * 40, STOPPED_PATH_AGENT_REF='c' * 40)
+    missing_candidate, _ = run_config(tmp_path, **base)
+    assert missing_candidate.returncode != 0 and 'explicit candidate' in missing_candidate.stderr
+    for key in ('SERVED_RELEASE', 'SERVED_APP_SHA', 'OLD_LAUNCHER_REF', 'STOPPED_PATH_AGENT_REF'):
+        bad = {**base, 'EXPLICIT_CANDIDATE': 'present', key: ''}
+        result, _ = run_config(tmp_path_factory.mktemp('bad-input'), **bad)
+        assert result.returncode != 0, key
