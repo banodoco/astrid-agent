@@ -1336,16 +1336,16 @@ def assert_saved_references(saved, expected_registry, expected_transcript):
             anchors = clip.get('app', {}).get('astrid', {}).get('word_anchors', {})
             for anchor in anchors.values():
                 pin = anchor['document']
-                matches = [capture['document'] for capture in documents if capture['pin'] == pin]
+                matches = [capture['document'] for capture in documents if json_equal(capture['pin'], pin)]
                 assert len(matches) == 1, f'{holder_id}/{clip["id"]}: missing or ambiguous pinned transcript {pin}'
                 document, = matches
                 assert document.get('kind') == 'media.transcript', (
                     f'{holder_id}/{clip["id"]}: pinned document is not a transcript')
-                assert (document.get('document_id'), document.get('version')) == (
-                    expected_transcript['document_id'], expected_transcript['version']), (
+                assert json_equal((document.get('document_id'), document.get('version')), (
+                    expected_transcript['document_id'], expected_transcript['version'])), (
                         f'{holder_id}/{clip["id"]}: captured transcript identity/version mismatch')
-                assert (pin.get('document_id'), pin.get('version')) == (
-                    expected_transcript['document_id'], expected_transcript['version']), (
+                assert json_equal((pin.get('document_id'), pin.get('version')), (
+                    expected_transcript['document_id'], expected_transcript['version'])), (
                         f'{holder_id}/{clip["id"]}: transcript pin identity/version mismatch')
                 assert _digest(document['content']) == pin['content_digest'], pin
                 word_ids = {word['id'] for segment in document['content']['segments'] for word in segment['words']}
@@ -1870,7 +1870,7 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
             'bundle': parent['config']['bundle']}
     loaded = load_provider_seed(tmp_path / 'provider.json', seed, edited.path)
     assert loaded['registry'] == parent['registry']
-    assert loaded['config']['clips'] == parent['config']['clips']
+    assert json_equal(loaded['config']['clips'], parent['config']['clips'])
     assert {'image', 'video', 'audio'}.issubset({clip['id'] for clip in loaded['config']['clips']})
     assert_app_actions_on_tracks(loaded, authored['tracks'], authored['clips'])
     assert loaded['transcriptReferences']['associations']
@@ -1925,9 +1925,9 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
             assert video['asset'] == 'video'
             duplicate = next(c for c in loaded['config']['clips'] if c['id'] == 'video-copy')
             source_video = next(c for c in original['parent']['config']['clips'] if c['id'] == 'video')
-            assert (duplicate['track'], duplicate['at'], duplicate['from'], duplicate['to']) == (
+            assert json_equal((duplicate['track'], duplicate['at'], duplicate['from'], duplicate['to']), (
                 source_video['track'], source_video['at'] + source_video['to'] - source_video['from'],
-                source_video['from'], source_video['to'])
+                source_video['from'], source_video['to']))
         assert_corrupt_media_selection_rejected(tmp_path, seed, new_pin, edited_clip_id)
     if operation == 'clip.add-media':
         assert_media_selection(loaded, pin, 'extra-video')
