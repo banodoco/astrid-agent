@@ -586,7 +586,11 @@ def _spatial_video_masks(
     preparation: Mapping[str, Any], source: Path | None = None
 ) -> list[dict[str, Any]]:
     """Resolve generated-region masks needed to preserve unedited pixels."""
-
+    from .prepare import validate_prepared_permissions
+    try:
+        validate_prepared_permissions(preparation)
+    except ValueError as exc:
+        raise CompositionError(str(exc)) from exc
     schedule = preparation.get("mask_schedule")
     video = schedule.get("video") if isinstance(schedule, Mapping) else None
     changes = video.get("changes") if isinstance(video, Mapping) else None

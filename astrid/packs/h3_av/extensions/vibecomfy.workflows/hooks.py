@@ -25,11 +25,12 @@ _PACK = "_h3_av_pack"
 
 
 class _SettledOutputs(list):
-    """List-compatible output replacement with optional host-owned evidence."""
+    """Keep output paths list-compatible while carrying optional hook evidence."""
 
-    def __init__(self, outputs, producer_evidence):
+    def __init__(self, outputs, producer_evidence=None, *, build_commitments=None):
         super().__init__(outputs)
         self.producer_evidence = producer_evidence
+        self.build_commitments = build_commitments
 
 
 def _pack():
@@ -142,14 +143,18 @@ def _state_dir(job_dir) -> Path:
     return (Path(job_dir) if job_dir else Path(tempfile.mkdtemp(prefix="astrid-h3-"))) / "h3"
 
 
-def capabilities(*, engine):
+def capabilities(*, engine, intent=False):
     """Expose the builtin admission table using the host's pinned engine facts."""
     _shared("engine_facts").install(engine)
     contributions = _shared('contributions')
     injected = contributions.host_provider_inputs(engine)
     snapshot = contributions.assemble_snapshot(_shared('generation').LIMITS, injected.contributions,
         admitted_actions=injected.admitted_actions, available_requirements=injected.available_requirements)
-    return _shared("generation").describe_capabilities(snapshot)
+    generation = _shared('generation')
+    capabilities = generation.describe_capabilities(snapshot)
+    if intent:
+        return {'capabilities': capabilities, 'intent_index': generation.describe_intent_index(snapshot)}
+    return capabilities
 
 
 def inspect_inputs(inputs, *, host):
@@ -166,7 +171,7 @@ def inspect_inputs(inputs, *, host):
     return host.input_requirements(handle_ids=handles, file_map_port="asset_map", lineage_port="request.asset")
 
 
-def build(inputs, files, out, *, engine=None, check_runtime=False, publish_source=None):
+def build(inputs, files, out, *, engine=None, check_runtime=False, publish_source=None, execution_context=None):
     """Build the chosen trio, its bindings and media, and the controller transport."""
     # Source inspection checks its own tools during planning. Output composition
     # tools belong to execution, on the machine that will run after_outputs.
@@ -200,7 +205,7 @@ def build(inputs, files, out, *, engine=None, check_runtime=False, publish_sourc
     for name, relative in {
         "h3.preparation": "preparation.json",
         "h3.plan": "build-state.json",
-        "h3.compilation": "plan/compile/compilation.json",
+        "h3.compilation": "retained-compilation/compilation.json",
         "h3.composition": "compose/composition-manifest.json",
         "h3.verification": "verify.json",
     }.items():
@@ -211,6 +216,33 @@ def build(inputs, files, out, *, engine=None, check_runtime=False, publish_sourc
     if publish_source is not None:
         options["publish_source"] = publish_source
     paths, preparation, compilation = stages.compile_stages(request, asset_map, work / "plan", **options)
+    # Compile scratch can be moved or discarded after build. Retain the exact
+    # declared artifacts with the job, independently of the engine's writable
+    # execution copy, so reload never rediscovers or trusts a replacement seal.
+    compiler_root = Path(compilation["manifest_path"]).parent
+    retained = work / "retained-compilation"
+    (retained / "workflow").mkdir(parents=True, exist_ok=True)
+    workflow_members = {}
+    for name, member in compilation["workflow"].items():
+        if Path(name).name != name:
+            raise ValueError("H3 workflow member must be a single filename")
+        target = retained / "workflow" / name
+        shutil.copyfile(member["path"], target)
+        workflow_members[name] = {**member, "path": str(target)}
+    compilation = {**compilation, "workflow": workflow_members,
+                   "manifest_path": str(retained / "compilation.json")}
+    if "managed_assets" in compilation:
+        managed = compilation["managed_assets"]
+        target = retained / "managed-assets.zip"
+        shutil.copyfile(managed["path"], target)
+        compilation["managed_assets"] = {**managed, "path": str(target)}
+    facts.write_json_atomic(retained / "compilation.json", compilation)
+    # Keep the established compilation evidence location byte-identical to the
+    # retained manifest. Existing log consumers may snapshot that location
+    # before cleanup; both names describe the same sealed build and locators.
+    shutil.copyfile(retained / "compilation.json", compiler_root / "compilation.json")
+    preparation["compiled"] = {"manifest_path": compilation["manifest_path"],
+                               "compilation_digest": compilation["compilation_digest"]}
     bindings = compilation["workflow_inputs"]
     facts.assert_no_unresolved_placeholders(bindings)
     plan = {**stages._sealed_plan(compilation, preparation=preparation), "request_digest": request.digest}
@@ -221,7 +253,10 @@ def build(inputs, files, out, *, engine=None, check_runtime=False, publish_sourc
     source = paths[source_id] if source_id else None
     if any(item.get("role") == "timeline" and item.get("modality") == "image" for item in request.value.get("media", [])):
         source = str(work / "plan" / "compile" / "prepared-still-source.mkv")
-    trio = Path(compilation["workflow"]["workflow.py"]["path"]).parent
+    if source is not None and Path(source).resolve().is_relative_to(compiler_root.resolve()):
+        target = retained / ("composition-source" + Path(source).suffix)
+        shutil.copyfile(source, target)
+        source = str(target)
     # The archive also carries composition permissions, which stay in job custody.
     assets = {}
     reference_assets = {}
@@ -246,6 +281,18 @@ def build(inputs, files, out, *, engine=None, check_runtime=False, publish_sourc
             record["path"] = str(assets[binding])
     _shared("prepare").write_preparation(work / "preparation.json", preparation)
     stages.save_build_state(work, request=request, document=document, preparation=preparation, source=source, plan=plan, reference_assets=reference_assets)
+    state = stages.load_build_state(work, **({"execution_context": execution_context}
+                                            if execution_context is not None else {}))
+    commitment = stages.build_commitment_proposal(state)
+    # Engine binding preparation owns its execution copy. It must not overwrite
+    # the compiler artifacts which reload independently verifies. In particular
+    # legacy, unadmitted local jobs may replay native controls on that copy.
+    trio = work / "execution-bundle"
+    trio.mkdir(exist_ok=True)
+    for name, member in compilation["workflow"].items():
+        if Path(name).name != name:
+            raise ValueError("H3 workflow member must be a single filename")
+        shutil.copyfile(member["path"], trio / name)
     runtime_assets = {binding: path for binding, path in assets.items() if binding in bindings}
     remote = None
     # Remote live builds publish on the controller and check output tools on the worker.
@@ -256,8 +303,12 @@ def build(inputs, files, out, *, engine=None, check_runtime=False, publish_sourc
                 inputs=handoff["inputs"], descriptor=handoff["descriptor"],
                 idempotency={"h3_prepared_source": handoff["lineage"]})
     transport = facts.build_transport(
-        lineage=stages.source_asset_lineage(plan), preflight_source_video=False, remote=remote)
-    return {"workflow": _load_graph(trio), "bindings": bindings, "plan": plan, "assets": runtime_assets,
+        lineage=stages.source_asset_lineage(plan), preflight_source_video=False, remote=remote,
+        build_commitment=commitment)
+    # Discovery sees the authenticated graph, not a later read of the writable
+    # execution copy. The worker separately compares that selected copy with
+    # the independently retained admission before preparing the engine.
+    return {"workflow": _load_graph(retained / "workflow"), "bindings": bindings, "plan": plan, "assets": runtime_assets,
             "bundle": str(trio), "transport": transport}
 
 
@@ -270,7 +321,7 @@ def _load_graph(trio: Path):
                        schema_provider=get_authoring_schema_provider(on_demand_schemas=False)).workflow
 
 
-def after_outputs(job_dir, inputs, files, outputs, *, engine=None):
+def after_outputs(job_dir, inputs, files, outputs, *, engine=None, execution_context=None):
     """Compose the generated candidate and verify it; a failure raises and fails the job."""
     if engine is not None:
         _shared("engine_facts").install(engine)
@@ -283,13 +334,33 @@ def after_outputs(job_dir, inputs, files, outputs, *, engine=None):
     if not outputs:
         raise ValueError("h3 after_outputs received no generated output")
     work = _state_dir(job_dir)
-    state = stages.load_build_state(work)
+    state = stages.load_build_state(work, **({"execution_context": execution_context}
+                                            if execution_context is not None else {}))
     preparation, source = state["preparation"], state["source"]
     stored_plan = state.get("plan") if isinstance(state.get("plan"), Mapping) else {}
     compilation = stages.load_compilation_manifest(
         work, expected_digest=stored_plan.get("compilation_digest"),
-        expected_request_digest=state["request_digest"],
+        expected_request_digest=preparation["request_digest"], preparation=preparation,
     )
+
+    def verify_execution_bundle():
+        if execution_context is None:
+            return
+        import hashlib
+
+        selected = work / "execution-bundle"
+        expected = {name: member["sha256"] for name, member in compilation["workflow"].items()}
+        actual = {}
+        if selected.is_dir() and not selected.is_symlink():
+            for path in selected.iterdir():
+                if path.is_symlink():
+                    raise ValueError("H3 execution bundle contains a substituted member")
+                if path.is_file():
+                    actual[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        if actual != expected:
+            raise ValueError("H3 execution bundle differs from admitted compilation")
+
+    verify_execution_bundle()
     canonical_plan = stages._sealed_plan(compilation, preparation=preparation)
     view = canonical_plan.get("resolved_job_view")
     if not isinstance(view, Mapping) or stored_plan.get("resolved_job_view") != view:
@@ -314,11 +385,19 @@ def after_outputs(job_dir, inputs, files, outputs, *, engine=None):
     verification["resolved_job_view"] = settled_view
     facts.write_json_atomic(work / "verify.json", verification)
     _continuation_take(work, state, composition, facts)
-    return _SettledOutputs([composition["candidate"]["path"], *outputs[1:]], {
+    paths = [composition["candidate"]["path"], *outputs[1:]]
+    build_commitments = None
+    if execution_context is not None:
+        # Recheck before returning publication evidence as well as before compose.
+        # A worker-saved context or replacement digest is never consulted.
+        verify_execution_bundle()
+        commitment = stages.verify_build_execution_context(state, execution_context)
+        build_commitments = {commitment["output_role"]: commitment}
+    return _SettledOutputs(paths, {
         "authority": {key: view[key] for key in (
             "request_digest", "job_digest", "compilation_digest", "contribution_snapshot_digest")},
         "view": settled_view,
-    })
+    }, build_commitments=build_commitments)
 
 
 def _continuation_take(work, state, composition, facts) -> None:
