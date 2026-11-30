@@ -14,6 +14,7 @@ from astrid.core.generation.availability import (
     template_availability,
 )
 from astrid.core.generation.backends.comfy_target import (
+    LOCAL_HTTP_SECONDS,
     MAX_JSON_BYTES,
     ComfyModelMissing,
     ComfyTarget,
@@ -138,11 +139,8 @@ def target_selection(client: Any = None, request: str = "auto", repo: Any = None
     """
     from astrid.core.generation import targets
 
-    selection = targets.resolve_target(request, repo=repo)
-    endpoint = runtime_placement_endpoint(client) if request == "auto" else None
-    if endpoint is not None and selection.source in {"repo", "global", "discovery"}:
-        return targets.TargetSelection(targets.normalize_target({"endpoint": endpoint}), "settings", True)
-    return selection
+    return targets.resolve_target(request, repo=repo,
+                                  settings_endpoint=lambda: runtime_placement_endpoint(client))
 
 
 def placement_block(selection: Any) -> dict[str, Any]:
@@ -167,7 +165,11 @@ def _targets() -> list[tuple[ComfyTarget, dict[str, Any] | None]]:
         if target.url in targets:
             continue
         try:
-            schema = ComfyTargetClient(target).request_json("/object_info", timeout=2, response_limit=MAX_JSON_BYTES)
+            # Full schema generation can be slow; use the client's existing bounded
+            # object_info deadline rather than treating a slow inventory as absent.
+            schema = ComfyTargetClient(target).request_json(
+                "/object_info", timeout=LOCAL_HTTP_SECONDS, response_limit=MAX_JSON_BYTES,
+            )
             if not isinstance(schema, dict):
                 schema = None
         except Exception:  # Untrusted endpoint failures are data, never diagnostics.

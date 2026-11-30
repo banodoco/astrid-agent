@@ -449,12 +449,14 @@ def test_existing_requests_compile_byte_identically_to_baseline(name, raw, tmp_p
 # --- Documented examples stay valid ---------------------------------------------
 
 def _doc_examples() -> list[dict]:
-    import re
+    from astrid.core.generation.templates import fill, find
 
-    skill = Path(__file__).resolve().parents[3] / "astrid/packs/h3_av/docs/SKILL.md"
-    blocks = re.findall(r"```json\n(.*?)\n```", skill.read_text(), re.S)
-    assert len(blocks) == 3, "SKILL.md must document the lens, mouth and combined edit inputs"
-    return [json.loads(block) for block in blocks]
+    examples = [
+        ("edit-lens-reference", "The sunglasses lenses reflect the old man's face; everything else in the frame is unchanged."),
+        ("edit-mouth-replacement-audio", "The speaker says the supplied line; head, hands and background stay as they are."),
+        ("edit-combined", "The sunglasses reflect the old man's face; the same man speaks the supplied line; everything else is unchanged."),
+    ]
+    return [fill(find(f"h3:{name}"), ["prompt=" + json.dumps(prompt)]) for name, prompt in examples]
 
 
 @pytest.mark.parametrize("index", [0, 1, 2], ids=["lens_reference", "mouth_replacement_audio", "combined"])
