@@ -16,7 +16,7 @@ from astrid.installer.core import (
     switch,
     write_json,
 )
-from tests.test_boundary_handoff import state, upgrade  # original real-adoption fixture
+from tests.test_boundary_handoff import case, state, upgrade  # noqa: F401  original real-adoption fixture (pytest fixture import)
 
 
 @pytest.mark.parametrize("fail", [None, "stop", "activation"])
