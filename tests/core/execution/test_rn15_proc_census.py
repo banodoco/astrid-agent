@@ -173,3 +173,233 @@ def test_live_proc_tree_matches_ps_fields_and_legacy_births_without_spawning(mon
     finally:
         root.communicate("stop\n", timeout=5)
         assert root.returncode == 0
+
+
+_SCOPE_CLOCK = {"boot_id": _BOOT, "pidns_inode": 42, "time_ns_inode": 7,
+                "boottime_offset_ns": 0, "clock_ticks_per_second": 100}
+_BOUND = "proc-start-ticks:100;boot:" + _BOOT + ";pidns:42"
+
+
+def _scoped_snapshot():
+    snapshot = groups._Census({
+        1: groups._ProcessInfo(1, 0, 1, "proc-start-ticks:1;boot:" + _BOOT + ";pidns:42",
+                               uid=0, session=1),
+    })
+    snapshot.status = "partial"
+    snapshot.failure = "Linux proc census partial"
+    snapshot.unknown = {20: "PID namespace observation unavailable"}
+    snapshot.topology_scope = {"boot_id": _BOOT, "pidns_inode": 42}
+    snapshot.topology_clock = dict(_SCOPE_CLOCK)
+    snapshot.topology = {20: {"pid": 20, "parent_pid": 1, "process_group": 1,
+                              "session_id": 1, "start_ticks": "99", "kind": "live"}}
+    return snapshot
+
+
+def _original_clock(monkeypatch, owner, birth=_BOUND):
+    monkeypatch.setattr(groups.process_binding, "observation_clock",
+                        lambda: dict(_SCOPE_CLOCK), raising=False)
+    observed, clock = groups._capture_linux_birth(lambda _: birth, 100)
+    groups._remember_linux_birth(owner, 100, observed, clock)
+    return owner._linux_birth_clocks
+
+
+def test_scoped_census_excludes_only_older_unrelated_rows(monkeypatch):
+    from types import SimpleNamespace
+    snapshot = _scoped_snapshot()
+    clocks = _original_clock(monkeypatch, SimpleNamespace())
+    # Also an unverified edge from a fully identified, independently older row.
+    snapshot[21] = groups._ProcessInfo(21, 20, 1, _BOUND.replace("ticks:100", "ticks:98"),
+                                       uid=0, session=1)
+    snapshot.unverified_parents = frozenset({21})
+    snapshot.topology[21] = {**snapshot.topology[20], "pid": 21, "parent_pid": 20,
+                             "start_ticks": "98"}
+    assert groups._scoped_linux_census_complete(
+        snapshot, {(100, _BOUND)}, clocks, groups={100}, sessions={100})
+    assert snapshot.status == "partial" and snapshot.unknown == {20: "PID namespace observation unavailable"}
+    assert snapshot.unverified_parents == {21}
+    assert not groups._census_complete(snapshot)
+    assert 20 not in snapshot and 20 not in snapshot.exited
+
+
+@pytest.mark.parametrize("fault", [
+    "known", "owned-edge", "group", "session", "equal", "newer", "missing-row",
+    "bad-row", "dying", "scope", "missing-clock", "time-ns", "tick-rate",
+    "negative-clock", "positive-clock", "missing-origin", "nonzero-origin",
+    "second-bound-origin", "changed-origin", "unavailable", "empty",
+    "unverified-edge", "contradictory-live",
+])
+def test_scoped_census_keeps_unresolved_obligations(monkeypatch, fault):
+    from types import SimpleNamespace
+    snapshot = _scoped_snapshot()
+    clocks = _original_clock(monkeypatch, SimpleNamespace())
+    births = {(100, _BOUND)}
+    row = snapshot.topology[20]
+    if fault == "known":
+        births.add((20, _BOUND.replace("ticks:100", "ticks:99")))
+        clocks[(20, _BOUND.replace("ticks:100", "ticks:99"))] = dict(_SCOPE_CLOCK)
+    elif fault == "owned-edge":
+        row["parent_pid"] = 100
+    elif fault == "group":
+        row["process_group"] = 100
+    elif fault == "session":
+        row["session_id"] = 100
+    elif fault in {"equal", "newer"}:
+        row["start_ticks"] = "100" if fault == "equal" else "101"
+    elif fault == "missing-row":
+        snapshot.topology.clear()
+    elif fault == "bad-row":
+        row["pid"] = 21
+    elif fault == "dying":
+        row["kind"] = "dying"
+    elif fault == "scope":
+        snapshot.topology_scope["pidns_inode"] = 43
+    elif fault == "missing-clock":
+        snapshot.topology_clock = None
+    elif fault == "time-ns":
+        snapshot.topology_clock["time_ns_inode"] = 8
+    elif fault == "tick-rate":
+        snapshot.topology_clock["clock_ticks_per_second"] = 250
+    elif fault in {"negative-clock", "positive-clock"}:
+        offset = -40500000000 if fault == "negative-clock" else 1
+        snapshot.topology_clock["boottime_offset_ns"] = offset
+        clocks[(100, _BOUND)] = dict(snapshot.topology_clock)
+    elif fault == "missing-origin":
+        clocks.clear()
+    elif fault == "nonzero-origin":
+        clocks[(100, _BOUND)]["boottime_offset_ns"] = -1
+    elif fault == "second-bound-origin":
+        births.add((102, _BOUND.replace("ticks:100", "ticks:102")))
+    elif fault == "changed-origin":
+        clocks[(100, _BOUND)]["time_ns_inode"] = 8
+    elif fault == "unavailable":
+        snapshot.status = "unavailable"
+    elif fault == "empty":
+        snapshot.clear()
+    elif fault == "unverified-edge":
+        snapshot.unverified_parents = frozenset({21})
+        snapshot[21] = groups._ProcessInfo(21, 100, 100, _BOUND.replace("ticks:100", "ticks:101"))
+    elif fault == "contradictory-live":
+        snapshot[20] = groups._ProcessInfo(20, 100, 1, _BOUND.replace("ticks:100", "ticks:99"),
+                                           uid=0, session=1)
+    assert not groups._scoped_linux_census_complete(
+        snapshot, births, clocks, groups={100}, sessions={100})
+    assert snapshot.status != "complete"
+
+
+def test_clock_provenance_is_original_and_zero_offset_only(monkeypatch):
+    from types import SimpleNamespace
+    owner = SimpleNamespace()
+    samples = iter((dict(_SCOPE_CLOCK), {**_SCOPE_CLOCK, "time_ns_inode": 8}))
+    monkeypatch.setattr(groups.process_binding, "observation_clock", lambda: next(samples), raising=False)
+    birth, clock = groups._capture_linux_birth(lambda _: _BOUND, 100)
+    assert birth == _BOUND and clock is None
+    groups._remember_linux_birth(owner, 100, birth, clock)
+    # A later valid sample cannot retroactively make the original read eligible.
+    _original_clock(monkeypatch, owner)
+    assert owner._linux_birth_clocks[(100, birth)] is None
+    assert not groups._scoped_linux_census_complete(
+        _scoped_snapshot(), {(100, birth)}, owner._linux_birth_clocks)
+    later = _BOUND.replace("ticks:100", "ticks:101")
+    assert groups._linux_later_birth(birth, later, previous_clock=_SCOPE_CLOCK,
+                                    current_clock=_SCOPE_CLOCK)
+    assert not groups._linux_later_birth(birth, later, previous_clock=None,
+                                        current_clock=_SCOPE_CLOCK)
+
+
+def test_equal_negative_clock_unsigned_wrap_cannot_exclude_later_descendant():
+    snapshot = _scoped_snapshot()
+    wrapped = _BOUND.replace("ticks:100", "ticks:1844674407320")
+    snapshot.topology[20]["start_ticks"] = "50"
+    snapshot.topology_clock["boottime_offset_ns"] = -40500000000
+    clock = dict(snapshot.topology_clock)
+    assert 50 < 1844674407320  # The unsafe raw predicate from the S HOLD.
+    assert not groups._scoped_linux_census_complete(
+        snapshot, {(100, wrapped)}, {(100, wrapped): clock}, groups={100}, sessions={100})
+    assert not groups._linux_later_birth(_BOUND, _BOUND.replace("ticks:100", "ticks:200"),
+                                        previous_clock=clock, current_clock=clock)
+
+
+def test_scoped_final_sample_cannot_erase_new_owned_child(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from astrid.core.execution import custody_broker
+    owner = custody_broker.ProcessCustody(scope_root=tmp_path)
+    process = SimpleNamespace(pid=100, returncode=0, poll=lambda: 0,
+                              _astrid_process_birth=_BOUND,
+                              _astrid_process_group_id=100,
+                              _astrid_tree_members={100: _BOUND}, _astrid_custody=owner)
+    owner.process = process
+    owner._handles[100] = (_BOUND, object())
+    _original_clock(monkeypatch, owner)
+    first = _scoped_snapshot()
+    final = _scoped_snapshot()
+    final[101] = groups._ProcessInfo(101, 100, 100, _BOUND.replace("ticks:100", "ticks:101"),
+                                    uid=501, session=100)
+    samples = iter((first, final))
+    monkeypatch.setattr(groups, "_process_snapshot", lambda: next(samples))
+    monkeypatch.setattr(owner, "signal", lambda *_a, **_k: pytest.fail("topology authorized signal"))
+    with pytest.raises(groups.CleanupUncertainError, match="unverified child|owned group"):
+        groups.verify_tree_absent(process)
+    assert process._astrid_tree_uncertain
+    assert set(owner._handles) == {100}
+
+
+def test_scoped_absence_positive_uses_distinct_final_sample(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from astrid.core.execution import custody_broker
+    owner = custody_broker.ProcessCustody(scope_root=tmp_path)
+    process = SimpleNamespace(pid=100, returncode=0, poll=lambda: 0,
+                              _astrid_process_birth=_BOUND,
+                              _astrid_process_group_id=100,
+                              _astrid_tree_members={100: _BOUND}, _astrid_custody=owner)
+    owner.process = process
+    owner._handles[100] = (_BOUND, object())
+    _original_clock(monkeypatch, owner)
+    first, final = _scoped_snapshot(), _scoped_snapshot()
+    calls = []
+    def sample():
+        calls.append(1)
+        return (first, final)[len(calls) - 1]
+    monkeypatch.setattr(groups, "_process_snapshot", sample)
+    monkeypatch.setattr(owner, "signal", lambda *_a, **_k: pytest.fail("topology authorized signal"))
+    groups.verify_tree_absent(process)
+    assert calls == [1, 1]
+    assert first.status == final.status == "partial"
+    assert not getattr(process, "_astrid_tree_uncertain", None)
+
+
+def test_unadmitted_zombie_observation_never_settles_final_tree(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from astrid.core.execution import custody_broker
+    owner = custody_broker.ProcessCustody(scope_root=tmp_path)
+    child = _BOUND.replace("ticks:100", "ticks:103")
+    process = SimpleNamespace(pid=100, returncode=0, poll=lambda: 0,
+                              _astrid_process_birth=_BOUND,
+                              _astrid_process_group_id=100,
+                              _astrid_tree_members={100: _BOUND, 103: child}, _astrid_custody=owner)
+    owner.process = process
+    owner._handles[100] = (_BOUND, object())
+    owner._linux_unadmitted_terminal[103] = {
+        "birth_id": child, "witness": "exact-zombie", "replacement_birth": None,
+        "capability": "NONE", "subtree": "UNPROVED",
+    }
+    snapshot = groups._Census({1: groups._ProcessInfo(1, 0, 1,
+        _BOUND.replace("ticks:100", "ticks:1"), uid=0, session=1)})
+    snapshot.exited[103] = child
+    monkeypatch.setattr(groups, "_process_snapshot", lambda: snapshot)
+    monkeypatch.setattr(owner, "signal", lambda *_a, **_k: pytest.fail("terminal witness authorized signal"))
+    with pytest.raises(groups.CleanupUncertainError, match="terminal candidate"):
+        groups.verify_tree_absent(process)
+    assert 103 not in owner._handles
+    assert process._astrid_tree_uncertain
+
+
+@pytest.mark.linux_native
+def test_native_scoped_cleanup_clock_is_usable():
+    # This is the actual capability gate, not the producer's
+    # available-or-unavailable contract test. No mocked clock can satisfy it.
+    birth, clock = groups._capture_linux_birth(groups.process_birth_identity, __import__("os").getpid())
+    assert clock is not None, "verified zero-offset birth clock unavailable in this venue"
+    assert groups._clock_for_birth(birth, clock) == clock
+    snapshot = groups._process_snapshot()
+    assert snapshot.topology_clock == clock, "verified comparable sweep clock unavailable in this venue"
+    assert snapshot[__import__("os").getpid()].birth == birth

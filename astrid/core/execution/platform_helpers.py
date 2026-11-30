@@ -8,8 +8,10 @@ from __future__ import annotations
 import os
 import stat
 import sys
+from collections.abc import Mapping
+from typing import Any
 
-from runtime_protocol import platform
+from runtime_protocol import platform, process_binding
 from runtime_protocol.platform import owner_only, spawn_tree
 
 
@@ -151,6 +153,29 @@ def signal_observed_group(pgid: int, signum: int, *, leader_birth: str | None) -
             platform.signal_process(identity, signum)
         except ProcessLookupError:
             pass
+
+
+def _eligible_linux_clock(value: Any) -> dict[str, Any] | None:
+    """Copy only explicit, comparable Release 16 zero-offset provenance."""
+    keys = {"boot_id", "pidns_inode", "time_ns_inode", "boottime_offset_ns", "clock_ticks_per_second"}
+    if not isinstance(value, Mapping) or set(value) != keys:
+        return None
+    if (not isinstance(value["boot_id"], str) or not value["boot_id"]
+            or type(value["boottime_offset_ns"]) is not int or value["boottime_offset_ns"] != 0
+            or any(type(value[key]) is not int or value[key] <= 0
+                   for key in ("pidns_inode", "time_ns_inode", "clock_ticks_per_second"))):
+        return None
+    return dict(value)
+
+
+def _read_linux_clock() -> dict[str, Any] | None:
+    reader = getattr(process_binding, "observation_clock", None)
+    if not sys.platform.startswith("linux") or not callable(reader):
+        return None
+    try:
+        return _eligible_linux_clock(reader())
+    except (OSError, ValueError, AttributeError, NotImplementedError):
+        return None
 
 
 def _signal_linux_observed_group(pgid: int, signum: int, leader_birth: str) -> None:
