@@ -111,6 +111,10 @@ def _text_overlay_specs(
 def support(request: RenderRequest, *, workspace: Path) -> SupportReport:
     """Load request files and delegate to the fail-closed evaluator."""
 
+    return _support_with_probe(request, workspace=workspace, probe=ffprobe_metadata_strict)
+
+
+def _support_with_probe(request: RenderRequest, *, workspace: Path, probe) -> SupportReport:
     if request.metadata.get("review") is not None:
         return _support_load_failure("Review overlay requires rendering.remotion or rendering.threejs")
     timeline_path = _input_path(request.timeline_path, workspace)
@@ -122,19 +126,14 @@ def support(request: RenderRequest, *, workspace: Path) -> SupportReport:
         if not isinstance(timeline_data, dict):
             raise ValueError("timeline must contain a JSON object")
         assets = load_registry(assets_path)
-    except Exception as exc:  # noqa: BLE001 - support reports normalize adapter failures
+    except Exception as exc:  # noqa: BLE001
         return _support_load_failure(str(exc) or type(exc).__name__)
-
-    localized = replace(
-        request,
-        timeline_path=str(timeline_path),
-        assets_registry_path=str(assets_path),
-    )
+    localized = replace(request, timeline_path=str(timeline_path), assets_registry_path=str(assets_path))
     return strict_support(
         localized,
         timeline_data,
         assets,
-        probe=ffprobe_metadata_strict,
+        probe=probe,
     )
 
 
@@ -230,7 +229,19 @@ def _protocol_render(
     *,
     workspace: Path,
 ) -> RenderResult:
-    report = support(request, workspace=workspace)
+    # Probe evidence is scoped to this render. File identity includes resolved
+    # path and stat metadata so edits between renders cannot reuse stale data.
+    probe_cache: dict[tuple[str, int, int], MediaProbe] = {}
+
+    def probe_once(path: Path) -> MediaProbe:
+        resolved = Path(path).resolve()
+        stat = resolved.stat()
+        key = (str(resolved), stat.st_size, stat.st_mtime_ns)
+        if key not in probe_cache:
+            probe_cache[key] = ffprobe_metadata_strict(resolved)
+        return probe_cache[key]
+
+    report = _support_with_probe(request, workspace=workspace, probe=probe_once)
     if not report.supported:
         raise_unsupported_error(
             backend=BACKEND_ID,
@@ -281,6 +292,7 @@ def _protocol_render(
                     workspace,
                     text_overlays=text_overlays,
                     scratch_dir=Path(overlay_tmp),
+                    support_report=report,
                 )
                 if "concat" in argv[: argv.index("-i") + 1]:
                     render_path = "concat_copy"

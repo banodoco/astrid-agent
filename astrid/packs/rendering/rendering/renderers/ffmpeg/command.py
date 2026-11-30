@@ -512,6 +512,7 @@ def build_render_command(
     *,
     text_overlays: tuple[TextOverlaySpec, ...] = (),
     scratch_dir: Path | None = None,
+    support_report=None,
 ) -> list[str]:
     """Build FFmpeg argv for ``workspace/outputs/<request.output_name>``.
 
@@ -533,10 +534,8 @@ def build_render_command(
             if isinstance(request, RenderRequest)
             else RenderRequest.from_dict(request)
         )
-        report = support(
-            normalized_request,
-            inputs.timeline_data,
-            inputs.registry,
+        report = support_report or support(
+            normalized_request, inputs.timeline_data, inputs.registry,
         )
         stream_copy_allowed = (
             report.supported and bool(report.features.get("stream_copy"))
