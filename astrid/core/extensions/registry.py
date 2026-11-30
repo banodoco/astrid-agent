@@ -263,9 +263,10 @@ def parse_staged_candidate(
 
     The transaction supplies exact roots and already-validated manifests for
     its resulting collection and admitted dependencies. Supporting core roots
-    supply points only; their identity is verified by the caller, never by an
-    origin label or a well-known pack name. No discovery, live config, cache,
-    resolution or code activation participates in this metadata-only check.
+    supply points only; their identity is verified by the caller. Only the
+    generation/vibecomfy owners receive the core exemption, and only at those
+    supplied roots, never from an origin label or pack name alone. No discovery,
+    live config, cache, resolution or activation participates in this metadata-only check.
     """
     items: list[tuple[ManifestFile, _Pack]] = []
     for pack_id, (root, manifest) in sorted(packs.items()):
@@ -276,7 +277,8 @@ def parse_staged_candidate(
         pack = _Pack(pack_id, Path(root), "0.0.0", "built-in")
         for m in iter_extension_manifests(pack.root):
             if m.kind == "point":
-                core_paths.add(m.path.resolve())
+                if pack_id in ("generation", "vibecomfy"):
+                    core_paths.add(m.path.resolve())
                 # A selected core dependency may already supply this same file.
                 if pack_id not in packs or packs[pack_id][0].resolve() != pack.root.resolve():
                     items.append((m, pack))
