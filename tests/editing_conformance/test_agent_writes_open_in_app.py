@@ -136,7 +136,7 @@ def check_every_saved_draft(monkeypatch):
     audit.verify()
 
 
-def test_draft_save_audit_detects_missing_check(tmp_path, monkeypatch):
+def test_draft_save_audit_detects_missing_check(tmp_path, monkeypatch, check_every_saved_draft):
     from tests.editing_conformance.app_open.fixture_recipe import build
     audit = DraftSaveAudit()
     save_locked = Checkout._save_locked
@@ -148,6 +148,7 @@ def test_draft_save_audit_detects_missing_check(tmp_path, monkeypatch):
 
     monkeypatch.setattr(Checkout, '_save_locked', missing_check)
     build(tmp_path).save(quiet=True)
+    assert (check_every_saved_draft.writes, check_every_saved_draft.checks) == (1, 1)
     with pytest.raises(AssertionError, match='1 draft saves but 0 envelope checks'):
         audit.verify()
 
