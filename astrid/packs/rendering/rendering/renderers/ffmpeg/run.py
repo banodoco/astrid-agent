@@ -110,6 +110,12 @@ def _text_overlay_specs(
 
 def support(request: RenderRequest, *, workspace: Path) -> SupportReport:
     """Load request files and delegate to the fail-closed evaluator."""
+    from astrid.core.util.trace import span
+    with span("ffmpeg_support"):
+        return _support_impl(request, workspace=workspace)
+
+
+def _support_impl(request: RenderRequest, *, workspace: Path) -> SupportReport:
 
     if request.metadata.get("review") is not None:
         return _support_load_failure("Review overlay requires rendering.remotion or rendering.threejs")
@@ -276,19 +282,24 @@ def _protocol_render(
                 text_overlays = _text_overlay_specs(
                     timeline_data, rasterize_dir=Path(overlay_tmp)
                 )
-                argv = build_render_command(
-                    request,
-                    workspace,
-                    text_overlays=text_overlays,
-                    scratch_dir=Path(overlay_tmp),
+                from astrid.core.util.trace import span
+                with span("ffmpeg_build_command"):
+                    argv = build_render_command(
+                        request,
+                        workspace,
+                        text_overlays=text_overlays,
+                        scratch_dir=Path(overlay_tmp),
                 )
                 if "concat" in argv[: argv.index("-i") + 1]:
                     render_path = "concat_copy"
                 elif argv[argv.index("-c:v") + 1] == "copy":
                     render_path = "stream_copy"
-                subprocess.run(argv, check=True)
+                with span("ffmpeg_subprocess", args=argv):
+                    subprocess.run(argv, check=True)
         try:
-            probe = ffprobe_metadata_strict(output_path)
+            from astrid.core.util.trace import span
+            with span("ffmpeg_output_checks", path=str(output_path)):
+                probe = ffprobe_metadata_strict(output_path)
             probed_profile = _profile_from_probe(probe, ownership)
         except (MediaProbeError, RuntimeError) as exc:
             raise_invalid_artifact_error(

@@ -687,6 +687,11 @@ class AstridClient:
         cannot silently compose a second local authority.
         """
         from astrid.sdk.invocation import invoke_result
+        if capability_id == "rendering.render":
+            from astrid.core.util.trace import span
+            with span("sdk_render_follow"):
+                kwargs.setdefault("client", self)
+                return invoke_result(capability_id, kind=kind, **kwargs)
 
         kwargs.setdefault("client", self)
         return invoke_result(capability_id, kind=kind, **kwargs)

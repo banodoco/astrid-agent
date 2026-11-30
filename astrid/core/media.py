@@ -295,8 +295,7 @@ def _ffprobe_metadata(
         return MediaProbe()
 
     try:
-        proc = subprocess.run(
-            [
+        argv = [
                 ffprobe_exe,
                 "-v",
                 "quiet",
@@ -306,12 +305,16 @@ def _ffprobe_metadata(
                 "-show_streams",
                 *(["-protocol_whitelist", "file,pipe"] if local_only else []),
                 str(file_path),
-            ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
+            ]
+        from astrid.core.util.trace import span
+        with span("ffprobe", args=argv, path=str(file_path)):
+            proc = subprocess.run(
+                argv,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
         if proc.returncode != 0:
             if strict:
                 diagnostic = (proc.stderr or "").strip()
@@ -387,8 +390,7 @@ def ffprobe_duration_seconds(
 ) -> float:
     """Return format duration in seconds using the narrow ffprobe duration probe."""
 
-    result = runner(
-        [
+    argv = [
             "ffprobe",
             "-v",
             "error",
@@ -397,11 +399,15 @@ def ffprobe_duration_seconds(
             "-of",
             "default=noprint_wrappers=1:nokey=1",
             str(media_path),
-        ],
-        stdin=subprocess.DEVNULL,
-        check=True,
-        capture_output=True,
-        env=build_child_subprocess_env(explicit_env=env or {}),
-        text=True,
-    )
+        ]
+    from astrid.core.util.trace import span
+    with span("ffprobe", args=argv, path=str(media_path)):
+        result = runner(
+            argv,
+            stdin=subprocess.DEVNULL,
+            check=True,
+            capture_output=True,
+            env=build_child_subprocess_env(explicit_env=env or {}),
+            text=True,
+        )
     return float(str(result.stdout).strip())

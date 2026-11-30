@@ -506,12 +506,14 @@ def render(
     )
     _report_progress("prepare_inputs", 5)
     _report_progress("render", 10)
-    output = _default_service().render(
-        request,
-        selector=selector,
-        out_path=out_path,
-        previous_outputs=previous_outputs,
-    )
+    from astrid.core.util.trace import span
+    with span("render_action_service_and_publish", selector=selector):
+        output = _default_service().render(
+            request,
+            selector=selector,
+            out_path=out_path,
+            previous_outputs=previous_outputs,
+        )
     _rewrite_provenance_output_path(
         Path(output),
         timeline_authority=timeline_authority,

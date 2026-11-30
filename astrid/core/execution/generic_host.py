@@ -1288,7 +1288,14 @@ def _snapshot_verified_render_outputs(output_root: Path, attempt_output_root: Pa
         for output in validated.outputs:
             destination = snapshot / output.path
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(output_root / output.path, destination)
+            from astrid.core.util.trace import enabled, event
+            source = output_root / output.path
+            size = source.stat().st_size if enabled() else None
+            if size is not None:
+                event("media_copy", "start", source=str(source), destination=str(destination), size=size)
+            shutil.copyfile(source, destination)
+            if size is not None:
+                event("media_copy", "end", source=str(source), destination=str(destination), size=destination.stat().st_size)
         (snapshot / "manifest.json").write_bytes(encoded)
         # Catch a writer changing any source between validation and copy.
         validate_result_manifest(manifest, staging_root=snapshot)
@@ -8563,6 +8570,13 @@ class GenericPackHost:
         }
 
     def _materialize_inputs(
+        self, spec, attempt, **kwargs,
+    ) -> dict[str, Any]:
+        from astrid.core.util.trace import span
+        with span("host_materialize_inputs"):
+            return self._materialize_inputs_impl(spec, attempt, **kwargs)
+
+    def _materialize_inputs_impl(
         self,
         spec: Mapping[str, Any],
         attempt: Path,
@@ -8620,7 +8634,9 @@ class GenericPackHost:
         from astrid.core.rendering.verified_source import PreparedTimelineInputs
 
         try:
-            values = PreparedTimelineInputs.prepare(input_spec, values)
+            from astrid.core.util.trace import span
+            with span("host_timeline_snapshot_hydration"):
+                values = PreparedTimelineInputs.prepare(input_spec, values)
         except ValueError as exc:
             raise HostError(str(exc)) from exc
         params = input_spec.get("params")
@@ -10798,7 +10814,13 @@ class GenericPackHost:
                     relative = source.relative_to(output_root)
                     destination = attempt_output_root / relative
                     destination.parent.mkdir(parents=True, exist_ok=True)
+                    from astrid.core.util.trace import enabled, event
+                    size = source.stat().st_size if enabled() else None
+                    if size is not None:
+                        event("media_copy", "start", source=str(source), destination=str(destination), size=size)
                     shutil.copy2(source, destination)
+                    if size is not None:
+                        event("media_copy", "end", source=str(source), destination=str(destination), size=destination.stat().st_size)
                 output_root = attempt_output_root
                 values = {**values, "out": str(output_root)}
             producer_output_root = output_root
@@ -12536,6 +12558,8 @@ class GenericPackHost:
         # exceptions as well as unavailable results settle the exact lease.
         renderer_selection: dict[str, Any] | None = None
         try:
+            from astrid.core.util.trace import event
+            event("host_lease_admission", "start", capability=capability_id)
             if capability_id == "wan2gp.generate_video":
                 from astrid.core.generation.availability import require_action_available
                 require_action_available(capability_id)
@@ -12553,6 +12577,7 @@ class GenericPackHost:
             if registration_error:
                 raise HostError(registration_error)
             renderer_selection = _renderer_selection(record, task_data)
+            event("host_lease_admission", "end", capability=capability_id)
         except Exception as exc:
             fail_admission(exc)
 
@@ -13497,7 +13522,9 @@ class GenericPackHost:
                         record, root, admission=network_admission, network_broker=network_broker,
                         allow_runtime_connection=not private_runtime_context)
                     try:
-                        result = self.invoke_capability(
+                        from astrid.core.util.trace import span
+                        with span("host_child_launch", capability=capability_id):
+                            result = self.invoke_capability(
                             capability_kind="executor",
                             capability_id=capability_id,
                             request={
@@ -13563,6 +13590,9 @@ class GenericPackHost:
 
                 self.managed_tool_session.adapter_for(managed_token)
                 verify_host_result(result.payload["wan_mapping"], attempt_root=output_root)
+            from astrid.core.util.trace import span
+            output_trace = span("host_output_validation_and_publish", capability=capability_id)
+            output_trace.__enter__()
             try:
                 evidence_receipt = self.execution_policy.assert_evidence_cap(
                     root,
@@ -13610,6 +13640,7 @@ class GenericPackHost:
                 task_data=task_data,
             )
             typed_outputs.extend(thumbnail_outputs)
+            output_trace.__exit__(None, None, None)
             result_names = {
                 descriptor["name"]
                 for descriptor in harvested
