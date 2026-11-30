@@ -70,6 +70,40 @@ def open_bundle(path):
                           cwd=APP, env=env, text=True, capture_output=True)
 
 
+def retained_child_state(bundle):
+    """The unrelated shot B revision and its parent placement must survive a parent edit."""
+    return {
+        'shot': bundle['shots']['B'],
+        'placements': [row for row in bundle['placements'] if row['shot_id'] == 'B'],
+    }
+
+
+def assert_retained_child_state(checkout, expected):
+    assert retained_child_state(Checkout.load(checkout.path).bundle) == expected
+
+
+def assert_app_actions_on_tracks(loaded, expected_tracks, expected_clips):
+    """Check that every authored clip is rendered as an App action on its track."""
+    rows = {row['id']: row['actions'] for row in loaded['rows']}
+    # Clip track references are authoritative for action presence. Including
+    # them independently of track definitions catches a missing track whose
+    # clips remain authored against it.
+    track_ids = dict.fromkeys([
+        *(track['id'] for track in expected_tracks),
+        *(clip['track'] for clip in expected_clips),
+    ])
+    expected_by_track = {
+        track_id: [clip['id'] for clip in expected_clips if clip['track'] == track_id]
+        for track_id in track_ids
+    }
+    for track_id, expected_clip_ids in expected_by_track.items():
+        assert track_id in rows, f'App did not create a row for track {track_id!r}'
+        actual_clip_ids = [action['id'] for action in rows[track_id]]
+        assert actual_clip_ids == expected_clip_ids, (
+            f'App actions on track {track_id!r}: expected {expected_clip_ids!r}, '
+            f'got {actual_clip_ids!r}')
+
+
 def test_saved_refresh_parser_mutations(monkeypatch, tmp_path):
     source = words.default_source_order()[0]
     raw = _bundle({'s1': (MEDIA_A, [_clip('c1', to=4.0)])})
@@ -215,9 +249,11 @@ def test_detached_cli_edit_saved_app_loader(tmp_path):
 
     checkout = build(tmp_path)
     checkout.save(quiet=True)
+    retained = retained_child_state(Checkout.load(checkout.path).bundle)
     parsed = timeline_cli.build_parser(None).parse_args([
         'edit', '--file', str(checkout.path), '--clip', 'video', '--at', '2'])
     assert parsed.handler(parsed) == 0
+    assert_retained_child_state(checkout, retained)
     parent = Checkout.load(checkout.path).bundle['parent']
     path = tmp_path / 'provider.json'
     path.write_text(json.dumps({'config': parent['config'], 'registry': parent['registry'],
@@ -484,6 +520,7 @@ def test_detached_cli_apply_sheet_app_loader(tmp_path, monkeypatch):
 
     checkout = build(tmp_path)
     checkout.save(quiet=True)
+    retained = retained_child_state(Checkout.load(checkout.path).bundle)
     sheet = render_sheet(Checkout.load(checkout.path))
     old = '  1.00   picture  video   media       video'
     new = '  1.00   picture  video   media       video  on c1 +2s'
@@ -493,6 +530,7 @@ def test_detached_cli_apply_sheet_app_loader(tmp_path, monkeypatch):
     monkeypatch.setattr(timeline_cli, '_edit_checkout', lambda parsed: Checkout.load(checkout.path))
     parsed = timeline_cli.build_parser(None).parse_args(['apply', 'cut', str(sheet_path), '--project', 'p'])
     assert parsed.handler(parsed) == 0
+    assert_retained_child_state(checkout, retained)
     parent = Checkout.load(checkout.path).bundle['parent']
     seed = tmp_path / 'provider.json'
     seed.write_text(json.dumps({'config': parent['config'], 'registry': parent['registry'],
@@ -533,9 +571,11 @@ def test_detached_cli_trim_app_loader(tmp_path):
 
     checkout = build(tmp_path)
     checkout.save(quiet=True)
+    retained = retained_child_state(Checkout.load(checkout.path).bundle)
     parsed = timeline_cli.build_parser(None).parse_args([
         'edit', '--file', str(checkout.path), '--clip', 'video', '--trim-in', '0.2', '--trim-out', '0.8'])
     assert parsed.handler(parsed) == 0
+    assert_retained_child_state(checkout, retained)
     parent = Checkout.load(checkout.path).bundle['parent']
     path = tmp_path / 'provider.json'
     path.write_text(json.dumps({'config': parent['config'], 'registry': parent['registry'],
@@ -567,7 +607,10 @@ def test_detached_cli_add_media_app_loader(tmp_path, monkeypatch):
     path.write_text(json.dumps({'config': child, 'registry': child['registry'], 'bundle': child['bundle']}))
     result = open_bundle(path)
     assert result.returncode == 0, result.stderr
-    assert 'added-audio' in json.loads(result.stdout)['clipOrder']['sound']
+    loaded = json.loads(result.stdout)
+    assert 'added-audio' in loaded['clipOrder']['sound']
+    added, = [clip for clip in loaded['config']['clips'] if clip['id'] == 'added-audio']
+    assert (added['asset'], added['at']) == ('audio', 2)
 
 
 def test_detached_cli_add_layer_app_loader(tmp_path, monkeypatch):
