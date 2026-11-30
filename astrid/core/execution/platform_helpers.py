@@ -5,6 +5,7 @@ existing metadata, and recovery of an observed, birth-anchored POSIX group.
 """
 from __future__ import annotations
 
+import errno
 import os
 import stat
 import sys
@@ -229,6 +230,30 @@ def _scoped_linux_census_complete(snapshot, births, clocks, *, groups=(), sessio
     return True
 
 
+def _linux_kernel_pid_absent(pid: int, original_clock) -> bool:
+    """Independent kernel lookup in verified PID coordinates, never a signal."""
+    before = _read_linux_clock()
+    if before is None or before != _eligible_linux_clock(original_clock):
+        return False
+    try:
+        # Positive control: both queries must actually work in this venue.
+        if platform.process_group(os.getpid()) <= 0 or platform.session_id(os.getpid()) <= 0:
+            return False
+        for query in (platform.process_group, platform.session_id):
+            try:
+                query(pid)
+            except OSError as exc:
+                if exc.errno != errno.ESRCH:
+                    return False
+            else:
+                return False  # Includes an unreaped Z leader with live threads.
+        if platform.process_group(os.getpid()) <= 0 or platform.session_id(os.getpid()) <= 0:
+            return False
+    except (OSError, ValueError, TypeError):
+        return False
+    return _read_linux_clock() == before
+
+
 def _linux_private_selectors(process):
     """One set of private group/session selectors for all census evidence."""
     groups = set(getattr(process, "_astrid_owned_groups", ()))
@@ -238,6 +263,26 @@ def _linux_private_selectors(process):
         groups.add(launch_group)
         sessions.add(launch_group)
     return groups, sessions
+
+
+def _validate_linux_terminal_replacement(process, snapshot, custody, record, birth,
+                                         parent, group, session, *, observed_members=()):
+    """A later sample may identify only the same comparable unrelated replacement."""
+    from .process_group import CleanupUncertainError, _clock_for_birth
+
+    origin = _clock_for_birth(birth, record.get("replacement_clock"))
+    current = _clock_for_birth(birth, getattr(snapshot, "topology_clock", None))
+    groups, sessions = _linux_private_selectors(process)
+    owned = set(getattr(custody, "_handles", {})) | set(getattr(custody, "_linux_unadmitted_terminal", {}))
+    owned.update(getattr(process, "_astrid_tree_members", {}))
+    owned.update(pid for pid, _ in getattr(process, "_astrid_tree_exited", {}))
+    owned.update(observed_members)
+    if (birth != record.get("replacement_birth") or origin is None or current != origin
+            or getattr(snapshot, "topology_scope", None) != {
+                "boot_id": origin["boot_id"], "pidns_inode": origin["pidns_inode"]}
+            or any(type(value) is not int or value < 0 for value in (parent, group, session))
+            or parent in owned or group in groups or session in sessions):
+        raise CleanupUncertainError("terminal replacement clock or private ancestry unresolved")
 
 
 def _linux_zombie_ancestry(snapshot, pid, birth):
@@ -288,8 +333,13 @@ def _validate_linux_zombies(process, snapshot, custody, *, observed_members=(), 
             replacement = record.get("replacement_birth")
             if birth != (replacement or record["birth_id"]):
                 raise CleanupUncertainError("unadmitted terminal candidate zombie identity changed")
-            if replacement is not None and (row is None or not coordinates_match or relevant):
-                raise CleanupUncertainError("terminal replacement zombie ancestry unresolved")
+            if replacement is not None:
+                if row is None or not coordinates_match or relevant:
+                    raise CleanupUncertainError("terminal replacement zombie ancestry unresolved")
+                _validate_linux_terminal_replacement(
+                    process, snapshot, custody, record, birth, row["parent_pid"],
+                    row["process_group"], row["session_id"], observed_members=observed_members,
+                )
             continue  # Exact terminal observation, not a retained process exit.
         if pid in known:
             if birth != known[pid]:

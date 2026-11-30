@@ -581,3 +581,107 @@ def test_first_observed_zombie_root_keeps_launch_session_selector(tmp_path, monk
             groups.verify_tree_absent(process)
             assert not getattr(process, "_astrid_tree_uncertain", None)
     assert set(owner._handles) == {100}
+
+
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("conditional", [False, True])
+def test_public_group_cleanup_repeats_with_one_close(tmp_path, monkeypatch, partial, conditional):
+    from types import SimpleNamespace
+    from astrid.core.execution import custody_broker
+    owner, process = _modeled_bound_owner(tmp_path, monkeypatch)
+    process.wait = lambda **_: 0
+    child = _BOUND.replace("ticks:100", "ticks:103")
+    observed, clock = groups._capture_linux_birth(lambda _: child, 103)
+    groups._remember_linux_birth(owner, 103, observed, clock)
+    owner._handles[103] = (child, 76)
+    process._astrid_tree_members = {100: _BOUND, 103: child}
+    closed, watches = [], []
+    proof = SimpleNamespace(exited=lambda fd: fd == 76, close=lambda: watches.append(76))
+    owner._pidfd_exit_proofs[103] = proof
+    real_close = custody_broker.os.close
+    monkeypatch.setattr(custody_broker.os, "close",
+                        lambda fd: closed.append(fd) if fd == 76 else real_close(fd))
+    monkeypatch.setattr(owner, "signal", lambda *_a, **_k: pytest.fail("exited target signalled"))
+    calls = []
+    def sample():
+        calls.append(1)
+        return _final_snapshot(partial)
+    monkeypatch.setattr(groups, "_process_snapshot", sample)
+    if conditional:
+        owner.release_pidfds(only_exited=True)
+    groups.terminate_group(process, grace_seconds=0)
+    first_calls = len(calls)
+    assert first_calls >= 2
+    assert owner._handles[103] == (child, custody_broker._PIDFD_RELEASED)
+    assert owner.retained_incarnation_exited(103, child) is conditional
+    assert (103, child) in owner._linux_final_dispositions
+    groups.terminate_group(process, grace_seconds=0)
+    assert len(calls) > first_calls
+    assert closed == watches == [76]
+    assert owner.retained_incarnation_exited(103, child) is conditional
+    assert not owner._pidfd_exit_proofs
+    assert not getattr(process, "_astrid_tree_uncertain", None)
+
+    # Repeated verification still reads the census, not merely a receipt.
+    later = _final_snapshot(partial)
+    later[104] = groups._ProcessInfo(104, 1, 501, _BOUND.replace("ticks:100", "ticks:104"),
+                                    uid=501, session=100)
+    monkeypatch.setattr(groups, "_process_snapshot", lambda: later)
+    with pytest.raises(groups.CleanupUncertainError, match="session members remain"):
+        groups.verify_tree_absent(process)
+    assert process._astrid_tree_uncertain
+    assert closed == watches == [76]
+
+
+def test_unproved_unconditional_release_is_not_final_disposition(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from astrid.core.execution import custody_broker
+    owner, process = _modeled_bound_owner(tmp_path, monkeypatch)
+    child = _BOUND.replace("ticks:100", "ticks:103")
+    owner._handles[103] = (child, 76)
+    process._astrid_tree_members = {100: _BOUND, 103: child}
+    owner._pidfd_exit_proofs[103] = SimpleNamespace(exited=lambda _: False, close=lambda: None)
+    real_close = custody_broker.os.close
+    monkeypatch.setattr(custody_broker.os, "close", lambda fd: None if fd == 76 else real_close(fd))
+    owner.release_pidfds()
+    assert owner._handles[103] == (child, custody_broker._PIDFD_RELEASED)
+    assert not owner.retained_incarnation_exited(103, child)
+    assert (103, child) not in owner._linux_final_dispositions
+    monkeypatch.setattr(groups, "_process_snapshot", lambda: _final_snapshot(False))
+    with pytest.raises(groups.CleanupUncertainError, match="terminal state is unproved"):
+        groups.verify_tree_absent(process)
+    assert process._astrid_tree_uncertain
+
+
+@pytest.mark.parametrize("kind", ["live", "zombie"])
+@pytest.mark.parametrize("fault", ["unrelated", "session", "missing-clock", "changed-clock"])
+def test_last_terminal_replacement_rechecks_clock_and_session(tmp_path, monkeypatch, kind, fault):
+    owner, process = _modeled_bound_owner(tmp_path, monkeypatch)
+    child = _BOUND.replace("ticks:100", "ticks:103")
+    replacement = _BOUND.replace("ticks:100", "ticks:200")
+    process._astrid_tree_members = {100: _BOUND, 103: child}
+    owner._linux_unadmitted_terminal[103] = {
+        "birth_id": child, "replacement_birth": replacement, "replacement_clock": dict(_SCOPE_CLOCK),
+        "witness": "verified-later-birth", "capability": "NONE", "subtree": "UNPROVED",
+    }
+    first, final = _final_snapshot(False), _final_snapshot(False)
+    session = 100 if fault == "session" else 700
+    if kind == "live":
+        final[103] = groups._ProcessInfo(103, 1, 700, replacement, uid=501, session=session)
+    else:
+        _zombie_with_ancestry(final, 103, replacement, parent=1, pgid=700, session=session)
+    if fault == "missing-clock":
+        final.topology_clock = None
+    elif fault == "changed-clock":
+        final.topology_clock["time_ns_inode"] += 1
+    samples = iter((first, final))
+    monkeypatch.setattr(groups, "_process_snapshot", lambda: next(samples))
+    monkeypatch.setattr(owner, "signal", lambda *_a, **_k: pytest.fail("replacement authorized signal"))
+    if fault == "unrelated":
+        groups.verify_tree_absent(process)
+        assert not getattr(process, "_astrid_tree_uncertain", None)
+    else:
+        with pytest.raises(groups.CleanupUncertainError, match="replacement|private ancestry|zombie"):
+            groups.verify_tree_absent(process)
+        assert process._astrid_tree_uncertain
+    assert set(owner._handles) == {100}

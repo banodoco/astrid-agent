@@ -33,7 +33,7 @@ from astrid.core.execution.custody_broker import (
 )
 from astrid.core.execution.platform_helpers import (
     _eligible_linux_clock, _linux_private_selectors, _read_linux_clock,
-    _scoped_linux_census_complete, _validate_linux_zombies,
+    _scoped_linux_census_complete,
 )
 
 
@@ -77,6 +77,7 @@ class _Census(dict):
         self.topology: dict[int, dict[str, Any]] = {}
         self.topology_scope: dict[str, Any] | None = None
         self.topology_clock: dict[str, Any] | None = None
+        self.declined_edges: set[int] = set()
 
 
 def _failed_census(reason: str) -> _Census:
@@ -251,7 +252,8 @@ def _tree_census_complete(process, snapshot) -> bool:
 
 
 def _linux_parent_edge(parent: int, parent_birth: str, child: int, child_birth: str, *,
-                       parent_uid: int | None = None, child_uid: int | None = None) -> None:
+                       parent_uid: int | None = None, child_uid: int | None = None,
+                       allow_decline: bool = False) -> bool:
     """Bracket a proposed edge with fresh, fully scoped parent observations.
 
     This is observation, not a handle. The caller must already retain the
@@ -263,13 +265,17 @@ def _linux_parent_edge(parent: int, parent_birth: str, child: int, child_birth: 
         after = scoped_linux_identity(parent)
     except OSError as exc:
         raise CleanupUncertainError("owned parent/child birth unavailable") from exc
-    if (before is None or after is None or current is None
+    if (before is None or after is None
             or before["birth_id"] != parent_birth or after["birth_id"] != parent_birth
             or before["uid"] != after["uid"]
-            or (parent_uid is not None and before["uid"] != parent_uid)
-            or (child_uid is not None and current["uid"] != child_uid)
+            or (parent_uid is not None and before["uid"] != parent_uid)):
+        raise CleanupUncertainError("owned parent or child identity changed after census")
+    if allow_decline and (current is None or current["birth_id"] != child_birth):
+        return False  # Observation only; independent terminal proof is still required.
+    if (current is None or (child_uid is not None and current["uid"] != child_uid)
             or current["birth_id"] != child_birth or current["parent_pid"] != parent):
         raise CleanupUncertainError("owned parent or child identity changed after census")
+    return True
 
 
 def _parse_census(stdout: str) -> _Census:
@@ -564,6 +570,13 @@ def _retained_incarnation_exited(process: subprocess.Popen, pid: int, birth: str
     return bool(proof(pid, birth)) if callable(proof) else False
 
 
+def _observation_exit_proven(process, pid, birth):
+    custody = getattr(process, "_astrid_custody", None)
+    if sys.platform.startswith("linux") and isinstance(custody, ProcessCustody):
+        return custody._linux_final_exit_proven(pid, birth)
+    return _retained_incarnation_exited(process, pid, birth)
+
+
 def _linux_later_birth(previous: str, current: str, *, previous_clock=None, current_clock=None) -> bool:
     """Strictly later birth only under the original matching zero-offset clock."""
     if not sys.platform.startswith("linux"):
@@ -668,17 +681,24 @@ def _tree_members(
             if prior is not None and prior != info.birth:
                 continue
             if prior is None:
+                custody = getattr(process, "_astrid_custody", None)
+                entry = getattr(custody, "_handles", {}).get(info.pid)
+                edge_live = True
                 if sys.platform.startswith("linux") and isinstance(snapshot, _Census):
                     if info.pid in snapshot.unverified_parents:
                         raise CleanupUncertainError("unverified child edge of owned parent")
-                    _linux_parent_edge(parent, expected_birth, info.pid, info.birth,
-                                       parent_uid=current.uid, child_uid=info.uid)
+                    edge_live = _linux_parent_edge(
+                        parent, expected_birth, info.pid, info.birth, parent_uid=current.uid,
+                        child_uid=info.uid, allow_decline=(isinstance(custody, ProcessCustody)
+                            and (entry is None or entry[0] != info.birth)),
+                    )
                 known[info.pid] = info.birth
-                custody = getattr(process, "_astrid_custody", None)
-                entry = getattr(custody, "_handles", {}).get(info.pid)
                 # Rediscovery of a previously registered birth cannot stamp it.
                 clock = None if entry is not None and entry[0] == info.birth else getattr(snapshot, "topology_clock", None)
                 _remember_linux_birth(custody, info.pid, info.birth, clock)
+                if not edge_live:
+                    snapshot.declined_edges.add(info.pid)
+                    continue  # Keep the first row for broker reconciliation; do not traverse it.
             pending.append(info.pid)
     return {
         pid: birth
@@ -766,7 +786,7 @@ def _observe_tree(process: subprocess.Popen, *, deadline: float | None = None,
             # proof below, without acquiring authority over its replacement.
             custody = getattr(process, "_astrid_custody", None)
             entry = getattr(custody, "_handles", {}).get(pid)
-            retained_exit = _retained_incarnation_exited(process, pid, birth)
+            retained_exit = _observation_exit_proven(process, pid, birth)
             if pid == process.pid:
                 if process.returncode is not None:
                     continue
@@ -795,7 +815,7 @@ def _observe_tree(process: subprocess.Popen, *, deadline: float | None = None,
             )
         if (current is None and not _census_complete(snapshot)
                 and not (getattr(snapshot, "exited", {}).get(pid) == birth
-                         or _retained_incarnation_exited(process, pid, birth)
+                         or _observation_exit_proven(process, pid, birth)
                          or (pid == process.pid and process.returncode is not None))):
             raise CleanupUncertainError(_census_message("owned identity missing from incomplete census", snapshot))
         if current is None and any(
@@ -858,6 +878,7 @@ class _CensusEvidence(dict):
         })
         self.snapshot = snapshot
         self.exited = dict(getattr(snapshot, "exited", {}))
+        self.declined_edges = frozenset(getattr(snapshot, "declined_edges", ()))
 
 
 def _census_evidence(snapshot):
@@ -874,7 +895,7 @@ def _validate_linux_final_snapshot(process, snapshot):
     """A second absence sample must not bypass live or retained obligations."""
     custody, births = _linux_coverage_births(process)
     if isinstance(custody, ProcessCustody):
-        _validate_linux_zombies(process, snapshot, custody)
+        custody._check_linux_terminal_census(_census_evidence(snapshot))
         for pid, (birth, _) in custody._handles.items():
             if not ((pid == process.pid and process.returncode is not None)
                     or custody._linux_final_exit_proven(pid, birth)):
@@ -893,10 +914,11 @@ def _validate_linux_final_snapshot(process, snapshot):
                 raise CleanupUncertainError("unadmitted terminal candidate or its children remain")
         elif row is not None and not (
                 (pid == process.pid and process.returncode is not None)
-                or _retained_incarnation_exited(process, pid, birth)
+                or _observation_exit_proven(process, pid, birth)
                 or (pid, birth) in getattr(process, "_astrid_tree_exited", {})):
             raise CleanupUncertainError("owned process identity changed before final census")
     _validate_linux_private_live(process, snapshot)
+    return {(pid, birth) for pid, (birth, _) in getattr(custody, "_handles", {}).items()}
 
 
 def verify_tree_absent(process: subprocess.Popen, *, deadline: float | None = None) -> None:
@@ -933,7 +955,7 @@ def _verify_tree_absent(process: subprocess.Popen, *, deadline: float | None = N
             if not _tree_census_complete(process, snapshot):
                 raise CleanupUncertainError(_census_message("owned group absence census unavailable", snapshot))
             if sys.platform.startswith("linux"):
-                _validate_linux_final_snapshot(process, snapshot)
+                verified = _validate_linux_final_snapshot(process, snapshot)
             if isinstance(custody, ProcessCustody):
                 custody.validate_final_census(_census_evidence(snapshot))
             if (hasattr(process, "_astrid_process_group_id")
@@ -943,7 +965,7 @@ def _verify_tree_absent(process: subprocess.Popen, *, deadline: float | None = N
         # inside the same custody guard, before another admission can occur.
         if (sys.platform.startswith("linux") and isinstance(custody, ProcessCustody)
                 and process.poll() is not None):
-            custody.release_pidfds()
+            custody._release_verified_linux_tree(verified)
     if (not sys.platform.startswith("linux") and isinstance(custody, ProcessCustody)
             and process.poll() is not None):
         custody.release_pidfds()

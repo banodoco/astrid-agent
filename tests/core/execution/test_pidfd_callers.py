@@ -339,6 +339,11 @@ def test_sandbox_unreadable_runtime_identity_never_signals(tmp_path, monkeypatch
 
 @pytest.mark.linux_native
 def test_sandbox_signal_to_an_exited_descendant_is_not_an_error(tmp_path, monkeypatch, sandbox_mode):
+    # The existing synthetic fully scoped later birth needs the signed
+    # original/observation clock contract; no native clock claim here.
+    clock = {"boot_id": "boot", "pidns_inode": 1234, "time_ns_inode": 7,
+             "boottime_offset_ns": 0, "clock_ticks_per_second": 100}
+    monkeypatch.setattr(groups.process_binding, "observation_clock", lambda: dict(clock), raising=False)
     identity = {"pid": 456, "uid": 1000, "birth_id": "proc-start-ticks:77;boot:boot;pidns:1234"}
     current = {"value": dict(identity)}
     monkeypatch.setattr(platform, "process_identity", lambda pid: current["value"])
@@ -509,3 +514,69 @@ def test_direct_registration_preserves_original_clock_on_tree_rediscovery(
     assert groups._tree_census_complete(process, snapshot) is (origin == "zero")
     runtime_pidfd_provider.pidfd_open.assert_called_once_with(200)
     runtime_pidfd_provider.pidfd_send_signal.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["kernel-absent", "later-birth", "hidden", "zombie-leader",
+                                  "denied", "unavailable", "one-query-only", "missing-origin",
+                                  "changed-clock", "nonzero-clock", "control-denied", "unscoped"])
+def test_checked_target_exit_requires_independent_evidence(tmp_path, monkeypatch, sandbox_mode, case):
+    monkeypatch.setattr(custody.sys, "platform", "linux")
+    owner = custody.ProcessCustody(scope_root=tmp_path)
+    boot = "12345678-1234-4234-8234-123456789abc"
+    birth = f"proc-start-ticks:100;boot:{boot};pidns:42"
+    clock = {"boot_id": boot, "pidns_inode": 42, "time_ns_inode": 7,
+             "boottime_offset_ns": 0, "clock_ticks_per_second": 100}
+    identity = {"pid": 456, "uid": 501, "birth_id": birth}
+    observed = {"value": identity}
+    monkeypatch.setattr(groups.process_binding, "observation_clock",
+                        lambda: None if case == "missing-origin" else dict(clock), raising=False)
+    monkeypatch.setattr(platform, "process_identity", lambda pid: observed["value"])
+    owner.register(456, birth)
+    target = owner._handles[456][1]
+    assert isinstance(target, custody._CheckedPidTarget)
+    assert owner._linux_birth_clocks[(456, birth)] == (None if case == "missing-origin" else clock)
+    observed["value"] = None  # The same proc result for hidden, Z and absent.
+    if case == "later-birth":
+        observed["value"] = {**identity, "birth_id": birth.replace("ticks:100", "ticks:200")}
+    elif case == "unscoped":
+        observed["value"] = {**identity, "birth_id": "proc-start-ticks:200"}
+    elif case == "changed-clock":
+        monkeypatch.setattr(groups.process_binding, "observation_clock",
+                            lambda: {**clock, "time_ns_inode": 8}, raising=False)
+    elif case == "nonzero-clock":
+        monkeypatch.setattr(groups.process_binding, "observation_clock",
+                            lambda: {**clock, "boottime_offset_ns": 1}, raising=False)
+    monkeypatch.setattr(groups.process_binding, "zombie_birth",
+                        lambda pid: birth if case == "zombie-leader" else None)
+    calls = []
+    def query(which, pid):
+        calls.append((which, pid))
+        if pid == os.getpid():
+            if case == "control-denied":
+                raise OSError(errno.ESRCH, "unusable query venue")
+            return 1
+        if case in {"hidden", "zombie-leader"} or (case == "one-query-only" and which == "sid"):
+            return 77  # Kernel sees target despite proc invisibility / Z.
+        if case == "denied":
+            raise PermissionError(errno.EPERM, "denied")
+        if case == "unavailable":
+            raise OSError(errno.ENOSYS, "unavailable")
+        raise ProcessLookupError(errno.ESRCH, "no such kernel PID")
+    monkeypatch.setattr(platform, "process_group", lambda pid: query("pgid", pid))
+    monkeypatch.setattr(platform, "session_id", lambda pid: query("sid", pid))
+    monkeypatch.setattr(platform, "signal_process", lambda *_: pytest.fail("exit proof signalled a PID"))
+    monkeypatch.setattr(custody.os, "kill", lambda *_: pytest.fail("exit proof sent a signal"))
+    eligible = case in {"kernel-absent", "later-birth"}
+    assert owner._linux_final_exit_proven(456, birth) is eligible
+    owner.release_pidfds(only_exited=True)
+    if eligible:
+        assert owner._handles[456] == (birth, custody._PIDFD_RELEASED)
+        assert owner._linux_final_exit_proven(456, birth)
+        assert not owner._linux_final_exit_proven(456, birth + "-wrong")
+    else:
+        assert owner._handles[456] == (birth, target)
+        assert not owner._linux_checked_terminal
+        owner.release_pidfds()
+        assert owner._handles[456] == (birth, target)
+    if case == "kernel-absent":
+        assert ("pgid", 456) in calls and ("sid", 456) in calls
