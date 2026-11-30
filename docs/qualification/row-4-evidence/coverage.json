@@ -16,10 +16,10 @@
     {
       "name": "media.admit",
       "status": "no-bundle",
-      "reason": "Established: The native guard records a dependency and no writes. The verified media input is seeded. Not established: Fields and variants not explicitly listed above; Runtime publication and authenticated acquisition.",
+      "reason": "Established: The native guard records a nonempty list of dependency mappings and no writes. The verified media input is seeded. Not established: Fields and variants not explicitly listed above; Runtime publication and authenticated acquisition.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[media.admit]",
       "established": [
-        "The native guard records a dependency and no writes. The verified media input is seeded."
+        "The native guard records a nonempty list of dependency mappings and no writes. The verified media input is seeded."
       ],
       "not_established": [
         "Fields and variants not explicitly listed above; Runtime publication and authenticated acquisition."
@@ -196,16 +196,16 @@
     {
       "name": "occurrence.place-shared",
       "status": "partial",
-      "reason": "Established: The saved shared-occ placement references the same shot as the source occurrence occ-A. Not established: The shared child clips’ start times, other unlisted fields, Runtime publication and authenticated acquisition. Observed in the fixture: The shared child clip a-rocket moved from 1.30 to −6.70 seconds in the App. The comparison excludes child clip start times.",
+      "reason": "Established: The saved shared-occ placement references the same shot as the source occurrence occ-A. Not established: The shared child clips\u2019 start times, other unlisted fields, Runtime publication and authenticated acquisition. Observed in the fixture: The shared child clip a-rocket moved from 1.30 to \u22126.70 seconds in the App. The comparison excludes child clip start times.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[occurrence.place-shared]",
       "established": [
         "The saved shared-occ placement references the same shot as the source occurrence occ-A."
       ],
       "not_established": [
-        "The shared child clips’ start times, other unlisted fields, Runtime publication and authenticated acquisition."
+        "The shared child clips\u2019 start times, other unlisted fields, Runtime publication and authenticated acquisition."
       ],
       "observations": [
-        "The shared child clip a-rocket moved from 1.30 to −6.70 seconds in the App. The comparison excludes child clip start times."
+        "The shared child clip a-rocket moved from 1.30 to \u22126.70 seconds in the App. The comparison excludes child clip start times."
       ]
     },
     {
@@ -403,10 +403,10 @@
     {
       "name": "producer.guard",
       "status": "no-bundle",
-      "reason": "Established: The mapped three-media test checks that the guard record has a nonempty dependency list and no writes. The same test saves and opens the result of the guard followed by a move, and checks the loaded video clip's config has at=2 seconds. The separate pure writer test checks exact equality with the golden dependency and checks that the guard record has no writes. Not established: Exact dependency identity in the mapped three-media test, Runtime publication and authenticated acquisition.",
+      "reason": "Established: The mapped three-media test checks that the guard record has a nonempty list of dependency mappings and no writes. The same test saves and opens the result of the guard followed by a move, and checks the loaded video clip's config has at=2 seconds. The separate pure writer test checks exact equality with the golden dependency and checks that the guard record has no writes. Not established: Exact dependency identity in the mapped three-media test, Runtime publication and authenticated acquisition.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_three_media_saved_loader[producer.guard]",
       "established": [
-        "The mapped three-media test checks that the guard record has a nonempty dependency list and no writes.",
+        "The mapped three-media test checks that the guard record has a nonempty list of dependency mappings and no writes.",
         "The same test saves and opens the result of the guard followed by a move, and checks the loaded video clip's config has at=2 seconds.",
         "The separate pure writer test checks exact equality with the golden dependency and checks that the guard record has no writes."
       ],
@@ -458,10 +458,10 @@
     {
       "name": "edit (detached move)",
       "status": "partial",
-      "reason": "Established: Saved shot B and its placements equal the pre-edit values; App video action start is 2 seconds. Not established: Retention of shot A and its placements; other edit fields and modes.",
+      "reason": "Established: Raw serialized shot B and its placements equal the pre-edit serialized values; App video action start is 2 seconds. Not established: Retention of shot A and its placements; other edit fields and modes.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_detached_cli_edit_saved_app_loader",
       "established": [
-        "Saved shot B and its placements equal the pre-edit values; App video action start is 2 seconds."
+        "Raw serialized shot B and its placements equal the pre-edit serialized values; App video action start is 2 seconds."
       ],
       "not_established": [
         "Retention of shot A and its placements; other edit fields and modes."
@@ -470,10 +470,10 @@
     {
       "name": "apply (detached sheet)",
       "status": "partial",
-      "reason": "Established: Saved shot B and its placements equal the pre-edit values; App video action start is 2 seconds. Not established: The saved on declaration, retention of shot A and its placements, or other sheet modes.",
+      "reason": "Established: Raw serialized shot B and its placements equal the pre-edit serialized values; App video action start is 2 seconds. Not established: The saved on declaration, retention of shot A and its placements, or other sheet modes.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_detached_cli_apply_sheet_app_loader",
       "established": [
-        "Saved shot B and its placements equal the pre-edit values; App video action start is 2 seconds."
+        "Raw serialized shot B and its placements equal the pre-edit serialized values; App video action start is 2 seconds."
       ],
       "not_established": [
         "The saved on declaration, retention of shot A and its placements, or other sheet modes."
@@ -518,10 +518,10 @@
     {
       "name": "edit add-media",
       "status": "partial",
-      "reason": "Established: In directly opened shot A, added-audio is in sound clipOrder, has asset alias audio and at=2, and has an App action on sound. Not established: The audio registry media identity or existence, shot A placement, effective duration, and other add-media variants.",
+      "reason": "Established: In directly opened raw saved shot A, added-audio is in sound clipOrder, has asset alias audio and at=2, and has an App action on sound. Not established: The audio registry media identity or existence, shot A placement, effective duration, and other add-media variants.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_detached_cli_add_media_app_loader",
       "established": [
-        "In directly opened shot A, added-audio is in sound clipOrder, has asset alias audio and at=2, and has an App action on sound."
+        "In directly opened raw saved shot A, added-audio is in sound clipOrder, has asset alias audio and at=2, and has an App action on sound."
       ],
       "not_established": [
         "The audio registry media identity or existence, shot A placement, effective duration, and other add-media variants."
@@ -530,10 +530,10 @@
     {
       "name": "edit add-layer",
       "status": "partial",
-      "reason": "Established: In directly opened shot A, added-layer is in type clipOrder; clipType=am-type, track=type, at=2, params.text=hello and app.astrid.for=1. Not established: App action presence, effective duration or hold, shot A placement, and other layer variants.",
+      "reason": "Established: In directly opened raw saved shot A, added-layer is in type clipOrder; clipType=am-type, track=type, at=2, params.text=hello and app.astrid.for=1. Not established: App action presence, effective duration or hold, shot A placement, and other layer variants.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_detached_cli_add_layer_app_loader",
       "established": [
-        "In directly opened shot A, added-layer is in type clipOrder; clipType=am-type, track=type, at=2, params.text=hello and app.astrid.for=1."
+        "In directly opened raw saved shot A, added-layer is in type clipOrder; clipType=am-type, track=type, at=2, params.text=hello and app.astrid.for=1."
       ],
       "not_established": [
         "App action presence, effective duration or hold, shot A placement, and other layer variants."
@@ -542,10 +542,10 @@
     {
       "name": "edit trim",
       "status": "partial",
-      "reason": "Established: Saved shot B and its placements equal the pre-edit values; loaded video source bounds are 0.2–0.8 and a video action exists on picture. Not established: Effective duration or hold, shot A and its placements, and other trim fields.",
+      "reason": "Established: Raw serialized shot B and its placements equal the pre-edit serialized values; loaded video source bounds are 0.2\u20130.8 and a video action exists on picture. Not established: Effective duration or hold, shot A and its placements, and other trim fields.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_detached_cli_trim_app_loader",
       "established": [
-        "Saved shot B and its placements equal the pre-edit values; loaded video source bounds are 0.2–0.8 and a video action exists on picture."
+        "Raw serialized shot B and its placements equal the pre-edit serialized values; loaded video source bounds are 0.2\u20130.8 and a video action exists on picture."
       ],
       "not_established": [
         "Effective duration or hold, shot A and its placements, and other trim fields."
@@ -997,7 +997,8 @@
     "Actual row 3 update/rollback/re-update and installed snapshot adapter",
     "All possible mutation targets and reference locations beyond the one selected per category and stage",
     "Preserved timing for the original shared child in occurrence.place-shared",
-    "Duplicate track IDs: an injected duplicate child plate track in occurrence.duplicate was accepted; App action row uniqueness is not checked."
+    "Duplicate track IDs: an injected duplicate child plate track in occurrence.duplicate was accepted; App action row uniqueness is not checked.",
+    "Native retained child comparison excludes the serializer-derived _timeline annotation; it compares the remaining fields in the raw saved draft."
   ],
   "sdk_writers": [
     {
@@ -1149,9 +1150,9 @@
       "name": "Clip.trim",
       "source": "astrid/sdk/timeline/model.py",
       "status": "partial",
-      "reason": "Established: The related detached CLI trim fixture checks video source bounds 0.2–0.8, picture action presence, and retention of shot B and its placements. Not established: Effective duration, shot A retention, independent entrypoint attribution and other trim fields.",
+      "reason": "Established: The related detached CLI trim fixture checks video source bounds 0.2\u20130.8, picture action presence, and retention of shot B and its placements. Not established: Effective duration, shot A retention, independent entrypoint attribution and other trim fields.",
       "established": [
-        "The related detached CLI trim fixture checks video source bounds 0.2–0.8, picture action presence, and retention of shot B and its placements."
+        "The related detached CLI trim fixture checks video source bounds 0.2\u20130.8, picture action presence, and retention of shot B and its placements."
       ],
       "not_established": [
         "Effective duration, shot A retention, independent entrypoint attribution and other trim fields."
@@ -1636,7 +1637,7 @@
     "junit": ".git/q21/junit-final.xml"
   },
   "claim_schema": {
-    "source": "Each entry’s established and not_established lists are the authoritative claim; reason and counts are derived and checked by tests/editing_conformance/app_open/check_coverage_claims.py.",
+    "source": "Each entry\u2019s established and not_established lists are the authoritative claim; reason and counts are derived and checked by tests/editing_conformance/app_open/check_coverage_claims.py.",
     "interpretation": "Lists are deliberately limited to named assertions, not an exhaustive inventory of every assertion in the harness. Partial means the entire operation or route is not established.",
     "matrix": "Selected mutation cells are separately scoped under mutation_matrix; they do not extend these field claims."
   }

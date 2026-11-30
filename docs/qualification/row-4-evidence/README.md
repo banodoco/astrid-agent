@@ -16,6 +16,10 @@ The workflow's `by-id.json` maps pytest node IDs to pytest outcomes. A passing o
 
 The harness opens every Agent-written bundle in its tested fixtures through the App's real parser and loader. Its checks and selected mutation matrix reject the failure classes exercised for #1849 and #1776 and gross writer no-ops. They do not prove every field of every edit: the inventory states the selected fields and explicit non-claims per operation, route and SDK entry. An absent immediate envelope and the two detached-save failures are separately classified; the harness cannot open a bundle that was not written. These are offline seeded fixtures, not Runtime publication or installed-App journeys.
 
+## How this review ended
+
+INFORMATIONAL: Round 4 replays showed accepted corruptions outside the inventory: add-media can lose or substitute the audio registry entry or leave A unplaced; parent edits and history can drop A; sheet can omit `on`, and trim and layer actions can have incorrect ends; restructure can duplicate occurrence IDs, add an unplaced shot, or change source bounds; checkout, refresh, and snapshot checks can miss picture action rows; init and default refresh can omit expected refresh work or perform an identical-byte save. The anchor document-kind control rejected the tested wrong kind, and the retained-B discrepancy identified in round 7 is addressed by raw saved comparisons.
+
 ## Current inventory
 
 [`coverage.json`](coverage.json) is the authoritative field-level claim table. Each entry has `established` and `not_established` lists; the reason and counts are checked against those lists by `python3 tests/editing_conformance/app_open/check_coverage_claims.py`. All local App-open operation, route and SDK entries are partial: passing one fixture does not establish every field or variant. Native operations comprise 30 partial, 4 no-bundle, and 2 failed. The separately scoped selected-target matrix previously had 439 rejected and 281 not applicable cells, with no accepted or error cells; it tests one selected target per category and boundary.
