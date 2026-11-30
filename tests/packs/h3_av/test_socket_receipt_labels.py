@@ -90,3 +90,37 @@ def test_receipt_digest_and_cost_are_both_checked():
     expected['receipt_digest'] = receipt['receipt_digest']
     with pytest.raises(ValueError, match='first-step cost'):
         contribution_receipt_labels(snapshot, receipt, expected=expected)
+
+
+def fixture_receipt_for_native_snapshot(snapshot):
+    """Synthetic identity-matched data, not a CPU-kit run or measured cost."""
+    document = snapshot.as_dict()
+    owners = sorted(document['selected'])
+    assert owners
+    # Native contributions declare zero additional evaluations. These test
+    # counters are fixed fixture values, not measurements inferred from cost.
+    assert all(document['footprints'][owner]['cost'][0] == 0 for owner in owners)
+    engine = {'comfyui': {'repository': 'https://example.invalid/fixture.git',
+                         'revision': 'b' * 40}, 'packages': {'torch': 'fixture'}}
+    adapters = {owner: {'source_tree_sha256': 'c' * 64,
+                        'adapter_sha256': 'd' * 64, 'symbol': 'fixture_apply'}
+                for owner in owners}
+
+    def probe(selected):
+        return _seal({'api': 1, 'status': 'verified compiles', 'kit_sha256': 'a' * 64,
+                      'snapshot_digest': snapshot.digest, 'selected': selected,
+                      'engine': engine, 'adapters': {owner: adapters[owner] for owner in selected},
+                      'observed': {'model_calls': 1, 'baseline_model_calls': 1,
+                                   'worker_routes_reachable': False},
+                      'findings': [], 'limits': ['synthetic projection fixture; no executed kit or live proof'],
+                      'individual_measurements': []})
+
+    receipt = probe(owners)
+    if len(owners) > 1:
+        receipt['individual_measurements'] = [probe([owner]) for owner in owners]
+        _seal(receipt)
+    # This fixture stands in for the independent expected record at the
+    # existing label producer's test boundary; no production caller gets it.
+    expected = {'receipt_digest': receipt['receipt_digest'], 'kit_sha256': 'a' * 64,
+                'engine': deepcopy(engine), 'adapters': deepcopy(adapters)}
+    return receipt, expected
