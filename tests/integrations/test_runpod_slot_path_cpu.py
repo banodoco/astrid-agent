@@ -437,6 +437,14 @@ def _drive(slot, tmp_path, monkeypatch, real_runtime, tuple_sources, extra_class
                 if execute_uploaded_job:
                     from tests.integrations._pinned_source import owned_cpu_peer
                     stack.enter_context(owned_cpu_peer(provider, pinned_install, monkeypatch))
+                    from astrid.core.generation.engine_local_server import ensure_local_engine_server
+                    worker_root = Path(pinned_install[3]).resolve()
+                    assert Path(os.environ["ASTRID_ENGINE_ROOT"]).resolve() == worker_root
+                    # `owned_cpu_peer` stops the install fixture's starter before
+                    # replacing tiny_http.py with the test peer. Re-establish the
+                    # supervised owner on this worker-only root, as the managed
+                    # CPU engine harness does, before the uploaded job prepares.
+                    ensure_local_engine_server("comfyui")
                 setup = client.invoke_result("runpod.setup", kind="action", project=None,
                     inputs={"placement_policy": json.dumps({"kind": "runpod", "engine": "comfyui", "preferences": preferences})},
                     wait=True, timeout_seconds=90, poll_seconds=0.02, read_managed_outputs=False)
@@ -596,6 +604,8 @@ def test_h3_av_through_the_runpod_machine(tmp_path, monkeypatch, real_runtime, t
         return original_typed_outputs(self, record, descriptors, *args, **kwargs)
 
     monkeypatch.setattr(GenericPackHost, "_typed_outputs", observe_typed_outputs)
+    assert Path(pinned_worker_h3_managed_install[3]).resolve() != Path(
+        pinned_h3_managed_install[3]).resolve()
     with _drive(("video", "h3"), tmp_path, monkeypatch, real_runtime, tuple_sources,
                 extra_classes=h3_classes, call=call, machine_identity=True, execute_uploaded_job=True,
                 pinned_install=pinned_worker_h3_managed_install) as (client, project_id, provider, result):
