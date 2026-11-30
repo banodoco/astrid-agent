@@ -1913,3 +1913,45 @@ def test_node_version_preflight(monkeypatch, tmp_path):
     monkeypatch.delenv('ASTRID_APP_NODE')
     with pytest.raises(RuntimeError, match='ASTRID_APP_NODE must name an absolute'):
         check(APP)
+
+
+@pytest.mark.parametrize(('case', 'envelope_name'), [
+    ('detached-move', 'shot:A'),
+    ('cli-add-media', 'parent'),
+    ('golden-duplicate', 'shot:shot-copy'),
+], ids=['detached-move', 'cli-add-media', 'golden-duplicate'])
+def test_saved_draft_rejects_malformed_unselected_envelope(case, envelope_name, tmp_path, monkeypatch):
+    save_locked = Checkout._save_locked
+
+    def corrupt_before_save(checkout, target, **kwargs):
+        if case == 'golden-duplicate':
+            shot_id = 'shot-copy'
+            holder = checkout.bundle['shots'][shot_id]['internal_timeline']
+            holder['bundle'] = {'itemsBySchemaRef': {}}
+        elif target.is_file():
+            # Leave the seed save valid. Corrupt the draft emitted by the edit.
+            if case == 'detached-move':
+                holder = checkout.bundle['shots']['A']['internal_timeline']
+            else:
+                holder = checkout.bundle['parent']['config']
+            assert holder['bundle'].pop('schema_version') == 1
+        return save_locked(checkout, target, **kwargs)
+
+    monkeypatch.setattr(Checkout, '_save_locked', corrupt_before_save)
+    diagnostic = rf'saved envelope {envelope_name}: TimelineBundleParseError:.*schema_version'
+    with pytest.raises(AssertionError, match=diagnostic):
+        if case == 'detached-move':
+            test_detached_cli_edit_saved_app_loader(tmp_path)
+        elif case == 'cli-add-media':
+            test_detached_cli_add_media_app_loader(tmp_path, monkeypatch)
+        else:
+            test_native_bundle_saved_app_loader('recipe_m2_occurrence_duplicate.json', tmp_path)
+
+    saved = json.loads((tmp_path / 'draft.json').read_text())
+    if case == 'cli-add-media':
+        envelope = saved['parent']['config']['bundle']
+    else:
+        shot_id = 'A' if case == 'detached-move' else 'shot-copy'
+        assert any(placement['shot_id'] == shot_id for placement in saved['placements'])
+        envelope = saved['shots'][shot_id]['internal_timeline']['bundle']
+    assert envelope == {'itemsBySchemaRef': {}}
