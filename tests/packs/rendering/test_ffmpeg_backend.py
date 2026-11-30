@@ -1,4 +1,5 @@
 from __future__ import annotations
+from dataclasses import replace
 
 import dataclasses
 import json
@@ -403,22 +404,27 @@ def test_protocol_render_returns_explicit_rendered_audio_result(
         mock.patch.object(ffmpeg, "ffprobe_metadata_strict", return_value=probe),
         mock.patch.object(ffmpeg, "validate_render_result") as validate,
         mock.patch.object(
+            ffmpeg.remotion_backend.gen_effect_registry,
+            "compute_generated_registry_state",
+            side_effect=AssertionError("FFmpeg must not generate registry state"),
+        ),
+        mock.patch.object(
             ffmpeg.remotion_backend,
             "_effective_registry_state",
-            return_value={"hash": "registry"},
+            side_effect=AssertionError("FFmpeg must not compute Remotion registry state"),
         ),
         mock.patch.object(
             ffmpeg.remotion_backend._shared,
             "_active_pack_order_for_provenance",
-            return_value=[],
+            side_effect=AssertionError("FFmpeg child must use handed-off pack order"),
         ),
     ):
         result = ffmpeg._protocol_render(
-            _request(timeline_path, assets_path),
+            replace(_request(timeline_path, assets_path), backend_config={ffmpeg.BACKEND_ID: {"active_pack_order": []}}),
             workspace=tmp_path,
         )
         ffmpeg._protocol_render(
-            _request(timeline_path, assets_path),
+            replace(_request(timeline_path, assets_path), backend_config={ffmpeg.BACKEND_ID: {"active_pack_order": []}}),
             workspace=tmp_path,
         )
 
@@ -428,7 +434,11 @@ def test_protocol_render_returns_explicit_rendered_audio_result(
     assert result.audio_ownership is AudioOwnership.RENDERED
     assert result.video.profile.audio_sample_rate == 48000
     assert result.video.duration_frames == 60
-    assert result.backend_fragments[ffmpeg.BACKEND_ID]["renderer"] == "ffmpeg"
+    fragment = result.backend_fragments[ffmpeg.BACKEND_ID]
+    assert fragment["registry_hash"] is None
+    assert fragment["registry_state"] == {"hash": None, "reason": "rendering.ffmpeg uses no Remotion elements"}
+    assert fragment["active_pack_order"] == []
+    assert fragment["renderer"] == "ffmpeg"
     assert seen["calls"][0][-1] == str(tmp_path / "outputs" / "result.mp4")
     assert seen["calls"][0][seen["calls"][0].index("-c:a") + 1] == "aac"
     assert seen["calls"][1][seen["calls"][1].index("-c:a") + 1] == "copy"  # extract cached stream

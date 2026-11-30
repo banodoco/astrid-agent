@@ -1911,6 +1911,22 @@ class RenderService:
         workspace: Path,
         required_binaries: Sequence[str] | None = None,
     ) -> Any:
+        if candidate.id == "rendering.ffmpeg" and verb == "render":
+            order = getattr(self.renderers, "active_pack_order", None)
+            if order is None:
+                from astrid.core.pack.discovery import discover_pack_metadata
+                from astrid.core.pack.discovery import pack_discovery_scope
+                with pack_discovery_scope():
+                    order = [
+                        {"id": item.id, "source_kind": item.source_kind,
+                         "priority_index": item.priority_index, "root": str(item.pack_dir)}
+                        for item in discover_pack_metadata()
+                    ]
+            payload = replace(payload, backend_config={
+                **payload.backend_config,
+                candidate.id: {**payload.backend_config.get(candidate.id, {}),
+                               "active_pack_order": order},
+            })
         token = hashlib.sha256(
             f"{candidate.id}:{verb}:{len(list(workspace.iterdir()))}".encode()
         ).hexdigest()[:12]

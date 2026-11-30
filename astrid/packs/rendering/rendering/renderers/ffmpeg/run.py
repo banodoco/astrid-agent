@@ -130,7 +130,10 @@ def _support_with_probe(request: RenderRequest, *, workspace: Path, probe) -> Su
         assets = load_registry(assets_path)
     except Exception as exc:  # noqa: BLE001
         return _support_load_failure(str(exc) or type(exc).__name__)
-    localized = replace(request, timeline_path=str(timeline_path), assets_registry_path=str(assets_path))
+    config = dict(request.backend_config.get(BACKEND_ID, {}))
+    config.pop("active_pack_order", None)  # Service-supplied provenance, not a render option.
+    localized = replace(request, timeline_path=str(timeline_path), assets_registry_path=str(assets_path),
+                        backend_config={**request.backend_config, BACKEND_ID: config})
     return strict_support(
         localized,
         timeline_data,
@@ -288,7 +291,14 @@ def _use_cached_audio(argv: list[str], cache_path: Path) -> list[str]:
     return result
 
 
-def _protocol_render(
+def _protocol_render(request: RenderRequest, *, workspace: Path) -> RenderResult:
+    from astrid.core.pack.discovery import pack_discovery_scope
+
+    with pack_discovery_scope():
+        return _render_in_discovery_scope(request, workspace=workspace)
+
+
+def _render_in_discovery_scope(
     request: RenderRequest,
     *,
     workspace: Path,
@@ -396,7 +406,8 @@ def _protocol_render(
             composition_id="TimelineComposition",
             theme_path=None,
             active_theme=None,
-            registry_state=remotion_backend._effective_registry_state(None),
+            registry_state={"hash": None, "reason": "rendering.ffmpeg uses no Remotion elements"},
+            active_pack_order=request.backend_config.get(BACKEND_ID, {}).get("active_pack_order"),
             stage_summary={"root": None, "effects": []},
         )
         fragment: dict[str, Any] = {
