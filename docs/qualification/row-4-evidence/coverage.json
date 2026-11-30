@@ -52,13 +52,14 @@
     {
       "name": "timeline.restructure",
       "status": "partial",
-      "reason": "Established: Three distinct placed chapter shot IDs and expected names; parent bed fields id, track, at, from, to, asset and Q media ID; chapter clip source membership, relative at, duration and asset alias; chapter asset registry contents; retained film clips and envelope; App action IDs by track for opened chapters and film. Not established: Occurrence-ID uniqueness, the complete saved shot set, chapter clip source from/to bounds independently of duration, and every other field.",
+      "reason": "Established: After Checkout.load().stored_document(): Three distinct placed chapter shot IDs and expected names; parent bed fields id, track, at, from, to, asset and Q media ID; chapter clip source membership, relative at, duration and asset alias; chapter asset registry contents; retained film clips and envelope; App action IDs by track for opened chapters and film. Not established: Occurrence-ID uniqueness, the complete saved shot set, chapter clip source from/to bounds independently of duration, and every other field. Raw saved values of restructure fields and retained film clips.",
       "test_id": "tests/editing_conformance/test_agent_writes_open_in_app.py::test_native_restructure_saved_app_loader",
       "established": [
-        "Three distinct placed chapter shot IDs and expected names; parent bed fields id, track, at, from, to, asset and Q media ID; chapter clip source membership, relative at, duration and asset alias; chapter asset registry contents; retained film clips and envelope; App action IDs by track for opened chapters and film."
+        "After Checkout.load().stored_document(): Three distinct placed chapter shot IDs and expected names; parent bed fields id, track, at, from, to, asset and Q media ID; chapter clip source membership, relative at, duration and asset alias; chapter asset registry contents; retained film clips and envelope; App action IDs by track for opened chapters and film."
       ],
       "not_established": [
-        "Occurrence-ID uniqueness, the complete saved shot set, chapter clip source from/to bounds independently of duration, and every other field."
+        "Occurrence-ID uniqueness, the complete saved shot set, chapter clip source from/to bounds independently of duration, and every other field.",
+        "Raw saved values of restructure fields and retained film clips."
       ]
     },
     {
@@ -1592,17 +1593,17 @@
   "mutation_matrix": {
     "operations": 30,
     "cells": 720,
-    "rejected": 439,
-    "not_applicable": 281,
+    "rejected": 438,
+    "not_applicable": 282,
     "accepted": 0,
     "errors": 0,
-    "scope": "One deterministic target per operation, mutation and boundary. The complete matrix was rerun on the test commit shown in provenance.",
+    "scope": "One deterministic target per operation, mutation and boundary. Compared with the prior 439/281 run, the occurrence.place-shared provider no-op is N/A because its only selected-seed difference is the excluded serializer-derived clip annotation; all 30 writer no-ops are rejected.",
     "driver": "tests/editing_conformance/app_open/mutation_matrix.py",
     "provenance": [
-      "420ecef7d19f94ac5a1494a97d484d6bca8b36e5"
+      "370303b56c614de0d28e19524583302e3b72da7c"
     ],
     "anchor_scope": "Wrong-anchor-position selects nonempty pinned app.astrid.word_anchors with authored at; authored word expressions such as app.astrid.on are excluded.",
-    "local_results": ".git/q21/matrix-final.json"
+    "local_results": ".git/q39/matrix-final5.json"
   },
   "reporting_provenance": {
     "sha_field_meanings": {
@@ -1626,15 +1627,15 @@
     }
   },
   "latest_local_proof": {
-    "agent_sha": "420ecef7d19f94ac5a1494a97d484d6bca8b36e5",
+    "agent_sha": "370303b56c614de0d28e19524583302e3b72da7c",
     "app_sha": "50c65a173f190c1133d71f4aacb86d0a2b0f99ca",
     "scope": "Complete offline App harness; only the two track operations failed at detached save.",
-    "passed": 109,
+    "passed": 118,
     "failed": 2,
     "skipped": 0,
     "exit": 1,
-    "log": ".git/q21/harness-final.log",
-    "junit": ".git/q21/junit-final.xml"
+    "log": ".git/q39/harness-final5.log",
+    "junit": ".git/q39/junit-final5.xml"
   },
   "claim_schema": {
     "source": "Each entry\u2019s established and not_established lists are the authoritative claim; reason and counts are derived and checked by tests/editing_conformance/app_open/check_coverage_claims.py.",
