@@ -140,11 +140,13 @@ def resolve_placement(request: Mapping[str, Any] | Placement | None = None, *,
     if not isinstance(default, Mapping):
         raise _refuse("the [placement] default must be a table", field_name="placement")
     over = request.as_mapping() if isinstance(request, Placement) else dict(request or {})
-    # The local ComfyUI environment override is a transient explicit address,
-    # above a saved Runtime placement, but below a request for a place.
-    if not over:
+    # A transient ComfyUI address may override an attached default's address,
+    # but never an explicitly chosen managed or other machine kind.
+    if not over and default.get("kind") in (None, "attached"):
         import os
+
         from .targets import normalize_target
+
         override = os.environ.get("VIBECOMFY_COMFYUI_URL")
         if override is not None:
             over = {"kind": "attached", "endpoint": normalize_target({"endpoint": override}).endpoint}

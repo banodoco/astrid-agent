@@ -1,6 +1,7 @@
 """Desktop discovery tests use redacted fixtures and explicit observation seams."""
 
 from copy import deepcopy
+from contextlib import ExitStack
 import sys
 from types import SimpleNamespace
 from urllib.error import HTTPError, URLError
@@ -8,7 +9,12 @@ from urllib.error import HTTPError, URLError
 import pytest
 
 from astrid.core.generation import desktop_install as desktop
+from astrid.core.generation.backends import comfy_target
 from tests.fixtures.comfyui_desktop import FIXTURE_NAMES, get_json_for, load
+from tests.packs.test_vibecomfy_local import (
+    loopback_observation_server, record_real_connections, refusing_loopback_endpoint,
+    set_loopback_environment_proxy,
+)
 
 
 def _unexpected_request(*args, **kwargs):
@@ -586,17 +592,18 @@ def test_shape_check_never_queries_folders_of_non_comfy(payload):
 
 
 def test_default_probe_uses_loopback_and_one_second_timeout(monkeypatch):
-    from astrid.packs.vibecomfy import local
+    from astrid.core.generation.backends.comfy_target import ComfyTargetClient
 
     calls = []
 
-    def get_json(url, timeout):
+    def get_json(client, path, *, timeout):
+        url = client.http_origin + path
         calls.append((url, timeout))
         if url.endswith("/system_stats"):
             return {"system": {"comfyui_version": "0.8.0"}, "devices": []}
         return {"custom_nodes": ["/data/custom_nodes"]}
 
-    monkeypatch.setattr(local, "_get_json", get_json)
+    monkeypatch.setattr(ComfyTargetClient, "request_json", get_json)
     assert desktop.probe_ports([8000, 8188]) == {
         port: {"kind": "comfyui", "version": "0.8.0", "base_dir": "/data"}
         for port in (8000, 8188)
@@ -606,3 +613,244 @@ def test_default_probe_uses_loopback_and_one_second_timeout(monkeypatch):
         for port in (8000, 8188)
         for path in ("/system_stats", "/internal/folder_paths")
     ]
+
+
+# R1.2: run the real classifier with only the HTTP observation seam replaced.
+INCONCLUSIVE_PROBE_CASES = ("timeout", "wrapped_timeout", "chained_timeout", "unknown", "wrapped_unknown")
+
+
+def inconclusive_probe_error(case):
+    if case == "timeout":
+        return TimeoutError("private timeout detail")
+    if case == "wrapped_timeout":
+        return URLError(TimeoutError("private timeout detail"))
+    if case == "chained_timeout":
+        exc = RuntimeError("private wrapper detail")
+        exc.__cause__ = TimeoutError("private timeout detail")
+        return exc
+    if case == "unknown":
+        return OSError("private transport detail")
+    if case == "wrapped_unknown":
+        return URLError(OSError("private transport detail"))
+    raise AssertionError(case)
+
+
+@pytest.mark.parametrize("case", INCONCLUSIVE_PROBE_CASES)
+@pytest.mark.parametrize("port", [8000, 8188])
+def test_inconclusive_probe_is_not_closed_even_on_alternate_port(case, port):
+    fixture = load("closed")
+    underlying = get_json_for(fixture)
+
+    def get_json(candidate, path):
+        assert path == "/system_stats"
+        if candidate == port:
+            raise inconclusive_probe_error(case)
+        return underlying(candidate, path)
+
+    responders = desktop.probe_ports([8000, 8188], get_json=get_json)
+    assert responders[port]["kind"] == "inconclusive"
+    assert responders[8188 if port == 8000 else 8000]["kind"] == "none"
+    result = _observe(fixture, get_json=get_json)
+    assert result["state"] == "ambiguous"
+    assert result["endpoint"] == "http://127.0.0.1:8000"
+    assert result["files"] == {"executable": True, "data_dir": True}
+    assert result["responder"] == {
+        "kind": "inconclusive", "port": port, "base_dir": None, "matches_install": None,
+    }
+    assert desktop.select_candidate([result], []) == {
+        "outcome": "none", "choices": [], "not_running": [result],
+    }
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_only_positive_refusal_keeps_closed(wrapped):
+    def get_json(port, path):
+        assert path == "/system_stats"
+        refused = ConnectionRefusedError("refused")
+        raise URLError(refused) if wrapped else refused
+
+    result = _observe(load("closed"), get_json=get_json)
+    assert result["state"] == "closed"
+    assert result["responder"] == {
+        "kind": "none", "port": None, "base_dir": None, "matches_install": None,
+    }
+
+
+@pytest.mark.parametrize("case", ["timeout", "unknown"])
+def test_alternate_comfy_without_identity_after_transport_failure_is_inconclusive(case):
+    fixture = load("running")
+    fixture["responders"]["8188"] = fixture["responders"].pop("8000")
+    underlying = get_json_for(fixture)
+
+    def get_json(port, path):
+        if port == 8188 and path == "/internal/folder_paths":
+            raise inconclusive_probe_error(case)
+        return underlying(port, path)
+
+    result = _observe(fixture, get_json=get_json)
+    assert result["state"] == "ambiguous"
+    assert result["responder"]["kind"] == "inconclusive"
+    assert result["responder"]["port"] == 8188
+    assert result["responder"]["matches_install"] is None
+
+
+def test_inconclusive_recorded_port_does_not_hide_verified_changed_port():
+    fixture = load("running")
+    fixture["responders"]["8188"] = fixture["responders"].pop("8000")
+    underlying = get_json_for(fixture)
+
+    def get_json(port, path):
+        if port == 8000:
+            raise TimeoutError("timeout")
+        return underlying(port, path)
+
+    result = _observe(fixture, get_json=get_json)
+    assert result["state"] == "running"
+    assert result["endpoint"] == "http://127.0.0.1:8188"
+    assert result["responder"]["matches_install"] is True
+
+
+@pytest.mark.parametrize("case,expected_kind", [("denied", "denied"), ("wrong_responder", "other")])
+def test_recorded_port_positive_denial_or_wrong_responder_survives_other_timeout(case, expected_kind):
+    fixture = load("running" if case == "denied" else case)
+    underlying = get_json_for(fixture, denied_ports=(8000,) if case == "denied" else ())
+
+    def get_json(port, path):
+        if port == 8188:
+            raise TimeoutError("timeout")
+        return underlying(port, path)
+
+    result = _observe(fixture, get_json=get_json)
+    assert result["state"] == case
+    assert result["responder"]["kind"] == expected_kind
+    assert result["responder"]["port"] == 8000
+
+
+def _classify_observation_port(port, responders):
+    registration = {**load("closed")["registration"], "server_port": port, "data_dir": "/original"}
+    return desktop.classify(registration, files={"executable": True, "data_dir": True},
+                            responders=responders)
+
+
+def _desktop_http_payload(path):
+    if path.endswith("/system_stats"):
+        return {"system": {"comfyui_version": "0.8.0"}, "devices": []}
+    return {"custom_nodes": ["/original/custom_nodes"]}
+
+
+@pytest.mark.parametrize("destination", ["refusing", "responding"])
+@pytest.mark.parametrize("path", ["/system_stats", "/internal/folder_paths"])
+def test_desktop_redirect_cannot_prove_original_absence_or_identity(destination, path, monkeypatch):
+    with ExitStack() as stack:
+        target = stack.enter_context(refusing_loopback_endpoint() if destination == "refusing"
+                                     else loopback_observation_server(payload=_desktop_http_payload))
+        source = stack.enter_context(loopback_observation_server(
+            payload=_desktop_http_payload, redirect_to=target.url, redirect_path=path,
+        ))
+        connections = record_real_connections(monkeypatch)
+        responders = desktop.probe_ports([source.port])
+        result = _classify_observation_port(source.port, responders)
+        assert result["state"] == ("wrong_responder" if path == "/system_stats" else "ambiguous")
+        assert result["responder"]["matches_install"] is None
+        assert responders[source.port]["base_dir"] is None
+        expected_paths = ["/system_stats"] + ([path] if path != "/system_stats" else [])
+        assert source.requests == expected_paths
+        assert target.requests == []
+        assert connections == [("127.0.0.1", source.port)] * len(expected_paths)
+
+
+def test_desktop_direct_refusal_still_proves_closed_without_environment_proxy(monkeypatch):
+    with refusing_loopback_endpoint() as original, loopback_observation_server(
+        payload=_desktop_http_payload,
+    ) as proxy:
+        set_loopback_environment_proxy(monkeypatch, proxy.url)
+        connections = record_real_connections(monkeypatch)
+        responders = desktop.probe_ports([original.port])
+        assert responders == {original.port: {"kind": "none", "base_dir": None, "version": None}}
+        result = _classify_observation_port(original.port, responders)
+        assert result["state"] == "closed"
+        assert result["responder"]["matches_install"] is None
+        assert proxy.requests == []
+        assert connections == [("127.0.0.1", original.port)]
+
+
+def test_desktop_direct_identity_still_uses_its_own_folders():
+    with loopback_observation_server(payload=_desktop_http_payload) as source:
+        responders = desktop.probe_ports([source.port])
+        result = _classify_observation_port(source.port, responders)
+        assert result["state"] == "running"
+        assert result["responder"]["matches_install"] is True
+        assert result["responder"]["base_dir"] == "/original"
+        assert source.requests == ["/system_stats", "/internal/folder_paths"]
+
+
+@pytest.mark.parametrize("error,expected", [
+    (ConnectionRefusedError("refused"), "none"),
+    (URLError(ConnectionRefusedError("refused")), "none"),
+    (TimeoutError("timeout"), "inconclusive"),
+    (URLError(TimeoutError("timeout")), "inconclusive"),
+    (OSError("unknown transport"), "inconclusive"),
+    (URLError(OSError("unknown transport")), "inconclusive"),
+    (PermissionError("denied"), "denied"),
+    (URLError(PermissionError("denied")), "denied"),
+    (HTTPError("http://127.0.0.1:8000/system_stats", 403, "Forbidden", {}, None), "other"),
+])
+def test_desktop_real_client_preserves_wrapped_transport_classification(error, expected, monkeypatch):
+    requests = []
+
+    def fail(request, *, timeout):
+        requests.append((request.full_url, timeout))
+        raise error
+
+    monkeypatch.setattr(comfy_target, "open_comfy_http", fail)
+    responders = desktop.probe_ports([8000])
+    assert responders[8000] == {"kind": expected, "base_dir": None, "version": None}
+    assert requests == [("http://127.0.0.1:8000/system_stats", 1.0)]
+
+
+@pytest.mark.parametrize("link", ["__cause__", "__context__"])
+@pytest.mark.parametrize("error,expected", [
+    (ConnectionRefusedError("refused"), "none"),
+    (TimeoutError("timeout"), "inconclusive"),
+    (OSError("unknown transport"), "inconclusive"),
+    (RuntimeError("unknown observation"), "inconclusive"),
+    (PermissionError("denied"), "denied"),
+])
+def test_desktop_chained_value_error_preserves_observation(link, error, expected):
+    wrapped = ValueError("observation wrapper")
+    setattr(wrapped, link, error)
+
+    def fail(port, path):
+        raise wrapped
+
+    assert desktop.probe_ports([8000], get_json=fail)[8000]["kind"] == expected
+
+
+def test_desktop_timeout_takes_precedence_over_refusal_in_wrapper():
+    wrapped = URLError(ConnectionRefusedError("refused"))
+    wrapped.__cause__ = TimeoutError("timeout")
+
+    def fail(port, path):
+        raise wrapped
+
+    assert desktop.probe_ports([8000], get_json=fail)[8000]["kind"] == "inconclusive"
+
+
+@pytest.mark.parametrize("error,kind", [(PermissionError("denied"), "denied"),
+                                       (TimeoutError("timeout"), "comfyui"),
+                                       (OSError("unknown"), "comfyui")])
+def test_desktop_real_client_keeps_missing_folder_identity_and_denial(error, kind, monkeypatch):
+    original = comfy_target.open_comfy_http
+    with loopback_observation_server(payload=_desktop_http_payload) as source:
+        def open_http(request, *, timeout):
+            if request.full_url.endswith("/internal/folder_paths"):
+                raise URLError(error)
+            return original(request, timeout=timeout)
+
+        monkeypatch.setattr(comfy_target, "open_comfy_http", open_http)
+        responders = desktop.probe_ports([source.port])
+        assert responders[source.port]["kind"] == kind
+        assert responders[source.port]["base_dir"] is None
+        result = _classify_observation_port(source.port, responders)
+        assert result["state"] == ("denied" if kind == "denied" else "ambiguous")
+        assert result["responder"]["matches_install"] is None

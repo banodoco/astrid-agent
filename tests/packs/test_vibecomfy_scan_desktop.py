@@ -177,6 +177,8 @@ def test_permission_failure_is_not_suppressed_by_scan(tmp_path, monkeypatch):
         raise URLError(PermissionError("access denied"))
 
     monkeypatch.setattr(local, "_get_json", get_json)
+    monkeypatch.setattr(desktop, "_default_get_json",
+                        lambda port, path: get_json(f"http://127.0.0.1:{port}{path}", timeout=1.0))
     result = local.scan([8000])
     assert result["servers"] == []
     assert len(result["errors"]) == 1
@@ -201,6 +203,8 @@ def test_healthy_server_without_folder_evidence_is_ambiguous(tmp_path, monkeypat
         pytest.fail(f"unexpected request: {url}")
 
     monkeypatch.setattr(local, "_get_json", get_json)
+    monkeypatch.setattr(desktop, "_default_get_json",
+                        lambda port, path: get_json(f"http://127.0.0.1:{port}{path}", timeout=1.0))
     result = local.scan([8000])
     assert result["errors"] == []
     assert len(result["servers"]) == 1

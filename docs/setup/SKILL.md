@@ -162,20 +162,76 @@ with `--doctor`, as in step 2.
 "${XDG_DATA_HOME:-$HOME/.local/share}/astrid/run-astrid" generate scan --json
 ```
 
-`defaults` lists each slot with `ready` and `reason`. `targets` shows where
-generation would run. The scan lists running ComfyUI servers and their saved
-workflows, newest first. If their ComfyUI is not running, ask the user to start it.
+`defaults` lists each slot with `ready` and `reason`. The scan lists running
+ComfyUI servers and their saved workflows, newest first; it is evidence, not a
+separate placement decision.
 
-**Use it.** If a ComfyUI is running, ask: "Use the ComfyUI at this address to
-generate?" On that yes, save the connection with the command below. Saving it
-creates no project; the first generation creates one if there is none. Undo it
-with `settings unset placement`.
+**Read the target.** Use `generate targets` as the decision about the selected
+endpoint. Read `status`, `ladder.through`, `ladder.stopped_at`, the stopped rung's
+`reason` and `message`, and the single `next_action`. With `through=compatible`,
+`ready` means the endpoint prefix passed; compute, workflow and delivery are not
+yet checked. A bound running Desktop has no next action; report its summary and
+keep that endpoint. When a checked existing endpoint is ready, take `URL` from
+that response's `target.endpoint`. Carry this exact URL through model planning,
+model downloads and the first image. In particular, after manual open or a
+choice, use the ready recheck's endpoint, not the earlier discovery result,
+settings or an automatic placement.
+
+If blocked, report the stopped message and follow only the emitted action. For
+`who=person`, say its `step`, wait for the person, then use `then_argv` if present.
+For `choices`, show their labels and endpoints and ask which to use; check only
+the chosen endpoint. For `who=agent`, use the emitted `argv` through the installed
+launcher, replacing only the leading `astrid` token. If access was denied, retry
+through the normal permission request; if that is denied, report the access
+block. Do not change permission defaults.
+
+**No target in Release 16 (Linux/CPU).** Only when `ladder.stopped_at` is
+`installed`, its reason is `no_install_found`, and `next_action.who=person`,
+report the emitted step: Managed ComfyUI install is not available in Release 16.
+First ask whether the person knows an existing ComfyUI address; if so, check
+it explicitly as below before suggesting an install. Otherwise, tell the person
+to manually install and start their own ComfyUI, in CPU mode on Linux without
+a GPU. The person does this, not the agent. The separate-copy `alternative`
+has `available=false`; do not run an installer or preview, fetch an install
+script, or promise disk, time or cost.
+Wait until the person has started ComfyUI, then run the emitted read-only
+`then_argv` (`generate targets --placement auto`) through the launcher. If the
+person supplies a URL not found by discovery, check it explicitly instead:
+
+```sh
+"${XDG_DATA_HOME:-$HOME/.local/share}/astrid/run-astrid" generate targets --placement URL
+```
+
+Follow the recheck's single action; do not proceed to generation until it is
+ready. Attachment still needs its own consent as described below. A compute
+check (`computes`) is for a selected environment, never an install signal. A failed or unchecked
+compute rung is not permission to install another environment or bypass a
+model-download refusal.
+
+For a closed Desktop, the person opens it and you recheck its same address. For
+stale registration, ask the person to reinstall without deleting their existing
+files. An `alternative` with `available=false` is not executable; a separate copy
+is optional and needs its own fresh consent once available. Do not infer absence
+from timeout or incomplete discovery. Never launch, restart, patch, or update
+their Desktop or Pinokio yourself.
+
+**Use it.** If the emitted action has `requires_consent=attach_existing`, ask:
+"Use the ComfyUI at this address to generate?" On that yes, save the connection
+with the exact emitted command (the form below is an example, not an additional
+step). On no, do not change placement or automatically offer another route.
+Stop this route on refusal. An explicit URL recheck with no attach action is
+transient: do not save it. A yes to the first image is not consent to save
+placement; any persistent placement change needs its own fresh consent.
+Saving creates no project; the first generation creates one if there is none.
+Undo on request with `settings unset placement`.
 
 ```sh
 "${XDG_DATA_HOME:-$HOME/.local/share}/astrid/run-astrid" generate settings set placement http://127.0.0.1:PORT
 ```
 
-**First image.** Find the entry for slot `image.t2i` in the `defaults` output.
+**First image.** For a ready existing endpoint, use the checked `URL` throughout
+this step, even when no attach action was emitted. Find the entry for slot
+`image.t2i` in the `defaults` output.
 If its models are missing from their ComfyUI, show the download plan. The plan
 writes nothing. It lists the files, their sizes, the folder and the total:
 
@@ -190,14 +246,16 @@ This is the only write setup makes to their ComfyUI:
 "${XDG_DATA_HOME:-$HOME/.local/share}/astrid/run-astrid" generate fetch-models ENTRY t2i --comfy-url URL --apply PLAN_SHA256
 ```
 
-Then ask for a yes to the first image, and run it:
+Then ask for a yes to the first image at that exact checked URL, and run it.
+Use `--placement URL` as a per-image request, not a settings change:
 
 ```sh
-"${XDG_DATA_HOME:-$HOME/.local/share}/astrid/run-astrid" generate image --entry ENTRY --inputs-json /absolute/path/inputs.json --json
+"${XDG_DATA_HOME:-$HOME/.local/share}/astrid/run-astrid" generate image --entry ENTRY --inputs-json /absolute/path/inputs.json --placement URL --json
 ```
 
 If they say no to the downloads, use one of their saved workflows instead
-(fetched read-only; its saved seed is kept), as in the generation skill's
+(fetched read-only; its saved seed is kept), keeping the same `--placement URL`
+for the first image, as in the generation skill's
 [Set up my generation](https://github.com/banodoco/astrid-agent/blob/main/astrid/packs/generation/docs/SKILL.md#set-up-my-generation).
 
 A finished generation's JSON result has an `open_url`. Give that link once,
@@ -210,10 +268,14 @@ install. Setup never installs nodes.
 [Set up my generation](https://github.com/banodoco/astrid-agent/blob/main/astrid/packs/generation/docs/SKILL.md#set-up-my-generation)
 step.
 
-**No local GPU or ComfyUI?** Follow the generation skill's
-[Placement](https://github.com/banodoco/astrid-agent/blob/main/astrid/packs/generation/docs/SKILL.md#placement): Astrid's managed engine, or a RunPod GPU
-through the [RunPod machine skill](https://github.com/banodoco/astrid-agent/blob/main/astrid/packs/runpod/docs/SKILL.md#runpod-generation-machines).
-On Windows the managed engine is not available yet; use your own running ComfyUI or RunPod.
+**No local GPU or ComfyUI?** Keep a ready existing CPU endpoint. Lack of a GPU
+alone is not absence. In Release 16, for confirmed absence use the manual
+Linux/CPU route above, not the managed engine instructions in the generation skill's
+[Placement](https://github.com/banodoco/astrid-agent/blob/main/astrid/packs/generation/docs/SKILL.md#placement).
+The [RunPod machine skill](https://github.com/banodoco/astrid-agent/blob/main/astrid/packs/runpod/docs/SKILL.md#runpod-generation-machines)
+describes a separate paid route, not a Release 16 setup fallback. Never rent a
+RunPod GPU automatically. Managed ComfyUI installation is unavailable in this
+release; Desktop, Windows and paid-route qualification are Release 17 work.
 
 ## Run everything on this computer
 

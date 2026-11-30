@@ -237,28 +237,28 @@ LADDER_REASONS = {
 
 LADDER_TEXT = {
     "files_missing": {
-        "message": "The folder recorded for this ComfyUI no longer exists.",
-        "step": "Tell me the address of a ComfyUI that is running, or reinstall it, then ask me to check again.",
+        "message": "The recorded ComfyUI folder is missing.",
+        "step": "Tell me the address of the ComfyUI you want to use.",
         "who": "person",
     },
     "not_answering": {
-        "message": "Nothing is answering at {url}.",
-        "step": "Start your ComfyUI so it answers at {url}, then ask me to check again.",
+        "message": "ComfyUI is not answering at {url}.",
+        "step": "Start your ComfyUI at {url}, then I will check again.",
         "who": "person",
     },
     "access_denied": {
         "message": "Access to {url} was denied.",
-        "step": "Retry the same check through the normal permission request.",
+        "step": "I'll retry the same check through the normal permission request.",
         "who": "agent",
     },
     "installation_access_denied": {
-        "message": "Access to ComfyUI Desktop registration or files was denied; its installation could not be verified.",
-        "step": "Retry the installation check through the normal permission request.",
+        "message": "Access to ComfyUI Desktop's registration or files was denied. I could not verify the installation.",
+        "step": "I'll retry the installation check through the normal permission request.",
         "who": "agent",
     },
     "not_comfyui": {
         "message": "Something that is not ComfyUI answers at {url}.",
-        "step": "Close it, or tell me the address of your ComfyUI.",
+        "step": "Tell me the address of the ComfyUI you want to use.",
         "who": "person",
     },
     "api_unsupported": {
@@ -267,52 +267,52 @@ LADDER_TEXT = {
         "who": "person",
     },
     "stale_registration": {
-        "message": "Your ComfyUI Desktop registration points at files that no longer exist.",
-        "step": "Reinstall ComfyUI Desktop without deleting your existing files, then ask me to check again.",
+        "message": "Your ComfyUI Desktop registration points to missing files.",
+        "step": "Reinstall ComfyUI Desktop without deleting your existing files, then I will check again.",
         "who": "person",
     },
     "closed": {
-        "message": "Found your registered ComfyUI Desktop, but it is not answering at {url}.",
-        "step": "Open ComfyUI Desktop yourself, then I will recheck its endpoint.",
+        "message": "I found your ComfyUI Desktop. It is closed at {url}.",
+        "step": "Open ComfyUI Desktop yourself, then I will check the same address again.",
         "who": "person",
     },
     "not_this_install": {
-        "message": "The responder at {url} does not match the registered ComfyUI Desktop.",
+        "message": "The service answering at {url} does not match your registered ComfyUI Desktop.",
         "step": "Tell me the address of the ComfyUI you want to use.",
         "who": "person",
     },
     "cannot_tell_which_install": {
-        "message": "I cannot establish which ComfyUI installation answers at {url}.",
-        "step": "Tell me which ComfyUI to use, or check its installation details.",
+        "message": "I cannot tell which ComfyUI installation is answering at {url}.",
+        "step": "Tell me which ComfyUI you want to use.",
         "who": "person",
     },
     "several_installs": {
-        "message": "More than one ComfyUI candidate was found.",
-        "step": "Choose the ComfyUI you want to use.",
+        "message": "I found more than one ComfyUI.",
+        "step": "Which one should I use?",
         "who": "person",
     },
     "not_supported_here": {
-        "message": "ComfyUI Desktop discovery is only supported on Windows here.",
-        "step": "Choose a running ComfyUI Portable, Git or Pinokio endpoint.",
+        "message": "Astrid can only discover ComfyUI Desktop installations on Windows.",
+        "step": "Choose the address of a running ComfyUI Portable, Git or Pinokio copy.",
         "who": "person",
     },
     "no_install_found": {
-        "message": "Completed local discovery found no registered Desktop or answering ComfyUI candidate.",
+        "message": "The completed local check found no registered Desktop or answering ComfyUI.",
         "step": "Tell me an existing ComfyUI address if you have one.",
         "who": "person",
     },
     "discovery_incomplete": {
-        "message": "Local discovery is incomplete; I cannot establish whether an installation exists.",
-        "step": "Retry discovery or tell me the exact ComfyUI address.",
+        "message": "The local check is incomplete. I cannot tell whether ComfyUI is installed.",
+        "step": "Tell me the exact ComfyUI address if you know it, then I will check again.",
         "who": "person",
     },
     "timeout": {
-        "message": "The observation at {url} timed out; this does not establish absence.",
+        "message": "The check at {url} timed out. That does not mean ComfyUI is missing.",
         "step": "Check that the endpoint is responding, then ask me to retry.",
         "who": "person",
     },
     "running_desktop": {
-        "message": "Your ComfyUI Desktop endpoint is identified and API-compatible. Compute, workflow and delivery have not been checked.",
+        "message": "I found your running ComfyUI Desktop and its API is compatible. Compute, workflow and delivery have not been checked.",
     },
 }
 
@@ -378,9 +378,9 @@ def _platform():
     return sys.platform
 
 
-def _stop_existing(ladder, rung, reason, url, *, state="failed"):
+def _stop_existing(ladder, rung, reason, url, *, state="failed", message=None):
     result = with_rung(ladder, rung, state, reason=reason,
-                       message=LADDER_TEXT[reason]["message"].format(url=url))
+                       message=message if message is not None else LADDER_TEXT[reason]["message"].format(url=url))
     for later in LADDER_RUNGS[LADDER_RUNGS.index(rung) + 1:]:
         result = with_rung(result, later, "unchecked", reason="not_reached")
     return result
@@ -427,6 +427,14 @@ def _observe_desktop_rungs(installation, url, probe):
         return _stop_existing(ladder, "reachable", "closed", url)
     if state == "denied":
         return _stop_existing(ladder, "reachable", "access_denied", url)
+    if state == "ambiguous" and responder["kind"] == "inconclusive":
+        # The registered files were verified; only the responder check is
+        # incomplete. Keep the existing unidentified-target save guard.
+        return _stop_existing(
+            ladder, "reachable", "discovery_incomplete", url, state="unchecked",
+            message="I found your ComfyUI Desktop files, but the responder check was inconclusive. "
+                    "I cannot tell whether Desktop is running.",
+        )
     if state == "ambiguous" and responder["kind"] not in ("comfyui", "other"):
         # Incomplete registry/config with no responder is not reachable.
         return _stop_existing(new_ladder("compatible"), "installed",
@@ -514,15 +522,16 @@ def _empty_discovery(scan):
     Its optional Pinokio phase can also run out of budget. Recheck those
     boundaries without changing its public servers/errors/Pinokio semantics.
     """
-    from .desktop_install import DESKTOP_CANDIDATE_PORTS
     from astrid.packs.vibecomfy import local
+
+    from .desktop_install import DESKTOP_CANDIDATE_PORTS
 
     default = "http://127.0.0.1:8188"
     for port in DESKTOP_CANDIDATE_PORTS:
         url = f"http://127.0.0.1:{port}"
         try:
             stats = _comfy_get_json(url, "/system_stats")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - only positive refusal permits absence
             if _connection_refused(exc):
                 continue
             reason = _failure_kind(exc)
@@ -540,17 +549,14 @@ def _empty_discovery(scan):
             or scan["pinokio"].get("available") is not False):
         return default, "discovery_incomplete"
     # Pinokio being unavailable is not itself evidence of a refused connection.
-    try:
-        local._get_json(local._PINOKIO_INFO_URL, timeout=local._PINOKIO_REQUEST_TIMEOUT_SECONDS)
-    except Exception as exc:
-        if _connection_refused(exc):
-            # On Windows an absent APPDATA prevents a complete config read.
-            import os
-            if _platform() == "win32" and not os.environ.get("APPDATA"):
-                return default, "discovery_incomplete"
-            return default, "no_install_found"
-        # This was the optional Pinokio API, not the selected Comfy endpoint.
-        # Do not attribute its timeout or denial to the default Comfy address.
+    if local._bounded_pinokio_refusal():
+        # On Windows an absent APPDATA prevents a complete config read.
+        import os
+        if _platform() == "win32" and not os.environ.get("APPDATA"):
+            return default, "discovery_incomplete"
+        return default, "no_install_found"
+    # A busy/unfinished worker or any response cannot prove original-endpoint
+    # refusal. Do not attribute the optional API's failure to the Comfy address.
     return default, "discovery_incomplete"
 
 
@@ -560,9 +566,10 @@ def inspect_existing_selection(selection):
     A discovered record is still unbound; only an explicit later placement
     command can change the user's selected job identity. No writer is called.
     """
+    from astrid.packs.vibecomfy import local
+
     from . import desktop_install
     from .targets import TargetRecord, TargetSelection
-    from astrid.packs.vibecomfy import local
 
     record = selection.record
     url = record.endpoint
@@ -649,6 +656,10 @@ def ladder_summary(ladder, *, url=None, installation=None):
     stop = ladder_stop(ladder)
     if stop is not None:
         return stop["message"] or f"{stop['rung']} was not observed."
+    if ladder["through"] == "computes":
+        evidence = ladder["rungs"][LADDER_RUNGS.index("computes")]["observation"]
+        return (f"The selected ComfyUI at {url} is API-compatible. {evidence['message']} "
+                "Workflow readiness and delivery have not been checked.")
     if installation is not None and installation["state"] == "running":
         return LADDER_TEXT["running_desktop"]["message"]
     return (f"The ComfyUI endpoint at {url} is API-compatible. "
@@ -656,8 +667,11 @@ def ladder_summary(ladder, *, url=None, installation=None):
 
 
 def _separate_copy():
+    # Release 16 has no qualified managed installer. A selected compute
+    # witness is not installer availability; never construct install argv.
     return {"kind": "separate_copy", "owner": "plan-94", "available": False,
-            "step": "Set up a separate copy of ComfyUI, with your consent."}
+            "step": "Managed ComfyUI install is not available in Release 16. "
+                    "For a separate copy, manually install and start your own ComfyUI."}
 
 
 def ladder_next_action(ladder, *, url=None, installation=None, choices=None, bound=True):
@@ -672,6 +686,8 @@ def ladder_next_action(ladder, *, url=None, installation=None, choices=None, bou
             requires_consent="attach_existing",
         )
     command = ["astrid", "generate", "targets", "--placement", url or "auto"]
+    if stop["reason"] == "discovery_incomplete" and stop["rung"] == "reachable":
+        return make_next_action("person", "Ask me to retry the Desktop check.", then_argv=command)
     if stop["reason"] == "closed" and installation is not None:
         command[-1] = installation["endpoint"]
     if stop["reason"] in ("stale_registration", "no_install_found", "discovery_incomplete",
@@ -685,9 +701,242 @@ def ladder_next_action(ladder, *, url=None, installation=None, choices=None, bou
         step = f"Check the {stop['rung']} step ({stop['reason'] or 'not checked'}), then ask me to check again."
         return make_next_action("person", step, then_argv=command)
     step = wording["step"].format(url=url or "auto")
+    if stop["reason"] == "no_install_found":
+        # The person can still name an existing endpoint. If there is none,
+        # manual setup is the route, not an executable managed-install offer.
+        step += " " + alternative["step"]
+        if _platform() == "linux":
+            step += " On Linux without a GPU, use ComfyUI's CPU mode."
+        step += " Once it is running, ask me to recheck its local address."
     if wording["who"] == "agent":
         return make_next_action("agent", step, argv=command)
     return make_next_action("person", step, then_argv=command, alternative=alternative)
+
+
+def compute_selection(selection):
+    """Read launch facts only for the exact Runtime-selected attached endpoint.
+
+    Explicit URL/env overrides still have unknown origin. Runtime placement
+    names an endpoint, while the existing target record may supply its native
+    launch facts (also the landed transfer gate's selection contract). The
+    observer must still prove these facts against the live listener. Do not
+    change the public selection, save it, or search for another endpoint.
+    """
+    from .targets import TargetSelection, read_target
+
+    if not selection.bound or selection.source != "settings" or selection.record is None:
+        return selection
+    try:
+        saved = read_target()
+    except (OSError, ValueError, RuntimeError):
+        return selection
+    if (saved is not None and saved.owner == "human" and saved.location == "local"
+            and saved.endpoint == selection.record.endpoint):
+        return TargetSelection(saved, selection.source, True)
+    return selection
+
+
+def _compute_binding(plan, observer, device):
+    """Reuse the existing read-only listener owner; never launch or adopt it."""
+    import os
+    import sys
+    import time
+    from pathlib import Path
+    from types import ModuleType
+
+    from .target_launch import LaunchVerificationError, _match_process
+
+    deadline = time.monotonic() + 5.0
+    listeners = observer.listeners(plan.endpoint, deadline=deadline)
+    if len(listeners) != 1:
+        raise LaunchVerificationError("the selected port has no unique native listener")
+    process = _match_process(plan, listeners[0])
+    if plan.previous_process and plan.previous_process != (process.pid, process.birth_id):
+        raise LaunchVerificationError("the selected process birth changed")
+    # The numerical child uses -I: neither user site-packages nor the script
+    # directory participates in its imports. Matching an ordinary executable
+    # and environment is not import equivalence, even with no PYTHON* overrides.
+    # Only an actual Python option, before main.py, establishes this mode.
+    python_options = []
+    for arg in process.argv[1:]:
+        if arg not in {"-s", "-E", "-I", "-u", "-B"}:
+            break
+        python_options.append(arg)
+    if "-I" not in python_options:
+        raise LaunchVerificationError(
+            "the selected ComfyUI does not use Python's isolated (-I) import mode; "
+            "its Torch may differ from the isolated compute probe")
+    # The existing observer is Linux-only. Read the exact child's bounded
+    # exec environment, not Agent Python's CUDA visibility/library settings.
+    raw = observer._read(Path("/proc") / str(process.pid) / "environ", 1024 * 1024)
+    environment = {}
+    for item in raw.split(bytes((0,))):
+        if not item:
+            continue
+        key, separator, value = item.partition(b"=")
+        key = os.fsdecode(key)
+        if not separator or not key or key in environment:
+            raise LaunchVerificationError("the selected process environment is ambiguous")
+        environment[key] = os.fsdecode(value)
+    # E uses isolated Python (-I). Do not attest an environment whose
+    # Python import overrides could select a different torch installation.
+    if any(environment.get(name) for name in ("PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE")):
+        raise LaunchVerificationError("the selected process has Python import overrides")
+    # An exec-time environment cannot establish in-process device remapping.
+    if any(arg.split("=", 1)[0] in {"--cuda-device", "--default-device", "--cpu", "--directml",
+                                     "--oneapi-device-selector"} for arg in plan.argv):
+        raise LaunchVerificationError("the selected process changes its compute device")
+    stats = _comfy_get_json(plan.endpoint, "/system_stats")
+    devices = stats.get("devices") if isinstance(stats, dict) else None
+    if (not isinstance(devices, list) or len(devices) != 1
+            or not isinstance(devices[0], dict)
+            or devices[0].get("type") != "cuda"
+            or type(devices[0].get("index")) is not int
+            or device != f"cuda:{devices[0]['index']}"):
+        raise LaunchVerificationError("the responder has not established the selected CUDA device")
+    if (observer.process(process.pid, deadline=deadline) != process
+            or observer.listeners(plan.endpoint, deadline=deadline) != (process,)):
+        raise LaunchVerificationError("listener identity changed during compute selection")
+    # -I, cwd and exec-time environment cannot describe imports performed by
+    # ComfyUI or its prestartup scripts. There is no live-module observation
+    # transport for another process. Never substitute a fresh child's Torch.
+    if process.pid != os.getpid():
+        raise LaunchVerificationError(
+            "the selected listener is another process and its application/prestartup "
+            "Torch imports cannot be verified by a separate interpreter")
+    torch = sys.modules.get("torch")
+    engine_modules = tuple(sys.modules.get(name) for name in (
+        "comfy.model_management", "comfy.utils"))
+    if (not isinstance(torch, ModuleType)
+            or any(not isinstance(module, ModuleType) or vars(module).get("torch") is not torch
+                   for module in engine_modules)):
+        raise LaunchVerificationError(
+            "the selected process's already-loaded ComfyUI Torch references are not established")
+    return process, environment, torch, engine_modules
+
+
+def observe_compute_rung(ladder, selection, *, device, backend, required_operations):
+    """Extend the observed prefix only for the selected local environment.
+
+    A configured interpreter is not inferred from an answering URL or from
+    the Agent's Python. This opt-in probe is distinct from endpoint readiness;
+    workflow and editor delivery remain the owners of their later rungs.
+    """
+    from copy import deepcopy
+    from pathlib import Path
+
+    if ladder["through"] != "compatible":
+        raise ValueError("compute requires a fresh compatible-prefix observation")
+    result = deepcopy(ladder)
+    result["through"] = "computes"
+    for later in ("computes", "workflow_ready", "delivered"):
+        result = with_rung(result, later, "unchecked", reason=(
+            "not_reached" if ladder_stop(ladder) is not None else None))
+    if ladder_stop(ladder) is not None:
+        return result
+
+    def unknown(reason, message):
+        return with_rung(result, "computes", "unchecked", reason=reason, message=message)
+
+    if not selection.bound:
+        return unknown("selection_required", "Choose and consent to the existing endpoint before checking its environment.")
+    if backend == "mps" or _platform() == "darwin":
+        return unknown("backend_owned_elsewhere", "Use the existing Apple Silicon MPS readiness path; CUDA has not been checked.")
+    record = selection.record
+    if (record is None or record.location != "local" or record.owner != "human"
+            or record.layout == "unknown" or not record.root or not record.python):
+        return unknown("interpreter_required", "The selected ComfyUI interpreter is not known; do not probe the Agent Python or guess from its endpoint.")
+    if ladder["rungs"][1]["observation"].get("endpoint") != record.endpoint:
+        return unknown("interpreter_binding_unverified", "The existing readiness observation does not match the selected endpoint.")
+    try:
+        if not Path(record.root).is_dir() or not Path(record.python).is_file():
+            return unknown("interpreter_required", "The selected ComfyUI interpreter or root could not be verified.")
+    except OSError:
+        return unknown("interpreter_required", "Access to the selected ComfyUI environment could not be verified.")
+
+    from . import gpu_environment
+    from .target_launch import (
+        LaunchVerificationError,
+        ProcLaunchObserver,
+        _revalidate,
+        prepare_target_launch,
+    )
+
+    # E validates the actual operator/dtype request before any process runs.
+    request, reason, message = gpu_environment._compute_request(
+        record.python, device, backend, required_operations,
+    )
+    if request is None:
+        return unknown(reason, message)
+    if _platform() != "linux":
+        return unknown("interpreter_binding_unverified",
+                       "Native listener-to-interpreter evidence is unavailable on this platform; compute has not been checked.")
+    try:
+        plan = prepare_target_launch(selection)
+        observer = ProcLaunchObserver()
+        before = _compute_binding(plan, observer, device)
+        _revalidate(plan, record)
+    except LaunchVerificationError as exc:
+        return unknown("interpreter_binding_unverified",
+                       f"Compute has not been checked: {exc}. Keep the endpoint and "
+                       "check this ComfyUI's Python import environment and device manually.")
+    except (OSError, ValueError, RuntimeError, IndexError):
+        return unknown("interpreter_binding_unverified",
+                       "The responder's exact Python and CUDA device could not be verified. Keep the endpoint; check its selected environment.")
+    # A live-process attestation uses the actual retained ComfyUI Torch object
+    # in that same native process. Standalone child probes remain diagnostics;
+    # neither their import mode nor their successful result grants this rung.
+    evidence = gpu_environment.probe_compute(
+        plan.python, device=device, backend=backend,
+        required_operations=request["required_operations"], environ=before[1],
+        cwd=plan.root, torch_module=before[2],
+    )
+    try:
+        _revalidate(plan, record)
+        after = _compute_binding(plan, observer, device)
+        if before != after:
+            raise LaunchVerificationError("the selected compute binding changed")
+    except (OSError, ValueError, RuntimeError, IndexError):
+        return unknown("compute_binding_changed",
+                       "The selected listener or environment changed during the compute check; recheck the same selection.")
+    if (evidence.get("execution_kind") != "selected_process"
+            or evidence.get("execution_pid") != before[0].pid):
+        return unknown("interpreter_binding_unverified",
+                       "The numerical result did not come from the selected running process. "
+                       "Keep the endpoint and check its ComfyUI environment manually.")
+    if evidence["ok"] is True:
+        return with_rung(result, "computes", "observed", observation=evidence)
+    reason = evidence["cause"] or "probe_failed"
+    state = ("unchecked" if reason in {"interpreter_required", "device_required",
+                                     "operations_required", "unsupported_backend"}
+             else "failed")
+    return with_rung(result, "computes", state, reason=reason,
+                     observation=evidence, message=evidence["message"])
+
+
+def compute_next_action(ladder, *, prior_action, placement, device, backend, required_operations):
+    """Retain the first existing-install stop/attach action; never install on compute failure."""
+    stop = ladder_stop(ladder)
+    if stop is None:
+        return None
+    if stop["rung"] != "computes" or prior_action is not None:
+        return prior_action
+    if stop["reason"] == "backend_owned_elsewhere":
+        return make_next_action("person", stop["message"])
+    if stop["reason"] in {"interpreter_required", "device_required", "operations_required",
+                          "unsupported_backend", "selection_required",
+                          "interpreter_binding_unverified", "compute_selection_changed"}:
+        return make_next_action("person", stop["message"])
+    argv = ["astrid", "generate", "targets", "--placement", placement,
+            "--through", "computes", "--compute-backend", backend]
+    if device is not None:
+        argv += ["--compute-device", device]
+    for operation in required_operations or ():
+        argv += ["--required-operation", operation]
+    argv += ["--json"]
+    evidence = stop["observation"] or {}
+    step = evidence.get("works") or stop["message"]
+    return make_next_action("person", step + " Keep the same selected target when rechecking.", then_argv=argv)
 
 
 def _mirror_next_action(action):

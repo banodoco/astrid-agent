@@ -119,7 +119,8 @@ def read_registrations(environ=None, *, registry=None, read_text=None):
     environ = os.environ if environ is None else environ
     registry = _windows_registry if registry is None else registry
     if read_text is None:
-        read_text = lambda path: Path(path).read_text(encoding="utf-8")
+        def read_text(path):
+            return Path(path).read_text(encoding="utf-8")
 
     try:
         entries = registry()
@@ -200,12 +201,47 @@ def _folder_base(folders):
 
 
 def _default_get_json(port, path):
-    from astrid.packs.vibecomfy.local import _get_json
+    from .backends.comfy_target import ComfyTarget, ComfyTargetClient
 
-    return _get_json(f"http://127.0.0.1:{port}{path}", timeout=1.0)
+    client = ComfyTargetClient(ComfyTarget(f"http://127.0.0.1:{port}", "attached"))
+    return client.request_json(path, timeout=1.0)
 
 
 def probe_ports(ports, *, get_json=None):
+    def failure_kind(exc):
+        if _permission_denied(exc):
+            return "denied"
+        # A refused connection is positive evidence, unlike a timeout or an
+        # unclassified transport failure. urllib wraps the OS error in reason.
+        pending = [exc]
+        seen = set()
+        refused = False
+        timed_out = False
+        while pending:
+            current = pending.pop()
+            if not isinstance(current, BaseException) or id(current) in seen:
+                continue
+            seen.add(id(current))
+            if isinstance(getattr(current, "code", None), int):
+                return "other"
+            if isinstance(current, TimeoutError):
+                timed_out = True
+            if isinstance(current, ConnectionRefusedError):
+                refused = True
+            chained = current.__cause__
+            if chained is None and not current.__suppress_context__:
+                chained = current.__context__
+            pending.extend((getattr(current, "reason", None), chained))
+        if timed_out:
+            return "inconclusive"
+        if refused:
+            return "none"
+        # request_json wraps network failures in ValueError. Only an unchained
+        # response/validation error establishes an answering wrong responder.
+        if isinstance(exc, ValueError) and len(seen) == 1:
+            return "other"
+        return "inconclusive"
+
     get_json = _default_get_json if get_json is None else get_json
     responders = {}
     for port in dict.fromkeys(ports):
@@ -213,11 +249,8 @@ def probe_ports(ports, *, get_json=None):
         responders[port] = responder
         try:
             stats = get_json(port, "/system_stats")
-        except Exception as exc:
-            if _permission_denied(exc):
-                responder["kind"] = "denied"
-            elif isinstance(getattr(exc, "code", None), int) or isinstance(exc, ValueError):
-                responder["kind"] = "other"
+        except Exception as exc:  # noqa: BLE001 - unknown probe failures are inconclusive
+            responder["kind"] = failure_kind(exc)
             continue
         if not (
             isinstance(stats, dict)
@@ -230,7 +263,7 @@ def probe_ports(ports, *, get_json=None):
         responder["version"] = _string(stats["system"].get("comfyui_version"))
         try:
             responder["base_dir"] = _folder_base(get_json(port, "/internal/folder_paths"))
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - failed folder evidence cannot identify Desktop
             if _permission_denied(exc):
                 responder["kind"] = "denied"
             # Healthy ComfyUI without folder evidence remains unidentified.
@@ -285,10 +318,22 @@ def classify(registration, *, files, responders):
         if not responder.get("base_dir"):
             return observation("ambiguous", expected, responder)
         return observation("wrong_responder", expected, responder, False)
+    if kind == "inconclusive":
+        return observation("ambiguous", expected, responder)
     for port in ordered:
         responder = responders.get(port, {})
         if responder.get("kind") == "denied":
             return observation("denied", port, responder)
+    # A different candidate port could belong to the registered Desktop.
+    # An inconclusive check there cannot establish that Desktop is closed.
+    for port in ordered:
+        responder = responders.get(port, {})
+        if responder.get("kind") == "inconclusive":
+            return observation("ambiguous", port, responder)
+        if responder.get("kind") == "comfyui" and not responder.get("base_dir"):
+            return observation("ambiguous", port, {**responder, "kind": "inconclusive"})
+    if kind != "none":
+        return observation("ambiguous")
     return observation("closed")
 
 

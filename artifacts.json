@@ -65,7 +65,7 @@
     "astrid/packs/rendering/rendering/elements/transitions/slide-push/element.yaml": "sha256:7069e4c474c0b923928026e51cb9608d38fa9102a4d9fe5f6d046483db5bef22",
     "astrid/packs/rendering/rendering/elements/transitions/wipe/element.yaml": "sha256:30572009b44db3bb248aaaecfc7327381d2512769702ed8cbda46678af98fc8d",
     "astrid/packs/rendering/rendering/elements/transitions/zoom-through/element.yaml": "sha256:ac50df9cba5d088e293f9dbcf2f5b182107b5556f7e9212f060cc19a597eecfb",
-    "astrid/packs/rendering/shared/element_contracts.ts": "sha256:3d3f639bea957170408a69584da4bac932efe508769e1f5887007fd4eaaff066",
+    "astrid/packs/rendering/shared/element_contracts.ts": "sha256:020cd57e1e3c81717eb0715c0710724522f82f95e6ec609dc86466f7ac6dc341",
     "astrid/packs/rendering/shared/managed-media-policy.ts": "sha256:712fc4cb008226ff9578f37fb857dc62ae8601c8b4ad4e2de6687fbc24d9c8d5",
     "astrid/packs/rendering/shared/managed-media.tsx": "sha256:7e010dbd196c1c4dc00eaa40178e47b43ad4a8d203de8db536697b5137c23209",
     "astrid/packs/rendering/shared/readiness-image.tsx": "sha256:5fcf2539131fd75dfbedffb71b075bf165c840404a1036451dcf874ea486832f",
@@ -116,5 +116,5 @@
     "schemas/public-boundary/fixtures/redaction.json": "sha256:d827821a8b1c1bd9b50fa695550deeb770175e283b9949635d1c85ee03bece46"
   },
   "producer": "astrid-agent",
-  "version": "sha256:7e7cafa61919f8df64a911262d6fdcc70d4915a01c4be12492c71483cda2d241"
+  "version": "sha256:d7da96a909c11e702a116b0376d7852de954756a651a154456d348d8eb4a9d9d"
 }

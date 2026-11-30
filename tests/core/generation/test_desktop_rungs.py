@@ -7,6 +7,9 @@ from astrid.core.generation import desktop_install, preflight
 from astrid.core.generation.desktop_install import observe_installations as real_observe_installations
 from astrid.core.generation.targets import TargetRecord
 from tests.fixtures.comfyui_desktop import get_json_for, load
+from tests.core.generation.test_desktop_install import (
+    INCONCLUSIVE_PROBE_CASES, inconclusive_probe_error,
+)
 
 
 def installation_for(case):
@@ -166,7 +169,8 @@ def test_classifier_to_ladder(case, rung, reason):
     if case == "stale":
         assert action["alternative"] == {
             "kind": "separate_copy", "owner": "plan-94", "available": False,
-            "step": "Set up a separate copy of ComfyUI, with your consent.",
+            "step": "Managed ComfyUI install is not available in Release 16. "
+                    "For a separate copy, manually install and start your own ComfyUI.",
         }
     if case == "incomplete":
         assert ladder["rungs"][0]["state"] == "unchecked"
@@ -214,3 +218,54 @@ def test_consent_marker_round_trips_and_mirror_is_not_read_only():
     with pytest.raises(ValueError):
         preflight.make_next_action("agent", "Inspect.", argv=["astrid", "generate", "targets"],
                                    requires_consent="attach_existing")
+
+
+def inconclusive_installation_for(case, port=8000):
+    fixture = load("closed")
+    underlying = get_json_for(fixture)
+
+    def get_json(candidate, path):
+        assert path == "/system_stats"
+        if candidate == port:
+            raise inconclusive_probe_error(case)
+        return underlying(candidate, path)
+
+    # Keep the real observer even in public facade tests that stub scan results.
+    return real_observe_installations(
+        registrations=[fixture["registration"]], exists=lambda path: True, get_json=get_json,
+    )[0]
+
+
+@pytest.mark.parametrize("case", INCONCLUSIVE_PROBE_CASES)
+@pytest.mark.parametrize("port", [8000, 8188])
+@pytest.mark.parametrize("bound", [False, True])
+def test_inconclusive_desktop_stops_at_reachability_with_one_retry(case, port, bound):
+    installation = inconclusive_installation_for(case, port)
+    before = deepcopy(installation)
+    record = TargetRecord(endpoint=installation["endpoint"])
+    ladder = preflight.observe_target_rungs(
+        record, installation=installation, get_json=lambda *_: pytest.fail("unverified responder probe"),
+    )
+    action = preflight.ladder_next_action(ladder, url=record.endpoint, installation=installation, bound=bound)
+    payload = preflight.readiness_envelope(target=record, ladder=ladder, next_action=action)
+    assert installation == before
+    assert payload["status"] == "blocked"
+    assert payload["ladder"]["stopped_at"] == "reachable"
+    assert ladder["rungs"][0]["state"] == "observed"
+    assert ladder["rungs"][0]["observation"]["files"] == {"executable": True, "data_dir": True}
+    stop = preflight.ladder_stop(ladder)
+    assert stop["state"] == "unchecked"
+    assert stop["reason"] == "discovery_incomplete"
+    assert "inconclusive" in stop["message"]
+    assert "cannot tell whether desktop is running" in stop["message"].lower()
+    assert "closed" not in stop["message"].lower() and "private" not in stop["message"]
+    assert all(item["state"] == "unchecked" and item["reason"] == "not_reached"
+               and item["observation"] is None for item in ladder["rungs"][2:])
+    assert len(payload["issues"]) == len(payload["fixes"]) == 1
+    assert payload["issues"][0]["details"]["reason"] == "discovery_incomplete"
+    assert payload["next_action"] == action == {
+        "who": "person", "step": "Ask me to retry the Desktop check.",
+        "argv": None, "then_argv": ["astrid", "generate", "targets", "--placement", record.endpoint],
+        "alternative": None, "choices": None,
+    }
+    assert payload["fixes"][0]["details"]["then_argv"] == action["then_argv"]
