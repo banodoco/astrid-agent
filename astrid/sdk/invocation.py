@@ -27,7 +27,6 @@ from astrid.core.contracts.binding import (
     assert_provided_inputs_bound,
     expand_command,
 )
-from astrid.core.contracts.schema import CapabilityHandle, Provenance, SafetyDeclaration
 
 from ._module import _sdk_module
 from .exceptions import (
@@ -48,7 +47,7 @@ from .execution_request import (
     normalize_execution_request,
     reject_caller_execution_binding,
 )
-from .results import Capability, DiscoveryResult, InvocationResult, _json_safe, _json_safe_mapping
+from .results import DiscoveryResult, InvocationResult, _json_safe, _json_safe_mapping
 from .task_spec import task_executable_spec
 
 _MAX_GENERATION_METADATA_BYTES = 16 * 1024
@@ -208,63 +207,6 @@ def discover(
     executors = executors if kind in (None, "action", "executor") else ()
     orchestrators = orchestrators if kind in (None, "action", "orchestrator") else ()
     elements = elements if kind in (None, "element") else ()
-    if kind in (None, "action", "executor"):
-        # Keep known, optional external capabilities visible even when their
-        # pack is absent. These are advisory discovery records only; invoking
-        # them still resolves through the real registry and remains unavailable.
-        matrix_path = (
-            Path(__file__).resolve().parents[1]
-            / "resources"
-            / "astrid-beta-capabilities.json"
-        )
-        try:
-            matrix = json.loads(matrix_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            matrix = {}
-        registered_ids = {item.id for item in executors + orchestrators}
-        installed_pack_ids = {str(pack.get("id")) for pack in packs}
-        advisory = []
-        for row in matrix.get("capabilities", ()) if isinstance(matrix, Mapping) else ():
-            if not isinstance(row, Mapping) or row.get("disposition") != "optional":
-                continue
-            pack_id = row.get("external_pack")
-            capability_id = row.get("id")
-            if not isinstance(pack_id, str) or not isinstance(capability_id, str):
-                continue
-            if pack_id in installed_pack_ids or capability_id in registered_ids:
-                continue
-            if not capability_id.startswith("understanding."):
-                continue
-            definition = {
-                **dict(row),
-                "availability": "unavailable",
-                "next_action": {
-                    "command": ["astrid", "packs", "add", pack_id],
-                    "pack": pack_id,
-                },
-            }
-            local_id = capability_id.partition(".")[2]
-            advisory.append(
-                Capability(
-                    id=capability_id,
-                    capability_type="executor",
-                    native_kind="external",
-                    handle=CapabilityHandle(
-                        canonical_id=capability_id,
-                        local_id=local_id,
-                        pack_id=pack_id,
-                        kind="external",
-                        name=local_id.replace("_", " "),
-                        version="",
-                        provenance=Provenance(source="capability-ledger", pack_id=pack_id),
-                        safety=SafetyDeclaration(),
-                        status="optional",
-                    ),
-                    definition=definition,
-                    schema={},
-                )
-            )
-        executors += tuple(advisory)
     return DiscoveryResult(
         actions=executors + orchestrators,
         executors=executors,

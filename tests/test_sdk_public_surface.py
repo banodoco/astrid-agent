@@ -1357,24 +1357,6 @@ def test_capability_safety_permissions_are_only_string_ids() -> None:
             )
 
 
-def test_discover_lists_missing_understanding_capabilities_with_pack_action() -> None:
-    astrid = _import_public_module()
-    inventory = astrid.discover()
-    rows = {capability.id: capability for capability in inventory.capabilities
-            if capability.id.startswith("understanding.")}
-
-    assert set(rows) == {
-        "understanding.audio_understand", "understanding.scene_describe",
-        "understanding.understand", "understanding.video_understand",
-        "understanding.visual_understand",
-    }
-    for capability in rows.values():
-        assert capability.definition["availability"] == "unavailable"
-        next_action = capability.definition["next_action"]
-        assert next_action["pack"] == "understanding"
-        assert next_action["command"] == ["astrid", "packs", "add", "understanding"]
-
-
 def test_capability_safety_permissions_mirror_pack_permission_ids() -> None:
     """Disclose pack-common permissions plus each action's declared requirements."""
     astrid = _import_public_module()
