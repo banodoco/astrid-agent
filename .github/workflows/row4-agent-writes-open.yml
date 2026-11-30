@@ -218,11 +218,6 @@ jobs:
           finally:
               missing = expected_ids - outcomes.by_id.keys()
               unexecuted = (expected_ids & outcomes.by_id.keys()) - outcomes.completed_calls - outcomes.skipped_calls
-              if missing or unexecuted:
-                  messages = ["Cannot generate by-id.json: operation coverage is incomplete"]
-                  messages.extend(f"Missing operation test: {node_id}" for node_id in sorted(missing))
-                  messages.extend(f"Unexecuted operation test: {node_id}" for node_id in sorted(unexecuted))
-                  raise SystemExit("\n".join(messages))
               junit = report_dir / "junit.xml"
               try:
                   root = ET.parse(junit).getroot()
@@ -230,10 +225,16 @@ jobs:
                   raise SystemExit(f"Cannot generate by-id.json: missing or invalid JUnit XML: {exc}")
               if next(root.iter("testcase"), None) is None:
                   raise SystemExit("Cannot generate by-id.json: JUnit XML contains zero testcases")
+              outcomes.by_id.update((node_id, "missing") for node_id in missing)
               (report_dir / "by-id.json").write_text(
                   json.dumps(outcomes.by_id, indent=2, sort_keys=True) + "\n",
                   encoding="utf-8",
               )
+              if missing or unexecuted:
+                  messages = ["Operation coverage is incomplete"]
+                  messages.extend(f"Missing operation test: {node_id}" for node_id in sorted(missing))
+                  messages.extend(f"Unexecuted operation test: {node_id}" for node_id in sorted(unexecuted))
+                  raise SystemExit("\n".join(messages))
           skipped = expected_ids & outcomes.skipped_calls
           if skipped:
               raise SystemExit("\n".join(f"Skipped operation test: {node_id}" for node_id in sorted(skipped)))

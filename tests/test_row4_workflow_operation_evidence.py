@@ -14,16 +14,17 @@ import yaml
 REPO = Path(__file__).resolve().parents[1]
 WORKFLOW = REPO / ".github/workflows/row4-agent-writes-open.yml"
 TEST_PATH = "tests/editing_conformance/test_agent_writes_open_in_app.py"
-EXPECTED_ID = f"{TEST_PATH}::test_operation"
+EXPECTED_ID = f"{TEST_PATH}::test_operation[clip.move]"
+OBSERVED_ID = f"{TEST_PATH}::test_operation[clip.add]"
 
 
 @pytest.mark.parametrize(
     ("operation_source", "diagnostic", "expected_outcome"),
     [
-        ("", "Missing operation test", None),
-        ("def test_operation():\n    pytest.skip('injected skip')\n", "Skipped operation test", "skipped"),
-        ("def test_operation():\n    assert False\n", None, "failed"),
-        ("def test_operation(\n", "Missing operation test", None),
+        ("", "Missing operation test", "missing"),
+        ("if operation == 'clip.move': pytest.skip('injected skip')", "Skipped operation test", "skipped"),
+        ("if operation == 'clip.move': assert False", None, "failed"),
+        (None, "Missing operation test", "missing"),
     ],
     ids=["omitted-operation", "skipped-operation", "failed-operation", "collection-error"],
 )
@@ -37,16 +38,20 @@ def test_row4_workflow_operation_evidence(tmp_path, operation_source, diagnostic
     report_dir = tmp_path / "report"
     report_dir.mkdir()
     (report_dir / "coverage.json").write_text(
-        json.dumps({"operations": [{"operation": "fixture", "state": "red (#2284)", "test_id": EXPECTED_ID}]}), encoding="utf-8"
+        json.dumps({"operations": [
+            {"operation": "clip.add", "state": "red (#2284)", "test_id": OBSERVED_ID},
+            {"operation": "clip.move", "state": "red (#2284)", "test_id": EXPECTED_ID},
+        ]}), encoding="utf-8"
     )
     test_file = tmp_path / TEST_PATH
     test_file.parent.mkdir(parents=True)
     test_file.write_text(
         "import pytest\n"
         "pytestmark = pytest.mark.app_checkout\n"
-        "def test_other_operation():\n"
-        "    pass\n"
-        + operation_source,
+        + ("def test_operation(\n" if operation_source is None else
+           "@pytest.mark.parametrize('operation', "
+           + ("['clip.add']" if not operation_source else "['clip.add', 'clip.move']") + ")\n"
+           + "def test_operation(operation):\n    " + (operation_source or "pass") + "\n"),
         encoding="utf-8",
     )
     (tmp_path / "conftest.py").write_text(
@@ -73,10 +78,10 @@ def test_row4_workflow_operation_evidence(tmp_path, operation_source, diagnostic
     by_id = report_dir / "by-id.json"
     if diagnostic is not None:
         assert f"{diagnostic}: {EXPECTED_ID}" in result.stderr, result.stdout
-    if expected_outcome is None:
-        assert not by_id.exists()
-    else:
-        assert json.loads(by_id.read_text(encoding="utf-8"))[EXPECTED_ID] == expected_outcome
+    outcomes = json.loads(by_id.read_text(encoding="utf-8"))
+    assert outcomes[EXPECTED_ID] == expected_outcome
+    if operation_source is not None:
+        assert outcomes[OBSERVED_ID] == "passed"
     assert next(ET.parse(report_dir / "junit.xml").iter("testcase"), None) is not None
     if expected_outcome == "skipped":
         assert "undeclared skip (Skipped: injected skip)" in result.stdout
