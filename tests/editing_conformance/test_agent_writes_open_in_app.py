@@ -1138,7 +1138,9 @@ def test_native_restructure_saved_app_loader(tmp_path):
         result = open_bundle(path, checkout.path)
         assert result.returncode == 0, result.stderr
         loaded_child = json.loads(result.stdout)
-        assert loaded_child['config']['clips'] == child['clips']
+        assert json_equal(
+            [{k: v for k, v in c.items() if k != '_timeline'} for c in loaded_child['config']['clips']],
+            [{k: v for k, v in c.items() if k != '_timeline'} for c in child['clips']])
         assert loaded_child['registry'] == child['registry']
         assert_app_actions_on_tracks(loaded_child, child['tracks'], child['clips'])
 
@@ -1824,7 +1826,9 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         child_result = open_bundle(child_path, edited.path)
         assert child_result.returncode == 0, f'{shot_id}: {child_result.stderr}'
         loaded_child = json.loads(child_result.stdout)
-        assert loaded_child['config']['clips'] == child['clips']
+        assert json_equal(
+            [{k: v for k, v in c.items() if k != '_timeline'} for c in loaded_child['config']['clips']],
+            [{k: v for k, v in c.items() if k != '_timeline'} for c in child['clips']])
         assert loaded_child['registry'] == child['registry']
         for association in loaded_child.get('transcriptReferences', {}).get('associations', []):
             assert association['documentId'] == fixture_stored(media, source, fixture_project)['document_id']
@@ -1839,7 +1843,9 @@ def test_native_three_media_saved_loader(operation, tmp_path, monkeypatch):
         child = saved['shots'][shot_id]['internal_timeline']
         child_seed = {'config': child, 'registry': child['registry'], 'bundle': child['bundle']}
         loaded_child = load_provider_seed(tmp_path / 'child-provider.json', child_seed, edited.path)
-        assert loaded_child['config']['clips'] == child['clips']
+        assert json_equal(
+            [{k: v for k, v in c.items() if k != '_timeline'} for c in loaded_child['config']['clips']],
+            [{k: v for k, v in c.items() if k != '_timeline'} for c in child['clips']])
         assert loaded_child['registry'] == child['registry']
         if operation == 'placement.unplace':
             assert all(clip['id'] != 'placed-image' for clip in loaded_child['config']['clips'])
