@@ -1756,6 +1756,11 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
         kept_frames = tuple(sorted({frame for owner, span in ownership
                                     if owner['stream'] == 'video' for frame in range(*span)}))
         kept_audio_samples = tuple(tuple(span) for owner, span in ownership if owner['stream'] == 'audio')
+        replacement_occurrences = {row['occurrence'] for row in job['conditioning']
+                                   if row['use'] == 'replacement'}
+        # Supplied PCM remains exact after its grant releases the source owner.
+        kept_audio_samples += tuple(tuple(grant['interval']) for grant in audio_grants
+            if any(ref['occurrence'] in replacement_occurrences for ref in grant['references']))
         sockets = prepare_socket_assembly(snapshot, job, frame_map=frame_map,
             arrangement='continuation' if continuation else 'native', kept_frames=kept_frames,
             kept_audio_samples=kept_audio_samples)

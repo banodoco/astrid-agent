@@ -336,3 +336,97 @@ def test_h3_owned_declared_provider_keeps_authored_intent_section():
     assert indexed[external.id]['templates'] == external_fields['templates']
     assert snapshot.as_dict() == before
     assert describe_capabilities(snapshot) == capabilities
+
+
+@pytest.mark.parametrize('span,sample,fixed,kept_policy,refused', [
+    ([0, 48000], 24000, True, 'refuse', True),
+    ([24017, 24018], 24017, True, 'refuse', True),
+    ([24017, 24018], 24016, True, 'refuse', True),
+    ([24017, 24018], 24018, True, 'refuse', True),
+    ([24017, 24018], 24017, False, 'refuse', False),
+    ([24017, 24018], 24017, True, 'allow', False),
+], ids=['full-fixed-refused', 'single-fixed-refused', 'before-fixed-source-refused',
+        'after-fixed-source-refused', 'ordinary-generated-allowed', 'fixed-explicit-allow'])
+def test_audio_clock_counts_fixed_pcm_owners_through_compile(
+        tmp_path, monkeypatch, span, sample, fixed, kept_policy, refused):
+    import wave
+
+    replacement = tmp_path / 'replacement-input.wav'
+    fixed_frame = struct.pack('<hh', 8192, -16384)
+    with wave.open(str(replacement), 'wb') as audio:
+        audio.setnchannels(2)
+        audio.setsampwidth(2)
+        audio.setframerate(48000)
+        audio.writeframes(fixed_frame * 48000)
+    audio_edit = {'stream': 'audio', 'during': [f'{value}/48000' for value in span]}
+    if fixed:
+        audio_edit['guides'] = ['fixed']
+    prepared = _prepare({
+        'version': 2, 'duration': 1, 'prompt': 'Keep supplied PCM exactly.',
+        'output': {'size': [64, 64]}, 'settings': {'turbo': {'enabled': False}},
+        'media': [{'id': 'source', 'asset': 'source', 'role': 'timeline',
+                   'modality': 'video', 'at': {'frame': 0}, 'range': [0, 1],
+                   'edit': [{'stream': 'video', 'during': [0, 1],
+                             'mask': {'full_frame': True}}, audio_edit]},
+                  *([{'id': 'fixed', 'asset': 'fixed', 'role': 'reference',
+                      'modality': 'audio', 'range': [0, 1]}] if fixed else [])],
+    }, tmp_path, asset_overrides={'fixed': str(replacement)} if fixed else None)
+    audio_grant = next(row for row in prepared['job']['grants'] if row['stream'] == 'audio')
+    assert audio_grant['interval'] == span
+    assert audio_grant['action'] == 'generate' and audio_grant['strength'] > 0
+    if fixed:
+        reference = next(row for row in prepared['job']['conditioning'] if row['id'] == 'fixed')
+        assert reference['use'] == 'replacement'
+        assert audio_grant['references'] == [{'id': 'fixed', 'occurrence': reference['occurrence']}]
+    else:
+        assert audio_grant['references'] == []
+
+    def admitted(policy):
+        provider = _audio_provider()
+        fields = thaw(provider.fields)
+        fields['clocks']['at']['kept_policy'] = policy
+        provider = replace(provider, fields=fields)
+        injected = replace(_socket_inputs(monkeypatch, provider),
+                           parameters={provider.id: {'at': {'sample': sample}}})
+        return _admit_fixture(deepcopy(prepared), injected)
+
+    # Compile the same fixed/source owners with explicit permission first, so
+    # refusal cannot pass by losing the supplied PCM or rejecting its setup.
+    job, bindings = admitted('allow' if refused else kept_policy)
+    result = compile_job(job, bindings, tmp_path / 'control')
+    graph = _api(result)
+    assert result['socket_assembly']['parameters']['fixture.conditioning']['at'] == sample
+    assert graph['socket_fixture_conditioning_apply']['inputs']['at'] == sample
+    assert result['socket_assembly']['calls'][0]['inputs']['at'] == sample
+    expected = ([{'samples': [0, span[0]], 'source': 'source'}] if span[0] else [])
+    expected += [{'samples': span, 'source': 'fixed' if fixed else 'generated'}]
+    expected += ([{'samples': [span[1], 48000], 'source': 'source'}] if span[1] < 48000 else [])
+    assert result['capabilities']['expected_delivered_audio_spans'] == expected
+    if fixed:
+        row = next(row for row in result['managed_assets']['manifest']['assets']
+                   if row['binding'] == 'source_audio_prepared')
+        bound_name = result['workflow_inputs']['source_audio_prepared']
+        assert Path(row['member']).name == bound_name
+        concat = graph[graph['masked_edit']['inputs']['source_audio'][0]]
+        assert concat['class_type'] == 'AudioConcat'
+        loader = graph[concat['inputs']['audio1'][0]]
+        assert loader['class_type'] == 'LoadAudio'
+        assert loader['inputs']['audio'] == bound_name
+        assert graph['masked_edit']['inputs']['audio_strength'] == 0
+        managed_pcm = tmp_path / 'managed-source-audio.wav'
+        with zipfile.ZipFile(result['managed_assets']['path']) as archive:
+            managed_pcm.write_bytes(archive.read(row['member']))
+        decoded = subprocess.run(['ffmpeg', '-v', 'error', '-i', str(managed_pcm),
+                                  '-map', '0:a:0', '-c:a', 'pcm_s16le', '-f', 's16le', '-'],
+                                 check=True, capture_output=True).stdout
+        assert decoded == (bytes(span[0] * 4) + fixed_frame * (span[1] - span[0])
+                           + bytes((48000 - span[1]) * 4))
+    else:
+        assert 'source_audio_prepared' not in result['workflow_inputs']
+    if refused:
+        job, bindings = admitted(kept_policy)
+        destination = tmp_path / 'refused'
+        with pytest.raises(CompilationError,
+                           match=rf'fixture.conditioning.*audio sample {sample}.*kept'):
+            compile_job(job, bindings, destination)
+        assert not destination.exists()
