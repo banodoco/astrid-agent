@@ -56,7 +56,8 @@ from astrid.sdk.timeline.api import Timeline; tl = Timeline.open("<project>", "<
 clips = [("<clip-one>", 0), ("<clip-two>", 4)]; tl.commit(lambda t: [t.add(path, at=at, track="V1") for path, at in clips], label="Add clips", idempotency_key="opening-clips")'
 ```
 
-Add all files in one commit, so one undo removes them.
+Add all files in one commit, so one undo removes them. `t.add(path)` imports or reuses media by digest, so importing first is optional.
+From a source checkout, run the CLI as a Python module instead of the launcher; see [running from source](https://github.com/banodoco/astrid-agent/blob/main/docs/setup/run-from-source.md).
 
 ## Look and report
 
@@ -65,8 +66,10 @@ Add all files in one commit, so one undo removes them.
 ```
 
 For a vague span such as "the intro", look first, say what you mean, then edit.
-Report the edit summary, what you looked at, and the editor link
-`r["data"]["editor_url"]`. Render only when asked.
+Report the edit summary, what you looked at, and the editor link. The commit
+result has no link; build it from the ids: `https://astrid.haus/tools/video-editor?project=<project-id>&timeline=<timeline>`
+for an installed setup, or `http://127.0.0.1:5180/tools/video-editor?project=<project-id>&timeline=<timeline>` from a
+source checkout. Render only when asked.
 
 Load `timeline-narrated` for words, beats, shots, or music beds;
 `timeline-review` when a person approves exact values first; `timeline-series`

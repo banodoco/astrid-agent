@@ -172,3 +172,51 @@ def test_overview_draws_header_legend_wrapped_names_and_plan_labels(tmp_path, mo
     assert drawn.count("no voice under this cut") == 2 and any(t.startswith("voice here;") for t in drawn)
     names = [t for t in drawn if "Morpheus" in t or "length" in t]
     assert any(t.startswith("02c Blue pill") for t in names) and len(names) >= 2  # wrapped, not cut at one line
+
+
+# --- 5. a film with no transcript: one info line, no per-span or per-tile noise ----------------
+
+def test_silence_without_transcript_is_one_info_line(tmp_path):
+    vo = _wav(tmp_path / "vo.wav", 3.0, loud=[(0.0, 1.0), (2.5, 3.0)])
+    env = audio.envelope([_element("v", "vo", 3.0, 6.0, "vo")], {"vo": vo}, 0.0, 6.0, bins=300)
+    without = contact_silence_findings(env, transcribed=False)
+    assert len([line for line in without if line.startswith("INFO")]) == 1
+    info = next(line for line in without if line.startswith("INFO"))
+    assert "timelines transcripts run" in info
+    assert not any(line.startswith("SILENT") for line in without)
+    assert any(line.startswith("QUIET") for line in without)  # the unplaced gap stays as it was
+    # with transcripts the per-span findings are unchanged
+    with_words = contact_silence_findings(env, transcribed=True)
+    assert any(line.startswith("SILENT  4.") for line in with_words)
+    assert not any(line.startswith("INFO") for line in with_words)
+
+
+def test_tiles_without_transcript_drop_the_words_notes(tmp_path, monkeypatch):
+    cards = []
+    (tmp_path / "frames").mkdir(exist_ok=True)
+    for index in range(2):
+        name = f"frames/f{index}.png"
+        Image.new("RGB", (480, 270), (20, 60, 90)).save(tmp_path / name)
+        cards.append({"id": f"f{index}", "frame": index * 24, "image": name, "time_seconds": index * 2.0,
+                      "cut": {"index": index + 1, "start": index * 2.0, "end": index * 2.0 + 2.0},
+                      "clips": [{"shot_name": f"0{index} shot", "occurrence_id": f"o{index}"}],
+                      "captions": [], "timed_words": []})
+    occurrences = [{"occurrence_id": f"o{k}", "shot_id": f"s{k}", "shot_name": f"0{k} shot", "start": k * 2.0,
+                    "end": k * 2.0 + 2.0} for k in range(2)]
+
+    def drawn_text(**kwargs):
+        drawn: list[str] = []
+        original = contact_sheet._png_draw_text
+        monkeypatch.setattr(contact_sheet, "_png_draw_text",
+                            lambda draw, xy, text, font, fill=None: (drawn.append(text), original(draw, xy, text, font, fill=fill))[1])
+        static_contact_png(cards, tmp_path, columns=10, timeline_name="Film", render_run_id="r",
+                           render_selection="composed_frame_capture", occurrences=occurrences, duration_seconds=4.0,
+                           cut_count=2, voice_spans=[(0.0, 4.0)], **kwargs)
+        monkeypatch.setattr(contact_sheet, "_png_draw_text", original)
+        return drawn
+
+    notes = ("no words stored", "no voice under this cut", "voice here; no words stored")
+    silent = drawn_text(transcribed=False)
+    assert not any(text.startswith(notes) for text in silent)
+    with_words = drawn_text()  # transcribed unknown: unchanged
+    assert sum(text.startswith(notes) for text in with_words) == 2

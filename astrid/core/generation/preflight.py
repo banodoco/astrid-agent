@@ -656,6 +656,10 @@ def ladder_summary(ladder, *, url=None, installation=None):
     stop = ladder_stop(ladder)
     if stop is not None:
         return stop["message"] or f"{stop['rung']} was not observed."
+    if ladder["through"] == "computes":
+        evidence = ladder["rungs"][LADDER_RUNGS.index("computes")]["observation"]
+        return (f"The selected ComfyUI at {url} is API-compatible. {evidence['message']} "
+                "Workflow readiness and delivery have not been checked.")
     if installation is not None and installation["state"] == "running":
         return LADDER_TEXT["running_desktop"]["message"]
     return (f"The ComfyUI endpoint at {url} is API-compatible. "
@@ -663,8 +667,11 @@ def ladder_summary(ladder, *, url=None, installation=None):
 
 
 def _separate_copy():
+    # Release 16 has no qualified managed installer. A selected compute
+    # witness is not installer availability; never construct install argv.
     return {"kind": "separate_copy", "owner": "plan-94", "available": False,
-            "step": "Set up a separate copy of ComfyUI, with your consent."}
+            "step": "Managed ComfyUI install is not available in Release 16. "
+                    "For a separate copy, manually install and start your own ComfyUI."}
 
 
 def ladder_next_action(ladder, *, url=None, installation=None, choices=None, bound=True):
@@ -694,9 +701,242 @@ def ladder_next_action(ladder, *, url=None, installation=None, choices=None, bou
         step = f"Check the {stop['rung']} step ({stop['reason'] or 'not checked'}), then ask me to check again."
         return make_next_action("person", step, then_argv=command)
     step = wording["step"].format(url=url or "auto")
+    if stop["reason"] == "no_install_found":
+        # The person can still name an existing endpoint. If there is none,
+        # manual setup is the route, not an executable managed-install offer.
+        step += " " + alternative["step"]
+        if _platform() == "linux":
+            step += " On Linux without a GPU, use ComfyUI's CPU mode."
+        step += " Once it is running, ask me to recheck its local address."
     if wording["who"] == "agent":
         return make_next_action("agent", step, argv=command)
     return make_next_action("person", step, then_argv=command, alternative=alternative)
+
+
+def compute_selection(selection):
+    """Read launch facts only for the exact Runtime-selected attached endpoint.
+
+    Explicit URL/env overrides still have unknown origin. Runtime placement
+    names an endpoint, while the existing target record may supply its native
+    launch facts (also the landed transfer gate's selection contract). The
+    observer must still prove these facts against the live listener. Do not
+    change the public selection, save it, or search for another endpoint.
+    """
+    from .targets import TargetSelection, read_target
+
+    if not selection.bound or selection.source != "settings" or selection.record is None:
+        return selection
+    try:
+        saved = read_target()
+    except (OSError, ValueError, RuntimeError):
+        return selection
+    if (saved is not None and saved.owner == "human" and saved.location == "local"
+            and saved.endpoint == selection.record.endpoint):
+        return TargetSelection(saved, selection.source, True)
+    return selection
+
+
+def _compute_binding(plan, observer, device):
+    """Reuse the existing read-only listener owner; never launch or adopt it."""
+    import os
+    import sys
+    import time
+    from pathlib import Path
+    from types import ModuleType
+
+    from .target_launch import LaunchVerificationError, _match_process
+
+    deadline = time.monotonic() + 5.0
+    listeners = observer.listeners(plan.endpoint, deadline=deadline)
+    if len(listeners) != 1:
+        raise LaunchVerificationError("the selected port has no unique native listener")
+    process = _match_process(plan, listeners[0])
+    if plan.previous_process and plan.previous_process != (process.pid, process.birth_id):
+        raise LaunchVerificationError("the selected process birth changed")
+    # The numerical child uses -I: neither user site-packages nor the script
+    # directory participates in its imports. Matching an ordinary executable
+    # and environment is not import equivalence, even with no PYTHON* overrides.
+    # Only an actual Python option, before main.py, establishes this mode.
+    python_options = []
+    for arg in process.argv[1:]:
+        if arg not in {"-s", "-E", "-I", "-u", "-B"}:
+            break
+        python_options.append(arg)
+    if "-I" not in python_options:
+        raise LaunchVerificationError(
+            "the selected ComfyUI does not use Python's isolated (-I) import mode; "
+            "its Torch may differ from the isolated compute probe")
+    # The existing observer is Linux-only. Read the exact child's bounded
+    # exec environment, not Agent Python's CUDA visibility/library settings.
+    raw = observer._read(Path("/proc") / str(process.pid) / "environ", 1024 * 1024)
+    environment = {}
+    for item in raw.split(bytes((0,))):
+        if not item:
+            continue
+        key, separator, value = item.partition(b"=")
+        key = os.fsdecode(key)
+        if not separator or not key or key in environment:
+            raise LaunchVerificationError("the selected process environment is ambiguous")
+        environment[key] = os.fsdecode(value)
+    # E uses isolated Python (-I). Do not attest an environment whose
+    # Python import overrides could select a different torch installation.
+    if any(environment.get(name) for name in ("PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE")):
+        raise LaunchVerificationError("the selected process has Python import overrides")
+    # An exec-time environment cannot establish in-process device remapping.
+    if any(arg.split("=", 1)[0] in {"--cuda-device", "--default-device", "--cpu", "--directml",
+                                     "--oneapi-device-selector"} for arg in plan.argv):
+        raise LaunchVerificationError("the selected process changes its compute device")
+    stats = _comfy_get_json(plan.endpoint, "/system_stats")
+    devices = stats.get("devices") if isinstance(stats, dict) else None
+    if (not isinstance(devices, list) or len(devices) != 1
+            or not isinstance(devices[0], dict)
+            or devices[0].get("type") != "cuda"
+            or type(devices[0].get("index")) is not int
+            or device != f"cuda:{devices[0]['index']}"):
+        raise LaunchVerificationError("the responder has not established the selected CUDA device")
+    if (observer.process(process.pid, deadline=deadline) != process
+            or observer.listeners(plan.endpoint, deadline=deadline) != (process,)):
+        raise LaunchVerificationError("listener identity changed during compute selection")
+    # -I, cwd and exec-time environment cannot describe imports performed by
+    # ComfyUI or its prestartup scripts. There is no live-module observation
+    # transport for another process. Never substitute a fresh child's Torch.
+    if process.pid != os.getpid():
+        raise LaunchVerificationError(
+            "the selected listener is another process and its application/prestartup "
+            "Torch imports cannot be verified by a separate interpreter")
+    torch = sys.modules.get("torch")
+    engine_modules = tuple(sys.modules.get(name) for name in (
+        "comfy.model_management", "comfy.utils"))
+    if (not isinstance(torch, ModuleType)
+            or any(not isinstance(module, ModuleType) or vars(module).get("torch") is not torch
+                   for module in engine_modules)):
+        raise LaunchVerificationError(
+            "the selected process's already-loaded ComfyUI Torch references are not established")
+    return process, environment, torch, engine_modules
+
+
+def observe_compute_rung(ladder, selection, *, device, backend, required_operations):
+    """Extend the observed prefix only for the selected local environment.
+
+    A configured interpreter is not inferred from an answering URL or from
+    the Agent's Python. This opt-in probe is distinct from endpoint readiness;
+    workflow and editor delivery remain the owners of their later rungs.
+    """
+    from copy import deepcopy
+    from pathlib import Path
+
+    if ladder["through"] != "compatible":
+        raise ValueError("compute requires a fresh compatible-prefix observation")
+    result = deepcopy(ladder)
+    result["through"] = "computes"
+    for later in ("computes", "workflow_ready", "delivered"):
+        result = with_rung(result, later, "unchecked", reason=(
+            "not_reached" if ladder_stop(ladder) is not None else None))
+    if ladder_stop(ladder) is not None:
+        return result
+
+    def unknown(reason, message):
+        return with_rung(result, "computes", "unchecked", reason=reason, message=message)
+
+    if not selection.bound:
+        return unknown("selection_required", "Choose and consent to the existing endpoint before checking its environment.")
+    if backend == "mps" or _platform() == "darwin":
+        return unknown("backend_owned_elsewhere", "Use the existing Apple Silicon MPS readiness path; CUDA has not been checked.")
+    record = selection.record
+    if (record is None or record.location != "local" or record.owner != "human"
+            or record.layout == "unknown" or not record.root or not record.python):
+        return unknown("interpreter_required", "The selected ComfyUI interpreter is not known; do not probe the Agent Python or guess from its endpoint.")
+    if ladder["rungs"][1]["observation"].get("endpoint") != record.endpoint:
+        return unknown("interpreter_binding_unverified", "The existing readiness observation does not match the selected endpoint.")
+    try:
+        if not Path(record.root).is_dir() or not Path(record.python).is_file():
+            return unknown("interpreter_required", "The selected ComfyUI interpreter or root could not be verified.")
+    except OSError:
+        return unknown("interpreter_required", "Access to the selected ComfyUI environment could not be verified.")
+
+    from . import gpu_environment
+    from .target_launch import (
+        LaunchVerificationError,
+        ProcLaunchObserver,
+        _revalidate,
+        prepare_target_launch,
+    )
+
+    # E validates the actual operator/dtype request before any process runs.
+    request, reason, message = gpu_environment._compute_request(
+        record.python, device, backend, required_operations,
+    )
+    if request is None:
+        return unknown(reason, message)
+    if _platform() != "linux":
+        return unknown("interpreter_binding_unverified",
+                       "Native listener-to-interpreter evidence is unavailable on this platform; compute has not been checked.")
+    try:
+        plan = prepare_target_launch(selection)
+        observer = ProcLaunchObserver()
+        before = _compute_binding(plan, observer, device)
+        _revalidate(plan, record)
+    except LaunchVerificationError as exc:
+        return unknown("interpreter_binding_unverified",
+                       f"Compute has not been checked: {exc}. Keep the endpoint and "
+                       "check this ComfyUI's Python import environment and device manually.")
+    except (OSError, ValueError, RuntimeError, IndexError):
+        return unknown("interpreter_binding_unverified",
+                       "The responder's exact Python and CUDA device could not be verified. Keep the endpoint; check its selected environment.")
+    # A live-process attestation uses the actual retained ComfyUI Torch object
+    # in that same native process. Standalone child probes remain diagnostics;
+    # neither their import mode nor their successful result grants this rung.
+    evidence = gpu_environment.probe_compute(
+        plan.python, device=device, backend=backend,
+        required_operations=request["required_operations"], environ=before[1],
+        cwd=plan.root, torch_module=before[2],
+    )
+    try:
+        _revalidate(plan, record)
+        after = _compute_binding(plan, observer, device)
+        if before != after:
+            raise LaunchVerificationError("the selected compute binding changed")
+    except (OSError, ValueError, RuntimeError, IndexError):
+        return unknown("compute_binding_changed",
+                       "The selected listener or environment changed during the compute check; recheck the same selection.")
+    if (evidence.get("execution_kind") != "selected_process"
+            or evidence.get("execution_pid") != before[0].pid):
+        return unknown("interpreter_binding_unverified",
+                       "The numerical result did not come from the selected running process. "
+                       "Keep the endpoint and check its ComfyUI environment manually.")
+    if evidence["ok"] is True:
+        return with_rung(result, "computes", "observed", observation=evidence)
+    reason = evidence["cause"] or "probe_failed"
+    state = ("unchecked" if reason in {"interpreter_required", "device_required",
+                                     "operations_required", "unsupported_backend"}
+             else "failed")
+    return with_rung(result, "computes", state, reason=reason,
+                     observation=evidence, message=evidence["message"])
+
+
+def compute_next_action(ladder, *, prior_action, placement, device, backend, required_operations):
+    """Retain the first existing-install stop/attach action; never install on compute failure."""
+    stop = ladder_stop(ladder)
+    if stop is None:
+        return None
+    if stop["rung"] != "computes" or prior_action is not None:
+        return prior_action
+    if stop["reason"] == "backend_owned_elsewhere":
+        return make_next_action("person", stop["message"])
+    if stop["reason"] in {"interpreter_required", "device_required", "operations_required",
+                          "unsupported_backend", "selection_required",
+                          "interpreter_binding_unverified", "compute_selection_changed"}:
+        return make_next_action("person", stop["message"])
+    argv = ["astrid", "generate", "targets", "--placement", placement,
+            "--through", "computes", "--compute-backend", backend]
+    if device is not None:
+        argv += ["--compute-device", device]
+    for operation in required_operations or ():
+        argv += ["--required-operation", operation]
+    argv += ["--json"]
+    evidence = stop["observation"] or {}
+    step = evidence.get("works") or stop["message"]
+    return make_next_action("person", step + " Keep the same selected target when rechecking.", then_argv=argv)
 
 
 def _mirror_next_action(action):
