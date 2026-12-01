@@ -367,9 +367,17 @@ def _settings(value: Any) -> dict[str, Any]:
         if result["model"] not in LIMITS["LoRA"]["adapter_models"][adapter["id"]]:
             conflict = LIMITS["LoRA"]["conflicts"][1]
             raise H3RequestError(f"{conflict['features'][0]} and {conflict['features'][1]}: settings.adapter {adapter['id']} requires Ref2VA model {LIMITS['LoRA']['adapter_models'][adapter['id']][0]!r}; {conflict['fix']}")
-        if "phase" in adapter and LIMITS["LoRA"]["shared_fields"]["phase"]["status"] == "unavailable":
-            raise H3RequestError("settings.adapter.phase is unavailable; " + LIMITS["LoRA"]["shared_fields"]["phase"]["fix"])
         result["adapter"] = {"id": adapter["id"], "strength": strength}
+        if "phase" in adapter:
+            row = LIMITS["LoRA"]["shared_fields"]["phase"]
+            if row["status"] != "compiles":
+                raise H3RequestError("settings.adapter.phase is unavailable; " + row["fix"])
+            phase = adapter["phase"]
+            if (not isinstance(phase, list) or len(phase) != 2
+                    or any(type(endpoint) not in (int, float) for endpoint in phase)
+                    or not 0 <= phase[0] < phase[1] <= 1):
+                raise H3RequestError("settings.adapter.phase is unavailable; expected a numeric [start, end] with 0 <= start < end <= 1")
+            result["adapter"]["phase"] = list(phase)
     if not result["turbo"]["enabled"] and result["model"] != REF2VA_MODEL:
         raise H3RequestError("settings.turbo.enabled=false requires the supported native Ref2VA base; no non-Turbo recipe is declared for this model")
     return result

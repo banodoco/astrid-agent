@@ -653,31 +653,60 @@ def test_native_refusal_pair_provenance_distinguishes_limits_from_observations()
         validate_pair_provenance(changed)
 
 
-def test_adapter_phase_interval_refusal_reports_pinned_hook_evidence():
+def test_adapter_phase_interval_admission_reports_pinned_hook_evidence():
     from astrid.packs.h3_av.shared.engine_facts import facts
     from astrid.packs.h3_av.shared.generation import describe_capabilities
 
     row = LIMITS["LoRA"]["shared_fields"]["phase"]
-    assert row["status"] == "unavailable"
+    assert row["status"] == "compiles"
     assert "CONDITIONING" in row["reason"] and "MODEL" in row["reason"]
     assert "CPU-proven" in row["reason"]
-    assert row["reason"] in row["fix"]
+    assert "Native execution and per-step weights are unverified" in row["reason"]
     assert facts().comfy_commit() in row["source_ref"]
     assert "comfy_extras/nodes_hooks.py#L338-L359" in row["source_ref"]
     assert "comfy_extras/nodes_hooks.py#L602-L618" in row["source_ref"]
     assert "comfy/model_base.py#L2141-L2176" in row["source_ref"]
+    assert "comfy_extras/nodes_hooks.py#L90-L114" in row["source_ref"]
     assert describe_capabilities()["LoRA"]["shared_fields"]["phase"] == row
 
     request = _request()
     request["media"].append({"asset": "reference.mp4", "role": "reference", "modality": "video"})
     request["settings"]["adapter"] = {"id": LIMITS["LoRA"]["adapters"][0], "strength": 0.7, "phase": [0.6, 1]}
     jsonschema.validate(request, SCHEMA)
-    with pytest.raises(H3RequestError, match=r"settings\.adapter\.phase is unavailable") as exc:
-        normalize_request(request)
-    assert row["reason"] in str(exc.value)
-    assert row["fix"] in str(exc.value)
-    # The same request remains admissible without the unproven scheduling lever.
+    assert normalize_request(request).value["settings"]["adapter"] == request["settings"]["adapter"]
     del request["settings"]["adapter"]["phase"]
     assert normalize_request(request).value["settings"]["adapter"] == {
         "id": LIMITS["LoRA"]["adapters"][0], "strength": 0.7,
     }
+
+
+def test_adapter_phase_interval_refusal_when_route_unavailable(monkeypatch):
+    row = LIMITS["LoRA"]["shared_fields"]["phase"]
+    reason = "The scheduled LoRA conditioning hook route is absent."
+    monkeypatch.setitem(row, "status", "unavailable")
+    monkeypatch.setitem(row, "reason", reason)
+    monkeypatch.setitem(row, "fix", "Remove settings.adapter.phase. " + reason)
+    request = _request()
+    request["media"].append({"asset": "reference.mp4", "role": "reference", "modality": "video"})
+    request["settings"]["adapter"] = {"id": LIMITS["LoRA"]["adapters"][0], "strength": 0.7, "phase": [0.6, 1]}
+    with pytest.raises(H3RequestError, match=r"settings\.adapter\.phase is unavailable") as exc:
+        normalize_request(request)
+    assert row["reason"] in str(exc.value)
+    assert row["fix"] in str(exc.value)
+    del request["settings"]["adapter"]["phase"]
+    assert normalize_request(request).value["settings"]["adapter"] == {
+        "id": LIMITS["LoRA"]["adapters"][0], "strength": 0.7,
+    }
+
+
+@pytest.mark.parametrize("phase", [
+    "late", None, [], [0.6], [0.6, 1, 1], ["0.6", 1], [False, 1],
+    [0, float("nan")], [0, float("inf")], [-0.1, 0.6], [0.6, 0.6],
+    [0.8, 0.6], [0.6, 1.1],
+])
+def test_adapter_phase_malformed_numeric_interval_refused(phase):
+    request = _request()
+    request["media"].append({"asset": "reference.mp4", "role": "reference", "modality": "video"})
+    request["settings"]["adapter"] = {"id": LIMITS["LoRA"]["adapters"][0], "phase": phase}
+    with pytest.raises(H3RequestError, match=r"settings\.adapter\.phase is unavailable; expected a numeric"):
+        normalize_request(request)

@@ -132,17 +132,19 @@ LIMITS = {
         "shared_fields": {
             "strength": {"default": 1.0},
             "phase": {
-                "status": "unavailable",
-                "reason": "Scheduled LoRA hooks attach through CONDITIONING, not the H3 MODEL chain; no CPU-proven H3 phase lowering.",
-                # The public request boundary appends this fix verbatim.
-                "fix": "Remove settings.adapter.phase. Scheduled LoRA hooks attach through CONDITIONING, not the H3 MODEL chain; no CPU-proven H3 phase lowering.",
+                "status": "compiles",
+                "reason": "CPU-proven H3 graph attaches scheduled model-only LoRA hooks through positive CONDITIONING; the shifted MODEL remains the sampler model. Native execution and per-step weights are unverified.",
+                "fix": "Remove settings.adapter.phase to use the static adapter.",
                 "source_kind": "astrid_rule",
                 "source_ref": (
-                    "Plan 116 CS-7; "
+                    "Plan 116 CS-7, decision 219; CPU graph probe 46526355507; "
+                    "https://github.com/Comfy-Org/ComfyUI/blob/6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy_extras/nodes_hooks.py#L90-L114; "
                     "https://github.com/Comfy-Org/ComfyUI/blob/6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy_extras/nodes_hooks.py#L338-L359; "
                     "https://github.com/Comfy-Org/ComfyUI/blob/6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy_extras/nodes_hooks.py#L446-L499; "
                     "https://github.com/Comfy-Org/ComfyUI/blob/6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy_extras/nodes_hooks.py#L602-L618; "
                     "https://github.com/Comfy-Org/ComfyUI/blob/6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy/model_base.py#L2141-L2176; "
+                    "https://github.com/Comfy-Org/ComfyUI/blob/6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy/hooks.py#L426-L435; "
+                    "https://github.com/Comfy-Org/ComfyUI/blob/6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy/hooks.py#L501-L533; "
                     "https://github.com/Comfy-Org/ComfyUI/blob/6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy/sampler_helpers.py#L215-L241"
                 ),
             },
@@ -659,8 +661,23 @@ def build_generation_workflow(inputs: GenerationInputs):
     # Do not silently flatten a phased adapter to a full-pass MODEL patch if
     # an internal caller bypasses public request admission.
     phase = LIMITS["LoRA"]["shared_fields"]["phase"]
-    if adapter is not None and "phase" in adapter and phase["status"] == "unavailable":
-        raise ValueError("settings.adapter.phase is unavailable; " + phase["fix"])
+    adapter_phase = None
+    if adapter is not None and "phase" in adapter:
+        if phase["status"] != "compiles":
+            raise ValueError("settings.adapter.phase is unavailable; " + phase["fix"])
+        adapter_phase = adapter["phase"]
+        if (not isinstance(adapter_phase, list) or len(adapter_phase) != 2
+                or any(type(endpoint) not in (int, float) for endpoint in adapter_phase)
+                or not 0 <= adapter_phase[0] < adapter_phase[1] <= 1):
+            raise ValueError("settings.adapter.phase is unavailable; expected a numeric [start, end] with 0 <= start < end <= 1")
+        try:
+            from vibecomfy.nodes.core import (
+                ConditioningSetProperties, CreateHookKeyframe, CreateHookLoraModelOnly, SetHookKeyframes,
+            )
+        except ImportError as exc:
+            raise ValueError("settings.adapter.phase is unavailable; pinned hook route is absent. " + phase["fix"]) from exc
+        if not all(callable(kind) for kind in (ConditioningSetProperties, CreateHookKeyframe, CreateHookLoraModelOnly, SetHookKeyframes)):
+            raise ValueError("settings.adapter.phase is unavailable; pinned hook route is absent. " + phase["fix"])
     adapter_strength = adapter["strength"] if adapter else None
     character_swap_sha256 = adapter.get("sha256", CHARACTER_SWAP_SHA256) if adapter else CHARACTER_SWAP_SHA256
     steps = inputs.sampling["steps"]
@@ -760,7 +777,7 @@ def build_generation_workflow(inputs: GenerationInputs):
             audio = node("MiniMaxH3AudioVAECompatibility", _outputs=("audio_vae",), audio_vae=audio_vae.out("VAE"))
             attention = node("ModelAttentionBackend", _outputs=("MODEL",), model=unet.out("MODEL"), attention="comfy kitchen attention")
             upstream = attention.out("MODEL")
-            if adapter_strength is not None:
+            if adapter_strength is not None and adapter_phase is None:
                 character_swap = LoraLoaderModelOnly(
                     model=upstream, lora_name=CHARACTER_SWAP_FILENAME,
                     strength_model=adapter_strength, _id="character_swap",
@@ -955,7 +972,30 @@ def build_generation_workflow(inputs: GenerationInputs):
             schedule = BasicScheduler(model=sampling_model, scheduler=scheduler, steps=steps, denoise=1.0, _id="schedule")
             selected = KSamplerSelect(sampler_name=sampler, _id="sampler")
             noise = RandomNoise(noise_seed=seed, _id="noise")
-            guider = BasicGuider(model=sampling_model, conditioning=target.out("positive"))
+            positive = target.out("positive")
+            if adapter_phase is not None:
+                start, end = adapter_phase
+                hook = CreateHookLoraModelOnly(
+                    lora_name=CHARACTER_SWAP_FILENAME, strength_model=adapter_strength, _id="character_swap_hook",
+                )
+                # Native keyframes are on the model's denoising-percent clock.
+                # At zero the hook is off unless the requested interval starts there.
+                # The end keyframe switches off; actual sampling steps follow
+                # ComfyUI's native guaranteed-step semantics.
+                initial = {}
+                if start > 0:
+                    off = CreateHookKeyframe(start_percent=0.0, strength_mult=0.0, _id="character_swap_phase_initial")
+                    initial["prev_hook_kf"] = off.out("HOOK_KF")
+                on = CreateHookKeyframe(start_percent=start, strength_mult=1.0, _id="character_swap_phase_start", **initial)
+                end_key = CreateHookKeyframe(start_percent=end, strength_mult=0.0, prev_hook_kf=on.out("HOOK_KF"),
+                                             _id="character_swap_phase_end")
+                scheduled = SetHookKeyframes(hooks=hook.out("HOOKS"), hook_kf=end_key.out("HOOK_KF"),
+                                            _id="character_swap_phase_schedule")
+                conditioned = ConditioningSetProperties(cond_NEW=positive, hooks=scheduled.out("HOOKS"),
+                                                        strength=1.0, set_cond_area="default",
+                                                        _id="character_swap_phase_conditioning")
+                positive = conditioned.out("CONDITIONING")
+            guider = BasicGuider(model=sampling_model, conditioning=positive)
             sampled = SamplerCustomAdvanced(guider=guider.out("GUIDER"), latent_image=sampling_latent,
                                            noise=noise.out("NOISE"), sampler=selected.out("SAMPLER"), sigmas=schedule.out("SIGMAS"))
             return {"sampled": sampled, "video_vae": state["video_vae"], "audio": state["audio"]}
