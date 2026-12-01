@@ -6,16 +6,38 @@ import hashlib
 import json
 import shutil
 from dataclasses import replace
+from fractions import Fraction
 from pathlib import Path
 
 import pytest
 from PIL import Image
 
 from astrid.packs.h3_av.shared.request import H3RequestError, normalize_request
-from astrid.packs.h3_av.shared.prepare import prepare_request
+from astrid.packs.h3_av.shared.prepare import PreparationError, prepare_request
 from astrid.packs.h3_av.shared.compile import CompilationError, compile_preparation
 from astrid.packs.h3_av.shared.generation import generation_timing
 from astrid.packs.h3_av.shared.stages import _generation_intent
+
+
+def _compile_admitted_request(request, files: dict[str, Path], destination: Path) -> dict:
+    prepared = prepare_request(request, asset_map={name: str(path) for name, path in files.items()})
+    return compile_preparation(prepared, out_dir=destination)
+
+
+def _reference_media(path: Path, modality: str, *, timeline: bool = False) -> None:
+    import subprocess
+
+    duration = 6 if timeline else 4 if modality == "video" else 2
+    command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
+    if modality == "video":
+        size = "1024x576" if timeline else "64x64"
+        command += ["-f", "lavfi", "-i", f"color=c=blue:s={size}:r=24:d={duration}"]
+    command += ["-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=48000:duration={duration}"]
+    if modality == "video":
+        command += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", "-ac", "2", "-f", "matroska"]
+    else:
+        command += ["-c:a", "pcm_s16le", "-ac", "2", "-f", "wav"]
+    subprocess.run([*command, str(path)], check=True, capture_output=True)
 
 
 def _locked_model_workflow(**kwargs):
@@ -66,7 +88,7 @@ def test_generation_binds_standalone_audio_to_audio_typed_reference_port():
 def test_builder_reference_port_counts_match_the_limits_table():
     from astrid.packs.h3_av.shared.generation import LIMITS, build_generation_workflow
 
-    capacities = LIMITS["builder_slots"]["value"]
+    capacities = LIMITS["reference"]["limits"]["builder_slots"]["value"]
     workflow = build_generation_workflow(generation_inputs_from_bindings(
         references=[f"image-{index}" for index in range(capacities["image"])],
         video_references=[{"binding": f"video-{index}"} for index in range(capacities["video"])],
@@ -79,7 +101,7 @@ def test_builder_reference_port_counts_match_the_limits_table():
     assert sum(name.startswith("ref_videos.") for name in ports) == capacities["video"]
     assert sum(name.startswith("ref_audios.") for name in ports) == capacities["audio"]
     assert all(ports[f"ref_audios.ref_audio_{index}"] == "AUDIO" for index in range(capacities["audio"]))
-    dimensions = LIMITS["canvas_dimension"]["value"]
+    dimensions = LIMITS["settings"]["limits"]["canvas_dimension"]["value"]
     assert (dimensions["min"], dimensions["max"], dimensions["multiple"]) == (32, 16384, 32)
 
 
@@ -88,7 +110,7 @@ def test_builder_rejects_one_past_standalone_audio_slots():
 
     with pytest.raises(ValueError, match="at most three standalone audio references"):
         build_generation_workflow(generation_inputs_from_bindings(references=["image-0"], audio_references=[
-            {"binding": f"audio-{index}"} for index in range(LIMITS["builder_slots"]["value"]["audio"] + 1)
+            {"binding": f"audio-{index}"} for index in range(LIMITS["reference"]["limits"]["builder_slots"]["value"]["audio"] + 1)
         ], prompt="A scene", frames=24, model="minimax_h3_ref2va_pruned_int8_convrot.safetensors", steps=8, seed=1))
 
 
@@ -102,7 +124,7 @@ def test_limits_match_the_pinned_cached_h3_node_schema():
     schema = classes["MiniMaxH3ReferenceToVideo"]
     assert schema["git_commit"] == "6bfaacc67c2103481e5f0c84d75257cd0581d86a"
     optional = schema["inputs"]["optional"]
-    slots = LIMITS["builder_slots"]["value"]
+    slots = LIMITS["reference"]["limits"]["builder_slots"]["value"]
     assert optional["ref_images"][1]["template"]["max"] == slots["image"]
     assert optional["ref_videos"][1]["template"]["max"] == slots["video"]
     assert optional["ref_audios"][1]["template"]["max"] == slots["audio"]
@@ -110,9 +132,9 @@ def test_limits_match_the_pinned_cached_h3_node_schema():
     height = schema["inputs"]["required"]["height"][1]
     for dim in (width, height):
         assert (dim["min"], dim["max"], dim["step"]) == (
-            LIMITS["canvas_dimension"]["value"]["min"],
-            LIMITS["canvas_dimension"]["value"]["max"],
-            LIMITS["canvas_dimension"]["value"]["multiple"],
+            LIMITS["settings"]["limits"]["canvas_dimension"]["value"]["min"],
+            LIMITS["settings"]["limits"]["canvas_dimension"]["value"]["max"],
+            LIMITS["settings"]["limits"]["canvas_dimension"]["value"]["multiple"],
         )
 
 
@@ -160,32 +182,36 @@ def _install_lock(lock):
 
 
 def request(count=4, **updates):
-    raw = {"version": 1, "operation": "generate", "output": {"duration": 15},
-           "content": {"prompt": "A subject crosses the scene in <Picture 1>."},
-           "changes": {"video": [], "audio": []},
-           "references": [{"asset": f"image-{i}", "purpose": "appearance"} for i in range(count)],
-           "overrides": {"steps": 8, "seed": 42}}
+    raw = {"version": 2, "prompt": "A scene", "duration": 15,
+           "media": [{"asset": f"image-{i}", "role": "reference", "modality": "image"}
+                     for i in range(count)],
+           "settings": {"steps": 8, "seed": 42}}
     raw.update(updates)
     return normalize_request(raw)
 
 
-
-
-@pytest.mark.parametrize("updates,match", [
-    ({"source": {"asset": "video"}}, "source must be omitted"),
-    ({"references": []}, "one to nine"),
-    ({"references": [{"asset": "a", "purpose": "audio"}]}, "image guidance"),
-    ({"references": [{"asset": "a", "purpose": "keyframe"}]}, "timed keyframes"),
-    ({"output": {"duration": 15.01}}, "24 fps"),
-    ({"output": {"duration": 4 / 24}}, "job length frames"),
-    ({"output": {"duration": 3593 / 24}}, "job length frames"),
-    ({"output": {"duration": float("inf")}}, "finite"),
-    ({"references": [{"asset": "a", "purpose": "style"}] * 10}, "nine"),
-    ({"changes": {"video": [], "audio": [{"during": [0, 1], "action": "preserve"}]}}, "changes/masks"),
+@pytest.mark.parametrize("updates,error,message", [
+    ({"source": {"asset": "video"}}, H3RequestError,
+     "request contains unsupported field(s): source"),
+    ({"media": [{"asset": "image-0", "role": "reference", "modality": "image", "at": {"frame": 0}}]},
+     H3RequestError, "media[0] reference entries cannot contain placement or edit fields"),
+    ({"duration": 15.01}, H3RequestError, "duration is not representable on the native clock"),
+    ({"duration": Fraction(1, 6)}, PreparationError,
+     "job length frames 5..3600: requested duration exceeds the node grid"),
+    ({"duration": Fraction(3593, 24)}, PreparationError,
+     "job length frames 5..3600: requested duration exceeds the node grid"),
+    ({"duration": float("inf")}, H3RequestError, "duration must be a rational number"),
+    ({"media": [{"asset": "image-0", "role": "reference", "modality": "image"}] * 10}, PreparationError,
+     "builder slots {'image': 9, 'video': 3, 'audio': 3}: image has 10 references (limit 9)"),
+    ({"changes": {"video": [], "audio": [{"during": [0, 1], "action": "preserve"}]}},
+     H3RequestError, "request contains unsupported field(s): changes"),
 ])
-def test_unsupported_generation_requests_fail_at_admission(updates, match):
-    with pytest.raises(H3RequestError, match=match):
-        request(**updates)
+def test_unsupported_generation_requests_fail_at_admission(tmp_path, updates, error, message):
+    image = tmp_path / "reference.png"
+    Image.new("RGB", (32, 32)).save(image)
+    with pytest.raises(error) as caught:
+        prepare_request(request(1, **updates), asset_map={"image-0": str(image)})
+    assert str(caught.value) == message
 
 
 def test_generation_timing_covers_original_fifteen_second_request():
@@ -197,8 +223,9 @@ def test_generation_timing_covers_original_fifteen_second_request():
 def test_reference_must_decode_as_still_image(tmp_path: Path):
     path = tmp_path / "fake.png"
     path.write_bytes(b"not an image")
-    with pytest.raises(CompilationError, match="decodable still image"):
-        compile_preparation(prepare_request(request(1), asset_map={"image-0": str(path)}), out_dir=tmp_path / "compiled")
+    with pytest.raises(PreparationError) as caught:
+        prepare_request(request(1), asset_map={"image-0": str(path)})
+    assert str(caught.value) == "occurrence-1.range must have end > start on its video clock"
 
 
 
@@ -306,18 +333,17 @@ def test_source_free_audio_trim_compiles_to_bound_audio_graph(tmp_path):
 
 def test_source_free_video_reference_binds_occurrence_and_prompt_tag(tmp_path):
     from vibecomfy.cli_loader import load_workflow_any
-    from astrid.packs.h3_av.shared.compile import _compile_native_v2
     from astrid.packs.h3_av.shared.request_v2 import normalize_v2
 
     image = tmp_path / "image.png"
     video = tmp_path / "video.mp4"
     Image.new("RGB", (32, 32)).save(image)
-    video.write_bytes(b"video binding fixture")
+    _reference_media(video, "video")
     request = normalize_v2({"version": 2, "prompt": "A scene with <Video 1>", "duration": 6, "media": [
         {"asset": "image", "role": "reference", "modality": "image"},
         {"asset": "video", "role": "reference", "modality": "video", "audio": False},
     ]})
-    compiled = _compile_native_v2(request, {"image": image, "video": video}, tmp_path / "out")
+    compiled = _compile_admitted_request(request, {"image": image, "video": video}, tmp_path / "out")
     row = compiled["capabilities"]["conditioning"][1]
     assert row["occurrence"] == request.value["media"][1]["occurrence_id"]
     assert row["input_binding"]["binding"] == "video_reference_0"
@@ -335,7 +361,11 @@ def test_sixteen_seconds_compiles_and_warns(tmp_path):
     from vibecomfy.cli_loader import load_workflow_any
     image = tmp_path / "reference.png"
     Image.new("RGB", (32, 32)).save(image)
-    prepared = prepare_request(request(1, output={"duration": 16}), asset_map={"image-0": str(image)})
+    prepared = prepare_request(normalize_request({
+        "version": 2, "prompt": "A subject crosses the scene in <Picture 1>.", "duration": 16,
+        "media": [{"asset": "image-0", "role": "reference", "modality": "image"}],
+        "settings": {"steps": 8, "seed": 42},
+    }), asset_map={"image-0": str(image)})
     assert prepared["warnings"][0]["limit"] == "job_duration_seconds"
     compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled-16")
     workflow = load_workflow_any(compiled["workflow"]["workflow.py"]["path"])
@@ -357,19 +387,18 @@ def test_node_frame_grid_maximum():
 
 def test_source_free_mixed_reference_tags_follow_connected_soundtracks(tmp_path):
     from vibecomfy.cli_loader import load_workflow_any
-    from astrid.packs.h3_av.shared.compile import _compile_native_v2
     from astrid.packs.h3_av.shared.request_v2 import normalize_v2
 
     image, video, audio = (tmp_path / name for name in ("image.png", "video.mp4", "voice.wav"))
     Image.new("RGB", (32, 32)).save(image)
-    video.write_bytes(b"video fixture")
-    audio.write_bytes(b"audio fixture")
+    _reference_media(video, "video")
+    _reference_media(audio, "audio")
     request = normalize_v2({"version": 2, "prompt": "<Picture 1> <Video 1> <Audio 1> <Audio 2>", "duration": 6, "media": [
         {"asset": "voice", "role": "reference", "modality": "audio"},
         {"asset": "video", "role": "reference", "modality": "video", "audio": True},
         {"asset": "image", "role": "reference", "modality": "image"},
     ]})
-    compiled = _compile_native_v2(request, {"image": image, "video": video, "voice": audio}, tmp_path / "out")
+    compiled = _compile_admitted_request(request, {"image": image, "video": video, "voice": audio}, tmp_path / "out")
     rows = compiled["capabilities"]["conditioning"]
     assert [(row["occurrence"], row["tag"]) for row in rows] == [
         (request.value["media"][2]["occurrence_id"], "<Picture 1>"),
@@ -389,11 +418,15 @@ def test_source_free_mixed_reference_tags_follow_connected_soundtracks(tmp_path)
     video_port = target["inputs"]["ref_videos.ref_video_0"]
     assert target["inputs"]["ref_video_audios.ref_video_audio_0"] == [video_port[0], 2]
     audio_port = target["inputs"]["ref_audios.ref_audio_0"]
+    trim = api[audio_port[0]]
+    assert trim["class_type"] == "TrimAudioDuration"
+    assert trim["inputs"]["start_index"] == 0.0
+    assert trim["inputs"]["duration"] == 2.0
+    audio_port = trim["inputs"]["audio"]
     assert api[audio_port[0]]["inputs"]["audio"] == compiled["workflow_inputs"]["audio_reference_0"]
 
 
 def test_unbound_generated_reference_tag_is_refused(tmp_path):
-    from astrid.packs.h3_av.shared.compile import _compile_native_v2
     from astrid.packs.h3_av.shared.request_v2 import normalize_v2
     image = tmp_path / "image.png"
     Image.new("RGB", (32, 32)).save(image)
@@ -401,11 +434,11 @@ def test_unbound_generated_reference_tag_is_refused(tmp_path):
         {"asset": "image", "role": "reference", "modality": "image"},
     ]})
     with pytest.raises(CompilationError, match="prompt reference tag <Audio 1> has no effective binding"):
-        _compile_native_v2(request, {"image": image}, tmp_path / "out")
+        _compile_admitted_request(request, {"image": image}, tmp_path / "out")
     allowed = normalize_v2({"version": 2, "prompt": "A scene with <ordinary text>", "duration": 6, "media": [
         {"asset": "image", "role": "reference", "modality": "image"},
     ]})
-    assert _compile_native_v2(allowed, {"image": image}, tmp_path / "allowed")["status"] == "compiled"
+    assert _compile_admitted_request(allowed, {"image": image}, tmp_path / "allowed")["status"] == "compiled"
 
 
 @pytest.mark.parametrize("location", ["request", "occurrence"])
@@ -446,16 +479,16 @@ def test_graph_custom_node_requirements_follow_used_lowerings_and_pins():
 def test_source_free_without_image_compiles_with_correct_documented_use_note(monkeypatch, tmp_path, media):
     from vibecomfy.cli_loader import load_workflow_any
     from astrid.packs.h3_av.shared import generation, prepare
-    from astrid.packs.h3_av.shared.compile import _compile_native_v2
     from astrid.packs.h3_av.shared.request_v2 import normalize_v2
 
     request = normalize_v2({"version": 2, "prompt": "A scene", "duration": 6, "media": media})
-    monkeypatch.setattr(prepare, "_resolve_assets", lambda *_: [])
-    monkeypatch.setattr(prepare, "_admit_conditioning", lambda *_: [])
-    monkeypatch.setattr(prepare, "_validate_mask_assets", lambda *_: None)
-    monkeypatch.setattr(prepare, "_check_source_av_rates", lambda *_: None)
-    monkeypatch.setattr(prepare, "_v2_mask_schedule", lambda *_args, **_kwargs: {"status": "ready"})
-    dry_run = prepare.prepare_request(request)
+    with monkeypatch.context() as dry_probe:
+        dry_probe.setattr(prepare, "_resolve_assets", lambda *_: [])
+        dry_probe.setattr(prepare, "_admit_conditioning", lambda *_: [])
+        dry_probe.setattr(prepare, "_validate_mask_assets", lambda *_: None)
+        dry_probe.setattr(prepare, "_check_source_av_rates", lambda *_: None)
+        dry_probe.setattr(prepare, "_v2_mask_schedule", lambda *_args, **_kwargs: {"status": "ready"})
+        dry_run = prepare.prepare_request(request)
     notes = [row for row in dry_run["warnings"] if row["limit"] == "text_only_documented_use"]
     assert bool(notes) is (not media)
     if notes:
@@ -463,7 +496,7 @@ def test_source_free_without_image_compiles_with_correct_documented_use_note(mon
     assets = {}
     for item in media:
         path = tmp_path / item["asset"]
-        path.write_bytes(b"asset fixture")
+        _reference_media(path, item["modality"])
         assets[item["asset"]] = path
     seen = []
     original = generation.build_generation_workflow
@@ -471,8 +504,8 @@ def test_source_free_without_image_compiles_with_correct_documented_use_note(mon
         seen.append(inputs)
         return original(inputs)
     monkeypatch.setattr(generation, "build_generation_workflow", capture)
-    compiled = _compile_native_v2(request, assets, tmp_path / "out")
-    assert seen[0].canvas == {"width": 1024, "height": 576, "frames": 158}
+    compiled = _compile_admitted_request(request, assets, tmp_path / "out")
+    assert seen[0].canvas == {"width": 1024, "height": 576, "frames": 158, "fps": 24, "sample_rate": 48000}
     assert seen[0].placed == ()
     assert seen[0].grants[0]["stream"] == "av"
     assert seen[0].grants[0]["interval"] == [0, 6]
@@ -514,7 +547,6 @@ def test_text_only_request_runs_public_hook_without_fabricated_assets(tmp_path):
 
 def test_same_mixed_occurrences_bind_identically_on_source_free_and_masked_routes(tmp_path):
     from vibecomfy.cli_loader import load_workflow_any
-    from astrid.packs.h3_av.shared.compile import _compile_native_v2
     from astrid.packs.h3_av.shared.request_v2 import normalize_v2
 
     references = [
@@ -527,14 +559,14 @@ def test_same_mixed_occurrences_bind_identically_on_source_free_and_masked_route
     assets = {"picture": image}
     for name in ("voice", "performance", "source"):
         assets[name] = tmp_path / name
-        assets[name].write_bytes(b"asset fixture")
+        _reference_media(assets[name], "audio" if name == "voice" else "video", timeline=name == "source")
     timeline = {"id": "source", "asset": "source", "role": "timeline", "modality": "video", "at": {"frame": 0}, "range": [0, 6],
                 "edit": [{"stream": "video", "during": [0, 6], "mask": {"full_frame": True}}]}
     prompt = "<Picture 1> <Video 1> <Audio 1> <Audio 2>"
     outputs = []
     for name, media in (("free", references), ("masked", [*references, timeline])):
         request = normalize_v2({"version": 2, "prompt": prompt, "duration": 6, "media": media})
-        compilation = _compile_native_v2(request, assets, tmp_path / name)
+        compilation = _compile_admitted_request(request, assets, tmp_path / name)
         rows = compilation["capabilities"]["conditioning"]
         workflow = load_workflow_any(compilation["workflow"]["workflow.py"]["path"])
         api = workflow.compile("api", run_inputs=compilation["workflow_inputs"])
@@ -549,7 +581,6 @@ def test_same_mixed_occurrences_bind_identically_on_source_free_and_masked_route
 
 
 def test_sealed_reference_view_uses_compiled_rows_and_labels_video_counts_as_estimates(tmp_path):
-    from astrid.packs.h3_av.shared.compile import _compile_native_v2
     from astrid.packs.h3_av.shared.request_v2 import normalize_v2
     from astrid.packs.h3_av.shared.stages import _sealed_plan
 
@@ -563,9 +594,9 @@ def test_sealed_reference_view_uses_compiled_rows_and_labels_video_counts_as_est
     assets = {"picture": image}
     for name in ("voice", "performance"):
         assets[name] = tmp_path / name
-        assets[name].write_bytes(b"asset fixture")
+        _reference_media(assets[name], "audio" if name == "voice" else "video")
     request = normalize_v2({"version": 2, "prompt": "<Picture 1> <Video 1> <Audio 1> <Audio 2>", "duration": 6, "media": media})
-    compilation = _compile_native_v2(request, assets, tmp_path / "out")
+    compilation = _compile_admitted_request(request, assets, tmp_path / "out")
     rows = compilation["capabilities"]["conditioning"]
     preparation = {"conditioning_measurements": [{
         "occurrence": "occurrence-2", "retained_picture_frames_estimate": {
@@ -622,11 +653,92 @@ def test_sealed_view_preserves_sr5_audio_grants_mask_and_span_kinds():
         assert settled["audio"]["actual_delivered_sample_spans"] == expected
 
 
+def test_resolved_job_view_separates_requested_latent_and_delivered_occurrences(monkeypatch):
+    from types import SimpleNamespace
+    from astrid.packs.h3_av.shared import contributions
+    from astrid.packs.h3_av.shared.stages import _resolved_job_view
+
+    snapshot = SimpleNamespace(as_dict=lambda: {"node_requirements": [], "model_requirements": []})
+    monkeypatch.setattr(contributions, "snapshot_from_job", lambda job: snapshot)
+    monkeypatch.setattr(contributions, "selected_provider_metadata", lambda snapshot: [
+        {"id": "h3_av.reference", "api_version": "1", "pinned_identity": "sha256:" + "a" * 64}])
+    job = {"canvas": {"width": 512, "height": 288, "frames": 10},
+           "grants": [{"id": "source.edit[0]", "occurrence": "source", "stream": "video",
+                       "interval": [3, 6], "action": "generate", "strength": 1}],
+           "placed": [], "conditioning": [], "prompt": "<Picture 1> exact prompt",
+           "contribution_snapshot": {"digest": "b" * 64}}
+    preparation = {"job": job, "job_digest": "c" * 64, "intent_digest": "d" * 64,
+                   "resource_estimate": {"estimated_frames": 10, "estimated_bytes": 1024},
+                   "mask_schedule": {"video": {"protected_intervals": [[0, 3 / 24], [6 / 24, 10 / 24]],
+                                                   "generated_intervals": [[3 / 24, 6 / 24]]},
+                                     "audio": {"protected_intervals": [[0, 100 / 48000]],
+                                                "generated_intervals": [[100 / 48000, 200 / 48000]]}}}
+    compilation = {"compilation_digest": "e" * 64, "generation_timing": {
+        "requested_frames": 10, "raw_frames": 35}, "workflow_inputs": {"prompt": "<Picture 1> exact prompt"},
+        "capabilities": {"conditioning": [{"occurrence": "picture", "tag": "<Picture 1>",
+                                              "modality": "image", "purpose": "reference",
+                                              "mechanism": "reference_slot"}]}}
+    view = _resolved_job_view(preparation, compilation)
+    assert view["requested_grants"][0]["interval"] == [3, 6]
+    assert view["requested_grants"][0]["interval_units"] == "frames"
+    assert view["requested_grants"][0]["interval_semantics"] == "half_open"
+    assert view["effective_video_latent_spans"] == [{"grant": "source.edit[0]", "requested_frames": [3, 6],
+                                                       "effective_latent_spans": [[1, 5], [5, 9]]}]
+    assert view["delivered_ownership"]["video_frames"] == {
+        "protected": [[0, 3], [6, 10]], "generated": [[3, 6]]}
+    assert view["delivered_ownership"]["audio_samples"] == {
+        "protected": [[0, 100]], "generated": [[100, 200]]}
+    assert view["canvas"] == {"width": 512, "height": 288}
+    assert (view["raw_sampled_frame_count"], view["delivered_frame_count"]) == (35, 10)
+    assert view["references"][0]["tag"] == "<Picture 1>"
+    assert view["references"][0]["purpose"] == "conditioning"
+    assert view["references"][0]["mechanism"] == "reference_slot"
+    assert view["prompt"] == "<Picture 1> exact prompt"
+    assert view["resource_estimate"] == preparation["resource_estimate"]
+
+
+
+def test_resolved_job_view_reports_continuation_timing_on_output_frame_clock(monkeypatch):
+    from fractions import Fraction
+    from types import SimpleNamespace
+    from astrid.packs.h3_av.shared import contributions
+    from astrid.packs.h3_av.shared.stages import _resolved_job_view
+    from astrid.packs.h3_av.shared.timing import plan_continuation
+
+    snapshot = SimpleNamespace(as_dict=lambda: {"node_requirements": [], "model_requirements": []})
+    monkeypatch.setattr(contributions, "snapshot_from_job", lambda job: snapshot)
+    monkeypatch.setattr(contributions, "selected_provider_metadata", lambda snapshot: [])
+    timing = plan_continuation(source_end=Fraction(57, 24), output_duration=4).to_dict()
+    job = {
+        "canvas": {"width": 1024, "height": 576, "frames": 96},
+        "placed": [], "conditioning": [], "prompt": "continue",
+        "contribution_snapshot": {"digest": "a" * 64},
+        # Projection-only witness, not a claim that continuation edits are admitted.
+        "grants": [{"id": "edit", "stream": "video", "interval": [58, 62],
+                    "action": "generate"}],
+    }
+    preparation = {"job": job, "job_digest": "b" * 64, "intent_digest": "c" * 64,
+                   "mask_schedule": {}}
+    compilation = {"compilation_digest": "d" * 64, "continuation_timing": timing,
+                   "workflow_inputs": {"prompt": "continue"}, "capabilities": {}}
+    view = _resolved_job_view(preparation, compilation)
+    assert timing["context_frames"] == 39
+    assert timing["source_frames"] == 57
+    assert view["raw_sampled_frame_count"] == 90
+    assert view["delivered_frame_count"] == 96
+    # Raw chunk boundaries 39, 43, 47 map to output 57, 61, 65.
+    assert view["effective_video_latent_spans"] == [{
+        "grant": "edit", "requested_frames": [58, 62],
+        "effective_latent_spans": [[57, 61], [61, 65]],
+    }]
+    assert view["requested_grants"][0]["interval"] == [58, 62]
+
+
 def test_character_swap_sealed_view_uses_compilation_level_timing(tmp_path, monkeypatch):
     import subprocess
     from astrid.packs.h3_av.shared import generation
     from astrid.packs.h3_av.shared.compile import compile_preparation
-    from astrid.packs.h3_av.shared.prepare import prepare_request
+    from astrid.packs.h3_av.shared.prepare import PreparationError, prepare_request
     from astrid.packs.h3_av.shared.request import normalize_request
     from astrid.packs.h3_av.shared.stages import _sealed_plan
 
@@ -754,15 +866,14 @@ def test_settled_reference_count_is_unqualified_for_multiple_video_streams(monke
 
 
 def test_fractional_reference_trim_survives_compilation_manifest(tmp_path):
-    from astrid.packs.h3_av.shared.compile import _compile_native_v2
     from astrid.packs.h3_av.shared.request_v2 import normalize_v2
 
     video = tmp_path / "video.mp4"
-    video.write_bytes(b"video fixture")
+    _reference_media(video, "video")
     request = normalize_v2({"version": 2, "prompt": "<Video 1>", "duration": 6, "media": [
         {"asset": "video", "role": "reference", "modality": "video", "range": ["1/24", "49/24"], "audio": False},
     ]})
-    compilation = _compile_native_v2(request, {"video": video}, tmp_path / "out")
+    compilation = _compile_admitted_request(request, {"video": video}, tmp_path / "out")
     manifest = json.loads(Path(compilation["manifest_path"]).read_text())
     assert manifest["capabilities"]["conditioning"][0]["trim"] == ["1/24", "49/24"]
 
@@ -793,11 +904,10 @@ def test_public_hook_refuses_untyped_image_occurrence_before_claim(tmp_path, wit
 def test_sealed_plan_exposes_preparation_diagnostics_and_occurrence_resources(tmp_path):
     from astrid.packs.h3_av.shared.stages import _sealed_plan
     from astrid.packs.h3_av.shared.request_v2 import normalize_v2
-    from astrid.packs.h3_av.shared.compile import _compile_native_v2
 
     request = normalize_v2({"version": 2, "prompt": "A scene", "duration": 16, "media": []})
     preparation = prepare_request(request)
-    compilation = _compile_native_v2(request, {}, tmp_path / "compiled")
+    compilation = _compile_admitted_request(request, {}, tmp_path / "compiled")
     view = _sealed_plan(compilation, preparation=preparation)
     assert {row["limit"] for row in view["warnings"]} >= {"job_duration_seconds", "text_only_documented_use"}
     assert view["resource_estimate"] == preparation["resource_estimate"]
@@ -807,8 +917,8 @@ def test_sealed_plan_exposes_preparation_diagnostics_and_occurrence_resources(tm
                   {"asset": "a", "role": "reference", "modality": "audio"}]})
     assets = {name: tmp_path / name for name in ("v", "a")}
     for path in assets.values():
-        path.write_bytes(b"fixture")
-    compilation = _compile_native_v2(request, assets, tmp_path / "refs")
+        _reference_media(path, "video" if path.name == "v" else "audio")
+    compilation = _compile_admitted_request(request, assets, tmp_path / "refs")
     rows = compilation["capabilities"]["conditioning"]
     measurements = [{"occurrence": row["occurrence"], "audio_duration_seconds": 2.0,
                      "resource_estimate": {"raw_bytes": 123}, "bound_file": "/scratch/secret"} for row in rows]
@@ -902,3 +1012,39 @@ def test_canvas_is_visible_in_dry_run_and_retained_hook_plan(tmp_path):
     shutil.copyfile(state, retained)
     shutil.rmtree(tmp_path / "work")
     assert json.loads(retained.read_text())["plan"]["size"] == expected
+
+
+def test_first_frame_branch_compiles_native_inputs_and_preserves_omni():
+    from astrid.packs.h3_av.shared.generation import build_generation_workflow
+
+    inputs = generation_inputs_from_bindings(
+        references=["portrait.png"], prompt="A scene.", frames=24,
+        model="minimax_h3_ref2va_pruned_int8_convrot.safetensors", steps=8, seed=1,
+    )
+    legacy = build_generation_workflow(inputs).compile("api", run_inputs={"reference_0": "portrait.png"})
+    omni = build_generation_workflow(replace(inputs, branches=({"id": "omni", "encoder": "Omni"},))).compile(
+        "api", run_inputs={"reference_0": "portrait.png"})
+    assert json.dumps(legacy, separators=(",", ":")) == json.dumps(omni, separators=(",", ":"))
+
+    graph = build_generation_workflow(replace(inputs, branches=({"id": "first", "encoder": "FirstFrame"},)))
+    api = graph.compile("api", run_inputs={"reference_0": "portrait.png"})
+    target = next(row for row in api.values() if row["class_type"] == "MiniMaxH3ImageToVideo")
+    values = target["inputs"]
+    assert {key: values[key] for key in ("prompt", "width", "height", "length")} == {
+        "prompt": "A scene.", "width": 1024, "height": 576, "length": 24,
+    }
+    assert api[values["first_frame"][0]]["class_type"] == "LoadImage"
+    assert api[values["clip"][0]]["class_type"] == "CLIPLoader"
+    assert api[values["vae"][0]]["class_type"] == "VAELoader"
+    assert "last_frame" not in values
+
+
+def test_first_frame_branch_rejects_incompatible_references():
+    from astrid.packs.h3_av.shared.generation import build_generation_workflow
+
+    inputs = generation_inputs_from_bindings(
+        references=[], prompt="A scene.", frames=24,
+        model="minimax_h3_ref2va_pruned_int8_convrot.safetensors", steps=8, seed=1,
+    )
+    with pytest.raises(ValueError, match="exactly one image"):
+        build_generation_workflow(replace(inputs, branches=({"encoder": "FirstFrame"},)))

@@ -11,6 +11,7 @@ import copy
 import hashlib
 import json
 import shutil
+import subprocess
 import wave
 import zipfile
 from pathlib import Path
@@ -19,6 +20,7 @@ import pytest
 from PIL import Image, ImageDraw
 
 from astrid.packs.h3_av.shared import prepare
+from astrid.packs.h3_av.shared.prepare import PreparationError
 from astrid.packs.h3_av.shared.compile import CompilationError, compile_preparation
 from astrid.packs.h3_av.shared.generation import DEFAULT_SIZE
 from astrid.packs.h3_av.shared.request import H3RequestError, normalize_request
@@ -86,17 +88,22 @@ def _wav(path: Path, seconds: float, *, patterned: bool = False, sample_base: in
             out.writeframes(b"\x00\x00" * int(round(seconds * 48000)))
 
 
-def _prepared(raw: dict, tmp_path: Path, *, voice_seconds: float = 2.0) -> dict:
+def _prepared(raw: dict, tmp_path: Path, *, voice_seconds: float = 2.0, unreadable_voice: bool = False) -> dict:
     request = normalize_request(raw)
-    records = []
+    assets = {}
 
     def add(asset: str, path: Path) -> None:
-        records.append({"asset": asset, "status": "resolved", "path": str(path), "size": path.stat().st_size,
-                        "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
+        assets[asset] = str(path)
 
     clip = tmp_path / "clip.bin"
-    # Plan 64 afd3738a7 requires decodable source PCM for pre-splicing.
-    _wav(clip, 95.0, patterned=True, sample_base=1)
+    audio = tmp_path / "clip.wav"
+    _wav(audio, 95.0, patterned=True, sample_base=1)
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+         "color=c=blue:s=1024x576:r=24:d=95", "-i", str(audio),
+         "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "copy", "-f", "matroska", str(clip)],
+        check=True, capture_output=True,
+    )
     add("clip", clip)
     for name, box in (("lens-mask", LENS_BOX), ("mouth-mask", MOUTH_BOX)):
         path = tmp_path / f"{name}.png"
@@ -107,9 +114,10 @@ def _prepared(raw: dict, tmp_path: Path, *, voice_seconds: float = 2.0) -> dict:
     add("old-man", face)
     voice = tmp_path / "voice-clip.wav"
     _wav(voice, voice_seconds, patterned=True, sample_base=15000)
+    if unreadable_voice:
+        voice.write_bytes(b"unreadable audio")
     add("voice-clip", voice)
-    return {"kind": "h3_av_preparation", "status": "prepared", "runtime_submission": "eligible",
-            "request": request.value, "request_digest": request.digest, "assets": records}
+    return prepare.prepare_request(request, asset_map=assets)
 
 
 def _api(manifest: dict) -> dict:
@@ -237,9 +245,11 @@ def test_replacement_clip_is_trimmed_to_its_range(tmp_path):
 def test_replacement_clip_shorter_than_its_range_is_refused(tmp_path):
     raw = copy.deepcopy(MOUTH)
     raw["media"][-1]["range"] = [3, 5]
-    with pytest.raises(CompilationError, match="but its range ends at"):
+    with pytest.raises(PreparationError) as caught:
         compile_preparation(_prepared(raw, tmp_path, voice_seconds=4.0), out_dir=tmp_path / "out")
 
+    assert str(caught.value) == "voice.range[1] is past the measured end or before zero"
+    assert not (tmp_path / "out").exists()
 
 def test_unreadable_replacement_audio_is_refused(tmp_path):
     # Plan 64 afd3738a7 requires decodable replacement PCM.
@@ -248,8 +258,19 @@ def test_unreadable_replacement_audio_is_refused(tmp_path):
     voice.write_bytes(b"unreadable audio")
     record = next(row for row in prepared["assets"] if row["asset"] == "voice-clip")
     record.update(size=voice.stat().st_size, sha256=hashlib.sha256(voice.read_bytes()).hexdigest())
-    with pytest.raises(CompilationError, match="cannot read replacement audio 'voice-clip'"):
+    with pytest.raises(PreparationError) as caught:
         compile_preparation(prepared, out_dir=tmp_path / "out")
+
+    assert str(caught.value) == "occurrence-2: prepared bytes do not match occurrence binding digest"
+    assert list((tmp_path / "out").iterdir()) == []
+
+
+def test_initially_unreadable_replacement_audio_keeps_compiler_refusal(tmp_path):
+    prepared = _prepared(MOUTH, tmp_path, unreadable_voice=True)
+    with pytest.raises(CompilationError) as caught:
+        compile_preparation(prepared, out_dir=tmp_path / "out")
+    assert str(caught.value) == "cannot read replacement audio 'voice-clip': voice-clip.wav: exactly one audio stream is required"
+    assert sorted(path.name for path in (tmp_path / "out").iterdir()) == ["bounded-mask.mkv", "resolved-mask.png"]
 
 
 def test_fixed_audio_requires_ffprobe_before_submission(tmp_path, monkeypatch):
@@ -299,9 +320,11 @@ def test_regions_with_different_intervals_keep_their_masks(tmp_path):
 
 def test_replacement_audio_length_is_checked_against_the_clip_when_probed(tmp_path):
     # Plan 64 afd3738a7 checks the actual decoded selection, not metadata alone.
-    with pytest.raises(CompilationError, match="but its range ends at"):
+    with pytest.raises(PreparationError) as caught:
         compile_preparation(_prepared(MOUTH, tmp_path, voice_seconds=1.0), out_dir=tmp_path / "out")
 
+    assert str(caught.value) == "voice.range[1] is past the measured end or before zero"
+    assert not (tmp_path / "out").exists()
 
 # --- Compiled graph: each input alone and combined ----------------------------
 
@@ -426,12 +449,14 @@ def test_existing_requests_compile_byte_identically_to_baseline(name, raw, tmp_p
 # --- Documented examples stay valid ---------------------------------------------
 
 def _doc_examples() -> list[dict]:
-    import re
+    from astrid.core.generation.templates import fill, find
 
-    skill = Path(__file__).resolve().parents[3] / "astrid/packs/h3_av/docs/SKILL.md"
-    blocks = re.findall(r"```json\n(.*?)\n```", skill.read_text(), re.S)
-    assert len(blocks) == 3, "SKILL.md must document the lens, mouth and combined edit inputs"
-    return [json.loads(block) for block in blocks]
+    examples = [
+        ("edit-lens-reference", "The sunglasses lenses reflect the old man's face; everything else in the frame is unchanged."),
+        ("edit-mouth-replacement-audio", "The speaker says the supplied line; head, hands and background stay as they are."),
+        ("edit-combined", "The sunglasses reflect the old man's face; the same man speaks the supplied line; everything else is unchanged."),
+    ]
+    return [fill(find(f"h3:{name}"), ["prompt=" + json.dumps(prompt)]) for name, prompt in examples]
 
 
 @pytest.mark.parametrize("index", [0, 1, 2], ids=["lens_reference", "mouth_replacement_audio", "combined"])
@@ -447,7 +472,7 @@ def test_documented_edit_inputs_are_schema_valid_and_normalize(index):
 @pytest.mark.parametrize("index", [0, 1, 2], ids=["lens_reference", "mouth_replacement_audio", "combined"])
 def test_documented_edit_inputs_compile(index, tmp_path):
     document = _doc_examples()[index]
-    assets = []
+    assets = {}
     for name in sorted({item["asset"] for item in document["media"]} | {
             edit["mask"]["asset"] for item in document["media"] for edit in item.get("edit", []) if "asset" in edit.get("mask", {})}):
         path = tmp_path / name
@@ -458,13 +483,17 @@ def test_documented_edit_inputs_compile(index, tmp_path):
         elif name.endswith(".wav"):
             _wav(path, 1.5, patterned=True, sample_base=15000)
         else:
-            # Plan 64 afd3738a7 requires decodable source PCM.
-            _wav(path, 3.0, patterned=True, sample_base=1)
-        assets.append({"asset": name, "status": "resolved", "path": str(path), "size": path.stat().st_size,
-                       "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
+            audio = tmp_path / "documented-source.wav"
+            _wav(audio, 3.0, patterned=True, sample_base=1)
+            subprocess.run(
+                ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                 "color=c=blue:s=1024x576:r=24:d=3", "-i", str(audio),
+                 "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "copy",
+                 "-f", "matroska", str(path)], check=True, capture_output=True,
+            )
+        assets[name] = str(path)
     request = normalize_request(document)
-    prepared = {"kind": "h3_av_preparation", "status": "prepared", "runtime_submission": "eligible",
-                "request": request.value, "request_digest": request.digest, "assets": assets}
+    prepared = prepare.prepare_request(request, asset_map=assets)
     manifest = compile_preparation(prepared, out_dir=tmp_path / "out")
     assert manifest["status"] == "compiled"
 

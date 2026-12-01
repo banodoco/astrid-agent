@@ -21,6 +21,7 @@ import pytest
 import requests
 
 from astrid.core.execution.generic_host import GenericPackHost, RuntimeProtocolClient
+from astrid.core.generation import engine_recipe as _engine_recipe
 from astrid.core.generation.delivery import deliver_generation
 from astrid.packs.runpod import target_selection
 from astrid.sdk import AstridClient, generation
@@ -30,16 +31,49 @@ from astrid.sdk.workspace_client import WorkspaceClient
 from tests.integrations.runpod_slot_pod import PodComfy, pin_object_info, receipt_files
 from tests.integrations.test_remote_machine_cpu import MachineProviderHTTP, claim_machine, serve_pod_agent
 from tests.integrations.test_runpod_host_endpoint_r5 import tuple_sources  # noqa: F401  (fixture)
+from tests.core.generation.test_engine_custody import session  # noqa: F401  (fixture)
 
 from tests.helpers.generation_defaults import default_entries
 from tests.integrations._pinned_source import (
     attached_comfy as _attached_comfy,
     managed_cpu_engine as _managed_local_engine,
+    pinned_cpu_install,
+    pinned_comfy_source,
     read_peer_events,
     write_peer_inventory,
 )
+
+_PRODUCT_LOAD_RECIPE = _engine_recipe.load_recipe
 SLOT_DEFAULTS = default_entries()
 pytestmark = pytest.mark.integration
+
+
+@pytest.fixture
+def pinned_h3_managed_install(session, monkeypatch, tmp_path, pinned_comfy_source):
+    """CPU test install with every exact product source tree, no product weights."""
+    from dataclasses import replace
+
+    # The general custody fixture intentionally narrows sources. Public H3's
+    # machine recipe needs all seven product source identities even though
+    # its test environment and model inventory remain CPU-only.
+    canonical = _PRODUCT_LOAD_RECIPE("comfyui", "linux-x86_64-cu130")
+    session = (*session[:2], replace(session[2], sources=canonical.sources), *session[3:])
+    with pinned_cpu_install(session, monkeypatch, tmp_path, pinned_comfy_source,
+                            include_custom_sources=True, include_h3_model_inventory=True) as installed:
+        yield installed
+
+
+@pytest.fixture
+def pinned_worker_h3_managed_install(tmp_path, pinned_comfy_source):
+    """Second real CPU install for the simulated worker's path-bound receipt."""
+    from tests.integrations._pinned_source import independent_pinned_cpu_install
+
+    with independent_pinned_cpu_install(
+        tmp_path / "worker-install-session", pinned_comfy_source,
+        canonical_sources=_PRODUCT_LOAD_RECIPE("comfyui", "linux-x86_64-cu130").sources,
+        include_custom_sources=True, include_h3_model_inventory=True,
+    ) as installed:
+        yield installed
 
 SLOTS = sorted(SLOT_DEFAULTS)
 PROMPTS = {("image", "t2i"): {"prompt": "A red cube on a white tabletop."},
@@ -66,12 +100,60 @@ def _slot_classes(slot):
     return classes
 
 
-def _h3_built_classes(request_path, asset_map, tmp):
+def _h3_built_classes(request_path, asset_map, tmp, registry_cache):
     """Node classes of the graph h3's build picks for this request (the stand-in ComfyUI must know them)."""
     from astrid.core.generation import entries
     built = entries.build_entry(entries.find_entry("h3"), {"request": str(request_path), "asset_map": asset_map},
                                 Path(tmp) / "classes-job")
+    _seed_h3_manager_cache(registry_cache, built["workflow"])
     return {node.class_type for node in built["workflow"].runtime_nodes().values()}
+
+
+def _seed_h3_manager_cache(cache_root, workflow):
+    """Serve the graph's exact pinned Manager evidence locally in the CPU fixture."""
+    from vibecomfy.registry import pack_resolver
+
+    cache_root.mkdir(parents=True, exist_ok=True)
+    pack_resolver.DEFAULT_CACHE_ROOT = cache_root
+    refs = workflow.requirements.custom_node_refs
+    class_map = {}
+    records = []
+    registry = pack_resolver._ComfyRegistryClient(cache_root=cache_root)
+    referenced_classes = set()
+    for row in refs:
+        slug = row.get("slug")
+        repository = row.get("url")
+        commit = row.get("commit")
+        if not all(isinstance(value, str) and value for value in (slug, repository, commit)):
+            raise AssertionError("H3 graph custom-node requirement is incomplete")
+        for class_name in row.get("classes", []):
+            referenced_classes.add(class_name)
+            class_map[class_name] = slug
+            node_path = f"/comfy-nodes/{class_name}/node"
+            node_record = {"node": {"id": slug, "name": slug, "latest_version": commit,
+                                     "commit": commit, "repository": repository}}
+            registry._cache_file(node_path, None).write_text(json.dumps(node_record, sort_keys=True))
+        records.append({"title": slug, "reference": repository, "version": commit})
+    for node in workflow.runtime_nodes().values():
+        class_name = node.class_type
+        if class_name in referenced_classes:
+            continue
+        node_path = f"/comfy-nodes/{class_name}/node"
+        node_record = {"node": {"id": "comfy-core", "name": "Comfy Core", "latest_version": "0.30.0",
+                                 "commit": "0" * 40, "repository": "https://github.com/Comfy-Org/ComfyUI"}}
+        registry._cache_file(node_path, None).write_text(json.dumps(node_record, sort_keys=True))
+    core_classes = {node.class_type for node in workflow.runtime_nodes().values()
+                    if node.class_type not in referenced_classes}
+    registry._cache_file("/nodes/comfy-core/versions", None).write_text(json.dumps(
+        {"versions": [{"version": "0.30.0"}, {"version": "0.33.0"}]}, sort_keys=True))
+    registry._cache_file("/nodes/comfy-core/versions/0.30.0/schema", None).write_text(
+        json.dumps({"nodes": {name: {"input": {}} for name in sorted(core_classes)}}, sort_keys=True))
+    manager = pack_resolver._ManagerEvidenceClient(cache_root=cache_root, client=None)
+    for url, value in ((pack_resolver.MANAGER_NODE_MAP_URL, class_map),
+                       (pack_resolver.MANAGER_NODE_LIST_URL, records)):
+        path = manager._cache_file_for_url(url, None)
+        path.write_text(json.dumps(value, sort_keys=True))
+    return cache_root
 
 
 def _media(kind, tmp):
@@ -125,7 +207,8 @@ class SlotPod(MachineProviderHTTP):
 
 @contextlib.contextmanager
 def _drive(slot, tmp_path, monkeypatch, real_runtime, tuple_sources, extra_classes=(), call=None,
-           machine_identity=False, target_kind="runpod", h3_output=False, trusted_inventory=False):
+           machine_identity=False, target_kind="runpod", h3_output=False, trusted_inventory=False,
+           execute_uploaded_job=False, pinned_install=None):
     monkeypatch.setenv("ASTRID_RUNTIME_DATA_ROOT", str(tmp_path / "machine"))
     monkeypatch.setattr('astrid.packs.runpod.managed_sources.ensure_managed_sources', lambda: Path(tuple_sources))
     import subprocess
@@ -147,6 +230,126 @@ def _drive(slot, tmp_path, monkeypatch, real_runtime, tuple_sources, extra_class
     monkeypatch.setenv("ASTRID_MACHINE_POLL_SECONDS", "0.05")
     provider = SlotPod(claim_path, tmp_path / "attempts", _slot_classes(slot) | set(extra_classes))
     provider.comfy.h3_output = h3_output
+    if execute_uploaded_job:
+        assert pinned_install is not None
+
+        def execute_job(remote_root, uploaded_job):
+            import tempfile
+            import os
+            import subprocess
+            import sys
+
+            with tempfile.TemporaryDirectory(prefix="public-machine-job-", dir=tmp_path) as temporary:
+                scratch = Path(temporary)
+                root = Path(temporary) / "remote"
+                root.mkdir()
+                for remote_path, payload in provider.files.items():
+                    prefix = remote_root.rstrip("/") + "/"
+                    if not remote_path.startswith(prefix):
+                        continue
+                    relative = Path(remote_path[len(prefix):])
+                    if relative.is_absolute() or ".." in relative.parts:
+                        raise AssertionError("provider fixture received an unsafe uploaded path")
+                    target = root / relative
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(payload)
+                local_job = root / "job.json"
+                job_data = json.loads(local_job.read_text())
+
+                def localize(value):
+                    if isinstance(value, str) and value.startswith(prefix):
+                        return str(root / value[len(prefix):])
+                    if isinstance(value, list):
+                        return [localize(item) for item in value]
+                    if isinstance(value, dict):
+                        return {key: localize(item) for key, item in value.items()}
+                    return value
+
+                job_data = localize(job_data)
+                local_job.write_text(json.dumps(job_data))
+                local_out = Path(scratch) / "out"
+                result_path = Path(scratch) / "local-job-result.json"
+                recipe_path = Path(scratch) / "cpu-test-recipe.pickle"
+                import pickle
+                with recipe_path.open("wb") as stream:
+                    pickle.dump(pinned_install[2], stream)
+                runtime_observation = tmp_path / "public-local-job-runtime.json"
+                runtime_error = tmp_path / "public-local-job-error.txt"
+                source = (
+                    "import hashlib,json,os,pickle,socket,sys; from pathlib import Path; "
+                    "import astrid.core.generation.engine_recipe as er; "
+                    "import astrid.core.generation.engine_facts as ef; "
+                    "from astrid.core.generation.local_job import run_job; "
+                    "from astrid.core.generation.engine_local_endpoint import record_engine_root; "
+                    "test_recipe=pickle.load(open(sys.argv[5],'rb')); "
+                    "er.load_recipe=lambda engine,platform,**kwargs:test_recipe; "
+                    "original_read_ref=er._read_ref; test_root=Path(os.environ['ASTRID_ENGINE_ROOT']); "
+                    "exec('def read_ref(ref, **kwargs):\\n"
+                    "    if ref.path.startswith(\"cpu-fixture/\"):\\n"
+                    "        path=test_root/ref.path; data=path.read_bytes();\\n"
+                    "        assert hashlib.sha256(data).hexdigest()==ref.sha256; return path,data\\n"
+                    "    return original_read_ref(ref, **kwargs)'); "
+                    "er._read_ref=read_ref; "
+                    "from astrid.core.generation import model_downloader as md,model_root as mr; "
+                    "exec('def install_sparse_model_view():\\n"
+                    "    models=er.load_model_lock(test_recipe.models_lock).models; sizes={}; root=test_root/\"models\"\\n"
+                    "    for model in models:\\n"
+                    "        path=root/model.destination; path.parent.mkdir(parents=True,exist_ok=True)\\n"
+                    "        with path.open(\"wb\") as stream: stream.truncate(model.bytes)\\n"
+                    "        sizes[str(path)]=(model.bytes,model.sha256)\\n"
+                    "    old_digest=md._digest; old_file_sha=mr._file_sha256\\n"
+                    "    md._digest=lambda path,**kwargs:sizes.get(str(path)) or old_digest(path,**kwargs)\\n"
+                    "    mr._file_sha256=lambda path:\"sha256:\"+sizes[str(path)][1] if str(path) in sizes else old_file_sha(path)\\n"
+                    "'); install_sparse_model_view(); "
+                    "record_engine_root('comfyui',os.environ['ASTRID_ENGINE_ROOT']); "
+                    "recipe=er.load_recipe('comfyui','linux-x86_64-cu130'); "
+                    "facts=ef.comfyui_facts(); pins=facts.custom_node_sources(); "
+                    "Path(sys.argv[4]).write_text(json.dumps({'local_job':sys.modules['astrid.core.generation.local_job'].__file__,"
+                    "'engine_recipe':er.__file__,'custom_node_sources':{k:{'repository':v.repository,'revision':v.revision} "
+                    "for k,v in pins.items()},'recipe_sources':[{'name':x.name,'path':x.relative_path,"
+                    "'repository':x.pin.repository,'revision':x.pin.revision} for x in recipe.sources]})); "
+                    "orig=socket.socket.connect; info=socket.getaddrinfo; "
+                    "socket.getaddrinfo=lambda host,port,*a,**kw: (info(host,port,*a,**kw) "
+                    "if host in ('127.0.0.1','localhost','::1') else (_ for _ in ()).throw(RuntimeError('network disabled'))); "
+                    "socket.socket.connect=lambda self,address: (orig(self,address) if isinstance(address,tuple) "
+                    "and address[0] in ('127.0.0.1','localhost','::1') else (_ for _ in ()).throw(RuntimeError('network disabled'))); "
+                    "p=Path(sys.argv[1]); j=json.loads(p.read_text()); "
+                    "r=run_job(j.get('entry') or 'workflow',p,Path(sys.argv[2]),"
+                    "mode=j.get('mode'),align=j.get('align')); "
+                    "Path(sys.argv[3]).write_text(json.dumps(r))"
+                )
+                child_env = os.environ.copy()
+                child_env["HOME"] = str(Path(temporary) / "home")
+                try:
+                    subprocess.run([sys.executable, "-c", source, str(local_job), str(local_out),
+                                    str(result_path), str(runtime_observation), str(recipe_path)],
+                                   cwd=Path(__file__).resolve().parents[2], env=child_env,
+                                   check=True, timeout=600, capture_output=True, text=True)
+                except subprocess.CalledProcessError as exc:
+                    runtime_error.write_text((exc.stderr or "")[-8192:])
+                    raise
+                result = json.loads(result_path.read_text())
+                if not isinstance(result, dict) or result.get("kind") != "vibecomfy.run.managed":
+                    raise AssertionError("real local_job did not return its managed result manifest")
+                tree = {}
+                for path in local_out.rglob("*"):
+                    if path.is_symlink():
+                        raise AssertionError("real local_job output contains a symlink")
+                    if path.is_file():
+                        tree[path.relative_to(local_out).as_posix()] = path.read_bytes()
+                provider.actual_job_result = {
+                    "kind": result.get("kind"),
+                    "managed_generation_result_path": result.get("managed_generation_result_path"),
+                    "output_rows": [{key: row.get(key) for key in ("name", "role", "output_port")}
+                                    for row in result.get("outputs", []) if isinstance(row, dict)],
+                }
+                (tmp_path / "public-local-job-result-summary.json").write_text(
+                    json.dumps(provider.actual_job_result, sort_keys=True))
+                result_summary = {"status": "succeeded", "manifest": "out/manifest.json"}
+            provider.actual_job_cleanup = not Path(temporary).exists()
+            return result_summary, tree
+
+        provider.execute_uploaded_job = execute_job
     send, send_requests, connect = httpx.Client.send, requests.Session.send, socket.socket.connect
     local = {"127.0.0.1", "localhost", "::1"}
     def respond(request):
@@ -154,7 +357,9 @@ def _drive(slot, tmp_path, monkeypatch, real_runtime, tuple_sources, extra_class
             return provider.handle(request)
         except Exception as error:
             (tmp_path / "provider-http-failure.json").write_text(json.dumps({
-                "type": type(error).__name__, "message": str(error)[:1000]}))
+                "type": type(error).__name__, "message": str(error)[:1000],
+                "request": {"method": request.method, "host": request.url.host,
+                            "path": request.url.path}}))
             raise
     def http_send(client, request, **kwargs):
         if request.url.host in local:
@@ -229,6 +434,17 @@ def _drive(slot, tmp_path, monkeypatch, real_runtime, tuple_sources, extra_class
         with contextlib.ExitStack() as stack:
             managed_records = None
             if target_kind == "runpod":
+                if execute_uploaded_job:
+                    from tests.integrations._pinned_source import owned_cpu_peer
+                    stack.enter_context(owned_cpu_peer(provider, pinned_install, monkeypatch))
+                    from astrid.core.generation.engine_local_server import ensure_local_engine_server
+                    worker_root = Path(pinned_install[3]).resolve()
+                    assert Path(os.environ["ASTRID_ENGINE_ROOT"]).resolve() == worker_root
+                    # `owned_cpu_peer` stops the install fixture's starter before
+                    # replacing tiny_http.py with the test peer. Re-establish the
+                    # supervised owner on this worker-only root, as the managed
+                    # CPU engine harness does, before the uploaded job prepares.
+                    ensure_local_engine_server("comfyui")
                 setup = client.invoke_result("runpod.setup", kind="action", project=None,
                     inputs={"placement_policy": json.dumps({"kind": "runpod", "engine": "comfyui", "preferences": preferences})},
                     wait=True, timeout_seconds=90, poll_seconds=0.02, read_managed_outputs=False)
@@ -270,6 +486,9 @@ def _drive(slot, tmp_path, monkeypatch, real_runtime, tuple_sources, extra_class
         (tmp_path / "provider-http-events.json").write_text(json.dumps(
             {"events": provider.events, "commands": provider.commands,
              "rejections": provider.comfy.rejections, "bridge_rejections": provider.bridge_rejections}, indent=1, default=str))
+        executor = getattr(provider, "execution_executor", None)
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=True)
         host._shutdown.set()
         worker.join(timeout=35)
         host.shutdown()
@@ -325,8 +544,10 @@ H3_REQUEST = Path(__file__).resolve().parents[1] / "fixtures" / "h3_cpu" / "requ
 
 # Slow on purpose: measured about 327 s on hosted Lanes; the suite default is 120 s.
 @pytest.mark.timeout(600)
-def test_h3_av_through_the_runpod_machine(tmp_path, monkeypatch, real_runtime, tuple_sources):
+def test_h3_av_through_the_runpod_machine(tmp_path, monkeypatch, real_runtime, tuple_sources,
+                                          pinned_h3_managed_install, pinned_worker_h3_managed_install):
     """The Matrix continuation request (57 frames, 24 fps, 1024x576 source) through the host bind."""
+    import hashlib
     import subprocess
     source = tmp_path / "source.mp4"
     subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
@@ -334,20 +555,111 @@ def test_h3_av_through_the_runpod_machine(tmp_path, monkeypatch, real_runtime, t
                     "-frames:v", "57", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
                     str(source)], check=True, timeout=120)
     request = json.loads(H3_REQUEST.read_text())
+    request["media"][0]["asset"]["id"] = "source"
+    request["prompt"] += " reference https://example.com/a?q=1"
+    # The CPU install retains every product source pin and a full H3 declared
+    # model inventory; only model bytes and the full inference environment are
+    # omitted. Restore the canonical graph recipe for the controller build.
+    monkeypatch.setattr(_engine_recipe, "load_recipe", _PRODUCT_LOAD_RECIPE)
+    registry_cache = tmp_path / "vibecomfy-registry-cache"
+    monkeypatch.setenv("VIBECOMFY_REGISTRY_CACHE", str(registry_cache))
+    request_path = tmp_path / "request.json"
+    request_path.write_text(json.dumps(request))
     assets = tmp_path / "assets.json"
-    assets.write_text(json.dumps({request["media"][0]["asset"]["id"]: str(source), "source": str(source)}))
+    assets.write_text(json.dumps({"source": str(source)}))
     h3_classes = set(json.loads((Path(__file__).resolve().parents[1]
                                  / "fixtures/h3_cpu/object_info_h3_runpod_graph_closure.json").read_text()))
-    h3_classes |= _h3_built_classes(H3_REQUEST, json.loads(assets.read_text()), tmp_path)
+    h3_classes |= _h3_built_classes(request_path, json.loads(assets.read_text()), tmp_path, registry_cache)
     def call(facade, controls, tmp):
-        return facade.video(entry="h3", request=str(H3_REQUEST), asset_map=str(assets), **controls)
+        return facade.video(entry="h3", request=str(request_path), asset_map=str(assets), **controls)
+    receipt_schema = {}
+
+    def observe_prepare(self, output_root, task, *, preparation=None):
+        manifest_path = Path(output_root) / "manifest.json"
+        if manifest_path.is_file():
+            value = json.loads(manifest_path.read_text())
+            rows = value.get("outputs") or []
+            receipt_schema.update({
+                "manifest_exists": True,
+                "managed_envelope_present": isinstance(value.get("managed_generation_result"), dict),
+                "output_rows": [{key: row.get(key) for key in ("name", "role", "output_port")}
+                                for row in rows if isinstance(row, dict)],
+                "result_manifest_file_exists": any(
+                    row.get("name") == "result_manifest" and (Path(output_root) / row.get("path", "")).is_file()
+                    for row in rows if isinstance(row, dict)),
+            })
+        else:
+            receipt_schema["manifest_exists"] = False
+        return original_prepare(self, output_root, task, preparation=preparation)
+
+    original_prepare = GenericPackHost._prepare_producer_evidence
+    monkeypatch.setattr(GenericPackHost, "_prepare_producer_evidence", observe_prepare)
+    harvested_schema = []
+    original_typed_outputs = GenericPackHost._typed_outputs
+
+    def observe_typed_outputs(self, record, descriptors, *args, **kwargs):
+        if record.id == "vibecomfy.run":
+            harvested_schema.extend({key: row.get(key) for key in ("name", "role", "filename", "output_port")}
+                                    for row in descriptors if isinstance(row, dict))
+        return original_typed_outputs(self, record, descriptors, *args, **kwargs)
+
+    monkeypatch.setattr(GenericPackHost, "_typed_outputs", observe_typed_outputs)
+    assert Path(pinned_worker_h3_managed_install[3]).resolve() != Path(
+        pinned_h3_managed_install[3]).resolve()
     with _drive(("video", "h3"), tmp_path, monkeypatch, real_runtime, tuple_sources,
-                extra_classes=h3_classes, call=call, machine_identity=True) as (client, project_id, provider, result):
+                extra_classes=h3_classes, call=call, machine_identity=True, execute_uploaded_job=True,
+                pinned_install=pinned_worker_h3_managed_install) as (client, project_id, provider, result):
+        (tmp_path / "public-facade-result-summary.json").write_text(json.dumps({
+            "ok": result.ok, "task_id": result.task_id, "kernel_attempt_id": result.kernel_attempt_id,
+            "run_dir": result.run_dir, "image_paths": result.image_paths,
+            "manifest_keys": sorted(result.manifest) if isinstance(result.manifest, dict) else None,
+            "manifest_outputs": (result.manifest or {}).get("outputs") if isinstance(result.manifest, dict) else None,
+        }, sort_keys=True, default=str))
         assert result.ok, json.dumps(result.to_dict(), default=str)[:4000]
         delivered = deliver_generation(result, client=client, out=tmp_path / "delivered", project=project_id)
         assert delivered, "nothing was delivered"
         _assert_ran_on_the_machine(provider)
-        assert client.tasks.show(result.task_id).data["state"] == "succeeded"
+        task = client.tasks.show(result.task_id)
+        assert task.data["state"] == "succeeded"
+        # Runtime's task-show projection omits auxiliary output associations;
+        # read the authoritative settled association through its public API.
+        output_result = client.tasks.list_managed_outputs(result.task_id)
+        assert output_result.ok
+        output_rows = (output_result.data.get("items", output_result.data)
+                       if isinstance(output_result.data, dict) else output_result.data)
+        if isinstance(output_rows, list) and len(output_rows) == 2 and isinstance(output_rows[0], list):
+            output_rows = output_rows[0]
+        manifests = [row for row in output_rows if isinstance(row, dict)
+                     and row.get("output_port") == "result_manifest" and row.get("role") == "manifest"]
+        assert len(manifests) == 1, [{"keys": sorted(row), "port": row.get("output_port"),
+                                     "role": row.get("role"), "name": row.get("name"),
+                                     "filename": row.get("filename")}
+                                    for row in output_rows if isinstance(row, dict)] + [
+                                        {"harvested_schema": harvested_schema},
+                                        {"host_receipt_schema": receipt_schema},
+                                        {"actual_job": provider.actual_job_result}]
+        association = manifests[0]
+        assert association["attempt_id"] == result.kernel_attempt_id
+        primary_rows = [row for row in output_rows if isinstance(row, dict) and row.get("role") == "result"
+                        and row.get("is_primary")]
+        assert len(primary_rows) == 1
+        manifest_ref = association["object_id"]
+        stored = client.get_object(manifest_ref)
+        assert stored.ok and isinstance(stored.data, bytes)
+        assert "sha256:" + hashlib.sha256(stored.data).hexdigest() == manifest_ref
+        envelope = json.loads(stored.data)
+        receipt = envelope["evidence"]["producer"]["workflow_hook_evidence"]
+        assert receipt == result.manifest["_producer_hook_evidence"]
+        view = receipt["value"]["view"]
+        assert view["references"] == []
+        assert view["prompt"] == request["prompt"]
+        assert receipt["authority"]["primary_output_sha256"] == primary_rows[0]["digest"].removeprefix("sha256:")
+        assert view["providers"]
+        assert "/tmp/" not in json.dumps(view)
+        assert result.run_dir is None and not result.image_paths
+        assert provider.actual_job_result["kind"] == "vibecomfy.run.managed"
+        assert provider.actual_job_result["managed_generation_result_path"].endswith("managed-generation-result.json")
+        assert provider.actual_job_cleanup
 
 
 def _assert_ran_on_the_machine(provider):

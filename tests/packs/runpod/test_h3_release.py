@@ -562,7 +562,19 @@ def test_real_lock_and_recipe_pins():
         "repository": "https://github.com/Comfy-Org/ComfyUI.git",
         "revision": "6bfaacc67c2103481e5f0c84d75257cd0581d86a",
     }
-    assert inputs["recipe"]["custom_nodes"] == windows["custom_nodes"]
+    from astrid.core.generation.engine_recipe import load_recipe
+
+    def pinned_nodes(platform):
+        return [
+            {"name": Path(source.relative_path).name,
+             "repository": source.pin.repository, "revision": source.pin.revision}
+            for source in load_recipe("comfyui", platform).sources
+            if Path(source.relative_path).parent.as_posix() == "runtime/ComfyUI/custom_nodes"
+        ]
+
+    assert inputs["recipe"]["custom_nodes"] == pinned_nodes("linux-x86_64-cu130")
+    assert windows["custom_nodes"] == pinned_nodes("windows-x86_64-cu130")
+    assert all(node in inputs["recipe"]["custom_nodes"] for node in windows["custom_nodes"])
     assert inputs["recipe"]["torch"] == windows["torch"]
 
 
@@ -603,7 +615,7 @@ def test_git_source_steps_resume_and_reject_drift(tmp_path):
 
     provisioner.run = record
     provisioner.sources()
-    assert sum("fetch" in c for c in commands) == 4
+    assert sum("fetch" in c for c in commands) == 2 + len(recipe["custom_nodes"])
     commands.clear()
     provisioner.sources()
     assert not any("fetch" in c or "checkout" in c for c in commands)

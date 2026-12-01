@@ -42,6 +42,9 @@ entries:
       - {name: ordinary_files, type: file_map}
 inspect_inputs: hooks.py:inspect_inputs
 build: hooks.py:build
+producer_evidence:
+  capability: example.resolved-view.v1
+  max_bytes: 4096
 publish_source: true
 """,
         encoding="utf-8",
@@ -147,6 +150,15 @@ def test_opted_in_build_returns_validated_transport(fake_workflow_pack, tmp_path
         workflows.build_transport({"transport": workflows.BuildTransport(
             remote=workflows.RemoteBuildTransport({}, {**descriptor, "sha256": "b" * 64}, {"prepared": lineage}),
         )})
+
+
+def test_producer_evidence_opt_in_is_bounded_and_projected(fake_workflow_pack):
+    row = next(row for row in workflows.workflow_entries(fake_workflow_pack) if row["id"] == "example")
+    assert row["producer_evidence"] == {"capability": "example.resolved-view.v1", "max_bytes": 4096}
+    contribution = workflows.contributions(fake_workflow_pack)[0]
+    contribution.fields["producer_evidence"] = {"capability": "example.resolved-view.v1", "max_bytes": 262145}
+    with pytest.raises(ValueError, match="producer_evidence opt-in is invalid"):
+        workflows.workflow_entries(fake_workflow_pack)
 
 
 def test_controller_resolves_handles_before_target_preflight(fake_workflow_pack, monkeypatch, tmp_path):

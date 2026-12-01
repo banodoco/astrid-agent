@@ -31,6 +31,11 @@ class EngineFacts:
     custom_node_sources: Callable[[], Mapping[str, Any]] | None = None
     probe_media: Callable[[Any], Any] | None = None
     clip_media: Callable[..., Mapping[str, Any]] | None = None
+    probe_streams: Callable[..., Any] | None = None
+    fill_filter: Callable[..., Any] | None = None
+    invocation_error: Callable[..., Exception] | None = None
+    build_transport: Callable[..., Any] | None = None
+    remote_build_transport: Callable[..., Any] | None = None
 
 
 def comfyui_facts() -> EngineFacts:
@@ -101,7 +106,14 @@ def comfyui_facts() -> EngineFacts:
                   sample_rate=probe.audio_sample_rate, has_audio=probe.audio_codec is not None)
         return plan["bounds"]
 
+    from astrid.core.generation.workflows import BuildTransport, RemoteBuildTransport
+    from astrid.core.media_framing import fill_filter, probe_streams
+    from astrid.sdk.exceptions import CapabilityInvocationError
+
     return EngineFacts(comfy_commit, locked_models, bind_model_root, build_asset_manifest, read_archive,
                        write_json_atomic, assert_no_unresolved_placeholders, measure_source_av, astrid_error,
                        run_logs, custom_node_sources=custom_node_sources,
-                       probe_media=probe_media, clip_media=clip_media)
+                       probe_media=probe_media, clip_media=clip_media,
+                       probe_streams=probe_streams, fill_filter=fill_filter,
+                       invocation_error=CapabilityInvocationError, build_transport=BuildTransport,
+                       remote_build_transport=RemoteBuildTransport)

@@ -18,16 +18,12 @@ def test_v1_continuation_binds_explicit_strength_and_sampler(tmp_path: Path, wit
         image = tmp_path / 'reference.png'
         Image.new('RGB', (32, 32)).save(image)
         assets['reference.png'] = str(image)
-        references.append({'asset': 'reference.png', 'purpose': 'appearance'})
+        references.append({'asset': 'reference.png', 'role': 'reference', 'modality': 'image'})
     request = normalize_request({
-        'version': 1, 'operation': 'continue',
-        'source': {'asset': 'source.mp4', 'range': [0, 4]},
-        'output': {'duration': 7}, 'content': {'prompt': 'Continue the shot.'},
-        'changes': {
-            'video': [{'during': [4, 7], 'area': {'full_frame': True}, 'action': 'generate'}],
-            'audio': [{'during': [4, 7], 'action': 'generate'}],
-        },
-        'references': references, 'overrides': {'guidance': 1.0, 'sampler': 'euler'},
+        'version': 2, 'duration': 7, 'continuation': True, 'prompt': 'Continue the shot.',
+        'media': [{'id': 'source', 'asset': 'source.mp4', 'role': 'timeline', 'modality': 'video',
+                   'at': {'frame': 0}, 'range': [0, 4]}, *references],
+        'settings': {'guidance': 1.0, 'sampler': 'euler'},
     })
     compiled = compile_preparation(prepare_request(request, asset_map=assets), out_dir=tmp_path / 'result')
     graph = load_bundle(compiled['workflow']['workflow.py']['path'], trust=Provenance.USER_CONFIRMED).workflow

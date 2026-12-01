@@ -19,21 +19,12 @@ from tests.local_engine_stub import local_engine_patch
 def test_compiler_archive_stages_to_comfy_input(tmp_path: Path) -> None:
     source = tmp_path / "source.mp4"
     source.write_bytes(b"fixture-video")
-    request = normalize_request(
-        {
-            "version": 1,
-            "operation": "continue",
-            "source": {"asset": "source", "range": [0, 5 / 3]},
-            "output": {"duration": 8 / 3},
-            "content": {"prompt": "The speaker finishes the sentence in the same room."},
-            "changes": {
-                "video": [{"during": [5 / 3, 8 / 3], "area": {"full_frame": True}, "action": "generate"}],
-                "audio": [{"during": [5 / 3, 8 / 3], "action": "generate"}],
-            },
-            "references": [],
-            "overrides": {},
-        }
-    )
+    request = normalize_request({
+        "version": 2, "duration": "8/3", "continuation": True,
+        "prompt": "The speaker finishes the sentence in the same room.",
+        "media": [{"id": "source", "asset": "source", "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0, "5/3"]}],
+    })
     compiled = compile_preparation(
         prepare_request(request, asset_map={"source": str(source)}),
         out_dir=tmp_path / "compiled",

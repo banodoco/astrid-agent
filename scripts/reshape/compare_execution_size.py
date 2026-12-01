@@ -11,13 +11,70 @@ from bisect import bisect_right
 from collections import Counter
 from itertools import islice
 from pathlib import Path
+from textwrap import dedent
+from typing import Any, cast
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = "astrid/core/execution/"
 HOST = PACKAGE + "generic_host.py"
 
+# Exact, one-time call-site growth approved for RS1 custody. These entries do
+# not provide a reusable line budget: only these executable snippets in these
+# scopes are removed from the comparison, and only when absent from the base.
+# Long-term host decomposition: https://github.com/banodoco/astrid-dev/issues/2324
+_RS1_RULING = "https://github.com/banodoco/astrid-dev/issues/2030#issuecomment-7266738378"
+HOST_GROWTH_ALLOWANCES = (
+    {
+        "name": "RS1 retain admitted build context", "function": "GenericPackHost._run_task_impl",
+        "lines": 4, "reason": _RS1_RULING + "; astrid-dev#2324",
+        "before": "            _assert_fixed_request_scope(record, task_data)\n",
+        "after": (
+            "            _assert_fixed_request_scope(record, task_data)\n"
+            "            from . import build_commitment as _build_commitment\n"
+            "            build_context = _build_commitment.retain_context(\n"
+            "                _admitted_task_spec(task_data).get(\"authority_context\", {}) if \"spec\" in task_data else {},\n"
+            "                task_id=task_id, attempt_id=attempt_id)\n"
+        ),
+    },
+    {
+        "name": "RS1 terminal evidence comparison",
+        "function": "GenericPackHost._run_task_impl.collect_terminal_evidence",
+        "lines": 4, "reason": _RS1_RULING + "; astrid-dev#2324",
+        "before": (
+            "                typed = self._typed_outputs(record, harvested, root,\n"
+            "                    output_root=Path(output_root) if record.id == \"rendering.render\" else None)\n"
+        ),
+        "after": (
+            "                typed = self._typed_outputs(record, harvested, root,\n"
+            "                    output_root=Path(output_root) if record.id == \"rendering.render\" else None,\n"
+            "                    **({\"generation_intent\": _task_generation_intent(task_data),\n"
+            "                        \"unselected_generation_port\": _named_raw_publication_port(task_data)}\n"
+            "                       if build_context is not None else {}))\n"
+            "                typed = _build_commitment._verify_build_outputs(build_context, typed, terminal=True)\n"
+        ),
+    },
+    {
+        "name": "RS1 deliver retained execution context", "function": "GenericPackHost._run_task_impl",
+        "lines": 1, "reason": _RS1_RULING + "; astrid-dev#2324",
+        "before": "            immutable_input_baseline = {}\n",
+        "after": (
+            "            inputs = _build_commitment._prepare_build_execution(build_context, inputs)\n"
+            "            immutable_input_baseline = {}\n"
+        ),
+    },
+    {
+        "name": "RS1 settlement output comparison", "function": "GenericPackHost._run_task_impl",
+        "lines": 1, "reason": _RS1_RULING + "; astrid-dev#2324",
+        "before": "            _bind_named_parent_output(task_data, typed_outputs)\n",
+        "after": (
+            "            _bind_named_parent_output(task_data, typed_outputs)\n"
+            "            _build_commitment._verify_build_outputs(build_context, typed_outputs)\n"
+        ),
+    },
+)
 
-def _functions(source: str) -> tuple[dict[str, list[int]], Counter[str]]:
+
+def _functions(source: str, *, nodes: dict | None = None) -> tuple[dict[str, list[int]], Counter[str]]:
     tree = ast.parse(source)
     tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
     lines = source.splitlines()
@@ -93,6 +150,8 @@ def _functions(source: str) -> tuple[dict[str, list[int]], Counter[str]]:
         def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
             name = ".".join([*self.scope, node.name])
             functions.setdefault(name, []).append(span(node))
+            if nodes is not None:
+                nodes.setdefault(name, []).append(node)
             self.scope.append(node.name)
             self.generic_visit(node)
             self.scope.pop()
@@ -119,8 +178,61 @@ def _python_source(source: Source) -> str:
     return source.decode(encoding)
 
 
+def _call_site_span(source: str, nodes: dict, scope: str, snippet: str) -> tuple[int, int] | None:
+    """Locate a unique executable statement sequence in its exact function."""
+    candidates = nodes.get(scope, [])
+    if len(candidates) != 1:
+        return None
+    owner = candidates[0]
+    lines = source.splitlines(keepends=True)
+    start = sum(map(len, lines[:owner.lineno - 1]))
+    body = "".join(lines[owner.lineno - 1:owner.end_lineno])
+    if body.count(snippet) != 1:
+        return None
+    offset = start + body.index(snippet)
+    first = source.count("\n", 0, offset) + 1
+    last = first + len(snippet.splitlines()) - 1
+    for name, definitions in nodes.items():
+        if name != scope and any(owner.lineno < node.lineno <= first <= last <= node.end_lineno
+                                 for node in definitions):
+            return None
+    actual = sorted((node for node in ast.walk(owner) if isinstance(node, ast.stmt)
+                     and first <= node.lineno and node.end_lineno <= last), key=lambda node: node.lineno)
+    expected = ast.parse(dedent(snippet)).body
+    if [ast.dump(node) for node in actual] != [ast.dump(node) for node in expected]:
+        return None
+    return offset, offset + len(snippet)
+
+
+def _without_approved_host_growth(base: str, head: str) -> str:
+    allowances = [row for row in HOST_GROWTH_ALLOWANCES
+                  if row["before"] in base and row["after"] not in base and row["after"] in head]
+    if not allowances:
+        return head
+    old_nodes, new_nodes = {}, {}
+    _functions(base, nodes=old_nodes)
+    _functions(head, nodes=new_nodes)
+    replacements = []
+    for allowance in allowances:
+        scope, before, after = allowance["function"], allowance["before"], allowance["after"]
+        if len(cast(str, after).splitlines()) - len(cast(str, before).splitlines()) != allowance["lines"]:
+            raise ValueError(f"incorrect line allowance: {allowance['name']}")
+        if (_call_site_span(base, old_nodes, scope, before) is None
+                or _call_site_span(base, old_nodes, scope, after) is not None):
+            continue
+        span = _call_site_span(head, new_nodes, scope, after)
+        if span is not None:
+            replacements.append((*span, before))
+    for start, end, before in sorted(replacements, reverse=True):
+        head = head[:start] + before + head[end:]
+    return head
+
+
 def compare(base: dict[str, Source], head: dict[str, Source]) -> list[str]:
     errors: list[str] = []
+    if HOST in head:
+        head = {**head, HOST: _without_approved_host_growth(
+            _python_source(base.get(HOST, "")), _python_source(head[HOST]))}
     old_host = _line_count(base.get(HOST, ""))
     new_host = _line_count(head.get(HOST, ""))
     if new_host > old_host:

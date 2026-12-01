@@ -9,7 +9,6 @@ sample_rate: 48000
 resolution: 1024x576
 reference_audio_default: true
 mask_polarity: black_preserve_white_edit
-branches: [source_free, audio_only, extension_context, source_backed_v2v]
 defaults:
   model: minimax_h3_ref2va_pruned_int8_convrot.safetensors
   steps: 8

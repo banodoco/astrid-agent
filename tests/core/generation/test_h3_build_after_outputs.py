@@ -55,6 +55,13 @@ def test_h3_contribution_build_and_after_outputs_end_to_end(tmp_path):
     built = entries.build_entry(entry, inputs, job_dir)
     assert built is not None and {"workflow", "bindings", "plan"} <= set(built)
     assert built["plan"]["request_digest"] and built["bindings"]
+    assert built["plan"]["resolved_job_view"]["job_digest"] == built["plan"]["job_digest"]
+    assert built["plan"]["resolved_job_view"]["compilation_digest"] == built["plan"]["compilation_digest"]
+    assert built["plan"]["resolved_job_view"]["contribution_snapshot_digest"] == built["plan"]["contribution_snapshot_digest"]
+    assert built["plan"]["resolved_job_view"]["providers"] == built["plan"]["providers"]
+    assert built["plan"]["resolved_job_view"]["provider_requirements"] == built["plan"]["provider_requirements"]
+    assert built["plan"]["resolved_job_view"]["raw_sampled_frame_count"] == 90
+    assert built["plan"]["resolved_job_view"]["delivered_frame_count"] == 96
     state = job_dir / "h3" / "build-state.json"
     assert state.is_file()
 
@@ -107,7 +114,7 @@ def test_the_run_actions_after_outputs_spec_composes_the_candidate(tmp_path):
     request = json.loads(REQUEST.read_text())
     inputs = {"request": str(REQUEST), "asset_map": {request["media"][0]["asset"]["id"]: str(source), "source": str(source)}}
     job_dir = tmp_path / "job"
-    entries.build_entry(entry, inputs, job_dir)
+    built = entries.build_entry(entry, inputs, job_dir)
     job = entries.entry_job(entry, inputs, job_dir, hooks={})
     spec = json.dumps({"entry": "h3", "job_dir": str(job_dir), "inputs": job["inputs"], "files": job["files"]})
     run = importlib.import_module("astrid.packs.vibecomfy.actions.run.run")
@@ -115,7 +122,179 @@ def test_the_run_actions_after_outputs_spec_composes_the_candidate(tmp_path):
     generated = _video(tmp_path / "generated.mp4", seconds=4.5)
     produced = after_outputs([generated])
     assert Path(produced[0]).is_file() and Path(produced[0]) != generated
+    evidence = produced.producer_evidence
+    for key in ("request_digest", "job_digest", "compilation_digest", "contribution_snapshot_digest", "canvas"):
+        assert evidence["view"][key] == built["plan"]["resolved_job_view"][key]
+    assert evidence["view"]["requested_grants"] == built["plan"]["resolved_job_view"]["requested_grants"]
+    assert "/tmp/" not in str(evidence["view"])
     assert run._after_outputs("{}") is None
+
+
+def test_settled_hook_refuses_same_digest_resolved_view_corruption(tmp_path):
+    import importlib
+
+    entry = entries.find_entry("h3")
+    source = _video(tmp_path / "source.mp4", frames=57)
+    request = json.loads(REQUEST.read_text())
+    inputs = {"request": str(REQUEST),
+              "asset_map": {request["media"][0]["asset"]["id"]: str(source), "source": str(source)}}
+    job_dir = tmp_path / "job"
+    entries.build_entry(entry, inputs, job_dir)
+    state_path = job_dir / "h3" / "build-state.json"
+    state = json.loads(state_path.read_text())
+    # Preserve every digest label and alter one view field the prior hook trusted.
+    state["plan"]["resolved_job_view"]["prompt"] = "altered while digests stay unchanged"
+    state_path.write_text(json.dumps(state))
+    job = entries.entry_job(entry, inputs, job_dir, hooks={})
+    spec = json.dumps({"entry": "h3", "job_dir": str(job_dir),
+                       "inputs": job["inputs"], "files": job["files"]})
+    run = importlib.import_module("astrid.packs.vibecomfy.actions.run.run")
+    generated = _video(tmp_path / "generated.mp4", seconds=4.5)
+    with pytest.raises(ValueError, match="authenticated preparation and compilation"):
+        run._after_outputs(spec)([generated])
+
+
+@pytest.mark.parametrize("receipt_case", ["absent-receipt", "unverified", "verified", "absent-labels"])
+def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_removal(tmp_path, monkeypatch, receipt_case):
+    import hashlib
+    import importlib
+    import shutil
+
+    # Load the actual private pack module used by the public build hook.
+    # Only the test fixture supplies hypothetical identity-matched label data;
+    # normal compilation has no receipt intake and remains untested.
+    entry = entries.find_entry("h3")
+    build = entries.entry_hooks(entry)["build"]
+    generation = build.__globals__["_shared"]("generation")
+    original_labels = generation.contribution_receipt_labels
+    original_assembly = generation.prepare_socket_assembly
+    if receipt_case in {"verified", "unverified"}:
+        from tests.packs.h3_av.test_socket_receipt_labels import fixture_receipt_for_native_snapshot
+
+        def fixture_labels(snapshot):
+            receipt, expected = fixture_receipt_for_native_snapshot(snapshot)
+            if receipt_case == "unverified":
+                with pytest.raises(ValueError, match="independent expected proof identity"):
+                    original_labels(snapshot, receipt)
+                return original_labels(snapshot)
+            return original_labels(snapshot, receipt, expected=expected)
+
+        monkeypatch.setattr(generation, "contribution_receipt_labels", fixture_labels)
+    elif receipt_case == "absent-labels":
+        def assembly_without_labels(*args, **kwargs):
+            result = original_assembly(*args, **kwargs)
+            del result["receipt_labels"]
+            return result
+
+        monkeypatch.setattr(generation, "prepare_socket_assembly", assembly_without_labels)
+
+    from astrid.sdk.results import InvocationResult, _reconstruct_generation_result
+    from tests.test_producer_evidence_f06 import _managed_payload, _write_production
+
+    prompt = "A kite with <Image 1>; reference https://example.com/a?q=1"
+    entry = entries.find_entry("h3")
+    source = _video(tmp_path / "source.mp4", frames=57)
+    request = json.loads(REQUEST.read_text())
+    request["prompt"] = prompt
+    request["media"].append({"id": "reference", "asset": {"id": "reference", "modality": "image"},
+                             "role": "reference", "modality": "image"})
+    image = tmp_path / "reference.png"
+    subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+                    "-i", "color=c=red:s=64x64", "-frames:v", "1", str(image)],
+                   check=True, timeout=120)
+    request_path = tmp_path / "request.json"
+    request_path.write_text(json.dumps(request))
+    inputs = {"request": str(request_path),
+              "asset_map": {request["media"][0]["asset"]["id"]: str(source), "source": str(source),
+                            "reference": str(image)}}
+    job_dir = tmp_path / "job"
+    built = entries.build_entry(entry, inputs, job_dir)
+    compilation = json.loads((job_dir / "h3/retained-compilation/compilation.json").read_text())
+    dry_view = built["plan"]["resolved_job_view"]
+    labels = dry_view["contribution_receipt_labels"]
+    if receipt_case == "absent-labels":
+        assert "receipt_labels" not in compilation["socket_assembly"]
+    else:
+        assert labels == compilation["socket_assembly"]["receipt_labels"]
+    assert labels["cost"]["declared_evaluations_per_step"] == dry_view["job"]["contribution_snapshot"]["document"]["cost"]
+    if receipt_case == "verified":
+        assert labels["combination_status"] == "verified"
+        assert labels["cost"]["measured_additional_evaluations"] == {
+            "step_index": 0, "value": 0, "scope": "tiny CPU test-kit step"}
+        assert labels["testkit"]["limits"] == ["synthetic projection fixture; no executed kit or live proof"]
+        assert labels["testkit"]["scope"] == "verified compilation in the CPU test kit"
+    else:
+        assert labels["combination_status"] == "untested"
+        assert labels["cost"]["measured_additional_evaluations"] is None
+        assert labels["testkit"] is None
+    assert dry_view["job"]["contribution_snapshot"]["document"]["combination_status"] == "untested"
+
+    job = entries.entry_job(entry, inputs, job_dir, hooks={})
+    spec = json.dumps({"entry": "h3", "job_dir": str(job_dir),
+                       "inputs": job["inputs"], "files": job["files"]})
+    run = importlib.import_module("astrid.packs.vibecomfy.actions.run.run")
+    after_outputs = run._after_outputs(spec)
+    generated = _video(tmp_path / "generated.mp4", seconds=4.5)
+    producer_root = tmp_path / "producer"
+    payload = _managed_payload(producer_root)
+    payload["evidence"]["producer"]["secret"] = "SENSITIVE_SENTINEL"
+    media = generated.read_bytes()
+    (producer_root / payload["outputs"][0]["path"]).write_bytes(media)
+    payload["outputs"][0].update(bytes=len(media), sha256=hashlib.sha256(media).hexdigest())
+    production = _write_production(producer_root, payload)
+    host_root = tmp_path / "host"
+    manifest = run._materialize_managed_generation_result(
+        host_root, production, task_identity="task-1", attempt_identity="attempt-1",
+        workflow_path=request_path, after_outputs=after_outputs,
+    )
+    managed = manifest["managed_generation_result"]
+    assert "secret" not in managed["evidence"]["producer"]
+    association = next(row for row in manifest["outputs"] if row["output_port"] == "result_manifest")
+    stored_envelope = (host_root / "outputs" / "managed-generation-result.json").read_bytes()
+    envelope_digest = hashlib.sha256(stored_envelope).hexdigest()
+    assert association["content_hash"] == f"sha256:{envelope_digest}"
+    # Model the Runtime CAS boundary: read back the exact bytes by the settled
+    # object digest after local scratch is gone, then parse those stored bytes.
+    cas = {association["content_hash"]: stored_envelope}
+    shutil.rmtree(job_dir)
+    shutil.rmtree(host_root)
+    shutil.rmtree(producer_root)
+    assert not any(root.exists() for root in (job_dir, host_root, producer_root))
+    stored_manifest = json.loads(cas[association["content_hash"]])
+    primary_output = next(row for row in stored_manifest["outputs"] if row.get("ordinal") == 0)
+    primary_association = {"output_port": "vibecomfy_run", "ordinal": 0, "role": "artifact",
+                           "content_hash": f"sha256:{primary_output['sha256']}", "task_id": "task-1",
+                           "attempt_id": "attempt-1"}
+    manifest_association = {"output_port": "result_manifest", "object_id": f"sha256:{envelope_digest}",
+                            "task_id": "task-1", "attempt_id": "attempt-1"}
+    raw = {"task": {"task_id": "task-1", "attempt_id": "attempt-1", "state": "succeeded", "result": {
+        "payload": {"manifest": {"managed_generation_result": stored_manifest,
+                                     "producer_hook_evidence_required": manifest["producer_hook_evidence_required"]}},
+        "result_manifest": manifest_association,
+    }}, "managed_outputs": [primary_association, manifest_association]}
+    result = InvocationResult("vibecomfy.run", "executor", "command", True,
+                              kernel_task_id="task-1", kernel_attempt_id="attempt-1", raw_result=raw)
+    reconstructed = _reconstruct_generation_result(result)
+    evidence = reconstructed.manifest["_producer_hook_evidence"]
+    view = evidence["value"]["view"]
+    assert view["contribution_receipt_labels"] == labels
+    assert view["prompt"] == prompt
+    assert built["plan"]["resolved_job_view"]["prompt"] == prompt
+    assert view["resource_estimate"] == built["plan"]["resource_estimate"]
+    assert view["providers"] == built["plan"]["providers"]
+    dry_view = built["plan"]["resolved_job_view"]
+    # The sealed view must survive settlement unchanged; only decoded
+    # reference measurements and actual delivered audio spans may enrich it.
+    assert {key: value for key, value in view.items() if key not in {"references", "audio"}} == {
+        key: value for key, value in dry_view.items() if key not in {"references", "audio"}}
+    assert {key: value for key, value in view.get("audio", {}).items()
+            if key != "actual_delivered_sample_spans"} == dry_view.get("audio", {})
+    assert len(view["references"]) == len(built["plan"]["resolved_job_view"]["references"])
+    for settled, dry_run in zip(view["references"], built["plan"]["resolved_job_view"]["references"]):
+        assert all(settled.get(key) == value for key, value in dry_run.items())
+    assert all(row["purpose"] and row["mechanism"] for row in view["references"])
+    assert "/tmp/" not in str(view)
+    assert "SENSITIVE_SENTINEL" not in str(reconstructed.to_dict())
 
 
 def test_h3_builds_the_same_request_from_the_kinds_plain_inputs(tmp_path):
@@ -135,15 +314,42 @@ def test_h3_builds_the_same_request_from_the_kinds_plain_inputs(tmp_path):
     document, assets = hooks._plain_request({"prompt": "a kite", "frames": 72, "seed": 7}, {"image_ref": "/x/look.png"}, Facts)
     assert assets == {"image_ref": "/x/look.png"}
     value = request_module.normalize_request(document).value
-    assert value["operation"] == "generate" and value["output"]["duration"] == 3.0 and value["overrides"] == {"seed": 7}
-    assert value["references"] == [{"asset": "image_ref", "purpose": "appearance"}]
+    expected = {"version": 2, "prompt": "a kite", "duration": 3.0, "settings": {"seed": 7},
+                "media": [{"id": "look", "asset": "image_ref", "role": "reference", "modality": "image"}]}
+    assert request_module.normalize_request(document).canonical == request_module.normalize_request(expected).canonical
 
     document, assets = hooks._plain_request({"prompt": "as water"}, {"video_ref": "/x/clip.mp4"}, Facts)
     assert assets == {"video_ref": "/x/clip.mp4"}
     value = request_module.normalize_request(document).value
-    assert value["operation"] == "edit" and value["source"] == {"asset": "video_ref", "range": [0.0, 2.5]}
-    assert value["output"]["duration"] == 2.5
+    expected = {"version": 2, "prompt": "as water", "duration": 2.5, "settings": {},
+                "media": [{"id": "source", "asset": "video_ref", "role": "timeline", "modality": "video",
+                           "at": {"frame": 0}, "range": [0.0, 2.5], "edit": [
+                               {"stream": "video", "during": [0.0, 2.5], "mask": {"full_frame": True}}]}]}
+    assert request_module.normalize_request(document).canonical == request_module.normalize_request(expected).canonical
 
     for bad in ({}, {"prompt": "x"}, {"prompt": "x", "image_ref": "a.png", "video_ref": "b.mp4"}, {"image_ref": "a.png"}):
         with pytest.raises(ValueError, match="request.*or a prompt with exactly one of"):
             hooks._plain_request(bad, {}, Facts)
+
+
+@pytest.mark.parametrize("change", ["request", "asset"])
+def test_h3_rebuild_refuses_different_input_without_overwriting_custody(tmp_path, change):
+    entry = entries.find_entry("h3")
+    source = _video(tmp_path / "source.mp4", frames=57)
+    request = json.loads(REQUEST.read_text())
+    asset_map = {request["media"][0]["asset"]["id"]: str(source), "source": str(source)}
+    inputs = {"request": str(REQUEST), "asset_map": asset_map}
+    job = tmp_path / "job"
+    entries.build_entry(entry, inputs, job)
+    state_path = job / "h3" / "build-state.json"
+    before = state_path.read_bytes()
+    if change == "asset":
+        source.write_bytes(source.read_bytes() + b"changed")
+    else:
+        request["prompt"] = "A different request"
+        changed_request = tmp_path / "changed.json"
+        changed_request.write_text(json.dumps(request))
+        inputs["request"] = str(changed_request)
+    with pytest.raises(ValueError, match="output directory already exists"):
+        entries.build_entry(entry, inputs, job)
+    assert state_path.read_bytes() == before

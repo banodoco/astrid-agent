@@ -1,0 +1,42 @@
+schema_version: 3
+id: fixture
+name: Independent H3 provider fixture
+version: 1.0.0
+pack_api: '2.0'
+description: CPU test provider with an ordinary preprocessing action and no H3 lowering.
+permissions:
+  - id: project_files
+    reason: Writes a generated palette image only inside the assigned output directory.
+documentation:
+  kind: none
+  reason: Test fixture; contribution points to its editorial fixture section.
+actions:
+  make_palette:
+    name: Make palette reference
+    version: 1.0.0
+    description: Make a deterministic PNG reference as an ordinary preprocessing action.
+    invocation:
+      kind: python
+      path: actions/make_palette.py
+      function: run
+    inputs: []
+    outputs:
+      - name: image
+        type: file
+        mode: create
+        path_template: '{out}/palette.png'
+        artifact_type: image/png
+    metadata:
+      adapter_family: cpu
+      resource_keys: [cpu]
+      project_scope: optional
+    resources:
+      - kind: implementation
+        path: actions/make_palette.py
+resources:
+  - kind: documentation
+    path: docs/fixture.md
+  - kind: template
+    path: templates/palette-reference.json
+  - kind: extension
+    path: extensions/h3_av.provider/palette.yaml

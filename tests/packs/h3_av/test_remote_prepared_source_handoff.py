@@ -44,17 +44,11 @@ def _controller_plan(
     source = tmp_path / "original.mp4"
     _source(source)
     document = {
-        "version": 1,
-        "operation": "edit",
-        "source": {"asset": "source", "range": [0.5, 2.0], "fit": "fit"},
-        "output": {"duration": 1.5},
-        "content": {"prompt": "Keep the selected source interval."},
-        "changes": {
-            "video": [{"during": [0, 1.5], "area": {"full_frame": True}, "action": "generate"}],
-            "audio": [],
-        },
-        "references": [],
-        "overrides": {"seed": 7, "steps": 8},
+        "version": 2, "duration": 1.5, "prompt": "Keep the selected source interval.",
+        "media": [{"id": "source", "asset": "source", "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0.5, 2.0],
+                   "edit": [{"stream": "video", "during": [0, 1.5], "mask": {"full_frame": True}}]}],
+        "settings": {"seed": 7, "steps": 8},
     }
     request = normalize_request(document)
     request_path = tmp_path / "request.json"
@@ -138,8 +132,8 @@ def test_h3_remote_handoff_archives_only_prepared_source_and_keeps_lineage(
     assert handoff["descriptor"] == publication["descriptor"]
     assert publication["events"] == ["publish", "reopen", "compile"]
     assert handoff["lineage"]["source_sha256"] == hashlib.sha256(original_bytes).hexdigest()
-    assert handoff["lineage"]["source_range"] == ["0.5", "2.0"]
-    assert handoff["lineage"]["fit"] == "fit"
+    assert handoff["lineage"]["source_range"] == ["1/2", "2"]
+    assert handoff["lineage"]["fit"] == "fill"
     assert handoff["lineage"]["request_digest"] == normalize_request(original_request).digest
 
     graph_lineage = source_asset_lineage(publication["build_plan"])
@@ -150,15 +144,15 @@ def test_h3_remote_handoff_archives_only_prepared_source_and_keeps_lineage(
         "kind": "h3_source_conform",
         "sha256": "sha256:" + handoff["descriptor"]["sha256"],
         "source_sha256": "sha256:" + hashlib.sha256(original_bytes).hexdigest(),
-        "source_range_seconds": ["0.5", "2.0"],
-        "fit": "fit",
+        "source_range_seconds": ["1/2", "2"],
+        "fit": "fill",
     }
 
     archived_handoff = json.loads(
         Path(handoff["inputs"]["asset_map"]["__astrid_h3_prepared__"]).read_text(encoding="utf-8"))
     assert archived_handoff["request_digest"] == handoff["lineage"]["request_digest"]
-    assert archived_handoff["conform"]["source"]["range_seconds"] == ["0.5", "2.0"]
-    assert archived_handoff["conform"]["output"]["fit"] == "fit"
+    assert archived_handoff["conform"]["source"]["range_seconds"] == ["1/2", "2"]
+    assert archived_handoff["conform"]["output"]["fit"] == "fill"
     assert json.loads(Path(handoff["inputs"]["request"]).read_text(encoding="utf-8")) == original_request
 
     archive_path = tmp_path / "entry-inputs.zip"
@@ -243,3 +237,107 @@ def test_remote_archive_reconstruction_builds_from_frozen_source_without_reconfo
     # The worker consumes the validated files from its input map; no call to
     # the raw original source is available after archive reconstruction.
     assert worker_inputs["asset_map"]["source"] != str(tmp_path / "original.mp4")
+
+
+def test_remote_provider_snapshot_roundtrip_never_reassembles_or_imports_provider(tmp_path, monkeypatch):
+    from astrid.core.generation import engine_facts as host_facts
+    from tests.packs.h3_av.test_provider_snapshot_integration import _engine
+
+    engine = _engine()
+    original_factory = host_facts.comfyui_facts
+    monkeypatch.setattr(host_facts, 'comfyui_facts', lambda: engine)
+    plan, _, _, _, _ = _controller_plan(tmp_path, monkeypatch)
+    transport = tmp_path / 'provider-transport'
+    transport.mkdir()
+    handoff = _h3_remote_handoff(plan, transport)
+    envelope = json.loads(Path(handoff['inputs']['asset_map']['__astrid_h3_prepared__']).read_text())
+    assert envelope['version'] == 2
+    assert envelope['contribution_snapshot']['document']['api'] == 1
+    controller_snapshot = envelope['contribution_snapshot']
+    assert 'fixture.palette' in controller_snapshot['document']['selected']
+    # The worker receives a frozen value and does not need the provider installed.
+    monkeypatch.setattr(host_facts, 'comfyui_facts', original_factory)
+    entry = entries.find_entry('h3')
+    hook = entries.entry_hooks(entry)['build']
+    contributions = hook.__globals__['_shared']('contributions')
+    monkeypatch.setattr(contributions, 'assemble_snapshot', lambda *a, **k: pytest.fail('worker reassembled provider snapshot'))
+    archive_path = tmp_path / 'provider-entry-inputs.zip'
+    write_archive(archive_path, handoff['inputs'], [
+        {'name': 'request', 'type': 'file', 'required': False},
+        {'name': 'asset_map', 'type': 'file_map', 'required': False},
+    ])
+    restored = read_archive(archive_path, tmp_path / 'provider-worker-inputs')
+    built = entries.build_entry(entry, restored, tmp_path / 'provider-worker')
+    assert built['plan']['resolved_job']['contribution_snapshot'] == controller_snapshot
+    assert built['plan']['contribution_snapshot_digest'] == controller_snapshot['digest']
+    assert any(row['id'] == 'fixture.palette' for row in built['plan']['providers'])
+
+
+def test_remote_snapshot_version_missing_changed_and_digest_refuse_before_compile(tmp_path, monkeypatch):
+    from copy import deepcopy
+
+    plan, _, _, _, _ = _controller_plan(tmp_path, monkeypatch)
+    transport = tmp_path / 'snapshot-transport'
+    transport.mkdir()
+    handoff = _h3_remote_handoff(plan, transport)
+    path = Path(handoff['inputs']['asset_map']['__astrid_h3_prepared__'])
+    original = json.loads(path.read_text())
+    hook = entries.entry_hooks(entries.find_entry('h3'))['build']
+    compiler = hook.__globals__['_shared']('compile')
+    monkeypatch.setattr(compiler, 'compile_preparation', lambda *a, **k: pytest.fail('bad remote snapshot reached compiler'))
+    cases = []
+    old = deepcopy(original)
+    old['version'] = 1
+    cases.append((old, 'prepared source envelope version is unsupported; re-prepare this request with updated controller and worker'))
+    missing = deepcopy(original)
+    missing.pop('contribution_snapshot')
+    cases.append((missing, 'prepared source is missing its contribution snapshot'))
+    changed = deepcopy(original)
+    changed['contribution_snapshot']['document']['selected'] = []
+    cases.append((changed, 'prepared source contribution snapshot invalid: H3 contribution snapshot digest or API mismatch'))
+    digest = deepcopy(original)
+    digest['contribution_snapshot']['digest'] = '0' * 64
+    cases.append((digest, 'prepared source contribution snapshot invalid: H3 contribution snapshot digest or API mismatch'))
+    for index, (envelope, message) in enumerate(cases):
+        path.write_text(json.dumps(envelope))
+        with pytest.raises(ValueError) as error:
+            entries.build_entry(entries.find_entry('h3'), handoff['inputs'], tmp_path / f'refused-worker-{index}')
+        assert str(error.value) == message
+        assert not list((tmp_path / f'refused-worker-{index}').rglob('workflow.py'))
+
+
+@pytest.mark.parametrize('field', ['repository', 'revision'])
+def test_restored_controller_snapshot_refuses_different_worker_node_identity(tmp_path, monkeypatch, field):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from astrid.core.generation import engine_facts as host_facts
+    from tests.packs.h3_av.test_provider_snapshot_integration import _engine
+
+    controller = _engine()
+    monkeypatch.setattr(host_facts, 'comfyui_facts', lambda: controller)
+    plan, _, _, _, _ = _controller_plan(tmp_path, monkeypatch)
+    transport = tmp_path / 'identity-transport'
+    transport.mkdir()
+    handoff = _h3_remote_handoff(plan, transport)
+    archive = tmp_path / 'identity-inputs.zip'
+    write_archive(archive, handoff['inputs'], [
+        {'name': 'request', 'type': 'file', 'required': False},
+        {'name': 'asset_map', 'type': 'file_map', 'required': False},
+    ])
+    restored = read_archive(archive, tmp_path / 'identity-worker-inputs')
+    sources = dict(controller.custom_node_sources())
+    key = 'ComfyUI-H3-Motion-Context-MultiRef'
+    claimed = sources[key]
+    sources[key] = replace(claimed, **{field: '1' * 40 if field == 'revision' else 'https://example.org/worker.git'})
+    worker = SimpleNamespace(**{**vars(controller), 'custom_node_sources': lambda: sources, 'extension_facts': {}})
+    monkeypatch.setattr(host_facts, 'comfyui_facts', lambda: worker)
+    hook = entries.entry_hooks(entries.find_entry('h3'))['build']
+    contributions = hook.__globals__['_shared']('contributions')
+    monkeypatch.setattr(contributions, 'assemble_snapshot', lambda *a, **k: pytest.fail('worker re-admitted providers'))
+    with pytest.raises(ValueError) as error:
+        entries.build_entry(entries.find_entry('h3'), restored, tmp_path / 'different-worker')
+    expected = [{'repository': claimed.repository, 'commit': claimed.revision}]
+    actual = [{'repository': sources[key].repository, 'commit': sources[key].revision}]
+    assert str(error.value) == (f'H3 admitted custom node sources drift: claimed {json.dumps(expected, sort_keys=True)}; '
+                                f'actual {json.dumps(actual, sort_keys=True)}; prepare the request again')
+    assert not list((tmp_path / 'different-worker').rglob('compilation.json'))

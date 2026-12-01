@@ -21,19 +21,16 @@ def _install_engine_facts() -> None:
 
 def _v1(operation: str) -> Any:
     raw: dict[str, Any] = {
-        "version": 1,
-        "operation": operation,
-        "output": {"duration": 1},
-        "content": {"prompt": "Keep the source second intact."},
-        "changes": {"video": [], "audio": []},
-        "references": [],
-        "overrides": {"seed": 42, "steps": 8},
+        "version": 2, "duration": 1, "prompt": "Keep the source second intact.",
+        "media": [], "settings": {"seed": 42, "steps": 8},
     }
     if operation == "generate":
-        raw["references"] = [{"asset": "image-0", "purpose": "appearance"}]
+        raw["media"] = [{"asset": "image-0", "role": "reference", "modality": "image"}]
     else:
-        raw["source"] = {"asset": "source", "range": [0, 1]}
+        raw["media"] = [{"id": "source", "asset": "source", "role": "timeline", "modality": "video",
+                         "at": {"frame": 0}, "range": [0, 1]}]
     return normalize_request(raw)
+
 
 
 def _v2(*, continuation: bool) -> Any:
