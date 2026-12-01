@@ -115,7 +115,8 @@ def _configure_from_environment() -> None:
             pass
 
 
-def signal_observed_group(pgid: int, signum: int, *, leader_birth: str | None) -> None:
+def signal_observed_group(pgid: int, signum: int, *, leader_birth: str | None,
+                          leader_clocks=None) -> None:
     """Recover a journalled group without granting signal authority to a PGID.
 
     Each member is revalidated by Runtime while binding its kernel signal
@@ -128,7 +129,7 @@ def signal_observed_group(pgid: int, signum: int, *, leader_birth: str | None) -
     if pgid <= 1 or pgid == platform.process_group(os.getpid()) or not leader_birth:
         raise ValueError("process group lacks a safe birth anchor")
     if sys.platform.startswith("linux"):
-        _signal_linux_observed_group(pgid, signum, leader_birth)
+        _signal_linux_observed_group(pgid, signum, leader_birth, clocks=leader_clocks)
         return
     census = _process_snapshot()
     if not census:
@@ -366,10 +367,10 @@ def _validate_linux_zombies(process, snapshot, custody, *, observed_members=(), 
             raise CleanupUncertainError("unverified zombie child or private group member")
 
 
-def _signal_linux_observed_group(pgid: int, signum: int, leader_birth: str) -> None:
+def _signal_linux_observed_group(pgid: int, signum: int, leader_birth: str, *, clocks=None) -> None:
     from .process_group import (
-        _census_complete,
         _process_snapshot,
+        _registered_census_complete,
         linux_birth_scope,
         scoped_linux_identity,
     )
@@ -377,7 +378,8 @@ def _signal_linux_observed_group(pgid: int, signum: int, leader_birth: str) -> N
     if linux_birth_scope(leader_birth) is None:
         raise OSError("legacy or unscoped process group journal cannot authorize signalling")
     snapshot = _process_snapshot()
-    if not _census_complete(snapshot):
+    if not _registered_census_complete(
+            snapshot, pgid, leader_birth, clocks=clocks, groups={pgid}, sessions={pgid}):
         raise OSError("process group census incomplete")
     members = {pid: row for pid, row in snapshot.items() if row.pgid == pgid}
     if not members:

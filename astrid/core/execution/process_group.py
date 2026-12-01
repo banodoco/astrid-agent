@@ -9,6 +9,7 @@ import select
 import subprocess
 import sys
 import time
+from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -219,6 +220,29 @@ def _census_complete(snapshot: Mapping[int, _ProcessInfo]) -> bool:
             and not getattr(snapshot, "identity_unavailable", {}))
 
 
+
+# Original synchronous identity observations for journal decisions in this
+# process. Eviction loses an optimization, never makes an unknown clock usable.
+_linux_observed_birth_clocks: OrderedDict[tuple[int, str], dict[str, Any] | None] = OrderedDict()
+
+
+def _observed_linux_birth_clock(pid: int, birth: str) -> dict[str, Any] | None:
+    clock = _linux_observed_birth_clocks.get((pid, birth))
+    return dict(clock) if clock is not None else None
+
+
+def _registered_census_complete(snapshot, pid, birth, *, clocks=None, groups=(), sessions=()) -> bool:
+    """Qualify a journal against original observations, never today's clock.
+
+    A restarted reader must supply the clock saved with the original birth.
+    An unclocked journal remains diagnostic when the census needs exclusion.
+    """
+    return _scoped_linux_census_complete(
+        snapshot, {(pid, birth)},
+        _linux_observed_birth_clocks if clocks is None else clocks,
+        groups=groups, sessions=sessions,
+    )
+
 def _classify_linux_census_scope(snapshot, observer_pid, observer_birth, observer_clock) -> None:
     """Classify scope and identity visibility without absence or custody.
 
@@ -418,7 +442,8 @@ def write_cleanup_latch(path: Path, *, notes: list[str], since: str) -> None:
     """
     try:
         pid = os.getpid()
-        info = _process_snapshot().get(pid) if sys.platform != "win32" else None
+        snapshot = _process_snapshot() if sys.platform != "win32" else {}
+        info = snapshot.get(pid)
         record = {
             "pid": pid,
             "process_birth_id": (process_birth_identity(pid) if sys.platform == "win32"
@@ -426,6 +451,9 @@ def write_cleanup_latch(path: Path, *, notes: list[str], since: str) -> None:
             "since": since,
             "notes": list(notes),
         }
+        if sys.platform.startswith("linux") and info is not None:
+            # The birth and the clock came from the same producer observation.
+            record["process_birth_clock"] = _clock_for_birth(info.birth, getattr(snapshot, "topology_clock", None))
         temporary = path.with_name(f"{path.name}.{pid}.tmp")
         temporary.write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
         os.replace(temporary, path)
@@ -465,7 +493,10 @@ def read_cleanup_latch(path: Path) -> dict[str, Any] | None:
     if sys.platform.startswith("linux") and linux_birth_scope(record.get("process_birth_id")) is None:
         return {**record, "liveness": "unverified: legacy or unscoped birth"}
     if info is None:
-        if not _census_complete(census):
+        if not _registered_census_complete(
+                census, record["pid"], record.get("process_birth_id"),
+                clocks=({(record["pid"], record.get("process_birth_id")): record["process_birth_clock"]}
+                        if "process_birth_clock" in record else None)):
             return {**record, "liveness": "unverified: incomplete census"}
         return None
     if sys.platform.startswith("linux"):
@@ -494,11 +525,20 @@ def process_birth_identity(pid: int | None = None) -> str:
         identity = platform.process_identity(process_id)
         return str(identity["birth_id"]) if identity is not None else ""
     if sys.platform.startswith("linux"):
+        before = _read_linux_clock()
         try:
             identity = scoped_linux_identity(process_id)
         except OSError:
             return ""
-        return str(identity["birth_id"]) if identity is not None else ""
+        after = _read_linux_clock()
+        birth = str(identity["birth_id"]) if identity is not None else ""
+        if birth:
+            key = (process_id, birth)
+            _linux_observed_birth_clocks.setdefault(
+                key, _clock_for_birth(birth, before) if before == after else None)
+            if len(_linux_observed_birth_clocks) > 4096:
+                _linux_observed_birth_clocks.popitem(last=False)
+        return birth
     info = _process_snapshot().get(process_id)
     return info.birth if info is not None else ""
 
@@ -916,7 +956,7 @@ def _observe_tree(process: subprocess.Popen, *, deadline: float | None = None,
                 f"parent_pid={current.ppid}, root={pid == process.pid}, "
                 f"handle={type(entry[1]).__name__ if entry is not None else 'none'})"
             )
-        if (current is None and not _census_complete(snapshot)
+        if (current is None and not _tree_census_complete(process, snapshot)
                 and not (getattr(snapshot, "exited", {}).get(pid) == birth
                          or _observation_exit_proven(process, pid, birth)
                          or (pid == process.pid and process.returncode is not None))):
@@ -1251,7 +1291,7 @@ def _signal_valid_tree_members(
     for pid, birth in reversed(tuple(members.items())):
         info = snapshot.get(pid)
         if info is None:
-            if strict and not _census_complete(snapshot) and not (
+            if strict and not _tree_census_complete(process, snapshot) and not (
                 getattr(snapshot, "exited", {}).get(pid) == birth
                 or _retained_incarnation_exited(process, pid, birth)
                 or (pid == process.pid and process.returncode is not None)

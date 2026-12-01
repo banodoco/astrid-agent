@@ -578,15 +578,31 @@ _IDLE_CHECK_INTERVAL_SECONDS = 1.0  # rides out the per-claim git preflight
 _GROUP_GRACE_SECONDS = 3.0
 
 
+
+def _host_birth_record(pid: int) -> dict[str, Any]:
+    birth = _host_birth_identity(pid)
+    record: dict[str, Any] = {"pid": pid, "process_birth_id": birth}
+    if sys.platform.startswith("linux"):
+        from astrid.core.execution.process_group import _observed_linux_birth_clock
+        clock = _observed_linux_birth_clock(pid, birth)
+        if clock is not None:
+            record["process_birth_clock"] = clock
+    return record
+
 def _descendant_snapshot(pid: int) -> dict[int, tuple[str, int]]:
     """Descendant birth/PGID pairs of *pid*; empty when it has no children."""
+    from astrid.core.execution.platform_helpers import _read_linux_clock
+    clock = _read_linux_clock()
     try:
         snapshot = _process_snapshot()
     except (CleanupUncertainError, OSError, ValueError) as exc:
         raise PackHostBootstrapError("host descendant census unavailable") from exc
     if sys.platform.startswith("linux"):
-        from astrid.core.execution.process_group import _census_complete
-        if not _census_complete(snapshot):
+        from astrid.core.execution.platform_helpers import _scoped_linux_census_complete
+        root = snapshot.get(pid)
+        births = {(pid, root.birth)} if root is not None else set()
+        clocks = {key: clock if _read_linux_clock() == clock else None for key in births}
+        if not _scoped_linux_census_complete(snapshot, births, clocks, groups={pid}, sessions={pid}):
             raise PackHostBootstrapError("host descendant census incomplete")
     descendants: dict[int, tuple[str, int]] = {}
     frontier = [pid]
@@ -696,8 +712,11 @@ def _registered_host_status(state: Mapping[str, Any]) -> str:
         snapshot = _process_snapshot()
         info = snapshot.get(pid)
         if sys.platform.startswith("linux") and info is None:
-            from astrid.core.execution.process_group import _census_complete
-            if not _census_complete(snapshot) and getattr(snapshot, "exited", {}).get(pid) != birth:
+            from astrid.core.execution.process_group import _registered_census_complete
+            clocks = ({(pid, birth): state["process_birth_clock"]} if "process_birth_clock" in state else None)
+            if (not _registered_census_complete(snapshot, pid, birth, clocks=clocks,
+                                               groups={pid}, sessions={pid})
+                    and getattr(snapshot, "exited", {}).get(pid) != birth):
                 raise PackHostBootstrapError("host absence unproved by incomplete census")
     except CleanupUncertainError as exc:
         raise PackHostBootstrapError("process census unavailable; field=registered_host") from exc
@@ -843,17 +862,22 @@ def _ps_command(pid: int) -> str:
     return probe.stdout.strip()
 
 
-def _group_survivors(pgid: int, *, leader_birth: str | None = None) -> list[int]:
+def _group_survivors(pgid: int, *, leader_birth: str | None = None, leader_clocks=None) -> list[int]:
     """Live members of *pgid* (this process excluded)."""
     try:
         census = _process_snapshot()
     except CleanupUncertainError as exc:
         raise PackHostBootstrapError("process census unavailable; field=process_group") from exc
     if sys.platform.startswith("linux"):
-        from astrid.core.execution.process_group import _census_complete, linux_birth_scope
+        from astrid.core.execution.process_group import (
+            _registered_census_complete,
+            linux_birth_scope,
+        )
         if leader_birth is not None and linux_birth_scope(leader_birth) is None:
             raise PackHostBootstrapError("legacy or unscoped host journal is diagnostic only")
-        if not _census_complete(census):
+        root = census.get(pgid)
+        birth = leader_birth or (root.birth if root is not None else None)
+        if not _registered_census_complete(census, pgid, birth, clocks=leader_clocks, groups={pgid}, sessions={pgid}):
             raise PackHostBootstrapError("process group census incomplete")
     leader = census.get(pgid)
     observed_leader_birth = (str(leader.birth) if leader is not None else
@@ -874,7 +898,8 @@ def _group_survivors(pgid: int, *, leader_birth: str | None = None) -> list[int]
     return members
 
 
-def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | None = None) -> bool:
+def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | None = None,
+                leader_clocks=None) -> bool:
     """TERM, wait, KILL the anchored group; return whether SIGKILL was sent.
 
     The leader started its own session, so the group id equals the registered pid.
@@ -889,13 +914,14 @@ def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | No
             raise PackHostBootstrapError("legacy or unscoped host journal is diagnostic only")
     grace = _GROUP_GRACE_SECONDS if grace is None else grace
     forced = False
+    clock_options = {"leader_clocks": leader_clocks} if leader_clocks is not None else {}
     for sig, wait in ((platform.TERM, grace), (platform.KILL, 3.0)):
-        if not _group_survivors(pgid, leader_birth=leader_birth):
+        if not _group_survivors(pgid, leader_birth=leader_birth, **clock_options):
             return forced
         if not leader_birth:
             raise PackHostBootstrapError("registered host group lacks a leader birth anchor")
         try:
-            signal_observed_group(pgid, sig, leader_birth=leader_birth)
+            signal_observed_group(pgid, sig, leader_birth=leader_birth, **clock_options)
             if sig == platform.KILL:
                 forced = True
         except ProcessLookupError:
@@ -903,9 +929,9 @@ def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | No
         except OSError as exc:
             raise PackHostBootstrapError("prior host group cannot be signalled safely") from exc
         deadline = time.monotonic() + wait
-        while time.monotonic() < deadline and _group_survivors(pgid, leader_birth=leader_birth):
+        while time.monotonic() < deadline and _group_survivors(pgid, leader_birth=leader_birth, **clock_options):
             time.sleep(0.05)
-    if _group_survivors(pgid, leader_birth=leader_birth):
+    if _group_survivors(pgid, leader_birth=leader_birth, **clock_options):
         raise PackHostBootstrapError("prior host group survived SIGKILL; replacement blocked")
     return forced
 
@@ -1065,7 +1091,10 @@ def _terminate_old_host(state: Mapping[str, Any], *, foreground: bool = False,
             "registered Windows host has no retained Job custody; retirement blocked" + f" ({detail})"
         )
     if status != "reused":
-        return _stop_group(int(state["pid"]), leader_birth=str(state.get("process_birth_id") or "") or None)
+        pid, birth = int(state["pid"]), str(state.get("process_birth_id") or "") or None
+        clock_options = ({"leader_clocks": {(pid, birth): state["process_birth_clock"]}}
+                         if "process_birth_clock" in state else {})
+        return _stop_group(pid, leader_birth=birth, **clock_options)
     return False
 
 
@@ -1426,7 +1455,7 @@ def _prepare_render_validation(source_path: Path, env: dict[str, str],
 # Launch state the owner holds about a parked host that the host never writes into its ready marker:
 # the process identity is compared field by field, and the launch argv pin and native launch identity
 # are verified against the live process by _parked_host_identity_matches.
-_LAUNCH_ONLY_STATE = frozenset({"pid", "process_birth_id", "launch_argv_sha256", "launch_native_identity"})
+_LAUNCH_ONLY_STATE = frozenset({"pid", "process_birth_id", "process_birth_clock", "launch_argv_sha256", "launch_native_identity"})
 
 
 @dataclass
@@ -1540,7 +1569,7 @@ class _ParkedPackHostPreparer:
         setattr(process, "_astrid_host_launch_argv", tuple(argv))
         state = {
             "launch_argv_sha256": launch_digest,
-            "pid": process.pid, "process_birth_id": _host_birth_identity(process.pid),
+            **_host_birth_record(process.pid),
             "ready_file": str(reference.ready_file), "source_checkout": str(reference.source_checkout),
             "credential_file": reference.credential_ref.removeprefix("file:"),
             "support_root": str(reference.support_root), "endpoint": reference.runtime_endpoint,
@@ -2466,8 +2495,7 @@ def ensure_pack_host(
                 "execution_profile": _execution_profile(), "execution_origins": execution_origins,
                 **expected,
                 "version": 2,
-                "pid": os.getpid(),
-                "process_birth_id": _host_birth_identity(os.getpid()),
+                **_host_birth_record(os.getpid()),
             }
             if service_launch_id := _runtime_service_launch_id(foreground=True):
                 process_state["runtime_service_launch_id"] = service_launch_id
@@ -2506,8 +2534,7 @@ def ensure_pack_host(
             "execution_profile": _execution_profile(), "execution_origins": execution_origins,
             **expected,
             "version": 2,
-            "pid": process.pid,
-            "process_birth_id": _host_birth_identity(process.pid),
+            **_host_birth_record(process.pid),
         }
         if not process_state["process_birth_id"]:
             if sys.platform == "win32":

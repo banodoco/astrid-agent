@@ -164,7 +164,9 @@ def reap_orphans(path: Path | str) -> list[str]:
             if not members:
                 continue
             for sig, wait in ((platform.TERM, 2.0), (platform.KILL, 3.0)):
-                signal_observed_group(pgid, sig, leader_birth=start)
+                clock_options = ({"leader_clocks": {(pid, start): entry["start_clock"]}}
+                                 if "start_clock" in entry else {})
+                signal_observed_group(pgid, sig, leader_birth=start, **clock_options)
                 deadline = time.monotonic() + wait
                 while time.monotonic() < deadline:
                     members = [p for p, i in pg._process_snapshot().items()
@@ -196,6 +198,9 @@ def spawn(argv: Sequence[str], **popen_kwargs: Any) -> subprocess.Popen:
     if _journal is not None:
         entry = {"pid": process.pid, "pgid": process.pid, "start": birth,
                  "task": str(popen_kwargs.get("cwd") or "")}
+        if sys.platform.startswith("linux"):
+            from astrid.core.execution.process_group import _observed_linux_birth_clock
+            entry["start_clock"] = _observed_linux_birth_clock(process.pid, birth)
         _journal_edit(_journal, lambda entries: [*entries, entry])
     return process
 
