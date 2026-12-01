@@ -499,7 +499,21 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
     _unknown(raw, {"version", "prompt", "duration", "media", "settings", "continuation", "output"}, "request")
     if raw.get("version") != 2: raise H3RequestError("version must be 2")
     prompt = raw.get("prompt")
-    if not isinstance(prompt, str) or not prompt.strip():
+    if isinstance(prompt, list) and prompt and all(isinstance(segment, Mapping) for segment in prompt):
+        segments = []
+        for index, segment in enumerate(prompt):
+            path = f"prompt[{index}]"
+            _unknown(segment, {"during", "text"}, path)
+            text = segment.get("text")
+            if not isinstance(text, str) or not text.strip():
+                raise H3RequestError(f"{path}.text must be a non-empty string")
+            during, _ = _interval(segment.get("during"), f"{path}.during", FPS)
+            # Keep authored expressions on the exact JSON wire clock until the
+            # job's measured or explicit duration is settled in preparation.
+            segments.append({"during": json_times(during), "text": text})
+        prompt = segments
+    elif not isinstance(prompt, str) or not prompt.strip():
+        # Retain the existing error for malformed scalar/array inputs.
         raise H3RequestError("prompt must be a non-empty string")
     media_raw = raw.get("media")
     if not isinstance(media_raw, list): raise H3RequestError("media must be an array")
@@ -539,9 +553,11 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
     for index, raw_item in enumerate(media_raw):
         path = f"media[{index}]"
         item = _object(raw_item, path) or {}
-        _unknown(item, {"id", "asset", "role", "modality", "at", "range", "edit", "audio", "hard"}, path)
+        _unknown(item, {"id", "asset", "role", "modality", "at", "range", "edit", "audio", "hard", "for"}, path)
         role = item.get("role")
         if role not in _ROLES: raise H3RequestError(f"{path}.role must be timeline or reference")
+        if "for" in item and role != "reference":
+            raise H3RequestError(f"{path}.for is only valid for reference occurrences")
         asset, inspected = _asset(item.get("asset"), f"{path}.asset", asset_modalities)
         modality = item.get("modality", inspected)
         if modality is not None and modality not in _MODALITIES: raise H3RequestError(f"{path}.modality must be image, video, or audio")
@@ -559,6 +575,8 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
                 occurrence["modality_inferred"] = True
         else: occurrence["inspection"] = "deferred"
         if role == "reference":
+            if "for" in item:
+                occurrence["for"] = _nonblank(item["for"], f"{path}.for")
             if any(key in item for key in ("at", "edit", "hard", "latent_pin")): raise H3RequestError(f"{path} reference entries cannot contain placement or edit fields")
             if "audio" in item:
                 if modality != "video" or type(item["audio"]) is not bool: raise H3RequestError(f"{path}.audio is only valid for video references")
@@ -674,7 +692,14 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
             duration_fraction = max(ends)
             duration = _time_value(duration_fraction)
     if duration_fraction is not None:
-        _ticks(duration_fraction, FPS, "duration")
+        end_frame = _ticks(duration_fraction, FPS, "duration")
+        if isinstance(prompt, list):
+            for index, segment in enumerate(prompt):
+                path = f"prompt[{index}].during"
+                span = [resolve_time(t, clock=FPS, end=end_frame, path=f"{path}[{i}]")
+                        for i, t in enumerate(segment["during"])]
+                if span[1] <= span[0]:
+                    raise H3RequestError(f"{path} must have end > start")
     _validate_character_swap_media(settings, occurrences, continuation)
     prefix_conflict = continuation_prefix_conflict(occurrences, continuation, duration)
     if prefix_conflict:
@@ -684,9 +709,12 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
         "Video": sum(item["role"] == "reference" and item.get("modality") == "video" for item in occurrences),
         "Audio": sum(item["role"] == "reference" and (item.get("modality") == "audio" or item.get("modality") == "video" and item.get("audio", True)) for item in occurrences),
     }
-    for kind, ordinal in re.findall(r"<(Picture|Video|Audio)\s+(\d+)>", prompt):
-        if not 1 <= int(ordinal) <= reference_counts[kind] and any(item["role"] == "timeline" for item in occurrences):
-            raise H3RequestError(f"<{kind} {ordinal}> names no reference; placed items and guides have no prompt tags")
+    prompt_texts = [segment["text"] for segment in prompt] if isinstance(prompt, list) else [prompt]
+    for index, text in enumerate(prompt_texts):
+        for kind, ordinal in re.findall(r"<(Picture|Video|Audio)\s+(\d+)>", text):
+            if not 1 <= int(ordinal) <= reference_counts[kind] and any(item["role"] == "timeline" for item in occurrences):
+                location = f"prompt[{index}].text: " if isinstance(prompt, list) else ""
+                raise H3RequestError(f"{location}<{kind} {ordinal}> names no reference; placed items and guides have no prompt tags")
     value = {"version": 2, "prompt": prompt, "duration": duration, "media": occurrences, "settings": settings, "continuation": continuation, "profile": PROFILE, "output_count": 1}
     value["canvas"] = {"width": width, "height": height}
     if lead_in != DEFAULT_LEAD_IN:
