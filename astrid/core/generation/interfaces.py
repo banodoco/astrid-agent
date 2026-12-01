@@ -74,6 +74,47 @@ class ReadinessNextAction(TypedDict):
     requires_consent: NotRequired[Literal["attach_existing"]]
 
 
+class PublicCountInput(TypedDict):
+    name: Literal["max_tokens", "token_count"]
+    kind: Literal["nonnegative_integer"]
+    value: int
+
+
+class PublicWorkflowNode(TypedDict):
+    index: int
+    public_inputs: list[PublicCountInput]
+
+
+class PublicWorkflowSemantic(TypedDict):
+    schema: str
+    source_semantic_sha256: str
+    node_count: int
+    nodes: list[PublicWorkflowNode]
+
+
+class RequirementsGap(TypedDict):
+    code: str
+    state: Literal["blocked", "unknown", "timeout", "unapproved"]
+    who: Literal["agent", "human"]
+    requirement: str | None
+    detail: NotRequired[Any]
+
+
+class RequirementsPlan(TypedDict):
+    """The producer's exact returned JSON, not a second Agent plan model."""
+
+    schema: str
+    workflow: dict[str, Any]
+    target: dict[str, Any]
+    target_observed: dict[str, Any]
+    inputs: dict[str, Any]
+    requirements: list[dict[str, Any]]
+    gaps: list[RequirementsGap]
+    bytes: dict[str, Any]
+    actions: list[dict[str, Any]]
+    digest: str
+
+
 class ReadinessEnvelope(TypedDict):
     entry: dict[str, Any] | None
     target: dict[str, Any] | None
@@ -84,6 +125,7 @@ class ReadinessEnvelope(TypedDict):
     ladder: NotRequired[ReadinessLadder]
     next_action: NotRequired[ReadinessNextAction | None]
     summary: NotRequired[str]
+    plan: NotRequired[RequirementsPlan]
 
 
 class GenerationErrorEnvelope(ReadinessEnvelope):
