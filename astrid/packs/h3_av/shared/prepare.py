@@ -404,6 +404,7 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
     if timed_guides:
         job["guides"] = timed_guides
     job = json.loads(json.dumps(json_times(job)))
+    _admit_bridge_placement(job, bindings, assets)
     from .contributions import snapshot_for_job, snapshot_from_job
     if admitted_snapshot is None:
         from .generation import native_runtime_requirements
@@ -419,6 +420,27 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
     envelope = {"job": job, "occurrence_bindings": bindings, "measurements": {digest: {key: val for key, val in row.items() if key != "_probe"} for digest, row in measurements.items()},
                 "intent": intent.value, "intent_digest": intent.digest}
     return {**envelope, "job_digest": stable_digest(envelope)}
+
+
+def _admit_bridge_placement(job: Mapping[str, Any], bindings, assets) -> None:
+    """Check both complete AV owners before admitting a native bridge."""
+    from .generation import _bridge_context_plan, _is_bridge_job
+    if not _is_bridge_job(job):
+        return
+    try:
+        context = _bridge_context_plan(job["canvas"], job["placed"], job["grants"])
+        from .compose import _decode_exact_pcm, _occurrence_source
+        preparation = {"assets": assets, "occurrence_bindings": bindings}
+        channels = None
+        for owner in context.sources:
+            audio_owner = next(row for row in job["placed"] if row["occurrence"] == owner["occurrence"] and row["stream"] == "audio")
+            path, offset = _occurrence_source(preparation, audio_owner)
+            pcm, channels = _decode_exact_pcm(path, expected_channels=channels)
+            count = audio_owner["interval"][1] - audio_owner["interval"][0]
+            if len(pcm) < (offset + count) * channels * 2:
+                raise ValueError(f"{owner['id']}: bridge source audio is short; no PCM padding is allowed")
+    except ValueError as exc:
+        raise PreparationError(str(exc)) from exc
 
 
 def _subtract_owned_interval(spans: list[list[int]], removed: list[int]) -> list[list[int]]:

@@ -88,6 +88,176 @@ def test_compile_job_missing_actual_mask_contribution_fails_before_emission(tmp_
     assert not list((tmp_path / "compiled").rglob("workflow.py"))
 
 
+def _bridge_inputs(*, left=39, right=39, gap=63, offsets=(0, 0), adapter=False):
+    from dataclasses import replace
+    from astrid.packs.h3_av.shared.generation import generation_inputs_from_bindings, REF2VA_MODEL
+
+    inputs = generation_inputs_from_bindings(references=["reference_0"], prompt="Bridge <Picture 1>.",
+        frames=left + gap + right, canvas_size=(512, 288), model=REF2VA_MODEL, steps=8, seed=123456789,
+        adapter_strength=0.7 if adapter else None)
+    placed = []
+    for label, interval, offset in zip(("clip-A", "clip-B"), ([0, left], [left + gap, left + gap + right]), offsets, strict=True):
+        placed.extend([
+            {"occurrence": label, "id": label, "modality": "video", "stream": "video", "interval": interval,
+             "source_offset": offset, "input_binding": label, "frame_count": interval[1] - interval[0]},
+            {"occurrence": label, "id": label, "modality": "video", "stream": "audio",
+             "interval": [point * 2000 for point in interval], "source_offset": offset * 2000},
+        ])
+    return replace(inputs, placed=tuple(placed))
+
+
+def _bridge_api(inputs, *, preserve_frames=39):
+    from astrid.packs.h3_av.shared.generation import build_bridge_workflow
+
+    workflow = build_bridge_workflow(inputs, preserve_frames=preserve_frames)
+    suffixes = {"video": ".mkv", "audio": ".wav", "image": ".png"}
+    bindings = {name: name + suffixes[port.media_semantics]
+                for name, port in workflow.inputs.items() if port.media_semantics}
+    return workflow, workflow.compile("api", run_inputs=bindings)
+
+
+@pytest.mark.parametrize("left,right,gap,offsets,n", [(39, 39, 63, (0, 0), 39),
+    (39, 39, 12, (0, 0), 39), (120, 90, 63, (17, 29), 39), (90, 90, 12, (0, 0), 90)])
+def test_bridge_native_edges_complete_owners_and_shared_preserve_count(left, right, gap, offsets, n):
+    workflow, api = _bridge_api(_bridge_inputs(left=left, right=right, gap=gap, offsets=offsets), preserve_frames=n)
+    context = api["bridge_context"]
+    assert context["class_type"] == "MiniMaxH3MaskedAVBridge"
+    assert context["inputs"]["latent"] == ["target", 1]
+    assert context["inputs"]["preserve_frames"] == n
+    assert context["inputs"]["start_fps"] == context["inputs"]["end_fps"] == 24
+    assert context["inputs"]["crop"] == "disabled"
+    assert api["target"]["inputs"]["length"] == 2 * n + gap
+    for side, count, offset in zip(("start", "end"), (left, right), offsets, strict=True):
+        source = api[f"bridge_{side}"]["inputs"]
+        assert (source["custom_width"], source["custom_height"], source["force_rate"]) == (512, 288, 24)
+        assert (source["start_time"], source["frame_load_cap"]) == (0, offset + count)
+        image, audio = api[f"bridge_{side}_pictures"]["inputs"], api[f"bridge_{side}_audio"]["inputs"]
+        assert image["batch_index"] == offset
+        assert image["length"] == [f"bridge_{side}_picture_coverage", 1]
+        assert api[f"bridge_{side}_picture_coverage"]["inputs"]["expression"] == f"{count} / (a == {offset + count})"
+        assert (audio["start_index"], audio["duration"]) == (offset / 24, count / 24)
+        assert context["inputs"][f"{side}_frames"] == [f"bridge_{side}_pictures", 0]
+        assert context["inputs"][f"{side}_audio"] == [f"bridge_{side}_audio", 0]
+    sampled = next(row["inputs"] for row in api.values() if row["class_type"] == "SamplerCustomAdvanced")
+    assert sampled["latent_image"] == ["bridge_context", 0]
+    assert api["bridge_generated_pictures"]["inputs"]["batch_index"] == ["bridge_context", 2]
+    assert api["bridge_picture_coverage"]["inputs"] == {
+        "expression": f"b / (a == {2 * n + gap})", "values.a": ["bridge_decoded_size", 2], "values.b": ["bridge_context", 1]}
+    assert api["bridge_start_and_gap"]["inputs"] == {"image1": ["bridge_start_pictures", 0], "image2": ["bridge_generated_pictures", 0]}
+    assert api["bridge_complete_pictures"]["inputs"] == {"image1": ["bridge_start_and_gap", 0], "image2": ["bridge_end_pictures", 0]}
+    assembled = api["bridge_assemble_audio"]["inputs"]
+    assert assembled["preserve_frames"] == ["bridge_context", 2]
+    assert assembled["target_frames"] == ["bridge_decoded_size", 2]
+    for name in ("start_frames", "start_audio", "end_frames", "end_audio"):
+        assert assembled[name] == context["inputs"][name]
+    assert api[assembled["generated_audio"][0]]["class_type"] == "VAEDecodeAudio"
+    mux = next(row["inputs"] for row in api.values() if row["class_type"] == "VHS_VideoCombine")
+    assert mux["images"] == ["bridge_complete_pictures", 0]
+    assert mux["audio"] == ["bridge_assemble_audio", 0]
+    assert mux["frame_rate"] == 24 and not mux["trim_to_audio"]
+    assert not any(row["class_type"] in {"MiniMaxH3ExistingVideoMaskedContext", "MiniMaxH3AssembleExtension"} for row in api.values())
+    facts = workflow.metadata["bridge_context"]
+    assert facts["raw_frames"] == 2 * n + gap and facts["delivered_frames"] == left + gap + right
+    assert facts["frame_map"][n: n + gap] == list(range(left, left + gap))
+    assert facts["generated_interval"] == [left, left + gap]
+    assert [row["interval"] for row in facts["owners"]] == [[0, left], [left + gap, left + gap + right]]
+    assert [row["source_range"] for row in facts["owners"]] == [[offsets[0], offsets[0] + left], [offsets[1], offsets[1] + right]]
+
+
+def test_bridge_character_swap_preserves_initializer_and_ordered_model_chain():
+    _, plain = _bridge_api(_bridge_inputs())
+    _, api = _bridge_api(_bridge_inputs(adapter=True))
+    assert api["bridge_context"] == plain["bridge_context"]
+    assert api["bridge_assemble_audio"] == plain["bridge_assemble_audio"]
+    assert api["turbo_lora"]["inputs"]["model"] == ["character_swap", 0]
+    assert api["character_swap"]["inputs"]["strength_model"] == 0.7
+    guider = next(row["inputs"] for row in api.values() if row["class_type"] == "BasicGuider")
+    shifted = api[guider["model"][0]]
+    assert shifted["inputs"]["model"] == ["turbo_lora", 0]
+    assert api["target"]["inputs"]["ref_images.ref_image_0"] == plain["target"]["inputs"]["ref_images.ref_image_0"]
+
+
+@pytest.mark.parametrize("case,message", [("left_short", "clip-A.*39 \\+ 51k"),
+    ("right_short", "clip-B.*39 \\+ 51k"), ("no_middle", "non-empty generated middle"),
+    ("invalid_run", "13-frame gap.*5 \\+ 17k"), ("missing_audio", "clip-B.*matching picture and PCM"),
+    ("wrong_audio_trim", "clip-A.*matching picture and PCM"), ("edit", "clip-A.edit.*second job"),
+    ("mask_claim", "test.provider.*bridge context masks"), ("clock", "socket clocks"),
+    ("outside_guide", "outside-guide.*sampled bridge")])
+def test_bridge_refusals_precede_graph_creation(monkeypatch, case, message):
+    from dataclasses import replace
+    from astrid.packs.h3_av.shared import generation
+
+    inputs = _bridge_inputs(left=38 if case == "left_short" else 39,
+        right=38 if case == "right_short" else 39, gap=0 if case == "no_middle" else 13 if case == "invalid_run" else 63)
+    placed = [dict(row) for row in inputs.placed]
+    if case == "missing_audio":
+        placed.pop()
+    elif case == "wrong_audio_trim":
+        placed[1]["source_offset"] = 1
+    inputs = replace(inputs, placed=tuple(placed))
+    if case == "edit":
+        inputs = replace(inputs, grants=({"id": "clip-A.edit[0]", "stream": "video", "action": "generate", "interval": [0, 1]},))
+    elif case == "mask_claim":
+        inputs = replace(inputs, socket_assembly={"mask_claims": [{"provider": "test.provider"}]})
+    elif case == "clock":
+        inputs = replace(inputs, socket_assembly={"frame_map": [0]})
+    elif case == "outside_guide":
+        inputs = replace(_bridge_inputs(left=120, right=90), guides=({"id": "outside-guide", "modality": "image", "resolved_frame": 0},))
+    monkeypatch.setattr(generation, "build_generation_workflow", lambda *a, **k: pytest.fail("must refuse before graph creation"))
+    with pytest.raises(ValueError, match=message):
+        generation.build_bridge_workflow(inputs)
+
+
+@pytest.mark.parametrize("count", [0, 38, 40, 56, 73, 89, True])
+def test_bridge_refuses_nonshared_context_count(count):
+    from astrid.packs.h3_av.shared.generation import build_bridge_workflow
+
+    with pytest.raises(ValueError, match="one shared 39 \\+ 51k"):
+        build_bridge_workflow(_bridge_inputs(left=120, right=90), preserve_frames=count)
+
+
+@pytest.mark.parametrize("samples", [None, 0, 111999, 112000, 114000])
+def test_bridge_source_audio_guard_keeps_trim_samples_and_refuses_short_sources(samples):
+    import numpy as np
+
+    _, api = _bridge_api(_bridge_inputs(offsets=(17, 29)))
+    methods = _pinned_audio_methods()
+    waveform = None if samples is None else (np.arange(2 * samples, dtype=np.float32) + 1).reshape(1, 2, samples)
+    cache = {"bridge_start": None if waveform is None else {"waveform": waveform, "sample_rate": 48000}}
+
+    def evaluate(ident):
+        if ident not in cache:
+            item = api[ident]
+            arguments = {key: evaluate(value[0]) if isinstance(value, list) else value for key, value in item["inputs"].items()}
+            cache[ident] = methods[item["class_type"]](None, **arguments)[0]
+        return cache[ident]
+
+    if samples is None or samples < 112000:
+        with pytest.raises(ValueError, match="within the audio length"):
+            evaluate("bridge_start_audio")
+    else:
+        selected = evaluate("bridge_start_audio")
+        assert selected["sample_rate"] == 48000
+        np.testing.assert_array_equal(selected["waveform"], waveform[..., 34000:112000])
+
+
+def test_bridge_emitted_bundle_roundtrip_preserves_native_contract(tmp_path):
+    from vibecomfy.security.provenance import Provenance
+    from vibecomfy.workflow_bundle import emit_bundle, load_bundle
+
+    workflow, api = _bridge_api(_bridge_inputs(left=120, right=90, offsets=(17, 29)))
+    emitted = tmp_path / "bridge" / "workflow.py"
+    emit_bundle(workflow, emitted, provenance=Provenance.AGENT_AUTHORED)
+    loaded = load_bundle(emitted, trust=Provenance.USER_CONFIRMED).workflow
+    bindings = {name: name + (".mkv" if port.media_semantics == "video" else ".png")
+                for name, port in loaded.inputs.items() if port.media_semantics}
+    assert loaded.compile("api", run_inputs=bindings) == api
+    motion = next(row for row in loaded.requirements.custom_node_refs if "ComfyUI-H3-Motion-Context-MultiRef" in row["url"])
+    assert motion["commit"] == "361624fb406b63eb6694442eac6c895fc1533a70"
+    assert {"MiniMaxH3MaskedAVBridge", "MiniMaxH3AssembleBridgeAudio"} <= set(motion["classes"])
+    assert len(loaded.outputs) == 1 and loaded.outputs[0].expected_cardinality == "one"
+
+
 @pytest.mark.parametrize("fixed", [False, True])
 def test_continuation_refuses_prefix_audio_grants_before_artifacts(tmp_path, fixed):
     import subprocess

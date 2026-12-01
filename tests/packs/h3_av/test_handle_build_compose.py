@@ -187,3 +187,103 @@ def test_h3_digest_handle_reaches_real_build_state_and_composition(tmp_path: Pat
     # after selecting [0.5, 2.5]s; check both its new and preserved locations.
     assert abs(_pulse_peak(admission["candidate"], 1.08) - 880) <= 15
     assert abs(_pulse_peak(admission["candidate"], 0.55) - 440) <= 15
+
+
+def _bridge_media_fixture(path: Path, frames: int, marker: int, *, audio=True, missing_samples=0):
+    """Every RGB frame and stereo sample has a distinct, reproducible mark."""
+    import wave
+
+    pixel = np.arange(frames * 32 * 64 * 3, dtype=np.int64).reshape(frames, 32, 64, 3)
+    pixels = ((pixel + np.arange(frames)[:, None, None, None] * 19 + marker * 31) % 251).astype(np.uint8)
+    raw = path.with_suffix(".rgb")
+    raw.write_bytes(pixels.tobytes())
+    count = frames * 2000 - missing_samples
+    index = np.arange(count, dtype=np.int64)
+    pcm = np.stack(((index * (2 * marker + 1) + marker * 83) % 60001 - 30000,
+                    (index * (2 * marker + 3) + marker * 179) % 60003 - 30001), axis=1).astype("<i2").tobytes()
+    wav = path.with_suffix(".wav")
+    with wave.open(str(wav), "wb") as handle:
+        handle.setnchannels(2)
+        handle.setsampwidth(2)
+        handle.setframerate(48000)
+        handle.writeframes(pcm)
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pixel_format", "rgb24",
+        "-video_size", "64x32", "-framerate", "24", "-i", str(raw),
+        *(["-i", str(wav)] if audio else []), "-map", "0:v:0", *(["-map", "1:a:0"] if audio else []),
+        "-c:v", "ffv1", "-level", "3", "-pix_fmt", "gbrp", *(["-c:a", "pcm_s16le"] if audio else []), str(path)],
+        check=True, capture_output=True, timeout=30)
+    return pixels.tobytes(), pcm
+
+
+def _bridge_pinned_assembler():
+    """Execute exact pinned pure method bodies; never import ComfyUI/torch."""
+    import ast
+    import logging
+    import math
+    from fractions import Fraction
+
+    digests = {"utilities": "260f52321ed07a1d90ae7c36d4e7e0f3d62eefc051b39e34f0b4cbc14a8dcdf9",
+               "extension": "787910aaf84e4b9a3dc9837ebc1cb47c7068b58098d9275b2771c1b10a532b15",
+               "timing": "01f9f2f91c8a22f7a183d1605789a118448d78efe0e778d8957e4b5538292094"}
+    trees = {}
+    for name, digest in digests.items():
+        source = (Path(__file__).parent / f"fixtures/h3_bridge_{name}_361624f.py.txt").read_bytes()
+        assert hashlib.sha256(source).hexdigest() == digest
+        trees[name] = ast.parse(source)
+
+    class Array(np.ndarray):
+        def to(self, *args, **kwargs):
+            return self
+
+    # These witnesses use exact joint AV boundaries and matching rates. A
+    # resampling or padding attempt must not be hidden by an array substitute.
+    def forbidden(*args, **kwargs):
+        raise AssertionError("this exact bridge witness must not resample or pad")
+
+    torch = SimpleNamespace(cat=lambda values, dim: np.concatenate(values, axis=dim).view(Array),
+                            nn=SimpleNamespace(functional=SimpleNamespace(pad=forbidden, interpolate=forbidden)))
+    scope = {"torch": torch, "torchaudio": None, "Fraction": Fraction, "FPS": 24,
+             "_LOG": logging.getLogger(__name__), "math": math}
+    names = {"sample_boundary_from_frames", "_bridge_timing", "_stereo_first_batch",
+             "_resample_waveform", "_fit_waveform", "_conform_waveform_length", "_canonical_audio"}
+    functions = [item for tree in trees.values() for item in tree.body
+                 if isinstance(item, ast.FunctionDef) and item.name in names]
+    exec(compile(ast.Module(body=functions, type_ignores=[]), "pinned_bridge_functions", "exec"), scope)
+    scope["ext"] = SimpleNamespace(**scope)
+    scope["boundary"] = scope["sample_boundary_from_frames"]
+    cls = next(item for item in trees["utilities"].body if isinstance(item, ast.ClassDef) and item.name == "MiniMaxH3AssembleBridgeAudio")
+    method = next(item for item in cls.body if isinstance(item, ast.FunctionDef) and item.name == "assemble")
+    # Bind the module dependencies above instead of importing model packages.
+    method.body = [item for item in method.body if not isinstance(item, (ast.Import, ast.ImportFrom))]
+    exec(compile(ast.Module(body=[method], type_ignores=[]), "pinned_bridge_assemble", "exec"), scope)
+    return scope["assemble"], Array
+
+
+def test_bridge_pinned_audio_assembler_matches_complete_owner_video_counts():
+    assemble, Array = _bridge_pinned_assembler()
+    for left, gap, right in ((39, 63, 39), (39, 12, 39), (120, 63, 90)):
+        raw = 78 + gap
+        left_wave = (np.arange(left * 2000 * 2, dtype=np.float32) + 1).reshape(1, 2, -1).view(Array)
+        right_wave = (np.arange(right * 2000 * 2, dtype=np.float32) + 600000).reshape(1, 2, -1).view(Array)
+        generated = (np.arange(raw * 2000 * 2, dtype=np.float32) + 1200000).reshape(1, 2, -1).view(Array)
+        audio = lambda wave: {"waveform": wave, "sample_rate": 48000}
+        result = assemble(None, audio(generated), audio(left_wave), audio(right_wave),
+                          np.zeros((left, 1, 1, 3)), np.zeros((right, 1, 1, 3)), raw, 39)[0]
+        expected = np.concatenate((left_wave, generated[..., 78000:(39 + gap) * 2000], right_wave), axis=-1)
+        assert result["sample_rate"] == 48000
+        assert result["waveform"].shape == (1, 2, (left + gap + right) * 2000)
+        np.testing.assert_array_equal(result["waveform"], expected)
+        # Full120/90 inputs intentionally produce273 here; the graph's picture
+        # chain is independently required to produce the same complete timeline.
+        assert left + gap + right == (273 if left == 120 else raw)
+
+
+def test_bridge_pinned_audio_assembler_refuses_wrong_raw_decoder_clock():
+    import pytest
+
+    assemble, Array = _bridge_pinned_assembler()
+    audio = lambda count: {"waveform": np.zeros((1, 2, count), dtype=np.float32).view(Array), "sample_rate": 48000}
+    for count in (282000 - 3, 282000 + 3, 0):
+        with pytest.raises(ValueError, match="decoded audio length differs"):
+            assemble(None, audio(count), audio(78000), audio(78000), np.zeros((39, 1, 1, 3)),
+                     np.zeros((39, 1, 1, 3)), 141, 39)
