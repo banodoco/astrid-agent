@@ -32,13 +32,23 @@ material used across the scene as shared in the checklist.
 
 | Need | Tool | Output | Destination |
 | --- | --- | --- | --- |
-| Reference still | `generation.generate_image` with `model=qwen-image-2512`, `mode=t2i`, `execution=local` and a prompt (local template `image/qwen_image_2512`) | Generated image file, imported as media | Shot plan `inputs.references`, or shared scene material in the checklist |
-| Edited or composited still | `generation.generate_image` with `model=qwen-image-edit`, `mode=edit`, `execution=local`, a prompt and `image_ref` set to the source image (local template `edit/qwen_image_edit`) | Edited image file, imported as media | Shot plan `inputs.references`, or shared scene material in the checklist |
+| Reference still | `astrid generate image --entry image/qwen_image_2512` with a prompt | Generated image file, imported as media | Shot plan `inputs.references`, or shared scene material in the checklist |
+| Edited or composited still | `astrid generate image --entry edit/qwen_image_edit` with a prompt and the source image via `--edit FILE` | Edited image file, imported as media | Shot plan `inputs.references`, or shared scene material in the checklist |
 | Region to change | `astrid media mask` | Mask media | Shot plan `inputs.masks` |
 | Remove baked-in letterbox bars | `astrid media crop --remove-bars` on the source media | Cropped project media | Use as the shot source or attach as `inputs.references` |
 | Voice reference | Choose and listen to a clean reference clip | Imported audio media | Record the reference as shared scene material, or in the shot plan `inputs.references` |
 | Continuity across shots | Assemble a continuity sheet of agreed looks and details | Imported image media | Mark as shared scene material in the checklist; use as a reference where needed |
 | Silent reaction | Make a 24 fps source clip from the still with a silent audio track and a matching silent WAV | Source clip and silent WAV, imported as media | Record both as scene material in the checklist |
+
+For either image entry, use `astrid generate describe --entry ENTRY --json`
+to find its writable prompt input, put the chosen value in `INPUTS.json`, and
+run the following command. For the edit, include
+`--edit FILE` with the source image. Resolve any refusal, then run the same
+command without `--dry-run` and import the resulting image file as above.
+
+```sh
+astrid generate image --entry ENTRY --inputs-json INPUTS.json --project P --placement local --out outputs/ --dry-run --json
+```
 
 For the silent reaction, a prompt or ordinary audio reference does not force
 silence. Until an admitted recipe covers it, author a v2 source-backed video
