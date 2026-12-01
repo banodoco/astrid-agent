@@ -5,32 +5,56 @@ description: Plan and review a scene with replaced characters or dialogue, shot 
 
 # Recast and re-voice a scene
 
-Start with the [scene brief](brief.md): identify what stays, what changes and
-which shots carry each line. Inspect the source, script, references and actual
-shot occurrences. Plan each shot before generating: keep the gesture or framing
-that serves the story, generate a new beat, extend a take, or open a region for
-change. Record the chosen references, mask, voice slice and intended result in
-the shot plan. Keep editorial decisions with the creator.
+## S0 — Start
 
-Use the [H3 shot guide](../SKILL.md) to select and fill a recipe, dry-run it,
-and inspect each take. For a redub, choose and listen to the voice slice, mask
-the lower face including jaw and cheeks, and match the audio and edit lengths.
-Check the actual words, last syllable, voice, picture and lip sync. A transcript
-helps locate words but does not replace listening. A reference voice is an
-influence, not a guarantee. If a line cannot fit the shot, revise the edit or
-choose longer footage; do not silently truncate it.
+## S1 — Sequencing
 
-Record takes and their coverage in the shot plan. Review each changed region
-across time and listen across cuts. Keep a shot in progress until its planned
-changes are covered; the owner judges and approves the take. Assemble approved
-shots, inspect the cut boundaries and render when asked. Use the timeline
-skills for shot planning, transcripts and review.
+Notes from the scene brief for the stage author:
 
-For a silent reaction, a prompt or an ordinary audio reference does not force
-silence. Until an admitted recipe covers the case, make a 24 fps source clip
-from the still with a silent audio track, then use a source-backed video edit
-that keeps its first four frames and a fixed silent audio replacement over the
-remaining matching span. Supply the silent WAV as the replacement, not merely
-as a voice reference. Check the delivered audio level and the picture; a
-lossy source clip does not preserve the original still bit for bit. This
-workaround requires authoring a v2 request and dry-running it.
+Describe the story and the intended changes in plain language. Identify the
+source timeline and its shot occurrences, the script and line-to-shot mapping,
+characters and voice references, and what must remain exact. For each shot,
+record the intended method, media, masks, selected voice slice and review
+criteria in its shot plan. Identify cuts that can grow and any unresolved
+creative choices. Inspect source footage and listen to each selected voice slice
+before making a take; seek the owner's judgment on the result.
+
+## S2 — Map the cut and structure
+
+## S3 — Choose a method
+
+## S4 — Source material
+
+## S5 — Voice track
+
+## S6 — Takes
+
+Notes from the scene brief for the stage author:
+
+For each shot, in scene order:
+
+1. Select its occurrence and cut, including whether it can grow. Note the source
+   range and whether a continuation's lead-in belongs in the cut.
+2. Choose the recipe: `h3:continuation` for an extension,
+   `h3:character-swap` for a replacement performance,
+   `h3:fixed-audio-redub` or `h3:shot-fixed-audio-redub` for a supplied voice
+   slice, or an edit or reference recipe from the general guide. Inspect its
+   holes with `templates show` and record the required values and their sources.
+3. Inspect the actual mask edges across the shot and listen to the chosen voice
+   slice. Check that it fits and includes the last word. Dry-run the filled
+   recipe; correct named refusals before making a take.
+4. Inspect the take across the changed region and listen for the exact words,
+   voice and sync. Trim a continuation's lead-in at assembly if the preceding
+   line already plays, so it is not heard twice. The owner approves the result.
+
+## S7 — Edit
+
+## S8 — Sound
+
+## S9 — Final review and delivery
+
+## S10 — Close-out
+
+## Look, report, get feedback
+
+## Gates
