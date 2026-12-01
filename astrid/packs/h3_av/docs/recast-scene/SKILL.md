@@ -24,12 +24,15 @@ path and reconcile before checking in. At each session start, show the same
 document again and use a fresh checkout for changes. Import source footage not
 already in project media with `astrid media import FILE --project P --json`;
 record its media ID with checklist item S0.7. Track setup with checklist
-items S0.1–S0.8. At the cadence recorded in the checklist, use [Look, report, get feedback](#look-report-get-feedback).
-Creating the checklist is the first project change: report its timeline revision
-and full time range with the constructed editor link, and ask a specific
-question about an open choice before continuing. If looking fails, state exactly
-what could not be checked and why; still ask the question without implying you
-visually reviewed the scene.
+items S0.1–S0.8. Creating the checklist is the first project change. Before
+reporting it, attempt a visual inspection of the current source timeline: load
+the [timeline visualization skill](../../../timeline/docs/visualize/SKILL.md),
+run `timelines visualize T --project P --preset overview`, and open the generated
+page. Then report the timeline revision and full time range with the constructed
+editor link, and ask a specific question about an open choice. If visualization
+fails, state exactly what failed and what could not be checked; still report the
+change and ask the question without implying you visually reviewed the scene.
+At the cadence recorded in the checklist, use [Look, report, get feedback](#look-report-get-feedback).
 
 ## S1 — Sequencing
 
