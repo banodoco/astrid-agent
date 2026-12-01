@@ -645,6 +645,16 @@ class _Observer:
                 self.findings.add(f'write outside managed scratch: {target}')
                 raise PermissionError(str(target))
             if not writing:
+                if not follow_symlinks:
+                    # Retain the existing HOME policy for a link's destination
+                    # text, but never traverse that final link. In particular,
+                    # a scratch self-link is valid metadata, not a loop error.
+                    try:
+                        link = os.readlink(target)
+                    except OSError:
+                        pass
+                    else:
+                        spellings.append(self._root_anchor(target.parent / link))
                 candidate = self._user_folder_target(target, spellings, traversed)
                 if candidate is not None:
                     self.findings.add(f'user-folder read: {candidate}')

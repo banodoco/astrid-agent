@@ -138,7 +138,9 @@ pre-existing HOME bind aliases and inherited descriptors receive the same
 refusal; scratch aliases remain usable, including scratch beneath HOME.
 
 Non-following reads classify the final directory entry without traversing its
-referent: `readlink` and `lstat` can inspect a scratch self-link. Unlink and rename
+referent: `readlink` and `lstat` can inspect a scratch self-link. The final
+link text still participates in the HOME policy, preserving existing refusals
+for public links naming HOME without traversing their final referents. Unlink and rename
 classify the entries they change; `utime(..., follow_symlinks=False)` classifies
 the link metadata. These checks precede mutation, including native aliases and
 directory-fd forms. Linux `dir_fd=-100` (`AT_FDCWD`) uses the current directory.
