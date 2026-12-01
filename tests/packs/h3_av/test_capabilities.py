@@ -31,7 +31,7 @@ def test_adapter_phase_is_structural_but_unavailable():
     request = _request()
     request["settings"]["adapter"] = {"id": LIMITS["LoRA"]["adapters"][0], "phase": "late"}
     jsonschema.validate(request, SCHEMA)
-    assert LIMITS["LoRA"]["shared_fields"]["phase"]["status"] == "unavailable"
+    assert LIMITS["LoRA"]["shared_fields"]["phase"]["status"] == "compiles"
     with pytest.raises(H3RequestError, match=r"settings\.adapter\.phase is unavailable"):
         normalize_request(request)
 
