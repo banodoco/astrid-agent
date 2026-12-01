@@ -79,6 +79,7 @@ from astrid.core.execution.host_render_support import (
     _route_omitted_selector, _defer_readiness, _command_visualize_lease,
     _invoke_visualize_lease, _render_preflight, _remotion_selected,
     _refresh_render_record, _recompute_render_selection,
+    _prepare_action_environment, _network_admission,
 )
 from astrid.core.execution.worker_admission import (
     _capability_digest,
@@ -9784,12 +9785,7 @@ class GenericPackHost:
             )
         }
         explicit = dict(explicit_env or {})
-        if record.definition.metadata.get("action_invocation"):
-            explicit["ASTRID_ACTION_ID"] = record.id
-            explicit["ASTRID_ACTION_ENV_ALLOWLIST"] = json.dumps(
-                list(declared), separators=(",", ":")
-            )
-        explicit.pop("ASTRID_VIBECOMFY_EXECUTION_REQUEST_JSON", None)
+        _prepare_action_environment(record, declared, explicit)
         # A worker may deliberately execute a qualified, local VibeComfy
         # snapshot rather than the normal published dependency pin.  The
         # candidate is selected only by the digest-bound readiness profile; never
@@ -12601,23 +12597,9 @@ class GenericPackHost:
         # Every network attempt gets a fresh host-issued nonce.  It is part of
         # the immutable admission presented to an observable broker, so a
         # handshake captured from another task cannot be replayed.
-        network_admission = {
-            "task_id": task_id,
-            "attempt_id": attempt_id,
-            "fence": fence,
-            "capability_digest": (_capability_digest(record.definition.to_dict())
-                                  if captured_record is not None else record.capability_digest),
-            "source_digest": execution_source_digest or run_source_digest,
-            "dependency_digest": record.dependency_digest,
-            "selected_pack_map": (captured_pack_map if captured_pack_map is not None
-                                  else self._selected_pack_map(record)),
-            "verified_pack_relocations": verified_pack_relocations,
-            "version": record.definition.version,
-            "source_root": str(record.source_root),
-            "source_roots": [str(root) for root in _admitted_source_roots(record.source_root, record.definition)],
-            "network_nonce": secrets_module.token_urlsafe(24),
-            "allowed_routes": list((_network_policy(record) or {}).get("allowed_routes", (_network_policy(record) or {}).get("allowed_destinations", ()))),
-        }
+        network_admission = _network_admission(self, task_id, attempt_id, fence, record, captured_record,
+                                               execution_source_digest, run_source_digest, captured_pack_map,
+                                               verified_pack_relocations)
         cancel_signal = _terminal["cancel_signal"]
         managed_adapter = _ManagedTaskAdapter(
             cancel_signal,

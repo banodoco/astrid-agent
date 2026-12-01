@@ -8,6 +8,41 @@ from typing import Any
 from runtime_protocol.dirfd import filesystem
 
 
+def _prepare_action_environment(record, declared, explicit):
+    if record.definition.metadata.get("action_invocation"):
+        explicit["ASTRID_ACTION_ID"] = record.id
+        explicit["ASTRID_ACTION_ENV_ALLOWLIST"] = json.dumps(
+            list(declared), separators=(",", ":")
+        )
+    explicit.pop("ASTRID_VIBECOMFY_EXECUTION_REQUEST_JSON", None)
+
+
+def _network_admission(self, task_id, attempt_id, fence, record, captured_record,
+                       execution_source_digest, run_source_digest, captured_pack_map,
+                       verified_pack_relocations):
+    from astrid.core.execution.generic_host import (
+        _admitted_source_roots, _network_policy, _capability_digest, secrets_module,
+    )
+
+    return {
+        "task_id": task_id,
+        "attempt_id": attempt_id,
+        "fence": fence,
+        "capability_digest": (_capability_digest(record.definition.to_dict())
+                              if captured_record is not None else record.capability_digest),
+        "source_digest": execution_source_digest or run_source_digest,
+        "dependency_digest": record.dependency_digest,
+        "selected_pack_map": (captured_pack_map if captured_pack_map is not None
+                              else self._selected_pack_map(record)),
+        "verified_pack_relocations": verified_pack_relocations,
+        "version": record.definition.version,
+        "source_root": str(record.source_root),
+        "source_roots": [str(root) for root in _admitted_source_roots(record.source_root, record.definition)],
+        "network_nonce": secrets_module.token_urlsafe(24),
+        "allowed_routes": list((_network_policy(record) or {}).get("allowed_routes", (_network_policy(record) or {}).get("allowed_destinations", ()))),
+    }
+
+
 def _route_omitted_selector(selection: dict[str, Any], timeline: Any) -> bool:
     """Refine a host-chosen selection and report whether availability must be checked.
 
