@@ -123,6 +123,13 @@ class Film:
             {"id": "a", "at": 0, "track": "A1", "clipType": "media", "asset": "tone", "from": 0, "to": 4, "speed": 1, "volume": 1},
         ]
 
+    def sdk_clips(self) -> list[dict[str, Any]]:
+        """The same film as ``media_clips`` in the shape ``timelines add-media`` writes: audio is ``clipType: 'audio'``."""
+        clips = self.media_clips()
+        clips[2] = {"id": "a", "at": 0, "track": "A1", "clipType": "audio", "asset": "tone", "hold": 4, "from": 0, "to": 4,
+                    "speed": 1, "volume": 1}
+        return clips
+
     # -- the App's render request ---------------------------------------------------------------
     def catalog_row(self) -> dict[str, Any]:
         status, body = self.request("GET", "/v1/capabilities?limit=200")
@@ -229,6 +236,27 @@ def test_a_media_only_render_without_remotion_pins_revision_r_and_is_rendered_by
     for at in ("0.5", "1.5"):
         frame = _frame(video, at)
         assert _distance(frame, R_COLOUR) < _distance(frame, R1_COLOUR), (at, frame)
+
+
+def test_an_sdk_shaped_film_with_an_audio_clip_is_rendered_by_ffmpeg_without_remotion(world, tmp_path):
+    film, host = world
+    # The SDK writes sound as clipType 'audio'. The router asks rendering.ffmpeg whether it accepts the film; it does.
+    film.publish(film.sdk_clips(), film.assets)
+    task_id = film.admit()
+
+    settled = host.run(once=True)
+
+    assert len(settled) == 1
+    task = film.task(task_id)
+    assert task["state"] in ("completed", "succeeded"), task
+    assert task["result"]["renderer_selection"]["selector"] == "rendering.ffmpeg"
+    videos = [item for item in task["result"]["outputs"] if str(item.get("media_type", "")).startswith("video")]
+    status, content = film.request("GET", f"/v1/objects/{videos[0]['digest']}")
+    assert status == 200 and isinstance(content, bytes)
+    video = tmp_path / "sdk.mp4"
+    video.write_bytes(content)
+    assert _streams(video) == {("video", "h264"), ("audio", "aac")}
+    assert _mean_volume(video) > -60
 
 
 def test_a_task_selecting_remotion_is_admitted_and_then_fails_with_the_remotion_reason(world):

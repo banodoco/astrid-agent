@@ -106,8 +106,8 @@ def comfyui_facts() -> EngineFacts:
                   sample_rate=probe.audio_sample_rate, has_audio=probe.audio_codec is not None)
         return plan["bounds"]
 
-    from astrid.core.media_framing import fill_filter, probe_streams
     from astrid.core.generation.workflows import BuildTransport, RemoteBuildTransport
+    from astrid.core.media_framing import fill_filter, probe_streams
     from astrid.sdk.exceptions import CapabilityInvocationError
 
     return EngineFacts(comfy_commit, locked_models, bind_model_root, build_asset_manifest, read_archive,
