@@ -11,6 +11,15 @@ from astrid.core.execution import custody_broker as custody
 from astrid.core.execution import process_group as groups
 
 
+_CLOCK = {"boot_id": "boot", "pidns_inode": 1234, "time_ns_inode": 7,
+          "boottime_offset_ns": 0, "clock_ticks_per_second": 100}
+
+
+class _ClockedSnapshot(dict):
+    """Model a synchronous census whose original row reads had this clock."""
+    topology_clock = _CLOCK
+
+
 def _observed_process(monkeypatch, *, root_birth="proc-start-ticks:100;boot:boot;pidns:1234", child_birth="proc-start-ticks:500;boot:boot;pidns:1234"):
     monkeypatch.setattr(groups.sys, "platform", "linux")
     observations = []
@@ -23,15 +32,20 @@ def _observed_process(monkeypatch, *, root_birth="proc-start-ticks:100;boot:boot
             _handles={}, observe=lambda live: observations.append(dict(live)),
         ),
     )
+    monkeypatch.setattr(groups.process_binding, "observation_clock", lambda: dict(_CLOCK), raising=False)
+    # Model the original reads, before keeping the observed birth tokens.
+    for pid, birth in ((100, root_birth), (200, child_birth)):
+        observed, clock = groups._capture_linux_birth(lambda _pid: birth, pid)
+        groups._remember_linux_birth(process._astrid_custody, pid, observed, clock)
     return process, observations
 
 
 def _replacement_snapshot(*, child_birth="proc-start-ticks:900;boot:boot;pidns:1234", child_parent=1):
-    return {
+    return _ClockedSnapshot({
         100: groups._ProcessInfo(100, 1, 100, "proc-start-ticks:100;boot:boot;pidns:1234"),
         200: groups._ProcessInfo(200, child_parent, 200, child_birth),
         300: groups._ProcessInfo(300, 200, 200, "proc-start-ticks:901;boot:boot;pidns:1234"),
-    }
+    })
 
 
 def test_later_linux_pid_without_handle_retires_only_the_old_incarnation(monkeypatch):
@@ -117,6 +131,23 @@ def test_later_birth_does_not_bypass_an_unproved_retained_handle(monkeypatch):
     assert process._astrid_tree_members[200] == "proc-start-ticks:500;boot:boot;pidns:1234"
 
 
+def _model_registration_clock(monkeypatch):
+    # These existing tests model PID reuse while retaining real kernel pidfds.
+    # Supply explicit modeled clock inputs; this is NOT a native clock witness.
+    _, boot, namespace = groups.linux_birth_scope(groups.process_birth_identity())
+    clock = {**_CLOCK, "boot_id": boot, "pidns_inode": int(namespace)}
+    monkeypatch.setattr(groups.process_binding, "observation_clock", lambda: dict(clock), raising=False)
+
+
+def _original_registration_birth(owner, pid):
+    birth, clock = groups._capture_linux_birth(groups.process_birth_identity, pid)
+    assert clock is not None
+    # Merely read the modeled birth. register() must capture its own original
+    # binding receipt; no test-side write to the private provenance map.
+    assert (pid, birth) not in owner._linux_birth_clocks
+    return birth
+
+
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux pidfds")
 @pytest.mark.parametrize("released", [False, True])
 def test_registration_replaces_only_a_proven_exited_pidfd(monkeypatch, released):
@@ -124,7 +155,8 @@ def test_registration_replaces_only_a_proven_exited_pidfd(monkeypatch, released)
     old = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
     replacement = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
     try:
-        birth = groups.process_birth_identity(old.pid)
+        _model_registration_clock(monkeypatch)
+        birth = _original_registration_birth(owner, old.pid)
         owner.register(old.pid, birth)
         old_descriptor = owner._handles[old.pid][1]
         old.kill()
@@ -142,7 +174,10 @@ def test_registration_replaces_only_a_proven_exited_pidfd(monkeypatch, released)
                             later_birth if pid == old.pid else real_identify(pid))
         monkeypatch.setattr(groups.platform, "pidfd_open", lambda pid:
                             real_open(replacement.pid if pid == old.pid else pid))
+        assert _original_registration_birth(owner, old.pid) == later_birth
         owner.register(old.pid, later_birth)
+        assert owner._linux_birth_clocks[(old.pid, later_birth)] == owner._linux_birth_clocks[(old.pid, birth)]
+        assert owner._linux_birth_clocks[(old.pid, birth)] is not None
         new_descriptor = owner._handles[old.pid][1]
         assert owner._handles[old.pid][0] == later_birth
         assert isinstance(new_descriptor, int)
@@ -165,13 +200,17 @@ def test_registration_keeps_a_live_old_handle_at_a_later_numeric_pid(monkeypatch
     owner = custody.ProcessCustody()
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
     try:
-        birth = groups.process_birth_identity(child.pid)
+        _model_registration_clock(monkeypatch)
+        birth = _original_registration_birth(owner, child.pid)
         owner.register(child.pid, birth)
         entry = owner._handles[child.pid]
         tick, boot, namespace = groups.linux_birth_scope(birth)
         monkeypatch.setattr(groups.platform, "pidfd_open", lambda *_: pytest.fail("rebound a live handle"))
+        later = groups.platform.linux_birth_id(str(int(tick) + 1), boot_id=boot, pidns_inode=int(namespace))
+        monkeypatch.setattr(groups, "process_birth_identity", lambda *_: later)
+        assert _original_registration_birth(owner, child.pid) == later
         with pytest.raises(custody.CustodyError, match="registered process identity was reused"):
-            owner.register(child.pid, groups.platform.linux_birth_id(str(int(tick) + 1), boot_id=boot, pidns_inode=int(namespace)))
+            owner.register(child.pid, later)
         assert owner._handles[child.pid] == entry
         assert child.poll() is None
     finally:
@@ -215,3 +254,49 @@ def test_legacy_group_journal_never_authorizes_signal(monkeypatch, legacy):
     monkeypatch.setattr(groups, "_process_snapshot", lambda: pytest.fail("legacy journal reached census"))
     with pytest.raises(OSError, match="legacy or unscoped"):
         platform_helpers._signal_linux_observed_group(1234, 15, legacy)
+
+
+@pytest.mark.parametrize("fault", ["old-live", "old-clock-missing", "new-clock-missing",
+                                  "new-clock-changed", "new-receipt-ineligible", "binding-clock-changed"])
+def test_direct_replacement_refusal_preserves_original_entry(tmp_path, monkeypatch, fault):
+    monkeypatch.setattr(groups.sys, "platform", "linux")
+    owner = custody.ProcessCustody(scope_root=tmp_path)
+    old = "proc-start-ticks:100;boot:boot;pidns:1234"
+    new = "proc-start-ticks:200;boot:boot;pidns:1234"
+    owner._handles[200] = (old, 76)
+    owner._linux_birth_clocks[(200, old)] = None if fault == "old-clock-missing" else dict(_CLOCK)
+    if fault == "new-receipt-ineligible":
+        owner._linux_birth_clocks[(200, new)] = None
+    closes, reads = [], []
+    owner._pidfd_exit_proofs[200] = SimpleNamespace(
+        exited=lambda fd: fd == 76 and fault != "old-live", close=lambda: closes.append("watch"))
+    real_close = custody.os.close
+    monkeypatch.setattr(custody.os, "close",
+                        lambda fd: closes.append(fd) if fd == 76 else real_close(fd))
+    monkeypatch.setattr(groups.platform, "pidfd_open", lambda *_: pytest.fail("unproved replacement admitted"))
+    def identify(pid):
+        reads.append(pid)
+        return new
+    monkeypatch.setattr(groups, "process_birth_identity", identify)
+    samples = []
+    def clock():
+        samples.append(1)
+        if fault == "new-clock-missing":
+            return None
+        if fault == "new-clock-changed" or (fault == "binding-clock-changed" and len(samples) > 2):
+            return {**_CLOCK, "time_ns_inode": 8}
+        return dict(_CLOCK)
+    monkeypatch.setattr(groups.process_binding, "observation_clock", clock, raising=False)
+    with pytest.raises(custody.CustodyError, match="reused|replacement birth clock changed"):
+        owner.register(200, new)
+    assert owner._linux_birth_clocks[(200, old)] == (None if fault == "old-clock-missing" else _CLOCK)
+    if fault == "binding-clock-changed":
+        assert owner._handles[200] == (old, custody._PIDFD_RELEASED)
+        assert owner.retained_incarnation_exited(200, old)
+        assert closes == ["watch", 76]
+    else:
+        assert owner._handles[200] == (old, 76)
+        assert closes == []
+    assert not owner.retained_incarnation_exited(200, new)
+    if fault == "old-live":
+        assert reads == []

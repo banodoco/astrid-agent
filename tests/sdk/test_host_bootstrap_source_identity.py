@@ -267,6 +267,15 @@ def test_bootstrap_passes_inventory_identity_and_restarts_on_change(monkeypatch,
     ready: dict = {}
     launches: list[list[str]] = []
     terminated: list[dict] = []
+    birth = "birth-1"
+    if host_bootstrap.sys.platform.startswith("linux"):
+        from astrid.core.execution import process_group as groups
+        birth = "proc-start-ticks:100;boot:12345678-1234-4234-8234-123456789abc;pidns:42"
+        # This is an idle fake launch, not a census of the hosted runner.
+        # Keep the actual idle traversal and its completeness guard in use.
+        monkeypatch.setattr(host_bootstrap, "_process_snapshot", lambda: groups._Census({
+            4242: groups._ProcessInfo(4242, 1, 4242, birth, uid=os.getuid(), session=4242),
+        }))
 
     class FakeProcess:
         pid = 4242
@@ -288,7 +297,7 @@ def test_bootstrap_passes_inventory_identity_and_restarts_on_change(monkeypatch,
         ready.update({
             "status": "ready",
             "pid": 4242,
-            "process_birth_id": "birth-1",
+            "process_birth_id": birth,
             "python_executable": os.path.abspath(__import__("sys").executable),
             "endpoint": "http://runtime.test",
             "executor_id": host_bootstrap.PACK_HOST_ACTOR,
@@ -313,7 +322,7 @@ def test_bootstrap_passes_inventory_identity_and_restarts_on_change(monkeypatch,
     monkeypatch.setattr(host_bootstrap, "_read_object", fake_read)
     monkeypatch.setattr(host_bootstrap, "_write_object", fake_write)
     _mock_host_launch(monkeypatch, fake_popen)
-    monkeypatch.setattr(host_bootstrap, "_host_birth_identity", lambda _pid: "birth-1")
+    monkeypatch.setattr(host_bootstrap, "_host_birth_identity", lambda _pid: birth)
     # This inventory projection case substitutes OS identity; native command
     # reuse and refusal are exercised by the structured observation cases.
     monkeypatch.setattr(host_bootstrap, "_registered_host_status", lambda state: "ours")
@@ -492,6 +501,22 @@ def test_bootstrap_stops_on_correlated_terminal_registration_failure(
     ready: dict[str, object] = {}
     launches: list[list[str]] = []
     terminated: list[dict[str, object]] = []
+    birth = "birth-failed"
+    if host_bootstrap.sys.platform.startswith("linux"):
+        from astrid.core.execution import process_group as groups
+        birth = "proc-start-ticks:100;boot:12345678-1234-4234-8234-123456789abc;pidns:42"
+        # Represent the fake process at the native observation boundary,
+        # allowing the real locked registration classifier to validate it.
+        identity = {"pid": 4242, "uid": os.getuid(), "parent_pid": 1,
+                    "process_group": 4242, "session_id": 4242, "birth_id": birth}
+        monkeypatch.setattr(host_bootstrap, "_process_snapshot", lambda: groups._Census({
+            4242: groups._ProcessInfo(4242, 1, 4242, birth, uid=os.getuid(), session=4242),
+        }))
+        original_identity = groups.platform.process_identity
+        monkeypatch.setattr(groups.platform, "process_identity",
+                            lambda pid, **kw: dict(identity) if pid == 4242 else original_identity(pid, **kw))
+        import shlex
+        monkeypatch.setattr(host_bootstrap, "_ps_command", lambda pid: shlex.join(launches[-1]))
 
     class FakeProcess:
         pid = 4242
@@ -513,7 +538,7 @@ def test_bootstrap_stops_on_correlated_terminal_registration_failure(
                 "status": "failed",
                 "terminal": True,
                 "pid": 4242,
-                "process_birth_id": "birth-failed",
+                "process_birth_id": birth,
                 "error": {
                     "code": "registration_unavailable",
                     "request_id": "request-bootstrap-1",
@@ -526,7 +551,7 @@ def test_bootstrap_stops_on_correlated_terminal_registration_failure(
     monkeypatch.setattr(host_bootstrap, "_read_object", fake_read)
     _mock_host_launch(monkeypatch, fake_popen)
     monkeypatch.setattr(
-        host_bootstrap, "_host_birth_identity", lambda _pid: "birth-failed"
+        host_bootstrap, "_host_birth_identity", lambda _pid: birth
     )
     monkeypatch.setattr(
         host_bootstrap,
@@ -543,6 +568,22 @@ def test_bootstrap_stops_on_correlated_terminal_registration_failure(
     assert "request-bootstrap-1" in str(caught.value)
     assert len(launches) == 1
     assert len(terminated) == 1
+
+
+def test_linux_partial_census_does_not_report_host_idle(monkeypatch):
+    from astrid.core.execution import process_group as groups
+    monkeypatch.setattr(host_bootstrap.sys, "platform", "linux")
+    birth = "proc-start-ticks:100;boot:12345678-1234-4234-8234-123456789abc;pidns:42"
+    census = groups._Census({
+        4242: groups._ProcessInfo(4242, 1, 4242, birth, uid=501, session=4242),
+    })
+    census.status = "partial"
+    census.unknown[9000] = "Linux PID namespace observation unavailable"
+    census.failure = "Linux proc census partial"
+    monkeypatch.setattr(host_bootstrap, "_process_snapshot", lambda: census)
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="descendant census incomplete"):
+        host_bootstrap._descendant_snapshot(4242)
+    assert not host_bootstrap._host_idle(4242)
 
 
 def test_bootstrap_refuses_runtime_health_without_ok_status(
