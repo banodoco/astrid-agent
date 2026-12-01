@@ -19,18 +19,43 @@ from importlib import metadata
 from pathlib import Path
 from typing import Any
 
-from astrid.core.pack.identity import _validate_pin, pack_digest, read_pin
-from astrid.core.pack.install import PackInstallError, _git_source
-from astrid.core.pack.release_manifest import (
-    _default_pins,
-    install_release_manifest,
-    installed_release_manifest,
-    load_release_manifest,
-    release_pins,
-    verify_release_default,
-)
-from astrid.core.pack.transaction import group_read_lock, read_group, rollback_group
 from astrid.installer.core import absolute
+
+# The pack machinery needs third-party packages that the stdlib-only installer bootstrap does not have, while
+# this module runs in the installed version's own environment. Bind it on first use so that importing every
+# installer module (the bootstrap's cold-import check) stays stdlib-only.
+
+
+def _load() -> None:
+    global _validate_pin, pack_digest, read_pin, PackInstallError, _git_source, _default_pins, install_release_manifest, installed_release_manifest, load_release_manifest, release_pins, verify_release_default, group_read_lock, read_group, rollback_group
+    if "read_group" in globals():
+        return
+    from astrid.core.pack.identity import _validate_pin, pack_digest, read_pin
+    from astrid.core.pack.install import PackInstallError, _git_source
+    from astrid.core.pack.release_manifest import (
+        _default_pins,
+        install_release_manifest,
+        installed_release_manifest,
+        load_release_manifest,
+        release_pins,
+        verify_release_default,
+    )
+    from astrid.core.pack.transaction import group_read_lock, read_group, rollback_group
+
+
+_PACK_NAMES = frozenset({
+    "_validate_pin", "pack_digest", "read_pin", "PackInstallError", "_git_source", "_default_pins",
+    "install_release_manifest", "installed_release_manifest", "load_release_manifest", "release_pins",
+    "verify_release_default", "group_read_lock", "read_group", "rollback_group",
+})
+
+
+def __getattr__(name: str) -> Any:
+    """Module attribute access (and a test patching a name) binds the pack machinery first."""
+    if name in _PACK_NAMES:
+        _load()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 _RECEIPT = "default-packs.json"
 _PREPARED = "default-packs-prepared.json"
@@ -39,6 +64,7 @@ _SCHEMA = "astrid-installed-defaults/v1"
 
 def _read_record(path: Path, *, required: bool = False) -> dict:
     """Receipts cannot follow aliases or silently accept duplicate JSON keys."""
+    _load()
     from runtime_protocol import platform
 
     def unique(pairs):
@@ -105,6 +131,7 @@ def _collection() -> Path:
 
 
 def _version() -> tuple[Path, dict[str, Any]]:
+    _load()
     installed = installed_release_manifest(selected=False)
     if installed is None:
         raise PackInstallError("invalid_release_manifest", "Default delivery requires the version's installed interpreter.")
@@ -118,6 +145,7 @@ def _rendering_proof(root: Path) -> list[dict[str, Any]]:
     are not passed off as project browser modules. The project-pack gate is
     unchanged and continues to reject unsupported preview code loading.
     """
+    _load()
     from astrid.core.element import project_packs as pp
     from astrid.pack_build import compile_element_module
 
@@ -155,6 +183,7 @@ def _rendering_proof(root: Path) -> list[dict[str, Any]]:
 
 
 def _install(manifest: dict, root: Path, *, on_prepared=None, boundary=None):
+    _load()
     from astrid.core.pack.cli_manage import (
         TOOLCHAIN_ENV,
         _build_inputs,
@@ -202,11 +231,13 @@ def prepare() -> dict:
 
 
 def _matches(manifest: dict, root: Path) -> bool:
+    _load()
     with group_read_lock(root):
         return _matches_locked(manifest, root)
 
 
 def _matches_locked(manifest: dict, root: Path) -> bool:
+    _load()
     snapshot = read_group(root)
     wanted = manifest.get("packs", {})
     for pack_id, pin in wanted.items():
@@ -226,6 +257,7 @@ def _matches_locked(manifest: dict, root: Path) -> bool:
 
 
 def needs_repair() -> dict:
+    _load()
     folder, manifest = _version()
     prepared = _read_record(folder / _PREPARED, required=True)
     if prepared.get("schema") != _SCHEMA or prepared.get("manifest_sha256") != _manifest_hash(folder):
@@ -234,6 +266,7 @@ def needs_repair() -> dict:
 
 
 def apply(*, previous: Path | None = None, boundary=None) -> dict:
+    _load()
     folder, manifest = _version()
     if "packs" not in manifest:
         return {"status": "legacy-no-default-list"}
@@ -285,6 +318,7 @@ def apply(*, previous: Path | None = None, boundary=None) -> dict:
 
 
 def _validate_receipt(record: dict, folder: Path, root: Path, manifest: dict) -> None:
+    _load()
     fields = {"schema", "status", "manifest_sha256", "collection", "previous",
               "previous_manifest_sha256", "publication"}
     if (record.get("schema") != _SCHEMA or record.get("manifest_sha256") != _manifest_hash(folder)
@@ -338,6 +372,7 @@ def _validate_receipt(record: dict, folder: Path, root: Path, manifest: dict) ->
 
 
 def rollback(*, previous: Path | None = None, boundary=None) -> dict:
+    _load()
     folder, manifest = _version()
     receipt_path = folder / _RECEIPT
     record = _read_record(receipt_path)
