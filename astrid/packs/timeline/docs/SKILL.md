@@ -70,7 +70,8 @@ Report the edit summary, what you looked at, and the editor link. The commit
 result has no link; build it from the ids: `https://astrid.haus/tools/video-editor?project=<project-id>&timeline=<timeline>`
 for an installed setup, or `http://127.0.0.1:5180/tools/video-editor?project=<project-id>&timeline=<timeline>` from a
 source checkout. Ask for feedback after each change by default, at the cadence
-the person chose, unless they declined feedback. Render only when asked.
+the person chose, unless they declined feedback. Render when asked; in a Recast
+flow, also render if the person declines or cannot use the App.
 
 Load `timeline-narrated` for words, beats, shots, or music beds;
 `timeline-review` when a person approves exact values first; `timeline-series`

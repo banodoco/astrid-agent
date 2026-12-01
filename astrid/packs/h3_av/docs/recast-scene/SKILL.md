@@ -259,7 +259,7 @@ Use `http://127.0.0.1:5180/tools/video-editor?project=<project-id>&timeline=<tim
 only when the person is on the same machine as the source checkout. For a
 reference, voice slice or take not yet on the timeline, offer a review cut or
 a preview tied to its media ID. Render when requested or when the person cannot
-use the App, and say which revision the render shows.
+or prefers not to use the App, and say which revision the render shows.
 
 Ask a specific question about the result and apply the cadence recorded in the
 checklist: after every change by default, or at the moments the person chose.
