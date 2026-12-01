@@ -131,7 +131,17 @@ including a path entering HOME and leaving again for scratch. It reports the
 first attributable HOME path, even for non-following metadata and link text.
 Scratch beneath HOME remains permitted; its necessary parent traversal does not
 authorize metadata queries on HOME itself. Relative targets are expanded at each
-link's directory without collapsing `..` before traversal.
+link's directory without collapsing `..` before traversal. On Linux, one, two
+or more leading slashes share the same root. The classifier also compares
+captured native `(st_dev, st_ino)` root identities along existing ancestors, so
+pre-existing HOME bind aliases and inherited descriptors receive the same
+refusal; scratch aliases remain usable, including scratch beneath HOME.
+
+Non-following reads classify the final directory entry without traversing its
+referent: `readlink` and `lstat` can inspect a scratch self-link. Unlink and rename
+classify the entries they change; `utime(..., follow_symlinks=False)` classifies
+the link metadata. These checks precede mutation, including native aliases and
+directory-fd forms. Linux `dir_fd=-100` (`AT_FDCWD`) uses the current directory.
 
 Scanned entries preserve every public native member, including `is_junction`,
 names, paths and PathLike behavior. All metadata methods check their actual

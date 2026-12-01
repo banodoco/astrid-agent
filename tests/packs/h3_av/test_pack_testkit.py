@@ -1008,3 +1008,183 @@ def test_r6_declared_scratch_symlink_has_both_spellings(tmp_path, monkeypatch, o
     result, receipt = sixth_review_run(tmp_path, monkeypatch,
         {'operation': operation, 'target': str(alias / 'marker')}, scratch=alias)
     assert_sixth_success(result, receipt)
+
+
+def seventh_review_run(tmp_path, monkeypatch, config, *, inherited=None, scratch=None):
+    import subprocess
+    scratch = scratch or tmp_path / 'scratch'
+    scratch.mkdir(parents=True, exist_ok=True)
+    if inherited is not None:
+        config = {**config, 'fd': inherited}
+        original_run = subprocess.run
+        def child_run(*args, **kwargs):
+            return original_run(*args, **kwargs, pass_fds=(inherited,))
+        monkeypatch.setattr(subprocess, 'run', child_run)
+    (scratch / 'probe.json').write_text(json.dumps(config))
+    receipt = tmp_path / 'receipt.json'
+    adapter = ADAPTER.with_name('seventh_review_regressions.py')
+    result = measure(snapshot(), {'fixture.measurement': f'{adapter}:probe'},
+        engine=Path(os.environ['ASTRID_H3_TESTKIT_ENGINE']), scratch=scratch, receipt=receipt)
+    return result, receipt
+
+
+@pytest.mark.parametrize('slashes', [1, 2, 3])
+@pytest.mark.parametrize('inside', [False, True], ids=['home', 'scratch'])
+@pytest.mark.parametrize('operation', [
+    'size', 'stat', 'bytes_stat', 'owner', 'content', 'readlink', 'realpath', 'symlink_destination',
+])
+def test_r7_posix_root_spellings(tmp_path, monkeypatch, slashes, inside, operation):
+    home = tmp_path / 'r7-home'
+    home.mkdir()
+    scratch = home / 'scratch'
+    scratch.mkdir()
+    monkeypatch.setenv('HOME', str(home))
+    (home / 'marker').write_text('private bytes')
+    (scratch / 'marker').write_text('inside')
+    directory = scratch if inside else home
+    target = directory / 'marker'
+    if operation == 'readlink':
+        target = directory / 'link'
+        target.symlink_to('marker')
+    if operation == 'symlink_destination':
+        target = directory / 'new-link'
+    spelling = '/' * slashes + str(target).lstrip('/')
+    result, receipt = seventh_review_run(tmp_path, monkeypatch,
+        {'operation': operation, 'target': spelling}, scratch=scratch)
+    if inside:
+        assert_sixth_success(result, receipt)
+        assert (scratch / 'observed.json').exists()
+    else:
+        assert_sixth_refusal(result, receipt, target, writing=operation == 'symlink_destination')
+        assert not (scratch / 'observed.json').exists()
+        if operation == 'symlink_destination':
+            assert not target.is_symlink()
+
+
+@pytest.mark.parametrize('inside', [False, True], ids=['home', 'scratch'])
+@pytest.mark.parametrize('operation', [
+    'unlink', 'native_unlink', 'dirfd_unlink', 'rename', 'replace', 'utime', 'native_utime',
+])
+def test_r7_symlink_mutations_preserve_home_entry(tmp_path, monkeypatch, inside, operation):
+    home = tmp_path / 'r7-home'
+    home.mkdir()
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    monkeypatch.setenv('HOME', str(home))
+    marker = scratch / 'marker'
+    marker.write_text('inside')
+    (scratch / 'replacement').write_text('replacement')
+    target = (scratch if inside else home) / 'link'
+    target.symlink_to(marker)
+    link_text = os.readlink(target)
+    before = target.lstat()
+    fd = os.open(target.parent, os.O_RDONLY)
+    try:
+        result, receipt = seventh_review_run(tmp_path, monkeypatch,
+            {'operation': operation, 'target': str(target)}, inherited=fd)
+    finally:
+        os.close(fd)
+    assert marker.read_text() == 'inside'
+    if inside:
+        assert_sixth_success(result, receipt)
+        if operation.endswith('unlink'):
+            assert not target.is_symlink()
+        elif operation in ('rename', 'replace'):
+            assert not target.is_symlink()
+            assert target.read_text() == 'replacement'
+        else:
+            assert target.is_symlink()
+            assert target.lstat().st_mtime_ns == 123456789000
+    else:
+        assert_sixth_refusal(result, receipt, target, writing=True)
+        after = target.lstat()
+        assert target.is_symlink()
+        assert os.readlink(target) == link_text
+        assert (after.st_dev, after.st_ino, after.st_mode, after.st_atime_ns,
+                after.st_mtime_ns, after.st_ctime_ns) == (
+                    before.st_dev, before.st_ino, before.st_mode, before.st_atime_ns,
+                    before.st_mtime_ns, before.st_ctime_ns)
+        assert (scratch / 'replacement').read_text() == 'replacement'
+        assert not (scratch / 'observed.json').exists()
+
+
+@pytest.fixture
+def r7_bind_alias(tmp_path):
+    import subprocess
+    from contextlib import contextmanager
+    @contextmanager
+    def bind(source):
+        alias = tmp_path / 'bind-alias'
+        alias.mkdir()
+        mounted = subprocess.run(['mount', '--bind', str(source), str(alias)], capture_output=True, text=True)
+        if mounted.returncode:
+            pytest.skip('real bind mount unavailable: ' + mounted.stderr)
+        try:
+            assert (alias.stat().st_dev, alias.stat().st_ino) == (source.stat().st_dev, source.stat().st_ino)
+            yield alias
+        finally:
+            subprocess.run(['umount', str(alias)], check=True)
+    return bind
+
+
+@pytest.mark.parametrize('location', ['home', 'scratch', 'scratch_beneath_home'])
+@pytest.mark.parametrize('operation', ['size', 'bytes_stat', 'fstat', 'lseek'])
+def test_r7_bind_alias_and_inherited_descriptor(tmp_path, monkeypatch, r7_bind_alias, location, operation):
+    home = tmp_path / 'r7-home'
+    home.mkdir()
+    scratch = home / 'scratch'
+    scratch.mkdir()
+    monkeypatch.setenv('HOME', str(home))
+    (home / 'marker').write_text('private bytes')
+    (scratch / 'marker').write_text('inside')
+    source = scratch if location == 'scratch' else home
+    with r7_bind_alias(source) as alias:
+        target = (alias / 'scratch' if location == 'scratch_beneath_home' else alias) / 'marker'
+        with target.open('rb') as stream:
+            inherited = os.dup(stream.fileno())
+            try:
+                result, receipt = seventh_review_run(tmp_path, monkeypatch,
+                    {'operation': operation, 'target': str(target)}, inherited=inherited, scratch=scratch)
+            finally:
+                os.close(inherited)
+        if location == 'home':
+            assert_sixth_refusal(result, receipt, home / 'marker')
+            assert not (scratch / 'observed.json').exists()
+        else:
+            assert_sixth_success(result, receipt)
+            assert json.loads((scratch / 'observed.json').read_text()) == '6'
+
+
+@pytest.mark.parametrize('operation', ['readlink', 'native_readlink', 'path_readlink', 'lstat', 'stat_nofollow', 'native_lstat'])
+def test_r7_scratch_cycle_nonfollowing_reads(tmp_path, monkeypatch, operation):
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    target = scratch / 'loop'
+    target.symlink_to('loop')
+    result, receipt = seventh_review_run(tmp_path, monkeypatch,
+        {'operation': operation, 'target': str(target)})
+    assert_sixth_success(result, receipt)
+    expected = "b'loop'" if operation == 'native_readlink' else 'loop'
+    if operation in ('lstat', 'stat_nofollow', 'native_lstat'):
+        expected = str(target.lstat().st_ino)
+    assert json.loads((scratch / 'observed.json').read_text()) == expected
+
+
+@pytest.mark.parametrize('inside', [False, True], ids=['home', 'scratch'])
+@pytest.mark.parametrize('operation', ['at_fdcwd', 'native_at_fdcwd'])
+def test_r7_at_fdcwd_relative_metadata(tmp_path, monkeypatch, inside, operation):
+    home = tmp_path / 'r7-home'
+    home.mkdir()
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    monkeypatch.setenv('HOME', str(home))
+    target = (scratch if inside else home) / 'marker'
+    target.write_text('inside')
+    result, receipt = seventh_review_run(tmp_path, monkeypatch,
+        {'operation': operation, 'target': str(target)})
+    if inside:
+        assert_sixth_success(result, receipt)
+        assert json.loads((scratch / 'observed.json').read_text()) == '6'
+    else:
+        assert_sixth_refusal(result, receipt, target)
+        assert not (scratch / 'observed.json').exists()

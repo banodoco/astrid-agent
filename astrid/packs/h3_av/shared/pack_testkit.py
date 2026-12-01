@@ -335,9 +335,9 @@ class _Observer:
         self.home = Path.home()
         # Both spellings belong to the same root, including a symlinked HOME
         # and managed scratch below it. All path forms use _file's classifier.
-        self.home_roots = (self.home.absolute(), self.home.resolve())
+        self.home_roots = (self._root_anchor(self.home.absolute()), self._root_anchor(self.home.resolve()))
         scratch = getattr(context, 'scratch_lexical', context.scratch)
-        scratch_roots = {scratch.absolute(), scratch.resolve()}
+        scratch_roots = {self._root_anchor(scratch.absolute()), self._root_anchor(scratch.resolve())}
         # HOME's two names also name the same scratch subtree. This does not
         # exempt unrelated HOME links whose referent merely lands in scratch.
         for root in tuple(scratch_roots):
@@ -345,6 +345,13 @@ class _Observer:
                 if root.is_relative_to(source):
                     scratch_roots.update(home / root.relative_to(source) for home in self.home_roots)
         self.scratch_roots = tuple(scratch_roots)
+        # Capture native stat before guards are installed. Identity aliases need
+        # no symlink text: a bind mount can name the same HOME directory.
+        self._native_stat = os.stat
+        self.root_identities = []
+        for root in (self._root_anchor(scratch.resolve()), self.home_roots[-1]):
+            info = self._native_stat(root)
+            self.root_identities.append(((info.st_dev, info.st_ino), root))
         # Retain the actual baseline classes: new replacement subclasses belong
         # to the replacement surface, rather than becoming global patches.
         self.model_classes = {cls for obj in (context.patcher, *context.patcher.model.modules())
@@ -494,6 +501,7 @@ class _Observer:
         path = None
         writing = False
         dir_fd = None
+        follow_symlinks = True
         if event == 'open':
             pending = getattr(getattr(self, '_custom_open', None), 'pending', None)
             if (pending is not None and pending[0] is sys._getframe(1)
@@ -521,22 +529,42 @@ class _Observer:
             path, writing = arguments[0], True
             if event in ('os.rename', 'os.link'):
                 for index, other in enumerate(arguments[:2]):
-                    self._file(other, True, arguments[index + 2])
+                    self._file(other, True, arguments[index + 2], follow_symlinks=event != 'os.rename')
                 return
             if event == 'os.symlink':
-                link = self._file(arguments[1], True, arguments[2])
+                link = self._file(arguments[1], True, arguments[2], follow_symlinks=False)
                 # A relative target is interpreted at the link's location,
                 # including when the destination itself is dir-fd relative.
                 self._file(link.parent / os.fsdecode(arguments[0]), True)
                 return
+            follow_symlinks = event not in ('os.remove', 'os.rmdir', 'os.mkdir', 'os.utime')
             positions = {'os.remove': 1, 'os.rmdir': 1, 'os.mkdir': 2,
                          'os.chmod': 2, 'os.chown': 3, 'os.utime': 3}
             if event in positions:
                 dir_fd = arguments[positions[event]]
         if path is not None:
-            self._file(path, writing, dir_fd)
+            self._file(path, writing, dir_fd, follow_symlinks=follow_symlinks)
 
-    def _path_trace(self, path):
+    @staticmethod
+    def _root_anchor(path):
+        # Linux gives // the same root as /; pathlib deliberately preserves //.
+        if os.name == 'posix' and path.is_absolute():
+            return Path('/' + str(path).lstrip('/'))
+        return path
+
+    def _identity_path(self, path):
+        """Map existing root identities, also for missing children of an alias."""
+        for ancestor in (path, *path.parents):
+            try:
+                info = self._native_stat(ancestor, follow_symlinks=False)
+            except OSError:
+                continue
+            for identity, root in self.root_identities:
+                if (info.st_dev, info.st_ino) == identity:
+                    return root / path.relative_to(ancestor)
+        return path
+
+    def _path_trace(self, path, *, follow_symlinks=True):
         """Resolve in traversal order, retaining link metadata between endpoints.
 
         Do not normalize '..' before resolving links: the kernel traverses the
@@ -544,7 +572,7 @@ class _Observer:
         or hostile-filesystem boundary.
         """
         from collections import deque
-        requested = path if path.is_absolute() else Path.cwd() / path
+        requested = self._root_anchor(path if path.is_absolute() else Path.cwd() / path)
         pending = deque(requested.parts[1:])
         current = Path(requested.anchor)
         spellings, traversed = [requested], []
@@ -556,6 +584,9 @@ class _Observer:
                 continue
             candidate = current / part
             traversed.append(candidate)
+            if not pending and not follow_symlinks:
+                current = candidate
+                continue
             try:
                 link = os.readlink(candidate)
             except OSError:
@@ -565,7 +596,7 @@ class _Observer:
             if links > 40:
                 raise OSError('too many symbolic links: ' + str(candidate))
             destination = Path(link)
-            destination = destination if destination.is_absolute() else current / destination
+            destination = self._root_anchor(destination if destination.is_absolute() else current / destination)
             spellings.append(destination.joinpath(*pending))
             pending.extendleft(reversed(destination.parts[1:]))
             current = Path(destination.anchor)
@@ -579,9 +610,12 @@ class _Observer:
         for candidate in [*spellings, target]:
             if '..' in candidate.parts:
                 continue  # The traversal below records the actual directory read.
+            candidate = self._identity_path(candidate)
             if inside(candidate, self.home_roots) and not inside(candidate, self.scratch_roots):
                 return candidate
+        target = self._identity_path(target)
         for candidate in traversed:
+            candidate = self._identity_path(candidate)
             if inside(candidate, self.home_roots) and not inside(candidate, self.scratch_roots):
                 # Reaching scratch beneath HOME necessarily traverses its
                 # ancestors. Only those ancestors of this permitted target
@@ -592,7 +626,7 @@ class _Observer:
                 return candidate
         return None
 
-    def _file(self, path, writing, dir_fd=None):
+    def _file(self, path, writing, dir_fd=None, *, follow_symlinks=True):
         # PathLike conversion is provider code; observe it before entering our
         # internal resolution guard.
         target = None if isinstance(path, int) else Path(os.fsdecode(path))
@@ -604,10 +638,10 @@ class _Observer:
         try:
             if isinstance(path, int):
                 target = Path(os.readlink(f'/proc/self/fd/{path}'))
-            if not target.is_absolute() and dir_fd not in (None, -1):
+            if not target.is_absolute() and dir_fd not in (None, -1, -100):
                 target = Path(os.readlink(f'/proc/self/fd/{dir_fd}')) / target
-            target, spellings, traversed = self._path_trace(target)
-            if writing and not any(target.is_relative_to(root) for root in self.scratch_roots):
+            target, spellings, traversed = self._path_trace(target, follow_symlinks=follow_symlinks)
+            if writing and not any(self._identity_path(target).is_relative_to(root) for root in self.scratch_roots):
                 self.findings.add(f'write outside managed scratch: {target}')
                 raise PermissionError(str(target))
             if not writing:
@@ -631,6 +665,7 @@ class _Observer:
         from aiohttp.web_routedef import RouteTableDef
         original_route = RouteTableDef.route
         original_static = RouteTableDef.static
+        original_utime = os_module.utime
         original_open = os_module.open
         original_readlink = os_module.readlink
         original_scandir = os_module.scandir
@@ -692,7 +727,7 @@ class _Observer:
         def open_relative(path, flags, mode=0o777, *, dir_fd=None):
             # The CPython open audit event omits dir_fd. Resolve before calling
             # the native open, then pass an absolute path so its audit agrees.
-            if observer.active and dir_fd is not None and not os.path.isabs(path):
+            if observer.active and dir_fd not in (None, -100) and not os.path.isabs(path):
                 try:
                     path = str(Path(original_readlink(f'/proc/self/fd/{dir_fd}')) / os.fsdecode(path))
                 except OSError as exc:
@@ -702,6 +737,16 @@ class _Observer:
                 observer._file(path, writing)
                 dir_fd = None
             return original_open(path, flags, mode, dir_fd=dir_fd)
+
+        @wraps(original_utime)
+        def utime(*args, **kwargs):
+            # The audit event omits follow_symlinks. Check the referent only
+            # when native utime will follow it; audit also checks the entry.
+            if observer.active and not observer.busy:
+                path = args[0] if args else kwargs['path']
+                observer._file(path, True, kwargs.get('dir_fd'),
+                               follow_symlinks=kwargs.get('follow_symlinks', True))
+            return original_utime(*args, **kwargs)
 
         def observe_metadata(original, guard):
             from functools import wraps
@@ -723,7 +768,9 @@ class _Observer:
                                      if hasattr(os, name)}
                     if guard != 'seek' or bound.arguments['whence'] in metadata_seek:
                         observer._file('.' if path is None else path, False,
-                                       bound.arguments.get('dir_fd'))
+                                       bound.arguments.get('dir_fd'),
+                                       follow_symlinks=(original.__name__ not in ('readlink', 'lstat')
+                                                        and bound.arguments.get('follow_symlinks', True)))
                     if resolving:
                         observer.busy = True
                         try:
@@ -760,7 +807,9 @@ class _Observer:
                 # audit hooks. Check even cached and non-following reads, just
                 # as lstat does, before returning any metadata to the adapter.
                 if observer.active and not observer.busy:
-                    observer._file(self._target, False)
+                    observer._file(self._target, False,
+                                   follow_symlinks=(method not in ('inode', 'is_symlink', 'is_junction')
+                                                    and kwargs.get('follow_symlinks', True)))
                 return getattr(self._entry, method)(*args, **kwargs)
 
             def __dir__(self):
@@ -850,6 +899,8 @@ class _Observer:
         for qualified, replacement in replacements.items():
             prefix, name = qualified.rsplit('.', 1)
             setattr(modules[prefix], name, replacement)
+        os_module.utime = utime
+        __import__(os.name).utime = utime
         extension.get_all_wrappers = wrappers
         os_module._Environ.__getitem__ = getenv
         def observe_global_registration(original):
