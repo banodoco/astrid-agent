@@ -106,14 +106,14 @@ def validate_manifest(value: dict) -> dict:
         raise ValueError("Remotion requires Node 20.19.4.")
     packs = value.get("packs", {})
     validate_default_packs(packs)
-    # Until selected-closure recovery is implemented, installed releases
-    # must select every approved pin. Source-checkout selection is separate.
+    # Requested IDs are roots. The canonical transaction expands approved
+    # companions; installed recovery verifies the resulting selected closure.
     if "requested_packs" in value:
         requested = value["requested_packs"]
         if (not isinstance(requested, (list, tuple))
                 or any(not isinstance(pack_id, str) for pack_id in requested)
-                or len(requested) != len(packs) or set(requested) != set(packs)):
-            raise ValueError("Installed release manifests require requested_packs to name every approved pin exactly once.")
+                or len(requested) != len(set(requested)) or not set(requested) <= set(packs)):
+            raise ValueError("Installed release manifests require requested_packs to name unique approved pins.")
     if "pack_build" in value:
         validate_pack_build(value["pack_build"])
     return value
