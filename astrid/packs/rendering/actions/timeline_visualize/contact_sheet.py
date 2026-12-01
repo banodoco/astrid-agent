@@ -45,14 +45,19 @@ def contact_band_width(columns: int) -> int:
     return columns * (CONTACT_TILE_WIDTH + CONTACT_GUTTER) - CONTACT_GUTTER
 
 
-def contact_silence_findings(audio, *, minimum: float = 1.0) -> list[str]:
+def contact_silence_findings(audio, *, minimum: float = 1.0, transcribed: bool | None = None) -> list[str]:
     """Silence worth a look: quiet stretches *where a line is placed or planned* (``audio.expected``).
 
     A quiet stretch with no line there (a logo opening, the gap between two lines) is intended and is
-    summarised on one info line, not flagged. Audio that could not be read is named, never called silent."""
+    summarised on one info line, not flagged. Audio that could not be read is named, never called silent.
+    ``transcribed=False`` (the film has no words at all) replaces the per-span SILENT lines with one info line."""
     lines = []
     expected = getattr(audio, 'expected', None)
-    for begin, finish in audio.missing_lines(minimum=minimum if expected is not None else 0.3):
+    missing = audio.missing_lines(minimum=minimum if expected is not None else 0.3)
+    if transcribed is False and missing:
+        lines.append(f'INFO    {len(missing)} quiet stretch{"es" if len(missing) != 1 else ""} where a line is placed '
+                     'not judged: no transcript for this film. Run `timelines transcripts run` to check them.')
+    for begin, finish in ([] if transcribed is False else missing):
         where = 'where a line is placed or planned' if expected is not None else '(no VO, music or sfx)'
         lines.append(f'SILENT  {begin:.2f}–{finish:.2f}s ({finish - begin:.2f} s) silent {where}')
     if expected is not None:
@@ -231,13 +236,16 @@ def static_contact_png(cards, out_root: Path, *, columns: int, timeline_name: st
                        event_coverage: Mapping[str, Any] | None = None,
                        revision_short: str | None = None, cut_count: int | None = None,
                        voice_spans: Sequence[tuple[float, float]] | None = None,
-                       plan_labels: Mapping[str, str] | None = None) -> list[str]:
+                       plan_labels: Mapping[str, str] | None = None,
+                       transcribed: bool | None = None) -> list[str]:
     """Write one bounded contact sheet (``contact-sheet.png``) and return its path.
 
     The header says what the film is in plain words (name, length, cuts, shots, short revision);
     ``render_run_id``/``render_selection``/``revision_label`` stay in the JSON and findings.
     ``voice_spans`` (VO clip spans) lets a tile say "no voice" rather than "no words stored";
-    ``plan_labels`` (occurrence id -> ``LM+R · planned``) draws a shot plan's label on each tile."""
+    ``plan_labels`` (occurrence id -> ``LM+R · planned``) draws a shot plan's label on each tile.
+    ``transcribed=False`` (no words stored for the film) drops the per-tile "no words stored" notes;
+    shot script text still shows."""
     from PIL import Image, ImageDraw
 
     del render_run_id, render_selection, revision_label  # provenance lives in frame-index.json / findings
@@ -274,7 +282,7 @@ def static_contact_png(cards, out_root: Path, *, columns: int, timeline_name: st
         voice = None
         if voice_spans is not None and cut:
             voice = _overlaps(float(cut['start']), float(cut['end']), voice_spans)
-        words = _tile_caption(card, voice=voice)
+        words = _tile_caption(card, voice=voice) if transcribed is not False else (_tile_words(card) or '')
         word_lines, excerpt = _png_bounded_lines(measure, words, words_font, tile_w - 8, 2)
         if excerpt:
             word_lines[-1] = _png_ellipsis(measure, word_lines[-1], words_font, tile_w - 8)

@@ -27,7 +27,7 @@ def test_shared_limits_table_has_node_and_lowering_sources():
     builder_slots = LIMITS["reference"]["limits"]["builder_slots"]
     assert builder_slots["value"] == {"image": 9, "video": 3, "audio": 3}
     assert builder_slots["source_kind"] == "node_schema"
-    assert builder_slots["source_ref"] == "vibecomfy@55c3948212d23cf037fae8a4c6faad77d33e7279/porting/cache/object_info/comfy_core@cpu-runtime.json#MiniMaxH3ReferenceToVideo.inputs.optional.ref_images,ref_videos,ref_audios.template.max"
+    assert builder_slots["source_ref"] == "vibecomfy@pinned/porting/cache/object_info/comfy_core@cpu-runtime.json#MiniMaxH3ReferenceToVideo.inputs.optional.ref_images,ref_videos,ref_audios.template.max"
     continuation_references = LIMITS["place"]["limits"]["continuation_references"]
     assert continuation_references["source_kind"] == "astrid_rule"
     assert continuation_references["source_ref"] == "Plan 64 SR-3"

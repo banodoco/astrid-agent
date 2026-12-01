@@ -52,6 +52,7 @@ def test_runtime_refusal_is_not_retried_or_reclassified_and_saves_verified_paylo
         "digest": digest,
         "media_type": "image/png",
         "filename": source.name,
+        "size": len(payload),
         "width": 1,
         "height": 1,
     })
