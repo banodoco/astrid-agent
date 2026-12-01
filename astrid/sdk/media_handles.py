@@ -563,6 +563,21 @@ def resolve_timeline_asset(client: Any, project: str, handle: Any) -> dict[str, 
                 entry["resolution"] = f"{image.width}x{image.height}"
         except Exception:  # noqa: BLE001 - resolution is optional registry metadata
             pass
+    elif (descriptor["media_type"].startswith("video/")
+          and descriptor["size_bytes"] <= VIEW_MAX_BYTES):
+        try:
+            import tempfile
+
+            from astrid.core.media import ffprobe_metadata
+
+            with tempfile.NamedTemporaryFile(suffix=Path(descriptor["filename"]).suffix) as video:
+                video.write(client.media.read_bytes(digest))
+                video.flush()
+                probe = ffprobe_metadata(video.name)
+            if probe.resolution:
+                entry["resolution"] = probe.resolution
+        except Exception:  # noqa: BLE001 - resolution is optional registry metadata
+            pass
     return entry
 
 

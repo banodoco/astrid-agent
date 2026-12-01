@@ -76,11 +76,16 @@ def render_failure_message(detail: str, *, remotion_reason: str | None = None,
             headline = "Remotion isn't installed on this machine"
         elif "unexpected name:" in reason or "unexpected version:" in reason:
             headline = "Remotion's installed packages don't match this version of Astrid"
+        elif "runtime validation installed inputs changed" in reason:
+            headline = "Remotion's installed inputs changed since validation"
         elif "Node" in reason or "NODE_EXECUTABLE" in reason:
             headline = "Remotion needs the pinned Node version"
         else:
             headline = "Remotion isn't ready on this machine"
-        fix = _repair_install(environment) or _repair_source(environment)
+        if "runtime validation installed inputs changed" in reason:
+            fix = "Restart the Astrid source host to rerun validation, then retry."
+        else:
+            fix = _repair_install(environment) or _repair_source(environment)
     else:
         headline = "The renderer isn't available" if unavailable else "The render couldn't finish"
         fix = recovery or "Review the details, correct the render settings or timeline, and try again."

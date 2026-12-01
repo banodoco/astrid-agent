@@ -148,6 +148,9 @@ def _cmd_import(parsed: argparse.Namespace) -> int:
             directory=path,
             realm=parsed.realm,
             idempotency_key=parsed.idempotency_key,
+            include=parsed.include,
+            recursive=parsed.recursive,
+            dry_run=parsed.dry_run,
         )
     else:
         result = parsed.client.media.import_file(
@@ -335,6 +338,12 @@ def _configure_import(subparser: argparse.ArgumentParser) -> None:
     )
     _add_realm_arg(subparser, required=False, default="managed_local")
     _add_idempotency_key(subparser)
+    subparser.add_argument("--include", action="append", default=None, metavar="GLOB",
+                           help="Directory import: only files whose name or relative path matches GLOB (repeatable; default: every file).")
+    subparser.add_argument("--dry-run", action="store_true",
+                           help="Directory import: list the files and keys that would be imported; write nothing.")
+    subparser.add_argument("--no-recursive", action="store_false", dest="recursive", default=True,
+                           help="Directory import: do not descend into subdirectories.")
     _add_json_flag(subparser)
     subparser.set_defaults(handler=_cmd_import)
 

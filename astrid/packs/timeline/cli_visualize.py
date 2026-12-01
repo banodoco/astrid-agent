@@ -14,6 +14,7 @@ import shlex
 import sys
 import time
 from collections.abc import Mapping
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,17 @@ from astrid.core.cli.domain_output import cli_print as print
 from astrid.pack_api import print_result
 
 PRESETS = ("overview", "scan", "motion", "beat", "frame", "cut", "compare")
+
+
+def _pack_discovery_scoped(function):
+    """Keep direct timeline CLI entry points within one command-local inventory."""
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        from astrid.core.pack.discovery import pack_discovery_scope
+
+        with pack_discovery_scope():
+            return function(*args, **kwargs)
+    return wrapped
 
 
 def _cli():
@@ -758,6 +770,7 @@ def _layer_names(parsed: argparse.Namespace) -> list[str]:
     return list(dict.fromkeys(names))
 
 
+@_pack_discovery_scoped
 def cmd_visualize(parsed: argparse.Namespace) -> int:
     """Resolve what was asked, run it through the one SDK call, and say what came out."""
     from astrid.packs.rendering.actions.timeline_visualize.inspection_contract import (

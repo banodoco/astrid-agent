@@ -1524,6 +1524,7 @@ def inspect_entry_inputs(
         import inspect
         if "host" in inspect.signature(inspect_inputs).parameters:
             from types import SimpleNamespace
+
             from astrid.sdk.exceptions import CapabilityValidationError
             host = SimpleNamespace(read_file_map_document=read_file_map_document,
                                    input_requirements=workflows.InputRequirements,

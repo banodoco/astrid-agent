@@ -33,6 +33,8 @@ PowerShell continues lines with a backtick, not `\`.
 
 1. **Read what is set.** `"${XDG_DATA_HOME:-$HOME/.local/share}/astrid/run-astrid" generate defaults --json` (each slot and
    where its value came from) and `"${XDG_DATA_HOME:-$HOME/.local/share}/astrid/run-astrid" generate targets --json` (the placement).
+   To check a specific ComfyUI address without saving placement, run
+   `"${XDG_DATA_HOME:-$HOME/.local/share}/astrid/run-astrid" generate targets --placement URL`.
 2. **Discover, read-only.** Scan for the user's ComfyUI, with its saved workflows:
    `"${XDG_DATA_HOME:-$HOME/.local/share}/astrid/run-astrid" generate scan --json`
    (its details are in the [VibeComfy skill](../../vibecomfy/docs/SKILL.md#find-their-comfyui)). Check provider keys by presence

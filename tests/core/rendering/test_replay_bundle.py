@@ -333,7 +333,10 @@ def test_failure_captures_complete_bundle(tmp_path: Path) -> None:
         "frames": 3,
     }
     # backend_config is the selected backend's configuration namespace.
-    assert bundle["backend_config"] == {}
+    config = bundle["backend_config"]["rendering.ffmpeg"]
+    assert set(config) == {"active_pack_order", "input_probes_json"}
+    assert isinstance(config["active_pack_order"], list)
+    assert config["input_probes_json"] == "[]"
 
     # The support report that preceded the failing render is captured.
     assert bundle["support_report"] == _support("rendering.ffmpeg").to_dict()
