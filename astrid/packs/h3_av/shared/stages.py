@@ -248,7 +248,9 @@ def _resolved_job_view(preparation: Mapping[str, Any], compilation: Mapping[str,
         if "for" in declared:
             row["for"] = declared["for"]
         references.append(row)
-        binding = row["input_binding"]
+        binding = row.get("input_binding")
+        if not isinstance(binding, Mapping) or "tag" not in row:
+            continue  # a compiled row without a bound input reports no tag binding
         tag_bindings.append({"tag": row["tag"], "occurrence": row["occurrence"],
                              "modality": row["modality"], "soundtrack": False,
                              "port": binding["port"], "for": declared.get("for")})
