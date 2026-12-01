@@ -70,8 +70,9 @@ and protects the sound pass.
 ## S8 — Sound
 
 After edit lock, make the replacement dialogue intelligible and coherent with
-the scene. Before considering SAM Audio, inspect the original audio with
-`astrid generate describe FILE --json`. The bundled
+the scene. Before considering SAM Audio, inspect the bundled workflow's
+declared inputs with `astrid generate describe FILE --json`, then choose the
+original scene audio file yourself. The bundled
 [`sam-audio-separation.api.json`](../workflows/sam-audio-separation.api.json)
 workflow has one `LoadAudio` input (`input.wav`) and a text `description` on
 `SAMAudioTextSeparator`; it has no take-audio/reference input. To separate a
@@ -104,12 +105,11 @@ ffmpeg -stream_loop -1 -i residual.wav -t DURATION -c:a pcm_s16le bed-loop.wav
 ffmpeg -i bed-a.wav -i bed-b.wav -filter_complex "[0:a][1:a]acrossfade=d=0.5:c1=tri:c2=tri[out]" -map "[out]" bed-crossfaded.wav
 ```
 
-Choose music and
-sound effects only when they support the scene and are cleared for use. The
-generation pack's `Generate Audio` action supports music; use a separate
-sound-effects pack only if one is installed. Do not imply a dedicated SFX
-generation action exists in the generation pack. Ask for explicit approval of
-the named mixed revision at the mix gate before final review.
+Choose music and sound effects only when they support the scene and are
+cleared for use. The generation pack's `Generate Audio` action currently
+supports music; its SFX mode is reserved and not implemented. Generate SFX
+through a separate pack only if one is installed. Ask for explicit approval
+of the named mixed revision at the mix gate before final review.
 
 ## S9 — Final review and delivery
 
