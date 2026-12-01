@@ -29,8 +29,10 @@ path and reconcile before checking in. At each session start, show the same
 document again and use a fresh checkout for changes. Import source footage not
 already in project media with `astrid media import FILE --project P --json`;
 record its media ID with checklist item S0.7. Track setup with checklist
-items S0.1–S0.8. Creating the checklist is the first project change. Before
-reporting it, attempt a visual inspection of the current source timeline: load
+items S0.1–S0.8. Put creator answers about the brief in the feedback log and
+use only a pointer in S0.4 and the scene questions. Creating the checklist is
+the first project change. Before reporting it, attempt a visual inspection of
+the current source timeline: load
 the [timeline visualization skill](../../../timeline/docs/visualize/SKILL.md),
 run `timelines visualize T --project P --preset overview`, and open the generated
 page. Then report the timeline revision and full time range with the constructed
@@ -46,7 +48,10 @@ Work out the script, speakers and what is shown at each moment. Build a cheap
 cut on the source timeline with temporary voice and source footage or stills.
 Watch and revise the order and timing together. Ask the creator to approve the
 script and low-fidelity timeline revision before mapping the cut. Record the
-S1 decision in the checklist; keep unresolved creative choices visible there.
+S1 decision once in the feedback log; keep unresolved creative choices visible
+in the scene questions.
+Record each answer once in the feedback log; point to it from scene questions
+and progress rows instead of copying it.
 Track this stage with checklist items S1.1–S1.5. At the cadence recorded in the checklist, use [Look, report, get feedback](#look-report-get-feedback).
 
 ## S2 — Map the cut and structure
@@ -277,10 +282,11 @@ or prefers not to use the App, and say which revision the render shows.
 
 Ask a specific question about the result and apply the cadence recorded in the
 checklist: after every change by default, or at the moments the person chose.
-Record each project-level answer once in the checklist's feedback log; other
-checklist sections point to that entry instead of repeating the answer. A
-direction-only answer is not an approval and needs no revision or media ID; use
-`N/A` for those fields in the log. Take approvals belong in the shot plan.
+Record each project-level answer once in the checklist's feedback log; scene
+questions, progress rows (including creator-added rows), and Project-specific
+notes point to that entry instead of repeating the answer. A direction-only
+answer is not an approval and needs no revision or media ID; use `N/A` for those
+fields in the log. Take approvals belong in the shot plan.
 
 ## Gates
 

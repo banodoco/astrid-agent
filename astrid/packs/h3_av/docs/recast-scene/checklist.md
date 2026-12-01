@@ -11,9 +11,9 @@ plans.
 
 ### Scene questions
 
-List each question or open decision here. Once a project-level question is
-answered, replace the answer with a pointer to its feedback-log entry; keep the
-answer itself only in the log.
+Use this section for questions and open decisions. Keep resolved questions here
+as pointers such as `See feedback log: Tone direction`; write the answer only in
+that log.
 
 | Question | Answer or open decision |
 | --- | --- |
@@ -24,10 +24,10 @@ answer itself only in the log.
 
 Use `Progress` for `[ ]` not started, `[~]` in progress, or `[x]` done. The
 `Done when` column says what evidence closes each item. Record each project-level
-answer once in the feedback log below, then point to that entry; do not repeat
-the answer in the checklist. A direction-only answer is not a gate and does not
-need a revision or media ID. A gate is complete only when the creator has
-answered yes for the named revision or media ID.
+answer once in the feedback log below. In progress rows, including creator-added
+rows, point to that entry instead of copying its answer. A direction-only answer
+is not a gate and does not need a revision or media ID. A gate is complete only
+when the creator has answered yes for the named revision or media ID.
 
 ### Feedback log
 
@@ -49,7 +49,7 @@ Guide: Recast skill S0 — Start.
 | S0.1 | Confirm the scene, project, and source timeline | The header identifies the scene, project ID, and timeline | [ ] |
 | S0.2 | Set the feedback cadence | The creator's chosen cadence is in the header (default: after every change) | [ ] |
 | S0.3 | Create or reopen this scene's project checklist document | Its document ID is in the header | [ ] |
-| S0.4 | Optional default — confirm the brief | Intent, tone, audience, delivery format, and target length are clear | [ ] |
+| S0.4 | Optional default — confirm the brief | Brief choices are resolved or still open; resolved answers point to feedback-log entries | [ ] |
 | S0.5 | Optional default — confirm rights and consent | Required rights and consent are checked for this project | [ ] |
 | S0.6 | Optional default — set budget and placement | Budget and generation placement are set or confirmed | [ ] |
 | S0.7 | Import or confirm source footage | Source footage is project media and its media IDs are noted | [ ] |
@@ -61,10 +61,10 @@ Guide: Recast skill S1 — Sequencing.
 
 | ID | Task | Done when | Progress |
 | --- | --- | --- | --- |
-| S1.1 | Confirm the scene questions in the header | Each question has an answer or an open decision recorded | [ ] |
+| S1.1 | Confirm the scene questions in the header | Resolved questions point to feedback-log entries; unresolved questions are marked open | [ ] |
 | S1.2 | Make the script and low-fidelity cut | The cut follows the intended sequence and each line is placed for review | [ ] |
 | S1.3 | Review the sequence with the creator | The creator's decision is recorded once in the feedback log for the named revision or media ID | [ ] |
-| S1.4 | Optional default — confirm the brief | The scene's purpose and intended changes are clear | [ ] |
+| S1.4 | Optional default — confirm the brief | Purpose and intended changes are resolved or point to feedback-log entries | [ ] |
 | S1.5 | Add your own |  | [ ] |
 
 **S1 gate:** See the sequencing decision in the feedback log.
@@ -180,8 +180,8 @@ Guide: Recast skill S10 — Close-out.
 
 ## Project-specific
 
-Add project-wide constraints, references, or reminders here. Point to feedback
-log entries for decisions instead of repeating their answers. Feedback cadence
-is a setting recorded in the header; do not repeat it here. Keep shot-specific
-details in shot plans.
+Add project context, constraints, references, or reminders here. For any creator
+answer or decision, write only a pointer to its feedback-log entry. Feedback
+cadence is a setting recorded in the header; do not repeat it here. Keep
+shot-specific details in shot plans.
 
