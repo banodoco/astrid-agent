@@ -88,27 +88,55 @@ choices with the creator and record the gate decision in the checklist.
 
 ## S4 — Source material
 
+Decide what each shot needs and where its result belongs. Import output files
+with `astrid media import FILE --project P --json` and use the resulting project
+media ID. Attach shot-specific material with `timelines shots plan set`; mark
+material used across the scene as shared in the checklist.
+
+| Need | Tool | Output | Destination |
+| --- | --- | --- | --- |
+| Reference still | `generation.generate_image` with `model=qwen-image-2512`, `mode=t2i`, `execution=local` and a prompt (local template `image/qwen_image_2512`) | Generated image file, imported as media | Shot plan `inputs.references`, or shared scene material in the checklist |
+| Edited or composited still | `generation.generate_image` with `model=qwen-image-edit`, `mode=edit`, `execution=local`, a prompt and `image_ref` set to the source image (local template `edit/qwen_image_edit`) | Edited image file, imported as media | Shot plan `inputs.references`, or shared scene material in the checklist |
+| Region to change | `astrid media mask` | Mask media | Shot plan `inputs.masks` |
+| Remove baked-in letterbox bars | `astrid media crop --remove-bars` on the source media | Cropped project media | Use as the shot source or attach as `inputs.references` |
+| Voice reference | Choose and listen to a clean reference clip | Imported audio media | Record the reference as shared scene material, or in the shot plan `inputs.references` |
+| Continuity across shots | Assemble a continuity sheet of agreed looks and details | Imported image media | Mark as shared scene material in the checklist; use as a reference where needed |
+| Silent reaction | Make a 24 fps source clip from the still with a silent audio track and a matching silent WAV | Source clip and silent WAV, imported as media | Record both as scene material in the checklist |
+
+For the silent reaction, a prompt or ordinary audio reference does not force
+silence. Until an admitted recipe covers it, author a v2 source-backed video
+edit that preserves the first four frames and uses the silent WAV as fixed
+audio replacement over the remaining matching span; dry-run it. Check the
+delivered audio level and picture. A lossy source clip does not preserve the
+original still bit for bit.
+
 ## S5 — Voice track
+
+Get the whole performance first, then retime cuts to the words rather than
+truncating a line to fit. Listen to the performance and select the voice media
+and ranges for each shot in `inputs.voice`; a long recording can be sliced, or
+a voice-led continuation can supply the performance. Reference stills and the
+work needed to get the voice can happen before this gate. Ask the person to
+approve the voice track and timing before making final picture takes.
 
 ## S6 — Takes
 
-Notes from the scene brief for the stage author:
+Work in scene order, one shot at a time. For each:
 
-For each shot, in scene order:
-
-1. Select its occurrence and cut, including whether it can grow. Note the source
-   range and whether a continuation's lead-in belongs in the cut.
-2. Choose the recipe: `h3:continuation` for an extension,
-   `h3:character-swap` for a replacement performance,
-   `h3:fixed-audio-redub` or `h3:shot-fixed-audio-redub` for a supplied voice
-   slice, or an edit or reference recipe from the general guide. Inspect its
-   holes with `templates show` and record the required values and their sources.
-3. Inspect the actual mask edges across the shot and listen to the chosen voice
-   slice. Check that it fits and includes the last word. Dry-run the filled
-   recipe; correct named refusals before making a take.
+1. Select the actual occurrence and cut, source range, whether the cut can grow,
+   and whether a continuation's lead-in belongs in it.
+2. Choose the appropriate recipe with the [H3 shot guide](../SKILL.md). Inspect
+   its holes with `astrid generate templates show` and record required values and
+   their sources in the shot plan. The guide owns request-building.
+3. Inspect mask edges across the shot and listen to the chosen voice slice.
+   Check that it fits, including the last word and syllable. Dry-run the filled
+   recipe and resolve named refusals before making a take.
 4. Inspect the take across the changed region and listen for the exact words,
-   voice and sync. Trim a continuation's lead-in at assembly if the preceding
-   line already plays, so it is not heard twice. The owner approves the result.
+   voice and sync. Check the final syllable, picture and cut boundaries. Record
+   the take and its verified method coverage in the shot plan; keep the shot in
+   progress until a take covers every planned method. The person approves the
+   take in the shot plan. At assembly, trim a continuation's lead-in if the
+   preceding line already plays, so it is not heard twice.
 
 ## S7 — Edit
 
