@@ -116,3 +116,103 @@ def test_worker_selection_carries_exact_group_installed_provider(installed_provi
             assert hashlib.sha256(payload).hexdigest() == expected_hash
             assert payload == (installed_provider.root / relative).read_bytes()
         assert json.load(handle.extractfile("packs/fixture/PIN")) == installed_provider.pin
+
+
+def test_group_extension_facts_are_exact_immutable_and_metadata_only(installed_provider, monkeypatch):
+    from astrid.core.extensions import registry as registry_module
+    from astrid.core.generation.engine_facts import comfyui_facts, current_extension_facts
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("extension fact projection imported provider code")
+
+    monkeypatch.setattr(registry_module, "_import_ref", forbidden)
+    group = read_group(installed_provider.collection)
+    admission = group.admissions["fixture"]
+    facts = current_extension_facts(installed_provider.registry)
+    assert facts["fixture.palette"] == {
+        "pack_id": "fixture",
+        "group_identity": {key: admission[key] for key in (
+            "sourceDigest", "definitionsDigest", "committedRevision")},
+        "action_ids": ("fixture.make_palette",),
+    }
+    assert comfyui_facts(installed_provider.registry).extension_facts == facts
+    with pytest.raises(TypeError):
+        facts["fixture.palette"] = {}
+    with pytest.raises(TypeError):
+        facts["fixture.palette"]["pack_id"] = "other"
+    with pytest.raises(TypeError):
+        facts["fixture.palette"]["group_identity"]["sourceDigest"] = "other"
+    assert isinstance(facts["fixture.palette"]["action_ids"], tuple)
+
+
+@pytest.mark.parametrize("damage", ["source", "definitions", "group"])
+def test_group_extension_facts_refuse_unadmitted_bytes(installed_provider, damage):
+    from astrid.core.generation.engine_facts import current_extension_facts
+
+    registry = installed_provider.registry
+    assert "fixture.palette" in current_extension_facts(registry)
+    if damage == "source":
+        (installed_provider.root / "uncommitted.txt").write_text("different bytes")
+    elif damage == "definitions":
+        (installed_provider.root / ".build" / "definitions.json").write_text("{}")
+    else:
+        (installed_provider.collection / ".group.json").unlink()
+    assert "fixture.palette" not in current_extension_facts(registry)
+
+
+def test_group_extension_facts_follow_current_disable(installed_provider, monkeypatch):
+    from astrid.core.extensions import registry as registry_module
+    from astrid.core.generation.engine_facts import current_extension_facts
+
+    registry = installed_provider.registry
+    assert "fixture.palette" in current_extension_facts(registry)
+    monkeypatch.setattr(registry_module, "disabled_ids", lambda: frozenset({"fixture.palette"}))
+    assert "fixture.palette" not in current_extension_facts(registry)
+    monkeypatch.setattr(registry_module, "disabled_ids", lambda: frozenset())
+    assert "fixture.palette" in current_extension_facts(registry)
+
+
+def test_group_extension_facts_reach_both_factories(installed_provider, monkeypatch, tmp_path):
+    from astrid.core.generation import entries, workflows
+    from astrid.core.generation.engine_facts import current_extension_facts
+
+    expected = current_extension_facts(installed_provider.registry)
+    assert "fixture.palette" in expected
+    entry = entries.find_entry("h3")
+    assert entry is not None
+    observed = {}
+
+    def capabilities(*, engine):
+        observed["description"] = engine.extension_facts
+        return {}
+
+    class Captured(Exception):
+        pass
+
+    def build(inputs, files, out, *, engine, check_runtime=False):
+        observed["build"] = engine.extension_facts
+        raise Captured
+
+    original = workflows.hook
+
+    def hook(registry, contribution, name):
+        if name == "capabilities":
+            return capabilities
+        return original(registry, contribution, name)
+
+    monkeypatch.setattr(workflows, "hook", hook)
+    assert entries._entry_capabilities(entry) == {}
+    with pytest.raises(Captured):
+        entries.build_entry({**entry, "hooks": {"build": build}}, {}, tmp_path,
+                            registry=installed_provider.registry)
+    assert observed == {"description": expected, "build": expected}
+
+    # An explicitly supplied isolated registry may not be replaced with ambient discovery.
+    isolated = ExtensionRegistry(roots=[], sdk_root=tmp_path / "empty-sdk",
+                                 discover=lambda **_: []).load()
+    with pytest.raises(Captured):
+        entries.build_entry({**entry, "hooks": {"build": build}}, {}, tmp_path, registry=isolated)
+    assert observed["build"] == {}
+    # Scope is reset even when a hook raises.
+    from astrid.core.generation.engine_facts import _BUILD_REGISTRY
+    assert _BUILD_REGISTRY.get() is None
