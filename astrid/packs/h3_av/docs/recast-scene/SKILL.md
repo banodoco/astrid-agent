@@ -25,6 +25,11 @@ document again and use a fresh checkout for changes. Import source footage not
 already in project media with `astrid media import FILE --project P --json`;
 record its media ID with checklist item S0.7. Track setup with checklist
 items S0.1–S0.8. At the cadence recorded in the checklist, use [Look, report, get feedback](#look-report-get-feedback).
+Creating the checklist is the first project change: report its timeline revision
+and full time range with the constructed editor link, and ask a specific
+question about an open choice before continuing. If looking fails, state exactly
+what could not be checked and why; still ask the question without implying you
+visually reviewed the scene.
 
 ## S1 — Sequencing
 
@@ -251,9 +256,10 @@ items S10.1–S10.3. At the cadence recorded in the checklist, use [Look, report
 
 ## Look, report, get feedback
 
-Look and listen to the changed range first. Report what changed, what you
-checked or could not check, the timeline revision and time range, and an App editor link. The
-timeline commit result has no link: build it from the project ID and timeline
+Look and listen to the changed range first when possible. Report what changed,
+what you checked or could not check and why, the timeline revision and time
+range, and an App editor link. For the first project change, checklist creation,
+report the current timeline revision and full time range. The timeline commit result has no link: build it from the project ID and timeline
 as `https://astrid.haus/tools/video-editor?project=<project-id>&timeline=<timeline>`.
 Use `http://127.0.0.1:5180/tools/video-editor?project=<project-id>&timeline=<timeline>`
 only when the person is on the same machine as the source checkout. For a
