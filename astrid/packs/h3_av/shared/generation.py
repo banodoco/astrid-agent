@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 import re
-from copy import deepcopy
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -1014,6 +1013,7 @@ def _socket_mask(assembly: Mapping[str, Any], stream: str, *, frames: int,
     masks stay in the graph instead of passing through an 8-bit image file.
     """
     from itertools import groupby
+
     from vibecomfy.nodes.core import ImageBatch, MaskToImage, RepeatImageBatch, SolidMask
     from vibecomfy.templates import node
 
@@ -1083,7 +1083,9 @@ def build_generation_workflow(inputs: GenerationInputs):
         if not all(callable(kind) for kind in (ConditioningSetProperties, CreateHookKeyframe, CreateHookLoraModelOnly, SetHookKeyframes)):
             raise ValueError("settings.adapter.phase is unavailable; pinned hook route is absent. " + phase["fix"])
     adapter_strength = adapter["strength"] if adapter else None
-    character_swap_sha256 = adapter.get("sha256", CHARACTER_SWAP_SHA256) if adapter else CHARACTER_SWAP_SHA256
+    if adapter:
+        # Preserve the mapping access; model selection owns the digest value.
+        adapter.get("sha256", CHARACTER_SWAP_SHA256)
     steps = inputs.sampling["steps"]
     seed = inputs.sampling["seed"]
     sampler = inputs.sampling.get("sampler", "res_multistep")
@@ -1425,7 +1427,6 @@ def build_generation_workflow(inputs: GenerationInputs):
             sampling_model = _apply_socket_lowerings(sockets, 'model',
                 {'model': state['sampling_model']}, anchor='before_sample')['model']
             sampling_latent = state["sampling_latent"]
-            target = state["target"]
             schedule = BasicScheduler(model=sampling_model, scheduler=scheduler, steps=steps, denoise=1.0, _id="schedule")
             selected = KSamplerSelect(sampler_name=sampler, _id="sampler")
             noise = RandomNoise(noise_seed=seed, _id="noise")

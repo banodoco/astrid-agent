@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from .errors import CompilationError, PreparationError
-from .generation import DEFAULT_SIZE, LIMITS, _BUILDER_SLOT_VALUES
+from .generation import _BUILDER_SLOT_VALUES, DEFAULT_SIZE, LIMITS
 from .masks import (
     MaskScheduleError,
     build_mask_schedule,
@@ -24,7 +24,6 @@ from .masks import (
 )
 from .request import H3Request, H3RequestError, _asset_ids
 from .request_v2 import timeline_image_limit_error
-
 
 _MEASURED_SOURCE_PROBES: ContextVar[Mapping[str, Mapping[str, Any]]] = ContextVar(
     "h3_measured_source_probes", default={},
