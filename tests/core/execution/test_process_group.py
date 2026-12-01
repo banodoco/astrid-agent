@@ -1614,16 +1614,72 @@ def test_zombie_witness_requires_the_exact_bound_incarnation():
         process.wait()
 
 
-def test_instantly_exiting_launches_are_a_known_outcome_not_a_custody_error():
-    # The child can exit (a zombie we hold, not yet reaped) before custody records
-    # its birth identity; that is an ordinary outcome, never a registration failure.
+def test_instantly_exiting_launches_are_a_known_outcome_not_a_custody_error(monkeypatch):
+    # Leader exit and global descendant absence are separate facts. Supply
+    # explicitly resolved coverage for this launch/exit witness, while keeping
+    # real kernel identity, custody binding, wait status and final verification.
+    launched = []
+    original_bind = custody.ProcessCustody.bind_launch
+
+    def bind(owner, process, *args, **kwargs):
+        result = original_bind(owner, process, *args, **kwargs)
+        launched.append(process)
+        return result
+
+    def resolved_census():
+        snapshot = groups._Census()
+        for pid in (os.getpid(), *(process.pid for process in launched)):
+            identity = groups.platform.process_identity(pid)
+            if identity is not None:
+                snapshot[pid] = groups._ProcessInfo(
+                    pid, identity["parent_pid"], identity["process_group"], identity["birth_id"],
+                    uid=identity["uid"], session=identity["session_id"],
+                )
+            elif (birth := groups._zombie_birth_identity(pid)):
+                snapshot.exited[pid] = birth
+        return snapshot
+
+    if sys.platform.startswith("linux"):
+        monkeypatch.setattr(custody.ProcessCustody, "bind_launch", bind)
+        monkeypatch.setattr(groups, "_process_snapshot", resolved_census)
     for _ in range(40):
         process = groups.popen_owned_process(["/bin/sh", "-c", "exit 97"], stdout=subprocess.DEVNULL)
         try:
             assert process.wait(timeout=10) == 97
+            assert groups._observation_exit_proven(process, process.pid, process._astrid_process_birth)
             groups.terminate_group(process)
         finally:
             groups.release_group(process)
+            launched.clear()
+
+
+@linux_only
+def test_real_unknown_row_refuses_even_after_retained_leader_exit(monkeypatch):
+    from runtime_protocol import linux_process_binding as provider
+
+    owner, process = _bound_sleeper()
+    opaque = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+    read = provider._read_census_record
+
+    def unavailable(root, pid, boot):
+        if pid == opaque.pid:
+            raise OSError("unclassified live row")
+        return read(root, pid, boot)
+
+    try:
+        process.kill()
+        assert process.wait(timeout=5) == -signal.SIGKILL
+        monkeypatch.setattr(provider, "_read_census_record", unavailable)
+        snapshot = groups._process_snapshot()
+        assert snapshot.unknown[opaque.pid] == "unclassified live row"
+        assert opaque.pid not in snapshot.topology
+        assert not groups._tree_census_complete(process, snapshot)
+        with pytest.raises(groups.CleanupUncertainError, match="incomplete census"):
+            groups.verify_tree_absent(process)
+    finally:
+        opaque.kill()
+        opaque.wait(timeout=5)
+        owner.release_pidfds()
 
 
 def test_held_child_birth_identity_names_an_exited_unreaped_child(monkeypatch):

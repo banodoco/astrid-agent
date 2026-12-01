@@ -456,53 +456,55 @@ def test_stop_group_signals_anchored_group_and_refuses_a_reused_leader(owned_pro
 def test_stop_group_signals_only_the_registered_anchored_group(monkeypatch):
     calls = []
     census = {
-        4321: SimpleNamespace(pid=4321, pgid=4321, birth="birth-current"),
-        4322: SimpleNamespace(pid=4322, pgid=4321, birth="child-birth"),
+        9998: SimpleNamespace(pid=9998, pgid=8765, birth="proc-start-ticks:1;boot:test-boot;pidns:42"),
+        4321: SimpleNamespace(pid=4321, pgid=4321, birth="proc-start-ticks:5;boot:test-boot;pidns:42"),
+        4322: SimpleNamespace(pid=4322, pgid=4321, birth="proc-start-ticks:6;boot:test-boot;pidns:42"),
     }
     monkeypatch.setattr(host_bootstrap, "_process_snapshot", lambda: census)
     monkeypatch.setattr(host_bootstrap, "_host_pid_alive", lambda _pid: True)
     monkeypatch.setattr(host_bootstrap.os, "getpid", lambda: 9999)
     monkeypatch.setattr(host_bootstrap.platform, "process_group", lambda _pid: 8765)
     def signal_group(pgid, signum, *, leader_birth):
-        assert leader_birth == "birth-current"
+        assert leader_birth == "proc-start-ticks:5;boot:test-boot;pidns:42"
         calls.append((pgid, signum))
-        census.clear()
+        census.pop(4321)
+        census.pop(4322)
     monkeypatch.setattr(host_bootstrap, "signal_observed_group", signal_group)
 
-    assert host_bootstrap._stop_group(4321, grace=0, leader_birth="birth-current") is False
+    assert host_bootstrap._stop_group(4321, grace=0, leader_birth="proc-start-ticks:5;boot:test-boot;pidns:42") is False
     assert calls == [(4321, host_bootstrap.platform.TERM)]
 
     calls.clear()
     census.update({
-        4321: SimpleNamespace(pid=4321, pgid=4321, birth="replacement-birth"),
-        4322: SimpleNamespace(pid=4322, pgid=4321, birth="child-birth"),
+        4321: SimpleNamespace(pid=4321, pgid=4321, birth="proc-start-ticks:9;boot:test-boot;pidns:42"),
+        4322: SimpleNamespace(pid=4322, pgid=4321, birth="proc-start-ticks:6;boot:test-boot;pidns:42"),
     })
     with pytest.raises(host_bootstrap.PackHostBootstrapError, match="reused"):
-        host_bootstrap._stop_group(4321, grace=0, leader_birth="birth-current")
+        host_bootstrap._stop_group(4321, grace=0, leader_birth="proc-start-ticks:5;boot:test-boot;pidns:42")
     assert calls == []
 
     with pytest.raises(host_bootstrap.PackHostBootstrapError, match="unsafe"):
-        host_bootstrap._stop_group(8765, grace=0, leader_birth="birth-current")
-    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="lacks a leader birth anchor"):
+        host_bootstrap._stop_group(8765, grace=0, leader_birth="proc-start-ticks:5;boot:test-boot;pidns:42")
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="legacy or unscoped host journal"):
         host_bootstrap._stop_group(4321, grace=0)
     assert calls == []
 
 
 def test_stop_group_rechecks_leader_birth_before_escalation(monkeypatch):
-    leader = SimpleNamespace(pid=4321, pgid=4321, birth="registered-birth")
+    leader = SimpleNamespace(pid=4321, pgid=4321, birth="proc-start-ticks:5;boot:test-boot;pidns:42")
     calls = []
     monkeypatch.setattr(host_bootstrap, "_process_snapshot", lambda: {4321: leader})
     monkeypatch.setattr(host_bootstrap, "_host_pid_alive", lambda _pid: True)
     monkeypatch.setattr(host_bootstrap.os, "getpid", lambda: 9999)
     monkeypatch.setattr(host_bootstrap.platform, "process_group", lambda _pid: 8765)
     def signal_group(pgid, signum, *, leader_birth):
-        assert leader_birth == "registered-birth"
+        assert leader_birth == "proc-start-ticks:5;boot:test-boot;pidns:42"
         calls.append((pgid, signum))
-        leader.birth = "replacement-birth"
+        leader.birth = "proc-start-ticks:9;boot:test-boot;pidns:42"
     monkeypatch.setattr(host_bootstrap, "signal_observed_group", signal_group)
 
     with pytest.raises(host_bootstrap.PackHostBootstrapError, match="reused"):
-        host_bootstrap._stop_group(4321, grace=0, leader_birth="registered-birth")
+        host_bootstrap._stop_group(4321, grace=0, leader_birth="proc-start-ticks:5;boot:test-boot;pidns:42")
     assert calls == [(4321, host_bootstrap.platform.TERM)]
 
 
@@ -512,11 +514,11 @@ def test_stop_group_reports_sigkill_escalation_without_live_processes(monkeypatc
 
     def survivors(_pgid, *, leader_birth=None):
         if leader_birth is not None:
-            assert leader_birth == "birth-current"
+            assert leader_birth == "proc-start-ticks:5;boot:test-boot;pidns:42"
         return [4321] if state["alive"] else []
 
     def signal_group(pgid, signum, *, leader_birth):
-        assert leader_birth == "birth-current"
+        assert leader_birth == "proc-start-ticks:5;boot:test-boot;pidns:42"
         calls.append((pgid, signum))
         if signum == host_bootstrap.platform.KILL:
             state["alive"] = False
@@ -526,7 +528,7 @@ def test_stop_group_reports_sigkill_escalation_without_live_processes(monkeypatc
     monkeypatch.setattr(host_bootstrap.platform, "process_group", lambda _pid: 8765)
     monkeypatch.setattr(host_bootstrap, "signal_observed_group", signal_group)
 
-    forced = host_bootstrap._stop_group(4321, grace=0, leader_birth="birth-current")
+    forced = host_bootstrap._stop_group(4321, grace=0, leader_birth="proc-start-ticks:5;boot:test-boot;pidns:42")
 
     assert forced is True
     assert calls == [(4321, host_bootstrap.platform.TERM), (4321, host_bootstrap.platform.KILL)]
@@ -1077,18 +1079,26 @@ def test_windows_registered_host_binds_real_venv_command_and_support_path(tmp_pa
 
 
 def test_process_census_catches_declared_failure_without_hiding_programming_errors(monkeypatch):
+    from astrid.core.execution import process_group
+
     def unavailable():
         raise host_bootstrap.CleanupUncertainError("census unavailable")
 
+    def unavailable_identity(_pid):
+        raise OSError("identity unavailable")
+
+    monkeypatch.setattr(process_group, "scoped_linux_identity", unavailable_identity)
     monkeypatch.setattr(host_bootstrap, "_process_snapshot", unavailable)
     assert host_bootstrap._host_birth_identity(4321) == ""
-    assert host_bootstrap._descendant_snapshot(4321) == {}
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="host descendant census unavailable"):
+        host_bootstrap._descendant_snapshot(4321)
 
-    def broken():
+    def broken(*_args):
         raise RuntimeError("invalid census implementation")
 
     # Main also tolerates OSError and ValueError from a census; a bug such as this one still surfaces.
     monkeypatch.setattr(host_bootstrap, "_process_snapshot", broken)
+    monkeypatch.setattr(process_group, "scoped_linux_identity", broken)
     with pytest.raises(RuntimeError, match="invalid census implementation"):
         host_bootstrap._host_birth_identity(4321)
     with pytest.raises(RuntimeError, match="invalid census implementation"):

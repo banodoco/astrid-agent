@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import errno
 import sys
-from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -33,7 +33,7 @@ def test_vanished_row_resolves_as_exited_without_inventing_birth(monkeypatch):
         assert str(path) == "/proc/200/stat"
         raise FileNotFoundError(errno.ENOENT, "vanished")
 
-    monkeypatch.setattr(Path, "stat", absent)
+    monkeypatch.setattr(groups, "Path", lambda path: SimpleNamespace(stat=lambda: absent(path)))
     groups._resolve_vanished_linux_rows(census)
     assert census.vanished == {200}
     assert census.unknown == {}
@@ -72,7 +72,7 @@ def test_vanished_resolution_requires_actual_absence_and_comparable_coordinates(
             raise OSError(errno.EACCES if fault == "permission" else errno.EIO, "unreadable")
         raise FileNotFoundError(errno.ENOENT, "vanished")
 
-    monkeypatch.setattr(Path, "stat", stat)
+    monkeypatch.setattr(groups, "Path", lambda path: SimpleNamespace(stat=lambda: stat(path)))
     groups._resolve_vanished_linux_rows(census)
     assert not census.vanished
     assert 200 in census.unknown

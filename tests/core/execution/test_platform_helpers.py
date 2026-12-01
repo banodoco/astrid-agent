@@ -258,56 +258,73 @@ def test_recovered_group_refuses_member_drift_before_any_signal(agent_census_wal
         platform_helpers.signal_observed_group(100, platform.KILL, leader_birth="root")
 
 
+_LINUX_LEADER_BIRTH = "proc-start-ticks:5;boot:test-boot;pidns:42"
+_LINUX_CHILD_BIRTH = "proc-start-ticks:6;boot:test-boot;pidns:42"
+
+
 @pytest.fixture
 def linux_walk(monkeypatch):
     monkeypatch.setattr(platform_helpers.sys, "platform", "linux")
     monkeypatch.setattr(platform, "process_group", lambda pid: 10)
+    census = process_group._Census({
+        100: process_group._ProcessInfo(100, 1, 100, _LINUX_LEADER_BIRTH, uid=1000, session=100),
+        101: process_group._ProcessInfo(101, 100, 100, _LINUX_CHILD_BIRTH, uid=1000, session=100),
+    })
+    monkeypatch.setattr(process_group, "_process_snapshot", lambda: census)
+    monkeypatch.setattr(platform, "process_identity", lambda pid: {
+        "pid": pid, "uid": 1000, "birth_id": census[pid].birth,
+        "parent_pid": census[pid].ppid, "process_group": 100, "session_id": 100,
+    })
     calls = []
+    monkeypatch.setattr(platform, "signal_process",
+                        lambda identity, sig: calls.append((identity, sig)))
     monkeypatch.setattr(platform, "signal_observed_group",
-                        lambda pgid, sig, *, leader=None: calls.append((pgid, sig, leader)))
+                        lambda *_a, **_k: pytest.fail("Agent delegated its classifier to a Runtime group walk"))
     return calls
 
 
 def test_linux_recovery_uses_runtime_walk_with_checked_leader(monkeypatch, linux_walk):
-    leader = {"pid": 100, "uid": 1000, "birth_id": "proc-start-ticks:5", "process_group": 100}
-    monkeypatch.setattr(platform, "process_identity", lambda pid: dict(leader))
-    monkeypatch.setattr(process_group, "process_birth_identity", lambda pid=None: "boot:5")
-    platform_helpers.signal_observed_group(100, platform.KILL, leader_birth="boot:5")
-    assert linux_walk == [(100, platform.KILL, leader)]
+    platform_helpers.signal_observed_group(100, platform.KILL, leader_birth=_LINUX_LEADER_BIRTH)
+    assert linux_walk == [
+        ({"pid": 101, "uid": 1000, "birth_id": _LINUX_CHILD_BIRTH, "parent_pid": 100,
+          "process_group": 100, "session_id": 100}, platform.KILL),
+        ({"pid": 100, "uid": 1000, "birth_id": _LINUX_LEADER_BIRTH, "parent_pid": 1,
+          "process_group": 100, "session_id": 100}, platform.KILL),
+    ]
 
 
 def test_linux_recovery_refuses_a_replaced_leader_before_any_signal(monkeypatch, linux_walk):
-    monkeypatch.setattr(platform, "process_identity",
-                        lambda pid: {"pid": 100, "birth_id": "proc-start-ticks:9", "process_group": 100})
-    monkeypatch.setattr(process_group, "process_birth_identity", lambda pid=None: "boot:9")
-    with pytest.raises(ProcessLookupError, match="leader was replaced"):
-        platform_helpers.signal_observed_group(100, platform.KILL, leader_birth="boot:5")
+    monkeypatch.setattr(platform, "process_identity", lambda pid: {
+        "pid": pid, "birth_id": _LINUX_LEADER_BIRTH.replace("ticks:5", "ticks:9"), "process_group": 100,
+    })
+    with pytest.raises(OSError, match="leader is absent or changed"):
+        platform_helpers.signal_observed_group(100, platform.KILL, leader_birth=_LINUX_LEADER_BIRTH)
     assert linux_walk == []
 
 
 @pytest.mark.parametrize("leader_state", ["reaped", "left-group"])
 def test_linux_recovery_without_its_leader_walks_members_only(monkeypatch, linux_walk, leader_state):
-    identity = None if leader_state == "reaped" else {"pid": 100, "birth_id": "proc-start-ticks:5", "process_group": 300}
+    identity = None if leader_state == "reaped" else {
+        "pid": 100, "birth_id": _LINUX_LEADER_BIRTH, "process_group": 300,
+    }
     monkeypatch.setattr(platform, "process_identity", lambda pid: identity)
-    monkeypatch.setattr(process_group, "process_birth_identity", lambda pid=None: "boot:5")
-    platform_helpers.signal_observed_group(100, platform.TERM, leader_birth="boot:5")
-    assert linux_walk == [(100, platform.TERM, None)]
+    with pytest.raises(OSError, match="leader is absent or changed"):
+        platform_helpers.signal_observed_group(100, platform.TERM, leader_birth=_LINUX_LEADER_BIRTH)
+    assert linux_walk == []
 
 
 def test_linux_recovery_of_an_empty_group_stays_quiet(monkeypatch):
     monkeypatch.setattr(platform_helpers.sys, "platform", "linux")
     monkeypatch.setattr(platform, "process_group", lambda pid: 10)
+    census = process_group._Census({10: process_group._ProcessInfo(10, 1, 10, _LINUX_CHILD_BIRTH)})
+    monkeypatch.setattr(process_group, "_process_snapshot", lambda: census)
     monkeypatch.setattr(platform, "process_identity", lambda pid: None)
-
-    def nothing(pgid, sig, *, leader=None):
-        raise ProcessLookupError(errno.ESRCH, "no process in the group could be signalled")
-
-    monkeypatch.setattr(platform, "signal_observed_group", nothing)
-    platform_helpers.signal_observed_group(100, platform.TERM, leader_birth="boot:5")
+    monkeypatch.setattr(platform, "signal_process", lambda *_: pytest.fail("empty group signalled"))
+    platform_helpers.signal_observed_group(100, platform.TERM, leader_birth=_LINUX_LEADER_BIRTH)
 
 
 @pytest.mark.linux_native
-def test_linux_recovery_stops_a_real_group_whose_leader_was_reaped(tmp_path):
+def test_linux_recovery_stops_a_real_group_whose_leader_was_reaped(tmp_path, monkeypatch):
     code = ("import subprocess,sys,time; "
             "[subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)']) for _ in range(2)]; "
             "time.sleep(60)")
@@ -318,19 +335,39 @@ def test_linux_recovery_stops_a_real_group_whose_leader_was_reaped(tmp_path):
 
     def members():
         return [p for p, info in process_group._process_snapshot().items()
-                if info.pgid == pgid and platform.process_identity(p) is not None]  # zombies are gone
+                if info.pgid == pgid and platform.process_identity(p) is not None]
 
-    deadline = time.monotonic() + 10
-    while len(members()) < 3 and time.monotonic() < deadline:
-        time.sleep(0.02)
-    leader.kill()
-    leader.wait(timeout=5)  # reaped: the pgid no longer names a live leader
-    assert members()
-    platform_helpers.signal_observed_group(pgid, platform.KILL, leader_birth=birth)
-    deadline = time.monotonic() + 10
-    while members() and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert not members()
+    identities = []
+    try:
+        deadline = time.monotonic() + 10
+        while len(members()) < 3 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        identities = [platform.process_identity(pid) for pid in members()]
+        leader.kill()
+        leader.wait(timeout=5)
+        assert members()
+        # This witness tests absent-leader authority with explicitly resolved
+        # coverage; unrelated global churn is covered by the census tests.
+        resolved = process_group._Census({
+            identity["pid"]: process_group._ProcessInfo(
+                identity["pid"], identity["parent_pid"], identity["process_group"],
+                identity["birth_id"], uid=identity["uid"], session=identity["session_id"],
+            ) for identity in identities if identity is not None and identity["pid"] != pgid
+        })
+        monkeypatch.setattr(process_group, "_process_snapshot", lambda: resolved)
+        with pytest.raises(OSError, match="leader is absent or changed"):
+            platform_helpers.signal_observed_group(pgid, platform.KILL, leader_birth=birth)
+        assert members()  # A historical group alone cannot authorize signalling.
+    finally:
+        for identity in identities:
+            if identity is not None:
+                try:
+                    platform.signal_process(identity, platform.KILL)
+                except ProcessLookupError:
+                    pass
+        if leader.poll() is None:
+            leader.kill()
+        leader.wait(timeout=5)
 
 
 WINDOWS_ONLY = pytest.mark.windows_native
