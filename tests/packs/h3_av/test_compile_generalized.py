@@ -914,3 +914,110 @@ def test_joined_prefix_keeps_timed_prompt_guide_adapter_and_snapshot(tmp_path, a
         assert attach["inputs"]["cond_NEW"] == ["timed_guide_0", 0]
         guider = next(row for row in api.values() if row["class_type"] == "BasicGuider")
         assert guider["inputs"]["conditioning"] == [attach_id, 0]
+
+
+@pytest.mark.parametrize("socket", ["model", "conditioning", "guider", "sampler_wrap", "loop"])
+def test_joined_native_prefix_sockets_keep_edges_and_clock(tmp_path, monkeypatch, socket):
+    """Keep the native socket witness alongside the unchanged captured oracle."""
+    from dataclasses import replace
+    from astrid.packs.h3_av.shared.compile import compile_job
+    from astrid.packs.h3_av.shared.contributions import thaw
+    from tests.packs.h3_av.test_socket_assembly import (
+        _api, _class_id, _continuation_fixture, _socket_inputs, _socket_provider,
+    )
+
+    provider = _socket_provider(socket)
+    fields = thaw(provider.fields)
+    fields["parameters_schema"]["properties"]["at"] = {"type": "object"}
+    if socket == "loop":
+        fields["loop"] = {"length": 73, "time_map": list(range(81, 154)), "arrangement": "continuation"}
+    provider = replace(provider, fields=fields)
+    injected = replace(_socket_inputs(monkeypatch, provider), parameters={provider.id: {"at": {"frame": 143}}})
+    job, bindings = _continuation_fixture(tmp_path, injected,
+        branches=[{"id": "left", "encoder": "Omni"}, {"id": "right", "encoder": "Omni"}])
+    result = compile_job(job, bindings, tmp_path / "compiled")
+    graph = _api(result)
+    ident = "socket_fixture_sampler__wrap_apply" if socket == "sampler_wrap" else f"socket_fixture_{socket}_apply"
+    assert graph[ident]["inputs"]["amount"] == 0.375
+    assert graph["target"]["inputs"]["prompt"] == graph["target_1"]["inputs"]["prompt"] == job["prompt"]
+    assert graph["branch_join_1"]["inputs"] == {
+        "conditioning_1": ["target", 0], "conditioning_2": ["target_1", 0]}
+    context = graph["prefix_context"]
+    assert context["class_type"] == "MiniMaxH3ExistingVideoMaskedContext"
+    assert context["inputs"]["latent"] == ["target", 1]
+    assert context["inputs"]["insert_frame"] == 0
+    assert context["inputs"]["context_length"] == 39
+    assert context["inputs"]["audio_feather_ticks"] == 8
+    assert not any(row["class_type"] == "MiniMaxH3SetAVNoiseMask" for row in graph.values())
+    shifted_id = _class_id(graph, "MiniMaxH3SigmaShift")
+    schedule_id = _class_id(graph, "BasicScheduler")
+    if socket == "loop":
+        guider_id = _class_id(graph, "BasicGuider")
+        assert graph[ident]["inputs"] == {
+            "amount": 0.375, "guider_in": [guider_id, 0], "sampler_in": ["sampler", 0],
+            "latent_in": ["prefix_context", 0], "sigmas_in": [schedule_id, 0],
+            "noise_in": ["noise", 0], "length_in": 73,
+        }
+        assert graph[_class_id(graph, "VAEDecode")]["inputs"]["samples"] == [ident, 0]
+        assert graph[_class_id(graph, "VAEDecodeAudio")]["inputs"]["samples"] == [ident, 0]
+        assert not any(row["class_type"] == "SamplerCustomAdvanced" for row in graph.values())
+    else:
+        sampled = graph[_class_id(graph, "SamplerCustomAdvanced")]["inputs"]
+        assert sampled["latent_image"] == ["prefix_context", 0]
+        if socket == "model":
+            guider_id = _class_id(graph, "BasicGuider")
+            assert graph[ident]["inputs"]["model_in"] == [shifted_id, 0]
+            assert graph[guider_id]["inputs"]["model"] == graph[schedule_id]["inputs"]["model"] == [ident, 0]
+        elif socket == "conditioning":
+            guider_id = _class_id(graph, "BasicGuider")
+            assert graph[ident]["inputs"]["conditioning_in"] == ["branch_join_1", 0]
+            assert graph[ident]["inputs"]["at"] == 62
+            assert graph[guider_id]["inputs"]["conditioning"] == [ident, 0]
+        elif socket == "guider":
+            assert graph[ident]["inputs"]["conditioning_in"] == ["branch_join_1", 0]
+            assert graph[ident]["inputs"]["model_in"] == [shifted_id, 0]
+            assert sampled["guider"] == [ident, 0]
+        else:
+            assert graph[ident]["inputs"]["sampler_in"] == ["sampler", 0]
+            assert sampled["sampler"] == [ident, 0]
+    assert graph["prefix_assemble"]["class_type"] == "MiniMaxH3AssembleExtension"
+    assert result["socket_assembly"]["frame_map"] == list(range(81, 154))
+    assert result["socket_assembly"]["parameters"][provider.id]["at"] == 62
+    assert result["socket_assembly"]["calls"][0]["inputs"] == graph[ident]["inputs"]
+    assert result["socket_assembly"]["receipt_labels"]["combination_status"] == "untested"
+    assert result["contribution_snapshot_digest"] == job["contribution_snapshot"]["digest"]
+
+
+def test_joined_native_prefix_firstframe_keeps_reference_and_latent(tmp_path):
+    from astrid.packs.h3_av.shared.compile import compile_job
+    from tests.packs.h3_av.test_socket_assembly import _api, _class_id, _continuation_fixture
+
+    job, bindings = _continuation_fixture(tmp_path, None,
+        branches=[{"id": "first", "encoder": "FirstFrame"}, {"id": "omni", "encoder": "Omni"}], reference=True)
+    result = compile_job(job, bindings, tmp_path / "compiled")
+    graph = _api(result)
+    assert graph["target"]["class_type"] == "MiniMaxH3ImageToVideo"
+    assert graph["target"]["inputs"]["first_frame"] == ["reference_0", 0]
+    assert graph["reference_0"]["inputs"]["image"] == result["workflow_inputs"]["reference_0"]
+    assert graph["target"]["inputs"]["prompt"] == graph["target_1"]["inputs"]["prompt"] == job["prompt"]
+    assert graph["prefix_context"]["inputs"]["latent"] == ["target", 1]
+    assert graph["branch_join_1"]["inputs"] == {
+        "conditioning_1": ["target", 0], "conditioning_2": ["target_1", 0]}
+    assert graph[_class_id(graph, "SamplerCustomAdvanced")]["inputs"]["latent_image"] == ["prefix_context", 0]
+    assert result["contribution_snapshot_digest"] == job["contribution_snapshot"]["digest"]
+
+
+def test_joined_native_prefix_mask_refusal_names_owners_before_artifacts(tmp_path, monkeypatch):
+    from astrid.packs.h3_av.shared.compile import compile_job
+    from tests.packs.h3_av.test_socket_assembly import _continuation_fixture, _mask_provider, _socket_inputs
+
+    injected = _socket_inputs(monkeypatch, _mask_provider())
+    job, bindings = _continuation_fixture(tmp_path, injected)
+    destination = tmp_path / "refused"
+    with pytest.raises(CompilationError) as caught:
+        compile_job(job, bindings, destination)
+    assert str(caught.value) == (
+        "prefix: fixture.conditioning: provider mask_claims and captured continuation context: "
+        "the captured initializer owns context and feather masks and exposes no mask inlet; "
+        "Use source-free Omni or native masked edit, or remove the provider mask claim.")
+    assert not destination.exists()
