@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from astrid.packs.h3_av.shared.prepare import prepare_request
+from astrid.packs.h3_av.shared.prepare import PreparationError, prepare_request
 from astrid.packs.h3_av.shared.verify import VerificationError, verify_candidate
 from astrid.packs.h3_av.shared.compose import CompositionError, compose_candidate
 from astrid.packs.h3_av.shared.request import normalize_request
@@ -62,22 +62,10 @@ def _fixtures(tmp_path: Path, mask_name: str = "mask.mkv"):
 
 def _prepare(source: Path, mask: Path):
     request = normalize_request({
-        "version": 1,
-        "operation": "edit",
-        "source": {"asset": "source.mkv", "range": [0, 1]},
-        "output": {"duration": 1},
-        "content": {"prompt": "Edit only inside the moving square."},
-        "changes": {
-            "video": [{
-                "during": [0, 1],
-                "area": {"rectangle": [0, 0, W, H]},
-                "mask_asset": mask.name,
-                "action": "generate",
-            }],
-            "audio": [],
-        },
-        "references": [],
-        "overrides": {},
+        "version": 2, "duration": 1, "prompt": "Edit only inside the moving square.",
+        "media": [{"id": "source", "asset": "source.mkv", "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0, 1],
+                   "edit": [{"stream": "video", "during": [0, 1], "mask": {"asset": mask.name}}]}],
     })
     return prepare_request(request, asset_map={"source.mkv": str(source), mask.name: str(mask)})
 
@@ -123,8 +111,9 @@ def test_mask_video_tamper_inside_union_outside_frame_fails(tmp_path: Path) -> N
         "sha256": hashlib.sha256(tampered.read_bytes()).hexdigest(),
         "size": tampered.stat().st_size,
     })
-    with pytest.raises(VerificationError, match="outside the declared regional video mask"):
+    with pytest.raises(VerificationError) as caught:
         verify_candidate(preparation=preparation, composition=composition, source=source)
+    assert str(caught.value) == "source: published RGB differs from its prepared occurrence at frame 13"
 
 
 @pytest.mark.ffmpeg
@@ -138,11 +127,18 @@ def test_mask_video_rejects_lossy_wrong_size_wrong_count(tmp_path: Path, variant
         _mask_video(mask, size=(32, 24))
     else:
         _mask_video(mask, frames=23)
-    with pytest.raises(CompositionError):
+    with pytest.raises(PreparationError) as caught:
         preparation = _prepare(source, mask)
         compose_candidate(
             preparation=preparation, generated=generated, source=source, out_dir=tmp_path / "composition"
         )
+    expected = {
+        "lossy": "mask video 'lossy.mkv': regional video mask 'lossy.mkv' must use a lossless codec (ffv1, ffvhuff, huffyuv, png, rawvideo, utvideo), not 'h264'",
+        "wrong_size": "mask video 'wrong_size.mkv': regional video mask 'wrong_size.mkv' is 32x24 but the source is 1024x576",
+        "wrong_count": "mask video 'wrong_count.mkv': regional video mask 'wrong_count.mkv' has 23 frames; expected 24",
+    }
+    assert str(caught.value) == expected[variant]
+    assert not (tmp_path / "composition").exists()
 
 
 @pytest.mark.ffmpeg
@@ -158,5 +154,6 @@ def test_swapped_mask_file_fails_provenance(tmp_path: Path) -> None:
         input=raw, check=True, capture_output=True,
     )
     mask.write_bytes(other.read_bytes())
-    with pytest.raises(VerificationError, match="mask provenance"):
+    with pytest.raises(VerificationError) as caught:
         verify_candidate(preparation=preparation, composition=composition, source=source)
+    assert str(caught.value) == "grant source.edit[0] mask asset 'mask.mkv' differs from its sealed digest"

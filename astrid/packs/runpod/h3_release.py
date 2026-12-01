@@ -67,8 +67,10 @@ def release_inputs():
     recipe["source"] = by_name["comfyui"]
     recipe["vibecomfy_source"] = by_name["vibecomfy"]
     recipe["custom_nodes"] = [
-        {"name": "ComfyUI-H3-Motion-Context-MultiRef", **by_name["h3-motion-context"]},
-        {"name": "ComfyUI-VideoHelperSuite", **by_name["videohelpersuite"]},
+        {"name": Path(source.relative_path).name,
+         "repository": source.pin.repository, "revision": source.pin.revision}
+        for source in canonical.sources
+        if Path(source.relative_path).parent.as_posix() == "runtime/ComfyUI/custom_nodes"
     ]
     model_lock = load_recipe_model_lock("comfyui", "linux-x86_64-cu130")
     repository = model_lock.models[0].repository if model_lock.models else None

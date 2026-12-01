@@ -18,7 +18,10 @@ def _unrelated(ctx, ref, prefixes, keys):
     for prefix in prefixes:
         for key in keys:
             value = ctx.read(ref, [*prefix, key])
-            if value is not None and value != '' and value != {} and value != []:
+            # The timeline's slot declarations name reusable stand-ins; their
+            # presence alone says nothing about whether this clip is used.
+            if (key != 'slots' and value is not None and value != ''
+                    and value != {} and value != []):
                 raise CommandError('clip.delete cannot prove declared semantic dependencies safe',
                                    kind='unsupported_dependency', ref=ref, path=[*prefix, key])
 

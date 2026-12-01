@@ -10,9 +10,9 @@ import pytest
 
 from astrid.core.generation.engine_facts import comfyui_facts
 from astrid.packs.h3_av.shared import engine_facts
-from astrid.packs.h3_av.shared.compile import CompilationError, compile_preparation
+from astrid.packs.h3_av.shared.compile import compile_preparation
 from astrid.packs.h3_av.shared.compose import compose_candidate
-from astrid.packs.h3_av.shared.prepare import prepare_request
+from astrid.packs.h3_av.shared.prepare import PreparationError, prepare_request
 from astrid.packs.h3_av.shared.request import normalize_request
 from astrid.packs.h3_av.shared.verify import verify_candidate
 from tests.packs.h3_av.test_source_frame_fit import (
@@ -67,23 +67,13 @@ def _mask(path: Path, *, size: tuple[int, int]) -> Path:
     return path
 
 
-def _request(fit: str):
+def _request():
     return normalize_request({
-        "version": 1,
-        "operation": "edit",
-        "source": {"asset": "source.mp4", "range": [0, 1], "fit": fit},
-        "output": {"duration": 1},
-        "content": {"prompt": "Change only the moving masked region."},
-        "changes": {
-            "video": [{
-                "during": [0, 1],
-                "area": {"mask_asset": "mask.mkv"},
-                "action": "generate",
-            }],
-            "audio": [],
-        },
-        "references": [],
-        "overrides": {"steps": 8, "seed": 7},
+        "version": 2, "duration": 1, "prompt": "Change only the moving masked region.",
+        "media": [{"id": "source", "asset": "source.mp4", "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0, 1],
+                   "edit": [{"stream": "video", "during": [0, 1], "mask": {"asset": "mask.mkv"}}]}],
+        "settings": {"steps": 8, "seed": 7},
     })
 
 
@@ -91,13 +81,19 @@ def _prepare_compile(tmp_path: Path, fit: str, mask_size: tuple[int, int], monke
     monkeypatch.setattr(engine_facts, "_FACTS", comfyui_facts())
     source = _source(tmp_path / "source.mp4")
     mask = _mask(tmp_path / "mask.mkv", size=mask_size)
+    record = None
+    if fit == "fit":
+        from astrid.packs.h3_av.shared.conform import conform_source
+        record = conform_source(source, tmp_path / "letterboxed", start="0", end="1", fit="fit",
+                                validate=comfyui_facts().measure_source_av)
+        source = tmp_path / "letterboxed" / "source.mp4"
     preparation = prepare_request(
-        _request(fit),
+        _request(),
         asset_map={"source.mp4": str(source), "mask.mkv": str(mask)},
         out_dir=tmp_path / "prepared",
     )
     compiled = compile_preparation(preparation, out_dir=tmp_path / "compiled")
-    return source, mask, preparation, compiled
+    return source, mask, preparation, compiled, record or preparation["source_conform"]
 
 
 def _generated(path: Path, raw_frames: int) -> Path:
@@ -116,13 +112,13 @@ def _generated(path: Path, raw_frames: int) -> Path:
 def test_non16x9_source_masked_edit_preserves_prepared_baseline_on_cpu(
     tmp_path: Path, monkeypatch, fit: str,
 ) -> None:
-    _original, mask_path, preparation, compiled = _prepare_compile(
+    _original, mask_path, preparation, compiled, record = _prepare_compile(
         tmp_path, fit, (OUTPUT_WIDTH, OUTPUT_HEIGHT), monkeypatch,
     )
     baseline = Path(next(row["path"] for row in preparation["assets"] if row["asset"] == "source.mp4"))
-    assert preparation["source_conform"]["output"]["fit"] == fit
-    assert preparation["source_conform"]["output"]["width"] == OUTPUT_WIDTH
-    assert preparation["source_conform"]["output"]["height"] == OUTPUT_HEIGHT
+    assert record["output"]["fit"] == fit
+    assert record["output"]["width"] == OUTPUT_WIDTH
+    assert record["output"]["height"] == OUTPUT_HEIGHT
 
     from vibecomfy.cli_loader import load_workflow_any
 
@@ -175,8 +171,11 @@ def test_non16x9_source_masked_edit_preserves_prepared_baseline_on_cpu(
 def test_non16x9_mask_edit_rejects_mask_in_original_source_dimensions(
     tmp_path: Path, monkeypatch, fit: str,
 ) -> None:
-    with pytest.raises(CompilationError, match=r"640x480.*1024x576"):
+    with pytest.raises(PreparationError) as caught:
         _prepare_compile(tmp_path, fit, (INPUT_WIDTH, INPUT_HEIGHT), monkeypatch)
+    assert str(caught.value) == "mask video 'mask.mkv': regional video mask 'mask.mkv' is 640x480 but the source is 1024x576"
+    assert not (tmp_path / "compiled").exists()
+
 
 
 @pytest.mark.ffmpeg

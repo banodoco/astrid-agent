@@ -1,0 +1,255 @@
+name: Row 4 Agent writes and App open
+
+on:
+  # A workflow that exists only on a feature branch cannot be dispatched through the API, so a push to
+  # the harness branch runs it too, with the App commit pinned below. Dispatch takes app_ref.
+  push:
+    branches: ["release/16/q-agent-writes-open"]
+    paths:
+      - ".github/workflows/row4-agent-writes-open.yml"
+      - "tests/editing_conformance/**"
+      - "docs/qualification/row-4-evidence/**"
+  workflow_dispatch:
+    inputs:
+      app_ref:
+        description: "App commit SHA (full 40-character lowercase hexadecimal)"
+        required: true
+        type: string
+      agent_ref:
+        description: "Agent branch, tag, or commit SHA (defaults to the dispatch commit)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ASTRID_APP_ROOT: ${{ github.workspace }}/astrid-app
+      ASTRID_RUNTIME_CHECKOUT: ${{ github.workspace }}/astrid-runtime
+      ASTRID_TEST_LIFECYCLE_CHECKOUT: ${{ github.workspace }}/runpod-lifecycle-checkout
+      PYTHONUNBUFFERED: 1
+    steps:
+      - name: Check out Agent
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.agent_ref || github.sha }}
+          path: astrid-agent
+          persist-credentials: false
+
+      - name: Stage the coverage inventory
+        run: |
+          REPORT_DIR="$RUNNER_TEMP/row4-agent-writes-open"
+          echo "REPORT_DIR=$REPORT_DIR" >> "$GITHUB_ENV"
+          mkdir -p "$REPORT_DIR"
+          cp astrid-agent/docs/qualification/row-4-evidence/coverage.json "$REPORT_DIR/coverage.json"
+
+      - name: Validate the App commit input
+        env:
+          APP_REF: ${{ inputs.app_ref || '50c65a173f190c1133d71f4aacb86d0a2b0f99ca' }}
+        shell: bash
+        run: |
+          if [[ ! "$APP_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "app_ref must be a full lowercase commit SHA" >&2
+            exit 1
+          fi
+
+      - name: Check out App
+        uses: actions/checkout@v4
+        with:
+          repository: banodoco/astrid-app
+          ref: ${{ inputs.app_ref || '50c65a173f190c1133d71f4aacb86d0a2b0f99ca' }}
+          path: astrid-app
+          persist-credentials: false
+
+      - name: Verify the App checkout
+        env:
+          APP_REF: ${{ inputs.app_ref || '50c65a173f190c1133d71f4aacb86d0a2b0f99ca' }}
+        run: test "$(git -C "$ASTRID_APP_ROOT" rev-parse HEAD)" = "$APP_REF"
+
+      - name: Set up Node from App .nvmrc
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: astrid-app/.nvmrc
+
+      - name: Install App dependencies
+        working-directory: astrid-app
+        run: npm ci --legacy-peer-deps
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Read the pinned Runtime commit
+        id: runtime-pin
+        working-directory: astrid-agent
+        run: echo "commit=$(python -c 'import json; print(json.load(open("runtime.lock.json"))["source_commit"])')" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the Runtime (test fixtures)
+        uses: actions/checkout@v4
+        with:
+          repository: banodoco/astrid-runtime
+          ref: ${{ steps.runtime-pin.outputs.commit }}
+          path: astrid-runtime
+          persist-credentials: false
+
+      - name: Read the pinned RunPod lifecycle revision
+        id: lifecycle-pin
+        working-directory: astrid-agent
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          from pathlib import Path
+          source = json.loads(Path("astrid/packs/runpod/pins.json").read_text())["sources"]["lifecycle"]
+          print(f"repository={source['repository'].removeprefix('https://github.com/').removesuffix('.git')}")
+          print(f"revision={source['revision']}")
+          PY
+
+      - name: Check out the pinned RunPod lifecycle (test fixtures)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.lifecycle-pin.outputs.repository }}
+          ref: ${{ steps.lifecycle-pin.outputs.revision }}
+          path: runpod-lifecycle-checkout
+          persist-credentials: false
+
+      - name: Set up pinned uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.32"
+
+      - name: Install system media tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
+
+      - name: Install Agent with dev extras
+        working-directory: astrid-agent
+        run: python -m pip install -e '.[dev]'
+
+      - name: Install the pinned Runtime and client
+        working-directory: astrid-agent
+        run: python scripts/ci_install_runtime.py
+
+      - name: Run the App-open tests offline
+        working-directory: astrid-agent
+        shell: bash
+        run: |
+          {
+            printf 'by-id.json records pytest node outcomes; it is not a record of writer entrypoint execution or persistence.\n'
+            printf 'Agent commit: %s\n' "$(git rev-parse HEAD)"
+            printf 'App commit: %s\n' "$(git -C "$ASTRID_APP_ROOT" rev-parse HEAD)"
+            node --version
+            python --version
+            ffmpeg -version
+
+            # Create a network namespace, then run pytest as the runner user.
+            sudo unshare --net setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups \
+              env "HOME=$HOME" "PATH=$PATH" "REPORT_DIR=$REPORT_DIR" \
+              "ASTRID_APP_ROOT=$ASTRID_APP_ROOT" "ASTRID_APP_NODE=$(command -v node)" \
+              "ASTRID_RUNTIME_CHECKOUT=$ASTRID_RUNTIME_CHECKOUT" \
+              "ASTRID_TEST_LIFECYCLE_CHECKOUT=$ASTRID_TEST_LIFECYCLE_CHECKOUT" \
+              "PYTHONUNBUFFERED=$PYTHONUNBUFFERED" "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}" \
+              "$(command -v python)" - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          import pytest
+
+
+          class Outcomes:
+              def __init__(self):
+                  self.by_id = {}
+                  self.completed_calls = set()
+                  self.skipped_calls = set()
+
+              def pytest_collection_finish(self, session):
+                  self.by_id.update((item.nodeid, "not_run") for item in session.items)
+
+              def pytest_runtest_logreport(self, report):
+                  if report.when == "call":
+                      if report.skipped or getattr(report, "originally_skipped", False):
+                          self.skipped_calls.add(report.nodeid)
+                          self.by_id[report.nodeid] = "skipped"
+                          return
+                      self.completed_calls.add(report.nodeid)
+                  if report.nodeid in self.skipped_calls:
+                      return
+                  if report.failed:
+                      self.by_id[report.nodeid] = "failed" if report.when == "call" else "error"
+                  elif report.when == "call" or report.skipped:
+                      if self.by_id[report.nodeid] in {"failed", "error"}:
+                          return
+                      if hasattr(report, "wasxfail"):
+                          self.by_id[report.nodeid] = "xfailed" if report.skipped else "xpassed"
+                      else:
+                          self.by_id[report.nodeid] = report.outcome
+
+
+          report_dir = Path(os.environ["REPORT_DIR"])
+          coverage = json.loads((report_dir / "coverage.json").read_text(encoding="utf-8"))
+          expected_ids = {operation[key] for operation in coverage["operations"]
+                          for key in ("test_id", "no_op_test_id") if key in operation}
+          for operation in coverage["operations"]:
+              if operation["state"] == "not exercised offline":
+                  continue
+              if "test_id" not in operation or (operation["state"] == "opens-in-App" and "no_op_test_id" not in operation):
+                  raise SystemExit(f"Cannot generate by-id.json: missing test ID for {operation['operation']}")
+          if not expected_ids:
+              raise SystemExit("Cannot generate by-id.json: coverage inventory has no operation test IDs")
+          outcomes = Outcomes()
+          try:
+              status = pytest.main(
+                  [
+                      "-rA",
+                      "-m", "app_checkout",
+                      "-o", "junit_family=xunit2",
+                      f"--junitxml={report_dir / 'junit.xml'}",
+                      "tests/editing_conformance/test_agent_writes_open_in_app.py",
+                  ],
+                  plugins=[outcomes],
+              )
+          finally:
+              missing = expected_ids - outcomes.by_id.keys()
+              unexecuted = (expected_ids & outcomes.by_id.keys()) - outcomes.completed_calls - outcomes.skipped_calls
+              junit = report_dir / "junit.xml"
+              try:
+                  root = ET.parse(junit).getroot()
+              except (OSError, ET.ParseError) as exc:
+                  raise SystemExit(f"Cannot generate by-id.json: missing or invalid JUnit XML: {exc}")
+              if next(root.iter("testcase"), None) is None:
+                  raise SystemExit("Cannot generate by-id.json: JUnit XML contains zero testcases")
+              outcomes.by_id.update((node_id, "missing") for node_id in missing)
+              (report_dir / "by-id.json").write_text(
+                  json.dumps(outcomes.by_id, indent=2, sort_keys=True) + "\n",
+                  encoding="utf-8",
+              )
+              if missing or unexecuted:
+                  messages = ["Operation coverage is incomplete"]
+                  messages.extend(f"Missing operation test: {node_id}" for node_id in sorted(missing))
+                  messages.extend(f"Unexecuted operation test: {node_id}" for node_id in sorted(unexecuted))
+                  raise SystemExit("\n".join(messages))
+          skipped = expected_ids & outcomes.skipped_calls
+          if skipped:
+              raise SystemExit("\n".join(f"Skipped operation test: {node_id}" for node_id in sorted(skipped)))
+          raise SystemExit(status)
+          PY
+          } 2>&1 | tee "$REPORT_DIR/pytest.log"
+
+      - name: Upload Row 4 evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: row4-agent-writes-open-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/row4-agent-writes-open/pytest.log
+            ${{ runner.temp }}/row4-agent-writes-open/junit.xml
+            ${{ runner.temp }}/row4-agent-writes-open/by-id.json
+            ${{ runner.temp }}/row4-agent-writes-open/coverage.json
+          if-no-files-found: warn

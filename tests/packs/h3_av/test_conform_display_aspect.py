@@ -65,21 +65,22 @@ def test_conform_preserves_anamorphic_display_aspect_for_fill_and_fit(tmp_path: 
     assert source_info["display_aspect_ratio"] == "2:1"
 
     monkeypatch.setattr(engine_facts, "_FACTS", comfyui_facts())
-    request = normalize_request({
-        "version": 1,
-        "operation": "edit",
-        "source": {"asset": "source", "range": [0, 1], "fit": fit},
-        "output": {"duration": 1},
-        "content": {"prompt": "Preserve the source geometry."},
-        "changes": {"video": [{"during": [0, 1], "area": {"full_frame": True},
-                                  "action": "generate"}], "audio": []},
-        "references": [],
-        "overrides": {},
-    })
-    preparation = prepare_request(request, asset_map={"source": str(tmp_path / "source.mp4")},
-                                  out_dir=tmp_path / f"prepared-{fit}")
-    conform = preparation["source_conform"]
-    output = tmp_path / f"prepared-{fit}" / "conformed-source" / conform["output"]["file"]
+    destination = tmp_path / f"prepared-{fit}" / "conformed-source"
+    if fit == "fit":
+        from astrid.packs.h3_av.shared.conform import conform_source
+        conform = conform_source(tmp_path / "source.mp4", destination, start="0", end="1",
+                                 fit="fit", validate=comfyui_facts().measure_source_av)
+    else:
+        request = normalize_request({
+            "version": 2, "duration": 1, "prompt": "Preserve the source geometry.",
+            "media": [{"id": "source", "asset": "source", "role": "timeline", "modality": "video",
+                       "at": {"frame": 0}, "range": [0, 1],
+                       "edit": [{"stream": "video", "during": [0, 1], "mask": {"full_frame": True}}]}],
+        })
+        preparation = prepare_request(request, asset_map={"source": str(tmp_path / "source.mp4")},
+                                      out_dir=tmp_path / f"prepared-{fit}")
+        conform = preparation["source_conform"]
+    output = destination / conform["output"]["file"]
     assert conform["output"]["fit"] == fit
     assert conform["output"]["width"] == 1024
     assert conform["output"]["height"] == 576
@@ -112,20 +113,10 @@ def test_conform_records_square_pixel_assumption_when_sar_is_unavailable(tmp_pat
 
     monkeypatch.setattr(conform, "_probe", probe_without_source_sar)
     monkeypatch.setattr(engine_facts, "_FACTS", comfyui_facts())
-    request = normalize_request({
-        "version": 1,
-        "operation": "edit",
-        "source": {"asset": "source", "range": [0, 1], "fit": "fit"},
-        "output": {"duration": 1},
-        "content": {"prompt": "Preserve the source geometry."},
-        "changes": {"video": [{"during": [0, 1], "area": {"full_frame": True},
-                                  "action": "generate"}], "audio": []},
-        "references": [],
-        "overrides": {},
-    })
-    preparation = prepare_request(request, asset_map={"source": str(source)},
-                                  out_dir=tmp_path / "prepared-unknown-sar")
-    conform_record = preparation["source_conform"]
+    from astrid.packs.h3_av.shared.conform import conform_source
+    conform_record = conform_source(source, tmp_path / "prepared-unknown-sar" / "conformed-source",
+                                    start="0", end="1", fit="fit",
+                                    validate=comfyui_facts().measure_source_av)
     assert conform_record["source"]["sample_aspect_ratio"] == "1:1"
     assert conform_record["source"]["sample_aspect_assumed_square"] is True
     output = tmp_path / "prepared-unknown-sar" / "conformed-source" / conform_record["output"]["file"]

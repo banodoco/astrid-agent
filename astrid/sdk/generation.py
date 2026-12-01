@@ -7,8 +7,6 @@ generation method is actually invoked.
 
 from __future__ import annotations
 
-from astrid.sdk.command_timing import set_stage_detail, stage, timed_call
-
 import builtins
 import importlib
 import json
@@ -17,6 +15,8 @@ from dataclasses import asdict, dataclass, field, replace
 from functools import partial, wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, Protocol
+
+from astrid.sdk.command_timing import set_stage_detail, stage, timed_call
 
 from ._module import _sdk_module
 from .exceptions import (
@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 WorkflowFile = str | Path | Mapping[str, Any]
 
 # Accepted for explicit use while its default-route qualification is pending.
-_EXPLICIT_ONLY_ENTRIES = frozenset({"hunyuan-foley-local", "audio/hunyuan_foley_v2a"})
+_EXPLICIT_ONLY_ENTRIES = frozenset({"hunyuan-foley-local", "audio/hunyuan_video_foley"})
 # Default entries are data: packs declare them (generation.defaults, entries[].default_for) and the
 # user pins them in the generation settings document; see astrid.core.generation.defaults.
 
@@ -284,7 +284,7 @@ def _generation_controls(*, engine, consent):
 
 
 def _runpod_preferences(client):
-    """The saved RunPod placement policy, read from the caller's Runtime connection when it has one."""
+    """Read the effective RunPod policy without migration, using the caller's Runtime if available."""
     from astrid.core.generation import settings
     from astrid.packs.runpod.target_selection import read_runpod_preferences
 
@@ -556,6 +556,8 @@ def _runpod_operation(operation, *, client, wait, include_quote=False, preferenc
     if operation == "claim" or fresh_claim:
         _require_runpod_claim_host(client)
     # Cleanup addresses retained custody, never mutable or unreadable settings.
+    # Plain status leaves preferences unset so the retained owner wins; a
+    # quote reads effective preferences without migrating the legacy document.
     selected = ({} if operation in {"ls", "release"} else
                 None if operation == "status" and not include_quote and preferences is None else
                 preferences if preferences is not None else _runpod_preferences(client))
@@ -849,8 +851,8 @@ def _resolve_invoke_destination(
         FIRST_PROJECT_SLUG,
         format_first_project_dry_run_notice,
         format_first_project_notice,
-        format_project_required_guidance,
         format_project_listing,
+        format_project_required_guidance,
         selected_project,
     )
 
@@ -1348,19 +1350,30 @@ class GenerationFacade:
 
     @_generation_boundary
     def targets(self, *, placement='auto', engine='comfyui', save=False, inputs=None,
-                project_root=None, client=None):
-        """Probe a selected attached endpoint with read-only GETs (/system_stats
-        and /object_info); write only on an explicit save.
+                project_root=None, client=None, through='compatible',
+                compute_device=None, compute_backend='cuda', required_operations=None):
+        """Inspect endpoint readiness by default; explicitly opt into selected compute.
+
+        The compute check neither saves a target nor grants install consent.
         """
         from astrid.core.generation import targets
         from astrid.core.generation.entries import merge_input_values
         from astrid.core.generation.preflight import readiness_envelope
         try:
+            if through not in ('compatible', 'computes'):
+                raise ValueError('targets supports through=compatible or computes')
+            if (through == 'compatible' and (compute_device is not None or required_operations is not None
+                                             or compute_backend != 'cuda')):
+                raise ValueError('compute parameters require through=computes')
+            if save and through == 'computes':
+                raise ValueError('compute inspection cannot save a target')
             if targets.canonical_engine(engine) != 'comfyui':
                 raise ValueError('Phase 1 targets support only comfyui')
             updates = merge_input_values(inputs if inputs is not None else {})
             from astrid.core.generation.placement import is_runpod_placement
             if is_runpod_placement(placement):
+                if through == 'computes':
+                    raise ValueError('local target inspection cannot probe a RunPod target')
                 if save:
                     allowed = {'gpu_types', 'datacenter_id', 'volume', 'image', 'idle_timeout_seconds',
                                'provider_account_ref', 'credential_ref'}
@@ -1387,25 +1400,63 @@ class GenerationFacade:
             if updates:
                 raise ValueError('local target input updates are not supported; select an explicit URL')
             from astrid.core.generation import listing as generation_listing
-            # --save writes only what resolve_target selects, never the Runtime placement default.
+            # Legacy TOML save must never copy the Runtime placement default.
+            # Inspect the very same selection that may be saved; discovery is not a binding.
             selection = (targets.resolve_target(placement, repo=project_root) if save
                          else generation_listing.target_selection(client, placement, repo=project_root))
+            if save and not selection.bound:
+                raise ValueError('select an explicit target before saving discovered defaults')
             record = selection.record
             if record is None and placement == 'managed':
                 record = targets.TargetRecord(owner='astrid')
-            if save:
-                if not selection.bound:
-                    raise ValueError('select an explicit target before saving discovered defaults')
-                if record is None:
-                    raise ValueError('select an explicit target before saving')
-                targets.save_target(record)
+            if save and record is None:
+                raise ValueError('select an explicit target before saving')
             if record is not None and record.owner == 'human' and record.endpoint:
                 from astrid.core.generation import preflight
-                ladder = preflight.observe_target_rungs(record)
-                action = preflight.ladder_next_action(ladder, url=record.endpoint)
+                selection, ladder, installation, choices = preflight.inspect_existing_selection(selection)
+                record = selection.record
+                stop = preflight.ladder_stop(ladder)
+                if save and stop is not None and stop["reason"] in {
+                    "not_this_install", "cannot_tell_which_install", "not_comfyui",
+                    "several_installs", "discovery_incomplete", "not_supported_here",
+                    "installation_access_denied",
+                }:
+                    raise ValueError("refusing to save an unidentified ComfyUI target: " + stop["reason"])
+                action = preflight.ladder_next_action(
+                    ladder, url=record.endpoint if record else None,
+                    installation=installation, choices=choices, bound=selection.bound,
+                )
+                if through == 'computes':
+                    compute_selection = preflight.compute_selection(selection)
+                    ladder = preflight.observe_compute_rung(
+                        ladder, compute_selection, device=compute_device, backend=compute_backend,
+                        required_operations=required_operations,
+                    )
+                    # Only a fresh, still-selected record may support a positive rung.
+                    # Discovery remains unbound and earlier stops retain their action.
+                    if preflight.ladder_stop(ladder) is None:
+                        current = generation_listing.target_selection(client, placement, repo=project_root)
+                        if current != selection or preflight.compute_selection(current) != compute_selection:
+                            ladder = preflight.with_rung(
+                                ladder, "computes", "unchecked", reason="compute_selection_changed",
+                                message="The selected target changed during compute observation; select it again.",
+                            )
+                    action = preflight.compute_next_action(
+                        ladder, prior_action=action, placement=placement, device=compute_device,
+                        backend=compute_backend, required_operations=required_operations,
+                    )
                 payload = readiness_envelope(target=record, ladder=ladder, next_action=action)
+                payload["summary"] = preflight.ladder_summary(
+                    ladder, url=record.endpoint if record else None, installation=installation,
+                )
             else:
+                if through == 'computes':
+                    raise ValueError('compute inspection requires a selected attached endpoint')
                 payload = readiness_envelope(target=record)
+            # Legacy explicit --save retains its TOML writer, but only after
+            # the identity guard. The new attach action uses Runtime placement.
+            if save:
+                targets.save_target(record)
             payload['placement'] = generation_listing.placement_block(selection)
             return payload
         except (ValueError, OSError) as exc:
@@ -2051,6 +2102,16 @@ class GenerationFacade:
                                 candidate, build_inputs, job_dir, check_runtime=not dry_run and not is_remote_target,
                                 **build_options)
                             transport = build_transport(built)
+                            if transport.build_commitment is not None:
+                                from astrid.core.execution.build_commitment import (
+                                    freeze_proposal_authority,
+                                )
+                                from astrid.core.execution.host_errors import HostError
+                                try:
+                                    candidate_controls['idempotency_context'] = freeze_proposal_authority(
+                                        candidate_controls.get('idempotency_context'), transport.build_commitment)
+                                except HostError as exc:
+                                    raise CapabilityValidationError(str(exc)) from exc
                             if transport.remote is not None:
                                 descriptor = dict(transport.remote.descriptor)
                                 published = next((source for source in published_sources if source == descriptor), None)

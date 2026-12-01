@@ -7,6 +7,7 @@ the FFmpeg renderer cannot preserve the requested semantics.
 
 from __future__ import annotations
 
+import os
 import math
 import shutil
 import struct
@@ -21,6 +22,12 @@ from astrid.core.rendering.assets import AssetMaterializer
 from astrid.core.rendering.contracts import SCHEMA_VERSION
 from astrid.core.rendering.contracts import AudioOwnership, RenderRequest, SupportReport
 from astrid.core.rendering.profile import _mp4_time_base
+from astrid.core.timeline.duration import (
+    clip_end_frame,
+    clip_source_duration,
+    clip_start_frame,
+    validate_clip_timing,
+)
 from astrid.core.theme import ThemeValidationError, builtin_theme, load_runtime_theme
 from astrid.packs.rendering.rendering.renderers.ffmpeg import audio_reactive_colour
 from astrid.packs.rendering.rendering.renderers.ffmpeg.text import (
@@ -54,29 +61,21 @@ BinaryResolver = Callable[[str], str | None]
 
 @dataclass(frozen=True)
 class _ClipRange:
+    """One media clip on the canonical integer frame line.
+
+    ``start``/``end`` are timeline frames from ``astrid.core.timeline.duration``;
+    ``source_from``/``source_to`` are source seconds.
+    """
+
     clip: Mapping[str, Any]
-    at: float
+    start: int
+    end: int
     source_from: float
     source_to: float
 
     @property
     def duration(self) -> float:
         return self.source_to - self.source_from
-
-    @property
-    def end(self) -> float:
-        return self.at + self.duration
-
-
-@dataclass(frozen=True)
-class _TimelineRange:
-    clip: Mapping[str, Any]
-    at: float
-    duration: float
-
-    @property
-    def end(self) -> float:
-        return self.at + self.duration
 
 
 def _number(value: Any, label: str) -> float:
@@ -117,45 +116,69 @@ def effective_gain(track: Mapping[str, Any], clip: Mapping[str, Any]) -> float:
     return 0.0 if muted else track_gain * clip_gain
 
 
-def _clip_range(clip: Mapping[str, Any]) -> _ClipRange:
-    clip_id = clip.get("id")
-    at = _number(clip.get("at", 0), f"Clip {clip_id!r} at")
-    source_from = _number(
-        clip.get("from", 0),
-        f"Clip {clip_id!r} from",
-    )
-    if "to" not in clip:
-        raise ValueError(f"Clip {clip_id!r} must declare a source to bound")
-    source_to = _number(clip.get("to"), f"Clip {clip_id!r} to")
-    if at < 0:
-        raise ValueError(f"Clip {clip_id!r} has a negative timeline frame bound")
-    if source_from < 0 or source_to <= source_from:
-        raise ValueError(
-            f"Clip {clip_id!r} must have positive source bounds with to > from"
-        )
-    return _ClipRange(
-        clip=clip,
-        at=at,
-        source_from=source_from,
-        source_to=source_to,
-    )
-
-
-def _hold_range(clip: Mapping[str, Any]) -> _TimelineRange:
-    clip_id = clip.get("id")
-    at = _number(clip.get("at", 0), f"Clip {clip_id!r} at")
-    hold = _number(clip.get("hold"), f"Clip {clip_id!r} hold")
-    if at < 0:
-        raise ValueError(f"Clip {clip_id!r} has a negative timeline frame bound")
-    if hold <= 0:
-        raise ValueError(f"Clip {clip_id!r} hold must be positive")
-    if "from" in clip or "to" in clip:
-        raise ValueError(f"Clip {clip_id!r} static hold cannot also declare source bounds")
-    return _TimelineRange(clip=clip, at=at, duration=hold)
+def _has_hold(clip: Mapping[str, Any]) -> bool:
+    hold = clip.get("hold")
+    return isinstance(hold, (int, float)) and not isinstance(hold, bool)
 
 
 def _is_static_hold_clip(clip: Mapping[str, Any]) -> bool:
-    return clip.get("clipType") == "media" and "hold" in clip
+    """A held still: ``hold`` with no source bounds (hold + from/to is a trimmed clip)."""
+
+    return (
+        clip.get("clipType") == "media"
+        and _has_hold(clip)
+        and "from" not in clip
+        and "to" not in clip
+    )
+
+
+def is_media_clip(clip: Mapping[str, Any], track: Mapping[str, Any]) -> bool:
+    """``media`` clips, plus the SDK's ``audio`` clips when they sit on an audio track."""
+
+    clip_type = clip.get("clipType")
+    return clip_type == "media" or (clip_type == "audio" and track.get("kind") == "audio")
+
+
+def _source_bounds(clip: Mapping[str, Any]) -> tuple[float, float]:
+    """Validate a media clip's timing and return its source ``(from, to)`` seconds.
+
+    Duration is the canonical one (``hold`` wins, else ``to - from``); the source
+    out-point is ``from`` plus that duration, so a clip is never longer than it plays.
+    """
+
+    clip_id = clip.get("id")
+    try:
+        validate_clip_timing(clip)
+    except ValueError as exc:
+        raise ValueError(f"Clip {clip_id!r} {exc}") from exc
+    if _number(clip.get("at", 0), f"Clip {clip_id!r} at") < 0:
+        raise ValueError(f"Clip {clip_id!r} has a negative timeline frame bound")
+    source_from = _number(clip.get("from", 0), f"Clip {clip_id!r} from")
+    if _has_hold(clip):
+        if clip["hold"] <= 0:
+            raise ValueError(f"Clip {clip_id!r} hold must be positive")
+        if source_from < 0:
+            raise ValueError(f"Clip {clip_id!r} has a negative source start")
+    else:
+        if "to" not in clip:
+            raise ValueError(f"Clip {clip_id!r} must declare a source to bound")
+        source_to = _number(clip.get("to"), f"Clip {clip_id!r} to")
+        if source_from < 0 or source_to <= source_from:
+            raise ValueError(
+                f"Clip {clip_id!r} must have positive source bounds with to > from"
+            )
+    return source_from, source_from + clip_source_duration(clip)
+
+
+def _clip_range(clip: Mapping[str, Any], fps: float) -> _ClipRange:
+    source_from, source_to = _source_bounds(clip)
+    return _ClipRange(
+        clip=clip,
+        start=clip_start_frame(clip, fps),
+        end=clip_end_frame(clip, fps),
+        source_from=source_from,
+        source_to=source_to,
+    )
 
 
 def _is_default(value: Any, default: Any) -> bool:
@@ -267,7 +290,7 @@ def _validate_clip_semantics(
                 f"Clip {clip_id!r} uses unsupported audio fades: {', '.join(fades)}"
             )
         other_params = sorted(set(params) - {"fadeIn", "fadeOut"})
-        if other_params and clip.get("clipType") == "media":
+        if other_params and is_media_clip(clip, track):
             reasons.append(
                 f"Clip {clip_id!r} uses unsupported media params: {', '.join(other_params)}"
             )
@@ -279,19 +302,13 @@ def _validate_clip_semantics(
                     f"{', '.join(unknown_params)}"
                 )
 
-    if clip.get("clipType") == "media":
-        if _is_static_hold_clip(clip):
-            try:
-                _hold_range(clip)
-            except ValueError as exc:
-                reasons.append(str(exc))
-            if track.get("kind") != "visual":
-                reasons.append(f"Clip {clip_id!r} uses static hold outside a visual track")
-        else:
-            try:
-                _clip_range(clip)
-            except ValueError as exc:
-                reasons.append(str(exc))
+    if is_media_clip(clip, track):
+        try:
+            _source_bounds(clip)
+        except ValueError as exc:
+            reasons.append(str(exc))
+        if _is_static_hold_clip(clip) and track.get("kind") != "visual":
+            reasons.append(f"Clip {clip_id!r} uses static hold outside a visual track")
         try:
             effective_gain(track, clip)
         except ValueError as exc:
@@ -447,7 +464,7 @@ def structural_reasons(
                 reasons.append(
                     f"rendering.ffmpeg media path does not support clip kind {clip_type!r}"
                 )
-        elif clip_type not in ("media", "text"):
+        elif clip_type != "text" and not is_media_clip(raw_clip, track):
             reasons.append(
                 f"Clip {clip_id!r} has unsupported clip kind {clip_type!r}"
             )
@@ -460,19 +477,24 @@ def structural_reasons(
             )
         return _dedupe(reasons)
 
+    try:
+        fps = _canvas(timeline_data)[2]
+    except ValueError as exc:
+        reasons.append(str(exc))
+        return _dedupe(reasons)
     visual_clips_by_track: dict[str, list[Mapping[str, Any]]] = {
         track_id: [] for track_id in visual_track_ids
     }
     audio_ranges: list[_ClipRange] = []
     for clip in clips:
-        if clip.get("clipType") != "media":
-            continue
         track = tracks.get(str(clip.get("track")), {})
+        if not is_media_clip(clip, track):
+            continue
         if track.get("kind") == "visual":
             visual_clips_by_track.setdefault(str(clip.get("track")), []).append(clip)
         elif track.get("kind") == "audio":
             try:
-                audio_ranges.append(_clip_range(clip))
+                audio_ranges.append(_clip_range(clip, fps))
             except ValueError:
                 continue
 
@@ -481,7 +503,7 @@ def structural_reasons(
         for clip in track_clips if _is_static_hold_clip(clip)
     ]
     base_ranges: list[_ClipRange] = []
-    overlay_range: _TimelineRange | None = None
+    overlay_range: _ClipRange | None = None
     if static_holds:
         if len(visual_track_ids) != 2:
             reasons.append("rendering.ffmpeg static overlay requires exactly two visual tracks")
@@ -495,7 +517,7 @@ def structural_reasons(
             if len(visual_clips_by_track.get(overlay_track_id, [])) != 1:
                 reasons.append("rendering.ffmpeg static overlay track must contain only the held image clip")
             try:
-                overlay_range = _hold_range(overlay)
+                overlay_range = _clip_range(overlay, fps)
             except ValueError:
                 pass
         base_tracks = [track_id for track_id in visual_track_ids if track_id != str(static_holds[0].get("track"))]
@@ -504,7 +526,7 @@ def structural_reasons(
         else:
             for clip in visual_clips_by_track.get(base_tracks[0], []):
                 try:
-                    base_ranges.append(_clip_range(clip))
+                    base_ranges.append(_clip_range(clip, fps))
                 except ValueError:
                     continue
     else:
@@ -522,42 +544,42 @@ def structural_reasons(
         for track_clips in visual_clips_by_track.values():
             for clip in track_clips:
                 try:
-                    base_ranges.append(_clip_range(clip))
+                    base_ranges.append(_clip_range(clip, fps))
                 except ValueError:
                     continue
 
-    base_ranges.sort(key=lambda item: item.at)
+    base_ranges.sort(key=lambda item: item.start)
     if not base_ranges:
         reasons.append("rendering.ffmpeg needs at least one visual media clip")
     else:
-        cursor = 0.0
+        cursor = 0
         for bounds in base_ranges:
             clip_id = bounds.clip.get("id")
-            if bounds.at > cursor + _TIMELINE_EPSILON_SECONDS:
+            if bounds.start > cursor:
                 reasons.append(
-                    f"Visual gap before clip {clip_id!r}: starts at {bounds.at:.6f}, expected {cursor:.6f}"
+                    f"Visual gap before clip {clip_id!r}: starts at frame {bounds.start}, expected frame {cursor}"
                 )
-            elif bounds.at < cursor - _TIMELINE_EPSILON_SECONDS:
+            elif bounds.start < cursor:
                 reasons.append(
-                    f"Visual overlap at clip {clip_id!r}: starts at {bounds.at:.6f}, previous visual ends at {cursor:.6f}"
+                    f"Visual overlap at clip {clip_id!r}: starts at frame {bounds.start}, previous visual ends at frame {cursor}"
                 )
             cursor = max(cursor, bounds.end)
 
         if overlay_range is not None:
-            if overlay_range.at != 0:
+            if overlay_range.start != 0:
                 reasons.append("rendering.ffmpeg static overlay must start at timeline zero")
-            if abs(overlay_range.duration - cursor) > _TIMELINE_EPSILON_SECONDS:
+            if overlay_range.end != cursor:
                 reasons.append("rendering.ffmpeg static overlay hold must equal the ordinary picture duration")
 
-        audio_ranges.sort(key=lambda item: item.at)
-        audio_cursor = 0.0
+        audio_ranges.sort(key=lambda item: item.start)
+        audio_cursor = 0
         for bounds in audio_ranges:
             clip_id = bounds.clip.get("id")
-            if bounds.at < audio_cursor - _TIMELINE_EPSILON_SECONDS:
+            if bounds.start < audio_cursor:
                 reasons.append(
-                    f"Overlapping audio at clip {clip_id!r}: starts at {bounds.at:.6f}, previous audio ends at {audio_cursor:.6f}"
+                    f"Overlapping audio at clip {clip_id!r}: starts at frame {bounds.start}, previous audio ends at frame {audio_cursor}"
                 )
-            if bounds.end > cursor + _TIMELINE_EPSILON_SECONDS:
+            if bounds.end > cursor:
                 reasons.append(
                     f"Audio clip {clip_id!r} ends outside the visual frame bounds"
                 )
@@ -570,10 +592,10 @@ def structural_reasons(
                 _, text_end = _text_window(clip)
             except ValueError:
                 continue
-            if text_end > media_coverage_end + _TIMELINE_EPSILON_SECONDS:
+            if math.floor(text_end * fps + 0.5) > media_coverage_end:
                 reasons.append(
                     f"Text clip {clip.get('id')!r} ends at {text_end:.6f}, beyond "
-                    f"the visual media coverage end {media_coverage_end:.6f}"
+                    f"the visual media coverage end {media_coverage_end / fps:.6f}"
                 )
     return _dedupe(reasons)
 
@@ -750,8 +772,8 @@ def _whole_media_optimization(
     if media_probe is None or not media_probe.has_video_stream:
         return False
     try:
-        bounds = _clip_range(clip)
         width, height, fps = _canvas(timeline_data)
+        bounds = _clip_range(clip, fps)
         duration = _number(entry.get("duration"), "asset duration")
         source_fps = _number(entry.get("fps"), "asset fps")
     except ValueError:
@@ -766,7 +788,7 @@ def _whole_media_optimization(
     # slip through a coarse 50 ms window.
     frame_tolerance = 0.5 / fps if fps > 0 else 0.0
     return (
-        bounds.at == 0
+        bounds.start == 0
         and bounds.source_from == 0
         and abs(bounds.duration - duration) < frame_tolerance
         and entry.get("resolution") == f"{width}x{height}"
@@ -781,6 +803,103 @@ def _whole_media_optimization(
         and (media_probe.pixel_format or "") == "yuv420p"
         and _probe_time_base_matches(media_probe, (1, _mp4_time_base(Fraction(fps))[1]))
     )
+
+
+_CUT_LIST_CLIP_KEYS = frozenset({"transition", *_POSITION_KEYS, *_CROP_KEYS, *_EFFECT_KEYS})
+
+
+def _colour_state(probe: MediaProbe) -> str | None:
+    """``"bt709"`` or ``"untagged"`` when a stream may be tagged BT.709 limited by copy; else ``None``."""
+
+    streams = probe._raw.get("streams") if isinstance(probe._raw, Mapping) else None
+    video = next(
+        (
+            s
+            for s in streams or ()
+            if isinstance(s, Mapping) and s.get("codec_type") == "video"
+        ),
+        None,
+    )
+    if video is None:
+        return "untagged"  # no raw evidence; the stream carries no colour tags we can see
+    values = [video.get(k) for k in ("color_space", "color_primaries", "color_transfer")]
+    values = [None if v in (None, "", "unknown", "unspecified") else v for v in values]
+    if video.get("color_range") not in (None, "", "unknown", "tv"):
+        return None
+    if all(v is None for v in values):
+        return "untagged"
+    return "bt709" if all(v == "bt709" for v in values) else None
+
+
+def _whole_media_cut_list(
+    timeline_data: Mapping[str, Any],
+    assets: Mapping[str, Any],
+    probes: Mapping[str, MediaProbe],
+) -> list[Mapping[str, Any]] | None:
+    """The base clips, in order, when the film is a stream-copyable cut list; else ``None``.
+
+    Every picture clip must be a plain ``media`` clip on a visual track that plays
+    its whole source (``from == 0``, canonical frame count == probed frame count),
+    the clips must tile the frame line from 0 without gap or overlap, and every
+    probe must agree on codec, profile, pixel format, size, fps and time base and
+    match the canvas. A single clip keeps the exact-duration rule of the
+    one-clip optimization; two or more use the integer frame count.
+    """
+
+    tracks = {
+        track.get("id"): track
+        for track in timeline_data.get("tracks", [])
+        if isinstance(track, Mapping)
+    }
+    table = _assets_table(assets)
+    visual = [
+        clip
+        for clip in timeline_data.get("clips", [])
+        if isinstance(clip, Mapping)
+        and clip.get("clipType") == "media"
+        and tracks.get(clip.get("track"), {}).get("kind") == "visual"
+    ]
+    if not visual or table is None:
+        return None
+    try:
+        width, height, fps = _canvas(timeline_data)
+    except ValueError:
+        return None
+    ordered = sorted(visual, key=lambda c: clip_start_frame(c, fps))
+    cursor = 0
+    reference: tuple[Any, ...] | None = None
+    for clip in ordered:
+        if _is_static_hold_clip(clip) or any(key in clip for key in _CUT_LIST_CLIP_KEYS):
+            return None
+        entry = table.get(clip.get("asset"))
+        probe = probes.get(str(clip.get("asset")))
+        if not isinstance(entry, Mapping) or probe is None or not probe.has_video_stream:
+            return None
+        try:
+            bounds = _clip_range(clip, fps)
+        except ValueError:
+            return None
+        if bounds.start != cursor or bounds.source_from != 0:
+            return None
+        cursor = bounds.end
+        if (probe.width, probe.height) != (width, height) or probe.fps_rational is None:
+            return None
+        if Fraction(*probe.fps_rational) != fps:
+            return None
+        if probe.frames != bounds.end - bounds.start:
+            return None
+        if (probe.video_codec or "") != "h264" or (probe.pixel_format or "") != "yuv420p":
+            return None
+        if not _probe_time_base_matches(probe, (1, _mp4_time_base(Fraction(fps))[1])):
+            return None
+        if _colour_state(probe) is None:
+            return None
+        signature = (probe.video_profile, probe.video_level, probe.time_base)
+        if reference is None:
+            reference = signature
+        elif signature != reference:
+            return None
+    return ordered
 
 
 def _probe_time_base_matches(
@@ -909,11 +1028,24 @@ def _theme_canvas_reasons(
     another canvas would be rendered on the wrong one.
     """
 
+    remotion_config = request.backend_config.get("rendering.remotion", {})
+    theme_path = remotion_config.get("theme_path") if isinstance(remotion_config, Mapping) else None
+    return theme_canvas_reasons_for(theme_path, timeline_data)
+
+
+def theme_canvas_reasons_for(
+    theme_path: str | os.PathLike[str] | None, timeline_data: Mapping[str, Any]
+) -> list[str]:
+    """The canvas refusal of :func:`_theme_canvas_reasons`, from a theme path alone.
+
+    Callers outside a render (the visualize frame grab) use this, so that they
+    need not build a ``RenderRequest``, whose construction validates against the
+    task's inherited verified source.
+    """
+
     from astrid.core.rendering.profile import explicit_timeline_canvas
     if explicit_timeline_canvas(timeline_data) is not None or _has_canvas_override(timeline_data):
         return []
-    remotion_config = request.backend_config.get("rendering.remotion", {})
-    theme_path = remotion_config.get("theme_path") if isinstance(remotion_config, Mapping) else None
     try:
         theme = load_runtime_theme(theme_path) if theme_path else builtin_theme()
     except ThemeValidationError as exc:
@@ -995,7 +1127,7 @@ def support(
     media_clips = [
         clip
         for clip in timeline_data.get("clips", [])
-        if isinstance(clip, Mapping) and clip.get("clipType") == "media"
+        if isinstance(clip, Mapping) and is_media_clip(clip, tracks.get(clip.get("track"), {}))
     ]
     audio_clips = [
         clip
@@ -1087,20 +1219,20 @@ def support(
                 )
             if not _png_has_transparency(path):
                 reasons.append(f"Static overlay clip {clip_id!r} PNG has no transparency")
-        try:
-            bounds = _hold_range(clip) if _is_static_hold_clip(clip) else _clip_range(clip)
-        except ValueError:
-            continue
         if _is_static_hold_clip(clip):
+            continue
+        try:
+            _, source_to = _source_bounds(clip)
+        except ValueError:
             continue
         source_duration = _source_duration(entry, media_probe)
         if source_duration is None:
             reasons.append(
                 f"Asset {asset_id!r} has no probed duration for source-bound validation"
             )
-        elif bounds.source_to > source_duration + _SOURCE_BOUND_TOLERANCE_SECONDS:
+        elif source_to > source_duration + _SOURCE_BOUND_TOLERANCE_SECONDS:
             reasons.append(
-                f"Clip {clip_id!r} source bound {bounds.source_to:.6f} exceeds "
+                f"Clip {clip_id!r} source bound {source_to:.6f} exceeds "
                 f"asset {asset_id!r} duration {source_duration:.6f}"
             )
 
@@ -1137,6 +1269,12 @@ def support(
         and not has_text_overlay
         and _whole_media_optimization(timeline_data, assets, probes)
     )
+    cut_list = (
+        _whole_media_cut_list(timeline_data, assets, probes)
+        if not reactive and not has_text_overlay and not static_overlay_clips
+        else None
+    )
+    concat_copy = cut_list is not None and len(cut_list) > 1
     features: dict[str, bool | str] = {
         "media_only": not specialization and not has_text_overlay,
         "full_timeline": True,
@@ -1148,6 +1286,7 @@ def support(
         "whole_media": whole_media,
         "whole_media_optimization": whole_media,
         "stream_copy": whole_media,
+        "concat_copy": concat_copy,
         "static_image_overlay": bool(static_overlay_clips),
         "audio_ownership": ownership.value,
     }

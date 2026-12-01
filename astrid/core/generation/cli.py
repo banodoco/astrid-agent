@@ -171,6 +171,19 @@ def _entry_help(description: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _intent_groups(description: dict[str, Any]) -> str:
+    """Render the entry's authored intent index without interpreting its kinds."""
+    lines = []
+    for group in description.get('intent_index', []):
+        lines.append(group['intent'])
+        for contribution in group['contributions']:
+            lines.append(f"  {contribution['id']}: {contribution['skill_section']}")
+            lines.append(f"    Choose when: {contribution['choose_when']}")
+            lines.append(f"    Gives up: {contribution['gives_up']}")
+        lines.append('')
+    return '\n'.join(lines).rstrip() or 'No intent sections declared.'
+
+
 def _context_description(argv: list[str]) -> dict[str, Any] | None:
     if not argv or argv[0] not in {"image", "video", "audio"} or not any(
             item in {"-h", "--help"} for item in argv):
@@ -239,6 +252,11 @@ def _parser(contextual: dict[str, Any] | None = None) -> _GenerationParser:
     command = sub.add_parser('list', help='List generation entries and readiness.')
     command.add_argument('--kind', choices=('image', 'video', 'audio', 'generation', 'fixture'))
     command.add_argument('--json', action='store_true')
+    templates = sub.add_parser('templates', help='List and inspect generation request templates.')
+    template_sub = templates.add_subparsers(dest='template_command', required=True)
+    template_sub.add_parser('list', help='List installed templates.')
+    show = template_sub.add_parser('show', help='Show a template and its holes.')
+    show.add_argument('name')
     for name in ("image", "video", "audio"):
         modality = name
         spec = _KIND_SPEC[modality]
@@ -251,6 +269,12 @@ def _parser(contextual: dict[str, Any] | None = None) -> _GenerationParser:
         command.add_argument("--model", action=_Once, help="Generation catalog entry ID (legacy selector).")
         command.add_argument("--entry", action=_Once, help="Generation entry ID; use --help to inspect its declared inputs.")
         command.add_argument("--inputs-json", action=_Once, metavar="FILE", help="Read declared entry inputs from a JSON object.")
+        if modality == 'video':
+            command.add_argument('--template', action=_Once)
+            command.add_argument('--set', action='append', default=[], metavar='HOLE=JSON')
+            command.add_argument('--from-shot', action=_Once, metavar='SHOT')
+            command.add_argument('--timeline', action=_Once)
+            command.add_argument('--write', action=_Once, metavar='FILE')
         command.add_argument("--mode", action=_Once,
                              choices=(spec.get('audio_modes', ()) + spec.get('transcribe_modes', ()) + spec.get('workflow_modes', ())) or None,
                              required='audio_modes' in spec, help=("Audio mode: music, tts, or sfx. Use transcribe with --audio-ref FILE for word timings; workflow with --entry NAME for a saved raw audio graph." if 'audio_modes' in spec
@@ -290,6 +314,7 @@ def _parser(contextual: dict[str, Any] | None = None) -> _GenerationParser:
     command.add_argument('workflow', nargs='?')
     command.add_argument("--entry")
     command.add_argument("--mode")
+    command.add_argument('--intent', action='store_true', help='Index the entry\'s authored skill sections by intent.')
     command.add_argument('--placement', action=_Once, help='Describe the retained RunPod target.')
     command.add_argument('--engine', action=_Once, default='comfyui')
     command.add_argument("--gpu", action="append", metavar="GPU_TYPE",
@@ -339,6 +364,7 @@ def _parser(contextual: dict[str, Any] | None = None) -> _GenerationParser:
     command.add_argument('--apply', metavar='PLAN_SHA256', help='Download exactly the plan with this digest.')
     command.add_argument('--json', action='store_true')
     from os import environ
+
     from astrid.core.generation import comfy_portable
     command = sub.add_parser('install-comfyui', help='Show, then on confirmation set up, a separate ComfyUI Portable install on this computer.',
                              description='Set up a separate ComfyUI Portable install on this computer at no cost.')
@@ -351,6 +377,11 @@ def _parser(contextual: dict[str, Any] | None = None) -> _GenerationParser:
     command.add_argument('--engine', action=_Once, default='comfyui')
     command.add_argument('--save', action='store_true')
     command.add_argument('--input', action='append', default=[])
+    command.add_argument('--through', action=_Once, choices=('compatible', 'computes'), default='compatible')
+    command.add_argument('--compute-device', action=_Once, metavar='DEVICE')
+    command.add_argument('--compute-backend', action=_Once, choices=('cuda', 'mps'), default='cuda')
+    command.add_argument('--required-operation', action='append', default=None,
+                         help='Exact required operator/dtype pair for the selected environment.')
     command.add_argument('--json', action='store_true')
     command = sub.add_parser('launch', help='Launch or re-probe only the selected human ComfyUI.')
     command.add_argument('--placement', action=_Once, default='auto')
@@ -431,8 +462,13 @@ def _controls(parsed):
 
 def _targets_command(parsed):
     from astrid.core.generation.entries import merge_input_values
+    inspection = {}
+    if (parsed.through != 'compatible' or parsed.compute_device is not None
+            or parsed.compute_backend != 'cuda' or parsed.required_operation is not None):
+        inspection.update(through=parsed.through, compute_device=parsed.compute_device,
+                          compute_backend=parsed.compute_backend, required_operations=parsed.required_operation)
     payload = _generate_facade().targets(placement=parsed.placement, engine=parsed.engine,
-        save=parsed.save, inputs=merge_input_values(assignments=parsed.input))
+        save=parsed.save, inputs=merge_input_values(assignments=parsed.input), **inspection)
     print(json.dumps(payload, indent=2, sort_keys=True))
     return 0
 
@@ -718,6 +754,14 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
         parsed = parser.parse_args(argv)
         parsed._invocation_argv = tuple(argv)
     from astrid.core.generation.placement import is_runpod_placement
+    if parsed.modality == 'templates':
+        from . import templates
+        if parsed.template_command == 'list':
+            for name, _, document in templates.installed():
+                print(f"{name}\t{document['template']['purpose']}", file=output)
+        else:
+            print(json.dumps(templates.find(parsed.name), indent=2, sort_keys=True), file=output)
+        return 0
     if parsed.modality == 'list':
         from astrid.core.generation.listing import main as list_main
         return list_main(argv)
@@ -758,6 +802,8 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
         print(json.dumps(payload, indent=2, sort_keys=True))
         return 0
     if parsed.modality == "describe":
+        if parsed.intent and parsed.placement is not None:
+            parser.error('--intent requires an entry description without --placement')
         if parsed.gpu and parsed.placement is None:
             parser.error("--gpu requires target describe with --placement runpod")
         _validate_datacenter(parsed.placement, parsed.datacenter, parser)
@@ -790,12 +836,15 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
                         raise ValueError(
                             f"{parsed.workflow!r} is neither an existing workflow path nor a known catalog entry ID"
                         )
-                    description = describe_entry(parsed.workflow, mode=parsed.mode)
+                    description = describe_entry(parsed.workflow, mode=parsed.mode,
+                        **({'intent': True} if parsed.intent else {}))
             else:
-                description = describe_entry(parsed.entry, mode=parsed.mode)
+                description = describe_entry(parsed.entry, mode=parsed.mode,
+                    **({'intent': True} if parsed.intent else {}))
         except (ValueError, KeyError) as exc:
             parser.error(str(exc))
-        print(json.dumps(description, indent=2, sort_keys=True) if parsed.json else _entry_help(description))
+        print(json.dumps(description, indent=2, sort_keys=True) if parsed.json
+              else _intent_groups(description) if parsed.intent else _entry_help(description))
         return 0
     if parsed.modality == "workflow":
         if output is sys.stdout:
@@ -816,6 +865,56 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
         values = timed_call("input reads", _values, parsed)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
+    template_source = None
+    if parsed.modality == 'video':
+        if not parsed.template and (parsed.set or parsed.from_shot or parsed.timeline or parsed.write):
+            parser.error('--set, --from-shot, --timeline and --write require --template')
+        if parsed.template:
+            if not parsed.entry:
+                parser.error('--template requires --entry')
+            if 'request' in values:
+                parser.error('--template cannot be combined with a request input')
+            from . import templates
+            shot = None
+            if parsed.from_shot:
+                if not parsed.project or not parsed.timeline:
+                    parser.error('--from-shot requires --project and --timeline')
+                from astrid.sdk.shot_plan import _open, read_plan, resolve_shot
+                with _open_client() as client:
+                    bundle = _open(client, parsed.project, parsed.timeline)
+                sid = resolve_shot(bundle, parsed.from_shot)
+                occurrences = [row for row in bundle.get('placements', []) if row.get('shot_id') == sid]
+                selected = [row for row in occurrences if row.get('occurrence_id') == parsed.from_shot]
+                if not selected and len(occurrences) == 1:
+                    selected = occurrences
+                if len(selected) != 1:
+                    parser.error('shot has multiple occurrences; use an occurrence id: ' + ', '.join(str(row.get('occurrence_id')) for row in occurrences))
+                occurrence = dict(selected[0])
+                recipe_document = templates.find(parsed.template)
+                if any(next(iter(h.get('source', {})), None) == 'occurrence' and next(iter(h['source'].values()), None) in ('media', 'range') for h in recipe_document['template']['holes']):
+                    try:
+                        occurrence.update(templates.occurrence_media(bundle['shots'][sid], occurrence))
+                    except ValueError as exc:
+                        hole = next(h for h in recipe_document['template']['holes'] if h.get('source', {}).get('occurrence') in ('media', 'range'))
+                        raise ValueError(f"hole {hole['name']!r} (source {hole['source']!r}): {exc}") from exc
+                shot = {'shot': read_plan(bundle['shots'][sid]) or {}, 'occurrence': occurrence}
+                template_source = {'project': parsed.project, 'timeline': parsed.timeline,
+                                   'shot': sid, 'occurrence': occurrence}
+                if 'media' in occurrence:
+                    from .entries import read_file_map_document
+                    asset_map = read_file_map_document(values.get('asset_map'), allow_output_handles=True, allow_empty=True)
+                    resolved = asset_map.get(occurrence['media']) if isinstance(asset_map, dict) else None
+                    template_source['resolved_asset'] = resolved or occurrence['media']
+            document = templates.fill(templates.find(parsed.template), parsed.set, shot)
+            serialized = json.dumps(document, indent=2, ensure_ascii=False) + '\n'
+            if parsed.write:
+                Path(parsed.write).expanduser().write_text(serialized, encoding='utf-8')
+                print(parsed.write, file=output)
+                return 0
+            import tempfile
+            path = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='astrid-template-'))) / 'request.json'
+            path.write_text(serialized, encoding='utf-8')
+            values['request'] = str(path)
     media_id = None
     audio_ref = values.get('audio_ref')
     if parsed.modality == 'audio' and audio_ref is not None and not Path(str(audio_ref)).expanduser().is_file():
@@ -943,6 +1042,8 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
             'code': 'generation_failed', 'message': 'Generation did not succeed.'}
         raise generation_error(error, task_id=getattr(result, 'kernel_task_id', None))
     payload = result.to_dict() if hasattr(result, "to_dict") else result
+    if template_source is not None and parsed.dry_run and isinstance(payload, dict):
+        payload = {**payload, 'template_source': template_source}
     if admitted and isinstance(payload, dict):
         # An admitted generation names its project's link; the App shows the output there once it finishes.
         payload = {**payload, 'open_url': open_url_for(admitted)}

@@ -256,6 +256,7 @@ def _probe_server(
     *,
     timeout: float = 2,
     require_comfyui_shape: bool = False,
+    check_shape: bool = False,
     deadline: float | None = None,
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
     url = f"http://127.0.0.1:{port}"
@@ -279,11 +280,13 @@ def _probe_server(
             errors.append(_error(port, "/system_stats", exc))
         return None, errors
 
-    if require_comfyui_shape and not (
+    if (require_comfyui_shape or check_shape) and not (
         isinstance(stats, dict)
         and isinstance(stats.get("system"), dict)
         and isinstance(stats.get("devices"), list)
     ):
+        if check_shape and not require_comfyui_shape:
+            errors.append({"port": port, "endpoint": "/system_stats", "error": "responder is not ComfyUI"})
         return None, errors
 
     system = stats.get("system", {}) if isinstance(stats, dict) else {}
@@ -406,29 +409,66 @@ def _bounded_pinokio_discovery(
         list[dict[str, Any]],
         list[dict[str, Any]],
     ] = (None, {}, [], [])
-    if not _PINOKIO_SCAN_LOCK.acquire(blocking=False):
-        return empty
+    return _bounded_pinokio_call(lambda deadline: _pinokio_discovery(already_probed, deadline), empty)
+
+
+def _bounded_pinokio_call(observe, incomplete):
+    """Share one optional worker and budget, including after a caller stops waiting."""
+    lock = _PINOKIO_SCAN_LOCK
+    if not lock.acquire(blocking=False):
+        return incomplete
 
     deadline = time.monotonic() + _PINOKIO_SCAN_BUDGET_SECONDS
     result: list[tuple[Any, float]] = []
 
     def run() -> None:
         try:
-            result.append((_pinokio_discovery(already_probed, deadline), time.monotonic()))
+            result.append((observe(deadline), time.monotonic()))
         finally:
-            _PINOKIO_SCAN_LOCK.release()
+            lock.release()
 
     worker = threading.Thread(target=run, daemon=True)
     try:
         worker.start()
     except RuntimeError:
-        _PINOKIO_SCAN_LOCK.release()
-        return empty
+        lock.release()
+        return incomplete
     # urllib's timeout is an inactivity limit, so bound the whole optional phase here.
     worker.join(timeout=max(0, deadline - time.monotonic()))
     if worker.is_alive() or not result or result[0][1] > deadline:
-        return empty
+        return incomplete
     return result[0][0]
+
+
+def _bounded_pinokio_refusal() -> bool:
+    """Only refusal by the original local endpoint proves absence.
+
+    Any response is inconclusive, so do not consume its body. The shared
+    worker bounds slow headers too, and an outstanding scan prevents retries.
+    """
+    from astrid.core.generation.backends.comfy_target import open_comfy_http
+
+    def refused(deadline: float) -> bool:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        request = urllib.request.Request(_PINOKIO_INFO_URL)
+        try:
+            with open_comfy_http(
+                request, timeout=min(_PINOKIO_REQUEST_TIMEOUT_SECONDS, remaining),
+            ):
+                return False
+        except urllib.error.HTTPError as exc:
+            exc.close()
+        except urllib.error.URLError as exc:
+            return isinstance(exc.reason, ConnectionRefusedError)
+        except ConnectionRefusedError:
+            return True
+        except Exception:  # noqa: BLE001 - unknown observation failures never prove absence
+            pass
+        return False
+
+    return _bounded_pinokio_call(refused, False)
 
 
 def scan(ports: list[int]) -> dict[str, Any]:
@@ -437,7 +477,7 @@ def scan(ports: list[int]) -> dict[str, Any]:
     errors: list[dict[str, Any]] = []
     base_ports = list(dict.fromkeys(ports))
     for port in base_ports:
-        server, port_errors = _probe_server(port)
+        server, port_errors = _probe_server(port, check_shape=True)
         errors.extend(port_errors)
         if server is not None:
             servers.append(server)
@@ -458,10 +498,14 @@ def scan(ports: list[int]) -> dict[str, Any]:
             server["pinokio_apps"] = pinokio_apps[port]
     servers.extend(extra_servers)
     errors.extend(extra_errors)
+    from astrid.core.generation import desktop_install
+
+    installations = desktop_install.observe_installations(ports=base_ports)
     return {
         "servers": servers,
         "errors": errors,
         "pinokio": {"available": pinokio_info is not None, "home": pinokio_home},
+        "installations": installations,
     }
 
 

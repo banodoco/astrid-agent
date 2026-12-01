@@ -22,7 +22,6 @@ from astrid.packs.h3_av.shared.compose import (
 from astrid.packs.h3_av.shared.generation import generation_timing
 from astrid.packs.h3_av.shared.prepare import prepare_request
 from astrid.packs.h3_av.shared.request import normalize_request
-from astrid.packs.h3_av.shared.request_v2 import branch_for
 from astrid.packs.h3_av.shared.verify import VerificationError, verify_candidate
 
 PACK = Path(__file__).resolve().parents[3] / "astrid/packs/h3_av"
@@ -63,7 +62,8 @@ def test_native_v2_schema_profile_and_supported_branch_bindings(tmp_path: Path) 
     schema = json.loads((PACK / "schemas/request.v2.json").read_text(encoding="utf-8"))
     profile = yaml.safe_load((PACK / "profiles/native-v2.yaml").read_text(encoding="utf-8"))
     assert schema["properties"]["version"] == {"const": 2}
-    assert profile["branches"] == ["source_free", "audio_only", "extension_context", "source_backed_v2v"]
+    assert profile["fps"] == 24
+    assert profile["sample_rate"] == 48000
     paths = {}
     for name in ("look.png", "voice.wav", "source.mp4"):
         path = tmp_path / name
@@ -72,11 +72,14 @@ def test_native_v2_schema_profile_and_supported_branch_bindings(tmp_path: Path) 
         else:
             path.write_bytes(name.encode("utf-8"))
         paths[name] = str(path)
-    for branch in profile["branches"]:
+    for branch in ("source_free", "audio_only", "extension_context", "source_backed_v2v"):
         raw = _case(branch)
         jsonschema.validate(raw, schema)
         request = normalize_request(raw)
-        assert branch_for(request) == branch
+        assert request.value["continuation"] is (branch == "extension_context")
+        assert [(item["role"], item["modality"]) for item in request.value["media"]] == [
+            (item["role"], item["modality"]) for item in raw["media"]
+        ]
         prepared = prepare_request(request, asset_map=paths)
         assert set(prepared["mask_schedule"]["video"]) >= {
             "generated_intervals", "protected_intervals"
@@ -85,12 +88,12 @@ def test_native_v2_schema_profile_and_supported_branch_bindings(tmp_path: Path) 
             "generated_intervals", "protected_intervals"
         }
         if branch == "audio_only":
-            with pytest.raises(CompilationError, match="VHS_LoadVideoFFmpeg.*no timeline-audio input"):
+            with pytest.raises(CompilationError, match=r"media timeline audio requires a paired video input; supply a video timeline or remove the audio placement\."):
                 compile_preparation(prepared, out_dir=tmp_path / branch)
             continue
         compiled = compile_preparation(prepared, out_dir=tmp_path / branch)
         assert compiled["profile"] == "h3_av.native.v2"
-        assert compiled["branch"] == branch
+        assert compiled["request_digest"] == prepared["request_digest"]
         assert compiled["capabilities"]["output_contract"] == "muxed_av_full_timeline"
         workflow_path = Path(compiled["workflow"]["workflow.py"]["path"])
         workflow = load_workflow_any(str(workflow_path))
@@ -153,8 +156,8 @@ def test_source_backed_v2_requires_native_fps_and_exact_frames(
         lambda _path: {"duration": 1.0, "sample_rate": 48_000},
     )
     preparation = {
-        "request": {"version": 2},
-        "mask_schedule": {"branch": "source_backed_v2v", "duration": 1.0},
+        "request": {"version": 2, "media": [{"asset": "source", "role": "timeline", "modality": "video"}]},
+        "mask_schedule": {"duration": 1.0},
     }
 
     with pytest.raises(CompositionError, match=message):
@@ -175,8 +178,8 @@ def test_source_backed_v2_accepts_exact_native_video_coverage(
         lambda _path: {"duration": 1.0, "sample_rate": 48_000},
     )
     preparation = {
-        "request": {"version": 2},
-        "mask_schedule": {"branch": "source_backed_v2v", "duration": 1.0},
+        "request": {"version": 2, "media": [{"asset": "source", "role": "timeline", "modality": "video"}]},
+        "mask_schedule": {"duration": 1.0},
     }
 
     coverage = _validate_candidate_coverage(
@@ -214,22 +217,11 @@ def test_regional_video_mask_restores_and_verifies_pixels_outside_edit_area(
             mask_image.putpixel((x, y), 255)
     mask_image.save(mask)
     request = normalize_request({
-        "version": 1,
-        "operation": "edit",
-        "source": {"asset": "source.mkv", "range": [0, 1]},
-        "output": {"duration": 1},
-        "content": {"prompt": "Edit only the white half of the mask."},
-        "changes": {
-            "video": [{
-                "during": [0, 0.5],
-                "area": {"rectangle": [0, 0, 512, 576]},
-                "mask_asset": "mask.png",
-                "action": "generate",
-            }],
-            "audio": [],
-        },
-        "references": [],
-        "overrides": {},
+        "version": 2, "prompt": "Edit only the white half of the mask.", "duration": 1,
+        "media": [{"asset": "source.mkv", "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0, 1],
+                   "edit": [{"stream": "video", "during": [0, 0.5],
+                             "mask": {"asset": "mask.png"}}]}],
     })
     preparation = prepare_request(
         request,
@@ -273,8 +265,9 @@ def test_regional_video_mask_restores_and_verifies_pixels_outside_edit_area(
         "sha256": hashlib.sha256(tampered.read_bytes()).hexdigest(),
         "size": tampered.stat().st_size,
     })
-    with pytest.raises(VerificationError, match="outside the declared regional video mask"):
+    with pytest.raises(VerificationError) as tamper_error:
         verify_candidate(preparation=preparation, composition=composition, source=source)
+    assert str(tamper_error.value) == "occurrence-1: published RGB differs from its prepared occurrence at frame 0"
 
 
 @pytest.mark.ffmpeg
@@ -362,7 +355,7 @@ def test_canonical_v2_source_free_reaches_real_compose_and_verify_boundary(
     assert schedule["video"]["protected_intervals"] == []
     assert schedule["audio"]["protected_intervals"] == []
     compilation = compile_preparation(preparation, out_dir=tmp_path / "compiled")
-    assert compilation["branch"] == "source_free"
+    assert compilation["capabilities"]["references"] == 1
 
     generated = tmp_path / "generated.mkv"
     timing = generation_timing(1)
@@ -475,10 +468,53 @@ def test_v2_full_timeline_audio_composes_with_independent_video_permissions(
     assert schedule["audio"]["protected_intervals"] == []
     assert schedule["audio"]["generated_intervals"] == [[0.0, 8 / 3]]
 
-    compilation = compile_preparation(preparation, out_dir=tmp_path / "compiled")
+    with pytest.raises(CompilationError, match=r"source.edit\[0\].*two jobs"):
+        compile_preparation(preparation, out_dir=tmp_path / "compiled")
+    assert not list((tmp_path / "compiled").rglob("*"))
+
+
+@pytest.mark.ffmpeg
+def test_legacy_full_timeline_audio_standin_composes_with_independent_video_permissions(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source.mkv"
+    generated = tmp_path / "generated.mkv"
+    _av(source, frames=40, color="blue", frequency=440)
+    request = normalize_request(
+        {
+            "version": 2,
+            "prompt": "Regenerate the soundtrack while extending the picture.",
+            "duration": "8/3",
+            "continuation": True,
+            "media": [
+                {
+                    "id": "source",
+                    "asset": "source.mkv",
+                    "role": "timeline",
+                    "modality": "video",
+                    "at": {"frame": 0},
+                    "range": [0, "5/3"],
+                    "edit": [
+                        {"stream": "audio", "during": [0, "8/3"]}
+                    ],
+                }
+            ],
+            "settings": {},
+        }
+    )
+    preparation = prepare_request(request, asset_map={"source.mkv": str(source)})
+    schedule = preparation["mask_schedule"]
+    assert schedule["video"]["protected_intervals"] == [[0.0, 5 / 3]]
+    assert schedule["video"]["generated_intervals"] == [[5 / 3, 8 / 3]]
+    assert schedule["audio"]["protected_intervals"] == []
+    assert schedule["audio"]["generated_intervals"] == [[0.0, 8 / 3]]
+
+    # Legacy compositor witness only; native public compilation refuses this grant.
+    from astrid.packs.h3_av.shared.timing import plan_continuation
+    legacy_timing = plan_continuation(source_end="5/3", output_duration="8/3")
     _av(
         generated,
-        frames=compilation["continuation_timing"]["expected_graph_output_frames"],
+        frames=legacy_timing.expected_graph_output_frames,
         color="red",
         frequency=880,
     )
@@ -532,7 +568,7 @@ def test_v2_audio_only_fails_before_graph_composition_on_actual_video_port(
     assert loader["inputs"]["video"] == "source.mp4"
     with pytest.raises(
         CompilationError,
-        match="source_video port is video-semantic.*VHS_LoadVideoFFmpeg.*no timeline-audio input",
+        match=r"media timeline audio requires a paired video input; supply a video timeline or remove the audio placement\.",
     ):
         compile_preparation(preparation, out_dir=tmp_path / "compiled")
 
@@ -549,8 +585,16 @@ def test_parent_v1_source_free_generation_and_reference_capacity_are_retained() 
             "references": [{"asset": f"ref-{index}.png", "purpose": "appearance"} for index in range(count)],
             "overrides": {},
         }
-        normalized = normalize_request(request)
-        assert normalized.value["version"] == 1
+        from astrid.packs.h3_av.shared.request import H3RequestError
+        with pytest.raises(H3RequestError) as caught:
+            normalize_request(request)
+        assert str(caught.value) == "Request version 1 is no longer supported; rewrite it as request v2."
+        normalized = normalize_request({
+            "version": 2, "prompt": "Generation.", "duration": 5,
+            "media": [{"asset": f"ref-{index}.png", "role": "reference", "modality": "image"}
+                      for index in range(count)],
+        })
+        assert len(normalized.value["media"]) == count
         assert _authoritative_source_asset_id(normalized) is None
 
 
@@ -586,7 +630,7 @@ def test_native_v2_source_free_reference_capacity_uses_declared_ports(tmp_path: 
 
 
 def test_v1_edit_continue_and_separate_av_semantics_remain_in_the_parent_contract() -> None:
-    edit = normalize_request({
+    edit_document = {
         "version": 1,
         "operation": "edit",
         "source": {"asset": "source.mp4", "range": [0, 4]},
@@ -595,8 +639,8 @@ def test_v1_edit_continue_and_separate_av_semantics_remain_in_the_parent_contrac
         "changes": {"video": [{"during": [1, 2], "area": {"full_frame": True}, "action": "generate"}], "audio": [{"during": [1, 2], "action": "generate"}]},
         "references": [],
         "overrides": {},
-    })
-    continuation = normalize_request({
+    }
+    continuation_document = {
         "version": 1,
         "operation": "continue",
         "source": {"asset": "source.mp4", "range": [0, 4]},
@@ -605,9 +649,27 @@ def test_v1_edit_continue_and_separate_av_semantics_remain_in_the_parent_contrac
         "changes": {"video": [{"during": [4, 8], "area": {"full_frame": True}, "action": "generate"}], "audio": [{"during": [4, 8], "action": "generate"}]},
         "references": [],
         "overrides": {},
+    }
+    from astrid.packs.h3_av.shared.request import H3RequestError
+    for document in (edit_document, continuation_document):
+        with pytest.raises(H3RequestError) as caught:
+            normalize_request(document)
+        assert str(caught.value) == "Request version 1 is no longer supported; rewrite it as request v2."
+    edit = normalize_request({
+        "version": 2, "prompt": "Edit the source.", "duration": 4,
+        "media": [{"asset": "source.mp4", "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0, 4], "edit": [
+                       {"stream": "video", "during": [1, 2], "mask": {"full_frame": True}},
+                       {"stream": "audio", "during": [1, 2]},
+                   ]}],
     })
-    assert edit.value["operation"] == "edit"
-    assert continuation.value["operation"] == "continue"
+    continuation = normalize_request({
+        "version": 2, "prompt": "Continue the source.", "duration": 8, "continuation": True,
+        "media": [{"asset": "source.mp4", "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0, 4]}],
+    })
+    assert [(grant["stream"], grant["during"]) for grant in edit.value["media"][0]["edit"]] == [("video", [1, 2]), ("audio", [1, 2])]
+    assert continuation.value["continuation"] is True
     assert _authoritative_source_asset_id(edit) == "source.mp4"
     assert _authoritative_source_asset_id(continuation) == "source.mp4"
 
@@ -680,8 +742,8 @@ def test_candidate_coverage_helper_accepts_synthetic_preparation_without_media(
         "duration": 1.0, "sample_rate": 48_000,
     })
     coverage = _validate_candidate_coverage(
-        preparation={"request": {"version": 2},
-                     "mask_schedule": {"branch": "source_backed_v2v", "duration": 1.0}},
+        preparation={"request": {"version": 2, "media": [{"asset": "source", "role": "timeline", "modality": "video"}]},
+                     "mask_schedule": {"duration": 1.0}},
         candidate=tmp_path / "synthetic.mkv",
     )
     assert coverage["status"] == "covered"
@@ -719,3 +781,549 @@ def test_continuation_compose_rejects_missing_generated_dimensions(
     with pytest.raises(CompositionError, match="generated video has no usable decoded dimensions"):
         compose_candidate(preparation=preparation, generated=generated, source=source,
                           out_dir=tmp_path / "composition")
+
+
+@pytest.mark.ffmpeg
+@pytest.mark.parametrize("frames", [5, 7])
+def test_occurrence_delivery_uses_each_trim_and_exact_stereo_clock(
+    tmp_path: Path, frames: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both directions of 40 Hz rounding leave exact owners untouched."""
+    import wave
+    from array import array
+
+    source = tmp_path / "source.mkv"
+    voice = tmp_path / "stereo.wav"
+    samples = array("h", [0]) * (24000 * 2)
+    for origin in (2000, 14000):
+        for relative, left, right in ((0, -30000, 12001), (1, 0, -27003),
+                                      (17, 31001, 0), (1999, -7001, 22003)):
+            samples[(origin + relative) * 2] = left
+            samples[(origin + relative) * 2 + 1] = right
+    with wave.open(str(voice), "wb") as wav:
+        wav.setnchannels(2)
+        wav.setsampwidth(2)
+        wav.setframerate(48000)
+        wav.writeframes(samples.tobytes())
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "testsrc=size=1024x576:rate=24", "-i", str(voice), "-frames:v", "12",
+                    "-c:v", "ffv1", "-pix_fmt", "gbrp", "-c:a", "pcm_s16le", str(source)], check=True)
+    generated = tmp_path / "generated.mkv"
+    tick_samples = round(frames * 2000 / 1200) * 1200
+    generated_pcm = tmp_path / "generated.wav"
+    with wave.open(str(generated_pcm), "wb") as wav:
+        wav.setnchannels(2)
+        wav.setsampwidth(2)
+        wav.setframerate(48000)
+        wav.writeframes(bytes(tick_samples * 4))
+    video_only = tmp_path / "generated-video.mkv"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "color=c=black:s=1024x576:r=24", "-frames:v", str(frames),
+                    "-c:v", "ffv1", "-pix_fmt", "gbrp", str(video_only)], check=True)
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(video_only), "-i", str(generated_pcm),
+                    "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
+                    "-c:a", "pcm_s16le", str(generated)], check=True)
+    request = normalize_request({"version": 2, "prompt": "Paste each occurrence.",
+        "duration": f"{frames}/24", "media": [
+            {"id": "first", "asset": "clip", "role": "timeline", "modality": "video",
+             "at": {"frame": 0}, "range": [{"frame": 1}, {"frame": 2}]},
+            {"id": "second", "asset": "clip", "role": "timeline", "modality": "video",
+             "at": {"frame": 3}, "range": [{"frame": 7}, {"frame": 8}]},
+        ]})
+    prepared = prepare_request(request, asset_map={"clip": str(source)})
+    from astrid.packs.h3_av.shared.prepare import PreparationError
+    overlapping = normalize_request({"version": 2, "prompt": "Conflicting owners.", "duration": f"{frames}/24", "media": [
+        {"id": name, "asset": "clip", "role": "timeline", "modality": "video",
+         "at": {"frame": 0}, "range": [{"frame": 1}, {"frame": 2}]} for name in ("first", "second")]})
+    with pytest.raises(PreparationError, match="first.*second|second.*first"):
+        prepare_request(overlapping, asset_map={"clip": str(source)})
+    result = compose_candidate(preparation=prepared, generated=generated, source=source,
+                               out_dir=tmp_path / "composed")
+    verified = verify_candidate(preparation=prepared, composition=result, source=source)
+    assert verified["preservation"]["exact_delivery"]["status"] == "byte_identical"
+    delivered, channels = compose_module._decode_exact_pcm(Path(result["candidate"]["path"]))
+    original, _ = compose_module._decode_exact_pcm(source)
+    assert channels == 2
+    assert len(delivered) == frames * 2000 * 4
+    assert delivered[:2000 * 4] == original[2000 * 4:4000 * 4]
+    assert delivered[6000 * 4:8000 * 4] == original[14000 * 4:16000 * 4]
+    def rgb(path):
+        return subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-vf",
+                               "scale=1024:576:flags=lanczos,format=gbrp,format=rgb24",
+                               "-an", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], check=True, capture_output=True).stdout
+    original_rgb, delivered_rgb = rgb(source), rgb(result["candidate"]["path"])
+    frame_size = 1024 * 576 * 3
+    assert delivered_rgb[:frame_size] == original_rgb[frame_size:2 * frame_size]
+    assert delivered_rgb[3 * frame_size:4 * frame_size] == original_rgb[7 * frame_size:8 * frame_size]
+    evidence = result["preservation_evidence"]["exact_delivery"]
+    assert evidence["status"] == "byte_identical"
+    assert len({row["occurrence"] for row in evidence["occurrences"]}) == 2
+    # A prior pass's output cannot replace the sealed source of kept content.
+    single_request = normalize_request({"version": 2, "prompt": "Keep the bound occurrence.",
+        "duration": f"{frames}/24", "media": [
+            {"id": "kept", "asset": "clip", "role": "timeline", "modality": "video",
+             "at": {"frame": 0}, "range": [{"frame": 1}, {"frame": 3}]}]})
+    single_prepared = prepare_request(single_request, asset_map={"clip": str(source)})
+    restored = compose_candidate(preparation=single_prepared, generated=generated, source=generated,
+                                 out_dir=tmp_path / "restored")
+    assert restored["source"]["sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
+    restored_pcm, _ = compose_module._decode_exact_pcm(Path(restored["candidate"]["path"]))
+    assert restored_pcm[:4000 * 4] == original[2000 * 4:6000 * 4]
+    assert rgb(restored["candidate"]["path"])[:2 * frame_size] == original_rgb[frame_size:3 * frame_size]
+    trimmed_request = normalize_request({"version": 2, "prompt": "Deliver only the selected trim.",
+        "duration": "5/24", "media": [
+            {"id": "trim", "asset": "clip", "role": "timeline", "modality": "video",
+             "at": {"frame": 0}, "range": [{"frame": 1}, {"frame": 6}]}]})
+    trimmed_prepared = prepare_request(trimmed_request, asset_map={"clip": str(source)})
+    trimmed = compose_candidate(preparation=trimmed_prepared, generated=generated, source=source,
+                                 out_dir=tmp_path / "trimmed")
+    assert verify_candidate(preparation=trimmed_prepared, composition=trimmed,
+                            source=source)["preservation"]["exact_delivery"]["status"] == "byte_identical"
+    # Fully covered placements compare the selected bytes, not container hashes.
+    contiguous_request = normalize_request({"version": 2, "prompt": "Keep adjacent occurrences.",
+        "duration": f"{frames}/24", "media": [
+            {"id": "first", "asset": "clip", "role": "timeline", "modality": "video",
+             "at": {"frame": 0}, "range": [{"frame": 1}, {"frame": 3}]},
+            {"id": "second", "asset": "clip", "role": "timeline", "modality": "video",
+             "at": {"frame": 2}, "range": [{"frame": 7}, {"frame": 7 + frames - 2}]}]})
+    contiguous_prepared = prepare_request(contiguous_request, asset_map={"clip": str(source)})
+    contiguous = compose_candidate(preparation=contiguous_prepared, generated=generated, source=source,
+                                   out_dir=tmp_path / "contiguous")
+    assert verify_candidate(preparation=contiguous_prepared, composition=contiguous,
+                            source=source)["preservation"]["exact_delivery"]["status"] == "byte_identical"
+    if frames == 7:
+        short_audio = tmp_path / "one-sample-short.wav"
+        with wave.open(str(short_audio), "wb") as wav:
+            wav.setnchannels(2)
+            wav.setsampwidth(2)
+            wav.setframerate(48000)
+            wav.writeframes(original[:-4])
+        short_source = tmp_path / "one-sample-short.mkv"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(source), "-i", str(short_audio),
+                        "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "pcm_s16le",
+                        str(short_source)], check=True)
+        short_pcm, short_channels = compose_module._decode_exact_pcm(short_source)
+        assert short_channels == 2 and len(short_pcm) == 23999 * 4
+        with pytest.raises(ValueError, match=r"second\.range\[1\].*measured end"):
+            prepare_request(contiguous_request, asset_map={"clip": str(short_source)})
+        # Exercise the decoded-PCM boundary independently of range measurement.
+        # The physical short file above is rejected before this boundary; its
+        # actual PCM must also fail if measurement had promised the final tick.
+        assert short_pcm == original[:-4]
+        real_decode = compose_module._decode_exact_pcm
+        with monkeypatch.context() as patch:
+            def short_at_preflight(path, **kwargs):
+                if Path(path) == source:
+                    return short_pcm, short_channels
+                return real_decode(path, **kwargs)
+            patch.setattr(compose_module, "_decode_exact_pcm", short_at_preflight)
+            with pytest.raises(PreparationError, match=(
+                r"source-owned audio rejected before submission: second .*"
+                r"source audio does not cover kept samples"
+            )):
+                prepare_request(contiguous_request, asset_map={"clip": str(source)})
+    # An off-by-one shift in either channel is not a similarity claim.
+    corrupted = tmp_path / "shifted.wav"
+    shifted = bytearray(delivered)
+    shifted[2:4] = delivered[6:8]
+    with wave.open(str(corrupted), "wb") as wav:
+        wav.setnchannels(2)
+        wav.setsampwidth(2)
+        wav.setframerate(48000)
+        wav.writeframes(shifted)
+    tampered = tmp_path / "tampered.mkv"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", result["candidate"]["path"],
+                    "-i", str(corrupted), "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
+                    "-c:a", "pcm_s16le", str(tampered)], check=True)
+    with pytest.raises(CompositionError, match="published PCM differs"):
+        compose_module._verify_occurrence_delivery(prepared, tampered)
+    tampered_composition = {**result, "coverage": {**result["coverage"], "candidate":
+                            compose_module._validate_candidate_coverage(preparation=prepared, candidate=tampered)},
+                            "candidate": {"path": str(tampered),
+                            "sha256": hashlib.sha256(tampered.read_bytes()).hexdigest(),
+                            "size": tampered.stat().st_size}}
+    with pytest.raises(VerificationError, match="published PCM differs"):
+        verify_candidate(preparation=prepared, composition=tampered_composition, source=source)
+
+
+@pytest.mark.ffmpeg
+def test_generated_only_clock_delivers_exact_pcm_count(tmp_path: Path) -> None:
+    import copy
+    import wave
+
+    request = normalize_request({"version": 2, "prompt": "Generate a short clip.",
+                                 "duration": "5/24", "media": []})
+    prepared = prepare_request(request)
+    timing = generation_timing(5 / 24)
+    generated = tmp_path / "generated.mkv"
+    _av(generated, frames=timing["raw_frames"], color="blue", frequency=440)
+    composed = compose_candidate(preparation=prepared, generated=generated, out_dir=tmp_path / "out")
+    pcm, channels = compose_module._decode_exact_pcm(Path(composed["candidate"]["path"]))
+    assert len(pcm) == 10000 * channels * 2
+    assert composed["coverage"]["candidate"]["video"]["frames"] == 5
+    claims = composed["preservation_evidence"]["exact_delivery"]
+    assert claims["status"] == "decoded_delivery_claims_match"
+    assert claims["owner_bytes_compared"] is False and claims["occurrences"] == []
+    assert claims["video"]["decoded_rgb_bytes"] == 5 * 1024 * 576 * 3
+    assert verify_candidate(preparation=prepared, composition=composed)["status"] == "verified"
+
+    for count in (9999, 10001):
+        audio = tmp_path / f"{count}.wav"
+        changed_pcm = pcm[:count * channels * 2] if count < 10000 else pcm + bytes(channels * 2)
+        with wave.open(str(audio), "wb") as wav:
+            wav.setnchannels(channels)
+            wav.setsampwidth(2)
+            wav.setframerate(48000)
+            wav.writeframes(changed_pcm)
+        published = tmp_path / f"{count}.mkv"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", composed["candidate"]["path"],
+                        "-i", str(audio), "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
+                        "-c:a", "pcm_s16le", str(published)], check=True)
+        changed = copy.deepcopy(composed)
+        changed["candidate"] = {"path": str(published), "sha256": hashlib.sha256(published.read_bytes()).hexdigest(),
+                                "size": published.stat().st_size}
+        changed["coverage"]["candidate"] = compose_module._validate_candidate_coverage(
+            preparation=prepared, candidate=published)
+        with pytest.raises(VerificationError, match="published PCM count differs"):
+            verify_candidate(preparation=prepared, composition=changed)
+
+    missing = copy.deepcopy(composed)
+    del missing["preservation_evidence"]["exact_delivery"]
+    with pytest.raises(VerificationError, match="exact delivery does not match"):
+        verify_candidate(preparation=prepared, composition=missing)
+    for stream, field, wrong in (("audio", "samples", 9999), ("audio", "rate", 44100),
+                                  ("audio", "layout", "invalid"), ("audio", "channels", channels + 1),
+                                  ("video", "frames", 4), ("video", "fps", 30),
+                                  ("video", "conversion", "format=yuv420p")):
+        changed = copy.deepcopy(composed)
+        changed["preservation_evidence"]["exact_delivery"][stream][field] = wrong
+        with pytest.raises(VerificationError, match="exact delivery does not match"):
+            verify_candidate(preparation=prepared, composition=changed)
+
+
+@pytest.mark.ffmpeg
+def test_untouched_native_rate_audio_refuses_nonintegral_sample_endpoints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from astrid.packs.h3_av.shared.prepare import PreparationError
+
+    import wave
+    from array import array
+
+    source = tmp_path / "native-44100.mkv"
+    video = tmp_path / "native-video.mkv"
+    audio = tmp_path / "native-audio.wav"
+    with wave.open(str(audio), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(44100)
+        wav.writeframes(array("h", ((index * 37) % 30001 - 15000 for index in range(14700))).tobytes())
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "color=c=blue:s=1024x576:r=24", "-frames:v", "8", "-c:v", "ffv1", str(video)], check=True)
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(video), "-i", str(audio),
+                    "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "pcm_s16le", str(source)], check=True)
+
+    def request(frames, start):
+        return normalize_request({"version": 2, "duration": f"{frames}/24", "prompt": "Keep native audio.",
+            "media": [{"id": "source", "asset": "source", "role": "timeline", "modality": "video",
+                       "at": {"frame": 0}, "range": [{"frame": start}, {"frame": start + frames}]}]})
+
+    source_pcm, _ = compose_module._decode_exact_pcm(source, sample_rate=44100)
+    for start in (0, 2):
+        whole_prepared = prepare_request(request(6, start), asset_map={"source": str(source)})
+        kept = compose_candidate(preparation=whole_prepared, generated=source, source=source,
+                                 out_dir=tmp_path / f"integral-{start}")
+        native = kept["preservation_evidence"]["exact_delivery"]["audio"]
+        assert native["rate"] == 44100 and native["samples"] == 11025
+        delivered, _ = compose_module._decode_exact_pcm(Path(kept["candidate"]["path"]), sample_rate=44100)
+        first = start * 44100 // 24
+        assert delivered == source_pcm[first * 2:(first + 11025) * 2]
+        assert verify_candidate(preparation=whole_prepared, composition=kept, source=source)["status"] == "verified"
+    import copy
+
+    for forged_digest in (None, "0" * 64):
+        forged = copy.deepcopy(whole_prepared)
+        binding = next(row for row in forged["occurrence_bindings"] if row["occurrence"] == "occurrence-1")
+        binding["prepared_sha256"] = forged_digest
+        with pytest.raises(CompositionError, match="prepared occurrence digest mismatch"):
+            compose_module._exact_delivery_audio_clock(forged, defer_unmeasured=True)
+    provisional = copy.deepcopy(whole_prepared)
+    opaque = tmp_path / "provisional-video.bin"
+    opaque.touch()
+    provisional["assets"][0]["path"] = str(opaque)
+    provisional["assets"][0]["sha256"] = None
+    provisional["occurrence_bindings"][0]["prepared_sha256"] = None
+    assert compose_module._exact_delivery_audio_clock(provisional, defer_unmeasured=True) == (48000, 12000)
+    with pytest.raises(CompositionError, match="prepared occurrence digest mismatch"):
+        compose_module._exact_delivery_audio_clock(provisional)
+    fractional_destination = request(5, 0)
+    with pytest.raises(PreparationError, match=r"non-integral sample endpoints \(destination end\)"):
+        prepare_request(fractional_destination, asset_map={"source": str(source)})
+    with pytest.raises(PreparationError, match=r"non-integral sample endpoints \(source start\)"):
+        prepare_request(request(6, 1), asset_map={"source": str(source)})
+
+    # Simulate a saved preparation made before admission enforced this clock.
+    # The unchanged defensive composition boundary must still reject it.
+    with monkeypatch.context() as patch:
+        patch.setattr(compose_module, "_exact_delivery_audio_clock", lambda *args, **kwargs: (48000, 10000))
+        old_prepared = prepare_request(fractional_destination, asset_map={"source": str(source)})
+    with pytest.raises(CompositionError, match="native-rate audio has non-integral sample endpoints"):
+        compose_candidate(preparation=old_prepared, generated=source, source=source, out_dir=tmp_path / "old-preparation")
+
+
+@pytest.mark.ffmpeg
+def test_reference_character_labels_follow_effective_audio_and_video_ports(tmp_path):
+    from vibecomfy.cli_loader import load_workflow_any
+    from astrid.packs.h3_av.shared.generation import LIMITS
+    from astrid.packs.h3_av.shared.stages import _sealed_plan
+
+    paths = {name: tmp_path / name for name in ("left.wav", "right.wav", "video.mkv")}
+    for name, frequency in (("left.wav", 440), ("right.wav", 660)):
+        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                        "-f", "lavfi", "-i", f"sine=frequency={frequency}:sample_rate=48000:duration=2",
+                        "-c:a", "pcm_s16le", "-ac", "2", str(paths[name])],
+                       check=True, capture_output=True)
+    subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "lavfi", "-i", "color=c=blue:s=64x64:r=24:d=4",
+                    "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000:duration=4",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", "-ac", "2", str(paths["video.mkv"])],
+                   check=True, capture_output=True)
+    # Authored order and the order tags appear in the text both differ from
+    # node order. Character names are deliberately absent from the prompt.
+    prompt = "<Audio 3> replies to <Audio 2> after <Video 1> and <Audio 1>."
+    request = normalize_request({
+        "version": 2, "prompt": prompt, "duration": 5, "media": [
+            {"asset": "left.wav", "role": "reference", "modality": "audio", "for": "left"},
+            {"asset": "right.wav", "role": "reference", "modality": "audio", "for": "right"},
+            {"asset": "video.mkv", "role": "reference", "modality": "video", "for": "narrator"},
+        ], "settings": {},
+    })
+    prepared = prepare_request(request, asset_map={name: str(path) for name, path in paths.items()})
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    view = _sealed_plan(compiled, preparation=prepared)["resolved_job_view"]
+    assert [(row["occurrence"], row["for"]) for row in view["job"]["conditioning"]] == [
+        ("occurrence-1", "left"), ("occurrence-2", "right"), ("occurrence-3", "narrator"),
+    ]
+    assert [(row["tag"], row["occurrence"], row["modality"], row["soundtrack"], row["for"])
+            for row in view["tag_bindings"]] == [
+        ("<Video 1>", "occurrence-3", "video", False, "narrator"),
+        ("<Audio 1>", "occurrence-3", "audio", True, "narrator"),
+        ("<Audio 2>", "occurrence-1", "audio", False, "left"),
+        ("<Audio 3>", "occurrence-2", "audio", False, "right"),
+    ]
+    assert view["character_binding"]["status"] == "soft"
+    assert LIMITS["reference"]["params"]["for"]["status"] == "soft"
+    assert view["prompt"] == compiled["workflow_inputs"]["prompt"] == prompt
+    workflow = load_workflow_any(compiled["workflow"]["workflow.py"]["path"])
+    api = workflow.compile("api", run_inputs=compiled["workflow_inputs"])
+    target = next(row for row in api.values() if row["class_type"] == "MiniMaxH3ReferenceToVideo")
+    assert target["inputs"]["prompt"] == prompt
+    ports = [row["port"] for row in view["tag_bindings"]]
+    assert target["inputs"][ports[1]] == [target["inputs"][ports[0]][0], 2]
+    for index, port in enumerate(ports[2:]):
+        upstream = api[target["inputs"][port][0]]
+        assert upstream["class_type"] == "TrimAudioDuration"
+        loader = api[upstream["inputs"]["audio"][0]]
+        assert loader["inputs"]["audio"] == compiled["workflow_inputs"][f"audio_reference_{index}"]
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_control_unavailable_public_refusal_precedes_build_and_claim(tmp_path, monkeypatch, capsys, dry_run):
+    from astrid.core.generation import cli, entries, preflight, settings
+    from astrid.core.generation.preflight import GenerationReadinessError
+    from astrid.packs.h3_av.shared import generation, prepare
+    from astrid.sdk import generation as sdk_generation
+
+    monkeypatch.setattr(settings, "read", lambda *a, **k: settings.Snapshot({"defaults": {}}, 1, "runtime"))
+    monkeypatch.setattr(preflight, "select_generation_target", lambda *a, **k: None)
+    monkeypatch.setattr(preflight, "require_generation_target_readiness", lambda *a, **k: None)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("unavailable control reached prepare, assets, build or machine claim")
+
+    monkeypatch.setattr(entries, "build_entry", forbidden)
+    monkeypatch.setattr(prepare, "prepare_request", forbidden)
+    monkeypatch.setattr(generation, "select_native_model_pins", forbidden)
+    monkeypatch.setattr(sdk_generation, "_require_claimed_machine", forbidden)
+    document = {"version": 2, "prompt": "Follow the pose video.", "duration": 5,
+                "media": [{"asset": "pose.mp4", "role": "control", "modality": "video",
+                           "range": [0, 5], "strength": 0.8, "phase": [0, 0.6],
+                           "mask": {"asset": "mask.png"},
+                           "params": {"type": "pose", "source": "source.mp4"}}],
+                "settings": {}}
+    jsonschema.validate(document, json.loads((PACK / "schemas/request.v2.json").read_text()))
+    request_path = tmp_path / "control-request.json"
+    request_path.write_text(json.dumps(document))
+    with pytest.raises(GenerationReadinessError) as caught:
+        sdk_generation.GenerationFacade().video(
+            entry="h3", placement="local", request=str(request_path), dry_run=dry_run)
+    for text in ("media[0].role control is unavailable", "supported control types: none",
+                 generation.LIMITS["control"]["reason"], generation.LIMITS["control"]["source_ref"]):
+        assert text in str(caught.value)
+    inputs = tmp_path / "inputs.json"
+    inputs.write_text(json.dumps({"request": str(request_path)}))
+    args = ["video", "--entry", "h3", "--placement", "local", "--inputs-json", str(inputs), "--json"]
+    if dry_run:
+        args.append("--dry-run")
+    assert cli.main(args) == 2
+    output = capsys.readouterr().out
+    assert "media[0].role control is unavailable" in output
+    assert generation.LIMITS["control"]["reason"] in output
+    assert not list(tmp_path.rglob("managed-assets.zip"))
+
+
+def test_native_v2_guide_schema_does_not_change_timeline_ownership(tmp_path):
+    schema = json.loads((PACK / "schemas/request.v2.json").read_text())
+    raw = {"version": 2, "prompt": "A scene.", "duration": 1, "settings": {}, "media": [
+        {"asset": "still", "role": "timeline", "modality": "image", "at": {"frame": 0}, "hard": False},
+        {"asset": "guide", "role": "guide", "modality": "image", "at": 0},
+    ]}
+    jsonschema.validate(raw, schema)
+    still, guide = tmp_path / "still.png", tmp_path / "guide.png"
+    Image.new("RGB", (32, 32), "red").save(still)
+    Image.new("RGB", (32, 32), "blue").save(guide)
+    prepared = prepare_request(normalize_request(raw), asset_map={"still": str(still), "guide": str(guide)})
+    job = prepared["job"]
+    assert len(job["placed"]) == 1
+    assert job["placed"][0]["occurrence"] == "occurrence-1"
+    assert job["placed"][0]["interval"] == [0, 1]
+    assert job["conditioning"] == []
+    assert job["guides"][0]["occurrence"] == "occurrence-2"
+    assert job["guides"][0]["status"] == "soft"
+    assert prepared["mask_schedule"]["video"]["protected_intervals"] == [[0, 1 / 24]]
+    from vibecomfy.cli_loader import load_workflow_any
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    graph = load_workflow_any(compiled["workflow"]["workflow.py"]["path"])
+    api = graph.compile("api", run_inputs=compiled["workflow_inputs"])
+    assert sum(row["class_type"] == "MiniMaxH3AddGuide" for row in api.values()) == 1
+    assert any(row["class_type"] == "H3V2VGranularFractionalDenoise" for row in api.values())
+
+
+def test_native_v2_timed_guides_refuse_collisions_and_edit_reference_alias(tmp_path):
+    from astrid.packs.h3_av.shared.prepare import PreparationError
+    from astrid.packs.h3_av.shared.request import H3RequestError
+    image = tmp_path / "still.png"
+    Image.new("RGB", (32, 32)).save(image)
+    raw = {"version": 2, "prompt": "A scene.", "duration": 1, "media": [
+        {"id": "first", "asset": "still", "role": "guide", "modality": "image", "at": 0},
+        {"id": "second", "asset": "still", "role": "guide", "modality": "image", "at": {"frame": 0}},
+    ]}
+    with pytest.raises(PreparationError, match="first and second"):
+        prepare_request(normalize_request(raw), asset_map={"still": str(image)})
+    raw["media"][1] = {"asset": "video", "role": "timeline", "modality": "video", "at": 0,
+                       "range": [0, 1], "edit": [{"stream": "video", "during": [0, 1], "guides": ["first"]}]}
+    with pytest.raises(H3RequestError, match="timed guide, not a reference"):
+        normalize_request(raw)
+
+
+def test_native_v2_captured_continuation_with_timed_guide_refuses(tmp_path):
+    """The native replacement maps valid guides and still refuses unmappable ones."""
+    from vibecomfy.cli_loader import load_workflow_any
+    source = tmp_path / "source.mkv"
+    still = tmp_path / "still.png"
+    _av(source, frames=48, color="blue", frequency=440)
+    Image.new("RGB", (32, 32), "red").save(still)
+    request = normalize_request({"version": 2, "prompt": "Continue.", "duration": 5,
+                                 "continuation": True, "media": [
+        {"asset": "source", "role": "timeline", "modality": "video", "at": 0, "range": [0, 2]},
+        {"id": "last-guide", "asset": "guide", "role": "guide", "modality": "image", "at": -1},
+    ]})
+    prepared = prepare_request(request, asset_map={"source": str(source), "guide": str(still)})
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    graph = load_workflow_any(compiled["workflow"]["workflow.py"]["path"]).compile("api", run_inputs=compiled["workflow_inputs"])
+    assert graph["timed_guide_0"]["inputs"]["frame_idx"] == 110
+    assert graph["timed_guide_0"]["inputs"]["latent"] == ["target", 1]
+    assert graph["prefix_context"]["class_type"] == "MiniMaxH3ExistingVideoMaskedContext"
+    invalid = {"version": 2, "prompt": "Continue.", "duration": 5, "media": [
+        {"asset": "source", "role": "timeline", "modality": "video", "at": 0, "range": [0, 2]},
+        {"id": "early-guide", "asset": "guide", "role": "guide", "modality": "image", "at": 0}]}
+    invalid_prepared = prepare_request(normalize_request(invalid), asset_map={"source": str(source), "guide": str(still)})
+    with pytest.raises(CompilationError, match="early-guide.*sampled segment"):
+        compile_preparation(invalid_prepared, out_dir=tmp_path / "invalid")
+    assert not list((tmp_path / "invalid").rglob("workflow.py"))
+
+
+@pytest.mark.parametrize("frames", [5, 7])
+def test_trimmed_occurrence_coverage_keeps_general_ownership_composition(tmp_path, monkeypatch, frames):
+    """A source trim at timeline zero is not the native source-origin prefix."""
+    from copy import deepcopy
+
+    prepared = {
+        "request": {"version": 2, "duration": frames / 24, "media": [
+            {"role": "timeline", "modality": "video", "range": [1 / 24, 3 / 24]}]},
+        "job": {"canvas": {"frames": frames}, "placed": [
+            {"stream": "video", "modality": "video", "interval": [0, 2], "source_offset": 1}]},
+        "mask_schedule": {}, "media": {"width": 32, "height": 32},
+    }
+    coverage = {"fps": 24, "frames": frames, "width": 32, "height": 32}
+    monkeypatch.setattr(compose_module, "_video_coverage", lambda path: coverage)
+    arguments = {"generated_video": tmp_path / "generated.mkv", "generated_audio": None}
+    assert compose_module._validate_generated_coverage(preparation=prepared, **arguments) == {"video": coverage}
+
+    # A true source-origin prefix still has to meet the 39-frame minimum.
+    prefix = deepcopy(prepared)
+    prefix["job"]["placed"][0]["source_offset"] = 0
+    prefix["request"]["media"][0]["range"] = [0, 2 / 24]
+    with pytest.raises(CompositionError, match="at least 39 source frames"):
+        compose_module._validate_generated_coverage(preparation=prefix, **arguments)
+
+
+def test_native_prefix_144_frame_standin_composes_exact_pixels_and_pcm(tmp_path):
+    """Prepare/compile a public native job, then compose a contrasting stand-in."""
+    from array import array
+    import wave
+    from astrid.packs.h3_av.shared.compose import _decode_exact_pcm, _decoded_rgb
+
+    def av(path, count, colour, amplitude):
+        pcm = array("h", [0]) * (count * 2000 * 2)
+        for sample in range(count * 2000):
+            pcm[2 * sample] = amplitude if sample % 13 else -amplitude
+            pcm[2 * sample + 1] = -amplitude if sample % 17 else amplitude // 2
+        audio = path.with_suffix(".wav")
+        with wave.open(str(audio), "wb") as handle:
+            handle.setnchannels(2)
+            handle.setsampwidth(2)
+            handle.setframerate(48000)
+            handle.writeframes(pcm.tobytes())
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                        f"color=c={colour}:s=64x32:r=24", "-i", str(audio),
+                        "-frames:v", str(count), "-c:v", "ffv1", "-pix_fmt", "gbrp",
+                        "-c:a", "pcm_s16le", str(path)], check=True, capture_output=True)
+        return pcm.tobytes()
+
+    source, generated, candidate = [tmp_path / f"{name}.mkv" for name in ("source", "generated", "candidate")]
+    original_pcm = av(source, 120, "blue", 17003)
+    generated_pcm = av(generated, 144, "red", 8001)
+    prepared = prepare_request(normalize_request({"version": 2, "prompt": "Continue.", "duration": 6,
+        "output": {"size": [64, 32]}, "media": [{"id": "prefix", "asset": "source", "role": "timeline",
+            "modality": "video", "at": 0, "range": [0, 5]}]}), asset_map={"source": str(source)})
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    assert compiled["continuation_timing"]["expected_graph_output_frames"] == 144
+    composition = compose_candidate(preparation=prepared, source=source, generated=generated, out_dir=tmp_path / "composed")
+    candidate = Path(composition["candidate"]["path"])
+    original_rgb = b"".join(_decoded_rgb(source, first=0, count=120, width=64, height=32))
+    prefix_rgb = b"".join(_decoded_rgb(candidate, first=0, count=120, width=64, height=32))
+    assert len(prefix_rgb) == len(original_rgb) == 120 * 64 * 32 * 3
+    assert prefix_rgb == original_rgb
+    suffix_rgb = b"".join(_decoded_rgb(candidate, first=120, count=24, width=64, height=32))
+    standin_suffix = b"".join(_decoded_rgb(generated, first=120, count=24, width=64, height=32))
+    assert len(suffix_rgb) == len(standin_suffix) == 24 * 64 * 32 * 3
+    assert suffix_rgb == standin_suffix
+    assert suffix_rgb != original_rgb[:len(suffix_rgb)]
+    delivered, channels = _decode_exact_pcm(candidate)
+    boundary = 120 * 2000 * 4
+    assert channels == 2 and len(delivered) == 144 * 2000 * 4
+    assert delivered[:boundary] == original_pcm
+    assert delivered[boundary:] == generated_pcm[boundary:]
+    short_audio = tmp_path / "short-audio.wav"
+    with wave.open(str(short_audio), "wb") as handle:
+        handle.setnchannels(2)
+        handle.setsampwidth(2)
+        handle.setframerate(48000)
+        handle.writeframes(generated_pcm[:-4])
+    short = tmp_path / "short.mkv"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(generated), "-i", str(short_audio),
+                    "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "pcm_s16le", str(short)],
+                   check=True, capture_output=True)
+    with pytest.raises(CompositionError, match="short; no PCM padding"):
+        compose_candidate(preparation=prepared, source=source, generated=short, out_dir=tmp_path / "short-composition")

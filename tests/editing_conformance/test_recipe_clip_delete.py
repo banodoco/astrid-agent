@@ -207,6 +207,17 @@ def test_unsupported_semantic_or_ownership_surfaces_refuse(surface):
     assert error.value.kind == ('unsupported_ownership' if surface in ('legacy-shot', 'nested') else 'unsupported_dependency')
 
 
+def test_declared_slots_do_not_block_deleting_unrelated_parent_clip():
+    original = bundle_from_document(delete_document())
+    original['parent']['config'].setdefault('app', {}).setdefault('astrid', {})['slots'] = {
+        'A1-TALK': {'kind': 'footage'}, 'B1-TIMELAPSE': {'kind': 'footage'},
+    }
+
+    plan = execute(original, [capture_clip_delete(original, 'parent/clip:clip-b')])
+
+    assert [row['id'] for row in plan.bundle['parent']['clips']] == ['clip-a', 'clip-c']
+
+
 @pytest.mark.parametrize('transition', ['crossfade', {'type': 'crossfade', 'duration': .2},
     {'id': 'crossfade', 'durationFrames': 6, 'params': {'label': 'parent/clip:clip-b'}}])
 def test_unrelated_child_transition_preserved_through_parent_delete_reload_inverse_redo(transition):

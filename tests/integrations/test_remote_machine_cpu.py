@@ -81,6 +81,10 @@ class MachineProviderHTTP:
         self.fail_reset = False
         self.job_failure = None  # (exit code, stdout bytes): the generation job fails instead of finishing
         self.corrupt_manifest = False  # the job prints a manifest digest the uploaded manifest does not match
+        # Most provider journeys intentionally stub the pod-side executable. A
+        # focused public-route test can opt in to running the uploaded job at the
+        # real local_job seam while keeping this provider's HTTP and cleanup model.
+        self.execute_uploaded_job = None
         self.no_stock = False  # the data-centre stock query reports nothing available
         self.resets = []  # each detached pod_reset: when, what it removed, the lease then
         self._new_pod_state()
@@ -410,22 +414,43 @@ class MachineProviderHTTP:
             self._exit(directory, self.job_failure[0], self.job_failure[1])
             return
         out = root + "/out"
-        # The producer's own result manifest, written by the same helpers vibecomfy.run uses.
-        import tempfile
-        from astrid.pack_api import build_manifest, write_manifest
-        name, data, media_type = self.output_for(job["job"])
-        with tempfile.TemporaryDirectory() as scratch:
-            (Path(scratch) / "artifacts").mkdir()
-            (Path(scratch) / "artifacts" / name).write_bytes(data)
-            write_manifest(Path(scratch) / "manifest.json", build_manifest(
-                kind="vibecomfy.run", inputs={}, created=datetime.now(timezone.utc).isoformat(),
-                outputs=[{"path": f"artifacts/{name}", "name": "vibecomfy_run", "ordinal": 0, "role": "result",
-                          "is_primary": True, "media_type": media_type}],
-                schema_version=2, warnings=[], engine_run_id=None, engine_prompt_id=None))
-            manifest_bytes = (Path(scratch) / "manifest.json").read_bytes()
-        tree = {f"{out}/artifacts/{name}": data, f"{out}/manifest.json": manifest_bytes}
+        if self.execute_uploaded_job is not None:
+            future = job.get("execution_future")
+            if future is None:
+                from concurrent.futures import ThreadPoolExecutor
+
+                executor = getattr(self, "execution_executor", None)
+                if executor is None:
+                    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cpu-uploaded-job")
+                    self.execution_executor = executor
+                future = executor.submit(self.execute_uploaded_job, root, job["job"])
+                job["execution_future"] = future
+                return
+            if not future.done():
+                return
+            result, actual_tree = future.result()
+            if result.get("status") == "running":
+                # The real local_job can take longer than one HTTP poll. Keep
+                # the detached task live and let the next exit poll collect it.
+                return
+            tree = {f"{out}/{relative}": data for relative, data in actual_tree.items()}
+        else:
+            # The producer's own result manifest, written by the same helpers vibecomfy.run uses.
+            import tempfile
+            from astrid.pack_api import build_manifest, write_manifest
+            name, data, media_type = self.output_for(job["job"])
+            with tempfile.TemporaryDirectory() as scratch:
+                (Path(scratch) / "artifacts").mkdir()
+                (Path(scratch) / "artifacts" / name).write_bytes(data)
+                write_manifest(Path(scratch) / "manifest.json", build_manifest(
+                    kind="vibecomfy.run", inputs={}, created=datetime.now(timezone.utc).isoformat(),
+                    outputs=[{"path": f"artifacts/{name}", "name": "vibecomfy_run", "ordinal": 0, "role": "result",
+                              "is_primary": True, "media_type": media_type}],
+                    schema_version=2, warnings=[], engine_run_id=None, engine_prompt_id=None))
+                manifest_bytes = (Path(scratch) / "manifest.json").read_bytes()
+            tree = {f"{out}/artifacts/{name}": data, f"{out}/manifest.json": manifest_bytes}
+            result = {"status": "succeeded", "manifest": f"{out}/manifest.json"}
         self.files.update(tree)
-        result = {"status": "succeeded", "manifest": f"{out}/manifest.json"}
         self.files[root + "/result.json"] = json.dumps(result).encode()
         files = {path[len(out) + 1:]: {"sha256": _sha(data), "size": len(data)} for path, data in tree.items()}
         body = json.dumps({"schema_version": 1, "files": files}, sort_keys=True, indent=2) + "\n"

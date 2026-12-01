@@ -7,9 +7,162 @@ import pytest
 
 from astrid.packs.h3_av.shared.stages import _generation_intent
 from astrid.packs.h3_av.shared.compile import CompilationError, compile_preparation
-from astrid.packs.h3_av.shared.prepare import prepare_request
+from astrid.packs.h3_av.shared.prepare import PreparationError, prepare_request
 from astrid.packs.h3_av.shared.request import normalize_request
 from astrid.packs.vibecomfy.invocation_preflight import InvocationPreflightError, preflight_invocation
+
+
+def _feature_job(tmp_path, kind):
+    from tests.packs.h3_av.test_character_swap import _files, _request
+
+    files = _files(tmp_path, source=kind == "masked")
+    raw = _request(source=kind == "masked", adapter=kind == "character_swap")
+    if kind == "masked":
+        raw["media"][0]["edit"][0]["mask"] = {"rectangle": [0, 0, 64, 64]}
+    prepared = prepare_request(normalize_request(raw), asset_map={key: str(path) for key, path in files.items()})
+    return prepared["job"], {key: prepared[key] for key in ("assets", "occurrence_bindings", "request_digest")}
+
+
+@pytest.mark.parametrize("kind", ["source_free", "masked", "character_swap"])
+def test_compile_job_assembles_same_executable_contributions(tmp_path, monkeypatch, kind):
+    from dataclasses import replace
+    from vibecomfy.cli_loader import load_workflow_any
+    from astrid.packs.h3_av.shared import compile as compiler, generation
+    import vibecomfy.model_assets
+
+    job, bindings = _feature_job(tmp_path, kind)
+    for name in ("_compile_generation", "_compile_native_masked_edit", "_compile_character_swap_v2"):
+        assert not hasattr(compiler, name)
+    executed = []
+    resolved = []
+    resolve = vibecomfy.model_assets.resolve_referenced_assets
+    def resolve_once(graph):
+        import inspect
+        caller = inspect.currentframe().f_back
+        resolved.append(Path(caller.f_code.co_filename))
+        return resolve(graph)
+    monkeypatch.setattr(vibecomfy.model_assets, "resolve_referenced_assets", resolve_once)
+    original = generation._generation_lowerings
+    def traced(callbacks):
+        result = []
+        for lowering in original(callbacks):
+            def apply(state, lowering=lowering):
+                executed.append(lowering.name)
+                return lowering.apply(state)
+            result.append(replace(lowering, apply=apply))
+        return tuple(result)
+    monkeypatch.setattr(generation, "_generation_lowerings", traced)
+    compiled = compiler.compile_job(job, bindings, tmp_path / "compiled")
+    assert executed == ["model", "references", "masks", "sample", "compose"]
+    # VibeComfy independently validates requirements when emitting its bundle;
+    # H3 resolves the shared pass once, rather than once in every contribution.
+    assert sum(path.is_relative_to(Path(compiler.__file__).parent) for path in resolved) == 1
+    graph = load_workflow_any(compiled["workflow"]["workflow.py"]["path"]).compile("api", run_inputs=compiled["workflow_inputs"])
+    assert sum(row["class_type"] == "SamplerCustomAdvanced" for row in graph.values()) == 1
+    target = next(row for row in graph.values() if row["class_type"] == "MiniMaxH3ReferenceToVideo")
+    assert target["inputs"]["prompt"] == job["prompt"]
+    assert "ref_images.ref_image_0" in target["inputs"]
+    assert "ref_videos.ref_video_0" in target["inputs"]
+    assert compiled["workflow_inputs"]["reference_0"]
+    assert compiled["workflow_inputs"]["video_reference_0"]
+    if kind == "masked":
+        source = next(row for row in graph.values() if row["class_type"] == "H3V2VGranularFractionalDenoise")
+        loader = graph[source["inputs"]["source_mask"][0]]
+        assert loader["inputs"]["image"] == compiled["workflow_inputs"]["mask_0"]
+    if kind == "character_swap":
+        assert any(row["class_type"] == "LoraLoaderModelOnly" and row["inputs"]["lora_name"] == generation.CHARACTER_SWAP_FILENAME for row in graph.values())
+
+
+@pytest.mark.parametrize("kind", ["source_free", "masked", "character_swap"])
+def test_compile_job_missing_actual_mask_contribution_fails_before_emission(tmp_path, monkeypatch, kind):
+    from astrid.packs.h3_av.shared import compile as compiler, generation
+    import vibecomfy.workflow_bundle
+
+    job, bindings = _feature_job(tmp_path, kind)
+    original = generation._generation_lowerings
+    monkeypatch.setattr(generation, "_generation_lowerings", lambda callbacks:
+                        tuple(stage for stage in original(callbacks) if stage.name != "masks"))
+    monkeypatch.setattr(vibecomfy.workflow_bundle, "emit_bundle", lambda *args, **kwargs: pytest.fail("emission preceded dependency resolution"))
+    with pytest.raises(CompilationError, match="sample requires missing handles.*sampling_model.*sampling_latent"):
+        compiler.compile_job(job, bindings, tmp_path / "compiled")
+    assert not list((tmp_path / "compiled").rglob("workflow.py"))
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+def test_continuation_refuses_prefix_audio_grants_before_artifacts(tmp_path, fixed):
+    import subprocess
+    from astrid.packs.h3_av.shared.compile import compile_job
+    from tests.packs.h3_av.test_native_v2_contract import _av
+
+    source = tmp_path / "source.mkv"
+    _av(source, frames=42, color="blue", frequency=440)
+    raw = {"version": 2, "prompt": "Continue", "duration": 2, "continuation": True,
+           "media": [{"id": "prefix", "asset": "source", "role": "timeline", "modality": "video",
+                      "at": {"frame": 0}, "range": [0, 1.75], "edit": [{"stream": "audio", "during": [0, 1]}]}]}
+    files = {"source": str(source)}
+    if fixed:
+        voice = tmp_path / "voice.wav"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                        "sine=frequency=880:sample_rate=48000:duration=1", "-ac", "1", str(voice)], check=True, capture_output=True)
+        files["voice"] = str(voice)
+        raw["media"].append({"id": "voice", "asset": "voice", "role": "reference", "modality": "audio"})
+        raw["media"][0]["edit"][0]["guides"] = ["voice"]
+    prepared = prepare_request(normalize_request(raw), asset_map=files)
+    with pytest.raises(CompilationError, match=r"prefix.edit\[0\].*continuation prefix.*second job"):
+        compile_job(prepared["job"], {key: prepared[key] for key in
+                    ("assets", "occurrence_bindings", "request_digest")}, tmp_path / "compiled")
+    assert not list((tmp_path / "compiled").rglob("*"))
+
+
+def test_zero_only_grant_order_seals_the_inert_sampler_seed(tmp_path):
+    import copy
+    from tests.packs.h3_av.test_character_swap import _files, _request
+    from vibecomfy.cli_loader import load_workflow_any
+    from astrid.packs.h3_av.shared.compile import compile_job
+
+    files = _files(tmp_path, source=True)
+    jobs = []
+    for first, second in ((0, 17), (17, 0)):
+        raw = _request(source=True, adapter=False)
+        raw["settings"]["seed"] = 99
+        edit = raw["media"][0]["edit"][0]
+        edit.update(mask={"rectangle": [0, 0, 64, 64]}, strength=0, seed=first)
+        raw["media"][0]["edit"].append({**copy.deepcopy(edit), "seed": second})
+        prepared = prepare_request(normalize_request(raw), asset_map={key: str(path) for key, path in files.items()})
+        job = prepared["job"]
+        assert all(grant["seed"] is None for grant in job["grants"])
+        assert job["sampling"]["seed"] == first
+        compiled = compile_job(job, {key: prepared[key] for key in
+                    ("assets", "occurrence_bindings", "request_digest")}, tmp_path / f"compiled-{first}")
+        graph = load_workflow_any(compiled["workflow"]["workflow.py"]["path"]).compile("api", run_inputs=compiled["workflow_inputs"])
+        assert next(row["inputs"]["noise_seed"] for row in graph.values() if row["class_type"] == "RandomNoise") == first
+        jobs.append(job)
+    assert jobs[0]["grants"] == jobs[1]["grants"]
+    assert jobs[0] != jobs[1]
+
+
+def test_compile_job_uses_frozen_job_without_request_or_route_selection(tmp_path, monkeypatch):
+    from PIL import Image
+    from vibecomfy.cli_loader import load_workflow_any
+    from astrid.packs.h3_av.shared import compile as compiler
+
+    reference = tmp_path / "reference.png"
+    Image.new("RGB", (64, 64), "blue").save(reference)
+    preparation = prepare_request(normalize_request({
+        "version": 2, "duration": 1, "prompt": "The subject in <Picture 1> waves.",
+        "media": [{"id": "subject", "asset": "subject", "role": "reference", "modality": "image"}],
+    }), asset_map={"subject": str(reference)})
+    bindings = {key: preparation[key] for key in ("assets", "occurrence_bindings", "request_digest")}
+    preparation["request"]["prompt"] = "This unsealed request must never be consulted."
+    from astrid.packs.h3_av.shared import request_v2
+    assert not hasattr(compiler, "branch_for")
+    assert not hasattr(request_v2, "branch_for")
+    result = compiler.compile_job(preparation["job"], bindings, tmp_path / "compiled")
+    graph = load_workflow_any(result["workflow"]["workflow.py"]["path"]).compile("api", run_inputs=result["workflow_inputs"])
+    target = next(row for row in graph.values() if row["class_type"] == "MiniMaxH3ReferenceToVideo")
+    assert target["inputs"]["prompt"] == preparation["job"]["prompt"]
+    assert result["request_digest"] == bindings["request_digest"]
+    assert result["capabilities"]["conditioning"][0]["occurrence"] == preparation["job"]["conditioning"][0]["occurrence"]
 
 
 def _assert_single_public_video(compiled: dict, *, internal_outputs: list[str]) -> None:
@@ -62,19 +215,37 @@ def _prepared(
     return prepare_request(request, asset_map=asset_map)
 
 
-def test_audio_regeneration_fails_closed_without_legacy_edit_dispatch(tmp_path: Path) -> None:
-    with pytest.raises(CompilationError, match="Advanced legacy changes are outside SPEC-MIN"):
-        compile_preparation(_prepared(tmp_path, _request()), out_dir=tmp_path / "compiled")
+def _prepared_v2(tmp_path: Path, document):
+    from PIL import Image
+    from tests.packs.h3_av.test_native_v2_contract import _av
+
+    source = tmp_path / "source.mkv"
+    _av(source, frames=96, color="blue", frequency=440)
+    mask = tmp_path / "mask.png"
+    Image.new("L", (1024, 576), 255).save(mask)
+    reference = tmp_path / "reference.png"
+    Image.new("RGB", (32, 32), "blue").save(reference)
+    return prepare_request(normalize_request(document), asset_map={
+        "source.mp4": str(source), "mask.png": str(mask), "reference.png": str(reference),
+    })
+
+
+def _native_edit_document(*, during):
+    return {"version": 2, "prompt": "Keep the shot and replace the spoken line.", "duration": 4,
+            "media": [{"id": "source", "asset": "source.mp4", "role": "timeline", "modality": "video",
+                       "at": {"frame": 0}, "range": [0, 4],
+                       "edit": [{"stream": "video", "during": during, "mask": {"asset": "mask.png"}}]}],
+            "settings": {"steps": 12, "seed": 7}}
+
+
 
 
 def test_imported_v1_regional_change_binds_native_red_mask(tmp_path: Path) -> None:
     from vibecomfy.cli_loader import load_workflow_any
 
-    request = _request(changes={
-        "video": [{"during": [1, 3], "area": {"rectangle": [0, 0, 100, 100]},
-                   "mask_asset": "mask.png", "action": "generate"}], "audio": [],
-    })
-    compiled = compile_preparation(_prepared(tmp_path, request, masks=True), out_dir=tmp_path / "compiled")
+    compiled = compile_preparation(
+        _prepared_v2(tmp_path, _native_edit_document(during=[1, 3])), out_dir=tmp_path / "compiled",
+    )
     workflow = load_workflow_any(compiled["workflow"]["workflow.py"]["path"])
     api = workflow.compile("api", run_inputs=compiled["workflow_inputs"])
     mask = next(node for node in api.values() if node["class_type"] == "ImageToMask")
@@ -87,11 +258,9 @@ def test_imported_v1_regional_change_binds_native_red_mask(tmp_path: Path) -> No
 
 
 def test_native_masked_edit_source_binding_matches_worker_contract(tmp_path: Path) -> None:
-    request = _request(changes={
-        "video": [{"during": [0, 4], "area": {"rectangle": [0, 0, 100, 100]},
-                   "mask_asset": "mask.png", "action": "generate"}], "audio": [],
-    })
-    compiled = compile_preparation(_prepared(tmp_path, request, masks=True), out_dir=tmp_path / "compiled")
+    compiled = compile_preparation(
+        _prepared_v2(tmp_path, _native_edit_document(during=[0, 4])), out_dir=tmp_path / "compiled",
+    )
     workflow_path = compiled["workflow"]["workflow.py"]["path"]
     kwargs = {"run_inputs": compiled["workflow_inputs"], "expected_source_node": "99", "expected_source_field": "video"}
 
@@ -106,23 +275,21 @@ def test_native_masked_edit_source_binding_matches_worker_contract(tmp_path: Pat
 
 @pytest.mark.parametrize("count", [0, 1, 2])
 def test_native_continuation_binds_zero_one_or_two_actual_reference_slots(tmp_path: Path, count: int) -> None:
-    request = normalize_request(
-        {
-            "version": 1,
-            "operation": "continue",
-            "source": {"asset": "source.mp4", "range": [0, 4]},
-            "output": {"duration": 7},
-            "content": {"prompt": "Continue the action without a reset."},
-            "changes": {"video": [{"during": [4, 7], "area": {"full_frame": True}, "action": "generate"}], "audio": [{"during": [4, 7], "action": "generate"}]},
-            "references": [{"asset": "reference.png", "purpose": "appearance"} for _ in range(count)],
-            "overrides": {"seed": 9},
-        }
-    )
-    compiled = compile_preparation(_prepared(tmp_path, request, references=True), out_dir=tmp_path / f"compiled-{count}")
+    document = {
+        "version": 2, "prompt": "Continue the action without a reset.", "duration": 7,
+        "continuation": True,
+        "media": [{"id": "source", "asset": "source.mp4", "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0, 4]},
+                  *[{"asset": "reference.png", "role": "reference", "modality": "image"}
+                    for _ in range(count)]],
+        "settings": {"seed": 9},
+    }
+    compiled = compile_preparation(_prepared_v2(tmp_path, document), out_dir=tmp_path / f"compiled-{count}")
     inputs = compiled["workflow_inputs"]
     assert inputs["prompt"] == "Continue the action without a reset."
-    assert inputs["duration"] == 124 / 24
-    assert inputs["source_frames"] == 96
+    assert compiled["continuation_timing"]["workflow_duration"] == 124 / 24
+    assert compiled["continuation_timing"]["source_frames"] == 96
+    assert compiled["continuation_timing"]["expected_graph_output_frames"] == 168
     assert compiled["continuation_timing"]["requested_new_frames"] == 72
     assert compiled["continuation_timing"]["generated_capacity_frames"] == 85
     assert compiled["continuation_timing"]["trim_tail_frames"] == 13
@@ -133,67 +300,87 @@ def test_native_continuation_binds_zero_one_or_two_actual_reference_slots(tmp_pa
         assert Path(compiled["workflow"]["workflow.py"]["path"]).parent.name == "workflow-bundle"
     else:
         assert inputs["reference_0"].endswith("reference.png")
-        assert inputs["reference_1"].endswith("reference.png")
+        if count == 2:
+            assert inputs["reference_1"].endswith("reference.png")
         assert compiled["capabilities"]["references"] == count
+    assert {key for key in inputs if key.startswith("reference_")} == {f"reference_{i}" for i in range(count)}
+    from vibecomfy.cli_loader import load_workflow_any
+    graph = load_workflow_any(compiled["workflow"]["workflow.py"]["path"]).compile("api", run_inputs=inputs)
+    assert {key for key in graph["target"]["inputs"] if key.startswith("ref_images.")} == {
+        f"ref_images.ref_image_{i}" for i in range(count)}
+    assert sum(row["class_type"] == "LoadImage" for row in graph.values()) == count
 
 
 def test_unsupported_capabilities_fail_before_graph_submission(tmp_path: Path) -> None:
-    too_many = normalize_request(
-        {
-            "version": 1,
-            "operation": "continue",
-            "source": {"asset": "source.mp4", "range": [0, 4]},
-            "output": {"duration": 7},
-            "content": {"prompt": "continue"},
-            "changes": {"video": [{"during": [4, 7], "area": {"full_frame": True}, "action": "generate"}], "audio": [{"during": [4, 7], "action": "generate"}]},
-            "references": [{"asset": "reference.png", "purpose": "appearance"} for _ in range(3)],
-            "overrides": {},
-        }
-    )
-    with pytest.raises(CompilationError, match="two image-reference slots"):
-        compile_preparation(_prepared(tmp_path, too_many, references=True), out_dir=tmp_path / "too-many")
+    document = {"version": 2, "prompt": "continue", "duration": 7, "continuation": True,
+                "media": [{"id": "source", "asset": "source.mp4", "role": "timeline", "modality": "video",
+                           "at": {"frame": 0}, "range": [0, 4]},
+                          *[{"asset": "reference.png", "role": "reference", "modality": "image"}
+                            for _ in range(3)]]}
+    document["media"].append({"id": "speaker", "asset": "source.mp4", "role": "reference",
+                              "modality": "video", "range": [0, 2], "audio": True})
+    compiled = compile_preparation(_prepared_v2(tmp_path, document), out_dir=tmp_path / "prefix-refs")
+    assert compiled["capabilities"]["reference_modality_counts"] == {"image": 3, "video": 1, "audio": 0}
+    assert compiled["capabilities"]["effective_audio_tags"] == ["<Audio 1>"]
+    assert compiled["size"] == {"width": 1024, "height": 576}
+    too_many = {**document, "media": [document["media"][0], *[
+        {"asset": "reference.png", "role": "reference", "modality": "image"} for _ in range(10)]]}
+    with pytest.raises(PreparationError, match="image has 10 references"):
+        _prepared_v2(tmp_path, too_many)
 
-    unsupported_audio = _request(changes={"video": [], "audio": [{"during": [1, 2], "action": "generate", "stem": "voice"}]})
-    with pytest.raises(CompilationError, match="Advanced legacy changes are outside SPEC-MIN"):
-        compile_preparation(_prepared(tmp_path, unsupported_audio), out_dir=tmp_path / "stem")
-
-    edit_with_refs = _request(
-        changes={"video": [{"during": [0, 4], "area": {"full_frame": True}, "action": "generate"}], "audio": []},
-        references=[{"asset": "reference.png", "purpose": "appearance"}],
-    )
-    compiled = compile_preparation(_prepared(tmp_path, edit_with_refs, references=True), out_dir=tmp_path / "edit-refs")
+    document = _native_edit_document(during=[0, 4])
+    document["media"][0]["edit"][0]["mask"] = {"full_frame": True}
+    document["media"].append({"asset": "reference.png", "role": "reference", "modality": "image"})
+    compiled = compile_preparation(_prepared_v2(tmp_path, document), out_dir=tmp_path / "edit-refs")
     assert compiled["capabilities"]["reference_order"] == ["reference.png"]
     assert compiled["workflow_inputs"]["reference_0"].endswith("reference.png")
 
 
 # Parent coverage retained during the Release-1 + Timeline merge.
-def test_lanpaint_bindings_preserve_prompt_duration_masks_and_audio_intervals(tmp_path: Path) -> None:
-    compiled = compile_preparation(_prepared(tmp_path, _request()), out_dir=tmp_path / "compiled")
+def test_native_bindings_preserve_prompt_duration_masks_and_audio_intervals(tmp_path: Path) -> None:
+    import subprocess
+    from vibecomfy.cli_loader import load_workflow_any
+
+    document = _native_edit_document(during=[1, 3])
+    document["media"][0]["edit"][0]["mask"] = {"full_frame": True}
+    document["media"][0]["edit"].append({"stream": "audio", "during": [0.5, 1.25]})
+    prepared = _prepared_v2(tmp_path, document)
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
     inputs = compiled["workflow_inputs"]
-
-    frozen_workflow = Path(compiled["workflow"]["workflow.py"]["path"])
-    assert "LanPaint_VideoMaskEditor" in frozen_workflow.read_text(encoding="utf-8")
-    assert inputs["duration"] == 4.0
+    api = load_workflow_any(compiled["workflow"]["workflow.py"]["path"]).compile("api", run_inputs=inputs)
+    assert any(row["class_type"] == "H3V2VGranularFractionalDenoise" for row in api.values())
+    assert not any("LanPaint" in row["class_type"] for row in api.values())
+    assert prepared["request"]["duration"] == 4
+    canvas = prepared["job"]["canvas"]
+    assert canvas == {"width": 1024, "height": 576, "fps": 24, "sample_rate": 48000, "frames": 96}
+    assert canvas["frames"] / canvas["fps"] == 4
     assert "Keep the shot" in inputs["prompt"]
-    assert "Say hello." in inputs["prompt"]
-    assert json.loads(inputs["audio_intervals"]) == [{"start": 0.5, "end": 1.25}]
-    keyframes = json.loads(inputs["mask_keyframes"])
-    assert keyframes["24"].endswith("mask_full_frame.png")
-    assert keyframes["72"].endswith("mask_preserve.png")
-    assert compiled["capabilities"]["audio_mask"] == "independent sample intervals"
-    assert compiled["capabilities"]["output_contract"] == "separate_av_full_timeline"
-    _assert_single_public_video(compiled, internal_outputs=["audio"])
+    audio = next(row for row in prepared["job"]["grants"] if row["stream"] == "audio")
+    video = next(row for row in prepared["job"]["grants"] if row["stream"] == "video")
+    assert (audio["action"], audio["interval"], canvas["sample_rate"]) == ("generate", [24000, 60000], 48000)
+    assert (video["action"], video["interval"], canvas["fps"]) == ("generate", [24, 72], 24)
+    assert prepared["mask_schedule"]["video"]["protected_intervals"] == [[0, 1], [3, 4]]
+    assert prepared["mask_schedule"]["audio"]["protected_intervals"] == [[0, 0.5], [1.25, 4]]
+    assert api["audio_time_mask"]["inputs"]["video"] == inputs["audio_time_mask"]
+    assert api["audio_time_mask_apply"]["class_type"] == "MiniMaxH3SetAVNoiseMask"
+    mask = api[api["audio_time_mask_apply"]["inputs"]["audio_mask"][0]]
+    assert mask["class_type"] == "CropMask"
+    assert {key: mask["inputs"][key] for key in ("height", "width", "x", "y")} == {"height": 1, "width": 1, "x": 0, "y": 0}
+    decoded_mask = api[mask["inputs"]["mask"][0]]
+    assert decoded_mask["class_type"] == "ImageToMask"
+    assert decoded_mask["inputs"]["channel"] == "red"
+    assert decoded_mask["inputs"]["image"] == ["audio_time_mask", 0]
+    sampler = next(row for row in api.values() if row["class_type"] == "SamplerCustomAdvanced")
+    assert sampler["inputs"]["latent_image"] == ["audio_time_mask_apply", 0]
+    def pixels(name):
+        return subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(tmp_path / "compiled" / name),
+                                        "-vf", "scale=1:1,format=gray", "-fps_mode", "passthrough",
+                                        "-f", "rawvideo", "-pix_fmt", "gray", "-"])
+    assert pixels("bounded-mask.mkv") == bytes(24) + bytes([255]) * 48 + bytes(24)
+    assert pixels("audio-time-mask.mkv") == bytes(12) + bytes([255]) * 18 + bytes(77)
+    assert compiled["capabilities"]["output_contract"] == "muxed_av_full_timeline"
+    _assert_single_public_video(compiled, internal_outputs=[])
 
-def test_lanpaint_regional_change_requires_and_binds_real_mask_asset(tmp_path: Path) -> None:
-    request = _request(
-        changes={
-            "video": [{"during": [1, 3], "area": {"rectangle": [0, 0, 100, 100]}, "mask_asset": "mask.png", "action": "generate"}],
-            "audio": [],
-        }
-    )
-    compiled = compile_preparation(_prepared(tmp_path, request, masks=True), out_dir=tmp_path / "compiled")
-    keyframes = json.loads(compiled["workflow_inputs"]["mask_keyframes"])
-    assert keyframes["24"].endswith("mask.png")
 
 
 def test_v1_sequential_operations_remain_fail_closed(tmp_path, valid_h3_av_source):
@@ -201,8 +388,636 @@ def test_v1_sequential_operations_remain_fail_closed(tmp_path, valid_h3_av_sourc
         {"during": [0, 2], "area": {"full_frame": True}, "action": "generate"},
         {"during": [2, 4], "area": {"full_frame": True}, "action": "generate"},
     ], "audio": []})
-    with pytest.raises(CompilationError, match="exactly one modifying video operation"):
+    with pytest.raises(CompilationError, match=r"^Ordered version 1 requests must be planned before compilation\.$"):
         compile_preparation(
             _prepared(tmp_path, request, source_path=valid_h3_av_source),
             out_dir=tmp_path / "compiled",
         )
+
+
+def test_lower_job_model_preserves_branch_selection():
+    from types import SimpleNamespace
+    from astrid.packs.h3_av.shared.compile import _lower_job_model
+
+    branches = [{"id": "first", "encoder": "FirstFrame"}]
+    state = {
+        "job": {"canvas": {"width": 1024, "height": 576, "frames": 24},
+                "prompt": "A scene.", "model": {"base": "model"},
+                "sampling": {"steps": 8, "seed": 1}, "branches": branches},
+        "request": SimpleNamespace(value={"settings": {"adapter": None,
+            "turbo": {"strength": 0.95, "enabled": True}}}),
+    }
+    _lower_job_model(state)
+    assert state["inputs"].branches == tuple(branches)
+
+
+def test_compile_job_first_frame_branch_emits_bound_graph(tmp_path):
+    from PIL import Image
+    from vibecomfy.cli_loader import load_workflow_any
+    from astrid.packs.h3_av.shared.compile import compile_job
+    from astrid.packs.h3_av.shared.generation import describe_capabilities
+
+    reference = tmp_path / "reference.png"
+    Image.new("RGB", (64, 64), "blue").save(reference)
+    prepared = prepare_request(normalize_request({
+        "version": 2, "duration": 1, "prompt": "A subject waves.",
+        "media": [{"id": "subject", "asset": "subject", "role": "reference", "modality": "image"}],
+    }), asset_map={"subject": str(reference)})
+    job = prepared["job"]
+    job["branches"] = [{"id": "first", "encoder": "FirstFrame"}]
+    # Decision 117: this newly authored FirstFrame job is admitted before use;
+    # its preparation fixture's Omni snapshot cannot authorize changed branches.
+    from astrid.packs.h3_av.shared.contributions import snapshot_for_job
+    from astrid.packs.h3_av.shared.generation import LIMITS
+    from astrid.packs.h3_av.shared.prepare import _native_model_pins
+    from astrid.packs.h3_av.shared.prepare import _native_workflow_sources, _native_host_lock_identity
+    from astrid.packs.h3_av.shared.generation import native_runtime_requirements
+    snapshot = snapshot_for_job(LIMITS, job, native_models=_native_model_pins(job),
+        native_runtime=native_runtime_requirements(), native_workflow_sources=_native_workflow_sources(job),
+        native_host_lock_identity=_native_host_lock_identity(_native_model_pins(job)))
+    job["contribution_snapshot"] = {"document": snapshot.as_dict(), "digest": snapshot.digest}
+    bindings = {key: prepared[key] for key in ("assets", "occurrence_bindings", "request_digest")}
+    result = compile_job(job, bindings, tmp_path / "compiled")
+    graph = load_workflow_any(result["workflow"]["workflow.py"]["path"]).compile("api", run_inputs=result["workflow_inputs"])
+    target = next(row for row in graph.values() if row["class_type"] == "MiniMaxH3ImageToVideo")
+    values = target["inputs"]
+    assert values["prompt"] == job["prompt"]
+    assert (values["width"], values["height"], values["length"]) == (1024, 576, 39)
+    assert graph[values["first_frame"][0]]["inputs"]["image"] == result["workflow_inputs"]["reference_0"]
+    assert graph[values["clip"][0]]["class_type"] == "CLIPLoader"
+    assert graph[values["vae"][0]]["class_type"] == "VAELoader"
+    assert "last_frame" not in values
+    row = describe_capabilities()["reference"]["encoders"]["FirstFrame"]
+    assert row["node"] == target["class_type"]
+    assert row["source_kind"] in {"node_schema", "model_card", "astrid_rule"}
+    assert row["source_ref"] == "Plan 66 CC-15"
+    assert "schema marked unresolved" in row["node_provenance"]
+    assert "unverified" in row["verification"]
+
+
+def _native_prefix_inputs(*, source_frames=120, new_frames=24, images=1, speaker=False, adapter=False):
+    """Graph-only prepared bindings; no model weights or ComfyUI are loaded."""
+    from dataclasses import replace
+    from astrid.packs.h3_av.shared.generation import generation_inputs_from_bindings, REF2VA_MODEL
+
+    inputs = generation_inputs_from_bindings(
+        references=[f"reference_{i}" for i in range(images)],
+        video_references=[{"binding": "speaker", "audio": True, "frame_load_cap": 48}] if speaker else [],
+        prompt="Continue <Picture 1> with <Video 1> and <Audio 1>.",
+        frames=source_frames + new_frames, canvas_size=(512, 288),
+        model=REF2VA_MODEL, steps=8, seed=123456789,
+        adapter_strength=0.7 if adapter else None,
+    )
+    return replace(inputs, placed=(
+        {"occurrence": "prefix", "id": "prefix", "modality": "video", "stream": "video",
+         "interval": [0, source_frames], "source_offset": 0,
+         "input_binding": "source_video", "frame_count": source_frames},
+        {"occurrence": "prefix", "id": "prefix", "modality": "video", "stream": "audio",
+         "interval": [0, source_frames * 2000], "source_offset": 0},
+    ))
+
+
+def _prefix_api(inputs):
+    from astrid.packs.h3_av.shared.generation import build_prefix_continuation_workflow
+
+    workflow = build_prefix_continuation_workflow(inputs)
+    suffixes = {"video": ".mkv", "audio": ".wav", "image": ".png"}
+    bindings = {name: name + suffixes[port.media_semantics]
+                for name, port in workflow.inputs.items() if port.media_semantics}
+    return workflow, workflow.compile("api", run_inputs=bindings)
+
+
+def test_native_prefix_context_edges_trim_and_shared_canvas():
+    workflow, api = _prefix_api(_native_prefix_inputs())
+    target = api["target"]["inputs"]
+    context = api["prefix_context"]["inputs"]
+    source = api["99"]["inputs"]
+    assert api["prefix_context"]["class_type"] == "MiniMaxH3ExistingVideoMaskedContext"
+    assert (target["width"], target["height"], target["length"]) == (512, 288, 73)
+    assert (source["custom_width"], source["custom_height"], source["force_rate"]) == (512, 288, 24)
+    assert source["frame_load_cap"] == 120 and source["start_time"] == 0
+    assert context["latent"] == ["target", 1]
+    assert context["source_frames"] == ["99", 0]
+    assert context["source_audio"] == ["99", 2]
+    assert (context["source_fps"], context["context_length"], context["insert_frame"]) == (24, 39, 0)
+    assert context["audio_feather_ticks"] == 8 and context["crop"] == "disabled"
+    sampled = next(row["inputs"] for row in api.values() if row["class_type"] == "SamplerCustomAdvanced")
+    assert sampled["latent_image"] == ["prefix_context", 0]
+    picture = api["prefix_generated_pictures"]["inputs"]
+    audio = api["prefix_generated_audio"]["inputs"]
+    assert (picture["batch_index"], picture["length"]) == (39, ["prefix_picture_coverage", 1])
+    assert api["prefix_picture_coverage"]["inputs"] == {
+        "expression": "24 / (a == 73)", "values.a": ["prefix_decoded_size", 2]}
+    assert api["prefix_decoded_size"]["inputs"]["image"] == picture["image"]
+    assert (audio["start_index"], audio["duration"]) == (39 / 24, 1)
+    assert api[picture["image"][0]]["class_type"] == "VAEDecode"
+    assert audio["audio"] == ["prefix_checked_audio", 0]
+    raw_audio = api["prefix_checked_audio"]["inputs"]["audio1"]
+    assert api[raw_audio[0]]["class_type"] == "VAEDecodeAudio"
+    assert api["prefix_checked_audio"]["inputs"]["audio2"] == ["prefix_audio_coverage", 0]
+    assert api["prefix_audio_probe_source"]["inputs"]["audio1"] == raw_audio
+    assembled = api["prefix_assemble"]["inputs"]
+    assert api["prefix_assemble"]["class_type"] == "MiniMaxH3AssembleExtension"
+    assert assembled["source_frames"] == context["source_frames"]
+    assert assembled["source_audio"] == context["source_audio"]
+    assert assembled["continuation_images"] == ["prefix_generated_pictures", 0]
+    assert assembled["continuation_audio"] == ["prefix_generated_audio", 0]
+    assert assembled["source_fps"] == assembled["fps"] == 24
+    assert not {"trim_frames", "preserved_frames", "context_length"}.intersection(assembled)
+    mux = next(row["inputs"] for row in api.values() if row["class_type"] == "VHS_VideoCombine")
+    assert mux["images"] == ["prefix_assemble", 0] and mux["audio"] == ["prefix_assemble", 1]
+    assert mux["frame_rate"] == 24 and mux["trim_to_audio"] is False
+    assert workflow.metadata["prefix_context"]["delivered_frames"] == 144
+    assert workflow.metadata["prefix_context"]["frame_map"][62] == 143
+    assert workflow.metadata["prefix_context"]["discarded_capacity_frames"] == 10
+    assert not {"MiniMaxH3StartMaskedContext", "MiniMaxH3StreamLiveExtensionAVToVHS",
+                "ResolutionSelector", "RepeatImageBatch"}.intersection(row["class_type"] for row in api.values())
+
+
+@pytest.mark.parametrize("count", [0, 1, 2, 3])
+def test_native_prefix_binds_each_reference_once_and_keeps_speaker(count):
+    inputs = _native_prefix_inputs(images=count, speaker=count == 3)
+    workflow, api = _prefix_api(inputs)
+    target = api["target"]["inputs"]
+    assert [name for name in target if name.startswith("ref_images.")] == [
+        f"ref_images.ref_image_{i}" for i in range(count)]
+    for i in range(count):
+        assert target[f"ref_images.ref_image_{i}"] == [f"reference_{i}", 0]
+        assert inputs.conditioning[i]["tag"] == f"<Picture {i + 1}>"
+    assert sum(row["class_type"] == "LoadImage" for row in api.values()) == count
+    assert target["prompt"] == inputs.prompt
+    if count == 3:
+        assert target["ref_videos.ref_video_0"] == ["speaker", 0]
+        assert target["ref_video_audios.ref_video_audio_0"] == ["speaker", 2]
+        assert inputs.conditioning[3]["tag"] == "<Video 1>"
+        assert inputs.conditioning[3]["input_binding"]["soundtrack"]["tag"] == "<Audio 1>"
+        assert workflow.inputs["speaker"].media_semantics == "video"
+
+
+def test_native_prefix_character_swap_keeps_both_adapters_and_reference():
+    from astrid.packs.h3_av.shared.generation import CHARACTER_SWAP_FILENAME, PIKA_REF2VA_FILENAME
+
+    inputs = _native_prefix_inputs(source_frames=39, adapter=True)
+    _, api = _prefix_api(inputs)
+    assert api["character_swap"]["inputs"]["lora_name"] == CHARACTER_SWAP_FILENAME
+    assert api["turbo_lora"]["inputs"]["lora_name"] == PIKA_REF2VA_FILENAME
+    assert api["turbo_lora"]["inputs"]["model"] == ["character_swap", 0]
+    assert api["target"]["inputs"]["ref_images.ref_image_0"] == ["reference_0", 0]
+    assert inputs.conditioning[0]["tag"] == "<Picture 1>"
+    guider = next(row["inputs"] for row in api.values() if row["class_type"] == "BasicGuider")
+    shifted = api[guider["model"][0]]
+    assert shifted["class_type"] == "MiniMaxH3SigmaShift"
+    assert shifted["inputs"]["model"] == ["turbo_lora", 0]
+    sampled = next(row["inputs"] for row in api.values() if row["class_type"] == "SamplerCustomAdvanced")
+    assert api[sampled["guider"][0]]["inputs"]["model"] == guider["model"]
+    assert api["prefix_generated_pictures"]["inputs"]["length"] == ["prefix_picture_coverage", 1]
+    assert api["prefix_picture_coverage"]["inputs"]["expression"] == "24 / (a == 73)"
+    assert api["prefix_context"]["inputs"]["insert_frame"] == 0
+
+
+@pytest.mark.parametrize("case,message", [
+    ("short", "prefix.*at least 39"), ("silent", "prefix continuation requires source audio"),
+    ("trim", "prefix.*origin.*explicit timeline placement"),
+    ("region", "prefix.edit.*two jobs"), ("regenerate", "prefix.edit.*two jobs"),
+    ("audio", "prefix.edit.*two jobs"), ("replacement", "prefix.edit.*two jobs"),
+    ("end_still", "end-still.*prefix.*two jobs"),
+    ("provider_mask", "masker.*provider mask_claims.*captured continuation context.*Omni"),
+    ("guide_before", "early-guide.*sampled segment"),
+])
+def test_native_prefix_refusals_name_the_item_before_graph_build(monkeypatch, case, message):
+    from dataclasses import replace
+    from astrid.packs.h3_av.shared import generation
+
+    inputs = _native_prefix_inputs(source_frames=38 if case == "short" else 120)
+    placed = [dict(row) for row in inputs.placed]
+    if case == "silent":
+        placed = placed[:1]
+    elif case == "trim":
+        placed[0]["source_offset"] = 1
+    elif case == "end_still":
+        placed.append({"occurrence": "end-still", "id": "end-still", "modality": "image",
+                       "stream": "video", "interval": [143, 144], "source_offset": 0})
+    elif case in {"region", "regenerate", "audio", "replacement"}:
+        grant = {"id": "prefix.edit[0]", "occurrence": "prefix", "action": "generate", "strength": 1,
+                 "stream": "audio" if case in {"audio", "replacement"} else "video", "interval": [0, 1],
+                 "region": {"rectangle": [0, 0, 32, 32]} if case == "region" else {"full_frame": True},
+                 "references": [{"occurrence": "new-voice"}] if case == "replacement" else []}
+        inputs = replace(inputs, grants=(grant,))
+    elif case == "provider_mask":
+        inputs = replace(inputs, socket_assembly={"mask_claims": [{"provider": "masker"}]})
+    elif case == "guide_before":
+        inputs = replace(inputs, guides=({"id": "early-guide", "modality": "image",
+                                         "resolved_frame": 80, "source_range": [0, 1], "binding": "guide"},))
+    inputs = replace(inputs, placed=tuple(placed))
+    monkeypatch.setattr(generation, "build_generation_workflow", lambda *a, **k: pytest.fail("graph built before refusal"))
+    with pytest.raises(ValueError, match=message):
+        generation.build_prefix_continuation_workflow(inputs)
+
+
+@pytest.mark.parametrize("modality", ["image", "audio"])
+def test_native_prefix_rebases_guide_to_sampled_segment_without_tail_padding(modality):
+    from dataclasses import replace
+
+    inputs = replace(_native_prefix_inputs(), guides=({"id": "last-guide", "modality": modality,
+        "resolved_frame": 143, "source_range": [0, 48000 if modality == "audio" else 1],
+        "binding": "guide"},))
+    workflow, api = _prefix_api(inputs)
+    assert api["timed_guide_0"]["inputs"]["frame_idx"] == 62
+    assert api["timed_guide_0"]["inputs"]["latent"] == ["target", 1]
+    assert workflow.metadata["prefix_context"]["guides"] == [
+        {"id": "last-guide", "delivered_frame": 143, "sampled_frame": 62,
+         "audio_position_ticks": {"numerator": 310, "denominator": 3}}]
+    if modality == "audio":
+        guide = api["timed_guide_0"]["inputs"]
+        trim = api[guide["audio"][0]]
+        assert trim["class_type"] == "TrimAudioDuration"
+        assert trim["inputs"]["audio"] == ["guide", 0]
+        assert trim["inputs"]["start_index"] == 0
+        assert trim["inputs"]["duration"] == 1 / 40
+        assert guide["audio_vae"] == api["prefix_context"]["inputs"]["audio_vae"]
+
+
+def test_native_prefix_emitted_bundle_retains_context_edges_and_requirements(tmp_path):
+    from vibecomfy.security.provenance import Provenance
+    from vibecomfy.workflow_bundle import emit_bundle, load_bundle
+
+    workflow, api = _prefix_api(_native_prefix_inputs(images=3, speaker=True))
+    emitted = tmp_path / "native-prefix" / "workflow.py"
+    emit_bundle(workflow, emitted, provenance=Provenance.AGENT_AUTHORED)
+    loaded = load_bundle(emitted, trust=Provenance.USER_CONFIRMED).workflow
+    bindings = {name: f"{name}.mkv" if port.media_semantics == "video" else f"{name}.png"
+                for name, port in loaded.inputs.items() if port.media_semantics}
+    assert loaded.compile("api", run_inputs=bindings) == api
+    sources = loaded.requirements.custom_node_refs
+    motion = next(row for row in sources if "ComfyUI-H3-Motion-Context-MultiRef" in row["url"])
+    assert motion["commit"] == "361624fb406b63eb6694442eac6c895fc1533a70"
+    assert {"MiniMaxH3ExistingVideoMaskedContext", "MiniMaxH3AssembleExtension"} <= set(motion["classes"])
+    assert len(loaded.outputs) == 1 and loaded.outputs[0].expected_cardinality == "one"
+
+
+def _pinned_audio_methods():
+    """Use pinned pure array methods without importing ComfyUI or torch.
+
+    Comfy-Org/ComfyUI@6bfaacc67c2103481e5f0c84d75257cd0581d86a,
+    comfy_extras/nodes_audio.py (GPL-3.0). The complete upstream source is
+    hash-pinned; NumPy supplies concat, zeros and slicing for these methods.
+    """
+    import ast
+    import hashlib
+    import logging
+    from types import SimpleNamespace
+    import numpy as np
+
+    source = (Path(__file__).parent / "fixtures/core_audio_6bfaacc.py.txt").read_bytes()
+    assert hashlib.sha256(source).hexdigest() == "f3b386680319b45115f42af565f1e6006c758f5a9efc8d0bf22a7fe4995d00b6"
+    tree = ast.parse(source)
+    functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                 and node.name == "match_audio_sample_rates"]
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name in {"EmptyAudio", "AudioConcat", "TrimAudioDuration"}:
+            method = next(item for item in node.body if isinstance(item, ast.FunctionDef) and item.name == "execute")
+            method.name = node.name
+            method.decorator_list = []
+            functions.append(method)
+    scope = {"IO": SimpleNamespace(NodeOutput=lambda *values: values), "logging": logging,
+             "torch": SimpleNamespace(zeros=np.zeros, float32=np.float32,
+                                      cat=lambda values, dim: np.concatenate(values, axis=dim))}
+    exec(compile(ast.Module(body=functions, type_ignores=[]), "pinned_core_audio_methods", "exec"), scope)
+    return scope
+
+
+@pytest.mark.parametrize("new_frames,samples", [(24, None), (24, 0), (24, 1), (24, 83999),
+                                               (24, 84000), (24, 97600), (1, 53332), (1, 53333),
+                                               (2, 54666), (2, 54667)])
+def test_native_prefix_decoded_audio_guard_refuses_shortfall_without_changing_samples(new_frames, samples):
+    import numpy as np
+    from fractions import Fraction
+
+    _, api = _prefix_api(_native_prefix_inputs(new_frames=new_frames))
+    methods = _pinned_audio_methods()
+    raw_id = api["prefix_checked_audio"]["inputs"]["audio1"][0]
+    waveform = None if samples is None else (np.arange(2 * samples, dtype=np.float32) + 1).reshape(1, 2, samples)
+    cache = {raw_id: None if waveform is None else {"waveform": waveform, "sample_rate": 32000}}
+
+    def evaluate(ident):
+        if ident not in cache:
+            node = api[ident]
+            arguments = {key: evaluate(value[0]) if isinstance(value, list) else value
+                         for key, value in node["inputs"].items()}
+            cache[ident] = methods[node["class_type"]](None, **arguments)[0]
+        return cache[ident]
+
+    required = round(Fraction((39 + new_frames) * 32000, 24))
+    if samples is None or samples < required:
+        with pytest.raises(ValueError, match="within the audio length"):
+            evaluate("prefix_generated_audio")
+    else:
+        selected = evaluate("prefix_generated_audio")
+        assert selected["sample_rate"] == 32000
+        np.testing.assert_array_equal(selected["waveform"], waveform[..., 52000:required])
+        assert selected["waveform"].shape[-1] == round(Fraction(new_frames * 32000, 24))
+
+
+@pytest.mark.parametrize("actual", [0, 62, 72, 73, 74])
+def test_native_prefix_decoded_picture_guard_checks_actual_raw_count(actual):
+    _, api = _prefix_api(_native_prefix_inputs())
+    guard = api["prefix_picture_coverage"]
+    assert guard["class_type"] == "ComfyMathExpression"
+    assert guard["inputs"]["values.a"] == ["prefix_decoded_size", 2]
+    expression = guard["inputs"]["expression"]
+    if actual == 73:
+        assert eval(expression, {"__builtins__": {}}, {"a": actual}) == 24
+    else:
+        with pytest.raises(ZeroDivisionError):
+            eval(expression, {"__builtins__": {}}, {"a": actual})
+
+
+@pytest.mark.parametrize("source_frames,images,speaker,adapter", [(120, 3, True, False), (39, 1, False, True)])
+def test_native_prefix_public_job_uses_shared_canvas_references_and_adapters(tmp_path, source_frames, images, speaker, adapter):
+    import subprocess
+    from fractions import Fraction
+    from PIL import Image
+    from vibecomfy.cli_loader import load_workflow_any
+
+    files = {}
+    for name, frames in [("prefix", source_frames), *([("speaker", 48)] if speaker else [])]:
+        path = tmp_path / f"{name}.mkv"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=blue:s=512x288:r=24",
+                        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-frames:v", str(frames),
+                        "-t", str(frames / 24), "-c:v", "ffv1", "-c:a", "pcm_s16le", str(path)],
+                       check=True, capture_output=True)
+        files[name] = str(path)
+    media = [{"id": "prefix", "asset": "prefix", "role": "timeline", "modality": "video",
+              "at": 0, "range": [0, str(Fraction(source_frames, 24))]}]
+    for index in range(images):
+        name = f"look-{index}"
+        path = tmp_path / f"{name}.png"
+        Image.new("RGB", (32, 32), (index * 50, 20, 200)).save(path)
+        files[name] = str(path)
+        media.append({"id": name, "asset": name, "role": "reference", "modality": "image"})
+    if speaker:
+        media.append({"id": "speaker", "asset": "speaker", "role": "reference", "modality": "video",
+                      "range": [0, 2], "audio": True})
+    raw = {"version": 2, "prompt": "Continue <Picture 1>.", "duration": str(Fraction(source_frames + 24, 24)),
+           "output": {"size": [512, 288]}, "media": media,
+           "settings": {"adapter": {"id": "character_swap_v1", "strength": 0.7}} if adapter else {}}
+    prepared = prepare_request(normalize_request(raw), asset_map=files)
+    assert "continuation" not in raw and "continuation" not in prepared["job"]
+    assert prepared["resource_estimate"]["target_rows"] == 73
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    api = load_workflow_any(compiled["workflow"]["workflow.py"]["path"]).compile("api", run_inputs=compiled["workflow_inputs"])
+    assert compiled["continuation_timing"]["expected_graph_output_frames"] == source_frames + 24
+    assert compiled["capabilities"]["reference_order"] == [f"look-{i}" for i in range(images)]
+    assert api["target"]["inputs"]["width"] == api["99"]["inputs"]["custom_width"] == 512
+    assert api["target"]["inputs"]["height"] == api["99"]["inputs"]["custom_height"] == 288
+    assert api["prefix_context"]["inputs"]["insert_frame"] == 0
+    assert api["prefix_context"]["inputs"]["latent"] == ["target", 1]
+    assert {key for key in compiled["workflow_inputs"] if key.startswith("reference_")} == {f"reference_{i}" for i in range(images)}
+    if speaker:
+        assert api["target"]["inputs"]["ref_videos.ref_video_0"] == ["video_reference_0", 0]
+        assert api["target"]["inputs"]["ref_video_audios.ref_video_audio_0"] == ["video_reference_0", 2]
+        assert compiled["capabilities"]["effective_audio_tags"] == ["<Audio 1>"]
+    if adapter:
+        assert api["character_swap"]["inputs"]["strength_model"] == 0.7
+        assert api["turbo_lora"]["inputs"]["model"] == ["character_swap", 0]
+        assert compiled["capabilities"]["conditioning"][0]["tag"] == "<Picture 1>"
+
+
+@pytest.mark.parametrize("case,message", [
+    ("short", "prefix.*at least 39"), ("silent", "prefix continuation requires source audio"),
+    ("trim", "prefix.*origin.*explicit timeline placement"),
+    ("region", r"prefix.edit\[0\].*two jobs"), ("regenerate", r"prefix.edit\[0\].*two jobs"),
+    ("audio", r"prefix.edit\[0\].*two jobs"), ("fixed", r"prefix.edit\[0\].*two jobs"),
+    ("end_still", "end-still.*prefix.*two jobs"),
+])
+def test_native_prefix_public_refusals_precede_workflow_artifacts(tmp_path, case, message):
+    import subprocess
+    from PIL import Image
+    from astrid.packs.h3_av.shared.request import H3RequestError
+
+    source = tmp_path / "source.mkv"
+    command = ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=blue:s=32x32:r=24"]
+    if case != "silent":
+        command += ["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"]
+    command += ["-frames:v", "60", "-t", "2.5", "-c:v", "ffv1", "-c:a", "pcm_s16le", str(source)]
+    subprocess.run(command, check=True, capture_output=True)
+    still = tmp_path / "still.png"
+    Image.new("RGB", (32, 32), "red").save(still)
+    prefix = {"id": "prefix", "asset": "source", "role": "timeline", "modality": "video", "at": 0, "range": [0, 2]}
+    media = [prefix]
+    if case == "short":
+        prefix["range"] = [0, "19/12"]
+    elif case == "trim":
+        prefix["range"] = ["1/24", "49/24"]
+    elif case in {"region", "regenerate"}:
+        prefix["edit"] = [{"stream": "video", "during": [0, 1],
+                           "mask": {"rectangle": [0, 0, 8, 8]} if case == "region" else {"full_frame": True}}]
+    elif case in {"audio", "fixed"}:
+        prefix["edit"] = [{"stream": "audio", "during": [0, 1]}]
+        if case == "fixed":
+            voice = tmp_path / "voice.wav"
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(source), "-vn", "-c:a", "pcm_s16le", str(voice)], check=True, capture_output=True)
+            media.append({"id": "replacement", "asset": "voice", "role": "reference", "modality": "audio"})
+            prefix["edit"][0]["guides"] = ["replacement"]
+    elif case == "end_still":
+        media.append({"id": "end-still", "asset": "still", "role": "timeline", "modality": "image", "at": {"frame": 71}})
+    raw = {"version": 2, "prompt": "Continue.", "duration": 3, "output": {"size": [32, 32]}, "media": media}
+    with pytest.raises((PreparationError, CompilationError, H3RequestError), match=message):
+        prepared = prepare_request(normalize_request(raw), asset_map={"source": str(source), "still": str(still), "voice": str(tmp_path / "voice.wav")})
+        compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    assert not list((tmp_path / "compiled").rglob("workflow.py"))
+
+
+@pytest.mark.parametrize("adapter_mode,source_frames", [
+    ("none", 120), ("static", 39), ("scheduled", 39),
+])
+def test_joined_prefix_keeps_timed_prompt_guide_adapter_and_snapshot(tmp_path, adapter_mode, source_frames):
+    """The public join retains both native context and sealed soft guidance."""
+    from copy import deepcopy
+    from fractions import Fraction
+    import subprocess
+
+    from PIL import Image
+    from vibecomfy.cli_loader import load_workflow_any
+    from astrid.packs.h3_av.shared.generation import CHARACTER_SWAP_FILENAME, PIKA_REF2VA_FILENAME
+    from astrid.packs.h3_av.shared.stages import _resolved_job_view
+
+    source, look, guide = (tmp_path / name for name in ("prefix.mkv", "look.png", "guide.png"))
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=blue:s=32x32:r=24",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-frames:v", str(source_frames),
+        "-t", str(source_frames / 24), "-c:v", "ffv1", "-c:a", "pcm_s16le", str(source),
+    ], check=True, capture_output=True)
+    Image.new("RGB", (32, 32), "red").save(look)
+    Image.new("RGB", (32, 32), "green").save(guide)
+    end = source_frames + 24
+    settings = {}
+    if adapter_mode != "none":
+        settings["adapter"] = {"id": "character_swap_v1", "strength": 0.7}
+        if adapter_mode == "scheduled":
+            settings["adapter"]["phase"] = [0.2, 0.8]
+    raw = {
+        "version": 2, "duration": str(Fraction(end, 24)), "output": {"size": [32, 32]},
+        "prompt": [
+            {"during": [0, {"frame": source_frames}], "text": "Keep <Picture 1>."},
+            {"during": [{"frame": source_frames}, "end"], "text": "Continue."},
+        ],
+        "media": [
+            {"id": "prefix", "asset": "prefix", "role": "timeline", "modality": "video",
+             "at": 0, "range": [0, str(Fraction(source_frames, 24))]},
+            {"id": "look", "asset": "look", "role": "reference", "modality": "image", "for": "actor"},
+            {"id": "last-guide", "asset": "guide", "role": "guide", "modality": "image",
+             "at": {"frame": end - 1}},
+        ],
+        "settings": settings,
+    }
+    request = normalize_request(raw)
+    prepared = prepare_request(request, asset_map={"prefix": str(source), "look": str(look), "guide": str(guide)})
+    keys = ("intent", "intent_digest", "request", "request_digest", "job", "job_digest", "occurrence_bindings")
+    frozen = deepcopy({key: prepared[key] for key in keys})
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    assert {key: prepared[key] for key in keys} == frozen
+    assert "continuation" not in raw and "continuation" not in prepared["job"]
+    assert compiled["contribution_snapshot_digest"] == prepared["job"]["contribution_snapshot"]["digest"]
+    workflow = load_workflow_any(compiled["workflow"]["workflow.py"]["path"])
+    api = workflow.compile("api", run_inputs=compiled["workflow_inputs"])
+    timestamp = "00:05.000" if source_frames == 120 else "00:01.625"
+    expected_prompt = f"[Shot 1] Keep <Picture 1>.\n[Shot 2] At {timestamp}, Continue."
+    assert compiled["workflow_inputs"]["prompt"] == api["target"]["inputs"]["prompt"] == expected_prompt
+    assert api["target"]["inputs"]["length"] == 73
+    assert api["prefix_context"]["class_type"] == "MiniMaxH3ExistingVideoMaskedContext"
+    assert api["prefix_context"]["inputs"]["latent"] == ["target", 1]
+    assert api["prefix_context"]["inputs"]["insert_frame"] == 0
+    assert api["prefix_assemble"]["class_type"] == "MiniMaxH3AssembleExtension"
+    assert api["timed_guide_0"]["inputs"]["frame_idx"] == 62
+    assert api["timed_guide_0"]["inputs"]["latent"] == ["target", 1]
+    assert compiled["socket_assembly"]["frame_map"][62] == end - 1
+    assert compiled["continuation_timing"]["expected_graph_output_frames"] == end
+    assert api["target"]["inputs"]["ref_images.ref_image_0"] == ["reference_0", 0]
+    snapshot = prepared["job"]["contribution_snapshot"]["document"]
+    assert sorted(workflow.requirements.models, key=lambda row: row["name"]) == sorted(
+        snapshot["model_requirements"], key=lambda row: row["name"])
+    view = _resolved_job_view(prepared, compiled)
+    assert view["prompt_timing"]["status"] == "soft"
+    assert [row["interval"] for row in view["prompt_timing"]["segments"]] == [[0, source_frames], [source_frames, end]]
+    assert view["guides"] == prepared["job"]["guides"]
+    assert [(row["tag"], row["for"]) for row in view["tag_bindings"]] == [("<Picture 1>", "actor")]
+    assert api["turbo_lora"]["inputs"]["lora_name"] == PIKA_REF2VA_FILENAME
+    if adapter_mode == "static":
+        assert api["character_swap"]["inputs"]["lora_name"] == CHARACTER_SWAP_FILENAME
+        assert api["turbo_lora"]["inputs"]["model"] == ["character_swap", 0]
+    elif adapter_mode == "scheduled":
+        hook = next(row for row in api.values() if row["class_type"] == "CreateHookLoraModelOnly")
+        assert hook["inputs"]["lora_name"] == CHARACTER_SWAP_FILENAME
+        assert hook["inputs"]["strength_model"] == 0.7
+        attach_id, attach = next((name, row) for name, row in api.items() if row["class_type"] == "ConditioningSetProperties")
+        assert attach["inputs"]["cond_NEW"] == ["timed_guide_0", 0]
+        guider = next(row for row in api.values() if row["class_type"] == "BasicGuider")
+        assert guider["inputs"]["conditioning"] == [attach_id, 0]
+
+
+@pytest.mark.parametrize("socket", ["model", "conditioning", "guider", "sampler_wrap", "loop"])
+def test_joined_native_prefix_sockets_keep_edges_and_clock(tmp_path, monkeypatch, socket):
+    """Keep the native socket witness alongside the unchanged captured oracle."""
+    from dataclasses import replace
+    from astrid.packs.h3_av.shared.compile import compile_job
+    from astrid.packs.h3_av.shared.contributions import thaw
+    from tests.packs.h3_av.test_socket_assembly import (
+        _api, _class_id, _continuation_fixture, _socket_inputs, _socket_provider,
+    )
+
+    provider = _socket_provider(socket)
+    fields = thaw(provider.fields)
+    fields["parameters_schema"]["properties"]["at"] = {"type": "object"}
+    if socket == "loop":
+        fields["loop"] = {"length": 73, "time_map": list(range(81, 154)), "arrangement": "continuation"}
+    provider = replace(provider, fields=fields)
+    injected = replace(_socket_inputs(monkeypatch, provider), parameters={provider.id: {"at": {"frame": 143}}})
+    job, bindings = _continuation_fixture(tmp_path, injected,
+        branches=[{"id": "left", "encoder": "Omni"}, {"id": "right", "encoder": "Omni"}])
+    result = compile_job(job, bindings, tmp_path / "compiled")
+    graph = _api(result)
+    ident = "socket_fixture_sampler__wrap_apply" if socket == "sampler_wrap" else f"socket_fixture_{socket}_apply"
+    assert graph[ident]["inputs"]["amount"] == 0.375
+    assert graph["target"]["inputs"]["prompt"] == graph["target_1"]["inputs"]["prompt"] == job["prompt"]
+    assert graph["branch_join_1"]["inputs"] == {
+        "conditioning_1": ["target", 0], "conditioning_2": ["target_1", 0]}
+    context = graph["prefix_context"]
+    assert context["class_type"] == "MiniMaxH3ExistingVideoMaskedContext"
+    assert context["inputs"]["latent"] == ["target", 1]
+    assert context["inputs"]["insert_frame"] == 0
+    assert context["inputs"]["context_length"] == 39
+    assert context["inputs"]["audio_feather_ticks"] == 8
+    assert not any(row["class_type"] == "MiniMaxH3SetAVNoiseMask" for row in graph.values())
+    shifted_id = _class_id(graph, "MiniMaxH3SigmaShift")
+    schedule_id = _class_id(graph, "BasicScheduler")
+    if socket == "loop":
+        guider_id = _class_id(graph, "BasicGuider")
+        assert graph[ident]["inputs"] == {
+            "amount": 0.375, "guider_in": [guider_id, 0], "sampler_in": ["sampler", 0],
+            "latent_in": ["prefix_context", 0], "sigmas_in": [schedule_id, 0],
+            "noise_in": ["noise", 0], "length_in": 73,
+        }
+        assert graph[_class_id(graph, "VAEDecode")]["inputs"]["samples"] == [ident, 0]
+        assert graph[_class_id(graph, "VAEDecodeAudio")]["inputs"]["samples"] == [ident, 0]
+        assert not any(row["class_type"] == "SamplerCustomAdvanced" for row in graph.values())
+    else:
+        sampled = graph[_class_id(graph, "SamplerCustomAdvanced")]["inputs"]
+        assert sampled["latent_image"] == ["prefix_context", 0]
+        if socket == "model":
+            guider_id = _class_id(graph, "BasicGuider")
+            assert graph[ident]["inputs"]["model_in"] == [shifted_id, 0]
+            assert graph[guider_id]["inputs"]["model"] == graph[schedule_id]["inputs"]["model"] == [ident, 0]
+        elif socket == "conditioning":
+            guider_id = _class_id(graph, "BasicGuider")
+            assert graph[ident]["inputs"]["conditioning_in"] == ["branch_join_1", 0]
+            assert graph[ident]["inputs"]["at"] == 62
+            assert graph[guider_id]["inputs"]["conditioning"] == [ident, 0]
+        elif socket == "guider":
+            assert graph[ident]["inputs"]["conditioning_in"] == ["branch_join_1", 0]
+            assert graph[ident]["inputs"]["model_in"] == [shifted_id, 0]
+            assert sampled["guider"] == [ident, 0]
+        else:
+            assert graph[ident]["inputs"]["sampler_in"] == ["sampler", 0]
+            assert sampled["sampler"] == [ident, 0]
+    assert graph["prefix_assemble"]["class_type"] == "MiniMaxH3AssembleExtension"
+    assert result["socket_assembly"]["frame_map"] == list(range(81, 154))
+    assert result["socket_assembly"]["parameters"][provider.id]["at"] == 62
+    assert result["socket_assembly"]["calls"][0]["inputs"] == graph[ident]["inputs"]
+    assert result["socket_assembly"]["receipt_labels"]["combination_status"] == "untested"
+    assert result["contribution_snapshot_digest"] == job["contribution_snapshot"]["digest"]
+
+
+def test_joined_native_prefix_firstframe_keeps_reference_and_latent(tmp_path):
+    from astrid.packs.h3_av.shared.compile import compile_job
+    from tests.packs.h3_av.test_socket_assembly import _api, _class_id, _continuation_fixture
+
+    job, bindings = _continuation_fixture(tmp_path, None,
+        branches=[{"id": "first", "encoder": "FirstFrame"}, {"id": "omni", "encoder": "Omni"}], reference=True)
+    result = compile_job(job, bindings, tmp_path / "compiled")
+    graph = _api(result)
+    assert graph["target"]["class_type"] == "MiniMaxH3ImageToVideo"
+    assert graph["target"]["inputs"]["first_frame"] == ["reference_0", 0]
+    assert graph["reference_0"]["inputs"]["image"] == result["workflow_inputs"]["reference_0"]
+    assert graph["target"]["inputs"]["prompt"] == graph["target_1"]["inputs"]["prompt"] == job["prompt"]
+    assert graph["prefix_context"]["inputs"]["latent"] == ["target", 1]
+    assert graph["branch_join_1"]["inputs"] == {
+        "conditioning_1": ["target", 0], "conditioning_2": ["target_1", 0]}
+    assert graph[_class_id(graph, "SamplerCustomAdvanced")]["inputs"]["latent_image"] == ["prefix_context", 0]
+    assert result["contribution_snapshot_digest"] == job["contribution_snapshot"]["digest"]
+
+
+def test_joined_native_prefix_mask_refusal_names_owners_before_artifacts(tmp_path, monkeypatch):
+    from astrid.packs.h3_av.shared.compile import compile_job
+    from tests.packs.h3_av.test_socket_assembly import _continuation_fixture, _mask_provider, _socket_inputs
+
+    injected = _socket_inputs(monkeypatch, _mask_provider())
+    job, bindings = _continuation_fixture(tmp_path, injected)
+    destination = tmp_path / "refused"
+    with pytest.raises(CompilationError) as caught:
+        compile_job(job, bindings, destination)
+    assert str(caught.value) == (
+        "prefix: fixture.conditioning: provider mask_claims and captured continuation context: "
+        "the captured initializer owns context and feather masks and exposes no mask inlet; "
+        "Use source-free Omni or native masked edit, or remove the provider mask claim.")
+    assert not destination.exists()

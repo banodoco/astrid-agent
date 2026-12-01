@@ -84,7 +84,9 @@ def managed_install(session, monkeypatch, request, tmp_path):
     profile = type('Profile', (), {'param': 'managed_native',
                                    'comfy_source': getattr(request, 'comfy_source', None),
                                    'extra_launch_flags': getattr(request, 'extra_launch_flags', ()),
-                                   'standin_distributions': getattr(request, 'standin_distributions', {})})()
+                                   'standin_distributions': getattr(request, 'standin_distributions', {}),
+                                   'include_custom_sources': getattr(request, 'include_custom_sources', False),
+                                   'include_h3_model_inventory': getattr(request, 'include_h3_model_inventory', False)})()
     generator = cpu_h3_install.__wrapped__(session, monkeypatch, profile)
     fixture = next(generator)
     installed_python = root / "runtime/venv/bin/python"

@@ -22,11 +22,17 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Literal
 
-from astrid.core.env_vars import ASTRID_INTERNAL_INVOCATION, ASTRID_PACKS_PATH, ASTRID_TASK_PROJECT, ASTRID_TASK_RUN_ID
+from astrid.core.env_vars import (
+    ASTRID_INTERNAL_INVOCATION,
+    ASTRID_PACKS_PATH,
+    ASTRID_TASK_PROJECT,
+    ASTRID_TASK_RUN_ID,
+)
 from astrid.core.foundation.atomic_io import write_json_atomic
 from astrid.core.foundation.hash import sha256_file
 from astrid.core.foundation.project_paths import resolve_projects_root, run_dir
 from astrid.core.media import ffprobe_metadata_strict
+from astrid.core.pack.discovery import pack_discovery_scope
 
 from .artifacts import validate_render_result
 from .contracts import (
@@ -391,7 +397,7 @@ class RenderService:
             # Runtime/backend failures still use the output-local workspace
             # and retain their replay evidence through the inner try/finally.
             self._active_output = output
-            with _pack_discovery_scope(self.extra_pack_roots):
+            with pack_discovery_scope(), _pack_discovery_scope(self.extra_pack_roots):
                 with TemporaryDirectory(
                     prefix="astrid-render-support-",
                     dir=_render_support_workspace_parent(output),
@@ -411,15 +417,14 @@ class RenderService:
                         self._capture_failure_bundle(exc, request=localized)
                         raise
 
-            workspace_parent = _render_workspace_parent(output)
-            workspace_parent.mkdir(parents=True, exist_ok=True)
-            with TemporaryDirectory(
-                prefix=f".{output.name}.render-service-",
-                dir=str(workspace_parent),
-            ) as workspace_text:
-                workspace = Path(workspace_text)
-                try:
-                    with _pack_discovery_scope(self.extra_pack_roots):
+                workspace_parent = _render_workspace_parent(output)
+                workspace_parent.mkdir(parents=True, exist_ok=True)
+                with TemporaryDirectory(
+                    prefix=f".{output.name}.render-service-",
+                    dir=str(workspace_parent),
+                ) as workspace_text:
+                    workspace = Path(workspace_text)
+                    try:
                         published = self._render_in_workspace(
                             localized,
                             policy=policy,
@@ -429,12 +434,12 @@ class RenderService:
                             sidecar_path=sidecar,
                             previous_outputs=tuple(previous_outputs),
                         )
-                except RendererException as exc:
-                    self._capture_failure_bundle(exc, request=localized)
-                    raise
-                if self._capture_success:
-                    self._capture_success_bundle(request=localized)
-                return published
+                    except RendererException as exc:
+                        self._capture_failure_bundle(exc, request=localized)
+                        raise
+                    if self._capture_success:
+                        self._capture_success_bundle(request=localized)
+                    return published
         except RendererException as exc:
             if exc.error.recovery_command is None:
                 raise_renderer_error(
@@ -656,6 +661,23 @@ class RenderService:
             target,
             kind=policy.kind,
         )
+        if (
+            policy.kind == "renderer"
+            and candidate.manifest.capabilities.get("support_during_render") is True
+        ):
+            # This renderer re-evaluates support before it writes any output.
+            # Defer the dynamic check to that same render child.
+            report = SupportReport(
+                schema_version=SCHEMA_VERSION,
+                supported=True,
+                reasons=[],
+                features={},
+                alternatives=[],
+                backend=candidate.id,
+                backend_version=candidate.manifest.version,
+            )
+            self._support_reports[candidate.id] = report
+            return _ResolvedCapability(candidate, evidence, report)
         report = self._support(
             candidate,
             request=request,
@@ -1031,12 +1053,28 @@ class RenderService:
             selected.candidate.id
         )
         self._observe("invoke", backend=selected.candidate.id, verb="render")
-        response = self._run_command(
-            selected.candidate,
-            "render",
-            backend_request,
-            workspace=workspace,
-        )
+        try:
+            response = self._run_command(
+                selected.candidate,
+                "render",
+                backend_request,
+                workspace=workspace,
+            )
+        except RendererException as exc:
+            if (
+                exc.error.kind == "unsupported"
+                and selected.candidate.manifest.capabilities.get("support_during_render") is True
+            ):
+                alternatives = self._alternatives(self.renderers, exclude=selected.candidate.id)
+                details = dict(exc.error.details)
+                details["alternatives"] = alternatives
+                raise_unsupported_error(
+                    backend=selected.candidate.id,
+                    message=f"{selected.candidate.id} does not support this render request",
+                    recovery_command=self._recovery_for(alternatives),
+                    details=details,
+                )
+            raise
         if not isinstance(response, RenderResult):
             raise_protocol_error(
                 backend=selected.candidate.id,
@@ -1911,6 +1949,25 @@ class RenderService:
         workspace: Path,
         required_binaries: Sequence[str] | None = None,
     ) -> Any:
+        if candidate.id == "rendering.ffmpeg" and verb == "render":
+            order = getattr(self.renderers, "active_pack_order", None)
+            if order is None:
+                from astrid.core.pack.discovery import discover_pack_metadata, pack_discovery_scope
+                with pack_discovery_scope():
+                    order = [
+                        {"id": item.id, "source_kind": item.source_kind,
+                         "priority_index": item.priority_index, "root": str(item.pack_dir)}
+                        for item in discover_pack_metadata()
+                    ]
+            payload = replace(payload, backend_config={
+                **payload.backend_config,
+                candidate.id: {**payload.backend_config.get(candidate.id, {}),
+                               "active_pack_order": order,
+                               "input_probes_json": (
+                                   self._support_reports[candidate.id].features.get("input_probes_json", "[]")
+                                   if candidate.id in self._support_reports else "[]"
+                               )},
+            })
         token = hashlib.sha256(
             f"{candidate.id}:{verb}:{len(list(workspace.iterdir()))}".encode()
         ).hexdigest()[:12]
