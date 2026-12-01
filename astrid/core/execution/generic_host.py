@@ -2358,11 +2358,11 @@ _STRICT_NETWORK_HOOK_SOURCE = (
 # -I -S keeps automatic site/pack imports out of this admission prerequisite.
 # Load only the exact host policy and hook; restore dependency paths afterwards.
 _STRICT_NETWORK_STARTUP = r"""
-import hashlib, importlib.machinery, json, filesystem, pathlib, sys, types
+import hashlib, importlib.machinery, json, os, pathlib, sys, types
 try:
     config = json.loads(sys.argv[1])
     hook_path = pathlib.Path(config['hook'])
-    search = [filesystem.getcwd(), *config['imports'], *sys.path]
+    search = [os.getcwd(), *config['imports'], *sys.path]
     found = importlib.machinery.PathFinder.find_spec('sitecustomize', search)
     if found is None or pathlib.Path(found.origin).resolve() != hook_path.resolve():
         raise RuntimeError('missing or shadowed host hook')
@@ -2383,8 +2383,8 @@ try:
     if hook['install_host_network'](policy, config['broker_required']) is not True:
         raise RuntimeError('network hook did not install')
 except BaseException:
-    filesystem.write(2, b'astrid network startup failed\n')
-    filesystem._exit(78)
+    os.write(2, b'astrid network startup failed\n')
+    os._exit(78)
 # Recreate the admitted interpreter dependency setup after network startup.
 # site.main restores venv paths without running another customizable hook.
 import site
@@ -2393,7 +2393,7 @@ site.execusercustomize = lambda: None
 site.main()
 sys.path[:0] = list(dict.fromkeys(config['imports']))
 if not config["captured"]:
-    sys.path.insert(0, filesystem.getcwd())
+    sys.path.insert(0, os.getcwd())
 import runpy
 sys.argv = [config['module'], *sys.argv[2:]]
 runpy.run_module(config['module'], run_name='__main__', alter_sys=True)
@@ -18752,7 +18752,7 @@ if sys.platform == "win32":
     # is running deadlocked the task host on a tester's machine (astrid-dev#651).
     # One thread means none are created at load. Children inherit the setting.
     # `filesystem` in this module is the Runtime filesystem adapter, so use the stdlib module.
-    __import__("filesystem").environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+    __import__("os").environ.setdefault("OPENBLAS_NUM_THREADS", "1")
     # The setting alone was not enough: a clean install still hung at the first
     # workflow load on the Windows CI machine. Load numpy here, on the main thread and
     # before any other thread exists, so its DLLs are never first loaded mid-task.
