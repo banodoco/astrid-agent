@@ -8,12 +8,16 @@ arrives as one ``EngineFacts`` object: the engine passes it to a hook that decla
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path
-from types import ModuleType
+from types import MappingProxyType, ModuleType
 from typing import Any, Callable, Mapping
 
 PLATFORM = "linux-x86_64-cu130"
+
+# build_entry binds its registry only for the synchronous engine preparation call.
+_BUILD_REGISTRY: ContextVar[Any] = ContextVar("engine_facts_build_registry", default=None)
 
 
 @dataclass(frozen=True)
@@ -36,11 +40,126 @@ class EngineFacts:
     invocation_error: Callable[..., Exception] | None = None
     build_transport: Callable[..., Any] | None = None
     remote_build_transport: Callable[..., Any] | None = None
+    extension_facts: Mapping[str, Mapping[str, Any]] = field(
+        default_factory=lambda: MappingProxyType({}))
+    extension_metadata: Mapping[str, Mapping[str, Any]] = field(
+        default_factory=lambda: MappingProxyType({}))
 
 
-def comfyui_facts() -> EngineFacts:
+def _freeze_extension_metadata(value: Any) -> Any:
+    """Detach nested manifest containers from the registry's parsed YAML."""
+    if isinstance(value, Mapping):
+        return MappingProxyType({key: _freeze_extension_metadata(item)
+                                 for key, item in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_extension_metadata(item) for item in value)
+    return value
+
+
+def current_extension_facts(registry: Any, *, with_metadata: bool = False) -> (
+        Mapping[str, Mapping[str, Any]]
+        | tuple[Mapping[str, Mapping[str, Any]], Mapping[str, Mapping[str, Any]]]):
+    """Project only current registry contributions with matching committed group bytes.
+
+    Listing, a sidecar digest and a PIN alone confer no admission. The existing
+    group transaction is the authority for source and definition identity.
+    Nothing here imports or runs contribution code. The optional paired result
+    carries metadata from the same admission pass without changing facts rows
+    or the mapping returned to existing callers.
+    """
+    import hashlib
+    import re
+
+    from astrid.core.extensions.registry import ExtensionUnavailable
+    from astrid.core.pack.canonical import validate_canonical_pack
+    from astrid.core.pack.identity import pack_digest, read_pin
+    from astrid.core.pack.transaction import group_read_lock, read_group
+
+    candidates: dict[Path, list[Any]] = {}
+    registry.load()
+    for point in registry.points():
+        for contribution in registry.contributions(point.id):
+            if contribution.scope != "built-in":
+                candidates.setdefault(contribution.path.parents[2], []).append(contribution)
+
+    result: dict[str, Mapping[str, Any]] = {}
+    metadata: dict[str, Mapping[str, Any]] = {}
+    for root, contributions in candidates.items():
+        pack_id = contributions[0].pack
+        try:
+            with group_read_lock(root.parent):
+                group = read_group(root.parent)
+                path = group.paths.get(pack_id)
+                admission = group.admissions.get(pack_id)
+                if (not group.transaction_id or path is None or path.resolve() != root.resolve()
+                        or not isinstance(admission, Mapping) or admission.get("packId") != pack_id):
+                    continue
+                revision = admission.get("committedRevision")
+                transaction = admission.get("transactionId")
+                if (type(revision) is not int or not 1 <= revision <= group.revision
+                        or not isinstance(transaction, str) or not re.fullmatch(r"[0-9a-f]{32}", transaction)
+                        or (revision == group.revision and transaction != group.transaction_id)):
+                    continue
+
+                current = []
+                for contribution in contributions:
+                    try:
+                        current.append(registry._require_current(contribution))
+                    except ExtensionUnavailable:
+                        continue
+                if not current:
+                    continue
+
+                source_digest = pack_digest(root)
+                if (source_digest != admission.get("sourceDigest")
+                        or read_pin(root / "PIN")["digest"] != source_digest):
+                    continue
+                definitions = root / ".build" / "definitions.json"
+                if (definitions.parent.is_symlink() or definitions.is_symlink()
+                        or not definitions.is_file()):
+                    continue
+                definitions_digest = hashlib.sha256(definitions.read_bytes()).hexdigest()
+                if definitions_digest != admission.get("definitionsDigest"):
+                    continue
+                pack = validate_canonical_pack(root, expected_pack_id=pack_id).definition
+                # These are the pack's own admitted action ids; interpreting a
+                # contribution's point-specific fields is its point owner's job.
+                actions = tuple(sorted(f"{pack_id}.{key}" for key in pack.actions))
+                row = MappingProxyType({
+                    "pack_id": pack_id,
+                    "group_identity": MappingProxyType({
+                        "sourceDigest": source_digest,
+                        "definitionsDigest": definitions_digest,
+                        "committedRevision": revision,
+                    }),
+                    "action_ids": actions,
+                })
+                for contribution in current:
+                    result[contribution.id] = row
+                    metadata[contribution.id] = _freeze_extension_metadata({
+                        "point": contribution.point,
+                        "api": contribution.api,
+                        "version": contribution.version,
+                        "digest": contribution.digest,
+                        "fields": contribution.fields,
+                    })
+        except (OSError, ValueError, KeyError, TypeError):
+            # Missing or changed group receipts never become admitted facts.
+            continue
+    facts = MappingProxyType(dict(sorted(result.items())))
+    if with_metadata:
+        return facts, MappingProxyType(dict(sorted(metadata.items())))
+    return facts
+
+
+def comfyui_facts(registry: Any = None) -> EngineFacts:
     """The facts of the comfyui engine on the RunPod platform."""
     from astrid.core._shared import run_logs
+    from astrid.core.extensions.registry import ExtensionRegistry
+
+    if registry is None:
+        registry = ExtensionRegistry()
+    extension_facts, extension_metadata = current_extension_facts(registry, with_metadata=True)
 
     def comfy_commit() -> str:
         from astrid.core.generation.engine_recipe import engine_source_revision
@@ -116,4 +235,5 @@ def comfyui_facts() -> EngineFacts:
                        probe_media=probe_media, clip_media=clip_media,
                        probe_streams=probe_streams, fill_filter=fill_filter,
                        invocation_error=CapabilityInvocationError, build_transport=BuildTransport,
-                       remote_build_transport=RemoteBuildTransport)
+                       remote_build_transport=RemoteBuildTransport, extension_facts=extension_facts,
+                       extension_metadata=extension_metadata)
