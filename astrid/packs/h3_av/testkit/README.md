@@ -108,7 +108,9 @@ never silently classifies a new API as safe. On the proof's Python 3.13 this is
 Direct metadata guards are installed from that table in both `os` and its
 `posix`/`nt` module: `stat`/`lstat`/`fstat`, `statvfs`/`fstatvfs`,
 `pathconf`/`fpathconf`, `access`, `readlink`, `getxattr`/`listxattr`,
-`listdir`/`scandir`, plus `shutil.disk_usage`. They bind the native signatures,
+`listdir`/`scandir`, plus `shutil.disk_usage` and `os.path.realpath`. The latter
+checks before non-strict path resolution can catch a permission error and return
+a path. They bind the native signatures,
 retaining supported positional and keyword forms (`path=`, `fd=`, `dir_fd=` and
 `follow_symlinks=`). Descriptor checks report the actual inherited target.
 `os.path` and `Path` metadata helpers, including enumeration/walk helpers,

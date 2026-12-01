@@ -87,8 +87,10 @@ def _filesystem_decisions():
     rows('os', 'walk fwalk', 'guarded', '',
          'Delegates to guarded scandir/stat/open; findings survive swallowed OSError.')
     rows('os.path', 'exists lexists isfile isdir islink ismount getatime getctime getmtime getsize '
-         'samefile sameopenfile realpath isjunction isdevdrive', 'guarded', '',
+         'samefile sameopenfile isjunction isdevdrive', 'guarded', '',
          'Delegates to guarded os stat/lstat/fstat/readlink (junction/dev-drive are constant False on POSIX).')
+    rows('os.path', 'realpath', 'guarded', 'path',
+         'Check the original target before non-strict resolution can swallow permission errors.')
     rows('pathlib.Path', 'stat lstat exists is_file is_dir is_symlink is_junction is_mount '
          'is_block_device is_char_device is_fifo is_socket owner group samefile resolve readlink '
          'iterdir glob rglob walk', 'guarded', '',
@@ -613,9 +615,10 @@ class _Observer:
                 dir_fd = None
             return original_open(path, flags, mode, dir_fd=dir_fd)
 
-        def observe_metadata(original, parameter):
+        def observe_metadata(original):
             from functools import wraps
             signature = inspect.signature(original)
+            parameter = next(iter(signature.parameters))
 
             @wraps(original)
             def read(*args, **kwargs):
@@ -733,7 +736,7 @@ class _Observer:
             guard = decision['guard']
             if guard in ('path', 'fd'):
                 module = modules[prefix]
-                replacements.append((module, name, observe_metadata(getattr(module, name), guard)))
+                replacements.append((module, name, observe_metadata(getattr(module, name))))
             elif guard == 'scandir':
                 replacements.append((modules[prefix], name, scandir))
         for module, name, replacement in replacements:
