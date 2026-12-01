@@ -25,11 +25,13 @@ class SelectedTarget:
     endpoint: str
     models_lock_sha256: str
     receipt_sha256: str | None
+    placement_class: str = "local"
 
     @classmethod
-    def from_managed(cls, target: Any) -> SelectedTarget:
+    def from_managed(cls, target: Any, *, placement_class: str = "local") -> SelectedTarget:
         return cls(str(target.root), str(target.models_root), str(target.custom_nodes_root),
-                   target.python, target.url, target.models_lock_sha256, target.receipt_sha256)
+                   target.python, target.url, target.models_lock_sha256, target.receipt_sha256,
+                   placement_class)
 
 
 @dataclass(frozen=True)
@@ -116,13 +118,23 @@ def require_current_target(target: SelectedTarget) -> None:
             raise IntegrityError("Selected target receipt changed")
 
 
-def observe_action(action: ModelAction, *, deadline: float) -> ModelObservation:
+def observe_action(action: ModelAction, *, deadline: float, observer=None) -> ModelObservation:
     from .asset_alignment import _safe_path
 
     root, path = _root_and_destination(action.target.models_root, _safe_relative(action.destination))
     _safe_path(root, path)
-    if not path.exists():
-        return ModelObservation(action, path, "missing")
-    size, digest = _digest(path, deadline=deadline)
+    if observer is not None:
+        # Managed preparation owns its deadline, cancellation and configured
+        # model-verification policy (including any verified unchanged receipt).
+        fact = observer(str(path), str(root), action.sha256)
+        if not fact.exists:
+            return ModelObservation(action, path, "missing")
+        if not fact.regular or fact.symlink:
+            return ModelObservation(action, path, "mismatch")
+        size, digest = fact.bytes, fact.sha256
+    else:
+        if not path.exists():
+            return ModelObservation(action, path, "missing")
+        size, digest = _digest(path, deadline=deadline)
     return ModelObservation(action, path,
         "verified" if (size, digest) == (action.bytes, action.sha256) else "mismatch")

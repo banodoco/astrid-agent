@@ -577,6 +577,9 @@ class ManagedEnginePreparation:
             # Bind to this preparation's receipt-owned root, never the global default.
             from .asset_alignment import selected_target
             engine.selected_asset_target = selected_target(root=self.root)
+            engine.selected_asset_placement = self.placement_class
+            engine.selected_asset_deadline = self.deadline
+            engine.selected_asset_observer = self._model_fact
         self.check()
         self._alignment_runner = runner
         self._alignment_verification = (canonical_workflow, runner, staged_digests, manifest, receipt)

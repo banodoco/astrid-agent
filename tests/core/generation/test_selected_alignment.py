@@ -127,3 +127,27 @@ def test_conflicting_model_destination_rejected_before_effects(fake):
     with pytest.raises(IntegrityError, match="Conflicting selected model actions"):
         engine.align(manifest, "align")
     assert not commands.calls and not fake.target.root.exists()
+
+
+def test_selected_engine_retains_managed_verification_adapter(fake):
+    calls = []
+
+    def observe(path, root, digest):
+        calls.append((path, root, digest))
+        return SimpleNamespace(exists=False, regular=False, symlink=False, bytes=None, sha256=None)
+
+    commands = FakeCommands()
+    engine = mod.ComfyUIEngine(commands, selected_asset_target=fake.target)
+    engine.selected_asset_observer = observe
+    assert engine.align(manifest_for(fake), "check")["missing"] == [fake.model.destination]
+    assert calls == [(str(fake.target.models_root / fake.model.destination),
+                      str(fake.target.models_root), fake.model.sha256)]
+    assert not commands.calls and not fake.target.root.exists()
+
+
+def test_placement_change_is_not_same_model_action(fake):
+    local = actions.SelectedTarget.from_managed(fake.target)
+    other = actions.SelectedTarget.from_managed(fake.target, placement_class="runpod")
+    with pytest.raises(IntegrityError, match="target, model source or destination changed"):
+        actions.require_same_actions(actions.cli_actions(local, fake.manifests),
+                                     actions.cli_actions(other, fake.manifests))
