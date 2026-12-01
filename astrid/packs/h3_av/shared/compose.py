@@ -2050,6 +2050,26 @@ def _verify_occurrence_delivery(preparation: Mapping[str, Any], candidate: Path,
             "status": "byte_identical" if owners else "decoded_delivery_claims_match"}
 
 
+def _validate_bridge_generated_coverage(preparation: Mapping[str, Any], video: Path, audio: Path | None) -> None:
+    """A raw bridge is assembled with both complete owners before delivery."""
+    from .generation import _bridge_context_plan, _is_bridge_job
+    job = preparation.get("job")
+    if not isinstance(job, Mapping) or not _is_bridge_job(job):
+        return
+    try:
+        context = _bridge_context_plan(job["canvas"], job["placed"], job["grants"])
+    except ValueError as exc:
+        raise CompositionError(str(exc)) from exc
+    coverage = _video_coverage(video)
+    _validate_video_size(preparation, coverage, role="bridge generated")
+    if coverage["fps"] != 24 or coverage["frames"] != context.delivered_frames:
+        raise CompositionError(f"bridge assembled AV must cover {context.delivered_frames} frames at 24 fps; "
+                               f"raw {context.raw_frames}-frame context is not the complete owner timeline")
+    pcm, channels = _decode_exact_pcm(audio or video, generated=True)
+    if len(pcm) < context.delivered_frames * 2000 * channels * 2:
+        raise CompositionError("bridge generated audio is short; no PCM padding is allowed")
+
+
 def compose_candidate(
     *,
     preparation: Mapping[str, Any],
@@ -2085,6 +2105,15 @@ def compose_candidate(
         raise CompositionError("source and baseline are mutually exclusive")
     if source is None:
         source = baseline
+    if source is None:
+        from .generation import _bridge_context_plan, _is_bridge_job
+        job = preparation.get("job", {})
+        if _is_bridge_job(job):
+            # A bridge has two authenticated owners, not one authored baseline.
+            # Seed the existing occurrence compositor from their sealed binding;
+            # it then resolves and verifies every owner's independent AV trim.
+            context = _bridge_context_plan(job["canvas"], job["placed"], job["grants"])
+            source, _ = _occurrence_source(preparation, context.sources[0])
     source_path: Path | None = None
     if source is not None:
         source_path = Path(source).expanduser().resolve()
@@ -2110,6 +2139,7 @@ def compose_candidate(
     destination = Path(out_dir).expanduser().resolve()
     destination.mkdir(parents=True, exist_ok=True)
     with _generated_inputs(generated_path) as (generated_video, generated_audio, generated_manifest):
+        _validate_bridge_generated_coverage(preparation, generated_video, generated_audio)
         generated_coverage = _validate_generated_coverage(
             preparation=preparation,
             generated_video=generated_video,

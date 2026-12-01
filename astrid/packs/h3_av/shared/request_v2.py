@@ -430,10 +430,39 @@ def _validate_character_swap_media(settings: Mapping[str, Any], media: list[dict
                      and len(videos[0]["resolved_range"]) == 2
                      and 0 < videos[0]["resolved_range"][1] - videos[0]["resolved_range"][0] < Fraction(duration) * FPS)
     from .generation import LIMITS
+    # This is only the bounded two-owner geometry. Preparation subsequently
+    # proves both measured AV trims and compilation validates the sealed plan.
+    native_bridge = False
+    if len(timeline) == len(videos) == 2 and not continuation:
+        spans = []
+        for item in videos:
+            first = item.get("resolved_at", {}).get("value")
+            selected = item.get("resolved_range")
+            authored = item.get("range")
+            if (selected is None and isinstance(authored, list) and len(authored) == 2
+                    and all(isinstance(point, Mapping) and set(point) == {"frame"}
+                            and type(point["frame"]) is int for point in authored)):
+                # Frame-authored source ranges become measured in prepare;
+                # native bridge admission still requires both sources at 24 fps.
+                selected = [point["frame"] for point in authored]
+            if (type(first) is not int or not isinstance(selected, list) or len(selected) != 2
+                    or any(type(point) is not int for point in selected)
+                    or selected[0] < 0 or selected[1] - selected[0] < 39
+                    or any(edit.get("action", "generate") == "generate" and edit.get("strength", 1) > 0
+                           for edit in item.get("edit", []))):
+                break
+            spans.append((first, first + selected[1] - selected[0]))
+        if len(spans) == 2:
+            left, right = sorted(spans)
+            gap = right[0] - left[1]
+            raw_frames = 78 + gap
+            native_bridge = (left[0] == 0 and (duration is None or right[1] == Fraction(duration) * FPS) and gap > 0
+                             and (raw_frames - 5) % 17 == 0
+                             and raw_frames <= LIMITS["settings"]["limits"]["job_length_frames"]["value"]["max"])
     minimum = LIMITS["LoRA"]["limits"]["character_swap_references"]["value"]
     if (
         modalities.count("image") < minimum["image"]
-        or (not native_prefix and modalities.count("video") < minimum["video"])
+        or (not native_prefix and not native_bridge and modalities.count("video") < minimum["video"])
     ):
         raise H3RequestError("character_swap_v1 references: lowering requires at least one video (<Video 1>) and one image (<Picture 1>); further references are allowed but untested")
     if continuation and not native_prefix:
@@ -445,6 +474,8 @@ def _validate_character_swap_media(settings: Mapping[str, Any], media: list[dict
     if any(item.get("modality") != "video" for item in timeline):
         conflict = LIMITS["LoRA"]["conflicts"][3]
         raise H3RequestError(f"{conflict['features'][0]} and {conflict['features'][1]}: {conflict['reason']}; {conflict['fix']}")
+    if native_bridge:
+        return
     if len(videos) > 1:
         conflict = LIMITS["LoRA"]["conflicts"][4]
         raise H3RequestError(f"{conflict['features'][0]} and {conflict['features'][1]}: {conflict['reason']}; {conflict['fix']}")

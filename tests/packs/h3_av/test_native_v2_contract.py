@@ -1327,3 +1327,124 @@ def test_native_prefix_144_frame_standin_composes_exact_pixels_and_pcm(tmp_path)
                    check=True, capture_output=True)
     with pytest.raises(CompositionError, match="short; no PCM padding"):
         compose_candidate(preparation=prepared, source=source, generated=short, out_dir=tmp_path / "short-composition")
+
+
+def _bridge_prepared_fixture(tmp_path, *, left=39, right=39, gap=63, offsets=(0, 0), repeated=False, right_audio=True):
+    from tests.packs.h3_av.test_handle_build_compose import _bridge_media_fixture
+
+    source_a, source_b = tmp_path / "a.mkv", tmp_path / "b.mkv"
+    first_count = max(offsets[0] + left, offsets[1] + right) if repeated else offsets[0] + left
+    _bridge_media_fixture(source_a, first_count, 7)
+    if repeated:
+        source_b = source_a
+    else:
+        _bridge_media_fixture(source_b, offsets[1] + right, 23, audio=right_audio)
+    raw = {"version": 2, "prompt": "Bridge the exact owners.", "duration": f"{left + gap + right}/24",
+           "output": {"size": [64, 32]}, "media": [
+               {"id": "clip-A", "asset": "a", "role": "timeline", "modality": "video", "at": {"frame": 0},
+                "range": [{"frame": offsets[0]}, {"frame": offsets[0] + left}]},
+               {"id": "clip-B", "asset": "a" if repeated else "b", "role": "timeline", "modality": "video",
+                "at": {"frame": left + gap}, "range": [{"frame": offsets[1]}, {"frame": offsets[1] + right}]},
+           ]}
+    assets = {"a": str(source_a), "b": str(source_b)}
+    prepared = prepare_request(normalize_request(raw), asset_map=assets)
+    return prepared, source_a, source_b, raw, assets
+
+
+@pytest.mark.parametrize("left,right,gap,offsets,repeated", [(39, 39, 63, (0, 0), False),
+    (39, 39, 12, (0, 0), False), (120, 90, 63, (17, 29), False), (120, 90, 63, (17, 157), True)])
+def test_bridge_exact_complete_owner_pixels_pcm_and_generated_middle(tmp_path, left, right, gap, offsets, repeated):
+    from tests.packs.h3_av.test_handle_build_compose import _bridge_media_fixture
+    from astrid.packs.h3_av.shared.compose import _decode_exact_pcm, _decoded_rgb
+
+    prepared, source_a, source_b, _, _ = _bridge_prepared_fixture(
+        tmp_path, left=left, right=right, gap=gap, offsets=offsets, repeated=repeated)
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    assert compiled["capabilities"]["bridge_context"]["delivered_frames"] == left + gap + right
+    assert compiled["capabilities"]["bridge_context"]["raw_frames"] == 78 + gap
+    total = left + gap + right
+    generated = tmp_path / "standin.mkv"
+    _, generated_pcm = _bridge_media_fixture(generated, total, 101)
+    schedule = prepared["mask_schedule"]
+    assert schedule["video"]["protected_intervals"] == [[0, left / 24], [(left + gap) / 24, total / 24]]
+    assert schedule["video"]["generated_intervals"] == [[left / 24, (left + gap) / 24]]
+    assert schedule["audio"]["protected_intervals"] == schedule["video"]["protected_intervals"]
+    assert schedule["audio"]["generated_intervals"] == schedule["video"]["generated_intervals"]
+    composition = compose_candidate(preparation=prepared, source=source_a, generated=generated, out_dir=tmp_path / "composed")
+    candidate = Path(composition["candidate"]["path"])
+    rgb = lambda path, first, count: b"".join(_decoded_rgb(path, first=first, count=count, width=64, height=32))
+    expected_a, expected_b = rgb(source_a, offsets[0], left), rgb(source_b, offsets[1], right)
+    expected_gap = rgb(generated, left, gap)
+    delivered = rgb(candidate, 0, total)
+    assert len(delivered) == total * 64 * 32 * 3
+    assert delivered == expected_a + expected_gap + expected_b
+    assert expected_gap != expected_a[:len(expected_gap)]
+    pcm_a, channels_a = _decode_exact_pcm(source_a)
+    pcm_b, channels_b = _decode_exact_pcm(source_b)
+    pcm, channels = _decode_exact_pcm(candidate)
+    stride = 2000 * 4
+    assert channels_a == channels_b == channels == 2
+    expected_pcm = (pcm_a[offsets[0] * stride:(offsets[0] + left) * stride]
+                    + generated_pcm[left * stride:(left + gap) * stride]
+                    + pcm_b[offsets[1] * stride:(offsets[1] + right) * stride])
+    assert len(pcm) == total * stride and pcm == expected_pcm
+    evidence = composition["preservation_evidence"]["exact_delivery"]
+    assert evidence["status"] == "byte_identical"
+    assert len({row["occurrence"] for row in evidence["occurrences"]}) == 2
+    verification = verify_candidate(preparation=prepared, composition=composition, source=source_a)
+    assert verification["preservation"]["exact_delivery"]["status"] == "byte_identical"
+
+
+def test_bridge_delivery_refuses_raw_only_video_and_one_missing_pcm_sample(tmp_path):
+    from tests.packs.h3_av.test_handle_build_compose import _bridge_media_fixture
+
+    prepared, source_a, _, _, _ = _bridge_prepared_fixture(tmp_path, left=120, right=90)
+    raw = tmp_path / "raw-only.mkv"
+    _bridge_media_fixture(raw, 141, 101)
+    with pytest.raises(CompositionError, match="273 frames.*raw 141-frame"):
+        compose_candidate(preparation=prepared, source=source_a, generated=raw, out_dir=tmp_path / "raw-refused")
+    short = tmp_path / "one-sample-short.mkv"
+    _bridge_media_fixture(short, 273, 101, missing_samples=1)
+    with pytest.raises(CompositionError, match="bridge generated audio is short; no PCM padding"):
+        compose_candidate(preparation=prepared, source=source_a, generated=short, out_dir=tmp_path / "short-refused")
+
+
+@pytest.mark.parametrize("options,message", [({"left": 38}, "clip-A.*39 \\+ 51k"),
+    ({"right": 38}, "clip-B.*39 \\+ 51k"),
+    ({"gap": 13}, "13-frame gap.*5 \\+ 17k"), ({"right_audio": False}, "clip-B.*matching picture and PCM")])
+def test_bridge_public_preparation_refusals_before_compilation(tmp_path, options, message):
+    from astrid.packs.h3_av.shared.prepare import PreparationError
+    from astrid.packs.h3_av.shared.request import H3RequestError
+
+    with pytest.raises((PreparationError, H3RequestError), match=message):
+        _bridge_prepared_fixture(tmp_path, **options)
+    assert not list(tmp_path.rglob("workflow.py"))
+
+
+def test_bridge_zero_middle_keeps_adjacent_ownership_but_refuses_native_bridge(tmp_path):
+    from astrid.packs.h3_av.shared.generation import _bridge_context_plan, _is_bridge_job
+
+    prepared, _, _, _, _ = _bridge_prepared_fixture(tmp_path, gap=0)
+    job = prepared["job"]
+    # Adjacent exact occurrences already compose without a generated segment.
+    assert prepared["status"] == "prepared"
+    assert not _is_bridge_job(job)
+    with pytest.raises(ValueError, match="non-empty generated middle"):
+        _bridge_context_plan(job["canvas"], job["placed"], job["grants"])
+
+
+@pytest.mark.parametrize("owner,change", [("A", "missing"), ("B", "changed")])
+def test_bridge_derived_baseline_requires_each_authenticated_occurrence(tmp_path, owner, change):
+    from tests.packs.h3_av.test_handle_build_compose import _bridge_media_fixture
+
+    prepared, source_a, source_b, _, _ = _bridge_prepared_fixture(tmp_path)
+    compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    generated = tmp_path / "generated.mkv"
+    _bridge_media_fixture(generated, 141, 101)
+    source = source_a if owner == "A" else source_b
+    if change == "missing":
+        source.unlink()
+    else:
+        source.write_bytes(source.read_bytes() + b"changed")
+    with pytest.raises(CompositionError, match=f"clip-{owner}: prepared occurrence digest mismatch"):
+        compose_candidate(preparation=prepared, generated=generated, out_dir=tmp_path / "refused")
