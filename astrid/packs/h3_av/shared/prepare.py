@@ -498,15 +498,84 @@ def has_resolved_job_envelope(preparation: Mapping[str, Any]) -> bool:
 
 def _bound_prepared_mask(grant: Mapping[str, Any], assets: Mapping[str, Any]) -> Mapping[str, Any] | None:
     """Find the existing compiler handoff for this grant, outside frozen intent."""
+    matches = []
     for asset in assets.values():
         derivation = asset.get("derivation", {})
         index = derivation.get("index")
         if (str(asset.get("binding", "")).startswith("permission_mask_")
+                and type(index) is int and index >= 0
                 and derivation.get("occurrence_id") == grant["occurrence"]
                 and grant["id"].endswith(f".edit[{index}]")
                 and derivation.get("selector") == grant.get("region")):
-            return asset
-    return None
+            matches.append(asset)
+    if len(matches) > 1:
+        raise PreparationError(f"grant {grant['id']} has ambiguous prepared permission masks")
+    return matches[0] if matches else None
+
+
+def validate_prepared_permissions(preparation: Mapping[str, Any], *,
+                                  compilation: Mapping[str, Any] | None = None) -> None:
+    """Bind each derived raster to its sealed grant and compiled byte identity.
+
+    This checks the local handoff's consistency. Only comparison with the
+    host-retained build commitment authenticates a reopened worker build.
+    Original mask files may have been replaced by their compiled derivatives;
+    their sealed selectors and original digests remain in the resolved job.
+    """
+    job = preparation.get("job")
+    if not isinstance(job, Mapping):
+        return
+    validate_resolved_job(preparation)
+    assets = preparation.get("assets", [])
+    derived = [row for row in assets if str(row.get("binding", "")).startswith("permission_mask_")]
+    changes = preparation.get("mask_schedule", {}).get("video", {}).get("changes", [])
+    selected = [change for change in changes if change.get("prepared_mask_asset") is not None]
+    by_id = {row.get("asset"): row for row in derived}
+    if len(by_id) != len(derived):
+        raise PreparationError("prepared permission asset identities are duplicated")
+    if any(change["prepared_mask_asset"] not in by_id for change in selected):
+        raise PreparationError("prepared permission mask is missing from its scheduled grant")
+    if not derived:
+        return
+    if compilation is None:
+        from .stages import _load_compilation
+        compilation = _load_compilation(preparation)
+    published = compilation.get("managed_assets", {}).get("manifest", {}).get("assets", [])
+    expected = {row.get("binding"): row for row in published
+                if str(row.get("binding", "")).startswith("permission_mask_")}
+    if set(expected) != {row.get("binding") for row in derived} or len(expected) != len(derived):
+        raise PreparationError("prepared permission set differs from its compilation")
+    grant_ids = set()
+    for row in derived:
+        derivation = row.get("derivation")
+        if not isinstance(derivation, Mapping) or type(derivation.get("index")) is not int:
+            raise PreparationError("prepared permission has no exact grant association")
+        grants = [grant for grant in job["grants"]
+                  if grant["occurrence"] == derivation.get("occurrence_id")
+                  and grant["id"].endswith(f".edit[{derivation['index']}]")
+                  and grant["stream"] == "video" and grant["action"] == "generate"
+                  and grant["strength"] > 0]
+        if (len(grants) != 1 or grants[0]["id"] in grant_ids
+                or derivation.get("selector") != grants[0].get("region")):
+            raise PreparationError("prepared permission differs from its sealed grant selector or occurrence")
+        grant_ids.add(grants[0]["id"])
+        linked = [change for change in selected if change["prepared_mask_asset"] == row["asset"]]
+        if not linked or any(derivation != {
+                "selector": change.get("area"), "mask_asset": change.get("mask_asset"),
+                "occurrence_id": change.get("occurrence_id"), "index": change.get("index")}
+                for change in linked):
+            raise PreparationError("prepared permission differs from its scheduled grant association")
+        sealed = expected[row["binding"]]
+        try:
+            path = Path(row["path"])
+            valid = (row.get("status") == "resolved" and row.get("member") == sealed["member"]
+                     and row.get("sha256") == sealed["sha256"]
+                     and _file_digest(path) == sealed["sha256"]
+                     and path.stat().st_size == row.get("size"))
+        except (OSError, KeyError, TypeError) as exc:
+            raise PreparationError("prepared permission artifact cannot be read") from exc
+        if not valid:
+            raise PreparationError("prepared permission artifact bytes differ from its compiled grant")
 
 
 def validate_resolved_job(preparation: Mapping[str, Any]) -> None:

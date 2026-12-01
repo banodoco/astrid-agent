@@ -54,6 +54,7 @@ class BuildTransport:
     lineage: Mapping[str, Any] | None = None
     preflight_source_video: bool = True
     remote: RemoteBuildTransport | None = None
+    build_commitment: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -124,6 +125,14 @@ def build_transport(result: Mapping[str, Any]) -> BuildTransport:
             raise ValueError("workflow build returned invalid remote transport source descriptor") from exc
         if "sha256" in remote.descriptor and remote.descriptor["sha256"] != digest.removeprefix("sha256:"):
             raise ValueError("workflow build returned inconsistent remote transport source digests")
+    if transport.build_commitment is not None:
+        from astrid.core.execution.build_commitment import validate_proposal
+        from astrid.core.execution.host_errors import HostError
+
+        try:
+            validate_proposal(transport.build_commitment)
+        except HostError as exc:
+            raise ValueError("workflow build returned invalid build commitment") from exc
     return transport
 
 

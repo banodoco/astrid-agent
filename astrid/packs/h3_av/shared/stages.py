@@ -280,17 +280,32 @@ def _resolved_job_view(preparation: Mapping[str, Any], compilation: Mapping[str,
         view["guides"] = deepcopy(job["guides"])
     if isinstance(preparation.get("resource_estimate"), Mapping):
         view["resource_estimate"] = deepcopy(preparation["resource_estimate"])
+    # Project the compiler's data-only labels, not a receipt or a new trust
+    # decision. Older compilations without socket assembly retain their view.
+    assembly = compilation.get("socket_assembly")
+    if isinstance(assembly, Mapping):
+        labels = assembly.get("receipt_labels")
+        if labels is None:
+            from .generation import contribution_receipt_labels
+            labels = contribution_receipt_labels(snapshot)
+        view["contribution_receipt_labels"] = deepcopy(labels)
     return view
 
 
 def load_compilation_manifest(directory: Path, *, expected_digest: str,
-                              expected_request_digest: str) -> dict[str, Any]:
+                              expected_request_digest: str,
+                              preparation: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Load and authenticate the compilation inputs used to derive the settled view."""
-    path = Path(directory) / "plan" / "compile" / "compilation.json"
-    try:
-        manifest = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise ValueError("H3 compilation manifest is missing or unreadable") from exc
+    if preparation is not None:
+        # Build retains this exact handoff independently of compile scratch.
+        # Reconcile its seal before deriving the settled view from its bytes.
+        manifest = _load_compilation(preparation)
+    else:
+        path = Path(directory) / "plan" / "compile" / "compilation.json"
+        try:
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError("H3 compilation manifest is missing or unreadable") from exc
     if not isinstance(manifest, dict):
         raise ValueError("H3 compilation manifest is malformed")
     workflow = manifest.get("workflow")
@@ -423,7 +438,62 @@ def save_build_state(directory: Path, *, request: H3Request, document: Mapping[s
     return path
 
 
-def load_build_state(directory: Path) -> dict[str, Any]:
+def _load_compilation(preparation: Mapping[str, Any]) -> dict[str, Any]:
+    """Read and reconcile a manifest; its locator never supplies authority."""
+    from .compile import _canonical_bytes
+
+    record = preparation.get("compiled")
+    try:
+        if not isinstance(record, Mapping) or set(record) != {"manifest_path", "compilation_digest"}:
+            raise ValueError("H3 build has no compilation manifest handoff")
+        manifest = json.loads(Path(record["manifest_path"]).read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict):
+            raise ValueError("H3 compilation manifest must be an object")
+        payload = {key: value for key, value in manifest.items()
+                   if key not in {"workflow", "managed_assets", "compilation_digest", "manifest_path"}}
+        payload["workflow"] = {name: {"sha256": row["sha256"]}
+                               for name, row in manifest["workflow"].items()}
+        if "managed_assets" in manifest:
+            managed = manifest["managed_assets"]
+            payload["managed_assets"] = {"sha256": managed["sha256"], "manifest": managed["manifest"]}
+        digest = hashlib.sha256(_canonical_bytes(payload)).hexdigest()
+        if digest != record["compilation_digest"] or digest != manifest.get("compilation_digest"):
+            raise ValueError("H3 compilation manifest digest differs from its build handoff")
+        return manifest
+    except (OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        raise ValueError("H3 compilation manifest is missing or malformed") from exc
+
+
+def build_commitment_proposal(state: Mapping[str, Any], *,
+                              compilation: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Compute a proposal, which becomes authority only at host admission."""
+    from .custody_payload import build_payload, payload_digest
+
+    manifest = compilation if compilation is not None else _load_compilation(state["preparation"])
+    return {"version": 1, "namespace": "h3_av.build.v1",
+            "digest": payload_digest(build_payload(state, manifest)),
+            "output_roles": ["vibecomfy_run:0"]}
+
+
+def verify_build_execution_context(state: Mapping[str, Any], context: Mapping[str, Any], *,
+                                   compilation: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Compare against the host's admitted context, never worker-saved fields."""
+    keys = {"version", "namespace", "expected_digest", "task_id", "attempt_id", "output_role"}
+    if (not isinstance(context, Mapping) or set(context) != keys
+            or type(context.get("version")) is not int or context["version"] != 1
+            or any(not isinstance(context.get(key), str) or not context[key]
+                   for key in keys - {"version"})):
+        raise ValueError("H3 requires a complete trusted build execution context")
+    proposal = build_commitment_proposal(state, compilation=compilation)
+    if (context["namespace"] != proposal["namespace"]
+            or context["output_role"] not in proposal["output_roles"]
+            or context["expected_digest"] != proposal["digest"]):
+        raise ValueError("H3 worker build differs from the admitted build commitment")
+    return {**{key: context[key] for key in keys - {"expected_digest"}},
+            "computed_digest": proposal["digest"]}
+
+
+def load_build_state(directory: Path, *, execution_context: Mapping[str, Any] | None = None) -> dict[str, Any]:
     path = Path(directory) / STATE_NAME
     try:
         state = json.loads(path.read_text(encoding="utf-8"))
@@ -434,9 +504,20 @@ def load_build_state(directory: Path) -> dict[str, Any]:
     if request.digest != state["request_digest"]:
         raise ValueError("h3 build state does not match its request digest; rebuild this request")
     preparation = state["preparation"]
-    from .prepare import validate_resolved_job
+    from .prepare import validate_prepared_permissions, validate_resolved_job
     validate_resolved_job(preparation)
+    if (request.digest != preparation.get("intent_digest")
+            or stable_digest(request.value) != stable_digest(preparation.get("intent"))):
+        raise ValueError("H3 outer request differs from admitted original intent")
     plan = state.get('plan', {})
+    compiled = ("compiled" in preparation or bool(plan) or execution_context is not None)
+    if compiled:
+        compilation = _load_compilation(preparation)
+        validate_prepared_permissions(preparation, compilation=compilation)
+        if (plan.get("compilation_digest") != compilation["compilation_digest"]
+                or plan.get("workflow_members") != {name: row["sha256"] for name, row in compilation["workflow"].items()}
+                or plan.get("workflow_inputs_sha256") != stable_digest(compilation["workflow_inputs"])):
+            raise ValueError("H3 saved plan differs from its compilation manifest")
     if plan.get('compilation_digest'):
         from .contributions import snapshot_from_job, selected_provider_metadata
         snapshot = snapshot_from_job(preparation['job'])
@@ -446,6 +527,19 @@ def load_build_state(directory: Path) -> dict[str, Any]:
                 or plan.get('provider_requirements') != snapshot.as_dict()['node_requirements']
                 or plan.get('provider_model_requirements') != snapshot.as_dict()['model_requirements']):
             raise ValueError('H3 build state provider view differs from its admitted contribution snapshot')
+    if compiled:
+        # An uncompiled preparation can still be round-tripped by local
+        # planning tools. An admitted context always requires compiled bytes.
+        from .custody_payload import build_payload
+        build_payload(state, compilation)
+        for reference in state.get("reference_assets", {}).values():
+            member = (Path(directory) / "managed" / reference["member"]).resolve()
+            if (not member.is_relative_to((Path(directory) / "managed").resolve())
+                    or _file_sha256(member) != reference["sha256"]):
+                raise ValueError("H3 extracted reference bytes differ from their compiled identity")
+        if execution_context is not None:
+            state["verified_build_commitment"] = verify_build_execution_context(
+                state, execution_context, compilation=compilation)
     if preparation["request"].get("version") == 2:
         preparation["request"] = read_prepared_request(
             preparation["request"], preparation["request_digest"], require_normalized_v2=True,

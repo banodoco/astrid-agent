@@ -129,8 +129,34 @@ def _install_hook_fakes(monkeypatch, tmp_path: Path, candidate: Path, calls: lis
     composition = {**_manifest(), "candidate": {"path": str(candidate)}}
 
     stages = ModuleType("fake_stages")
-    stages.load_build_state = lambda work: {"preparation": {}, "source": None,
-                                            "request_object": H3Request(value=request_value, digest="0" * 64)}
+    request_digest, prepared_digest = "0" * 64, "1" * 64
+    compilation = {"request_digest": prepared_digest, "compilation_digest": "2" * 64}
+    preparation = {"request_digest": prepared_digest, "intent_digest": request_digest,
+                   "compiled": {"manifest_path": str(tmp_path / "retained-compilation.json"),
+                                "compilation_digest": compilation["compilation_digest"]}}
+    view = {"request_digest": request_digest, "job_digest": "3" * 64,
+            "compilation_digest": compilation["compilation_digest"],
+            "contribution_snapshot_digest": "4" * 64}
+    plan = {"compilation_digest": compilation["compilation_digest"], "resolved_job_view": dict(view)}
+    stages.load_build_state = lambda work: {
+        "preparation": preparation, "source": None, "request_digest": request_digest, "plan": plan,
+        "request_object": H3Request(value=request_value, digest=request_digest)}
+
+    def load_compilation_manifest(work, *, expected_digest, expected_request_digest, preparation):
+        assert work == tmp_path / "job" / "h3"
+        assert expected_digest == preparation["compiled"]["compilation_digest"] == compilation["compilation_digest"]
+        assert expected_request_digest == preparation["request_digest"] == compilation["request_digest"]
+        assert preparation["intent_digest"] == request_digest
+        return dict(compilation)
+
+    def sealed_plan(manifest, *, preparation):
+        assert manifest == compilation
+        assert preparation["compiled"]["compilation_digest"] == view["compilation_digest"]
+        assert preparation["intent_digest"] == view["request_digest"]
+        return {"compilation_digest": manifest["compilation_digest"], "resolved_job_view": dict(view)}
+
+    stages.load_compilation_manifest = load_compilation_manifest
+    stages._sealed_plan = sealed_plan
     compose = ModuleType("fake_compose")
     compose.compose_candidate = lambda **kwargs: composition
     verify = ModuleType("fake_verify")

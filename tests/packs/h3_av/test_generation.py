@@ -1089,6 +1089,8 @@ def test_timed_image_guide_binds_positive_delivered_index(tmp_path, at, frame):
     assert not any("no timed keyframes" in row for row in compiled["limitations"])
     view = _resolved_job_view(prepared, compiled)
     assert view["guides"] == job["guides"]
+    assert view["contribution_receipt_labels"] == compiled["socket_assembly"]["receipt_labels"]
+    assert view["contribution_receipt_labels"]["combination_status"] == "untested"
     assert view["resource_estimate"]["guide_rows"] == 1
     assert view["delivered_frame_count"] == 24
     assert view["references"] == []
@@ -1217,3 +1219,47 @@ def test_guide_rows_counts_timed_occurrences_and_legacy_edit_references(tmp_path
         assert len(prepared["job"].get("guides", [])) == timed_count
         assert len(prepared["job"]["conditioning"]) == 1
         assert prepared["job"]["grants"][0]["references"] == [{"id": "look", "occurrence": "occurrence-1"}]
+
+
+@pytest.mark.parametrize("socket", ["conditioning", "guider"])
+def test_timed_guide_preserves_joined_socket_conditioning(tmp_path, monkeypatch, socket):
+    from astrid.packs.h3_av.shared.compile import compile_job
+    from tests.packs.h3_av.test_socket_assembly import (
+        _admit_fixture, _api, _class_id, _socket_inputs, _socket_provider,
+    )
+
+    image = tmp_path / "guide.png"
+    Image.new("RGB", (64, 64)).save(image)
+    prepared = prepare_request(normalize_request({
+        "version": 2, "prompt": "A scene.", "duration": 1,
+        "output": {"size": [64, 64]}, "settings": {"turbo": {"enabled": False}},
+        "media": [{"asset": "guide", "role": "guide", "modality": "image", "at": -1}],
+    }), asset_map={"guide": str(image)})
+    prepared["job"]["branches"] = [
+        {"id": "left", "encoder": "Omni"}, {"id": "right", "encoder": "Omni"},
+    ]
+    job, bindings = _admit_fixture(prepared, _socket_inputs(monkeypatch, _socket_provider(socket)))
+    compiled = compile_job(job, bindings, tmp_path / "compiled")
+    api = _api(compiled)
+    guide_id = _class_id(api, "MiniMaxH3AddGuide")
+    guider_id = _class_id(api, "BasicGuider")
+    sampler_id = _class_id(api, "SamplerCustomAdvanced")
+    socket_id = f"socket_fixture_{socket}_apply"
+    guide = api[guide_id]["inputs"]
+    assert guide["frame_idx"] == 23
+    assert guide["latent"] == ["target", 1]
+    assert api["branch_join_1"]["inputs"] == {
+        "conditioning_1": ["target", 0], "conditioning_2": ["target_1", 0],
+    }
+    assert api[guider_id]["inputs"]["conditioning"] == [guide_id, 0]
+    if socket == "conditioning":
+        assert api[socket_id]["inputs"]["conditioning_in"] == ["branch_join_1", 0]
+        assert guide["positive"] == [socket_id, 0]
+        assert api[sampler_id]["inputs"]["guider"] == [guider_id, 0]
+    else:
+        assert guide["positive"] == ["branch_join_1", 0]
+        assert api[socket_id]["inputs"]["conditioning_in"] == [guide_id, 0]
+        assert api[sampler_id]["inputs"]["guider"] == [socket_id, 0]
+    assert compiled["socket_assembly"]["calls"][0]["inputs"] == api[socket_id]["inputs"]
+    assert compiled["socket_assembly"]["receipt_labels"]["combination_status"] == "untested"
+    assert compiled["contribution_snapshot_digest"] == job["contribution_snapshot"]["digest"]
