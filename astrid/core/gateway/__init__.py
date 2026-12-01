@@ -85,7 +85,10 @@ def main(argv: list[str] | None = None, *, started_at: float | None = None) -> i
     marks = _STARTUP_MARKS.get()
     token = _STARTUP_MARKS.set(marks if marks is not None else (entry, "command entry", None, None))
     try:
-        from astrid.core.pack.discovery import pack_discovery_scope
+        try:
+            from astrid.core.pack.discovery import pack_discovery_scope
+        except ModuleNotFoundError:  # the stdlib-only installer bootstrap has no pack dependencies
+            from contextlib import nullcontext as pack_discovery_scope
 
         with pack_discovery_scope():
             return _main_impl(raw)
