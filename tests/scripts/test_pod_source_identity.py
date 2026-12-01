@@ -140,12 +140,14 @@ def test_bundle_preserves_exact_clean_source_identity_and_owner(repos, tmp_path,
     assert captured == requested
     owner = {"runtime_instance_id": "fixture-owner", "identity": captured}
     assert validate_live_owner_identity(owner, instance_id="fixture-owner") == requested
-    assert runtime._validated_matching_owner_identity(owner, instance_id="fixture-owner", requested_identity=requested) == requested
+    from astrid_runtime.paths import RuntimePaths
+    paths = RuntimePaths.sandbox(tmp_path)
+    assert runtime._validated_matching_owner_identity(owner, instance_id="fixture-owner", requested_identity=requested, paths=paths) == requested
     for invalid in (None, {"runtime_instance_id": "other", "identity": captured},
                     {"runtime_instance_id": "fixture-owner", "identity": {**captured, "runtime_head": "0" * 40}},
                     {"runtime_instance_id": "fixture-owner", "identity": {**captured, "dirty_hash": "0" * 64}}):
         with pytest.raises(runtime.BootstrapError):
-            runtime._validated_matching_owner_identity(invalid, instance_id="fixture-owner", requested_identity=requested)
+            runtime._validated_matching_owner_identity(invalid, instance_id="fixture-owner", requested_identity=requested, paths=paths)
     shutil.rmtree(dest / "astrid-runtime" / ".git")
     with pytest.raises(runtime.BootstrapError, match="Requested Runtime identity could not be verified"):
         runtime._capture_requested_identity(profile(dest))

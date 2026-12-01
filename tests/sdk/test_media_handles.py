@@ -185,3 +185,63 @@ def test_timeline_asset_resolver_carries_pixel_sprites_report() -> None:
         "executor": "pixel.sprites", "run_id": "r-00", "lattice": {"detected": True, "block": 3.5},
         "drawn_block": 3.5, "outline_integrity": {"fraction": 0.70},
     }
+
+
+def test_timeline_asset_resolver_probes_video_resolution(tmp_path) -> None:
+    import hashlib
+    import shutil
+    import subprocess
+
+    from astrid.sdk.media_handles import resolve_timeline_asset
+
+    if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
+        pytest.skip("ffmpeg and ffprobe are required to generate and inspect the video fixture")
+    clip = tmp_path / "source.mp4"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=1344x768:d=0.1",
+         "-frames:v", "1", "-pix_fmt", "yuv420p", str(clip)],
+        check=True,
+    )
+    payload = clip.read_bytes()
+    digest = "sha256:" + hashlib.sha256(payload).hexdigest()
+    runtime = SimpleNamespace(
+        references=SimpleNamespace(show=lambda *_args: _ok({})),
+        media=SimpleNamespace(
+            show=lambda _project, _digest: _ok({"digest": digest, "filename": "source.mp4",
+                                                "media_type": "video/mp4", "size": len(payload)}),
+            read_bytes=lambda _digest: payload,
+        ),
+    )
+
+    entry = resolve_timeline_asset(runtime, "demo", digest)
+
+    assert entry["resolution"] == "1344x768"
+
+
+def test_timeline_asset_resolver_skips_video_probe_over_view_limit() -> None:
+    import hashlib
+
+    from astrid.sdk.media_handles import VIEW_MAX_BYTES, resolve_timeline_asset
+
+    payload = b"video"
+    digest = "sha256:" + hashlib.sha256(payload).hexdigest()
+    read_called = False
+
+    def fail_read(_digest):
+        nonlocal read_called
+        read_called = True
+        raise AssertionError("oversized video must not be downloaded for probing")
+
+    runtime = SimpleNamespace(
+        references=SimpleNamespace(show=lambda *_args: _ok({})),
+        media=SimpleNamespace(
+            show=lambda _project, _digest: _ok({"digest": digest, "filename": "large.mp4",
+                                                "media_type": "video/mp4", "size": VIEW_MAX_BYTES + 1}),
+            read_bytes=fail_read,
+        ),
+    )
+
+    entry = resolve_timeline_asset(runtime, "demo", digest)
+
+    assert not read_called
+    assert "resolution" not in entry

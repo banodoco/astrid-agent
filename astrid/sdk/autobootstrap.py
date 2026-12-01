@@ -259,6 +259,14 @@ def _lifecycle_result(
             raw_details = {}
             reason = str(raw_error or "launcher rejected the request")
         if raw_details.get("code") == "identity_mismatch":
+            stuck = raw_details.get('stuck_tasks')
+            hints = [marker['hint'] for marker in stuck.values()
+                     if isinstance(marker, Mapping) and isinstance(marker.get('hint'), str)] if isinstance(stuck, Mapping) else []
+            if hints:
+                raise AutoBootstrapError(
+                    'An older Astrid is still running.\n' + '\n'.join(hints),
+                    next_action='\n'.join(hints), code='runtime_identity_mismatch', details=raw_details,
+                )
             raise AutoBootstrapError(
                 reason,
                 next_action="astrid-runtime restart",
@@ -527,7 +535,11 @@ def ensure_runtime(*, start_pack_host: bool = True, data_root: str | Path | None
                     value, reconfigure_action=RECONFIGURE_ACTION, attach_healthy=True
                 ))
         except PackHostBootstrapError as exc:
-            raise AutoBootstrapError(str(exc)) from exc
+            next_action = "try again" if exc.code == "transport_timeout" else RECONFIGURE_ACTION
+            raise AutoBootstrapError(
+                str(exc), next_action=next_action, code=exc.code,
+                details={"request_id": exc.request_id} if exc.request_id else {},
+            ) from exc
     return result
 
 
