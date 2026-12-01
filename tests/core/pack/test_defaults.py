@@ -300,7 +300,10 @@ def test_install_defaults_selects_only_reachable_approved_companions(repo, packs
     assert result is not None
     assert set(result.paths) == {"default_one", "default_two"}
     assert result.default_addons.pack_ids == ("default_one", "default_two")
-    assert result.default_addons.skipped == (("default_one", "absent", "missing_approved_pin"),)
+    assert result.default_addons.skipped == (
+        ("default_one", "absent", "missing_approved_pin"),
+        ("h3_av", "h3_nkd_steering", "missing_approved_pin"),
+    )
     assert len(previews) == 1
     assert set(previews[0]["packs"]) == {"default_one", "default_two"}
     for pack_id, path in result.paths.items():
@@ -327,7 +330,10 @@ def test_auto_companion_does_not_take_over_user_owned_different_source(repo, pac
     data["requested_packs"] = ["default_one"]
     result = install_defaults(data, packs_root=packs_root, python_packages={})
     assert result.default_addons.pack_ids == ("default_one",)
-    assert result.default_addons.skipped == (("default_one", "default_two", "retained_origin"),)
+    assert result.default_addons.skipped == (
+        ("default_one", "default_two", "retained_origin"),
+        ("h3_av", "h3_nkd_steering", "missing_approved_pin"),
+    )
     assert set(result.paths) == {"default_one", "default_two"}
     assert read_pin(result.paths["default_two"] / "PIN") == old_pin
     assert (result.paths["default_two"] / "payload.txt").read_bytes() == old_bytes
