@@ -7,7 +7,10 @@ import sys
 import urllib.request
 from pathlib import Path
 
+import pytest
 
+
+@pytest.mark.timeout(1800)
 def test_real_r15_r16_schema_observation(tmp_path):
     from astrid.installer.backend import Backend
     from astrid.installer.core import Version, inspect_schema, read_json, schema_unchanged
