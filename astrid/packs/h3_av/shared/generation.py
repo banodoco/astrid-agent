@@ -226,6 +226,19 @@ LIMITS['place']['conflicts'].append({
     'source_kind': 'astrid_rule', 'source_ref': 'Plan 66 CC-13b; H3 decision 174',
 })
 
+LIMITS["place"]["node_requirements"].extend([
+    {"when": "insert", "source_kind": "astrid_rule", "source_ref": "Plan 70 CC-7c",
+     "source": "ComfyUI-H3-Motion-Context-MultiRef",
+     "repository": "https://github.com/seitanism/ComfyUI-H3-Motion-Context-MultiRef.git",
+     "commit": "361624fb406b63eb6694442eac6c895fc1533a70",
+     "classes": ["MiniMaxH3ExistingVideoMaskedContext", "MiniMaxH3AssembleInterior"]},
+    {"when": "insert", "source_kind": "astrid_rule", "source_ref": "Plan 70 CC-7c",
+     "source": "ComfyUI-VideoHelperSuite",
+     "repository": "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git",
+     "commit": "4ee72c065db22c9d96c2427954dc69e7b908444b",
+     "classes": ["VHS_LoadVideoFFmpeg"]},
+])
+
 
 def authored_control_refusal(kind: str, rule_name: str, edits: Any) -> str | None:
     """Evaluate the table's authored-control rule at its declared boundary."""
@@ -1206,8 +1219,11 @@ def _insert_context_plan(inputs: GenerationInputs) -> _InsertContext:
         raise ValueError(f"{name}: insert requires generated time on both sides; extend the target")
     count = last - first
     if type(count) is not int or count < 39 or (count - 39) % 51:
-        raise ValueError(f"{name}: selected insert must contain 39 + 51k frames; "
-                         "choose an explicit source range, without shortening the clip")
+        lower = 39 + 51 * max(0, (int(count) - 39) // 51)
+        nearest = str(lower) if count < 39 else f"{lower} or {lower + 51}"
+        raise ValueError(f"{name}: selected insert has {count} frames and must contain 39 + 51k frames; "
+                         f"nearest valid counts: {nearest} frames. Choose an explicit source range; "
+                         "the clip will not be shortened or enlarged automatically")
     if type(source.get("source_offset")) is not int or source["source_offset"] < 0:
         raise ValueError(f"{name}: insert requires a measured source frame offset")
     audio = [row for row in inputs.placed if row.get("stream") == "audio"]

@@ -1072,3 +1072,19 @@ def test_native_insert_public_refusals_precede_conformance_and_compilation(tmp_p
     with pytest.raises(PreparationError, match=message):
         prepare_request(request, asset_map={"source": str(source)}, out_dir=tmp_path / "prepared")
     assert not (tmp_path / "prepared").exists()
+
+
+@pytest.mark.parametrize("count,nearest", [(1, "39"), (38, "39"), (40, "39 or 90"),
+                                          (89, "39 or 90"), (91, "90 or 141"),
+                                          (140, "90 or 141"), (142, "141 or 192")])
+def test_native_insert_non_lattice_refusal_names_nearest_explicit_source_lengths(count, nearest):
+    from astrid.packs.h3_av.shared.generation import build_insert_workflow
+
+    inputs = _native_insert_inputs(count=count, target=102 + count)
+    with pytest.raises(ValueError) as error:
+        build_insert_workflow(inputs)
+    assert str(error.value) == (
+        f"insert: selected insert has {count} frames and must contain 39 + 51k frames; "
+        f"nearest valid counts: {nearest} frames. Choose an explicit source range; "
+        "the clip will not be shortened or enlarged automatically")
+    assert inputs.placed[0]["interval"] == [51, 51 + count]
