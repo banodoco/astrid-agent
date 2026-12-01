@@ -34,7 +34,7 @@ def main():
         raise SystemExit('usage: diff-projections.py BEFORE AFTER_ROLLBACK AFTER_RE_UPDATE')
     docs = [json.loads(Path(path).read_text()) for path in sys.argv[1:]]
     for name, doc in zip(NAMES, docs, strict=True):
-        if doc.get('format_version') != 1 or doc.get('snapshot') != name or 'projection' not in doc:
+        if type(doc.get('format_version')) is not int or doc['format_version'] != 1 or doc.get('snapshot') != name or 'projection' not in doc:
             raise ValueError(f'invalid {name} projection')
     result = {name: list(differences(docs[0]['projection'], doc['projection']))
               for name, doc in zip(NAMES[1:], docs[1:], strict=True)}
