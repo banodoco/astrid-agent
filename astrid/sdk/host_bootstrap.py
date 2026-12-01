@@ -598,11 +598,12 @@ def _descendant_snapshot(pid: int) -> dict[int, tuple[str, int]]:
     except (CleanupUncertainError, OSError, ValueError) as exc:
         raise PackHostBootstrapError("host descendant census unavailable") from exc
     if sys.platform.startswith("linux"):
-        from astrid.core.execution.platform_helpers import _scoped_linux_census_complete
+        from astrid.core.execution.process_group import _registered_census_complete
         root = snapshot.get(pid)
-        births = {(pid, root.birth)} if root is not None else set()
-        clocks = {key: clock if _read_linux_clock() == clock else None for key in births}
-        if not _scoped_linux_census_complete(snapshot, births, clocks, groups={pid}, sessions={pid}):
+        birth = root.birth if root is not None else None
+        clocks = ({(pid, birth): clock if _read_linux_clock() == clock else None}
+                  if root is not None else {})
+        if not _registered_census_complete(snapshot, pid, birth, clocks=clocks, groups={pid}, sessions={pid}):
             raise PackHostBootstrapError("host descendant census incomplete")
     descendants: dict[int, tuple[str, int]] = {}
     frontier = [pid]

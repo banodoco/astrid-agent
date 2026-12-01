@@ -89,6 +89,7 @@ class _Census(dict):
         # older retained launch must recheck these rows against that launch.
         self.outside_scope: dict[int, str] = {}
         self.identity_unavailable: dict[int, str] = {}
+        self.observer: dict[str, Any] | None = None
 
 
 def _failed_census(reason: str) -> _Census:
@@ -230,17 +231,62 @@ def _observed_linux_birth_clock(pid: int, birth: str) -> dict[str, Any] | None:
     return dict(clock) if clock is not None else None
 
 
-def _registered_census_complete(snapshot, pid, birth, *, clocks=None, groups=(), sessions=()) -> bool:
-    """Qualify a journal against original observations, never today's clock.
+def _observer_census_complete(snapshot) -> bool:
+    """Apply the observer classification without claiming retained custody.
 
-    A restarted reader must supply the clock saved with the original birth.
-    An unclocked journal remains diagnostic when the census needs exclusion.
+    Outside-scope rows already carry the classifier's pre-observer proof.
+    Unavailable identities need their own age and private-selector checks;
+    unknown rows and unverified parent edges never gain that classification.
     """
+    if (not snapshot or getattr(snapshot, "unknown", {})
+            or getattr(snapshot, "unverified_parents", ())):
+        return False
+    if _census_complete(snapshot):
+        return True
+    if (not sys.platform.startswith("linux")
+            or getattr(snapshot, "status", None) not in {"partial", "complete"}):
+        return False
+    outside = getattr(snapshot, "outside_scope", {})
+    unavailable = getattr(snapshot, "identity_unavailable", {})
+    observer = getattr(snapshot, "observer", None)
+    if not (outside or unavailable) or not isinstance(observer, Mapping):
+        return False
+    clock = _clock_for_birth(observer.get("birth"), observer.get("clock"))
+    if (clock is None or clock != getattr(snapshot, "topology_clock", None)
+            or getattr(snapshot, "topology_scope", None) != {
+                "boot_id": clock["boot_id"], "pidns_inode": clock["pidns_inode"]}):
+        return False
+    birth = linux_birth_scope(observer.get("birth"))
+    if birth is None:
+        return False
+    for pid in unavailable:
+        row = getattr(snapshot, "topology", {}).get(pid)
+        if (not isinstance(row, Mapping) or row.get("pid") != pid
+                or pid == observer.get("pid") or pid in snapshot
+                or row.get("kind") not in {"live", "exited"}
+                or any(type(row.get(key)) is not int or row[key] < 0
+                       for key in ("parent_pid", "process_group", "session_id"))
+                or type(observer.get("pgid")) is not int
+                or type(observer.get("session")) is not int):
+            return False
+        tick = row.get("start_ticks")
+        if (not isinstance(tick, str) or not tick.isascii() or not tick.isdigit()
+                or int(tick) >= int(birth[0]) or row["parent_pid"] == observer.get("pid")
+                or row["process_group"] == observer["pgid"]
+                or row["session_id"] == observer["session"]):
+            return False
+    return True
+
+
+def _registered_census_complete(snapshot, pid, birth, *, clocks=None, groups=(), sessions=()) -> bool:
+    """Keep original launch evidence when held; otherwise use observer scope."""
+    original = _linux_observed_birth_clocks if clocks is None else clocks
+    if original.get((pid, birth)) is None:
+        return _observer_census_complete(snapshot)
     return _scoped_linux_census_complete(
-        snapshot, {(pid, birth)},
-        _linux_observed_birth_clocks if clocks is None else clocks,
-        groups=groups, sessions=sessions,
+        snapshot, {(pid, birth)}, original, groups=groups, sessions=sessions,
     )
+
 
 def _classify_linux_census_scope(snapshot, observer_pid, observer_birth, observer_clock) -> None:
     """Classify scope and identity visibility without absence or custody.
@@ -250,6 +296,14 @@ def _classify_linux_census_scope(snapshot, observer_pid, observer_birth, observe
     possible descendant. Keep the topology and the reason: cleanup must still
     qualify it against every retained launch's original clock and birth.
     """
+    observer = snapshot.get(observer_pid)
+    matched = observer is not None and observer.birth == observer_birth
+    snapshot.observer = {
+        "pid": observer_pid, "birth": observer_birth,
+        "clock": _clock_for_birth(observer_birth, observer_clock),
+        "pgid": observer.pgid if matched else None,
+        "session": observer.session if matched else None,
+    }
     if snapshot.status != "partial":
         return
     births = {(observer_pid, observer_birth)}

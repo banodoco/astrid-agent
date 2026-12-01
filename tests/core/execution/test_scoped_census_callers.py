@@ -231,3 +231,90 @@ def test_unavailable_original_clock_survives_other_identity_observations(monkeyp
         assert groups.process_birth_identity(pid) == BIRTH
     assert groups.process_birth_identity(100) == BIRTH
     assert not groups._registered_census_complete(snapshot(), 100, BIRTH)
+
+
+def observer_snapshot(*, fault="none", live=False):
+    sample = snapshot(live=live)
+    observer_birth = BIRTH.replace("ticks:100", "ticks:200")
+    sample[200] = groups._ProcessInfo(200, 1, 200, observer_birth, uid=501, session=200)
+    # Capture the observer's actual original birth/clock through the classifier.
+    sample.status = "partial"
+    sample.unknown = {20: "Linux PID namespace observation unavailable"}
+    sample.outside_scope.clear()
+    groups._classify_linux_census_scope(sample, 200, observer_birth, CLOCK)
+    if fault in {"identity", "younger", "equal", "group", "session", "clock", "parent"}:
+        sample.identity_unavailable = sample.outside_scope
+        sample.outside_scope = {}
+        sample.topology[20]["start_ticks"] = "199"
+        if fault == "younger":
+            sample.topology[20]["start_ticks"] = "201"
+        elif fault == "equal":
+            sample.topology[20]["start_ticks"] = "200"
+        elif fault == "group":
+            sample.topology[20]["process_group"] = 200
+        elif fault == "session":
+            sample.topology[20]["session_id"] = 200
+        elif fault == "parent":
+            sample.topology[20]["parent_pid"] = 200
+        elif fault == "clock":
+            sample.topology_clock["time_ns_inode"] += 1
+    elif fault == "unknown":
+        sample.status = "partial"
+        sample.unknown[30] = "process disappeared during census"
+    elif fault == "parent-edge":
+        sample.status = "partial"
+        sample.unverified_parents = frozenset({30})
+    return sample
+
+
+@pytest.mark.parametrize("fault", ["none", "identity", "younger", "equal", "unknown", "parent-edge",
+                                  "group", "session", "clock", "parent"])
+def test_observer_completeness_keeps_unknown_and_younger_identity_refusals(fault):
+    sample = observer_snapshot(fault=fault)
+    assert groups._observer_census_complete(sample) is (fault in {"none", "identity"})
+    assert not groups._census_complete(sample)
+    assert sample.outside_scope or sample.identity_unavailable
+
+
+@pytest.mark.parametrize("caller", ["group-signal", "host-status", "host-group", "host-descendants", "cleanup-latch"])
+@pytest.mark.parametrize("fault", ["none", "identity", "younger", "unknown"])
+def test_journal_callers_without_retained_clock_use_observer_scope(
+    tmp_path, monkeypatch, original_clock, caller, fault,
+):
+    sample = observer_snapshot(fault=fault, live=caller == "group-signal")
+    groups._linux_observed_birth_clocks.clear()
+    monkeypatch.setattr(groups, "_process_snapshot", lambda: sample)
+    monkeypatch.setattr(host_bootstrap, "_process_snapshot", lambda: sample)
+    signals = []
+    monkeypatch.setattr(platform_helpers.platform, "signal_process", lambda *args: signals.append(args))
+    allowed = fault in {"none", "identity"}
+
+    def decide():
+        if caller == "group-signal":
+            platform_helpers._signal_linux_observed_group(100, groups.platform.TERM, BIRTH)
+            return True
+        if caller == "host-status":
+            return host_bootstrap._registered_host_status({"pid": 100, "process_birth_id": BIRTH}) == "gone"
+        if caller == "host-group":
+            return host_bootstrap._group_survivors(100, leader_birth=BIRTH) == []
+        if caller == "host-descendants":
+            return host_bootstrap._descendant_snapshot(100) == {}
+        path = tmp_path / "latch.json"
+        path.write_text(json.dumps({"pid": 100, "process_birth_id": BIRTH}))
+        return groups.read_cleanup_latch(path) is None
+
+    if allowed or caller == "cleanup-latch":
+        assert decide() is allowed
+    else:
+        with pytest.raises((OSError, host_bootstrap.PackHostBootstrapError)):
+            decide()
+    assert len(signals) == (1 if allowed and caller == "group-signal" else 0)
+
+
+def test_retained_launch_cannot_borrow_the_later_observer_scope(tmp_path):
+    owner, process = bound_owner(tmp_path)
+    sample = observer_snapshot(fault="identity")
+    assert groups._observer_census_complete(sample)
+    assert not groups._tree_census_complete(process, sample)
+    owner._linux_birth_clocks.clear()
+    assert not groups._tree_census_complete(process, sample)
