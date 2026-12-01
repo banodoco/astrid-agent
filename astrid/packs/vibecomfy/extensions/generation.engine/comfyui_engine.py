@@ -100,9 +100,10 @@ class VibeComfyCommands:
     """
 
     def __init__(self, workflow: str = "", lockfile: str | None = None, *, runner: Any = None,
-                 approvals: str | None = None, placement_class: str = "local") -> None:
+                 approvals: str | None = None, placement_class: str = "local", selected_fetch: Any = None) -> None:
         self.workflow, self.lockfile, self.runner = workflow, lockfile, runner
         self.approvals, self.placement_class = approvals, placement_class
+        self.selected_fetch = selected_fetch
 
     def argv(self, step: str) -> list[str]:
         if step == "doctor":
@@ -136,7 +137,7 @@ class VibeComfyCommands:
         self._run("nodes_restore")
 
     def fetch(self, rows: Any) -> None:
-        self._run("fetch")  # per workflow; VibeComfy skips the rows already present
+        self._run("fetch")  # legacy VibeComfy argv-only command transport
 
 
 def _job_dir(job: Any) -> Any:
@@ -147,9 +148,14 @@ def _job_dir(job: Any) -> Any:
 class ComfyUIEngine:
     name = "comfyui"
 
-    def __init__(self, commands: Any = None, models_root: Any = None) -> None:
+    def __init__(self, commands: Any = None, models_root: Any = None, *, selected_asset_target: Any = None) -> None:
         self.commands = commands
         self.models_root = models_root
+        self.selected_asset_target = selected_asset_target
+        self.selected_asset_placement = "local"
+        self.selected_asset_deadline = None
+        self.selected_asset_observer = None
+        self.selected_asset_sources = None
 
     def requirements(self, entry: Any, inputs: Any) -> dict[str, Any]:
         return self.workflow_requirements(_workflows(entry, inputs))
@@ -222,22 +228,47 @@ class ComfyUIEngine:
         """
         if mode not in MODES:
             raise ValueError(f"align mode must be one of {MODES}, not {mode!r}")
+        commands = self.commands or VibeComfyCommands(str(workflow or manifest.get("workflow", "")), manifest.get("lockfile"))
         models_root = Path(manifest.get("models_root") or self.models_root or "")
-        missing = [row for row in manifest.get("models", []) if not _present(models_root, row)]
+        selection = None
+        direct = (isinstance(commands, VibeComfyCommands) and commands.runner is None
+                  and commands.selected_fetch is None)
+        if self.selected_asset_target is not None:
+            options = {"allow_observed": True} if direct else {}
+            selection = self.selected_asset_target.plan_models(manifest, mode, placement=self.selected_asset_placement,
+                sources=self.selected_asset_sources, deadline=self.selected_asset_deadline,
+                observer=self.selected_asset_observer, **options)
+        if selection is not None and mode != "trust":
+            missing = [row for row in manifest.get("models", []) if _key(row) in selection.missing]
+        else:
+            missing = [row for row in manifest.get("models", []) if not _present(models_root, row)]
         result = {"mode": mode, "missing": [_key(r) for r in missing], "fetched": [], "verified": mode != "trust"}
         if mode == "trust":
             result["status"] = "unverified"
             return result
         if mode == "check":
             result["status"] = "ready" if not missing else "missing"
+            if selection is not None:
+                selection.report_observed(result)
             return result
-        commands = self.commands or VibeComfyCommands(str(workflow or manifest.get("workflow", "")), manifest.get("lockfile"))
         commands.nodes_restore((manifest.get("extra") or {}).get("nodes", []))
+        if selection is not None:
+            selection.revalidate(self.selected_asset_target, self.selected_asset_placement, manifest, self.selected_asset_sources)
         if missing:
-            commands.fetch(missing)
+            if selection is not None:
+                # The legacy argv/fetch(rows) interface is not a selected-write
+                # capability: it may fetch the entire workflow on another host.
+                transport = (lambda rows: self.selected_asset_target.fetch_bound_models(
+                    commands.workflow, rows, deadline=self.selected_asset_deadline)
+                ) if direct else getattr(commands, "selected_fetch", None)
+                selection.fetch_missing(transport)
+            else:
+                commands.fetch(missing)
         commands.prepare_deps_sync()
         commands.doctor()
         result.update(fetched=[_key(r) for r in missing], status="ready")
+        if selection is not None:
+            selection.report_observed(result, require_all=True)
         return result
 
     def probe(self, endpoint: str, timeout: float = 5.0) -> dict[str, Any]:
