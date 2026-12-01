@@ -10,7 +10,7 @@ import re
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Mapping, TypedDict
+from typing import Any, Mapping, TypedDict, cast
 
 from .engine_facts import facts
 from .timing import frame_index, smallest_h3_run_at_least
@@ -870,7 +870,7 @@ def prepare_socket_assembly(snapshot: Any, job: Mapping[str, Any], *,
                     resolved[port] = {'value': value}
                 else:
                     resolved[port] = dict(binding)
-            assembly['lowerings'].append({**record, 'provider': owner,
+            cast(list, assembly['lowerings']).append({**record, 'provider': owner,
                 'node_id': f"socket_{owner.replace('_', '__').replace('.', '_')}_{record['id']}",
                 'inputs': resolved, 'ports': dict(fields['ports'])})
         for claim in fields.get('mask_claims', ()):
@@ -883,7 +883,7 @@ def prepare_socket_assembly(snapshot: Any, job: Mapping[str, Any], *,
                 strength = parameters[strength]
             if isinstance(strength, bool) or not isinstance(strength, (int, float)) or not 0 <= strength <= 1:
                 raise ValueError(f'{owner}: mask strength must be between zero and one')
-            assembly['mask_claims'].append({'provider': owner, 'stream': claim['stream'],
+            cast(list, assembly['mask_claims']).append({'provider': owner, 'stream': claim['stream'],
                 'interval': parameters[claim['during']], 'strength': strength})
     return assembly
 

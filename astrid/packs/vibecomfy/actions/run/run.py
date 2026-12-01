@@ -809,7 +809,7 @@ def _after_outputs(spec: Any) -> Any:
     if job.get("execution_context") is not None:
         run_job["execution_context"] = job["execution_context"]
     callback = lambda outputs: engine.finish(run_job, outputs)  # noqa: E731 - the callable carries producer_evidence
-    callback.producer_evidence = row.get("producer_evidence") if row else None
+    setattr(callback, "producer_evidence", row.get("producer_evidence") if row else None)
     return callback
 
 
