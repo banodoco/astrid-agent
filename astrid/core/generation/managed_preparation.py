@@ -574,6 +574,9 @@ class ManagedEnginePreparation:
         if engine.commands is None:
             engine.commands = commands_type(str(canonical_path), str(lockfile), runner=self._command,
                 approvals=str(approval_file), placement_class=self.placement_class)
+            # Bind to this preparation's receipt-owned root, never the global default.
+            from .asset_alignment import selected_target
+            engine.selected_asset_target = selected_target(root=self.root)
         self.check()
         self._alignment_runner = runner
         self._alignment_verification = (canonical_workflow, runner, staged_digests, manifest, receipt)

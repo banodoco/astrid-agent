@@ -36,6 +36,7 @@ from .engine_contracts import (
 )
 from .engine_recipe import load_model_lock, load_recipe, load_recipe_index
 from .model_downloader import _matches, _root_and_destination, _safe_relative, _validate_model
+from . import selected_model_actions as selected_actions
 
 
 class AlignmentError(EngineError):
@@ -306,7 +307,7 @@ def _fetch_model(model: ModelSpec, models_root: Path, *, deadline: float, client
                           bytes=model.bytes, sha256=model.sha256, verified=True, resumed_from_bytes=resumed)
 
 
-def selected_target() -> ManagedAssetTarget:
+def selected_target(*, root=None) -> ManagedAssetTarget:
     from vibecomfy.schema.cache import object_info_cache_path
 
     from .engine_local_endpoint import recorded_engine_root
@@ -319,7 +320,7 @@ def selected_target() -> ManagedAssetTarget:
 
     # This is the same installed-receipt authority used by target selection,
     # without engine_status (which probes and can mutate custody state).
-    registered = recorded_engine_root('comfyui')
+    registered = recorded_engine_root('comfyui') if root is None else root
     if registered is None:
         raise AlignmentError('No installed managed ComfyUI target; install ComfyUI before running astrid generate align')
     root = Path(registered)
@@ -631,6 +632,7 @@ print(json.dumps(asdict(result)))
 def inspect_assets(manifests, target: ManagedAssetTarget, *, observed=None, deadline=None) -> dict[str, Any]:
     from .engine_runner import _disk_anchor
     deadline = deadline or time.monotonic() + 3600
+    selection = selected_actions.SelectedTarget.from_managed(target)
     unique_missing = {}
     entries = []
     code_next_action = None
@@ -643,11 +645,9 @@ def inspect_assets(manifests, target: ManagedAssetTarget, *, observed=None, dead
                                           if gap.get('code') == 'model_lock_incomplete'), None)
             model_rows, pack_rows = [], []
             for model in mode['models']:
-                relative, url = _validate_model(model)
-                _, path = _root_and_destination(str(target.models_root), relative)
-                _safe_path(target.models_root, path)
-                state = 'missing' if not path.exists() else (
-                    'verified' if _matches(path, model, deadline=deadline) else 'mismatch')
+                action = selected_actions.locked_action(selection, model)
+                observation = selected_actions.observe_action(action, deadline=deadline)
+                url, path, state = action.source_url, observation.path, observation.status
                 if state == 'missing':
                     unique_missing[model.destination] = model.bytes
                 model_rows.append({**asdict(model), 'source_url': url, 'target_path': str(path),
@@ -747,6 +747,9 @@ def _check_bundle_alignment_code(pack, state, retry):
 
 
 def _align_selected(manifests, target, *, entry_id, apply, deadline, client=None, installer=None):
+    selection = selected_actions.SelectedTarget.from_managed(target)
+    planned = selected_actions.cli_actions(selection, manifests)
+    selected_actions.require_current_target(selection)
     observed = target.cached_object_info()
     report = inspect_assets(manifests, target, observed=observed, deadline=deadline)
     report['align_command'] = shlex.join(align_argv(entry_id))
@@ -771,10 +774,19 @@ def _align_selected(manifests, target, *, entry_id, apply, deadline, client=None
     if report['disk_check']['status'] == 'blocked':
         raise AlignmentError(f"Insufficient disk for missing locked models: need {report['total_missing_bytes']} bytes, free {report['disk_check']['free_bytes']}; free disk and retry {report['align_command']}")
     target.verify_installation(deadline=deadline)
+    selected_actions.require_current_target(selection)
+    selected_actions.require_same_actions(planned, selected_actions.cli_actions(
+        selected_actions.SelectedTarget.from_managed(target), manifests))
+    by_destination = {row.destination: row for row in planned}
     actions, seen_models, seen_packs = [], set(), set()
     for manifest in manifests:
         for mode in manifest['modes']:
             for model in mode['models']:
+                selected_actions.require_current_target(selection)
+                current = selected_actions.locked_action(
+                    selected_actions.SelectedTarget.from_managed(target), model)
+                if by_destination.get(current.destination) != current:
+                    raise IntegrityError('Selected target, model source or destination changed')
                 if model.destination not in seen_models:
                     try:
                         result = _fetch_model(model, target.models_root, deadline=deadline, client=client)

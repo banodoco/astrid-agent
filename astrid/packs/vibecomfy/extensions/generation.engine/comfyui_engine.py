@@ -147,9 +147,10 @@ def _job_dir(job: Any) -> Any:
 class ComfyUIEngine:
     name = "comfyui"
 
-    def __init__(self, commands: Any = None, models_root: Any = None) -> None:
+    def __init__(self, commands: Any = None, models_root: Any = None, *, selected_asset_target: Any = None) -> None:
         self.commands = commands
         self.models_root = models_root
+        self.selected_asset_target = selected_asset_target
 
     def requirements(self, entry: Any, inputs: Any) -> dict[str, Any]:
         return self.workflow_requirements(_workflows(entry, inputs))
@@ -223,7 +224,24 @@ class ComfyUIEngine:
         if mode not in MODES:
             raise ValueError(f"align mode must be one of {MODES}, not {mode!r}")
         models_root = Path(manifest.get("models_root") or self.models_root or "")
-        missing = [row for row in manifest.get("models", []) if not _present(models_root, row)]
+        selection = None
+        planned = ()
+        if self.selected_asset_target is not None and mode != "trust":
+            import time
+            from astrid.core.generation import selected_model_actions as selected_actions
+            from astrid.core.generation.engine_contracts import IntegrityError
+
+            selection = selected_actions.SelectedTarget.from_managed(self.selected_asset_target)
+            selected_actions.require_current_target(selection)
+            planned = selected_actions.engine_actions(selection, manifest)
+            observations = {action.destination: selected_actions.observe_action(
+                action, deadline=time.monotonic() + 3600) for action in planned}
+            for row in manifest.get("models", []):
+                if observations[_key(row)].status == "mismatch":
+                    raise IntegrityError("managed model bytes differ from the declared digest: " + row["name"])
+            missing = [row for row in manifest.get("models", []) if observations[_key(row)].status == "missing"]
+        else:
+            missing = [row for row in manifest.get("models", []) if not _present(models_root, row)]
         result = {"mode": mode, "missing": [_key(r) for r in missing], "fetched": [], "verified": mode != "trust"}
         if mode == "trust":
             result["status"] = "unverified"
@@ -234,6 +252,10 @@ class ComfyUIEngine:
         commands = self.commands or VibeComfyCommands(str(workflow or manifest.get("workflow", "")), manifest.get("lockfile"))
         commands.nodes_restore((manifest.get("extra") or {}).get("nodes", []))
         if missing:
+            if selection is not None:
+                selected_actions.require_current_target(selection)
+                selected_actions.require_same_actions(planned, selected_actions.engine_actions(
+                    selected_actions.SelectedTarget.from_managed(self.selected_asset_target), manifest))
             commands.fetch(missing)
         commands.prepare_deps_sync()
         commands.doctor()
