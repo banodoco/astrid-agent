@@ -1475,13 +1475,15 @@ def _entry_contribution(entry: Mapping[str, Any], registry: Any = None) -> Any:
 
 def _entry_capabilities(entry: Mapping[str, Any], *, intent: bool = False) -> dict[str, Any]:
     """Project an optional contribution-owned capability mapping."""
+    from astrid.core.extensions.registry import ExtensionRegistry
     from astrid.core.generation import workflows
     from astrid.core.generation.engine_facts import comfyui_facts
 
-    contribution = _entry_contribution(entry)
+    registry = ExtensionRegistry().load()
+    contribution = _entry_contribution(entry, registry)
     if contribution is None:
         raise ValueError(f"workflow capabilities are unavailable for entry {entry['id']!r}")
-    provider = workflows.hook(None, contribution, 'capabilities')
+    provider = workflows.hook(registry, contribution, 'capabilities')
     if provider is None:
         raise ValueError(f"workflow capabilities are unavailable for entry {entry['id']!r}")
     options = {}
@@ -1489,7 +1491,7 @@ def _entry_capabilities(entry: Mapping[str, Any], *, intent: bool = False) -> di
         from inspect import signature
         if 'intent' in signature(provider).parameters:
             options['intent'] = True
-    result = provider(engine=comfyui_facts(), **options)
+    result = provider(engine=comfyui_facts(registry), **options)
     if not isinstance(result, Mapping):
         raise ValueError('workflow capabilities must be a mapping')
     if intent:
@@ -1605,6 +1607,11 @@ def build_entry(entry: Mapping[str, Any], inputs: Mapping[str, Any], job_dir: An
                 check_runtime: bool = False, publish_source: Any = None,
                 execution_context: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
     """Run the entry's ``build`` through the engine's ``prepare``: ``{workflow, bindings, plan, ...}``, or None."""
+    from astrid.core.extensions.registry import ExtensionRegistry
+    from astrid.core.generation.engine_facts import _BUILD_REGISTRY
+
+    if registry is None and entry.get('hooks_declared') and not entry.get('hooks'):
+        registry = ExtensionRegistry().load()
     attached = entry if entry.get('hooks') else attach_hooks(entry, inputs, job_dir, registry=registry)
     if not attached.get('hooks'):
         if execution_context is not None:
@@ -1617,4 +1624,8 @@ def build_entry(entry: Mapping[str, Any], inputs: Mapping[str, Any], job_dir: An
         job['publish_source'] = publish_source
     if execution_context is not None:
         job['execution_context'] = dict(execution_context)
-    return engine_table()[entry.get('engine') or 'comfyui'].prepare(job)
+    token = _BUILD_REGISTRY.set(registry)
+    try:
+        return engine_table()[entry.get('engine') or 'comfyui'].prepare(job)
+    finally:
+        _BUILD_REGISTRY.reset(token)
