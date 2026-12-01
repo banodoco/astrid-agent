@@ -5177,6 +5177,9 @@ def test_linux_descendant_exiting_during_pidfd_bind_is_absent(observed_descendan
 def test_linux_terminal_candidate_ambiguity_never_grants_authority(observed_descendant, monkeypatch, fault):
     owner, groups, initial, fresh, native, zombies, birth, replacement, clock = _linux_terminal_fixture(
         observed_descendant, monkeypatch)
+    if fault in {"empty", "esrch-only"}:
+        # An empty identity/bind ESRCH alone supplies no independent stat witness.
+        monkeypatch.setattr(groups, "_linux_stat_absence_clock", lambda *args, **kwargs: None)
     opened = []
     def no_open(pid):
         opened.append(pid)
@@ -5474,3 +5477,155 @@ def test_terminal_replacement_requires_same_clock_and_private_ancestry(
                                  fresh_census=lambda: groups._census_evidence(fresh))
         assert owner._uncertain is first
     assert set(owner._handles) == {100}
+
+
+def _terminal_stat_enoent(monkeypatch, groups, *, after_stat=lambda: None):
+    original = groups.Path.stat
+
+    def stat(path, *args, **kwargs):
+        if str(path) == "/proc/103/stat":
+            after_stat()
+            raise FileNotFoundError(errno.ENOENT, "candidate independently absent")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(groups.Path, "stat", stat)
+
+
+@pytest.mark.parametrize("when", ["before-bind", "during-bind"])
+def test_linux_terminal_stat_enoent_records_exit_without_admission(observed_descendant, monkeypatch, when):
+    owner, groups, initial, fresh, native, _, birth, _, clock = _linux_terminal_fixture(
+        observed_descendant, monkeypatch)
+    _terminal_stat_enoent(monkeypatch, groups)
+    opened = []
+
+    def gone(pid):
+        opened.append(pid)
+        native.pop(pid)
+        raise ProcessLookupError
+
+    if when == "before-bind":
+        native.pop(103)
+    monkeypatch.setattr(custody.platform, "pidfd_open", gone, raising=False)
+    assert owner.observe_census({103: birth}, census=groups._census_evidence(initial),
+                                fresh_census=lambda: groups._census_evidence(fresh)) == {}
+    record = owner._linux_unadmitted_terminal[103]
+    assert record["witness"] == "same-clock-stat-enoent"
+    assert record["birth_id"] == birth and record["absence_clock"] == clock
+    assert record["capability"] == "NONE" and record["subtree"] == "UNPROVED"
+    assert record["replacement_birth"] is None
+    assert set(owner._handles) == {100} and owner._uncertain is None
+    assert opened == ([] if when == "before-bind" else [103])
+    with pytest.raises(custody.CustodyError, match="retained exact"):
+        owner.signal(103, birth, signal.SIGTERM)
+
+
+@pytest.mark.parametrize("fault", [
+    "none", "exists", "permission", "io", "not-directory", "missing-clock", "unscoped-birth",
+    "wrong-boot", "wrong-pidns", "nonzero-clock", "unavailable-clock", "changed-before", "changed-after",
+])
+def test_linux_terminal_stat_absence_requires_exact_original_clock(monkeypatch, fault):
+    from astrid.core.execution import process_group as groups
+
+    monkeypatch.setattr(groups.sys, "platform", "linux")
+    clock = {"boot_id": "12345678-1234-4234-8234-123456789abc", "pidns_inode": 42,
+             "time_ns_inode": 91, "boottime_offset_ns": 0, "clock_ticks_per_second": 100}
+    birth = "proc-start-ticks:103;boot:" + clock["boot_id"] + ";pidns:42"
+    previous = dict(clock)
+    clocks = [dict(clock), dict(clock)]
+    if fault == "missing-clock":
+        previous = None
+    elif fault == "unscoped-birth":
+        birth = "103"
+    elif fault == "wrong-boot":
+        previous["boot_id"] = "different-boot"
+    elif fault == "wrong-pidns":
+        previous["pidns_inode"] = 43
+    elif fault == "nonzero-clock":
+        previous["boottime_offset_ns"] = 1
+    elif fault == "unavailable-clock":
+        clocks[0] = None
+    elif fault in {"changed-before", "changed-after"}:
+        clocks[0 if fault == "changed-before" else 1]["time_ns_inode"] = 92
+    clock_reads = iter(clocks)
+    monkeypatch.setattr(groups, "_read_linux_clock", lambda: next(clock_reads))
+    observed = []
+
+    def stat(path):
+        observed.append(path)
+        if fault == "exists":
+            return object()
+        errors = {"permission": errno.EACCES, "io": errno.EIO, "not-directory": errno.ENOTDIR}
+        raise OSError(errors.get(fault, errno.ENOENT), "stat witness")
+
+    monkeypatch.setattr(groups, "Path", lambda path: SimpleNamespace(stat=lambda: stat(path)))
+    result = groups._linux_stat_absence_clock(103, birth, previous_clock=previous)
+    assert result == (clock if fault == "none" else None)
+    if fault in {"none", "exists", "permission", "io", "not-directory", "changed-after"}:
+        assert observed == ["/proc/103/stat"]
+    else:
+        assert observed == []
+
+
+@pytest.mark.parametrize("fault", [
+    "first-child", "fresh-child", "first-unknown", "fresh-unknown",
+    "first-younger-unavailable", "fresh-younger-unavailable", "first-unverified-parent",
+    "fresh-unverified-parent", "parent-reuse", "reappeared",
+])
+def test_linux_terminal_stat_enoent_preserves_parent_and_descendant_refusals(
+    observed_descendant, monkeypatch, fault,
+):
+    owner, groups, initial, fresh, native, _, birth, replacement, _ = _linux_terminal_fixture(
+        observed_descendant, monkeypatch)
+    native.pop(103)
+
+    def after_stat():
+        if fault == "parent-reuse":
+            native[100] = {**native[100], "birth_id": replacement}
+
+    _terminal_stat_enoent(monkeypatch, groups, after_stat=after_stat)
+    monkeypatch.setattr(custody.platform, "pidfd_open", lambda *_: pytest.fail("absent candidate admitted"), raising=False)
+    sample = initial if fault.startswith("first-") else fresh
+    if fault.endswith("-child"):
+        sample[104] = groups._ProcessInfo(104, 103, 104, replacement, uid=501, session=104)
+    elif fault in {"first-unknown", "fresh-unknown"}:
+        sample.status = "partial"
+        sample.unknown[104] = "truly unclassified row"
+    elif fault.endswith("-younger-unavailable"):
+        sample.status = "partial"
+        sample.identity_unavailable[104] = "Linux PID namespace observation unavailable"
+        sample.topology[104] = {"pid": 104, "parent_pid": 999, "process_group": 104,
+                                "session_id": 104, "start_ticks": "104", "kind": "live"}
+    elif fault.endswith("-unverified-parent"):
+        sample.status = "partial"
+        sample.unverified_parents = frozenset({104})
+    elif fault == "reappeared":
+        fresh[103] = groups._ProcessInfo(103, 1, 103, birth, uid=501, session=103)
+    with pytest.raises(custody.CustodyError):
+        owner.observe_census({103: birth}, census=groups._census_evidence(initial),
+                             fresh_census=lambda: groups._census_evidence(fresh))
+    assert set(owner._handles) == {100} and owner._uncertain is not None
+    with pytest.raises(custody.CustodyError):
+        owner.signal(103, birth, signal.SIGTERM)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux proc stat witness")
+def test_linux_terminal_stat_absence_observes_a_reaped_native_child():
+    from astrid.core.execution import process_group as groups
+
+    process = subprocess.Popen(
+        [sys.executable, "-I", "-c", "import sys; sys.stdin.buffer.read(1)"],
+        stdin=subprocess.PIPE,
+    )
+    try:
+        birth, clock = groups._capture_linux_birth(groups.process_birth_identity, process.pid)
+        assert clock is not None and groups.linux_birth_scope(birth) is not None
+        assert groups._linux_stat_absence_clock(process.pid, birth, previous_clock=clock) is None
+        process.stdin.close()
+        assert process.wait(timeout=5) == 0
+        assert groups._linux_stat_absence_clock(process.pid, birth, previous_clock=clock) == clock
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+        if process.stdin is not None:
+            process.stdin.close()

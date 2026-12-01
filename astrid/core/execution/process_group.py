@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -410,6 +411,19 @@ def _capture_linux_birth(read, pid: int) -> tuple[str, dict[str, Any] | None]:
     birth = read(pid)
     after = _read_linux_clock()
     return birth, _clock_for_birth(birth, before) if before is not None and before == after else None
+
+
+def _linux_stat_absence_clock(pid: int, birth: str, *, previous_clock=None) -> dict[str, Any] | None:
+    """Witness one absent proc row under its original clock, never its subtree."""
+    clock = _clock_for_birth(birth, previous_clock)
+    if type(pid) is not int or pid <= 0 or clock is None or _read_linux_clock() != clock:
+        return None
+    try:
+        Path(f"/proc/{pid}/stat").stat()
+    except OSError as exc:
+        if exc.errno == errno.ENOENT and _read_linux_clock() == clock:
+            return clock
+    return None
 
 
 def _remember_linux_birth(custody, pid: int, birth: str, clock: Any) -> None:

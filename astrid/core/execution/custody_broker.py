@@ -3594,9 +3594,9 @@ class ProcessCustody:
         from astrid.core.execution.process_group import (
             _capture_linux_birth,
             _linux_later_birth,
+            _linux_stat_absence_clock,
             _zombie_birth_identity,
             linux_birth_scope,
-            process_birth_identity,
             scoped_linux_identity,
         )
 
@@ -3611,25 +3611,35 @@ class ProcessCustody:
         verify_parent()
         if linux_birth_scope(birth) is None:
             raise CustodyError("terminal candidate birth scope unavailable")
-        replacement, clock = None, None
+        replacement, clock, absence_clock = None, None, None
         if _zombie_birth_identity(pid) == birth:
             witness = "exact-zombie"
         else:
-            current, clock = _capture_linux_birth(process_birth_identity, pid)
-            if not _linux_later_birth(
+            def candidate_birth(candidate_pid):
+                row = scoped_linux_identity(candidate_pid)
+                return row["birth_id"] if row is not None else ""
+
+            current, clock = _capture_linux_birth(candidate_birth, pid)
+            previous_clock = getattr(self, "_linux_birth_clocks", {}).get((pid, birth))
+            if _linux_later_birth(
                     birth, current,
-                    previous_clock=getattr(self, "_linux_birth_clocks", {}).get((pid, birth)),
+                    previous_clock=previous_clock,
                     current_clock=clock):
+                witness = "verified-later-birth"
+                replacement = current
+            elif not current and (absence_clock := _linux_stat_absence_clock(
+                    pid, birth, previous_clock=previous_clock)) is not None:
+                witness = "same-clock-stat-enoent"
+            else:
                 raise CustodyError(
                     "census candidate exited before retained admission; terminal evidence unproved"
                     f"; pid={pid}; parent={parent}; birth={birth}; current={current!r}")
-            witness = "verified-later-birth"
-            replacement = current
         verify_parent()
         return {
             "pid": pid, "birth_id": birth, "parent_pid": parent,
             "parent_birth": parent_birth, "witness": witness,
             "replacement_birth": replacement, "replacement_clock": clock,
+            "absence_clock": absence_clock,
             "capability": "NONE", "subtree": "UNPROVED",
         }
 
