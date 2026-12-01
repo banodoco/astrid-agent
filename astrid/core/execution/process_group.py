@@ -468,12 +468,15 @@ def _can_refresh_reaped_root(process, snapshot) -> bool:
     birth = getattr(process, "_astrid_process_birth", None)
     if (not sys.platform.startswith("linux") or not isinstance(custody, ProcessCustody)
             or custody.process is not process or custody._uncertain is not None
-            or type(process.returncode) is not int or linux_birth_scope(birth) is None
+            or linux_birth_scope(birth) is None
             or not isinstance(snapshot, _Census) or snapshot.status != "partial"):
         return False
     entry = custody._handles.get(pid)
     if (entry is None or entry[0] != birth or entry[1] is None
-            or snapshot.unknown.get(pid) != "process disappeared during census"
+            or snapshot.unknown.get(pid) not in {
+                "process disappeared during census",
+                "Linux process incarnation or topology changed across census",
+            }
             or pid in snapshot or pid in snapshot.topology or pid in snapshot.unverified_parents
             or snapshot.exited.get(pid) not in (None, birth)):
         return False
@@ -482,10 +485,17 @@ def _can_refresh_reaped_root(process, snapshot) -> bool:
     # The original sample remains partial; the caller must validate a fresh one.
     unresolved = (set(snapshot.unknown) | set(snapshot.unverified_parents)) - {pid}
     groups, sessions = _linux_private_selectors(process)
-    return _scoped_linux_rows_excludable(
+    if not _scoped_linux_rows_excludable(
         snapshot, births, getattr(custody, "_linux_birth_clocks", {}), unresolved,
         groups=groups, sessions=sessions,
-    )
+    ):
+        return False
+    # A retained pidfd can already prove exit while the direct child remains
+    # waitable. Only its owner may reap it; the fresh census still has to prove
+    # descendant coverage after this one lifetime transition.
+    if process.returncode is None:
+        process.poll()
+    return type(process.returncode) is int
 
 
 def _linux_parent_edge(parent: int, parent_birth: str, child: int, child_birth: str, *,

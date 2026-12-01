@@ -851,3 +851,65 @@ def test_linux_root_only_cleanup_avoids_empty_descendant_signal_sweeps(tmp_path,
     assert len(calls) >= 5 and all(result == 0 for result in calls[3:])
     assert owner._linux_final_dispositions == {(100, _BOUND)}
     assert not getattr(process, "_astrid_tree_uncertain", None)
+
+
+@pytest.mark.parametrize("fault", ["already-reaped", "owner-reaps", "still-running", "permission",
+                                    "missing-clock", "missing-handle", "unknown-row", "unverified-edge",
+                                    "fresh-unknown", "fresh-private", "fresh-root"])
+def test_owner_reaped_root_transition_allows_only_one_verified_refresh(tmp_path, monkeypatch, fault):
+    owner, process = _modeled_bound_owner(tmp_path, monkeypatch, reaped=fault == "already-reaped")
+    process._astrid_tree_members = {100: _BOUND}
+    initial, fresh, final = _scoped_snapshot(), _scoped_snapshot(), _scoped_snapshot()
+    initial.unknown[100] = "Linux process incarnation or topology changed across census"
+    polls = []
+
+    def poll():
+        polls.append(True)
+        if fault != "still-running":
+            process.returncode = 7
+        return process.returncode
+
+    process.poll = poll
+    monkeypatch.setattr(owner, "retained_incarnation_exited", lambda pid, birth: (pid, birth) == (100, _BOUND))
+    monkeypatch.setattr(owner, "signal", lambda *_a, **_k: pytest.fail("refresh authorized signal"))
+    monkeypatch.setattr(groups.platform, "pidfd_open", lambda *_: pytest.fail("refresh authorized admission"))
+    if fault == "permission":
+        initial.unknown[100] = "permission denied"
+    elif fault == "missing-clock":
+        owner._linux_birth_clocks.clear()
+    elif fault == "missing-handle":
+        owner._handles.clear()
+    elif fault == "unknown-row":
+        initial.unknown[103] = "truly unclassified"
+    elif fault == "unverified-edge":
+        initial.unverified_parents = frozenset({103})
+    elif fault == "fresh-unknown":
+        fresh.unknown[103] = "truly unclassified"
+    elif fault == "fresh-private":
+        fresh[103] = groups._ProcessInfo(103, 1, 100, _BOUND.replace("ticks:100", "ticks:103"),
+                                       uid=501, session=100)
+    elif fault == "fresh-root":
+        fresh.unknown[100] = initial.unknown[100]
+    samples = [initial, fresh, final]
+    reads = []
+
+    def snapshot():
+        reads.append(True)
+        return samples[len(reads) - 1]
+
+    monkeypatch.setattr(groups, "_process_snapshot", snapshot)
+    if fault in {"already-reaped", "owner-reaps"}:
+        groups.verify_tree_absent(process)
+        assert len(reads) == 3
+        assert owner._linux_final_dispositions == {(100, _BOUND)}
+        assert not getattr(process, "_astrid_tree_uncertain", None)
+    else:
+        with pytest.raises(groups.CleanupUncertainError):
+            groups.verify_tree_absent(process)
+        assert len(reads) == (2 if fault.startswith("fresh-") else 1)
+        assert process._astrid_tree_uncertain
+        assert not owner._linux_final_dispositions
+    assert initial.status == "partial" and 100 in initial.unknown
+    assert not groups._tree_census_complete(process, initial)
+    if fault == "owner-reaps":
+        assert process.returncode == 7 and polls

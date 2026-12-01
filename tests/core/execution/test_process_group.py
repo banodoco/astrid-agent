@@ -1699,3 +1699,43 @@ def test_held_child_birth_identity_names_an_exited_unreaped_child(monkeypatch):
     assert groups.held_child_birth_identity(7) == "boot:123"
     monkeypatch.setattr(groups, "_zombie_birth_identity", lambda *_: "")
     assert groups.held_child_birth_identity(7) == ""
+
+
+@linux_only
+def test_native_wait_reaps_owned_zombie_before_bounded_census_refresh(monkeypatch):
+    owner, process = _bound_sleeper()
+    birth = process._astrid_process_birth
+    clock = owner._linux_birth_clocks[(process.pid, birth)]
+    observer = groups.scoped_linux_identity(os.getpid())
+    assert observer is not None and clock is not None
+    row = groups._ProcessInfo(observer["pid"], observer["parent_pid"], observer["process_group"],
+                              observer["birth_id"], uid=observer["uid"], session=observer["session_id"])
+    samples = [groups._Census({row.pid: row}) for _ in range(4)]
+    for sample in samples:
+        sample.topology_clock = dict(clock)
+        sample.topology_scope = {"boot_id": clock["boot_id"], "pidns_inode": clock["pidns_inode"]}
+    initial = samples[0]
+    initial.status = "partial"
+    initial.unknown[process.pid] = "Linux process incarnation or topology changed across census"
+    reads = []
+
+    def snapshot():
+        reads.append(True)
+        return samples[len(reads) - 1]
+
+    try:
+        _exit_without_reaping(process)
+        assert process.returncode is None
+        assert groups._zombie_birth_identity(process.pid) == birth
+        monkeypatch.setattr(groups, "_process_snapshot", snapshot)
+        assert groups.observe_tree(process) == {}
+        groups.verify_tree_absent(process)
+        assert process.returncode == -signal.SIGKILL
+        assert len(reads) == 4
+        assert (process.pid, birth) in owner._linux_final_dispositions
+        assert process.pid in initial.unknown and initial.status == "partial"
+        assert not groups._census_complete(initial)
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait(timeout=5)
