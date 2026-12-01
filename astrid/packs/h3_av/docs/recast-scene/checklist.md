@@ -95,7 +95,7 @@ Guide: Recast skill S3 — Choose a method.
 ## S4 — Source material
 Guide: Recast skill S4 — Source material.
 
-Copy the S0.6 placement exactly into `--placement` for both image-generation routes, including an attached target's URL; if no placement was chosen, use `local`.
+Resolve the creator's placement before either image-generation route. If S0.6 has no placement, ask the creator to choose one and record it there; then copy it exactly into `--placement` for both routes, including an attached target's URL.
 
 | ID | Task | Done when | Progress |
 | --- | --- | --- | --- |
