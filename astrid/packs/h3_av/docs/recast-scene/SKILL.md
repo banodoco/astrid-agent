@@ -63,38 +63,48 @@ shot plans:
 
 Resolve every `unplanned`, `invalid` and `not_approved` item before edit lock.
 `K` (keep) shots do not need take approval. Show the creator the revised cut
-and ask for explicit approval of the named revision before locking picture.
-This edit-lock gate protects final picture takes; source references and voice
-work may already have happened (see S4–S5).
+and ask for explicit approval of the named revision before edit lock. The S5
+voice gate protects making final picture takes; edit lock follows assembly
+and protects the sound pass.
 
 ## S8 — Sound
 
 After edit lock, make the replacement dialogue intelligible and coherent with
-the scene. Before considering SAM Audio, inspect the original and take audio
-with `astrid generate describe FILE --json`; record which source is original
-scene audio and which is the generated take. If separating dialogue from the
-original scene audio is useful, use SAM Audio only after a dry run on the
-creator's own placement:
+the scene. Before considering SAM Audio, inspect the original audio with
+`astrid generate describe FILE --json`. The bundled
+[`sam-audio-separation.api.json`](../workflows/sam-audio-separation.api.json)
+workflow has one `LoadAudio` input (`input.wav`) and a text `description` on
+`SAMAudioTextSeparator`; it has no take-audio/reference input. To separate a
+sound from the original, supply that original audio and a description such as
+`man speaking`, following the inspected workflow inputs. Use this only after
+a dry run on the creator's own placement:
 
 ```sh
 "${XDG_DATA_HOME:-$HOME/.local/share}/astrid/run-astrid" generate workflow FILE --placement TARGET --inputs-json INPUTS.json --dry-run --json
 ```
 
-Supply the original scene audio as the source audio and the take audio as the
-target/reference audio, following the workflow's declared inputs. The saved
-residual output is the bed (original sound with the target removed); the saved
-target output is the isolated take/voice. Use the residual as the scene bed
-and the target as dialogue, and mute the take's original audio when placing
-the take video so it is not doubled. Record readiness exactly: blocked,
+The workflow saves `audio/sam_residual` (everything except the described
+sound) and `audio/sam_target` (the isolated described sound). Use residual as
+the scene bed. The target is the isolated sound from the original, for
+inspection; it is not the replacement take. Use the generated take's own
+audio as the replacement dialogue and mute the take video's original audio so
+it is not doubled. Record readiness exactly: blocked,
 unreachable, and unresolved-model are distinct outcomes, and retain the
 reported issues. In particular, the pinned fixture leaves
 `facebook/sam-audio-large` unresolved; do not describe that as ready or claim
-a live SAM result. Live proof remains unproven here; see Plan 56's WS-L.
+a live SAM result. Live proof remains unproven here; see [Plan 56 WS-L](https://github.com/banodoco/astrid-dev/blob/main/plans/56-workflow-setup/tasks.md#L39), the owner-run live separation with target and residual outputs.
 
 Listen for residual speech in the bed, missing or surviving words in the
 isolated target, dialogue level, room tone, and audible seams at every edit.
-Loop or extend the bed to cover the edit and use an FFmpeg crossfade at joins
-where a hard seam is audible; listen again across each join. Choose music and
+For example, loop a residual bed to the edit duration, then crossfade adjacent
+bed segments with FFmpeg and listen across the join:
+
+```sh
+ffmpeg -stream_loop -1 -i residual.wav -t DURATION -c:a pcm_s16le bed-loop.wav
+ffmpeg -i bed-a.wav -i bed-b.wav -filter_complex "[0:a][1:a]acrossfade=d=0.5:c1=tri:c2=tri[out]" -map "[out]" bed-crossfaded.wav
+```
+
+Choose music and
 sound effects only when they support the scene and are cleared for use. The
 generation pack's `Generate Audio` action supports music; use a separate
 sound-effects pack only if one is installed. Do not imply a dedicated SFX
