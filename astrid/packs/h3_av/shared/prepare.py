@@ -271,9 +271,26 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
     """Freeze path-free job semantics separately from prepared file bindings."""
     from .generation import GenerationInputs, LIMITS
     from .compile import _reference_port_order
-    from .request_v2 import continuation_prefix_conflict, effective_settings, json_times
+    from .request_v2 import FPS, continuation_prefix_conflict, effective_settings, json_times, resolve_time
     from .stages import stable_digest
     value = resolved.value
+    prompt = value["prompt"]
+    if isinstance(prompt, list):
+        end_frame = int(Fraction(value["duration"]) * FPS)
+        segments = []
+        for index, segment in enumerate(prompt):
+            path = f"prompt[{index}].during"
+            try:
+                span = [resolve_time(t, clock=FPS, end=end_frame, path=f"{path}[{i}]")
+                        for i, t in enumerate(segment["during"])]
+            except H3RequestError as exc:
+                raise PreparationError(str(exc)) from exc
+            if span[1] <= span[0]:
+                raise PreparationError(f"{path} must have end > start")
+            segments.append({"authored_index": index, "interval": span, "text": segment["text"]})
+        # The sort is stable; each authored span (including overlap or gaps)
+        # remains independently inspectable on the final delivery clock.
+        prompt = sorted(segments, key=lambda row: row["interval"][0])
     prefix_conflict = continuation_prefix_conflict(value["media"], value.get("continuation", False), value.get("duration"))
     if prefix_conflict:
         raise PreparationError(prefix_conflict)
@@ -304,6 +321,7 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
             conditioning.append({"occurrence": occurrence, "id": name, "asset": item["asset"],
                                  "modality": item.get("modality"), "use": item.get("use", "conditioning"),
                                  **({"audio": item["audio"]} if "audio" in item else {}),
+                                 **({"for": item["for"]} if "for" in item else {}),
                                  "streams": copy.deepcopy(item.get("resolved_streams", {}))})
             continue
         for stream in (("video",) if item.get("modality") == "image" else
@@ -388,7 +406,7 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
     job = asdict(GenerationInputs(
         canvas={**value.get("canvas", {"width": DEFAULT_SIZE[0], "height": DEFAULT_SIZE[1]}),
                 "fps": 24, "sample_rate": 48000, "frames": int(Fraction(value["duration"]) * 24)},
-        placed=tuple(placed), grants=tuple(grants), conditioning=tuple(conditioning), prompt=value["prompt"],
+        placed=tuple(placed), grants=tuple(grants), conditioning=tuple(conditioning), prompt=prompt,
         model={"base": settings.get("model"), "adapters": [settings["adapter"]] if settings.get("adapter") else []},
         sampling={**{key: val for key, val in settings.items() if key not in {"model", "adapter"}}, "seed": pass_seed},
         passes=({"id": "pass-1"},), branches=({"id": "omni", "encoder": "Omni"},)))
