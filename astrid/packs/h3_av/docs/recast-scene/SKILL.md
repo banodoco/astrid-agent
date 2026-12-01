@@ -71,8 +71,9 @@ need independent shots and plans because their intended changes differ. For each
 shot write a [shot plan](../../../timeline/docs/shots/SKILL.md#shot-plans) with
 the on-screen people, line label, intent, check and inputs (references, masks
 and voice slice as available). The `line` is a label; put the actual script in
-the shot's `voiceover_script` text. Use the S2 checklist items to track the map
-and plans. Track this stage with checklist items S2.1–S2.4. At the cadence recorded in the checklist, use [Look, report, get feedback](#look-report-get-feedback).
+the shot's `voiceover_script` text. For a redub, choose its prompt from the
+actual script and intended edit, not the label. Use the S2 checklist items to
+track the map and plans. Track this stage with checklist items S2.1–S2.4. At the cadence recorded in the checklist, use [Look, report, get feedback](#look-report-get-feedback).
 
 ## S3 — Choose a method
 
@@ -89,7 +90,7 @@ performance and reuse the same character and voice references across shots.
 | --- | --- | --- | --- | --- | --- |
 | **V** — voice over | Speech is heard without the speaker's mouth on screen | Picture can stay while the voice changes | Words or timing may not fit the cut | Does the line belong over this picture? | Make and place the voice in S5. |
 | **LC** — lip sync by continuation | Real talking footage exists and the cut can grow | Keeps the filmed lead-in and extends the performance | Extra words, a repeated lead-in or a change in likeness | Can this cut grow, and does the performance feel right? | Inspect `h3:continuation`. |
-| **LM** — lip sync by mask | New speech must fit the real shot's frames | Preserves the rest of the filmed performance | Mask edges, sync or a clipped last word | Does the mouth and voice feel right in this length? | Inspect `h3:fixed-audio-redub` or `h3:shot-fixed-audio-redub`. |
+| **LM** — lip sync by mask | New speech must fit the real shot's frames | Preserves the rest of the filmed performance | Mask edges, sync or a clipped last word | Does the mouth and voice feel right in this length? | Inspect the resolved prompt in `h3:shot-fixed-audio-redub`; if the shot's `line` label does not itself guide the edit, use `h3:fixed-audio-redub` with an explicit prompt from `voiceover_script`. |
 | **R** — region replace | A reflection, object or other region must change | Protects footage outside the mask | Mask or reference may fail across motion | Is the replacement right throughout the shot? | Inspect `h3:regional-mask`; use separate passes if needed. |
 | **M** — still to motion | A still or design frame must move | Makes a new beat from available picture | Motion or sound may be unwanted | Is the movement appropriate? | For a silent reaction use the [S4 workaround](#s4--source-material); otherwise inspect `h3:first-frame-via-still`. |
 | **E** — extend | Real footage is too short for the words or beat | Adds time while retaining a captured prefix | Continuity and timing may drift | How much can the cut grow? | Inspect `h3:continuation`. |
@@ -168,7 +169,12 @@ Work in scene order, one shot at a time. For each:
    and whether a continuation's lead-in belongs in it.
 2. Choose the appropriate recipe with the [H3 shot guide](../SKILL.md). Inspect
    its holes with `astrid generate templates show` and record required values and
-   their sources in the shot plan. The guide owns request-building.
+   their sources in the shot plan. For redubs, check the resolved prompt before
+   continuing: `h3:shot-fixed-audio-redub` takes it from the shot's `line`, while
+   the script is stored separately in `voiceover_script`. If that line is only
+   a label, use `h3:fixed-audio-redub` and fill `prompt` explicitly from the
+   intended script/edit; keep the selected `inputs.voice.media` and
+   `inputs.voice.range` as the voice and slice. The guide owns request-building.
 3. Inspect mask edges across the shot and listen to the chosen voice slice.
    Check that it fits, including the last word and syllable. Dry-run the filled
    recipe and resolve named refusals before making a take.
