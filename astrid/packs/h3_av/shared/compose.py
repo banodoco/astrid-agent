@@ -182,6 +182,7 @@ def _has_continuation_video(preparation: Mapping[str, Any]) -> bool:
     if isinstance(job, Mapping):
         video = [row for row in job.get("placed", ()) if row.get("stream") == "video"]
         return (len(video) == 1 and video[0].get("modality") == "video"
+                and video[0].get("source_offset") == 0
                 and video[0]["interval"][0] == 0
                 and video[0]["interval"][1] < job["canvas"]["frames"])
     request = preparation.get("request", {})

@@ -1142,6 +1142,31 @@ def test_native_v2_captured_continuation_with_timed_guide_refuses(tmp_path):
     assert not list((tmp_path / "invalid").rglob("workflow.py"))
 
 
+@pytest.mark.parametrize("frames", [5, 7])
+def test_trimmed_occurrence_coverage_keeps_general_ownership_composition(tmp_path, monkeypatch, frames):
+    """A source trim at timeline zero is not the native source-origin prefix."""
+    from copy import deepcopy
+
+    prepared = {
+        "request": {"version": 2, "duration": frames / 24, "media": [
+            {"role": "timeline", "modality": "video", "range": [1 / 24, 3 / 24]}]},
+        "job": {"canvas": {"frames": frames}, "placed": [
+            {"stream": "video", "modality": "video", "interval": [0, 2], "source_offset": 1}]},
+        "mask_schedule": {}, "media": {"width": 32, "height": 32},
+    }
+    coverage = {"fps": 24, "frames": frames, "width": 32, "height": 32}
+    monkeypatch.setattr(compose_module, "_video_coverage", lambda path: coverage)
+    arguments = {"generated_video": tmp_path / "generated.mkv", "generated_audio": None}
+    assert compose_module._validate_generated_coverage(preparation=prepared, **arguments) == {"video": coverage}
+
+    # A true source-origin prefix still has to meet the 39-frame minimum.
+    prefix = deepcopy(prepared)
+    prefix["job"]["placed"][0]["source_offset"] = 0
+    prefix["request"]["media"][0]["range"] = [0, 2 / 24]
+    with pytest.raises(CompositionError, match="at least 39 source frames"):
+        compose_module._validate_generated_coverage(preparation=prefix, **arguments)
+
+
 def test_native_prefix_144_frame_standin_composes_exact_pixels_and_pcm(tmp_path):
     """Prepare/compile a public native job, then compose a contrasting stand-in."""
     from array import array
