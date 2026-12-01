@@ -302,13 +302,23 @@ At the cadence recorded in the checklist, use [Look, report, get feedback](#look
 Review the complete named revision from beginning to end in the App. Check
 that the picture, dialogue, music and effects work together, that no source
 audio is doubled, and that words, levels, cuts and continuity hold through
-the ending. If the creator cannot use the App or asks for a render, render
-that exact revision: make a render copy with
-`timelines duplicate T --project P --revision REV --slug review-REV`, then
-render that copy with `timelines render review-REV --project P --wait --json`.
-The duplicate command's `--revision` selects the saved source revision; the
-render guide documents the [supported render command](../../../rendering/actions/render/STAGE.md).
-Identify both the source revision and render media ID. Ask for explicit approval of
+the ending. If the creator cannot use the App or asks for a render, first run
+`timelines list --project P --json` and record the timeline's version V. Then
+run `timelines history T --project P --json` and confirm its current head is
+the revision to review (A). If A is the head, render with
+`timelines render T --project P --expected-version V --wait --json`. The
+expected-version pin fails before admission if the timeline changes; after a
+successful render, verify its receipt/provenance names A as
+`parent_revision_id` before reporting that it shows A. See the [render guide](../../../rendering/actions/render/STAGE.md).
+
+If A is older than the current head, there is no direct historical-revision
+render command. You may try `timelines duplicate T --project P --revision A --slug review-A`
+to copy it, but duplication can fail when the saved revision's dependencies
+cannot be copied. Report any failure and do not claim a partial copy succeeded.
+A successful duplicate has a different timeline/revision identity; do not
+render or present it as A, and do not substitute the current head. A render is
+exact only when its receipt confirms `parent_revision_id` is A.
+Ask for explicit approval of
 the named final revision (or rendered media ID); silence is not approval.
 Record delivery destination and the delivered revision or media ID; agree its
 format, aspect ratio, platform, and destination, add captions if wanted, and
@@ -332,7 +342,7 @@ S10.1–S10.3. At the cadence recorded in the checklist, use [Look, report, get 
 
 ## Look, report, get feedback
 
-Follow the timeline skill's [Look and report](../../../timeline/docs/SKILL.md#look-and-report) loop: use `timelines visualize` to inspect the saved revision, then report what changed, the revision and range, and the constructed editor link below. If a render is needed, use the exact-revision copy and render route in [S9](#s9--final-review-and-delivery).
+Follow the timeline skill's [Look and report](../../../timeline/docs/SKILL.md#look-and-report) loop: use `timelines visualize` to inspect the saved revision, then report what changed, the revision and range, and the constructed editor link below. If a render is needed, use S9's version-pinned route when the requested revision is still head. A copied older revision has a different identity and is not an exact render of the original; report that limitation instead of substituting it or the current head.
 
 Look and listen to the changed range first when possible. Report what changed,
 what you checked or could not check and why, the timeline revision and time
