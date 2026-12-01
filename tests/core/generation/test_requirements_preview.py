@@ -512,3 +512,15 @@ def test_public_plan_transport_does_not_change_single_next_action(public_case):
     assert GenerationReadinessError(joined).to_envelope()["plan"] == value
     with pytest.raises(ValueError, match="ladder cannot opt into the strict setup contract"):
         readiness_envelope(target=legacy["target"], ladder=ladder, plan=value, attempt_count=0)
+
+
+def test_retry_retains_ambiguous_source_declarations():
+    # A read-only recovery command must not hide a conflicting requested ref.
+    raw = [SAM_REPO + "@main", SAM_REPO + "@" + "a" * 40]
+    args = SimpleNamespace(add=raw, add_model=[], consent=[])
+    plan = {"target": {"placement_class": "local"}, "requirements": [
+        {"kind": "node", "node": {"repo": SAM_REPO, "commit": SAM_COMMIT},
+         "approval": {"record": {"approval_sha256": "fixture"}}}]}
+    retry = requirements._retry_argv(args, Path("workflow.json"), plan, consent_valid=True)
+    assert [retry[i + 1] for i, part in enumerate(retry) if part == "--add"] == raw
+    assert "--apply" not in retry
