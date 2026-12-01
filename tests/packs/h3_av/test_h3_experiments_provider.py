@@ -184,3 +184,152 @@ def test_offset_pinned_typed_graph_cpu(tmp_path, monkeypatch):
     assert {'repository': REPO, 'commit': PIN, 'classes': [CLASSES['timeline_offset']]} in result['provider_requirements']['nodes']
     assert result['socket_assembly']['receipt_labels']['combination_status'] == 'untested'
     assert result['contribution_snapshot_digest'] == job['contribution_snapshot']['digest']
+
+
+def test_group_installed_experiments_reach_public_intent_and_remove_cleanly(tmp_path, monkeypatch):
+    """Use the exact external pack bytes and the real group/host admission path."""
+    import shutil
+
+    from astrid.core.extensions.registry import ExtensionRegistry
+    from astrid.core.generation import entries
+    from astrid.core.generation.engine_facts import comfyui_facts
+    from astrid.core.pack.identity import pack_digest, read_pin
+    from astrid.core.pack.install import PackInstallError
+    from astrid.core.pack.transaction import install_group, read_group
+    from astrid.packs.h3_av.shared.contributions import host_provider_inputs
+    from tests.core.pack.test_transaction import Repository, accepted_refresh, install
+    from tests.packs.h3_av.test_provider_snapshot_integration import _document, _image
+
+    monkeypatch.delenv('ASTRID_PACKS_PATH', raising=False)
+    pack_id = 'h3_experiments'
+    identifiers = {f'{pack_id}.{key}' for key in CLASSES}
+    collection = Path.home() / 'Astrid/packs'
+    repository = Repository(tmp_path / 'experiments-repository')
+    candidate = repository.work / 'packs' / pack_id
+    receipt = json.loads((FIXTURE / 'source.json').read_text(encoding='utf-8'))
+    # Publish only the source receipt's authored bytes, never generated pycache
+    # or a rewritten manifest. The local Git source is a test venue, not the
+    # approved production release pin.
+    for relative, expected in receipt['blobs'].items():
+        target = candidate / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(PACK / relative, target)
+        data = target.read_bytes()
+        assert hashlib.sha1(f'blob {len(data)}\0'.encode() + data).hexdigest() == expected
+    repository.publish()
+    digest = pack_digest(candidate)
+    consent = []
+    options = dict(packs={pack_id: f'packs/{pack_id}'},
+                   expected_digests={pack_id: digest}, refresh=accepted_refresh)
+    request_path = tmp_path / 'request.json'
+    document = _document(request_path)
+    document['settings']['seed'] = 123
+    request_path.write_text(json.dumps(document), encoding='utf-8')
+    image = _image(tmp_path / 'palette.png')
+    values = {'request': str(request_path), 'asset_map': {'palette.png': str(image)}}
+
+    def public_projection(name):
+        description = entries.describe_entry('h3', mode='i2v', intent=True)
+        entry = entries.find_entry('h3')
+        assert entry is not None
+        output = tmp_path / name
+        built = entries.build_entry(entry, values, output)
+        assert built is not None
+        compilation = json.loads(
+            (output / 'h3/retained-compilation/compilation.json').read_text(encoding='utf-8'))
+        job = built['plan']['resolved_job']
+        snapshot = job['contribution_snapshot']['document']
+        return description, snapshot, _api(compilation)
+
+    baseline, base_snapshot, base_graph = public_projection('before')
+    assert identifiers.isdisjoint(baseline['capabilities'])
+    assert identifiers.isdisjoint({p['id'] for p in base_snapshot['providers']})
+    with pytest.raises(PackInstallError) as refused:
+        install(repository, collection, **options,
+                consent=lambda preview: consent.append(preview) or False)
+    assert refused.value.code == 'user_cancelled'
+    assert consent
+    assert pack_id not in read_group(collection).paths
+
+    result = install(repository, collection, **options,
+                     consent=lambda preview: consent.append(preview) or True)
+    assert len(consent) == 2
+    installed = result.paths[pack_id]
+    assert read_group(collection).paths[pack_id] == installed
+    assert pack_digest(installed) == digest
+    pin = read_pin(installed / 'PIN')
+    assert pin['commit'] == repository.commit and pin['digest'] == digest
+    registry = ExtensionRegistry().load()
+    host = comfyui_facts(registry)
+    projected = host_provider_inputs(host)
+    providers = {provider.id: provider for provider in projected.contributions
+                 if provider.id in identifiers}
+    assert set(providers) == identifiers
+    assert projected.selected == projected.used_kinds == ()
+    assert projected.parameters == {}
+    assert MASK_ACTION in projected.admitted_actions
+    for key in CLASSES:
+        identifier = f'{pack_id}.{key}'
+        contribution = registry.resolve('h3_av.provider', identifier)
+        assert contribution.path == installed / 'extensions/h3_av.provider' / f'{key}.yaml'
+        assert host.extension_facts[identifier]['group_identity']['sourceDigest'] == digest
+        assert host.extension_metadata[identifier]['digest'] == contribution.digest
+        assert thaw(providers[identifier].fields) == thaw(_provider(key).fields)
+        # P1-B is metadata-only. Merely having a declared admit reference is
+        # not authorization to run it or to claim the selected capability.
+        assert providers[identifier].admit is None
+        with pytest.raises(ValueError, match='host has not resolved declared admit function'):
+            assemble_snapshot(LIMITS, projected.contributions, selected=[identifier],
+                              admitted_actions=projected.admitted_actions)
+
+    present, present_snapshot, present_graph = public_projection('present')
+    intent = {row['id']: (group['intent'], row) for group in present['intent_index']
+              for row in group['contributions'] if row['id'] in identifiers}
+    assert set(intent) == identifiers
+    for identifier, (line, row) in intent.items():
+        assert line.startswith('Beta') and row['choose_when'] and PIN in row['gives_up']
+        assert present['capabilities'][identifier]['source_ref'] == (
+            providers[identifier].fields['capabilities'][identifier]['source_ref'])
+        assert row['capabilities'] == [{'kind': identifier, 'status':
+            'compiles' if identifier == TIMELINE else 'unavailable'}]
+        assert row['provenance']['digest'] == providers[identifier].provenance['digest']
+    assert [row['id'] for row in present['capabilities']['preprocessing_actions']
+            [MASK_ACTION]['providers']] == [MASK_ACTION]
+    assert identifiers.issubset({row['id'] for row in present_snapshot['providers']})
+    assert identifiers.isdisjoint(present_snapshot['selected'])
+    for field in ('selected', 'node_requirements', 'model_requirements', 'requirements', 'cost', 'footprints'):
+        assert present_snapshot[field] == base_snapshot[field]
+    assert present_graph == base_graph
+    assert not any(row['class_type'] in CLASSES.values() for row in present_graph.values())
+
+    # Use the actual explicit group-removal owner, not a deleted directory or
+    # a fabricated empty registry. This is not the installed-version subset
+    # reconciliation controlled by the separate all-pins guard.
+    install_group(source=repository.bare, packs={}, packs_root=collection,
+                  python_packages={}, remove=(pack_id,), refresh=accepted_refresh)
+    assert pack_id not in read_group(collection).paths
+    assert pack_id in read_group(collection).removals
+    after, after_snapshot, after_graph = public_projection('after')
+    assert identifiers.isdisjoint({p.id for p in host_provider_inputs(comfyui_facts()).contributions})
+    assert after['capabilities'] == baseline['capabilities']
+    assert after['intent_index'] == baseline['intent_index']
+    assert after_snapshot == base_snapshot
+    assert after_graph == base_graph
+
+
+def test_offset_requires_real_worker_source_pin_before_compilation(tmp_path):
+    from astrid.packs.h3_av.shared import engine_facts
+    from astrid.packs.h3_av.shared.errors import CompilationError
+
+    # No test-only custom-node source is inserted in this negative control.
+    assert all(pin.repository != REPO for pin in engine_facts.facts().custom_node_sources().values())
+    provider = _provider('timeline_offset')
+    inputs = ProviderInputs(contributions=(provider,), selected=(provider.id,),
+                            parameters={provider.id: {'forward_seconds': 2.0}})
+    job, bindings = _prepared(tmp_path, provider_inputs=inputs)
+    destination = tmp_path / 'refused'
+    with pytest.raises(CompilationError, match='custom node sources drift') as error:
+        compile_job(job, bindings, destination)
+    assert REPO in str(error.value) and PIN in str(error.value)
+    assert not list(destination.rglob('workflow.py'))
+    assert not (destination / 'compilation.json').exists()
