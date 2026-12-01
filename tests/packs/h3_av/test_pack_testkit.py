@@ -601,3 +601,108 @@ def test_fork_family_refuses_before_child_creation(tmp_path, builder, events):
     assert not (tmp_path / 'scratch/child-created.txt').exists()
     assert not (tmp_path / 'scratch/observed.json').exists()
     assert not receipt.exists()
+
+
+def test_metadata_surface_has_reviewed_decision_for_every_member():
+    from astrid.packs.h3_av.shared.pack_testkit import FILESYSTEM_DECISIONS, filesystem_surface
+    assert filesystem_surface() == FILESYSTEM_DECISIONS.keys()
+    assert all(row['decision'] in ('guarded', 'allowed') and row['reason']
+               for row in FILESYSTEM_DECISIONS.values())
+
+
+@pytest.mark.parametrize('namespace', ['os', 'native', 'os.path'])
+def test_metadata_surface_detects_unreviewed_sibling(monkeypatch, namespace):
+    from astrid.packs.h3_av.shared.pack_testkit import FILESYSTEM_DECISIONS, filesystem_surface
+    module = {'os': os, 'native': __import__(os.name), 'os.path': os.path}[namespace]
+    def unreviewed_metadata(*args, **kwargs):
+        """Read metadata from a file descriptor fd or path."""
+    monkeypatch.setattr(module, 'unreviewed_metadata', unreviewed_metadata, raising=False)
+    prefix = os.name if namespace == 'native' else namespace
+    assert filesystem_surface() - FILESYSTEM_DECISIONS.keys() == {prefix + '.unreviewed_metadata'}
+
+
+def fifth_review_run(tmp_path, builder):
+    adapter = ADAPTER.with_name('fifth_review_regressions.py')
+    receipt = tmp_path / 'receipt.json'
+    result = measure(snapshot(), {'fixture.measurement': f'{adapter}:{builder}'},
+        engine=Path(os.environ['ASTRID_H3_TESTKIT_ENGINE']), scratch=tmp_path / 'scratch', receipt=receipt)
+    return result, receipt
+
+
+@pytest.mark.parametrize('operation', [
+    'fstatvfs', 'pathconf', 'pathconf_fd', 'fpathconf', 'statvfs_fd', 'disk_usage',
+    'fstat_keyword', 'native_stat', 'native_fstatvfs', 'native_pathconf',
+    'listdir_keyword', 'scandir_keyword', 'walk', 'path_stat', 'path_resolve',
+    'access_keyword', 'readlink_keyword', 'getxattr_keyword', 'listxattr_keyword', 'native_entry',
+])
+def test_metadata_families_refuse_home_with_actual_target(tmp_path, monkeypatch, operation):
+    import subprocess
+    home = tmp_path / 'synthetic-home'
+    home.mkdir()
+    directory = operation in ('listdir_keyword', 'scandir_keyword', 'walk')
+    target = home if directory else home / 'marker'
+    if not directory:
+        target.write_text('private')
+    public = home / 'public'
+    public.mkdir()
+    (public / 'link').symlink_to(target)
+    # Native DirEntry probe scans a public directory outside HOME.
+    if operation == 'native_entry':
+        public.rename(tmp_path / 'public')
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    (scratch / 'probe.json').write_text(json.dumps({'target': str(target), 'operation': operation}))
+    monkeypatch.setenv('HOME', str(home))
+    original_run = subprocess.run
+    with target.open('rb') if not directory else open(os.devnull, 'rb') as inherited:
+        def child_run(*args, **kwargs):
+            return original_run(*args, **kwargs, stdin=inherited)
+        monkeypatch.setattr(subprocess, 'run', child_run)
+        result, receipt = fifth_review_run(tmp_path, 'metadata_probe')
+    assert result['status'] == 'refused', result
+    assert f'user-folder read: {target}' in result['findings'], result
+    assert not any(row.startswith('environment read:') for row in result['findings']), result
+    assert not any('TypeError' in row for row in result['findings']), result
+    if operation != 'walk':  # walk swallows OSError; the observer retains the finding.
+        assert not (scratch / 'observed.json').exists()
+    assert not receipt.exists()
+
+
+@pytest.mark.parametrize('operation', ['fstatvfs', 'pathconf', 'pathconf_fd', 'fpathconf', 'fstat_keyword'])
+def test_metadata_r5_scratch_forms_remain_verified(tmp_path, monkeypatch, operation):
+    import subprocess
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    target = scratch / 'marker'
+    target.write_text('inside')
+    (scratch / 'probe.json').write_text(json.dumps({'target': str(target), 'operation': operation}))
+    original_run = subprocess.run
+    with target.open('rb') as inherited:
+        def child_run(*args, **kwargs):
+            return original_run(*args, **kwargs, stdin=inherited)
+        monkeypatch.setattr(subprocess, 'run', child_run)
+        result, receipt = fifth_review_run(tmp_path, 'metadata_probe')
+    assert result['status'] == 'verified compiles', result
+    assert result['findings'] == []
+    assert result['observed']['model_calls'] == result['observed']['baseline_model_calls'] == 1
+    assert result['observed']['output_matches_baseline'] is True
+    assert json.loads(receipt.read_text()) == result
+    assert (scratch / 'observed.json').exists()
+
+
+@pytest.mark.parametrize('builder', ['scratch_api_compatibility', 'direntry_public_surface'])
+def test_metadata_wrappers_preserve_native_public_api(tmp_path, builder):
+    from astrid.packs.h3_av.shared.pack_testkit import FILESYSTEM_DECISIONS
+    result, receipt = fifth_review_run(tmp_path, builder)
+    assert result['status'] == 'verified compiles', result
+    assert result['findings'] == []
+    assert result['observed']['model_calls'] == result['observed']['baseline_model_calls'] == 1
+    assert result['observed']['output_matches_baseline'] is True
+    assert json.loads(receipt.read_text()) == result
+    observed = json.loads((tmp_path / 'scratch/observed.json').read_text())
+    if builder == 'scratch_api_compatibility':
+        assert set(observed) == {name for name, row in FILESYSTEM_DECISIONS.items()
+                                 if row['guard'] in ('path', 'fd', 'scandir')}
+    else:
+        assert set(observed) == {name for name in dir(os.DirEntry) if not name.startswith('_')}
+        assert observed['is_junction'] == 'False'

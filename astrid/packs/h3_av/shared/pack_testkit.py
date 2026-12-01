@@ -8,6 +8,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib.util
+import inspect
+import re
+import shutil
 import json
 import os
 import subprocess
@@ -20,6 +23,130 @@ from .contributions import ContributionSnapshot
 PIN_FILE = Path(__file__).parents[1] / 'testkit/engine.json'
 _FORWARD_HOOK_FIELDS = ('_forward_hooks', '_forward_pre_hooks', '_forward_hooks_with_kwargs',
                         '_forward_pre_hooks_with_kwargs', '_forward_hooks_always_called')
+
+
+# One reviewed decision table, expanded to qualified names present on this Python.
+# Discovery is independent of these decisions: a new API is never auto-allowed.
+# "guarded" rows either install a guard or name the guarded dependency; "allowed"
+# rows explain why they do not read filesystem metadata. See the README boundary.
+def _filesystem_modules():
+    return {'os': os, 'os.path': os.path, os.name: __import__(os.name),
+            'shutil': shutil, 'pathlib.Path': Path, 'os.DirEntry': os.DirEntry}
+
+
+def filesystem_surface():
+    """Inventory this interpreter, including aliases and doc-only C signatures."""
+    support = os.supports_fd | os.supports_dir_fd | os.supports_follow_symlinks
+    parameter = re.compile(r'\b(?:path|paths|fd|fildes|filename|file|top|\w+_fd)\b')
+    found = set()
+    for prefix, module in _filesystem_modules().items():
+        for name in dir(module):
+            value = getattr(module, name)
+            if prefix in ('pathlib.Path', 'os.DirEntry'):
+                if not name.startswith('_'):
+                    found.add(f'{prefix}.{name}')
+                continue
+            if not callable(value) or isinstance(value, type):
+                continue
+            if prefix == 'shutil':
+                if name == 'disk_usage':
+                    found.add(f'{prefix}.{name}')
+                continue
+            try:
+                signature = str(inspect.signature(value))
+            except (ValueError, TypeError):
+                signature = ''
+            if (prefix == 'os.path' or value in support or parameter.search(signature)
+                    or re.search(r'\b(?:path|fd|file descriptor)\b', inspect.getdoc(value) or '', re.I)):
+                found.add(f'{prefix}.{name}')
+    return found
+
+
+def _filesystem_decisions():
+    table = {}
+
+    def rows(prefixes, names, decision, guard, reason):
+        for prefix in prefixes.split():
+            module = _filesystem_modules()[prefix]
+            for name in names.split():
+                if hasattr(module, name):
+                    key = f'{prefix}.{name}'
+                    if key in table:
+                        raise ValueError(f'duplicate filesystem decision: {key}')
+                    table[key] = {'decision': decision, 'guard': guard, 'reason': reason}
+
+    native = f'os {os.name}'
+    rows(native, 'stat lstat statvfs pathconf access readlink getxattr listxattr listdir',
+         'guarded', 'path', 'Check the path (or supported descriptor) before native metadata/enumeration.')
+    rows(native, 'fstat fstatvfs fpathconf', 'guarded', 'fd',
+         'Resolve the descriptor to its actual target before native metadata.')
+    rows(native, 'scandir', 'guarded', 'scandir',
+         'Check enumeration and retain guarded DirEntry methods after the iterator closes.')
+    rows('shutil', 'disk_usage', 'guarded', 'path',
+         'Check filesystem capacity queries, including platforms without statvfs.')
+    rows('os', 'walk fwalk', 'guarded', '',
+         'Delegates to guarded scandir/stat/open; findings survive swallowed OSError.')
+    rows('os.path', 'exists lexists isfile isdir islink ismount getatime getctime getmtime getsize '
+         'samefile sameopenfile realpath isjunction isdevdrive', 'guarded', '',
+         'Delegates to guarded os stat/lstat/fstat/readlink (junction/dev-drive are constant False on POSIX).')
+    rows('pathlib.Path', 'stat lstat exists is_file is_dir is_symlink is_junction is_mount '
+         'is_block_device is_char_device is_fifo is_socket owner group samefile resolve readlink '
+         'iterdir glob rglob walk', 'guarded', '',
+         'Delegates to guarded os metadata/scandir or os.path helpers.')
+    rows('os.DirEntry', 'stat inode is_file is_dir is_symlink is_junction', 'guarded', 'entry',
+         'Check the entry target even for cached and non-following metadata.')
+    rows('os.DirEntry', 'name path', 'allowed', '', 'Already-enumerated path text; no further I/O.')
+
+    rows(native, 'open', 'allowed', '',
+         'Content opening, not metadata; existing open audit and directory-fd wrapper apply.')
+    rows(native, 'chmod fchmod chown fchown lchown link mkdir rename replace rmdir symlink '
+         'unlink remove utime ftruncate truncate setxattr removexattr', 'allowed', '',
+         'Mutation, not metadata reading; existing mutation audit checks apply.')
+    rows('os', 'makedirs removedirs renames', 'allowed', '',
+         'Mutation helpers delegate to audited operations and guarded stat reads.')
+    rows(native, 'mkfifo mknod posix_fallocate posix_fadvise fsync fdatasync', 'allowed', '',
+         'Creation, allocation or flush/advice, not metadata reads; native-I/O limits remain.')
+    rows(native, 'read readv pread preadv write writev pwrite pwritev copy_file_range splice sendfile',
+         'allowed', '', 'Descriptor byte I/O, not metadata; this inventory does not widen native-I/O containment.')
+    rows(native, 'close dup dup2 lockf lseek get_inheritable set_inheritable get_blocking set_blocking',
+         'allowed', '', 'Descriptor lifetime, flags, lock or offset state; no filesystem metadata returned.')
+    rows(native, 'ttyname ptsname device_encoding isatty get_terminal_size tcgetpgrp tcsetpgrp '
+         'posix_openpt grantpt unlockpt login_tty', 'allowed', '',
+         'Terminal device/state operations, not user-folder filesystem metadata.')
+    rows(native, 'pidfd_open eventfd eventfd_read eventfd_write setns timerfd_create '
+         'timerfd_settime timerfd_settime_ns timerfd_gettime timerfd_gettime_ns', 'allowed', '',
+         'Process, namespace, event or timer descriptors; no filesystem metadata.')
+    rows(native, 'chdir fchdir chroot', 'allowed', '',
+         'Changes process location; subsequent metadata/contents operations are observed at their targets.')
+    rows(native, 'posix_spawn posix_spawnp forkpty execv execve', 'allowed', '',
+         'Process execution, not filesystem metadata; existing child-process audit boundary remains.')
+    rows('os', 'execl execle execlp execlpe execvp execvpe _execvpe _spawnvef '
+         'spawnv spawnve spawnvp spawnvpe spawnl spawnle spawnlp spawnlpe', 'allowed', '',
+         'Process helpers, not metadata; delegate to the native execution APIs.')
+    rows('os', 'fdopen', 'allowed', '', 'Stream construction; existing builtin open audit checks apply.')
+    rows(native, 'fspath _path_normpath', 'allowed', '', 'Path representation/normalization only; no I/O.')
+    rows('os', 'fsencode fsdecode _fspath', 'allowed', '', 'Path representation/encoding only; no I/O.')
+    rows('os.path', '_get_sep _check_arg_types _splitext _joinrealpath', 'allowed', '',
+         'Private path helper; _joinrealpath (where present) uses guarded os metadata.')
+    rows('os.path', 'normcase isabs join split splitext splitdrive splitroot basename dirname '
+         'commonprefix normpath abspath relpath commonpath samestat', 'allowed', '',
+         'Path-string or supplied-stat comparison; at most reads process cwd, not file metadata.')
+    rows('os.path', 'expanduser expandvars', 'allowed', '',
+         'String/environment/account expansion; existing provider environment-read observation applies.')
+    rows('pathlib.Path', 'open read_bytes read_text write_bytes write_text', 'allowed', '',
+         'Content streams; delegates to existing guarded builtin/io.open.')
+    rows('pathlib.Path', 'chmod lchmod hardlink_to mkdir rename replace rmdir symlink_to touch unlink',
+         'allowed', '', 'Mutation helpers; existing audit guards and metadata dependencies apply.')
+    rows('pathlib.Path', 'absolute anchor as_posix as_uri cwd drive from_uri full_match is_absolute '
+         'is_relative_to is_reserved joinpath match name parent parents parser parts relative_to root '
+         'stem suffix suffixes with_name with_segments with_stem with_suffix', 'allowed', '',
+         'Path representation/string operation; at most process cwd, no filesystem metadata.')
+    rows('pathlib.Path', 'home expanduser', 'allowed', '',
+         'Environment/account expansion; existing provider environment-read observation applies.')
+    return table
+
+
+FILESYSTEM_DECISIONS = _filesystem_decisions()
 
 
 def _digest(value: Any) -> str:
@@ -408,6 +535,7 @@ class _Observer:
         import builtins
         import io
         from threading import local
+        from functools import wraps
 
         import comfy.patcher_extension as extension
         import torch.nn.modules.module as module_api
@@ -485,11 +613,19 @@ class _Observer:
                 dir_fd = None
             return original_open(path, flags, mode, dir_fd=dir_fd)
 
-        def observe_metadata(original):
-            def read(path, *args, **kwargs):
+        def observe_metadata(original, parameter):
+            from functools import wraps
+            signature = inspect.signature(original)
+
+            @wraps(original)
+            def read(*args, **kwargs):
                 if observer.active and not observer.busy:
-                    observer._file(path, False, kwargs.get('dir_fd'))
-                return original(path, *args, **kwargs)
+                    bound = signature.bind(*args, **kwargs)
+                    bound.apply_defaults()
+                    path = bound.arguments[parameter]
+                    observer._file('.' if path is None else path, False,
+                                   bound.arguments.get('dir_fd'))
+                return original(*args, **kwargs)
             return read
 
         class ObservedDirEntry:
@@ -522,20 +658,23 @@ class _Observer:
                     observer._file(self._target, False)
                 return getattr(self._entry, method)(*args, **kwargs)
 
-            def stat(self, *, follow_symlinks=True):
-                return self._metadata('stat', follow_symlinks=follow_symlinks)
+            def __dir__(self):
+                return sorted(set(dir(type(self))) | set(dir(self._entry)))
 
-            def is_dir(self, *, follow_symlinks=True):
-                return self._metadata('is_dir', follow_symlinks=follow_symlinks)
-
-            def is_file(self, *, follow_symlinks=True):
-                return self._metadata('is_file', follow_symlinks=follow_symlinks)
-
-            def is_symlink(self):
-                return self._metadata('is_symlink')
-
-            def inode(self):
-                return self._metadata('inode')
+            def __getattr__(self, name):
+                value = getattr(self._entry, name)
+                if name.startswith('_'):
+                    return value
+                if callable(value):
+                    @wraps(value)
+                    def read(*args, **kwargs):
+                        return self._metadata(name, *args, **kwargs)
+                    return read
+                # Preserve future public attributes too, conservatively checking
+                # their target. The inventory test still requires a new decision.
+                if observer.active and not observer.busy:
+                    observer._file(self._target, False)
+                return value
 
         class ObservedScandir:
             def __init__(self, entries, directory):
@@ -558,10 +697,12 @@ class _Observer:
             def close(self):
                 self._entries.close()
 
-        def scandir(path='.'):
+        @wraps(original_scandir)
+        def scandir(path=None):
             if not observer.active or observer.busy:
                 return original_scandir(path)
-            directory = observer._file(path, False) if isinstance(path, int) else None
+            target = observer._file('.' if path is None else path, False)
+            directory = target if isinstance(path, int) else None
             return ObservedScandir(original_scandir(path), directory)
 
         def route(table, method, path, **kwargs):
@@ -584,11 +725,19 @@ class _Observer:
         builtins.open = open_with_opener
         io.open = open_with_opener
         os_module.open = open_relative
-        os_module.scandir = scandir
-        # These ordinary public APIs have no filesystem audit event. Path.stat,
-        # exists/is_file and their os.path equivalents delegate to these calls.
-        for name in ('stat', 'lstat', 'fstat', 'statvfs', 'access', 'readlink'):
-            setattr(os_module, name, observe_metadata(getattr(os_module, name)))
+        # Capture every original before replacing aliases in os and posix/nt.
+        modules = _filesystem_modules()
+        replacements = []
+        for qualified, decision in FILESYSTEM_DECISIONS.items():
+            prefix, name = qualified.rsplit('.', 1)
+            guard = decision['guard']
+            if guard in ('path', 'fd'):
+                module = modules[prefix]
+                replacements.append((module, name, observe_metadata(getattr(module, name), guard)))
+            elif guard == 'scandir':
+                replacements.append((modules[prefix], name, scandir))
+        for module, name, replacement in replacements:
+            setattr(module, name, replacement)
         extension.get_all_wrappers = wrappers
         os_module._Environ.__getitem__ = getenv
         def observe_global_registration(original):

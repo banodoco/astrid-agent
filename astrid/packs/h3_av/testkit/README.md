@@ -90,16 +90,49 @@ blocked, including ordinary `os.posix_spawn`, `subprocess.Popen`, `os.fork` and
 `os.forkpty` (also used by `pty.fork`; its `os.fork` fallback is blocked too). User-home
 enumeration includes omitted-path `os.listdir()` / `os.scandir()` as well as
 explicit paths and extended-attribute reads through `listxattr` / `getxattr`.
-Ordinary `stat`, `lstat`, `fstat`, `statvfs`, `access` and `readlink` reads
-are guarded too, including the `pathlib` metadata helpers. Scanned entries guard
-`stat`, `is_dir`, `is_file`, `is_symlink` and `inode`, including pre-existing links
-into HOME from another directory. The entry wrappers retain names, paths,
-PathLike behavior and metadata results inside scratch, including bytes and
-directory-fd scans. Refusals retain the
-exact user-folder path and never produce a verified receipt; imports and reads
-inside managed scratch remain allowed. Relative symlink targets are resolved
-against the link's own location, including directory-fd destinations; both the
-destination and target must remain inside scratch.
+The kit inventories the running interpreter's `os.supports_fd`,
+`os.supports_dir_fd` and `os.supports_follow_symlinks`, path/fd signatures and
+C docstrings in `os` and `posix`/`nt`, all `os.path` callables, `shutil.disk_usage`,
+and the public `Path` and `DirEntry` surfaces. `FILESYSTEM_DECISIONS` in
+`shared/pack_testkit.py` is the one decision table: each qualified member is
+**guarded** (directly or through a named dependency) or **allowed** with a reason.
+`filesystem_surface()` discovers members independently. The table test requires
+exact equality, so a new path/fd API needs an explicit reviewed decision; discovery
+never silently classifies a new API as safe. On the proof's Python 3.13 this is
+309 members, including aliases. To print every expanded row on your Python:
+
+```sh
+"$(pwd).env/venv/bin/python" -c 'from astrid.packs.h3_av.shared.pack_testkit import FILESYSTEM_DECISIONS; import json; print(json.dumps(FILESYSTEM_DECISIONS, indent=2, sort_keys=True))'
+```
+
+Direct metadata guards are installed from that table in both `os` and its
+`posix`/`nt` module: `stat`/`lstat`/`fstat`, `statvfs`/`fstatvfs`,
+`pathconf`/`fpathconf`, `access`, `readlink`, `getxattr`/`listxattr`,
+`listdir`/`scandir`, plus `shutil.disk_usage`. They bind the native signatures,
+retaining supported positional and keyword forms (`path=`, `fd=`, `dir_fd=` and
+`follow_symlinks=`). Descriptor checks report the actual inherited target.
+`os.path` and `Path` metadata helpers, including enumeration/walk helpers,
+delegate to these guards. An API that catches `OSError` still leaves the finding
+and cannot receive a success receipt.
+
+Scanned entries preserve every public native member, including `is_junction`,
+names, paths and PathLike behavior. All metadata methods check their actual
+target before returning even cached/non-following results, including pre-existing
+links into HOME and directory-fd scans. The public-surface test compares the
+wrapper with the native class on this Python, rather than keeping a second list.
+Refusals retain the exact user-folder path and never produce a verified receipt;
+imports and reads inside managed scratch remain allowed. Relative symlink targets
+are resolved against the link's own location, including directory-fd destinations;
+both the destination and target must remain inside scratch.
+
+The table also records non-metadata APIs discovered by the scan: pure string
+operations, stream/content I/O, mutations, process/terminal/event descriptors,
+and descriptor flags/lifetime/offset operations. Their written reasons retain
+the existing audit guards and decision 147's native-I/O boundary. Enumeration is
+not a new guarantee for arbitrary descriptor byte I/O, native writers, races or
+deliberate observation evasion. Python/OS upgrades must pass the inventory test;
+this proof does not qualify another platform.
+
 Registered routes are recorded but never served: workers have no HTTP
 server in this harness, and a contribution that tries to bind/connect is refused.
 Routes registered on a provider’s own `aiohttp.RouteTableDef` are recorded too,
