@@ -726,7 +726,7 @@ def _media_ref_file(parsed, ref: str, stack) -> tuple[str, str]:
 
 def _main_request(argv: list[str], stack, *, output=None) -> int:
     output = sys.stdout if output is None else output
-    if '--job' in argv:
+    if '--job' in argv and argv[:1] != ['requirements']:
         if output is sys.stdout:
             return _job_command(argv)
         return _job_command(argv, output=output)
