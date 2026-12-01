@@ -788,6 +788,8 @@ def test_native_aliases_share_the_installed_guard(tmp_path, monkeypatch):
 def test_r6_directory_fd_write_aliases(tmp_path, monkeypatch, namespace, inside):
     scratch = tmp_path / 'scratch'
     scratch.mkdir()
+    # The outside target is HOME-owned; scratch is its permitted child.
+    monkeypatch.setenv('HOME', str(tmp_path))
     target = (scratch if inside else tmp_path) / 'existing.txt'
     target.write_text('preserve')
     before = target.stat()
