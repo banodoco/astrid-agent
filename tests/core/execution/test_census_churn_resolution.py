@@ -117,7 +117,7 @@ def test_post_epoch_reparented_orphan_or_unproved_subreaper_refuses(monkeypatch,
 
 
 @pytest.mark.parametrize("fault", ["owned-parent", "owned-pid", "observer-group", "observer-session",
-                                    "launch-group", "launch-session", "unverified-edge", "unknown",
+                                    "launch-group", "launch-session", "retained-group", "retained-session", "unverified-edge", "unknown",
                                     "parent-changed", "child-changed", "clock", "launch-clock"])
 def test_post_epoch_resolution_keeps_every_ownership_and_observation_guard(monkeypatch, fault):
     from astrid.core.execution import platform_helpers as helpers
@@ -127,6 +127,11 @@ def test_post_epoch_resolution_keeps_every_ownership_and_observation_guard(monke
     if fault in {"observer-group", "observer-session", "launch-group", "launch-session"}:
         key = "process_group" if fault.endswith("group") else "session_id"
         rows[200][key] = 100 if fault.startswith("observer") else 300
+    elif fault in {"retained-group", "retained-session"}:
+        census[300] = groups._ProcessInfo(300, 100, 250, BIRTH, uid=501, session=260)
+        rows[200]["process_group" if fault == "retained-group" else "session_id"] = (
+            250 if fault == "retained-group" else 260
+        )
     elif fault == "unverified-edge":
         census.unverified_parents = frozenset({200})
     elif fault == "unknown":

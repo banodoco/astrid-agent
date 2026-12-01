@@ -290,9 +290,12 @@ def _linux_appeared_row_excludable(snapshot, pid, owned, *, groups=(), sessions=
                                for key in ("parent_pid", "process_group", "session_id"))):
             return False
         parent = row["parent_pid"]
+        retained = [snapshot[member] for member in owned if member in snapshot]
+        retained_groups = set(groups) | {member.pgid for member in retained}
+        retained_sessions = set(sessions) | {member.session for member in retained}
         if (parent <= 1 or parent in owned or parent == pid
-                or row["process_group"] in {*groups, observer["pgid"]}
-                or row["session_id"] in {*sessions, observer["session"]}):
+                or row["process_group"] in {*retained_groups, observer["pgid"]}
+                or row["session_id"] in {*retained_sessions, observer["session"]}):
             return False
         original_parent = snapshot.get(parent)
         before = scoped_linux_identity(parent)
