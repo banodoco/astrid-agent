@@ -111,6 +111,24 @@ def test_render_groups_rows_under_shots():
     assert timecode(165.9, 30) == "00:02:45:27"
 
 
+def test_render_lists_every_cut_when_the_film_has_no_shots():
+    table = build_cut_table(_bundle())
+    table["shots"] = []
+    text = render_cut_table(table, title="Timeline T")
+    assert "0 shots · 4 cuts" in text
+    for clip_id in ("c01-plate", "c02-plate", "c03-plate", "c04-plate"):
+        assert clip_id in text
+    assert 'VO "I invited"' in text
+
+
+def test_render_lists_cuts_outside_any_shot_under_unsectioned():
+    table = build_cut_table(_bundle())
+    table["shots"] = [shot for shot in table["shots"] if shot["name"] == "01 INTRO"]
+    text = render_cut_table(table)
+    assert "Unsectioned · 1 cuts" in text
+    assert text.index("01 INTRO") < text.index("Unsectioned") < text.index("c04-plate")
+
+
 def test_summary_of_a_film_with_several_shots_lists_the_shots_as_chapters_and_ignores_labels():
     bundle = _bundle()
     bundle["parent"]["config"]["chapters"] = [{"name": "STALE", "from": "c1"}, {"name": "STALE 2", "from": "c4"}]

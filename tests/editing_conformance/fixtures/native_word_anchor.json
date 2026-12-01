@@ -1059,6 +1059,80 @@
         ],
         "derived_writes": [
           {
+            "ref": "parent",
+            "path": [
+              "config",
+              "clips"
+            ],
+            "before": {
+              "state": "present",
+              "value": [
+                {
+                  "id": "clip-a",
+                  "track": "picture",
+                  "asset": "picture",
+                  "clipType": "media",
+                  "at": 1,
+                  "hold": 2,
+                  "app": {
+                    "org.example": {
+                      "literal": "clip-a",
+                      "clear": null
+                    },
+                    "astrid": {
+                      "for": 0.5,
+                      "opaque": [
+                        null,
+                        false
+                      ]
+                    }
+                  }
+                }
+              ]
+            },
+            "after": {
+              "state": "present",
+              "value": [
+                {
+                  "id": "clip-a",
+                  "track": "picture",
+                  "asset": "picture",
+                  "clipType": "media",
+                  "at": 1,
+                  "hold": 2,
+                  "app": {
+                    "org.example": {
+                      "literal": "clip-a",
+                      "clear": null
+                    },
+                    "astrid": {
+                      "for": 0.5,
+                      "opaque": [
+                        null,
+                        false
+                      ],
+                      "word_anchors": {
+                        "on": {
+                          "source": "occurrence:occ-a/clip:voice",
+                          "document": {
+                            "document_id": "transcript:53ba973407b49d22f381862667bdc776f5536db553a1d4bf08cee2745b89c6c1",
+                            "version": 1,
+                            "content_digest": "sha256:faf5dac21aa910dfc2e994fff6e7c9833359bbc0b140ecdfcaec7651a3fab9cb"
+                          },
+                          "word_ids": [
+                            "word:e63e7363b2e57a71fd47b117b88342ff10a2b5ca34365f4ef81ce114692d7a95"
+                          ]
+                        }
+                      },
+                      "on": "again"
+                    }
+                  }
+                }
+              ]
+            },
+            "cause": 0
+          },
+          {
             "ref": "parent/clip:clip-a",
             "path": [
               "at"
@@ -1114,7 +1188,21 @@
                       "opaque": [
                         null,
                         false
-                      ]
+                      ],
+                      "word_anchors": {
+                        "on": {
+                          "source": "occurrence:occ-a/clip:voice",
+                          "document": {
+                            "document_id": "transcript:53ba973407b49d22f381862667bdc776f5536db553a1d4bf08cee2745b89c6c1",
+                            "version": 1,
+                            "content_digest": "sha256:faf5dac21aa910dfc2e994fff6e7c9833359bbc0b140ecdfcaec7651a3fab9cb"
+                          },
+                          "word_ids": [
+                            "word:e63e7363b2e57a71fd47b117b88342ff10a2b5ca34365f4ef81ce114692d7a95"
+                          ]
+                        }
+                      },
+                      "on": "again"
                     }
                   }
                 }
@@ -2261,6 +2349,80 @@
         ],
         "derived_writes": [
           {
+            "ref": "parent",
+            "path": [
+              "config",
+              "clips"
+            ],
+            "before": {
+              "state": "present",
+              "value": [
+                {
+                  "id": "clip-a",
+                  "track": "picture",
+                  "asset": "picture",
+                  "clipType": "media",
+                  "at": 1,
+                  "hold": 2,
+                  "app": {
+                    "org.example": {
+                      "literal": "clip-a",
+                      "clear": null
+                    },
+                    "astrid": {
+                      "for": 0.5,
+                      "opaque": [
+                        null,
+                        false
+                      ]
+                    }
+                  }
+                }
+              ]
+            },
+            "after": {
+              "state": "present",
+              "value": [
+                {
+                  "id": "clip-a",
+                  "track": "picture",
+                  "asset": "picture",
+                  "clipType": "media",
+                  "at": 1,
+                  "hold": 2,
+                  "app": {
+                    "org.example": {
+                      "literal": "clip-a",
+                      "clear": null
+                    },
+                    "astrid": {
+                      "for": 0.5,
+                      "opaque": [
+                        null,
+                        false
+                      ],
+                      "word_anchors": {
+                        "on": {
+                          "source": "occurrence:occ-a/clip:voice",
+                          "document": {
+                            "document_id": "transcript:53ba973407b49d22f381862667bdc776f5536db553a1d4bf08cee2745b89c6c1",
+                            "version": 1,
+                            "content_digest": "sha256:faf5dac21aa910dfc2e994fff6e7c9833359bbc0b140ecdfcaec7651a3fab9cb"
+                          },
+                          "word_ids": [
+                            "word:aab8dcc5e97f61814c5dd3de3e35c120a95cbb13865b9df862af96a8dc2d0651"
+                          ]
+                        }
+                      },
+                      "on": "again"
+                    }
+                  }
+                }
+              ]
+            },
+            "cause": 0
+          },
+          {
             "ref": "parent/clip:clip-a",
             "path": [
               "at"
@@ -2316,7 +2478,21 @@
                       "opaque": [
                         null,
                         false
-                      ]
+                      ],
+                      "word_anchors": {
+                        "on": {
+                          "source": "occurrence:occ-a/clip:voice",
+                          "document": {
+                            "document_id": "transcript:53ba973407b49d22f381862667bdc776f5536db553a1d4bf08cee2745b89c6c1",
+                            "version": 1,
+                            "content_digest": "sha256:faf5dac21aa910dfc2e994fff6e7c9833359bbc0b140ecdfcaec7651a3fab9cb"
+                          },
+                          "word_ids": [
+                            "word:aab8dcc5e97f61814c5dd3de3e35c120a95cbb13865b9df862af96a8dc2d0651"
+                          ]
+                        }
+                      },
+                      "on": "again"
                     }
                   }
                 }

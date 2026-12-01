@@ -16,6 +16,12 @@ from typing import Any
 
 from astrid.pack_api import load_registry
 from astrid.core.rendering.contracts import RenderRequest
+from astrid.core.timeline.duration import (
+    clip_end_frame,
+    clip_source_duration,
+    clip_start_frame,
+    clip_timeline_duration,
+)
 
 
 @dataclass(frozen=True)
@@ -50,6 +56,9 @@ class RenderCommandInputs:
     # registry metadata alone).
     stream_copy_allowed: bool = False
     text_overlays: tuple[TextOverlaySpec, ...] = ()
+    # Set (by the caller, who owns the file) to stream-copy a conformant cut
+    # list through this ffconcat list instead of running the filter graph.
+    concat_list_path: Path | None = None
 
 
 def timeline_canvas(timeline_data: Mapping[str, Any]) -> tuple[int, int, int]:
@@ -72,76 +81,38 @@ def timeline_canvas(timeline_data: Mapping[str, Any]) -> tuple[int, int, int]:
 def _media_clip_groups(
     timeline_data: Mapping[str, Any],
 ) -> tuple[list[Mapping[str, Any]], list[Mapping[str, Any]], list[Mapping[str, Any]]]:
+    # Local import: support imports this package's specializations at load time.
+    from astrid.packs.rendering.rendering.renderers.ffmpeg.support import (
+        _is_static_hold_clip,
+        is_media_clip,
+    )
+
     tracks = {track.get("id"): track for track in timeline_data.get("tracks", [])}
-    visual_track_ids = {
-        track["id"] for track in tracks.values() if track.get("kind") == "visual"
-    }
-    audio_track_ids = {
-        track["id"] for track in tracks.values() if track.get("kind") == "audio"
-    }
-    visual = [
+    media = [
         clip for clip in timeline_data.get("clips", [])
-        if clip.get("track") in visual_track_ids and clip.get("clipType") == "media"
+        if is_media_clip(clip, tracks.get(clip.get("track"), {}))
     ]
-    base = sorted(
-        [clip for clip in visual if "hold" not in clip],
-        key=lambda clip: float(clip.get("at", 0) or 0),
-    )
-    overlays = sorted(
-        [clip for clip in visual if "hold" in clip],
-        key=lambda clip: float(clip.get("at", 0) or 0),
-    )
-    audio = sorted(
-        [clip for clip in timeline_data.get("clips", [])
-         if clip.get("track") in audio_track_ids and clip.get("clipType") == "media"],
-        key=lambda clip: float(clip.get("at", 0) or 0),
-    )
-    return base, overlays, audio
+
+    def of_kind(kind: str) -> list[Mapping[str, Any]]:
+        return [c for c in media if tracks.get(c.get("track"), {}).get("kind") == kind]
+
+    by_start = lambda clip: float(clip.get("at", 0) or 0)  # noqa: E731
+    visual = of_kind("visual")
+    base = sorted([c for c in visual if not _is_static_hold_clip(c)], key=by_start)
+    overlays = sorted([c for c in visual if _is_static_hold_clip(c)], key=by_start)
+    return base, overlays, sorted(of_kind("audio"), key=by_start)
 
 
-def _ordered_asset_keys(timeline_data: Mapping[str, Any]) -> list[str]:
+def _ordered_asset_keys(
+    timeline_data: Mapping[str, Any], *, audio_only: bool = False
+) -> list[str]:
     base, overlays, audio = _media_clip_groups(timeline_data)
     keys: list[str] = []
-    for clip in [*base, *overlays, *audio]:
+    for clip in ([*audio] if audio_only else [*base, *overlays, *audio]):
         key = str(clip.get("asset") or "")
         if key and key not in keys:
             keys.append(key)
     return keys
-
-
-def clip_duration_seconds(clip: Mapping[str, Any]) -> float:
-    clip_id = clip.get("id")
-
-    def number(value: Any, label: str) -> float:
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise ValueError(f"Clip {clip_id!r} {label} must be a finite number")
-        result = float(value)
-        if not math.isfinite(result):
-            raise ValueError(f"Clip {clip_id!r} {label} must be a finite number")
-        return result
-
-    if "hold" in clip:
-        if "from" in clip or "to" in clip:
-            raise ValueError(
-                f"Clip {clip_id!r} static hold cannot also declare source bounds"
-            )
-        hold = number(clip.get("hold"), "hold")
-        if hold <= 0:
-            raise ValueError(f"Clip {clip_id!r} hold must be positive")
-        return hold
-
-    start = number(clip.get("from", 0), "from")
-    if "to" not in clip:
-        raise ValueError(f"Clip {clip_id!r} must declare a source to bound")
-    end = number(clip.get("to"), "to")
-    speed = number(clip.get("speed", 1), "speed")
-    if speed <= 0:
-        raise ValueError(f"Clip {clip_id!r} has non-positive speed {speed}")
-    if start < 0 or end <= start:
-        raise ValueError(
-            f"Clip {clip_id!r} must have positive source bounds with to > from"
-        )
-    return (end - start) / speed
 
 
 def validate_ffmpeg_media_timeline(timeline_data: Mapping[str, Any]) -> None:
@@ -217,6 +188,7 @@ def build_filter_graph(
     if not video_clips:
         raise ValueError("ffmpeg engine needs at least one visual media clip")
 
+    concat_copy = inputs.concat_list_path is not None
     asset_keys: list[str] = []
     for clip in [*video_clips, *overlay_clips, *audio_clips]:
         asset_key = str(clip.get("asset") or "")
@@ -233,10 +205,20 @@ def build_filter_graph(
     asset_index = {
         asset_key: index for index, asset_key in enumerate(asset_keys)
     }
+    if concat_copy:
+        # Input 0 is the ffconcat list (all the picture); audio sources follow it.
+        asset_index = {
+            key: index + 1
+            for index, key in enumerate(
+                _ordered_asset_keys(timeline_data, audio_only=True)
+            )
+        }
     filters: list[str] = []
     video_labels: list[str] = []
-    copy_video_input: int | None = None
-    if len(video_clips) == 1 and not overlay_clips:
+    copy_video_input: int | None = 0 if concat_copy else None
+    if concat_copy:
+        pass
+    elif len(video_clips) == 1 and not overlay_clips:
         clip = video_clips[0]
         asset_key = str(clip["asset"])
         entry = registry["assets"][asset_key]
@@ -244,7 +226,7 @@ def build_filter_graph(
         source_resolution = entry.get("resolution")
         source_fps = entry.get("fps")
         start = float(clip.get("from", 0) or 0)
-        end = float(clip.get("to", start) or start)
+        end = start + clip_source_duration(clip)
         at = float(clip.get("at", 0) or 0)
         full_duration = (
             isinstance(source_duration, (int, float))
@@ -287,14 +269,19 @@ def build_filter_graph(
         for index, clip in enumerate(video_clips):
             inp = asset_index[str(clip["asset"])]
             start = float(clip.get("from", 0) or 0)
-            end = float(clip.get("to", start) or start)
+            end = start + clip_source_duration(clip)
+            frames = clip_end_frame(clip, fps) - clip_start_frame(clip, fps)
             label = f"v{index}"
             filters.append(
                 f"[{inp}:v]trim=start={start:.6f}:end={end:.6f},"
                 "setpts=PTS-STARTPTS,"
                 f"scale={width}:{height}:force_original_aspect_ratio=decrease:{_COLOUR_SCALE},"
                 f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,"
-                f"fps={fps},format=yuv420p,{_COLOUR_FRAMES}[{label}]"
+                # Exactly the clip's canonical frame count: pad a short source's
+                # tail, then cut, so concat never drifts from the integer frame line.
+                f"fps={fps},tpad=stop_mode=clone:stop_duration=1,"
+                f"trim=end_frame={frames},setpts=PTS-STARTPTS,"
+                f"format=yuv420p,{_COLOUR_FRAMES}[{label}]"
             )
             video_labels.append(f"[{label}]")
         concat_label = "vbase" if overlay_clips else "vout"
@@ -303,7 +290,7 @@ def build_filter_graph(
         if overlay_clips:
             overlay = overlay_clips[0]
             overlay_input = asset_index[str(overlay["asset"])]
-            overlay_duration = clip_duration_seconds(overlay)
+            overlay_duration = clip_timeline_duration(overlay)
             filters.append(
                 f"[{overlay_input}:v]loop=loop=-1:size=1:start=0,"
                 f"trim=duration={overlay_duration:.6f},setpts=PTS-STARTPTS,"
@@ -338,12 +325,12 @@ def build_filter_graph(
             spine = spine_out
 
     audio_labels: list[str] = []
-    cursor = 0.0
+    cursor = 0
     audio_index = 0
     for clip in audio_clips:
-        at = float(clip.get("at", 0))
-        if at > cursor + 1e-9:
-            duration = at - cursor
+        at = clip_start_frame(clip, fps)
+        if at > cursor:
+            duration = (at - cursor) / fps
             label = f"a{audio_index}"
             filters.append(
                 f"anullsrc=r={inputs.audio_sample_rate}:cl=stereo,"
@@ -352,8 +339,9 @@ def build_filter_graph(
             audio_labels.append(f"[{label}]")
             audio_index += 1
         inp = asset_index[str(clip["asset"])]
+        end_frame = clip_end_frame(clip, fps)
         start = float(clip.get("from", 0))
-        end = float(clip.get("to"))
+        end = start + (end_frame - at) / fps
         track = tracks[str(clip["track"])]
         from astrid.packs.rendering.rendering.renderers.ffmpeg.support import effective_gain
 
@@ -366,16 +354,13 @@ def build_filter_graph(
             f"volume={volume:.6f}[{label}]"
         )
         audio_labels.append(f"[{label}]")
-        cursor = at + clip_duration_seconds(clip)
+        cursor = end_frame
         audio_index += 1
 
     if audio_clips:
-        visual_duration = max(
-            float(clip.get("at", 0)) + clip_duration_seconds(clip)
-            for clip in video_clips
-        )
-        if visual_duration > cursor + 1e-9:
-            duration = visual_duration - cursor
+        visual_end = max(clip_end_frame(clip, fps) for clip in video_clips)
+        if visual_end > cursor:
+            duration = (visual_end - cursor) / fps
             label = f"a{audio_index}"
             filters.append(
                 f"anullsrc=r={inputs.audio_sample_rate}:cl=stereo,"
@@ -390,17 +375,7 @@ def build_filter_graph(
 
 
 def _has_audio_clips(timeline_data: Mapping[str, Any]) -> bool:
-    tracks = {
-        track.get("id"): track
-        for track in timeline_data.get("tracks", [])
-        if isinstance(track, Mapping)
-    }
-    return any(
-        isinstance(clip, Mapping)
-        and clip.get("clipType") == "media"
-        and tracks.get(clip.get("track"), {}).get("kind") == "audio"
-        for clip in timeline_data.get("clips", [])
-    )
+    return bool(_media_clip_groups(timeline_data)[2])
 
 
 def _asset_input_argv(inputs: RenderCommandInputs) -> list[str]:
@@ -409,6 +384,9 @@ def _asset_input_argv(inputs: RenderCommandInputs) -> list[str]:
     asset_keys = _ordered_asset_keys(timeline_data)
 
     argv: list[str] = []
+    if inputs.concat_list_path is not None:
+        asset_keys = _ordered_asset_keys(timeline_data, audio_only=True)
+        argv.extend(["-f", "concat", "-safe", "0", "-i", str(inputs.concat_list_path)])
     for asset_key in asset_keys:
         entry = registry["assets"][asset_key]
         file_value = entry.get("file")
@@ -432,15 +410,11 @@ def _asset_input_argv(inputs: RenderCommandInputs) -> list[str]:
             # retain ordinary finite source semantics.
             image_clips = [
                 clip
-                for clip in timeline_data.get("clips", [])
-                if isinstance(clip, Mapping)
-                and clip.get("clipType") == "media"
-                and clip.get("asset") == asset_key
+                for group in _media_clip_groups(timeline_data)
+                for clip in group
+                if clip.get("asset") == asset_key
             ]
-            end = max(
-                clip_duration_seconds(clip)
-                for clip in image_clips
-            )
+            end = max(clip_timeline_duration(clip) for clip in image_clips)
             argv.extend(["-loop", "1", "-t", f"{end:.6f}", "-i", str(asset_path)])
         else:
             argv.extend(["-i", str(asset_path)])
@@ -460,6 +434,39 @@ _COLOUR_SCALE = "out_color_matrix=bt709:out_range=tv"
 # options (only the matrix survives the scale above), so the frames carry the whole description too.
 _COLOUR_FRAMES = "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
 _COLOUR_TAGS = ("-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv")
+
+
+# Stream copy cannot convert, only describe: rewrite the SPS VUI so an untagged cut list says BT.709 limited.
+_TAG_BT709_BSF = (
+    "h264_metadata=colour_primaries=1:transfer_characteristics=1:"
+    "matrix_coefficients=1:video_full_range_flag=0"
+)
+
+
+def render_path(inputs: RenderCommandInputs) -> str:
+    """Name the path ``build_render_command_from_inputs`` takes: concat_copy, stream_copy or filter_graph."""
+
+    if inputs.concat_list_path is not None:
+        return "concat_copy"
+    _filters, copy_video_input = build_filter_graph(inputs)
+    return "stream_copy" if copy_video_input is not None else "filter_graph"
+
+
+def concat_list_text(timeline_data: Mapping[str, Any], registry: Mapping[str, Any], assets_path: Path) -> str:
+    """ffconcat list of the base clips' sources in timeline order."""
+
+    from astrid.packs.rendering.rendering.finalizers.ffmpeg.run import _concat_file_line
+
+    base, _overlays, _audio = _media_clip_groups(timeline_data)
+    _w, _h, fps = timeline_canvas(timeline_data)
+    lines = ["ffconcat version 1.0"]
+    for clip in sorted(base, key=lambda c: clip_start_frame(c, fps)):
+        file_value = str(registry["assets"][str(clip["asset"])]["file"])
+        path = Path(file_value)
+        if not path.is_absolute():
+            path = assets_path.parent / path
+        lines.append(_concat_file_line(path))
+    return "\n".join(lines) + "\n"
 
 
 def build_render_command_from_inputs(inputs: RenderCommandInputs) -> list[str]:
@@ -487,6 +494,7 @@ def build_render_command_from_inputs(inputs: RenderCommandInputs) -> list[str]:
             else []
         ),
         *(["-pix_fmt", "yuv420p", *_COLOUR_TAGS] if copy_video_input is None else []),
+        *(["-bsf:v", _TAG_BT709_BSF] if inputs.concat_list_path is not None else []),
         *(
             ["-c:a", "aac", "-b:a", "192k"]
             if has_audio
@@ -503,13 +511,18 @@ def build_render_command(
     workspace: Path,
     *,
     text_overlays: tuple[TextOverlaySpec, ...] = (),
+    scratch_dir: Path | None = None,
+    support_report=None,
 ) -> list[str]:
     """Build FFmpeg argv for ``workspace/outputs/<request.output_name>``.
 
     Stream-copy is permitted only when strict support's probe evidence says
     the whole source is compatible (never trust registry metadata alone).
     Text overlays are caller-provided rasterized PNG specs; nothing is
-    rasterized or fade-parsed here.
+    rasterized or fade-parsed here. When strict support reports a
+    stream-copyable cut list (``concat_copy``) and ``scratch_dir`` is given,
+    the ffconcat list is written there (the one file this builder creates)
+    and the picture is copied, not re-encoded.
     """
     inputs = resolve_render_command_inputs(request, workspace)
     try:
@@ -521,21 +534,33 @@ def build_render_command(
             if isinstance(request, RenderRequest)
             else RenderRequest.from_dict(request)
         )
-        report = support(
-            normalized_request,
-            inputs.timeline_data,
-            inputs.registry,
+        report = support_report or support(
+            normalized_request, inputs.timeline_data, inputs.registry,
         )
         stream_copy_allowed = (
             report.supported and bool(report.features.get("stream_copy"))
         )
+        concat_copy = (
+            report.supported
+            and bool(report.features.get("concat_copy"))
+            and not text_overlays
+            and scratch_dir is not None
+        )
     except Exception:
         stream_copy_allowed = False
+        concat_copy = False
     inputs = replace(
         inputs,
         stream_copy_allowed=stream_copy_allowed,
         text_overlays=text_overlays,
     )
+    if concat_copy:
+        list_path = Path(scratch_dir) / "cut-list.ffconcat"
+        list_path.write_text(
+            concat_list_text(inputs.timeline_data, inputs.registry, inputs.assets_path),
+            encoding="utf-8",
+        )
+        inputs = replace(inputs, concat_list_path=list_path)
     return build_render_command_from_inputs(inputs)
 
 
@@ -545,7 +570,8 @@ __all__ = [
     "build_filter_graph",
     "build_render_command",
     "build_render_command_from_inputs",
-    "clip_duration_seconds",
+    "concat_list_text",
+    "render_path",
     "resolve_render_command_inputs",
     "timeline_canvas",
     "validate_ffmpeg_media_timeline",
