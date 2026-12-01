@@ -92,3 +92,12 @@ def _remotion_selected(record, inputs):
         if getattr(getattr(record, "adapter", None), "remotion", "never") == "selected"
         else None
     )
+
+
+def _refresh_render_record(self, capability_id):
+    self.preflight(capability_id, full_remotion=True)
+    return self.capabilities[capability_id]
+
+
+def _recompute_render_selection(record, task_data, _renderer_selection):
+    return _renderer_selection(record, task_data)

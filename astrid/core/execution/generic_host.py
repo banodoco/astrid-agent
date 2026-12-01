@@ -78,6 +78,7 @@ from astrid.core.execution.stall_diagnostics import process_stall_diagnostics
 from astrid.core.execution.host_render_support import (
     _route_omitted_selector, _defer_readiness, _command_visualize_lease,
     _invoke_visualize_lease, _render_preflight, _remotion_selected,
+    _refresh_render_record, _recompute_render_selection,
 )
 from astrid.core.execution.worker_admission import (
     _capability_digest,
@@ -9755,9 +9756,7 @@ class GenericPackHost:
         allow_runtime_connection: bool = True,
         align: str | None = None,
         generation_entry: str | None = None,
-        managed_preparation: Mapping[str, Any] | None = None,
-        remotion_selected: bool | None = None,
-        deferred_readiness: list | None = None,
+        managed_preparation: Mapping[str, Any] | None = None, remotion_selected: bool | None = None, deferred_readiness: list | None = None,
     ) -> tuple[dict[str, str], dict[str, str]]:
         """Build a redacted, manifest-scoped child environment.
 
@@ -10419,15 +10418,13 @@ class GenericPackHost:
         deferred_readiness = []
         env, secrets = self._child_environment(
             record,
-            attempt,
-            **({"deferred_readiness": deferred_readiness} if record.id == "rendering.timeline_visualize" else {}),
+            attempt, **({"deferred_readiness": deferred_readiness} if record.id == "rendering.timeline_visualize" else {}),
             authority_context=authority_context,
             admission=admission,
             network_broker=network_broker,
             align=align,
             generation_entry=generation_entry,
-            managed_preparation=managed_preparation,
-            remotion_selected=_remotion_selected(record, inputs),
+            managed_preparation=managed_preparation, remotion_selected=_remotion_selected(record, inputs),
             readiness_worker_kind="command",
             selected_command_map=selected_map,
             selected_command_relocations=selected_relocations,
@@ -10846,8 +10843,7 @@ class GenericPackHost:
         network_broker_required: bool = False,
         storage_estimate: Mapping[str, int] | None = None,
         child_bridge: Any | None = None,
-        captured_record: CapabilityRecord | None = None,
-        deferred_readiness: list | None = None,
+        captured_record: CapabilityRecord | None = None, deferred_readiness: list | None = None,
     ) -> Any:
         """Run one pack capability in a dedicated child process.
 
@@ -13184,16 +13180,10 @@ class GenericPackHost:
                     process_census=lambda: bool(self._active_processes),
                 )
             if renderer_selection is not None and not inputs.get("selector"):
-                # The timeline exists only now (admission carries a snapshot ref),
-                # so an omitted selector is decided by content here, before the child.
-                needs_remotion = _route_omitted_selector(renderer_selection, inputs.get("timeline"))
-                if needs_remotion:
-                    # Unsupported or unreadable content needs the availability
-                    # default, backed by server-owned validation.
-                    self.preflight(capability_id, full_remotion=True)
-                    record = self.capabilities[capability_id]
+                if _route_omitted_selector(renderer_selection, inputs.get("timeline")):
+                    record = _refresh_render_record(self, capability_id)
                     _terminal["record"] = record
-                    renderer_selection = _renderer_selection(record, task_data)
+                    renderer_selection = _recompute_render_selection(record, task_data, _renderer_selection)
                     _route_omitted_selector(renderer_selection, inputs.get("timeline"))
                 # The child never relies on its own default renderer.
                 inputs["selector"] = renderer_selection["selector"]
@@ -13453,8 +13443,7 @@ class GenericPackHost:
                                             if key not in {"task_id", "attempt_id", "fence", "network_nonce", "allowed_routes"}}
                     deferred_readiness = []
                     worker_env, worker_secrets = self._child_environment(
-                        record, root, admission=network_admission, network_broker=network_broker,
-                        **({"deferred_readiness": deferred_readiness} if record.id == "rendering.timeline_visualize" else {}),
+                        record, root, admission=network_admission, network_broker=network_broker, **({"deferred_readiness": deferred_readiness} if record.id == "rendering.timeline_visualize" else {}),
                         allow_runtime_connection=not private_runtime_context)
                     try:
                         result = self.invoke_capability(
@@ -13474,8 +13463,7 @@ class GenericPackHost:
                             cancelled=cancelled,
                             definition=record.definition.to_dict(),
                             admission=worker_admission,
-                            child_env=worker_env,
-                            **({"deferred_readiness": deferred_readiness} if record.id == "rendering.timeline_visualize" else {}),
+                            child_env=worker_env, **({"deferred_readiness": deferred_readiness} if record.id == "rendering.timeline_visualize" else {}),
                             require_network_startup=private_runtime_context and _network_policy(record) is not None,
                             network_broker_required=network_broker is not None,
                             storage_estimate=storage_estimate,
