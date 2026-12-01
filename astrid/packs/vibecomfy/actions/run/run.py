@@ -788,6 +788,12 @@ def _refuse_unsealed_hook(spec: Any) -> None:
         raise AstridValueError("after_outputs requires a managed generation result")
 
 
+class _AfterOutputsCallback(Protocol):
+    producer_evidence: dict[str, Any] | None
+
+    def __call__(self, outputs: Any) -> Any: ...
+
+
 def _after_outputs(spec: Any) -> Any:
     """The after_outputs callable for ``--after-outputs-job``, or None.
 
@@ -808,7 +814,7 @@ def _after_outputs(spec: Any) -> Any:
                "job_dir": job.get("job_dir")}
     if job.get("execution_context") is not None:
         run_job["execution_context"] = job["execution_context"]
-    callback = lambda outputs: engine.finish(run_job, outputs)
+    callback = cast(_AfterOutputsCallback, lambda outputs: engine.finish(run_job, outputs))
     callback.producer_evidence = row.get("producer_evidence") if row else None
     return callback
 

@@ -826,3 +826,91 @@ def test_native_prefix_public_refusals_precede_workflow_artifacts(tmp_path, case
         prepared = prepare_request(normalize_request(raw), asset_map={"source": str(source), "still": str(still), "voice": str(tmp_path / "voice.wav")})
         compile_preparation(prepared, out_dir=tmp_path / "compiled")
     assert not list((tmp_path / "compiled").rglob("workflow.py"))
+
+
+@pytest.mark.parametrize("adapter_mode,source_frames", [
+    ("none", 120), ("static", 39), ("scheduled", 39),
+])
+def test_joined_prefix_keeps_timed_prompt_guide_adapter_and_snapshot(tmp_path, adapter_mode, source_frames):
+    """The public join retains both native context and sealed soft guidance."""
+    from copy import deepcopy
+    from fractions import Fraction
+    import subprocess
+
+    from PIL import Image
+    from vibecomfy.cli_loader import load_workflow_any
+    from astrid.packs.h3_av.shared.generation import CHARACTER_SWAP_FILENAME, PIKA_REF2VA_FILENAME
+    from astrid.packs.h3_av.shared.stages import _resolved_job_view
+
+    source, look, guide = (tmp_path / name for name in ("prefix.mkv", "look.png", "guide.png"))
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=blue:s=32x32:r=24",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-frames:v", str(source_frames),
+        "-t", str(source_frames / 24), "-c:v", "ffv1", "-c:a", "pcm_s16le", str(source),
+    ], check=True, capture_output=True)
+    Image.new("RGB", (32, 32), "red").save(look)
+    Image.new("RGB", (32, 32), "green").save(guide)
+    end = source_frames + 24
+    settings = {}
+    if adapter_mode != "none":
+        settings["adapter"] = {"id": "character_swap_v1", "strength": 0.7}
+        if adapter_mode == "scheduled":
+            settings["adapter"]["phase"] = [0.2, 0.8]
+    raw = {
+        "version": 2, "duration": str(Fraction(end, 24)), "output": {"size": [32, 32]},
+        "prompt": [
+            {"during": [0, {"frame": source_frames}], "text": "Keep <Picture 1>."},
+            {"during": [{"frame": source_frames}, "end"], "text": "Continue."},
+        ],
+        "media": [
+            {"id": "prefix", "asset": "prefix", "role": "timeline", "modality": "video",
+             "at": 0, "range": [0, str(Fraction(source_frames, 24))]},
+            {"id": "look", "asset": "look", "role": "reference", "modality": "image", "for": "actor"},
+            {"id": "last-guide", "asset": "guide", "role": "guide", "modality": "image",
+             "at": {"frame": end - 1}},
+        ],
+        "settings": settings,
+    }
+    request = normalize_request(raw)
+    prepared = prepare_request(request, asset_map={"prefix": str(source), "look": str(look), "guide": str(guide)})
+    keys = ("intent", "intent_digest", "request", "request_digest", "job", "job_digest", "occurrence_bindings")
+    frozen = deepcopy({key: prepared[key] for key in keys})
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    assert {key: prepared[key] for key in keys} == frozen
+    assert "continuation" not in raw and "continuation" not in prepared["job"]
+    assert compiled["contribution_snapshot_digest"] == prepared["job"]["contribution_snapshot"]["digest"]
+    workflow = load_workflow_any(compiled["workflow"]["workflow.py"]["path"])
+    api = workflow.compile("api", run_inputs=compiled["workflow_inputs"])
+    timestamp = "00:05.000" if source_frames == 120 else "00:01.625"
+    expected_prompt = f"[Shot 1] Keep <Picture 1>.\n[Shot 2] At {timestamp}, Continue."
+    assert compiled["workflow_inputs"]["prompt"] == api["target"]["inputs"]["prompt"] == expected_prompt
+    assert api["target"]["inputs"]["length"] == 73
+    assert api["prefix_context"]["class_type"] == "MiniMaxH3ExistingVideoMaskedContext"
+    assert api["prefix_context"]["inputs"]["latent"] == ["target", 1]
+    assert api["prefix_context"]["inputs"]["insert_frame"] == 0
+    assert api["prefix_assemble"]["class_type"] == "MiniMaxH3AssembleExtension"
+    assert api["timed_guide_0"]["inputs"]["frame_idx"] == 62
+    assert api["timed_guide_0"]["inputs"]["latent"] == ["target", 1]
+    assert compiled["socket_assembly"]["frame_map"][62] == end - 1
+    assert compiled["continuation_timing"]["expected_graph_output_frames"] == end
+    assert api["target"]["inputs"]["ref_images.ref_image_0"] == ["reference_0", 0]
+    snapshot = prepared["job"]["contribution_snapshot"]["document"]
+    assert sorted(workflow.requirements.models, key=lambda row: row["name"]) == sorted(
+        snapshot["model_requirements"], key=lambda row: row["name"])
+    view = _resolved_job_view(prepared, compiled)
+    assert view["prompt_timing"]["status"] == "soft"
+    assert [row["interval"] for row in view["prompt_timing"]["segments"]] == [[0, source_frames], [source_frames, end]]
+    assert view["guides"] == prepared["job"]["guides"]
+    assert [(row["tag"], row["for"]) for row in view["tag_bindings"]] == [("<Picture 1>", "actor")]
+    assert api["turbo_lora"]["inputs"]["lora_name"] == PIKA_REF2VA_FILENAME
+    if adapter_mode == "static":
+        assert api["character_swap"]["inputs"]["lora_name"] == CHARACTER_SWAP_FILENAME
+        assert api["turbo_lora"]["inputs"]["model"] == ["character_swap", 0]
+    elif adapter_mode == "scheduled":
+        hook = next(row for row in api.values() if row["class_type"] == "CreateHookLoraModelOnly")
+        assert hook["inputs"]["lora_name"] == CHARACTER_SWAP_FILENAME
+        assert hook["inputs"]["strength_model"] == 0.7
+        attach_id, attach = next((name, row) for name, row in api.items() if row["class_type"] == "ConditioningSetProperties")
+        assert attach["inputs"]["cond_NEW"] == ["timed_guide_0", 0]
+        guider = next(row for row in api.values() if row["class_type"] == "BasicGuider")
+        assert guider["inputs"]["conditioning"] == [attach_id, 0]

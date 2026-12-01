@@ -253,6 +253,63 @@ def _parse(items: Sequence[tuple[ManifestFile, _Pack]]) -> _Snapshot:
     return _Snapshot(points, tuple(point_problems), tuple(entries))
 
 
+def parse_staged_candidate(
+    packs: Mapping[str, tuple[Path, Mapping[str, Any]]],
+    *,
+    core_points: Mapping[str, Path] | None = None,
+    sdk_root: Path | None = None,
+) -> tuple[Quarantined, ...]:
+    """Report admission problems in an explicit, unpublished pack inventory.
+
+    The transaction supplies exact roots and already-validated manifests for
+    its resulting collection and admitted dependencies. Supporting core roots
+    supply points only; their identity is verified by the caller. Only the
+    generation/vibecomfy owners receive the core exemption, and only at those
+    supplied roots, never from an origin label or pack name alone. No discovery,
+    live config, cache, resolution or activation participates in this metadata-only check.
+    """
+    items: list[tuple[ManifestFile, _Pack]] = []
+    for pack_id, (root, manifest) in sorted(packs.items()):
+        pack = _Pack(pack_id, Path(root), str(manifest.get("version", "0.0.0")), "installed")
+        items.extend((m, pack) for m in iter_extension_manifests(pack.root) if m.kind != "legacy")
+    core_paths: set[Path] = set()
+    for pack_id, root in sorted((core_points or {}).items()):
+        pack = _Pack(pack_id, Path(root), "0.0.0", "built-in")
+        for m in iter_extension_manifests(pack.root):
+            if m.kind == "point":
+                if pack_id in ("generation", "vibecomfy"):
+                    core_paths.add(m.path.resolve())
+                # A selected core dependency may already supply this same file.
+                if pack_id not in packs or packs[pack_id][0].resolve() != pack.root.resolve():
+                    items.append((m, pack))
+    sdk_path = Path(sdk_root) if sdk_root is not None else _DEFAULT_SDK_ROOT
+    sdk_pack = _Pack(SDK_OWNER, sdk_path.parent, "0.0.0", "built-in", sdk=True)
+    items.extend((m, sdk_pack) for m in iter_sdk_manifests(sdk_path))
+    snapshot = _parse(items)
+    problems = list(snapshot.point_problems)
+    for entry in snapshot.entries:
+        if entry.quarantine is not None:
+            problems.append(entry.quarantine)
+            continue
+        contribution = entry.contribution
+        if contribution is None or contribution.pack not in packs:
+            continue
+        point = snapshot.points[entry.point]
+        if (point.owner in (contribution.pack, SDK_OWNER)
+                or (point.path is not None and point.path.resolve() in core_paths)):
+            continue
+        manifest = packs[contribution.pack][1]
+        dependencies = manifest.get("dependencies", {})
+        owners = dependencies.get("packs", ()) if isinstance(dependencies, Mapping) else ()
+        if not isinstance(owners, (list, tuple)) or point.owner not in owners:
+            problems.append(Quarantined(
+                id=entry.id, point=entry.point, path=entry.path,
+                error=f"{entry.id} contributes to {point.id} without a direct dependency on {point.owner}",
+                fix=f"add {point.owner!r} to dependencies.packs in {contribution.pack}/pack.yaml",
+            ))
+    return tuple(problems)
+
+
 def _import_ref(ref: Ref) -> Any:
     """Import a reference lazily. A file is loaded under a unique module name; ``attr`` is then looked up."""
     label = ref.target
@@ -498,7 +555,7 @@ class ExtensionRegistry:
         for e in self._winners:
             if e.point != point or e.contribution is None or e.quarantine is not None:
                 continue
-            if e.id in self._disabled:
+            if e.id in self._disabled or e.contribution.ref in self._runtime_failed:
                 continue
             if e.contribution.status == "experimental" and not include_experimental:
                 continue
@@ -568,14 +625,21 @@ class ExtensionRegistry:
             )
         return c
 
+    def _require_current(self, c: Contribution) -> Contribution:
+        """Refresh metadata and require the same admitted contribution before activation."""
+        self.load()
+        current = self.resolve(c.point, c.id)
+        if current != c:
+            raise ExtensionUnavailable(
+                f"{c.id} changed since it was resolved",
+                reason="custody",
+                fix=f"resolve {c.id!r} under {c.point} again before using it",
+            )
+        return current
+
     def entry(self, c: Contribution) -> Any:
         """Import the contribution's code (lazily) and run the point's protocol check. Data-only: None."""
-        self._ensure()
-        failed = self._runtime_failed.get(c.ref)
-        if failed is not None:
-            raise ExtensionUnavailable(
-                f"{c.id} is quarantined: {failed.error}", reason="quarantined", fix=failed.fix
-            )
+        c = self._require_current(c)
         if c.entry is None:
             return None
         if c.ref in self._loaded:

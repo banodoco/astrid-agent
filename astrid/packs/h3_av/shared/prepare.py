@@ -8,8 +8,8 @@ import json
 import math
 import shutil
 import subprocess
-from dataclasses import asdict
 from contextvars import ContextVar
+from dataclasses import asdict
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Mapping
@@ -24,7 +24,6 @@ from .masks import (
 )
 from .request import H3Request, H3RequestError, _asset_ids
 from .request_v2 import timeline_image_limit_error
-
 
 _MEASURED_SOURCE_PROBES: ContextVar[Mapping[str, Mapping[str, Any]]] = ContextVar(
     "h3_measured_source_probes", default={},
@@ -187,13 +186,13 @@ def _resolve_v2_job_times(request: H3Request, assets: list[dict[str, Any]],
         for index, edit in enumerate(item.get("edit", [])):
             clock = FPS if edit["stream"] == "video" else Fraction(SAMPLE_RATE)
             end = int(Fraction(value["duration"]) * clock)
-            span = [resolve_time(t, clock=clock, end=end, path=f"{name}.edit[{index}].during[{i}]")
-                    for i, t in enumerate(edit["during"])]
-            if span[1] <= span[0]:
+            edit_span = [resolve_time(t, clock=clock, end=end, path=f"{name}.edit[{index}].during[{i}]")
+                         for i, t in enumerate(edit["during"])]
+            if edit_span[1] <= edit_span[0]:
                 raise PreparationError(f"{name}.edit[{index}].during must have end > start")
-            edit["resolved"] = {"unit": "frames" if edit["stream"] == "video" else "samples", "range": span}
+            edit["resolved"] = {"unit": "frames" if edit["stream"] == "video" else "samples", "range": edit_span}
             # Temporary adapter for the existing mask/compile entry points.
-            edit["during"] = [Fraction(t, clock) for t in span]
+            edit["during"] = [Fraction(t, clock) for t in edit_span]
         if item.get("resolved_range"):
             clock = SAMPLE_RATE if item.get("modality") == "audio" else FPS
             item["range"] = [Fraction(t, clock) for t in item["resolved_range"]]
@@ -213,9 +212,15 @@ def _conform_identity(conform: Mapping[str, Any] | None) -> dict[str, Any] | Non
 
 def _native_model_pins(job: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Read existing host/native bundle data before the one snapshot is sealed."""
-    from .generation import (_h3_locked_urls, select_native_model_pins,
-        character_swap_asset_sha256, character_swap_asset_size_bytes)
     from copy import deepcopy
+
+    from .generation import (
+        _h3_locked_urls,
+        character_swap_asset_sha256,
+        character_swap_asset_size_bytes,
+        select_native_model_pins,
+    )
+
     selected = deepcopy(job)
     adapters = selected['model'].get('adapters', [])
     if adapters:
@@ -257,11 +262,35 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
                   original_bindings: Mapping[str, str] | None = None,
                   provider_inputs: Any = None, admitted_snapshot: Any = None) -> dict[str, Any]:
     """Freeze path-free job semantics separately from prepared file bindings."""
-    from .generation import GenerationInputs, LIMITS, guide_crop
     from .compile import _reference_port_order
-    from .request_v2 import continuation_prefix_conflict, effective_settings, json_times
+    from .generation import LIMITS, GenerationInputs, guide_crop
+    from .request_v2 import (
+        FPS,
+        continuation_prefix_conflict,
+        effective_settings,
+        json_times,
+        resolve_time,
+    )
     from .stages import stable_digest
+
     value = resolved.value
+    prompt = value["prompt"]
+    if isinstance(prompt, list):
+        end_frame = int(Fraction(value["duration"]) * FPS)
+        segments = []
+        for index, segment in enumerate(prompt):
+            path = f"prompt[{index}].during"
+            try:
+                span = [resolve_time(t, clock=FPS, end=end_frame, path=f"{path}[{i}]")
+                        for i, t in enumerate(segment["during"])]
+            except H3RequestError as exc:
+                raise PreparationError(str(exc)) from exc
+            if span[1] <= span[0]:
+                raise PreparationError(f"{path} must have end > start")
+            segments.append({"authored_index": index, "interval": span, "text": segment["text"]})
+        # The sort is stable; each authored span (including overlap or gaps)
+        # remains independently inspectable on the final delivery clock.
+        prompt = sorted(segments, key=lambda row: row["interval"][0])
     prefix_conflict = continuation_prefix_conflict(value["media"], value.get("continuation", False), value.get("duration"))
     if prefix_conflict:
         raise PreparationError(prefix_conflict)
@@ -311,6 +340,7 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
             conditioning.append({"occurrence": occurrence, "id": name, "asset": item["asset"],
                                  "modality": item.get("modality"), "use": item.get("use", "conditioning"),
                                  **({"audio": item["audio"]} if "audio" in item else {}),
+                                 **({"for": item["for"]} if "for" in item else {}),
                                  "streams": copy.deepcopy(item.get("resolved_streams", {}))})
             continue
         for stream in (("video",) if item.get("modality") == "image" else
@@ -395,7 +425,7 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
     job = asdict(GenerationInputs(
         canvas={**value.get("canvas", {"width": DEFAULT_SIZE[0], "height": DEFAULT_SIZE[1]}),
                 "fps": 24, "sample_rate": 48000, "frames": int(Fraction(value["duration"]) * 24)},
-        placed=tuple(placed), grants=tuple(grants), conditioning=tuple(conditioning), prompt=value["prompt"],
+        placed=tuple(placed), grants=tuple(grants), conditioning=tuple(conditioning), prompt=prompt,
         model={"base": settings.get("model"), "adapters": [settings["adapter"]] if settings.get("adapter") else []},
         sampling={**{key: val for key, val in settings.items() if key not in {"model", "adapter"}}, "seed": pass_seed},
         passes=({"id": "pass-1"},), branches=({"id": "omni", "encoder": "Omni"},)))
@@ -566,8 +596,9 @@ def validate_resolved_job(preparation: Mapping[str, Any]) -> None:
     """Validate the frozen job independently of its legacy compile adapter."""
     if not has_resolved_job_envelope(preparation):
         return  # Legacy inputs without a resolved-job envelope use their adapter.
-    from .stages import stable_digest
     from .request_v2 import read_prepared_request
+    from .stages import stable_digest
+
     keys = ("job", "occurrence_bindings", "measurements", "intent", "intent_digest")
     for key in keys:
         if key not in preparation:
@@ -635,8 +666,8 @@ def schedule_from_job(preparation: Mapping[str, Any]) -> dict[str, Any]:
         if grant is None:
             video_changes.append(change)
             continue
-        partial = not (grant.get("region") or {}).get("full_frame")
-        if partial:
+        is_partial = not (grant.get("region") or {}).get("full_frame")
+        if is_partial:
             spans = [[max(grant["interval"][0], span[0]), min(grant["interval"][1], span[1])]
                      for owner, span in owners
                      if owner["stream"] == "video" and owner["occurrence"] == grant["occurrence"]]
@@ -648,7 +679,7 @@ def schedule_from_job(preparation: Mapping[str, Any]) -> dict[str, Any]:
                     spans = _subtract_owned_interval(spans, span)
         for span in spans:
             video_changes.append({**change, "during": [float(Fraction(t, 24)) for t in span]})
-            if partial:
+            if is_partial:
                 spatial_intervals.append(span)
     schedule["video"]["changes"] = video_changes
     for stream in ("video", "audio"):
@@ -1626,11 +1657,11 @@ def prepare_request(
                 selected = timeline.get("resolved_range") if timeline else None
                 if isinstance(selected, list) and len(selected) == 2:
                     try:
-                        continuation = plan_continuation(source_end=Fraction(int(selected[1]) - int(selected[0]), 24), output_duration=request.value["duration"])
+                        continuation_timing = plan_continuation(source_end=Fraction(int(selected[1]) - int(selected[0]), 24), output_duration=request.value["duration"])
                     except ContinuationTimingError:
                         pass  # The continuation lowering reports its own unsupported timing.
                     else:
-                        target_timing["raw_frames"] = continuation.raw_extension_frames
+                        target_timing["raw_frames"] = continuation_timing.raw_extension_frames
         unresolved = [record["asset"] for record in assets if record["status"] != "resolved"]
         timeline_audio_presence: dict[str, bool] = {}
         adapter = request.value.get("settings", {}).get("adapter")
