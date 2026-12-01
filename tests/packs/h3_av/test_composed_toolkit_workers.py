@@ -8,6 +8,7 @@ P1/CC-14/CS-4 joins documented in docs/plan67-cs9-proof.md.
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -21,6 +22,38 @@ from tests.packs.h3_av.test_provider_snapshot_integration import _image
 
 toolkit_case = toolkits.toolkit_case
 admitted_build = worker_control.admitted_build
+
+
+@pytest.fixture
+def toolkit_admitted_build(toolkit_case, admitted_build, tmp_path):
+    """Lead #7329186693: admit the fixture through the same real host as the worker."""
+    case = toolkit_case
+    native_root, native_state = admitted_build
+    toolkits._install(case)
+    out = tmp_path / "toolkit-admission"
+    out.mkdir()
+    source = out / "source.mkv"
+    shutil.copyfile(native_root.parent / "source.mkv", source)
+    request = out / "request.json"
+    request.write_text(json.dumps(native_state["request"]))
+    before = tree_snapshot(case.root)
+    entry = entries.find_entry("h3")
+    entries.build_entry(entry, {"request": str(request), "asset_map": {"source": str(source)}}, out)
+    root = out / "h3"
+    from astrid.packs.h3_av.shared import stages
+
+    loaded = stages.load_build_state(root)
+    state = json.loads((root / stages.STATE_NAME).read_text())
+    assert loaded["preparation"]["job_digest"] == state["preparation"]["job_digest"]
+    providers = {row["id"]: row for row in
+                 state["preparation"]["job"]["contribution_snapshot"]["document"]["providers"]}
+    for row in toolkits._registry().contributions(toolkits.POINT):
+        assert providers[row.id]["provenance"] == {
+            "pack": row.pack, "version": row.version, "digest": row.digest}
+    assert {row["provenance"]["pack"] for row in providers.values()
+            if row["provenance"]["pack"] != "h3_av"} == {toolkits.NKD, *toolkits.TOOLKITS}
+    assert tree_snapshot(case.root) == before
+    return root, state
 
 
 def _compile_recipe(case, document, files, out):
@@ -106,7 +139,7 @@ def test_installed_native_recipe_consumes_a_chained_registry_preset(toolkit_case
 
 @pytest.mark.parametrize("mutation", ["none", "seed", "attempt"])
 def test_native_worker_keeps_existing_custody_assertions_with_toolkits_installed(
-        toolkit_case, admitted_build, tmp_path, monkeypatch, mutation):
+        toolkit_case, toolkit_admitted_build, tmp_path, monkeypatch, mutation):
     """Existing real worker assertions, including pre-sampling refusal, unchanged."""
     case = toolkit_case
     toolkits._install(case)
@@ -114,6 +147,64 @@ def test_native_worker_keeps_existing_custody_assertions_with_toolkits_installed
         assert toolkits._registry().resolve(toolkits.POINT, f"{pack_id}.recipe").pack == pack_id
     before = tree_snapshot(case.root)
     worker_control.test_machine_job_binds_rebuilt_h3_and_returned_output_to_current_admission(
-        admitted_build, tmp_path, monkeypatch, mutation)
+        toolkit_admitted_build, tmp_path, monkeypatch, mutation)
     assert tree_snapshot(case.root) == before
+    assert toolkits._installed_identity(case.root, toolkits.NKD) == case.nkd_receipt
+
+
+def test_native_worker_refuses_changed_provider_snapshot(
+        toolkit_case, toolkit_admitted_build, tmp_path, monkeypatch):
+    """A different genuinely admitted snapshot cannot replace the controller's."""
+    from astrid.core.generation import managed_preparation
+    from astrid.core.generation.engine_facts import comfyui_facts
+    from astrid.packs.h3_av.shared.contributions import host_provider_inputs
+
+    case = toolkit_case
+    removed = toolkits.TOOLKITS[0]
+    original_run_job = worker_control.run_job
+    observed = {}
+
+    def mismatched_worker(*args, **kwargs):
+        # This test-owned interception happens after the unchanged controller
+        # has sealed its commitment. The worker still calls production run_job
+        # and discovers the actual current group, with no supplied host facts.
+        assert {row.id for row in host_provider_inputs(comfyui_facts()).contributions} == {
+            f"{toolkits.NKD}.nkd", *(f"{pack}.recipe" for pack in toolkits.TOOLKITS)}
+        install_group(source="", packs={}, packs_root=case.root, python_packages={}, remove=(removed,))
+        observed["providers"] = {row.id for row in host_provider_inputs(comfyui_facts()).contributions}
+        observed["collection"] = tree_snapshot(case.root)
+
+        # A live inventory change alone cannot alter an already frozen handoff.
+        # Build a second real admission, then substitute that valid snapshot
+        # only on the worker side of the original controller's commitment.
+        admitted_root, admitted_state = toolkit_admitted_build
+        different = tmp_path / "different-admission"
+        entries.build_entry(entries.find_entry("h3"), {
+            "request": str(admitted_root.parent / "request.json"),
+            "asset_map": {"source": str(admitted_root.parent / "source.mkv")},
+        }, different)
+        different_state = json.loads((different / "h3/build-state.json").read_text())
+        different_snapshot = different_state["preparation"]["job"]["contribution_snapshot"]
+        job = json.loads(Path(args[1]).read_text())
+        handoff_path = Path(job["inputs"]["asset_map"]["__astrid_h3_prepared__"])
+        handoff = json.loads(handoff_path.read_text())
+        assert handoff["contribution_snapshot"] == admitted_state["preparation"]["job"]["contribution_snapshot"]
+        assert different_snapshot["digest"] != handoff["contribution_snapshot"]["digest"]
+        assert {row["id"] for row in different_snapshot["document"]["providers"]
+                if row["provenance"]["pack"] != "h3_av"} == observed["providers"]
+        handoff["contribution_snapshot"] = different_snapshot
+        handoff_path.write_text(json.dumps(handoff))
+
+        def forbidden(*_args, **_kwargs):
+            pytest.fail("a mismatched admitted provider snapshot reached engine preparation")
+
+        monkeypatch.setattr(managed_preparation.ManagedEnginePreparation, "prepare", forbidden)
+        return original_run_job(*args, **kwargs)
+
+    monkeypatch.setattr(worker_control, "run_job", mismatched_worker)
+    with pytest.raises(ValueError, match="^H3 worker build differs from the admitted build commitment$"):
+        worker_control.test_machine_job_binds_rebuilt_h3_and_returned_output_to_current_admission(
+            toolkit_admitted_build, tmp_path, monkeypatch, "none")
+    assert observed["providers"] == {f"{toolkits.NKD}.nkd", f"{toolkits.TOOLKITS[1]}.recipe"}
+    assert tree_snapshot(case.root) == observed["collection"]
     assert toolkits._installed_identity(case.root, toolkits.NKD) == case.nkd_receipt

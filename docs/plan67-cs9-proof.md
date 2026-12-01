@@ -53,6 +53,10 @@ not the later selected-closure merge. Ordered parents of the task integration
 are `79238336b8605573af5a4a9b0fb6972ac034bb3e` and
 `99117975b72835f4454691011cb3d5d06ed311cb`; their common ancestor is
 `55636b0176a6e7493e6a04d569d6db083ad69e4f`.
+The published integration is commit
+`e003998f138c977209b21e1befa363f971f926f7`, tree
+`00afa72f36db01a14ebf287a93705233955b9be6`. The later authorized fixture
+follow-up is an append-only child of that integration, not another merge.
 
 The conflict-free automatic merge tree is
 `4179b632a3d5a87c976c3b2f1f989a7ba95e61e9`. All 62 imported changed files are
@@ -65,7 +69,9 @@ Plan 116 R retains that recapture's review obligation.
 The task's existing Runtime/VibeComfy/lifecycle pins, CS-11 installer witness,
 NKD source receipt and fixture, default selection, frozen release group,
 transaction validation ordering and legacy fixture setup all remain exact.
-The original CS-9 tests and toolkit pack bytes also remain exact. The existing
+The automatic merge retained the original CS-9 tests and toolkit pack bytes
+exactly. The bounded task-local fixture change described below preserves
+every existing assertion and leaves the pack bytes unchanged. The existing
 pinned environment above is reused; this does not create a new
 installed-interpreter or platform qualification receipt.
 
@@ -285,7 +291,7 @@ without a `sources` override. This demonstrates B projection and the still
 missing C connection separately; it is not acceptance of empty worker
 selection as correct provider execution behavior.
 
-## Preserved worker assertion blocks this integrated candidate
+## Initial integration: retained worker assertion failure
 
 The resumed local focused run completed **131 passed, 1 failed, 1 existing
 warning in 377.77 seconds**. The sole failed ID is:
@@ -314,6 +320,16 @@ public controller and rebuilt worker have all three installed provider IDs.
 Their commitment, returned output and evidence-authority checks completed
 before the comparison with the native-only fixture failed.
 
+The exact initial integrated run
+[46766380842](https://github.com/banodoco/astrid-agent/actions/runs/46766380842),
+job `143068069615`, completed with **131 passed and 1 failed** on `e003998f`.
+Its complete PASSED and FAILED ID sets match the local run. The same assertion
+failed with hosted worker/controller digest
+`sha256:98973863ff7adae5172337835baf811c0e63c01d61b553dbf59ad07e650cbd14`
+and native-only fixture digest
+`sha256:affc77c981e8b21326b049792627f1825ff4a6d916a274d0051e0f3792ac22a1`.
+Artifact `focused-proof-46766380842-1` has ID `15550802836`.
+
 This same test ID passed on original task head `79238336` in hosted run
 [46711726119](https://github.com/banodoco/astrid-agent/actions/runs/46711726119),
 job `142872727062`; its PASSED record was independently read. It is therefore
@@ -323,26 +339,79 @@ native preset consumption still pass. No existing assertion, fixture or
 production custody function was changed to obtain a pass.
 
 [Ruling request #7328756864](https://github.com/banodoco/astrid-dev/issues/2090#issuecomment-7328756864)
-reports the exact failure before any repair. The proposed bounded follow-up
-is a task-local admitted-build fixture using actual installed-group host
-inputs, while preserving all current digest/evidence assertions and shared
-RS1/core controls. This is a recommendation, not an implemented migration.
-The complete failing selector remains in the final `Proof:` trailer.
+reports the exact failure before any repair. The initial failing commit and
+run remain in history, and that exact test ID remains in the final `Proof:`
+inventory.
+
+## Lead-authorized task-local fixture follow-up
+
+The manager escalated the bounded fixture proposal in
+[#7329173456](https://github.com/banodoco/astrid-dev/issues/2090#issuecomment-7329173456).
+[Lead #7329186693](https://github.com/banodoco/astrid-dev/issues/2090#issuecomment-7329186693)
+authorizes it only with the same real installed-group admitted snapshot on
+both sides, all shared digest/evidence assertions retained, and an explicit
+mismatched-snapshot refusal control. Exact pre-edit reservations are in
+[#7329294994](https://github.com/banodoco/astrid-dev/issues/2090#issuecomment-7329294994).
+
+The new task-local `toolkit_admitted_build` fixture reuses the honestly
+generated CPU source and request, installs the two toolkit IDs through the
+existing route, and calls actual `entries.build_entry`. It reloads that real
+sealed build, verifies the three installed identities against the registry,
+and supplies it to the unchanged core worker control. The controller and
+worker independently use their existing real host factory; no provider facts,
+snapshot, admission receipt or worker source state is injected. Only this
+task's worker cases switch fixture binding. The native graph parity tests
+retain their original fixture and assertions.
+
+`test_native_worker_refuses_changed_provider_snapshot` admits the original
+group for the controller, then removes only the story toolkit through real
+`install_group` and builds a second genuine public admission from the same
+source/request. Its provider snapshot contains NKD and finish and has a
+different digest. The test substitutes that real second snapshot only into
+the worker handoff, retaining the original controller commitment. It checks
+both snapshot identities explicitly before calling production `run_job`.
+A preparation guard makes any attempt to prepare the engine fail the test;
+production reconstruction must instead refuse the mismatched commitment.
+The refusal must leave the post-removal collection and retained NKD identity
+unchanged. This is a task-local substitution control, not a proof of remote
+group shipping or selected external execution.
+
+Initial follow-up diagnostics are preserved explicitly: the first complete
+worker-module run passed all six prior cases, but its new negative case only
+removed the live toolkit and failed the preparation guard (6 passed / 1 failed,
+227.78 seconds). That setup had not changed the frozen controller snapshot:
+`prepare.py::_resolved_job` deliberately reuses the admitted snapshot in the
+prepared-source handoff. The correction supplies the intended distinct,
+genuinely admitted snapshot and keeps the refusal assertion/guard. A subsequent
+replay hit `ENOSPC` in the workspace temporary directory while copying the
+worker bundle; that was an infrastructure failure, not a custody verdict.
+The unchanged selector was rerun with the same pinned environment and
+temporary files under `/tmp`. That replay reached the intended production
+refusal in `stages.verify_build_execution_context` before preparation:
+`ValueError("H3 worker build differs from the admitted build commitment")`.
+The new harness had expected the narrower CLI `JobInputError`; its exception
+check was corrected to this exact existing domain refusal and full message.
+No inherited assertion, source pin or production path changed.
+
+The entire shared `test_rs1_custody.py` and
+`tests/core/generation/test_build_commitment_worker.py`, including its digest
+comparison, are byte-unchanged. An AST comparison also verifies every
+pre-existing assertion in this task's edited worker module is unchanged.
+No product custody code is edited.
 
 ## Remaining claims and recommendation
 
 | Missing input | Claim still blocked | Existing owner / evidence |
 | --- | --- | --- |
-| Disposition of the retained worker fixture comparison | Green original CS-9 worker success control with real projected metadata | Exact failure and bounded fixture recommendation in #7328756864; no repair written |
 | 116-P1 C | Exact group-installed provider shipping/custody and provider-level pre-claim refusal on local/attached/RunPod paths | Protected P1 ownership; new runtime observation still returns empty worker selection |
 | Selected executable fixture proof | Actual toolkit lowering through existing sockets, used-node/model reconciliation, duplicate-kind/conflict and stale/untrusted/unshipped-provider execution refusals | Typed lowering code is now present through the accepted input; these unchanged toolkit sidecars still contain no executable lowering, and no selected external execution is claimed |
 | CS-3 / 67-U5 | Phased guide scheduling in the final composition | Pending Plan 68 CC-4 input |
 | CS-4 / 67-U7 | Real NKD curve action and consumption of a toolkit preset at an NKD-owned point | Current exact NKD source has no action or owned point |
 | CS-8 / 67-U11 and Plan 70 recipe | Programme and continuation recipe integration, final exact/soft report | Not landed in the assigned base |
 
-Recommendation: retain this task integration, with the old empty-host finding
-closed by the new evidence, and resolve the named retained-test disposition
-before claiming a green integrated candidate. The manager/orchestrator joins the remaining
+Recommendation: retain this task integration and its authorized fixture
+follow-up, with the old empty-host finding closed by the new evidence. The
+manager/orchestrator joins the remaining
 accepted exact prerequisites in the prescribed order, then resumes CS-9 for
 selected external lowering/custody and real curve/preset consumption. Do not
 replace P1/RS1 production functions from this task. Plan 67 R remains the one
@@ -379,7 +448,8 @@ tests/packs/h3_av/test_runtime_declaration_sync.py::test_nkd_cache_join_is_exact
 ```
 
 Run locally with `bash scripts/worker-env/agent-pytest.sh <selectors> -q -rA`.
-The first module contains 13 cases and the second 6. Initial original-harness
+The first module contains 13 cases and the second now contains 7, including
+the authorized mismatch control. Initial original-harness
 failures checked the consumer ID in the human error string instead of
 `compatibility.pack_id`, and looked for the literal word `soft` in a report
 that exposes conditioning/ownership fields. The final harness checks those
@@ -392,14 +462,22 @@ default-selection/frozen-group/cache preservation controls. The deliberately
 unresolved P1-C worker-selection test is not part of B's accepted inventory;
 the actual worker diagnostic above keeps that gap visible.
 
-The 132-case local inventory is: original CS-9 **18 passed / 1 failed**, new
+The initial 132-case local inventory was: original CS-9 **18 passed / 1 failed**, new
 projection **6 passed**, accepted P1-B **104 passed**, and CS-11 preservation
 **3 passed**. The separate initial projection-only run passed all six cases
 in 68.82 seconds. Runtime/test source bytes stayed fixed throughout the final
 run; this proof document was then updated to record its failure. The exact
-published tree's hosted result is recorded in the signed board handoff.
+published integration's hosted result matched it exactly, as recorded above.
+The fixture follow-up's complete seven-case local run passed all six existing
+cases; the new negative setup diagnostics are recorded above. After correcting
+that new setup and its exact domain-error check, the final mismatch selector
+passed in **52.05 seconds**, with one existing warning. The six passing cases
+and their fixture code were unchanged during those new-negative-only edits.
+The final commit retains the full 16-selector inventory for exact-head hosted
+proof, now 133 cases. Its exact results belong in the signed board handoff.
 
-Resume-authored paths: this document, the new projection test module and its
-new diagnostic JSON. All other incoming changes are the exact accepted merge
-input. Adjacent authored production edits: none. Existing CS-11 receipts,
-source files, original CS-9 test assertions and fixture pack bytes: unchanged.
+Resume-authored paths: this document, the new projection test module, its
+new diagnostic JSON, and the authorized task-local worker fixture/control.
+All other incoming changes are the exact accepted merge input. Adjacent
+authored production edits: none. Existing CS-11 receipts, source files,
+original CS-9 test assertions and fixture pack bytes: unchanged.
