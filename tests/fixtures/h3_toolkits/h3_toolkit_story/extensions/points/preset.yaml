@@ -1,0 +1,8 @@
+description: Fixture-only prompt preset consumed by the story recipe test.
+version: 1
+min_supported: 1
+side: agent
+cardinality: many
+effects_allowed: [none]
+protocol: data
+schema: preset.schema.json

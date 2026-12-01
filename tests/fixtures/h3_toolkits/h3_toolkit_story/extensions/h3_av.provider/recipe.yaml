@@ -1,0 +1,33 @@
+{
+  "api": 1,
+  "summary": "Story toolkit native recipe metadata; no executable provider lowering.",
+  "example": "Load the installed recipe and bind its ordinary media inputs.",
+  "version": "1.0.0",
+  "effects": "none",
+  "sockets": [],
+  "nodes": [],
+  "ports": {},
+  "parameters_schema": {
+    "type": "object",
+    "additionalProperties": false
+  },
+  "clocks": {},
+  "footprint": {
+    "writes": [],
+    "requirements": [],
+    "refuses": [],
+    "cost": 0
+  },
+  "dependencies": [],
+  "capabilities": {},
+  "actions": [],
+  "intent": {
+    "line": "Use the story toolkit native H3 recipe.",
+    "choose_when": "Testing independent toolkit admission and shared package custody.",
+    "gives_up": "No curve action, guide phase, executable lowering, or quality claim."
+  },
+  "templates": [
+    "docs/recipes/shot.json"
+  ],
+  "skill_section": "docs/SKILL.md#recipe"
+}

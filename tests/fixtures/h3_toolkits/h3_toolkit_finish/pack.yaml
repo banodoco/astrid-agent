@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "id": "h3_toolkit_finish",
+  "name": "Finish toolkit",
+  "version": "1.0.0",
+  "pack_api": "2.0",
+  "dependencies": {
+    "packs": [
+      "h3_av",
+      "h3_nkd_steering"
+    ]
+  },
+  "documentation": {
+    "kind": "none",
+    "reason": "CPU-only composed-toolkit fixture; recipe guidance is in docs/SKILL.md."
+  }
+}

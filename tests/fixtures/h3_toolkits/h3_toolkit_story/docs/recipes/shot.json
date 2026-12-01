@@ -1,0 +1,23 @@
+{
+  "version": 2,
+  "prompt": "A person reacts to the teal reference palette.",
+  "duration": 1,
+  "output": {
+    "size": [
+      64,
+      64
+    ]
+  },
+  "settings": {
+    "turbo": {
+      "enabled": false
+    }
+  },
+  "media": [
+    {
+      "asset": "palette.png",
+      "role": "reference",
+      "modality": "image"
+    }
+  ]
+}

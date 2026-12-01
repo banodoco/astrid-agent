@@ -1,0 +1,52 @@
+{
+  "version": 2,
+  "prompt": "Change left half",
+  "duration": 1,
+  "output": {
+    "size": [
+      64,
+      64
+    ]
+  },
+  "settings": {
+    "turbo": {
+      "enabled": false
+    }
+  },
+  "media": [
+    {
+      "id": "source",
+      "asset": "source",
+      "role": "timeline",
+      "modality": "video",
+      "at": {
+        "frame": 0
+      },
+      "range": [
+        0,
+        1
+      ],
+      "edit": [
+        {
+          "stream": "video",
+          "during": [
+            0,
+            1
+          ],
+          "mask": {
+            "rectangle": [
+              0,
+              0,
+              32,
+              64
+            ],
+            "canvas": [
+              64,
+              64
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}
