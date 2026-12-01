@@ -1294,6 +1294,43 @@ def _exit_without_reaping(process):
 
 
 @linux_only
+@pytest.mark.parametrize("during", [False, True])
+def test_native_reaped_root_between_census_reads_can_refresh(monkeypatch, during):
+    from runtime_protocol import linux_process_binding as provider
+
+    owner, process = _bound_sleeper()
+    _exit_without_reaping(process)
+    reads = []
+    original = provider._census_pids
+
+    def read_pids(root):
+        pids = original(root)
+        reads.append(pids)
+        if during and len(reads) == 1:
+            assert process.pid in pids and process.returncode is None
+            assert process.wait(timeout=5) == -signal.SIGKILL
+        return pids
+
+    try:
+        if not during:
+            assert process.wait(timeout=5) == -signal.SIGKILL
+        monkeypatch.setattr(provider, "_census_pids", read_pids)
+        assert groups.observe_tree(process) == {}
+        assert process.returncode == -signal.SIGKILL
+        assert process.pid not in reads[-1]
+        if during:
+            assert len(reads) >= 4  # The incomplete sample cannot certify absence.
+        assert owner._uncertain is None
+        assert not getattr(process, "_astrid_tree_uncertain", None)
+        groups.verify_tree_absent(process)
+        assert (process.pid, process._astrid_process_birth) in owner._linux_final_dispositions
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait(timeout=5)
+
+
+@linux_only
 def test_retained_pidfd_exit_proof_rejects_lost_or_substituted_descriptor():
     owner, process = _bound_sleeper()
     birth, descriptor = owner._handles[process.pid]
