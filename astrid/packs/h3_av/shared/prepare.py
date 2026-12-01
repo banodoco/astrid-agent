@@ -203,6 +203,46 @@ def _resolve_v2_job_times(request: H3Request, assets: list[dict[str, Any]],
     return H3Request(value=value, digest=hashlib.sha256(encoded).hexdigest())
 
 
+def _admit_insert_placement(request: H3Request):
+    """Refuse interior snapping/overflow before conforming or sealing a job."""
+    from .generation import GenerationInputs, _insert_context_plan
+
+    value = request.value
+    timeline = [item for item in value.get("media", ()) if item.get("role") == "timeline"]
+    if len(timeline) != 1 or timeline[0].get("modality") != "video":
+        return None
+    item = timeline[0]
+    first = item.get("resolved_at", {}).get("value", 0)
+    if first <= 0:
+        return None
+    name = item.get("id", item["occurrence_id"])
+    if first % 51:
+        raise PreparationError(f"{name}: insert offset {first} must be a positive multiple of 51 frames; "
+                               "choose an explicit aligned placement, without snapping")
+    streams = item.get("resolved_streams", {})
+    selected = streams.get("video", {}).get("range") or item.get("resolved_range")
+    if not isinstance(selected, list) or len(selected) != 2:
+        raise PreparationError(f"{name}: insert requires a measured complete source range")
+    count = selected[1] - selected[0]
+    placed = [{"id": name, "occurrence": item["occurrence_id"], "modality": "video", "stream": "video",
+               "interval": [first, first + count], "source_offset": selected[0]}]
+    audio = streams.get("audio", {})
+    if audio.get("coverage_repair"):
+        raise PreparationError(f"{name}: insert requires source audio covering the complete clip; no padding is allowed")
+    if audio.get("range"):
+        a, b = audio["range"]
+        placed.append({"id": name, "occurrence": item["occurrence_id"], "modality": "video", "stream": "audio",
+                       "interval": [first * 2000, first * 2000 + b - a], "source_offset": a})
+    grants = tuple({**edit, "id": f"{name}.edit[{index}]", "interval": edit["resolved"]["range"]}
+                   for index, edit in enumerate(item.get("edit", ())))
+    try:
+        return _insert_context_plan(GenerationInputs(
+            canvas={"frames": int(Fraction(value["duration"]) * 24), "fps": 24, "sample_rate": 48000},
+            placed=tuple(placed), grants=grants, conditioning=(), prompt=value["prompt"], model={}, sampling={}))
+    except ValueError as exc:
+        raise PreparationError(str(exc)) from exc
+
+
 def _conform_identity(conform: Mapping[str, Any] | None) -> dict[str, Any] | None:
     if not conform:
         return None
@@ -1513,6 +1553,7 @@ def prepare_request(
         except H3RequestError as exc:
             raise PreparationError(str(exc)) from exc
         resolved_original = request
+        _admit_insert_placement(resolved_original)
     if out_dir is not None:
         if is_v2:
             candidates = [(i, item) for i, item in enumerate(request.value["media"])

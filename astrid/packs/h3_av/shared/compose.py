@@ -281,6 +281,32 @@ def _validate_video_size(preparation: Mapping[str, Any], video: Mapping[str, Any
         )
 
 
+def _has_insert_video(preparation: Mapping[str, Any]) -> bool:
+    job = preparation.get("job")
+    if not isinstance(job, Mapping):
+        return False
+    pictures = [row for row in job.get("placed", ()) if row.get("stream") == "video"]
+    return (len(pictures) == 1 and pictures[0].get("modality") == "video"
+            and 0 < pictures[0]["interval"][0] < pictures[0]["interval"][1] < job["canvas"]["frames"]
+            and not any(grant.get("action") == "generate" and grant.get("strength", 1) > 0
+                        for grant in job.get("grants", ())))
+
+
+def _validate_insert_generated_coverage(preparation, generated_video, generated_audio):
+    """Require both generated sides before exact occurrence restoration."""
+    from .generation import generation_timing
+
+    timing = generation_timing(Fraction(preparation["job"]["canvas"]["frames"], 24))
+    video = _video_coverage(generated_video)
+    _validate_video_size(preparation, video, role="generated")
+    if video["fps"] != 24 or video["frames"] != timing["raw_frames"]:
+        raise CompositionError("H3 insert frame coverage does not match the compiled timeline")
+    pcm, channels = _decode_exact_pcm(generated_audio or generated_video, generated=True)
+    if len(pcm) < timing["requested_frames"] * 2000 * channels * 2:
+        raise CompositionError("insert generated audio is short; no PCM padding is allowed")
+    return {"video": video, "audio": _audio_coverage(generated_audio or generated_video), "timing": timing}
+
+
 def _validate_generated_coverage(
     *,
     preparation: Mapping[str, Any],
@@ -289,6 +315,8 @@ def _validate_generated_coverage(
 ) -> dict[str, Any]:
     """Reject a no-op/short H3 result before attempting final composition."""
 
+    if _has_insert_video(preparation):
+        return _validate_insert_generated_coverage(preparation, generated_video, generated_audio)
     if _is_source_free_generation(preparation):
         from .generation import generation_timing
         plan = generation_timing(_generation_duration(preparation))

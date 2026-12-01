@@ -1144,7 +1144,187 @@ def build_prefix_continuation_workflow(inputs: GenerationInputs):
     )
 
 
-def _existing_video_context(wf, context: _PrefixContext, inputs, target, video_vae, audio_vae):
+@dataclass(frozen=True)
+class _InsertContext:
+    source: Mapping[str, Any]
+    insert_frame: int
+    preserved_frames: int
+    delivered_frames: int
+    raw_frames: int
+
+    node_classes = ("MiniMaxH3ExistingVideoMaskedContext", "MiniMaxH3AssembleInterior")
+
+    @property
+    def metadata(self):
+        audio_ticks = round(Fraction(self.raw_frames * 40, 24))
+        audio_samples = audio_ticks * 800  # Pinned H3 decoder: 32 kHz / 40 Hz.
+        return {"insert_context": {
+            "occurrence": self.source["occurrence"], "insert_frame": self.insert_frame,
+            "preserved_frames": self.preserved_frames, "raw_frames": self.raw_frames,
+            "delivered_frames": self.delivered_frames,
+            "source_range": [self.source["source_offset"],
+                             self.source["source_offset"] + self.preserved_frames],
+            "kept_interval": [self.insert_frame, self.insert_frame + self.preserved_frames],
+            "generated_intervals": [[0, self.insert_frame],
+                                    [self.insert_frame + self.preserved_frames, self.delivered_frames]],
+            "frame_map": list(range(self.raw_frames)),
+            "audio_position_ticks": self.insert_frame * 5 // 3,
+            "decoded_audio_ticks": audio_ticks,
+            "decoded_audio_samples": audio_samples,
+            "generated_tail_padding_samples": max(0, round(Fraction(self.raw_frames * 32000, 24)) - audio_samples),
+            "generated_tail_sample_rate": 32000,
+            "delivery": "composition restores source pixels and PCM after model-output mux",
+        }}
+
+    def lower_masks(self, wf, inputs, target_latent, video_vae, audio_vae):
+        return _existing_video_context(wf, self, inputs, target_latent, video_vae, audio_vae,
+            insert_frame=self.insert_frame, context_frames=self.preserved_frames,
+            source_frames=self.preserved_frames, start_time=self.source["source_offset"] / 24,
+            node_id="insert_context")
+
+    def lower_compose(self, wf, inputs, state, images, audio):
+        return _assemble_insert(self, state, images, audio)
+
+
+def _insert_context_plan(inputs: GenerationInputs) -> _InsertContext:
+    """Keep the selected clip on both native AV lattices without moving it."""
+    video = [row for row in inputs.placed if row.get("stream") == "video"]
+    if len(video) != 1 or video[0].get("modality") != "video":
+        raise ValueError("insert requires exactly one placed video occurrence")
+    source = video[0]
+    name = source.get("id", source["occurrence"])
+    if any(row.get("occurrence") != source["occurrence"] for row in inputs.placed):
+        raise ValueError(f"{name}: insert context cannot share other exact placements; use two jobs")
+    first, last = source["interval"]
+    delivered = inputs.canvas["frames"]
+    if type(first) is not int or first <= 0 or first % 51:
+        raise ValueError(f"{name}: insert offset {first} must be a positive multiple of 51 frames; "
+                         "choose an explicit aligned placement, without snapping")
+    if last > delivered:
+        raise ValueError(f"{name}: inserted clip does not fit the target; shorten the source selection or extend the target")
+    if last == delivered:
+        raise ValueError(f"{name}: insert requires generated time on both sides; extend the target")
+    count = last - first
+    if type(count) is not int or count < 39 or (count - 39) % 51:
+        raise ValueError(f"{name}: selected insert must contain 39 + 51k frames; "
+                         "choose an explicit source range, without shortening the clip")
+    if type(source.get("source_offset")) is not int or source["source_offset"] < 0:
+        raise ValueError(f"{name}: insert requires a measured source frame offset")
+    audio = [row for row in inputs.placed if row.get("stream") == "audio"]
+    if (len(audio) != 1 or audio[0].get("interval") != [first * 2000, last * 2000]
+            or audio[0].get("source_offset") != source["source_offset"] * 2000):
+        raise ValueError(f"{name}: insert requires paired source audio over the complete selected clip")
+    if inputs.canvas.get("fps", 24) != 24 or inputs.canvas.get("sample_rate", 48000) != 48000:
+        raise ValueError(f"{name}: insert requires the prepared 24 fps and 48000 Hz clocks")
+    for grant in inputs.grants:
+        scale = 2000 if grant.get("stream") == "audio" else 1
+        a, b = grant["interval"]
+        if (grant.get("action") == "generate" and grant.get("strength", 1) > 0
+                and max(first * scale, a) < min(last * scale, b)):
+            raise ValueError(f"{grant['id']}: cannot modify insert {name}; edit it first, then insert in a second job")
+    sockets = inputs.socket_assembly or {}
+    if sockets.get("mask_claims"):
+        owners = ", ".join(dict.fromkeys(row["provider"] for row in sockets["mask_claims"]))
+        raise ValueError(f"{name}: {owners} provider mask_claims cannot share insert context; "
+                         "use native masked edit first or remove the claim")
+    timing = generation_timing(Fraction(delivered, 24))
+    if "frame_map" in sockets and sockets["frame_map"] != list(range(timing["raw_frames"])):
+        raise ValueError(f"{name}: socket clocks do not match the sampled insert timeline")
+    return _InsertContext(source, first, count, delivered, timing["raw_frames"])
+
+
+def build_insert_workflow(inputs: GenerationInputs):
+    """Lower an exact interior occurrence through the prefix's context helper."""
+    context = _insert_context_plan(inputs)
+    source = context.source
+    if (source.get("frame_count") != context.preserved_frames
+            or not isinstance(source.get("input_binding"), str) or not source["input_binding"]):
+        raise ValueError(f"{source.get('id', source['occurrence'])}: insert requires a measured complete source binding")
+    return build_generation_workflow(
+        replace(inputs, canvas={**inputs.canvas, "frames": context.raw_frames}),
+        _placement_context=context,
+    )
+
+
+def _is_insert_job(job: Mapping[str, Any]) -> bool:
+    pictures = [row for row in job.get("placed", ()) if row.get("stream") == "video"]
+    return (len(pictures) == 1 and pictures[0].get("modality") == "video"
+            and pictures[0]["interval"][0] > 0
+            and all(row.get("occurrence") == pictures[0]["occurrence"] for row in job["placed"]))
+
+
+def _bind_insert_inputs(state):
+    """Use authenticated prepared-local offsets, retaining delivered owners."""
+    job = state["job"]
+    source = next(row for row in job["placed"] if row["stream"] == "video")
+    item = next(row for row in state["request"].value["media"] if row["occurrence_id"] == source["occurrence"])
+    first, last = item["resolved_range"]
+    count = source["interval"][1] - source["interval"][0]
+    if last - first != count:
+        raise ValueError(f"{source['id']}: prepared insert range differs from its complete owner")
+    state["paths"]["source_video"] = state["assets"][item["asset"]]
+    placed = tuple({**row, "source_offset": first * (2000 if row["stream"] == "audio" else 1),
+                    **({"input_binding": "source_video", "frame_count": count} if row["stream"] == "video" else {})}
+                   for row in job["placed"])
+    state["inputs"] = replace(state["inputs"], canvas=job["canvas"], placed=placed, grants=tuple(job["grants"]))
+    _insert_context_plan(state["inputs"])
+    state["placement_builder"] = build_insert_workflow
+
+
+def _insert_checked_audio(waveform, *, frames: int, rate: int, ident: str, grid_samples: int | None = None):
+    """Reject shortages; disclose/conform only the model's fractional tail tick."""
+    from vibecomfy.nodes.core import AudioConcat, EmptyAudio, TrimAudioDuration
+
+    end = round(Fraction(frames * rate, 24))
+    needed = end if grid_samples is None else grid_samples
+    buffer = EmptyAudio(duration=1.0, sample_rate=rate, channels=2, _id=f"{ident}_probe_buffer")
+    probe_source = AudioConcat(audio1=waveform, audio2=buffer.out("AUDIO"),
+                              direction="after", _id=f"{ident}_probe_source")
+    probe = TrimAudioDuration(audio=probe_source.out("AUDIO"),
+        start_index=(needed + rate - 1) / rate, duration=1.0, _id=f"{ident}_coverage")
+    checked = AudioConcat(audio1=waveform, audio2=probe.out("AUDIO"),
+                          direction="after", _id=f"{ident}_checked")
+    if needed < end:
+        # temporal_shape rounds target audio to 40 Hz. This named, bounded
+        # generated tail is outside the insert and is recorded in metadata.
+        # Source PCM has no such allowance and must cover every kept sample.
+        checked = AudioConcat(audio1=checked.out("AUDIO"), audio2=buffer.out("AUDIO"),
+                              direction="after", _id=f"{ident}_grid_tail")
+    return TrimAudioDuration(audio=checked.out("AUDIO"), start_index=0.0,
+                             duration=frames / 24, _id=ident).out("AUDIO")
+
+
+def _insert_checked_pictures(pictures, *, frames: int, ident: str):
+    from vibecomfy.nodes.core import ComfyMathExpression, GetImageSize, ImageFromBatch
+
+    size = GetImageSize(image=pictures, _id=f"{ident}_size")
+    count = ComfyMathExpression(expression=f"{frames} / (a == {frames})",
+        **{"values.a": size.out("batch_size")}, _id=f"{ident}_coverage")
+    return ImageFromBatch(image=pictures, batch_index=0, length=count.out("INT"), _id=ident).out("IMAGE")
+
+
+def _assemble_insert(context: _InsertContext, state, pictures, waveform):
+    from vibecomfy.templates import node
+
+    pictures = _insert_checked_pictures(pictures, frames=context.raw_frames, ident="insert_decoded_pictures")
+    waveform = _insert_checked_audio(waveform, frames=context.raw_frames, rate=32000, ident="insert_decoded_audio",
+                                     grid_samples=round(Fraction(context.raw_frames * 40, 24)) * 800)
+    assembled = node("MiniMaxH3AssembleInterior", _id="insert_assemble", _outputs=("images", "audio"),
+        _native_ports={
+            "native_input_names": ["continuation_images", "continuation_audio", "source_frames", "source_audio",
+                                   "source_fps", "insert_frame", "preserved_frames", "fps", "crop"],
+            "native_input_types": ["IMAGE", "AUDIO", "IMAGE", "AUDIO", "FLOAT", "INT", "INT", "FLOAT", "COMBO"],
+            "native_output_names": ["images", "audio"], "native_output_types": ["IMAGE", "AUDIO"]},
+        continuation_images=pictures, continuation_audio=waveform,
+        source_frames=state["context_source_frames"], source_audio=state["context_source_audio"],
+        source_fps=24.0, insert_frame=state["context_insert_frame"],
+        preserved_frames=state["context_preserved_frames"], fps=24.0, crop="disabled")
+    return assembled.out("images"), assembled.out("audio")
+
+
+def _existing_video_context(wf, context, inputs, target, video_vae, audio_vae, *,
+                            insert_frame=0, context_frames=None, source_frames=None,
+                            start_time=0.0, node_id="prefix_context"):
     """Bind the pinned context node; insert will share this source preparation."""
     from vibecomfy.nodes.core import LoadAudio
     from vibecomfy.nodes.videohelpersuite import VHS_LoadVideoFFmpeg
@@ -1152,8 +1332,9 @@ def _existing_video_context(wf, context: _PrefixContext, inputs, target, video_v
 
     source = VHS_LoadVideoFFmpeg(
         custom_width=inputs.canvas["width"], custom_height=inputs.canvas["height"],
-        force_rate=24, format="AnimateDiff", frame_load_cap=context.timing.source_frames,
-        start_time=0.0, video="", videopreview={"hidden": False, "paused": False, "params": {}, "muted": False},
+        force_rate=24, format="AnimateDiff",
+        frame_load_cap=source_frames if source_frames is not None else context.timing.source_frames,
+        start_time=start_time, video="", videopreview={"hidden": False, "paused": False, "params": {}, "muted": False},
         _id="99")
     wf.register_input(context.source["input_binding"], "99", "video", "", type="CHOICE", default="",
                       required=True, media_semantics="video")
@@ -1164,7 +1345,11 @@ def _existing_video_context(wf, context: _PrefixContext, inputs, target, video_v
         wf.register_input(binding, binding, "audio", "", type="CHOICE", default="",
                           required=True, media_semantics="audio")
         source_audio = sound.out("audio")
-    prepared = node("MiniMaxH3ExistingVideoMaskedContext", _id="prefix_context",
+    pictures = source.out("IMAGE")
+    if insert_frame:
+        pictures = _insert_checked_pictures(pictures, frames=source_frames, ident="insert_source_pictures")
+        source_audio = _insert_checked_audio(source_audio, frames=source_frames, rate=48000, ident="insert_source_audio")
+    prepared = node("MiniMaxH3ExistingVideoMaskedContext", _id=node_id,
         _outputs=("latent", "trim_frames", "insert_frame", "preserved_frames"),
         _native_ports={
             "native_input_names": ["latent", "vae", "audio_vae", "source_frames", "source_audio",
@@ -1172,14 +1357,17 @@ def _existing_video_context(wf, context: _PrefixContext, inputs, target, video_v
             "native_input_types": ["LATENT", "VAE", "VAE", "IMAGE", "AUDIO", "FLOAT", "INT", "COMBO", "INT", "INT"],
             "native_output_names": ["latent", "trim_frames", "insert_frame", "preserved_frames"],
             "native_output_types": ["LATENT", "INT", "INT", "INT"]},
-        latent=target, vae=video_vae, audio_vae=audio_vae, source_frames=source.out("IMAGE"),
-        source_audio=source_audio, source_fps=24.0, context_length=context.timing.context_frames,
-        crop="disabled", audio_feather_ticks=8, insert_frame=0)
-    return {"sampling_latent": prepared.out("latent"), "context_source_frames": source.out("IMAGE"),
-            "context_source_audio": source_audio}
+        latent=target, vae=video_vae, audio_vae=audio_vae, source_frames=pictures,
+        source_audio=source_audio, source_fps=24.0,
+        context_length=context_frames if context_frames is not None else context.timing.context_frames,
+        crop="disabled", audio_feather_ticks=8, insert_frame=insert_frame)
+    return {"sampling_latent": prepared.out("latent"), "context_source_frames": pictures,
+            "context_source_audio": source_audio, "context_insert_frame": prepared.out("insert_frame"),
+            "context_preserved_frames": prepared.out("preserved_frames")}
 
 
-def build_generation_workflow(inputs: GenerationInputs, *, _source_context: _PrefixContext | None = None):
+def build_generation_workflow(inputs: GenerationInputs, *, _source_context: _PrefixContext | None = None,
+                              _placement_context: Any = None):
     """Build ordinary H3 nodes and one muxed sink, ready for canonical emission.
 
     ``masked_edit`` (keys ``source_binding``, ``start_time``, ``frame_load_cap``,
@@ -1193,7 +1381,7 @@ def build_generation_workflow(inputs: GenerationInputs, *, _source_context: _Pre
     managed run bindings, not graph defaults; ordered slots bind Picture 1..N
     without implicit keyframe constraints.
     """
-    if _source_context is None and any(
+    if _source_context is None and _placement_context is None and any(
         row.get("stream") == "video" and row.get("modality") == "video"
         and row.get("interval", [None])[0] == 0
         and row["interval"][1] < inputs.canvas["frames"] for row in inputs.placed
@@ -1297,12 +1485,13 @@ def build_generation_workflow(inputs: GenerationInputs, *, _source_context: _Pre
                  "commit": motion.revision,
                  "classes": ["MiniMaxH3AudioVAECompatibility"]
                             + (["MiniMaxH3ExistingVideoMaskedContext", "MiniMaxH3AssembleExtension"] if _source_context else [])
+                            + (list(_placement_context.node_classes) if _placement_context is not None else [])
                             + (["H3V2VGranularFractionalDenoise"] if masked_edit else [])
                             + (["MiniMaxH3SetAVNoiseMask"] if masked_edit and masked_edit.get("audio_mask_binding") else [])},
                 {"slug": "ComfyUI-VideoHelperSuite", "source": "git",
                  "url": video_helper.repository,
                  "commit": video_helper.revision,
-                 "classes": (["VHS_LoadVideoFFmpeg"] if video_references or masked_edit or _source_context or any(row["modality"] == "video" for row in inputs.guides) else []) + ["VHS_VideoCombine"]},
+                 "classes": (["VHS_LoadVideoFFmpeg"] if video_references or masked_edit or _source_context or _placement_context is not None or any(row["modality"] == "video" for row in inputs.guides) else []) + ["VHS_VideoCombine"]},
             ],
         },
     )
@@ -1317,6 +1506,8 @@ def build_generation_workflow(inputs: GenerationInputs, *, _source_context: _Pre
             "guides": list(_source_context.guide_clocks),
             "delivery": "composition restores source pixels and PCM after model-output mux",
         }
+    if _placement_context is not None:
+        metadata.update(_placement_context.metadata)
     if inputs.contribution_snapshot is not None:
         # Preserve native ordering and append only additional admitted pins.
         refs = metadata['requirements']['custom_node_refs']
@@ -1448,6 +1639,10 @@ def build_generation_workflow(inputs: GenerationInputs, *, _source_context: _Pre
             audio = state["audio"]
             sampling_model = state['shifted']
             sampling_latent = target.out("LATENT")
+            if _placement_context is not None:
+                context = _placement_context.lower_masks(wf, inputs, sampling_latent,
+                    video_vae.out("VAE"), audio.out("audio_vae"))
+                return {**context, "sampling_model": sampling_model, "video_vae": video_vae, "audio": audio}
             if _source_context is not None:
                 context = _existing_video_context(wf, _source_context, inputs, sampling_latent,
                                                   video_vae.out("VAE"), audio.out("audio_vae"))
@@ -1597,6 +1792,8 @@ def build_generation_workflow(inputs: GenerationInputs, *, _source_context: _Pre
             video = VAEDecode(samples=sampled, vae=video_vae.out("VAE"))
             sound = VAEDecodeAudio(samples=sampled, vae=audio.out("audio_vae"))
             pictures, waveform = video.out("IMAGE"), sound.out("AUDIO")
+            if _placement_context is not None:
+                pictures, waveform = _placement_context.lower_compose(wf, inputs, state, pictures, waveform)
             if _source_context is not None:
                 timing = _source_context.timing
                 decoded_size = GetImageSize(image=pictures, _id="prefix_decoded_size")

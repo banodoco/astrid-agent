@@ -826,3 +826,249 @@ def test_native_prefix_public_refusals_precede_workflow_artifacts(tmp_path, case
         prepared = prepare_request(normalize_request(raw), asset_map={"source": str(source), "still": str(still), "voice": str(tmp_path / "voice.wav")})
         compile_preparation(prepared, out_dir=tmp_path / "compiled")
     assert not list((tmp_path / "compiled").rglob("workflow.py"))
+
+
+def _native_insert_inputs(*, offset=51, count=39, target=141, source_offset=7):
+    from dataclasses import replace
+
+    inputs = _native_prefix_inputs(source_frames=count, new_frames=target - count)
+    return replace(inputs, prompt="Insert <Picture 1> between generated time.", placed=(
+        {"occurrence": "insert", "id": "insert", "modality": "video", "stream": "video",
+         "interval": [offset, offset + count], "source_offset": source_offset,
+         "input_binding": "source_video", "frame_count": count},
+        {"occurrence": "insert", "id": "insert", "modality": "video", "stream": "audio",
+         "interval": [offset * 2000, (offset + count) * 2000], "source_offset": source_offset * 2000},
+    ))
+
+
+def _native_insert_api(inputs):
+    from astrid.packs.h3_av.shared.generation import build_insert_workflow
+
+    workflow = build_insert_workflow(inputs)
+    extensions = {"video": ".mkv", "audio": ".wav", "image": ".png"}
+    bindings = {name: name + extensions[port.media_semantics]
+                for name, port in workflow.inputs.items() if port.media_semantics}
+    return workflow, workflow.compile("api", run_inputs=bindings)
+
+
+@pytest.mark.parametrize("offset,count,target", [(51, 39, 141), (51, 90, 192), (102, 39, 192)])
+def test_native_insert_context_edges_match_source_mapping_and_exact_clocks(monkeypatch, offset, count, target):
+    from astrid.packs.h3_av.shared import generation
+
+    called = []
+    shared = generation._existing_video_context
+
+    def observe(*args, **kwargs):
+        called.append(kwargs)
+        return shared(*args, **kwargs)
+
+    monkeypatch.setattr(generation, "_existing_video_context", observe)
+    workflow, api = _native_insert_api(_native_insert_inputs(offset=offset, count=count, target=target))
+    assert len(called) == 1 and called[0]["insert_frame"] == offset
+    assert called[0]["source_frames"] == called[0]["context_frames"] == count
+    context = api["insert_context"]["inputs"]
+    assembler = api["insert_assemble"]["inputs"]
+    assert api["insert_context"]["class_type"] == "MiniMaxH3ExistingVideoMaskedContext"
+    assert api["insert_assemble"]["class_type"] == "MiniMaxH3AssembleInterior"
+    assert context["latent"] == ["target", 1]
+    sampler = next(node for node in api.values() if node["class_type"] == "SamplerCustomAdvanced")
+    assert sampler["inputs"]["latent_image"] == ["insert_context", 0]
+    assert (context["insert_frame"], context["context_length"]) == (offset, count)
+    assert assembler["insert_frame"] == ["insert_context", 2]
+    assert assembler["preserved_frames"] == ["insert_context", 3]
+    assert context["source_frames"] == assembler["source_frames"] == ["insert_source_pictures", 0]
+    assert context["source_audio"] == assembler["source_audio"] == ["insert_source_audio", 0]
+    assert context["source_fps"] == assembler["source_fps"] == assembler["fps"] == 24
+    assert context["crop"] == assembler["crop"] == "disabled"
+    assert context["audio_feather_ticks"] == 8
+    source = api["99"]["inputs"]
+    assert (source["start_time"], source["frame_load_cap"], source["force_rate"]) == (7 / 24, count, 24)
+    assert (source["custom_width"], source["custom_height"]) == (512, 288)
+    assert api["insert_source_pictures"]["inputs"]["image"] == ["99", 0]
+    assert api["insert_source_audio_probe_source"]["inputs"]["audio1"] == ["99", 2]
+    target_inputs = api["target"]["inputs"]
+    assert (target_inputs["width"], target_inputs["height"], target_inputs["length"]) == (512, 288, target)
+    assert target_inputs["ref_images.ref_image_0"] == ["reference_0", 0]
+    assert assembler["continuation_images"] == ["insert_decoded_pictures", 0]
+    assert assembler["continuation_audio"] == ["insert_decoded_audio", 0]
+    mux = next(node["inputs"] for node in api.values() if node["class_type"] == "VHS_VideoCombine")
+    assert mux["images"] == ["insert_assemble", 0] and mux["audio"] == ["insert_assemble", 1]
+    assert mux["frame_rate"] == 24
+    facts = workflow.metadata["insert_context"]
+    assert facts["kept_interval"] == [offset, offset + count]
+    assert facts["source_range"] == [7, 7 + count]
+    assert facts["generated_intervals"] == [[0, offset], [offset + count, target]]
+    assert facts["audio_position_ticks"] == offset * 5 // 3
+    assert facts["frame_map"] == list(range(target))
+    assert workflow.validate().ok
+
+
+@pytest.mark.parametrize("case,message", [
+    ("offset34", "insert.*offset 34.*multiple of 51"),
+    ("offset50", "insert.*offset 50.*multiple of 51"),
+    ("zero", "insert.*positive multiple of 51"),
+    ("overflow", "insert.*does not fit"), ("no_after", "insert.*both sides"),
+    ("short", "insert.*39.*51k"), ("snapped_count", "insert.*39.*51k"),
+    ("silent", "insert.*paired source audio"), ("shifted_audio", "insert.*paired source audio"),
+    ("edit", "insert.edit.*cannot modify insert"), ("mask_claim", "masker.*mask_claims.*insert context"),
+])
+def test_native_insert_refusals_precede_graph_build(monkeypatch, case, message):
+    from dataclasses import replace
+    from astrid.packs.h3_av.shared import generation
+
+    choices = {"offset34": {"offset": 34}, "offset50": {"offset": 50}, "zero": {"offset": 0},
+               "overflow": {"target": 89}, "no_after": {"target": 90},
+               "short": {"count": 38}, "snapped_count": {"count": 40}}
+    inputs = _native_insert_inputs(**choices.get(case, {}))
+    if case == "silent":
+        inputs = replace(inputs, placed=inputs.placed[:1])
+    elif case == "shifted_audio":
+        inputs = replace(inputs, placed=(inputs.placed[0], {**inputs.placed[1], "source_offset": 14001}))
+    elif case == "edit":
+        inputs = replace(inputs, grants=({"id": "insert.edit[0]", "stream": "video", "action": "generate",
+                                         "strength": 1, "interval": [51, 52]},))
+    elif case == "mask_claim":
+        inputs = replace(inputs, socket_assembly={"mask_claims": [{"provider": "masker"}]})
+    monkeypatch.setattr(generation, "build_generation_workflow", lambda *_args, **_kwargs: pytest.fail("graph build reached"))
+    with pytest.raises(ValueError, match=message):
+        generation.build_insert_workflow(inputs)
+
+
+@pytest.mark.parametrize("ident,rate,frames", [("insert_source_audio", 48000, 39),
+                                              ("insert_decoded_audio", 32000, 141),
+                                              ("insert_decoded_audio", 32000, 158)])
+@pytest.mark.parametrize("delta", [None, -78000, -1, 0, 1000])
+def test_native_insert_audio_guards_reject_missing_samples_and_preserve_every_sample(ident, rate, frames, delta):
+    import numpy as np
+    from fractions import Fraction
+
+    workflow, api = _native_insert_api(_native_insert_inputs(target=frames if ident == "insert_decoded_audio" else 141))
+    methods = _pinned_audio_methods()
+    end = round(Fraction(frames * rate, 24))
+    needed = round(Fraction(frames * 40, 24)) * 800 if ident == "insert_decoded_audio" else end
+    samples = None if delta is None else max(0, needed + delta)
+    waveform = None if samples is None else (np.arange(2 * samples, dtype=np.float32) + 1).reshape(1, 2, samples)
+    raw_id = api[f"{ident}_probe_source"]["inputs"]["audio1"][0]
+    cache = {raw_id: None if waveform is None else {"waveform": waveform, "sample_rate": rate}}
+
+    def evaluate(name):
+        if name not in cache:
+            node = api[name]
+            arguments = {key: evaluate(value[0]) if isinstance(value, list) else value for key, value in node["inputs"].items()}
+            cache[name] = methods[node["class_type"]](None, **arguments)[0]
+        return cache[name]
+
+    if samples is None or samples < needed:
+        with pytest.raises(ValueError, match="within the audio length"):
+            evaluate(ident)
+    else:
+        selected = evaluate(ident)
+        assert selected["sample_rate"] == rate
+        retained = min(samples, end)
+        np.testing.assert_array_equal(selected["waveform"][..., :retained], waveform[..., :retained])
+        if retained < end:
+            np.testing.assert_array_equal(selected["waveform"][..., retained:], np.zeros((1, 2, end - retained)))
+        assert selected["waveform"].shape[-1] == end
+    if frames == 158:
+        assert workflow.metadata["insert_context"]["decoded_audio_ticks"] == 263
+        assert workflow.metadata["insert_context"]["decoded_audio_samples"] == 210400
+        assert workflow.metadata["insert_context"]["generated_tail_padding_samples"] == 267
+
+
+@pytest.mark.parametrize("ident,frames", [("insert_source_pictures", 39), ("insert_decoded_pictures", 141)])
+@pytest.mark.parametrize("delta", [-1, 0, 1])
+def test_native_insert_picture_guards_require_exact_measured_counts(ident, frames, delta):
+    _, api = _native_insert_api(_native_insert_inputs())
+    guard = api[f"{ident}_coverage"]["inputs"]
+    assert guard["values.a"] == [f"{ident}_size", 2]
+    if delta:
+        with pytest.raises(ZeroDivisionError):
+            eval(guard["expression"], {"__builtins__": {}}, {"a": frames + delta})
+    else:
+        assert eval(guard["expression"], {"__builtins__": {}}, {"a": frames}) == frames
+
+
+def test_native_insert_emitted_bundle_retains_context_outputs_and_requirements(tmp_path):
+    from vibecomfy.cli_loader import load_workflow_any
+    from vibecomfy.security.provenance import Provenance
+    from vibecomfy.workflow_bundle import emit_bundle
+
+    workflow, original = _native_insert_api(_native_insert_inputs())
+    path = tmp_path / "insert-bundle" / "workflow.py"
+    emit_bundle(workflow, path, provenance=Provenance.AGENT_AUTHORED)
+    restored = load_workflow_any(str(path))
+    api = restored.compile("api", run_inputs={"source_video": "source_video.mkv", "reference_0": "reference_0.png"})
+    assert api == original
+    assert restored.validate().ok
+    requirements = next(row for row in restored.requirements.custom_node_refs
+                        if row["slug"] == "ComfyUI-H3-Motion-Context-MultiRef")
+    assert requirements["commit"] == "361624fb406b63eb6694442eac6c895fc1533a70"
+    assert set(requirements["classes"]) >= {"MiniMaxH3ExistingVideoMaskedContext", "MiniMaxH3AssembleInterior"}
+
+
+def _native_insert_source(path, *, silent=False):
+    import subprocess
+
+    inputs = ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=64x32:r=24:d=5"]
+    if not silent:
+        inputs += ["-f", "lavfi", "-i", "aevalsrc=0.1*sin(2*PI*440*t)|0.1*cos(2*PI*331*t):s=48000:d=5"]
+    subprocess.run([*inputs, "-frames:v", "120", "-t", "5", "-c:v", "ffv1", "-pix_fmt", "gbrp",
+                    *([] if silent else ["-c:a", "pcm_s16le"]), str(path)],
+                   check=True, capture_output=True, timeout=60)
+
+
+@pytest.mark.parametrize("conform,source_offset", [(False, 0), (False, 7), (True, 7)])
+def test_native_insert_public_job_binds_the_selected_occurrence(tmp_path, conform, source_offset):
+    from vibecomfy.cli_loader import load_workflow_any
+    from astrid.packs.h3_av.shared.prepare import prepare_request
+
+    source = tmp_path / "source.mkv"
+    _native_insert_source(source)
+    request = normalize_request({"version": 2, "prompt": "Insert the complete selected clip.",
+        "duration": "141/24", "output": {"size": [64, 32]}, "media": [
+            {"id": "insert", "asset": "source", "role": "timeline", "modality": "video",
+             "at": {"frame": 51}, "range": [{"frame": source_offset}, {"frame": source_offset + 39}]}]})
+    prepared = prepare_request(request, asset_map={"source": str(source)},
+                               **({"out_dir": tmp_path / "prepared"} if conform else {}))
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    assert "continuation" not in prepared["job"]
+    assert compiled.get("continuation_timing") is None
+    assert compiled["capabilities"]["generation_timing"]["raw_frames"] == 141
+    conditions = prepared["job"]["contribution_snapshot"]["document"]["requirement_conditions"]
+    assert "insert" in conditions and "masked_edit" not in conditions
+    video, audio = sorted(prepared["job"]["placed"], key=lambda row: row["stream"], reverse=True)
+    assert video["stream"] == "video" and video["interval"] == [51, 90]
+    assert audio["stream"] == "audio" and audio["interval"] == [102000, 180000]
+    assert video["source_offset"] == source_offset
+    workflow = load_workflow_any(compiled["workflow"]["workflow.py"]["path"])
+    api = workflow.compile("api", run_inputs=compiled["workflow_inputs"])
+    assert api["99"]["inputs"]["start_time"] == (0 if conform else source_offset / 24)
+    assert api["99"]["inputs"]["frame_load_cap"] == 39
+    assert api["insert_context"]["inputs"]["insert_frame"] == 51
+    assert api["insert_assemble"]["inputs"]["insert_frame"] == ["insert_context", 2]
+    assert api["insert_assemble"]["inputs"]["preserved_frames"] == ["insert_context", 3]
+    assert workflow.metadata["insert_context"]["source_range"] == ([0, 39] if conform else [source_offset, source_offset + 39])
+    assert workflow.validate().ok
+
+
+@pytest.mark.parametrize("offset,count,target,silent,message", [
+    (34, 39, 141, False, "insert.*offset 34.*multiple of 51"),
+    (50, 39, 141, False, "insert.*offset 50.*multiple of 51"),
+    (51, 39, 89, False, "insert.*does not fit"),
+    (51, 39, 90, False, "insert.*both sides"),
+    (51, 38, 141, False, "insert.*39.*51k"),
+    (51, 40, 141, False, "insert.*39.*51k"),
+    (51, 39, 141, True, "insert.*paired source audio"),
+])
+def test_native_insert_public_refusals_precede_conformance_and_compilation(tmp_path, offset, count, target, silent, message):
+    from astrid.packs.h3_av.shared.prepare import PreparationError, prepare_request
+
+    source = tmp_path / "source.mkv"
+    _native_insert_source(source, silent=silent)
+    request = normalize_request({"version": 2, "prompt": "Refuse silently shifted or shortened inserts.",
+        "duration": f"{target}/24", "output": {"size": [64, 32]}, "media": [
+            {"id": "insert", "asset": "source", "role": "timeline", "modality": "video",
+             "at": {"frame": offset}, "range": [{"frame": 0}, {"frame": count}]}]})
+    with pytest.raises(PreparationError, match=message):
+        prepare_request(request, asset_map={"source": str(source)}, out_dir=tmp_path / "prepared")
+    assert not (tmp_path / "prepared").exists()

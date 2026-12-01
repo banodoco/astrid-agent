@@ -1226,3 +1226,93 @@ def test_native_prefix_144_frame_standin_composes_exact_pixels_and_pcm(tmp_path)
                    check=True, capture_output=True)
     with pytest.raises(CompositionError, match="short; no PCM padding"):
         compose_candidate(preparation=prepared, source=source, generated=short, out_dir=tmp_path / "short-composition")
+
+
+def _native_insert_exact_av(path, *, frames, marker):
+    import numpy as np
+    import wave
+
+    pixels = np.fromfunction(lambda f, y, x, c: (f * 31 + y * 11 + x * 7 + c * 53 + marker) % 251,
+                             (frames, 32, 64, 3), dtype=int).astype(np.uint8)
+    samples = np.arange(frames * 2000, dtype=np.int64)
+    pcm = np.stack(((samples * 17 + marker) % 60001 - 30000,
+                    (samples * 31 + marker * 7) % 50001 - 25000), axis=1).astype("<i2").tobytes()
+    audio = path.with_suffix(".wav")
+    with wave.open(str(audio), "wb") as handle:
+        handle.setnchannels(2)
+        handle.setsampwidth(2)
+        handle.setframerate(48000)
+        handle.writeframes(pcm)
+    video = path.with_name(path.stem + "-video.mkv")
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                    "-s", "64x32", "-framerate", "24", "-i", "pipe:0", "-an", "-c:v", "ffv1",
+                    "-pix_fmt", "gbrp", str(video)], input=pixels.tobytes(), check=True, capture_output=True)
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(video), "-i", str(audio),
+                    "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "pcm_s16le", str(path)],
+                   check=True, capture_output=True)
+    return pcm
+
+
+@pytest.mark.parametrize("count,offset,target,source_offset", [(39, 51, 141, 7), (90, 51, 192, 11), (39, 102, 158, 19)])
+def test_native_insert_public_composition_delivers_every_pixel_and_stereo_sample(tmp_path, count, offset, target, source_offset):
+    """The actual public graph precedes exact composition of contrasting AV."""
+    import wave
+    from vibecomfy.cli_loader import load_workflow_any
+    from astrid.packs.h3_av.shared.prepare import schedule_from_job
+
+    source, generated = tmp_path / "source.mkv", tmp_path / "generated.mkv"
+    source_pcm = _native_insert_exact_av(source, frames=120, marker=19)
+    raw_frames = generation_timing(target / 24)["raw_frames"]
+    generated_pcm = _native_insert_exact_av(generated, frames=raw_frames, marker=137)
+    request = normalize_request({"version": 2, "prompt": "Generate on both sides of the selected insert.",
+        "duration": f"{target}/24", "output": {"size": [64, 32]}, "media": [
+            {"id": "insert", "asset": "source", "role": "timeline", "modality": "video",
+             "at": {"frame": offset}, "range": [{"frame": source_offset}, {"frame": source_offset + count}]}]})
+    prepared = prepare_request(request, asset_map={"source": str(source)})
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    api = load_workflow_any(compiled["workflow"]["workflow.py"]["path"]).compile("api", run_inputs=compiled["workflow_inputs"])
+    assert api["insert_context"]["inputs"]["insert_frame"] == offset
+    assert api["insert_assemble"]["inputs"]["preserved_frames"] == ["insert_context", 3]
+    assert compiled["capabilities"]["generation_timing"]["raw_frames"] == raw_frames
+    schedule = schedule_from_job(prepared)
+    for stream in ("video", "audio"):
+        assert schedule[stream]["protected_intervals"] == [[offset / 24, (offset + count) / 24]]
+        assert schedule[stream]["generated_intervals"] == [[0, offset / 24], [(offset + count) / 24, target / 24]]
+
+    result = compose_candidate(preparation=prepared, source=source, generated=generated, out_dir=tmp_path / "composed")
+    candidate = Path(result["candidate"]["path"])
+    verified = verify_candidate(preparation=prepared, composition=result, source=source)
+    assert verified["preservation"]["exact_delivery"]["status"] == "byte_identical"
+    rgb = lambda path, first, count: b"".join(compose_module._decoded_rgb(path, first=first, count=count, width=64, height=32))
+    expected_insert = rgb(source, source_offset, count)
+    assert len(expected_insert) == count * 64 * 32 * 3
+    assert rgb(candidate, offset, count) == expected_insert
+    assert rgb(candidate, 0, offset) == rgb(generated, 0, offset)
+    assert rgb(candidate, offset + count, target - offset - count) == rgb(generated, offset + count, target - offset - count)
+    assert expected_insert != rgb(generated, offset, count)
+    delivered, channels = compose_module._decode_exact_pcm(candidate)
+    first, last = offset * 2000 * 4, (offset + count) * 2000 * 4
+    source_first = source_offset * 2000 * 4
+    assert channels == 2 and len(delivered) == target * 2000 * 4
+    assert delivered[first:last] == source_pcm[source_first:source_first + count * 2000 * 4]
+    assert delivered[:first] == generated_pcm[:first]
+    assert delivered[last:] == generated_pcm[last:target * 2000 * 4]
+    evidence = result["preservation_evidence"]["exact_delivery"]
+    owners = {row["stream"]: row for row in evidence["occurrences"]}
+    assert owners["video"]["destination"] == [offset, offset + count]
+    assert owners["audio"]["destination"] == [offset * 2000, (offset + count) * 2000]
+    assert owners["video"]["prepared_offset"] == source_offset
+    assert owners["audio"]["prepared_offset"] == source_offset * 2000
+
+    short_audio = tmp_path / "one-sample-short.wav"
+    with wave.open(str(short_audio), "wb") as handle:
+        handle.setnchannels(2)
+        handle.setsampwidth(2)
+        handle.setframerate(48000)
+        handle.writeframes(generated_pcm[:target * 2000 * 4 - 4])
+    short = tmp_path / "short.mkv"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(generated), "-i", str(short_audio),
+                    "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "pcm_s16le", str(short)],
+                   check=True, capture_output=True)
+    with pytest.raises(CompositionError, match="insert generated audio is short; no PCM padding"):
+        compose_candidate(preparation=prepared, source=source, generated=short, out_dir=tmp_path / "short-composition")
