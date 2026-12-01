@@ -36,9 +36,10 @@ def _refuse(code: str, message: str) -> GenerationReadinessError:
 
 def resolve_source(value: str) -> Path:
     """FILE only. Never resolve an ENTRY through publication or execute Python."""
-    if not isinstance(value, str) or redact_credential_data(value) != value:
-        raise _refuse("public_plan_unsupported_mode" if not isinstance(value, str) else "public_plan_credentials",
-                      _PUBLIC_REFUSALS["public_plan_unsupported_mode" if not isinstance(value, str) else "public_plan_credentials"])
+    if not isinstance(value, str):
+        raise _refuse("public_plan_unsupported_mode", _PUBLIC_REFUSALS["public_plan_unsupported_mode"])
+    if redact_credential_data(value) != value:
+        raise _refuse("public_plan_credentials", _PUBLIC_REFUSALS["public_plan_credentials"])
     try:
         path = Path(value).expanduser()
         if path.suffix.lower() == ".json" and path.name.casefold() != "entry.json" and path.is_file():
@@ -386,6 +387,8 @@ def build_preview(args) -> ReadinessEnvelope:
         value = _public_plan(public_plan(source, approvals=[], **options), digest)
         records, valid = _consent_records(value, args.consent)
         if valid and records:
+            if selected_target(args.placement) != target:
+                raise _refuse("requirements_preview_changed", "Selected target changed during confirmation; recheck the plan.")
             updated = _public_plan(public_plan(source, approvals=records, **options), digest)
             if not _same_retry_evidence(value, updated, records):
                 raise _refuse("requirements_preview_changed", "Source, selected target or requirement evidence changed during confirmation; recheck the plan.")
