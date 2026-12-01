@@ -9,9 +9,14 @@ description: Plan and review a scene with replaced characters or dialogue, shot 
 
 Resolve the project and timeline first: use `astrid projects list` and
 `astrid timelines list --project P`; ask if more than one fits. Then use
-`astrid documents list --project P --kind h3_av.recast-checklist`. Show the
-listed documents with `astrid documents show ID --project P` and reopen the
-one for this scene; do not create a duplicate. If none matches, copy the
+`astrid documents list --project P --kind h3_av.recast-checklist`. Copy each
+`document_id` exactly from the list or show response; do not retype or
+reconstruct it. Show the listed documents with `astrid documents show ID
+--project P` and reopen the one for this scene; do not create a duplicate. If
+show or reopen returns `not_found`, list again, verify the project and exact ID,
+and show the matching scene document before considering creation. A `not_found`
+result alone does not mean that no matching checklist exists. Only if the
+verified list has no checklist for this scene, copy the
 installed `checklist.md` template to a new local file, title it with the scene
 name and fill in the project and timeline. Create it once with
 `astrid documents create --project P --kind h3_av.recast-checklist --file FILE`.
