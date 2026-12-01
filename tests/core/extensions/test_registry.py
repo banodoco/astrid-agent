@@ -622,3 +622,117 @@ def test_h3_contribution_registers_build_and_after_outputs(roots, tmp_path):
     assert set(entry["hooks"]) == {"build", "after_outputs"}
     assert entry["hooks"]["build"].__name__ == "build"
     assert entry["hooks"]["after_outputs"].__name__ == "after_outputs"
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_retained_entry_refuses_current_disabled_state(roots, tmp_path, monkeypatch, cached):
+    """116-P1: a previously resolved object is not continuing activation authority."""
+    alpha = _pack(roots["installed"].path, "alpha")
+    marker = tmp_path / "activated"
+    _write(alpha / "extensions/points/widget.yaml", POINT_PROTOCOL)
+    _write(alpha / "extensions/points/proto.py", "class Op:\n    pass\n")
+    _write(alpha / "extensions/alpha.widget/one.yaml", _contribution(entry="entry.py"))
+    _write(alpha / "extensions/alpha.widget/entry.py",
+           f"from pathlib import Path\nPath({str(marker)!r}).write_text('activated')\n")
+    registry = _registry(roots, tmp_path, _fake_discover(_Record("alpha", alpha))).load()
+    retained = registry.resolve("alpha.widget", "alpha.one")
+    assert not marker.exists()
+    if cached:
+        registry.entry(retained)
+        assert marker.read_text() == "activated"
+        marker.unlink()
+    monkeypatch.setattr(reg, "disabled_ids", lambda: frozenset({"alpha.one"}))
+    registry.load()
+    assert registry.contributions("alpha.widget") == []
+    with pytest.raises(ExtensionUnavailable) as caught:
+        registry.resolve("alpha.widget", "alpha.one")
+    assert caught.value.reason == "disabled"
+
+    with pytest.raises(ExtensionUnavailable) as caught:
+        registry.entry(retained)
+    assert caught.value.reason == "disabled"
+    assert not marker.exists(), "disabled provider code must not be imported"
+
+
+@pytest.mark.parametrize("change", ["manifest", "removed", "incompatible", "relocated"])
+def test_retained_entry_refuses_changed_effective_identity(roots, tmp_path, change):
+    """116-P1: reject a stale manifest/path, even after the caller refreshes metadata."""
+    import shutil
+
+    alpha = _pack(roots["installed"].path, "alpha")
+    marker = tmp_path / "activated"
+    _write(alpha / "extensions/points/widget.yaml", POINT_PROTOCOL)
+    _write(alpha / "extensions/points/proto.py", "class Op:\n    pass\n")
+    manifest = _write(alpha / "extensions/alpha.widget/one.yaml", _contribution(entry="entry.py"))
+    _write(alpha / "extensions/alpha.widget/entry.py",
+           f"from pathlib import Path\nPath({str(marker)!r}).write_text('activated')\n")
+    records = [_Record("alpha", alpha)]
+    registry = _registry(roots, tmp_path, lambda **_kwargs: list(records)).load()
+    retained = registry.resolve("alpha.widget", "alpha.one")
+    if change == "manifest":
+        manifest.write_text(_contribution(entry="entry.py", summary="replacement"))
+    elif change == "removed":
+        manifest.unlink()
+    elif change == "incompatible":
+        manifest.write_text(_contribution(entry="entry.py", api=2))
+    else:
+        replacement = roots["project"].path / "alpha"
+        shutil.copytree(alpha, replacement)
+        records[:] = [_Record("alpha", replacement)]
+    registry.load(refresh=True)
+    assert not marker.exists(), "metadata refresh must not activate a provider"
+    if change in {"manifest", "relocated"}:
+        current = registry.resolve("alpha.widget", "alpha.one")
+        assert (current.path, current.digest) != (retained.path, retained.digest)
+    else:
+        with pytest.raises(ExtensionUnavailable):
+            registry.resolve("alpha.widget", "alpha.one")
+
+    with pytest.raises(ExtensionUnavailable):
+        registry.entry(retained)
+    assert not marker.exists(), "stale provider code must not be imported"
+
+
+def test_runtime_failed_contribution_is_excluded_from_metadata_projection(roots, tmp_path):
+    """116-P1: listing cannot advertise an entry that current activation quarantined."""
+    alpha = _pack(roots["installed"].path, "alpha")
+    _write(alpha / "extensions/points/widget.yaml", POINT_PROTOCOL)
+    _write(alpha / "extensions/points/proto.py", "class Op:\n    pass\n")
+    _write(alpha / "extensions/alpha.widget/broken.yaml", _contribution(entry="broken.py"))
+    _write(alpha / "extensions/alpha.widget/broken.py", "raise RuntimeError('provider failed')\n")
+    _write(alpha / "extensions/alpha.widget/good.yaml", _contribution(entry="good.py"))
+    _write(alpha / "extensions/alpha.widget/good.py", "value = 'unchanged'\n")
+    registry = _registry(roots, tmp_path, _fake_discover(_Record("alpha", alpha))).load()
+    broken = registry.resolve("alpha.widget", "alpha.broken")
+    with pytest.raises(ExtensionUnavailable, match="provider failed"):
+        registry.entry(broken)
+    with pytest.raises(ExtensionUnavailable, match="provider failed"):
+        registry.resolve("alpha.widget", "alpha.broken")
+    assert registry.entry(registry.resolve("alpha.widget", "alpha.good")).value == "unchanged"
+    assert [row.id for row in registry.contributions("alpha.widget")] == ["alpha.good"]
+
+
+def test_workflow_hook_refuses_current_disabled_contribution(roots, tmp_path, monkeypatch):
+    """116-P1: the existing workflow hook path must honor the same current admission."""
+    from astrid.core.generation import workflows
+
+    source = Path(__file__).resolve().parents[3] / "astrid/packs/vibecomfy/extensions/points"
+    vibe = _pack(roots["installed"].path, "vibecomfy")
+    marker = tmp_path / "hook-imported"
+    for name in ("workflows.yaml", "workflows.schema.json"):
+        _write(vibe / "extensions/points" / name, (source / name).read_text(encoding="utf-8"))
+    _write(vibe / "extensions/vibecomfy.workflows/example.yaml",
+           _contribution() + "ready_root: ready\nbuild: hooks.py:build\n")
+    _write(vibe / "extensions/vibecomfy.workflows/hooks.py",
+           f"from pathlib import Path\nPath({str(marker)!r}).write_text('imported')\n"
+           "def build(inputs, files, out):\n    return {}\n")
+    registry = _registry(roots, tmp_path, _fake_discover(_Record("vibecomfy", vibe))).load()
+    retained = registry.resolve("vibecomfy.workflows", "vibecomfy.example")
+    assert not marker.exists()
+    monkeypatch.setattr(reg, "disabled_ids", lambda: frozenset({"vibecomfy.example"}))
+    registry.load()
+    assert workflows.contributions(registry) == []
+
+    with pytest.raises(ExtensionUnavailable):
+        workflows.hook(registry, retained, "build")
+    assert not marker.exists(), "a disabled workflow hook must not execute even its module body"
