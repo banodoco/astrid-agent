@@ -681,12 +681,24 @@ def test_timeline_still_public_boundaries_reject_split_and_controls(tmp_path, ca
         changed["media"][0][field] = value
         with pytest.raises(H3RequestError, match="explicit edits, anchors or continuation"):
             canonical_spec(normalize_request(changed))
-    raw["media"][0]["at"] = {"frame": 1}
-    request_path = tmp_path / "request.json"
+    still, request_path, map_path = (tmp_path / name for name in ("still.png", "request.json", "assets.json"))
+    Image.new("RGB", (64, 64), (17, 93, 201)).save(still)
+    map_path.write_text(json.dumps({"still": str(still)}))
+    raw["output"] = {"size": [64, 64]}
+    for frame, held in ((1, [1, 5]), (23, [22, 24])):
+        raw["media"][0]["at"] = {"frame": frame}
+        request_path.write_text(json.dumps(raw))
+        assert main(["plan", "--spec", str(request_path), "--asset-map", str(map_path), "--out", str(tmp_path / "plan")]) == 0
+        plan = json.loads(capsys.readouterr().out)
+        assert plan["runtime_submission"] == "eligible"
+        assert plan["resolved_job_view"]["stills"][0]["delivered_hold"] == held
+        assert plan["resolved_job_view"]["stills"][0]["requested_frame"] == frame
+    raw["media"][0]["at"] = {"frame": 24}
     request_path.write_text(json.dumps(raw))
-    assert main(["plan", "--spec", str(request_path), "--out", str(tmp_path / "plan")]) != 0
+    assert main(["plan", "--spec", str(request_path), "--asset-map", str(map_path), "--out", str(tmp_path / "outside")]) != 0
     captured = capsys.readouterr()
-    assert "timeline image frame" in captured.out + captured.err
+    assert "delivered canvas" in captured.out + captured.err
+    assert not (tmp_path / "outside" / "plan.json").exists()
 
 
 def test_candidate_coverage_helper_accepts_synthetic_preparation_without_media(
@@ -1186,3 +1198,220 @@ def test_native_v2_captured_continuation_with_timed_guide_refuses(tmp_path):
     prepared = prepare_request(request, asset_map={"source": str(source), "guide": str(still)})
     with pytest.raises(CompilationError, match="timed guides with captured continuation are unavailable"):
         compile_preparation(prepared, out_dir=tmp_path / "compiled")
+@pytest.mark.parametrize("hold", ["chunk", "frame"])
+def test_cc8_stills_in_one_latent_chunk_refuse_both_occurrences(hold):
+    from astrid.packs.h3_av.shared.prepare import PreparationError, _still_holds
+    value = {"duration": 3, "media": [
+        {"occurrence_id": name, "id": name, "asset": "same-image.png", "role": "timeline",
+         "modality": "image", "at": {"frame": frame}, "resolved_at": {"value": frame}, "hold": hold}
+        for name, frame in (("first-exact", 61), ("second-exact", 62))]}
+    with pytest.raises(PreparationError, match=r"first-exact.*second-exact.*\[60,64\)"):
+        _still_holds(value)
+
+
+@pytest.mark.parametrize("frame", [-1, 63, 64])
+def test_cc8_still_holds_refuse_resolved_frames_outside_delivery(frame):
+    from fractions import Fraction
+
+    from astrid.packs.h3_av.shared.prepare import PreparationError, _still_holds
+    value = {"duration": Fraction(63, 24), "media": [
+        {"occurrence_id": "last", "id": "last", "asset": "still.png", "role": "timeline",
+         "modality": "image", "at": {"frame": frame}, "resolved_at": {"value": frame}}]}
+    with pytest.raises(PreparationError, match=r"last.*delivered canvas \[0,63\)"):
+        _still_holds(value)
+
+
+def test_cc8_still_dry_run_reports_requested_sampled_and_delivered_time(tmp_path):
+    from PIL import Image
+
+    from astrid.packs.h3_av.shared.compile import compile_preparation
+    from astrid.packs.h3_av.shared.prepare import prepare_request
+    from astrid.packs.h3_av.shared.stages import _resolved_job_view
+    still = tmp_path / "still.png"
+    Image.new("RGB", (64, 64), (211, 37, 93)).save(still)
+    raw = {"version": 2, "duration": 1, "prompt": "Animate", "output": {"size": [64, 64]},
+           "media": [{"id": "opening", "asset": "still", "role": "timeline", "modality": "image", "at": {"frame": 0}}]}
+    preparation = prepare_request(normalize_request(raw), asset_map={"still": str(still)})
+    compilation = compile_preparation(preparation, out_dir=tmp_path / "compile")
+    view = _resolved_job_view(preparation, compilation)
+    row, = view["stills"]
+    assert row["requested_at"] == {"frame": 0} and row["requested_frame"] == 0
+    assert row["snapped_chunk"] == row["delivered_hold"] == row["frozen_chunk"] == [0, 1]
+    assert row["occurrence"] == "occurrence-1" and row["source_offset"] == 0
+    assert row["hold"] == "chunk"
+    assert row["requested_frame_count"] == row["delivered_frame_count"] == 24
+    assert row["sampled_frame_count"] == view["raw_sampled_frame_count"] == 39
+    assert view["delivered_frame_count"] == 24
+    assert view["delivered_ownership"]["audio_samples"] == {"protected": [], "generated": [[0, 48000]]}
+
+
+@pytest.mark.parametrize("role,modality,hold", [
+    ("timeline", "image", "all"), ("timeline", "image", None), ("timeline", "image", True),
+    ("timeline", "image", 1), ("timeline", "image", []),
+    ("timeline", "video", "chunk"), ("timeline", "audio", "frame"),
+    ("reference", "image", "chunk"), ("guide", "image", "frame"),
+])
+def test_cc8_hold_schema_and_normalizer_refuse_wrong_values_or_media(role, modality, hold):
+    from astrid.packs.h3_av.shared.request import H3RequestError
+
+    raw = {"version": 2, "duration": 3, "prompt": "Animate", "settings": {}, "media": [
+        {"asset": "asset", "role": role, "modality": modality, "at": {"frame": 61}, "hold": hold}]}
+    schema = json.loads((PACK / "schemas/request.v2.json").read_text())
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(raw, schema)
+    with pytest.raises(H3RequestError, match="hold"):
+        normalize_request(raw)
+
+
+def test_cc8_hold_schema_accepts_both_modes_and_default_stays_implicit():
+    import copy
+
+    raw = {"version": 2, "duration": 3, "prompt": "Animate", "settings": {}, "media": [
+        {"asset": "still.png", "role": "timeline", "modality": "image", "at": {"frame": 61}}]}
+    before = copy.deepcopy(raw)
+    default = normalize_request(raw)
+    assert raw == before
+    assert "hold" not in default.value["media"][0]
+    schema = json.loads((PACK / "schemas/request.v2.json").read_text())
+    digests = {default.digest}
+    for mode in ("chunk", "frame"):
+        changed = copy.deepcopy(raw)
+        changed["media"][0]["hold"] = mode
+        jsonschema.validate(changed, schema)
+        normalized = normalize_request(changed)
+        assert normalized.value["media"][0]["hold"] == mode
+        digests.add(normalized.digest)
+    assert len(digests) == 3  # authored choices retain their distinct identities
+
+
+@pytest.mark.parametrize("frame", [63, 64, -64])
+def test_cc8_public_still_outside_delivery_refuses_before_artifacts(tmp_path, frame):
+    from astrid.packs.h3_av.shared.prepare import PreparationError
+
+    still = tmp_path / "still.png"
+    Image.new("RGB", (64, 64), "red").save(still)
+    raw = {"version": 2, "duration": "63/24", "prompt": "Animate", "output": {"size": [64, 64]},
+           "media": [{"id": "outside", "asset": "still", "role": "timeline", "modality": "image", "at": {"frame": frame}}]}
+    destination = tmp_path / "refused"
+    with pytest.raises(PreparationError, match="past the measured end|delivered canvas"):
+        prepare_request(normalize_request(raw), asset_map={"still": str(still)}, out_dir=destination)
+    assert not destination.exists()
+
+
+@pytest.mark.parametrize("mode,positions", [("chunk", [61, 62]), ("frame", [61, 62]), ("frame", [61, 61])])
+def test_cc8_public_same_asset_collision_names_both_occurrences(tmp_path, mode, positions):
+    from astrid.packs.h3_av.shared.prepare import PreparationError
+
+    still = tmp_path / "still.png"
+    Image.new("RGB", (64, 64), "red").save(still)
+    raw = {"version": 2, "duration": 3, "prompt": "Animate", "output": {"size": [64, 64]},
+           "media": [{"id": name, "asset": "same", "role": "timeline", "modality": "image",
+                      "at": {"frame": frame}, "hold": mode}
+                     for name, frame in zip(("first-exact", "second-exact"), positions)]}
+    with pytest.raises(PreparationError, match=r"first-exact.*second-exact.*\[60,64\)"):
+        prepare_request(normalize_request(raw), asset_map={"same": str(still)}, out_dir=tmp_path / "refused")
+    assert not (tmp_path / "refused").exists()
+
+
+@pytest.mark.parametrize("field,value", [("hard", True), ("latent_pin", True),
+                                       ("edit", [{"stream": "video", "during": [0, 1]}]),
+                                       ("continuation", True)])
+def test_cc8_off_zero_still_retains_authored_control_refusals(tmp_path, field, value):
+    from astrid.packs.h3_av.shared.prepare import PreparationError
+    from astrid.packs.h3_av.shared.request import H3RequestError
+
+    raw = {"version": 2, "duration": 3, "prompt": "Animate", "media": [
+        {"asset": "still.png", "role": "timeline", "modality": "image", "at": {"frame": 61}}]}
+    (raw if field == "continuation" else raw["media"][0])[field] = value
+    with pytest.raises((H3RequestError, PreparationError), match="latent_pin|explicit edits, anchors or continuation"):
+        prepare_request(normalize_request(raw), out_dir=tmp_path / "refused")
+    assert not (tmp_path / "refused").exists()
+
+
+@pytest.mark.parametrize("corruption", ["bytes", "position", "snapshot", "missing-hold", "requested-at", "hard"])
+def test_cc8_public_compiler_preserves_binding_and_snapshot_checks(tmp_path, corruption):
+    from astrid.packs.h3_av.shared.compile import compile_job
+    from astrid.packs.h3_av.shared.prepare import PreparationError
+
+    still = tmp_path / "still.png"
+    Image.new("RGB", (64, 64), "red").save(still)
+    raw = {"version": 2, "duration": "63/24", "prompt": "Animate", "output": {"size": [64, 64]},
+           "media": [{"id": "still", "asset": "still", "role": "timeline", "modality": "image",
+                      "at": {"frame": 61}, "hold": "frame"}]}
+    prepared = prepare_request(normalize_request(raw), asset_map={"still": str(still)})
+    if corruption == "bytes":
+        still.write_bytes(b"changed")
+    elif corruption == "position":
+        prepared["occurrence_bindings"][0]["destination_frame"] = 60
+    elif corruption == "snapshot":
+        prepared["job"]["contribution_snapshot"]["digest"] = "sha256:" + "0" * 64
+    elif corruption == "requested-at":
+        prepared["job"]["placed"][0]["still"]["requested_at"] = {"frame": 60}
+    elif corruption == "hard":
+        prepared["job"]["placed"][0]["hard"] = True
+    else:
+        del prepared["job"]["placed"][0]["still"]
+    with pytest.raises((CompilationError, PreparationError), match="changed|digest|position|missing required field|metadata differs|invalid exact-still owner"):
+        compile_job(prepared["job"], {key: prepared[key] for key in ("assets", "occurrence_bindings", "request_digest")}, tmp_path / "refused")
+    assert not (tmp_path / "refused").exists()
+
+
+def test_cc8_cli_still_plan_is_native_but_execution_remains_unqualified(tmp_path, capsys):
+    from astrid.packs.h3_av.cli import main
+
+    still = tmp_path / "still.png"
+    Image.new("RGB", (32, 32), (17, 93, 201)).save(still)
+    raw = {"version": 2, "duration": "63/24", "prompt": "Animate", "output": {"size": [64, 64]}, "media": [
+        {"asset": "still", "role": "timeline", "modality": "image", "at": {"frame": -1}, "hold": "frame"}]}
+    request_path, map_path = tmp_path / "request.json", tmp_path / "assets.json"
+    request_path.write_text(json.dumps(raw))
+    map_path.write_text(json.dumps({"still": str(still)}))
+    assert main(["plan", "--spec", str(request_path), "--asset-map", str(map_path), "--out", str(tmp_path / "plan")]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["runtime_submission"] == "eligible" and plan["pass_count"] == 1
+    row, = plan["resolved_job_view"]["stills"]
+    assert row["requested_at"] == {"frame": -1} and row["requested_frame"] == 62
+    assert row["snapped_chunk"] == [60, 64] and row["delivered_hold"] == [62, 63]
+    assert plan["timing"]["requested"]["frames"] == 63 and plan["timing"]["raw"]["frames"] == 73
+    assert any("small jump" in warning["message"] for warning in plan["warnings"])
+    assert main(["run", "--spec", str(request_path), "--asset-map", str(map_path), "--out", str(tmp_path / "run")]) != 0
+    captured = capsys.readouterr()
+    assert "capabilities unavailable" in captured.out + captured.err
+    assert not (tmp_path / "run").exists()
+
+
+@pytest.mark.parametrize("collision", [False, True])
+def test_cc8_derived_frame_guide_keeps_authored_order_and_collision_rules(tmp_path, collision):
+    from vibecomfy.cli_loader import load_workflow_any
+
+    still = tmp_path / "still.png"
+    Image.new("RGB", (64, 64), "red").save(still)
+    raw = {"version": 2, "duration": 3, "prompt": "Animate", "output": {"size": [64, 64]}, "media": [
+        {"id": "soft-first", "asset": "still", "role": "guide", "modality": "image", "at": {"frame": 61 if collision else 17}},
+        {"id": "exact", "asset": "still", "role": "timeline", "modality": "image", "at": {"frame": 61}, "hold": "frame"}]}
+    prepared = prepare_request(normalize_request(raw), asset_map={"still": str(still)})
+    if collision:
+        with pytest.raises(CompilationError, match="soft-first and exact.*guide frame 61"):
+            compile_preparation(prepared, out_dir=tmp_path / "refused")
+        return
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compile")
+    api = load_workflow_any(compiled["workflow"]["workflow.py"]["path"]).compile("api", run_inputs=compiled["workflow_inputs"])
+    guides = [(key, row) for key, row in api.items() if row["class_type"] == "MiniMaxH3AddGuide"]
+    assert [row["inputs"]["frame_idx"] for _, row in guides] == [17, 61]
+    assert guides[1][1]["inputs"]["positive"][0] == guides[0][0]
+    assert [row["occurrence"] for row in prepared["job"]["guides"]] == ["occurrence-1"]
+    assert [row["occurrence"] for row in prepared["job"]["placed"]] == ["occurrence-2"]
+
+
+def test_cc8_public_clip_overlap_names_both_exact_owners(tmp_path):
+    from astrid.packs.h3_av.shared.prepare import PreparationError
+    from tests.packs.h3_av.test_native_masked_edit import _cc8_public_media
+
+    assets, _, generated, _, _ = _cc8_public_media(tmp_path, 73)
+    assets["clip"] = str(generated)
+    raw = {"version": 2, "duration": "63/24", "prompt": "Animate", "output": {"size": [64, 64]}, "media": [
+        {"id": "clip-owner", "asset": "clip", "role": "timeline", "modality": "video", "at": {"frame": 10},
+         "range": [{"frame": 7}, {"frame": 24}]},
+        {"id": "still-owner", "asset": "image-0", "role": "timeline", "modality": "image", "at": {"frame": 11}}]}
+    with pytest.raises(PreparationError, match="exact video owners clip-owner and still-owner overlap"):
+        prepare_request(normalize_request(raw), asset_map=assets)
