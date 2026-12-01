@@ -61,8 +61,8 @@ Guide: Recast skill S0 — Start.
 | S0.2 | Set the feedback cadence | The creator's chosen cadence is in the header (default: after every change; gates always need an explicit yes) | [ ] |
 | S0.3 | Create or reopen this scene's project checklist document | Its document ID is in the header | [ ] |
 | S0.4 | Optional default — confirm the brief: intent, tone, audience, delivery format, and target length | Creator-provided brief constraints are in the feedback log; this row points to the entry; skip an optional question here for gates-only cadence | [ ] |
-| S0.5 | Optional default — confirm rights and consent | Required rights and consent are checked for this project | [ ] |
-| S0.6 | Optional default — set budget and placement | Budget and placement are set; creator-provided values point to feedback-log entries | [ ] |
+| S0.5 | Optional default — confirm rights and consent | Rights for source footage and consent for each real person's face and voice are checked and recorded | [ ] |
+| S0.6 | Optional default — set budget and placement | Budget and chosen generation placement are recorded; creator-provided values point to feedback-log entries | [ ] |
 | S0.7 | Import or confirm source footage | Source footage is project media and its media IDs are noted | [ ] |
 | S0.8 | Add your own |  | [ ] |
 
@@ -105,6 +105,7 @@ Guide: Recast skill S3 — Choose a method.
 ## S4 — Source material
 Guide: Recast skill S4 — Source material.
 
+Resolve the creator's placement before either image-generation route. If S0.6 has no placement, ask the creator to choose one and record it there; then copy it exactly into `--placement` for both routes, including an attached target's URL.
 
 | ID | Task | Done when | Progress |
 | --- | --- | --- | --- |
@@ -196,4 +197,3 @@ heads, and inspection results. For creator-provided brief constraints or later
 answers, write only a pointer to the feedback-log entry. Feedback cadence is a
 setting recorded in the header; do not repeat it here. Keep shot-specific details
 in shot plans.
-
