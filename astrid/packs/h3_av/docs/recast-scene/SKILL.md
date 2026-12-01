@@ -113,7 +113,7 @@ performance and reuse the same character and voice references across shots.
 
 | Method | Use when | Why | Risk | Ask the creator | Next action or recipe |
 | --- | --- | --- | --- | --- | --- |
-| **V** — voice over | Speech is heard without the speaker's mouth on screen | Picture can stay while the voice changes | Words or timing may not fit the cut | Does the line belong over this picture? | Make and place the voice in S5. |
+| **V** — voice over | Speech is heard without the speaker's mouth on screen | Picture can stay while the voice changes | Words or timing may not fit the cut | Does the line belong over this picture? | Make and place the voice in S5. A V-only shot keeps its picture and uses the reviewed voice recording as its take in S6; it needs no picture recipe, mask or generation. |
 | **LC** — lip sync by continuation | Real talking footage exists and the cut can grow | Keeps the filmed lead-in and extends the performance | Extra words, a repeated lead-in or a change in likeness | Can this cut grow, and does the performance feel right? | Inspect `h3:continuation`. |
 | **LM** — lip sync by mask | New speech must fit the real shot's frames | Preserves the rest of the filmed performance | Mask edges, sync or a clipped last word | Does the mouth and voice feel right in this length? | Inspect the resolved prompt in `h3:shot-fixed-audio-redub`; if the shot's `line` label does not itself guide the edit, use `h3:fixed-audio-redub` with an explicit prompt from `voiceover_script`. |
 | **R** — region replace | A reflection, object or other region must change | Protects footage outside the mask | Mask or reference may fail across motion | Is the replacement right throughout the shot? | Inspect `h3:regional-mask`; use separate passes if needed. |
@@ -186,8 +186,12 @@ Get the whole performance first, then retime cuts to the words rather than
 truncating a line to fit. Listen to the performance and select the voice media
 and ranges for each shot in `inputs.voice`; a long recording can be sliced, or
 a voice-led continuation can supply the performance. Reference stills and the
-work needed to get the voice can happen before this gate. Ask the person to
-approve the voice track and timing before making final picture takes. Track this stage with checklist items S5.1–S5.2. At the cadence recorded in the checklist, use [Look, report, get feedback](#look-report-get-feedback).
+work needed to get the voice can happen before this gate. For a V-only shot,
+review the selected line over its unchanged picture, then record that selected
+audio as the shot's take during S6. Ask the person to approve the voice track
+and timing before making final picture takes. Track this stage with checklist
+items S5.1–S5.2. At the cadence recorded in the checklist, use [Look, report,
+get feedback](#look-report-get-feedback).
 
 For a creator-supplied or recorded performance, import it with
 `astrid media import FILE --project P --json`. Use the timeline skill's
@@ -203,7 +207,19 @@ inputs.voice.media=MEDIA_ID --set inputs.voice.range=START,END` (see the
 Work in scene order, one shot at a time. First check its planned method. For
 `K`, record the unchanged shot in its shot plan and skip the remaining steps:
 there is no recipe, voice-slice inspection, dry run, take or take approval.
-For each changed shot, then:
+For a V-only shot, keep the picture unchanged. Inspect the selected audio from
+`inputs.voice.media` over the planned picture and timing, then record it as a
+take with its selected source range and `covers=["V"]`; no recipe, mask,
+generation dry run or GPU is involved. Get explicit take approval and set
+`status=approved` in the shot plan. The take may contain a media ID without a
+generation ID. For example, use
+`timelines shots plan set SHOT --project P --timeline T --add-take
+'{"media":"<voice media id>","range":[START,END],"covers":["V"]}'
+--set status=approved`. If rejected, leave the shot unapproved
+(`status=in_progress` or `take_ready`); `plan list` reports it in
+`not_approved` until an approved take is recorded.
+
+For other changed shots, then:
 
 1. Select the actual occurrence and cut, source range, whether the cut can grow,
    and whether a continuation's lead-in belongs in it.
@@ -221,9 +237,10 @@ For each changed shot, then:
 4. Inspect the take across the changed region and listen for the exact words,
    voice and sync. Check the final syllable, picture and cut boundaries. Record
    the take and its verified method coverage in the shot plan; keep the shot in
-   progress until a take covers every planned method. A changed-shot take
-   requires the person's explicit approval in its shot plan, regardless of
-   feedback cadence. At assembly, trim a continuation's lead-in if the
+   progress until a take covers every planned method. A combined-method take
+   must cover every planned method. A changed-shot take requires the person's
+   explicit approval in its shot plan, regardless of feedback cadence. At
+   assembly, trim a continuation's lead-in if the
    preceding line already plays, so it is not heard twice.
 
 Track this stage with checklist items S6.1–S6.2. Inspect and report each shot
@@ -255,7 +272,14 @@ At the cadence recorded in the checklist, use [Look, report, get feedback](#look
 ## S8 — Sound
 
 After edit lock, make the replacement dialogue intelligible and coherent with
-the scene. Before considering SAM Audio, inspect the bundled workflow's
+the scene. Route each line to exactly one audible dialogue source:
+
+| Line | Audible dialogue | Mute or remove | Bed |
+| --- | --- | --- | --- |
+| `V`, including V with a picture-only method such as `R` | The approved selected recording from `inputs.voice.media` and range | S1 guide or temporary voice on this line; embedded take-video audio if picture output is used | Retain the intended scene bed |
+| Redub or continuation with a replacement performance | The approved take's audio | S1 guide or temporary voice, superseded S5 recording, and embedded take-video audio when take audio is separate | Retain the intended scene bed |
+
+Before considering SAM Audio, inspect the bundled workflow's
 declared inputs with `astrid generate describe FILE --json`, then choose the
 original scene audio file yourself. The bundled
 [`sam-audio-separation.api.json`](../workflows/sam-audio-separation.api.json)
@@ -272,9 +296,10 @@ a dry run on the creator's own placement:
 The workflow saves `audio/sam_residual` (everything except the described
 sound) and `audio/sam_target` (the isolated described sound). Use residual as
 the scene bed. The target is the isolated sound from the original, for
-inspection; it is not the replacement take. Use the generated take's own
-audio as the replacement dialogue and mute the take video's original audio so
-it is not doubled. Record readiness exactly: blocked,
+inspection; it is not the replacement take. For redubs, use the approved
+replacement take's own audio as the dialogue and mute the take video's
+embedded audio when that audio is placed separately. Record readiness exactly:
+blocked,
 unreachable, and unresolved-model are distinct outcomes, and retain the
 reported issues. In particular, the pinned fixture leaves
 `facebook/sam-audio-large` unresolved; do not describe that as ready or claim
