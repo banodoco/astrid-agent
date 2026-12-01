@@ -304,7 +304,7 @@ that the picture, dialogue, music and effects work together, that no source
 audio is doubled, and that words, levels, cuts and continuity hold through
 the ending. If the creator cannot use the App or asks for a render, first run
 `timelines list --project P --json` and record the timeline's version V. Then
-run `timelines history T --project P --json` and confirm its current head is
+run `timelines status T --project P --json` and confirm `data.current_head` is
 the revision to review (A). If A is the head, render with
 `timelines render T --project P --expected-version V --wait --json`. The
 expected-version pin fails before admission if the timeline changes; after a
@@ -332,9 +332,9 @@ any remaining notes with their outcome, and check in the project document
 with `astrid documents checkin WORK`. Read the approved revision's shot plans
 with `timelines shots plan list --project P --timeline T --revision-id A`; do
 not write shot plans after final approval. They are already stored in A. Run
-`timelines history T` before and after check-in to confirm the timeline head
-remains A. Make no timeline commit during close-out: record approval and
-delivery in the checklist only. Retain the document
+`timelines status T --project P --json` before and after check-in to confirm
+`data.current_head` remains A. Make no timeline commit during close-out:
+record approval and delivery in the checklist only. Retain the document
 for the next session so work can resume without duplicating the scene
 checklist. Record what the skill got wrong and what you fixed, or file an
 issue for anything left unresolved. Track close-out with checklist items
