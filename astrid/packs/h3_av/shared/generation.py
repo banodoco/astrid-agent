@@ -885,8 +885,11 @@ def prepare_socket_assembly(snapshot: Any, job: Mapping[str, Any], *,
                             kept_audio_samples: tuple[tuple[int, int], ...] = ()) -> dict[str, Any]:
     """Resolve admitted data once, without provider imports or re-admission."""
     from .contributions import (
-        SOCKET_OUTPUTS, resolve_provider_parameters, validate_lowering_records,
-        validate_socket_data, validate_socket_value,
+        SOCKET_OUTPUTS,
+        resolve_provider_parameters,
+        validate_lowering_records,
+        validate_socket_data,
+        validate_socket_value,
     )
     from .timing import convert_clock_parameter, validate_loop_time_map
 
@@ -1067,7 +1070,10 @@ def build_generation_workflow(inputs: GenerationInputs):
             raise ValueError("settings.adapter.phase is unavailable; expected a numeric [start, end] with 0 <= start < end <= 1")
         try:
             from vibecomfy.nodes.core import (
-                ConditioningSetProperties, CreateHookKeyframe, CreateHookLoraModelOnly, SetHookKeyframes,
+                ConditioningSetProperties,
+                CreateHookKeyframe,
+                CreateHookLoraModelOnly,
+                SetHookKeyframes,
             )
         except ImportError as exc:
             raise ValueError("settings.adapter.phase is unavailable; pinned hook route is absent. " + phase["fix"]) from exc
