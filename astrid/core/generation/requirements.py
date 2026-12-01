@@ -304,14 +304,27 @@ def _same_retry_evidence(before, after, records):
 
 
 def _retry_argv(args, source, value, *, consent_valid):
-    pins = {row["node"]["repo"].rstrip("/").removesuffix(".git"): row["node"]
-            for row in value["requirements"] if row["kind"] == "node"
-            and row["approval"]["record"] is not None}
+    def repo_key(repo):
+        return repo.rstrip("/").removesuffix(".git")
+
+    pins = {}
+    for row in value["requirements"]:
+        if row["kind"] == "node" and row["approval"]["record"] is not None:
+            node = row["node"]
+            pins.setdefault(repo_key(node["repo"]), []).append(node)
+
+    declarations = [(raw, repo_key(raw.rsplit("@", 1)[0] if "@" in raw else raw))
+                    for raw in args.add]
     additions = []
-    for raw in args.add:
-        repo = raw.rsplit("@", 1)[0] if "@" in raw else raw
-        node = pins.get(repo.rstrip("/").removesuffix(".git"))
-        additions.append(node["repo"] + "@" + node["commit"] if node else raw)
+    for raw, key in declarations:
+        candidates = pins.get(key, [])
+        # Never turn multiple conflicting source declarations into a single
+        # approved pin. Preserve ambiguity for the producer to refuse.
+        if len(candidates) == 1 and sum(other == key for _, other in declarations) == 1:
+            node = candidates[0]
+            additions.append(node["repo"] + "@" + node["commit"])
+        else:
+            additions.append(raw)
     # This is only a recheck, never an apply or installation instruction.
     target = value["target"]
     placement = target.get("endpoint") if target["placement_class"] == "attached" else (
