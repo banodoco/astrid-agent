@@ -93,12 +93,16 @@ the shot's `voiceover_script` text. For a redub, choose its prompt from the
 actual script and intended edit, not the label. Use the S2 checklist items to
 track the map and plans. Track this stage with checklist items S2.1–S2.4. At the cadence recorded in the checklist, use [Look, report, get feedback](#look-report-get-feedback).
 
-Use `timelines visualize T --project P --revision-id REV --preset overview`
-to map the approved cut and `timelines shots plan set SHOT --project P --timeline T --json-file PLAN.json`
-to write each plan. Use
-`timelines shots plan list --project P --timeline T --revision-id REV` to read
-the plans at that cut. The [shots skill](../../../timeline/docs/shots/SKILL.md#shot-plans)
-documents the plan fields and commands.
+Use `timelines visualize T --project P --revision-id A --preset overview`
+to map the approved cut. Keep A as the approved picture being inspected. Write
+each shot plan with `timelines shots plan set SHOT --project P --timeline T
+--json-file PLAN.json --json`; each successful write returns the revision that
+contains that plan. After all writes, use the `data.revision_id` from the last
+successful plan write (B) to read the complete set with
+`timelines shots plan list --project P --timeline T --revision-id B`. Do not
+list at A: plan writes create new revisions, so A does not contain them. The
+[shots skill](../../../timeline/docs/shots/SKILL.md#shot-plans) documents the
+plan fields and commands.
 
 ## S3 — Choose a method
 
@@ -312,12 +316,14 @@ successful render, verify its receipt/provenance names A as
 `parent_revision_id` before reporting that it shows A. See the [render guide](../../../rendering/actions/render/STAGE.md).
 
 If A is older than the current head, there is no direct historical-revision
-render command. You may try `timelines duplicate T --project P --revision A --slug review-A`
-to copy it, but duplication can fail when the saved revision's dependencies
-cannot be copied. Report any failure and do not claim a partial copy succeeded.
-A successful duplicate has a different timeline/revision identity; do not
-render or present it as A, and do not substitute the current head. A render is
-exact only when its receipt confirms `parent_revision_id` is A.
+render command. First inspect existing successful render receipts for T; report
+an artifact only if its receipt proves `parent_revision_id` is A. If no such
+artifact exists, explain that the requested
+historical revision cannot be rendered directly and ask how the creator wants
+to proceed. Do not duplicate the timeline: a duplicate cannot provide the
+requested exact-A render and would leave an unrelated timeline behind. Do not
+substitute the current head. A render is exact only when its receipt confirms
+`parent_revision_id` is A.
 Ask for explicit approval of
 the named final revision (or rendered media ID); silence is not approval.
 Record delivery destination and the delivered revision or media ID; agree its
