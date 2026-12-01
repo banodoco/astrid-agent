@@ -19,3 +19,4 @@ def _dump(name, raw, tmp_path):
 
 def test_diag_watermark(tmp_path):
     _dump("watermark", t.WATERMARK, tmp_path)
+# trailer fix
