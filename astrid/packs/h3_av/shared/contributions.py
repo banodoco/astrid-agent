@@ -534,6 +534,10 @@ def job_snapshot_facts(job: Mapping[str, Any]) -> tuple[dict[str, Any], list[str
     regional = any(not (row.get('region') or {}).get('full_frame') for row in video_grants)
     source_latent = bool(video and (not job['model'].get('adapters') or regional or audio_grants)) and not continuation
     conditions = ['continuation'] if continuation else ['generated_builder']
+    from .generation import _is_insert_job
+    if _is_insert_job(job):
+        source_latent = False
+        conditions.append('insert')
     if source_latent:
         conditions.append('masked_edit')
         from .prepare import _remaining_ownership, _subtract_owned_interval

@@ -250,6 +250,7 @@ def test_native_insert_digest_handle_reaches_build_and_exact_av_delivery(tmp_pat
     assert admission["verification"]["preservation"]["exact_delivery"]["status"] == "byte_identical"
     rgb = lambda path, first, count: b"".join(_decoded_rgb(path, first=first, count=count, width=64, height=32))
     candidate = admission["candidate"]
+    assert rgb(admission["prepared_source"], 0, 39) == rgb(source, 7, 39)
     assert rgb(candidate, 51, 39) == rgb(admission["prepared_source"], 0, 39)
     assert rgb(candidate, 0, 51) == rgb(generated, 0, 51)
     assert rgb(candidate, 90, 51) == rgb(generated, 90, 51)

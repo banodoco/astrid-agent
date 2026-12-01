@@ -1555,6 +1555,13 @@ def _lower_job_masks(state: dict[str, Any]) -> None:
         state["inputs"] = replace(state["inputs"], placed=placed,
                                   grants=tuple(state["job"]["grants"]))
         return
+    from .generation import _bind_insert_inputs, _is_insert_job
+    if _is_insert_job(state["job"]):
+        try:
+            _bind_insert_inputs(state)
+        except ValueError as exc:
+            raise CompilationError(str(exc)) from exc
+        return
     if not state["source_latent"]:
         return
     from .spec import canonical_spec
@@ -1624,7 +1631,7 @@ def _lower_job_sample(state: dict[str, Any]) -> None:
     from vibecomfy.model_assets import resolve_referenced_assets
 
     try:
-        graph = build_generation_workflow(state["inputs"])
+        graph = state.get("placement_builder", build_generation_workflow)(state["inputs"])
     except ValueError as exc:
         raise CompilationError(str(exc)) from exc
     active, unresolved = resolve_referenced_assets(graph)

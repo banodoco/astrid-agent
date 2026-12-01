@@ -243,6 +243,66 @@ def _admit_insert_placement(request: H3Request):
         raise PreparationError(str(exc)) from exc
 
 
+def _conform_insert_source(source: Path, destination: Path, **options) -> dict[str, Any]:
+    """Retain source-conformance guards and losslessly encode the kept insert."""
+    from .conform import conform_source
+    from .engine_facts import facts
+
+    manifest = conform_source(source, destination, **options)
+    timing, output = manifest["timing"], manifest["output"]
+    if any(timing[key] for key in ("head_pad_samples", "tail_pad_samples", "audio_offset_samples")):
+        raise PreparationError(f"{source.name}: insert requires aligned complete source AV; "
+                               "prepare the source explicitly first; no PCM padding or shift is allowed")
+    frames, width, height = output["frames"], output["width"], output["height"]
+    first, last = map(Fraction, options.get("video_range") or (options["start"], options["end"]))
+    audio_first, audio_last = map(Fraction, options.get("audio_range") or (options["start"], options["end"]))
+    if any((value * 48000).denominator != 1 for value in (audio_first, audio_last)):
+        raise PreparationError(f"{source.name}: insert source audio endpoints must be whole samples")
+    anchor = Fraction(str(timing["video_start_seconds"])) + first
+    end = Fraction(str(timing["video_start_seconds"])) + last
+    square = manifest["source"]["sample_aspect_assumed_square"]
+    if output["fit"] == "fill":
+        scale = facts().fill_filter(width, height, square_default=square)
+    else:
+        scale = (f"scale=w='if(gt(dar,{width}/{height}),{width},max(2,trunc({height}*dar/2)*2))':"
+                 f"h='if(gt(dar,{width}/{height}),max(2,trunc({width}/dar/2)*2),{height})',"
+                 f"setsar=1,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2")
+        if square:
+            scale = "setsar=1," + scale
+    video = (f"trim=start={float(anchor):.15f}:end={float(end):.15f},"
+             f"setpts=PTS-({float(anchor):.15f})/TB,fps=24:start_time=0:round=near,"
+             f"trim=end_frame={frames},{scale},setsar=1")
+    audio = (f"aresample=48000,atrim=start_sample={int(audio_first * 48000)}:"
+             f"end_sample={int(audio_last * 48000)},asetpts=N/SR/TB")
+    candidate = destination / "exact-source.mp4"
+    try:
+        subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-copyts", "-i", str(source),
+            "-filter_complex", f"[0:v:0]{video}[v];[0:a:0]{audio}[a]", "-map", "[v]", "-map", "[a]",
+            "-c:v", "libx264rgb", "-crf", "0", "-preset", "ultrafast", "-pix_fmt", "rgb24",
+            "-c:a", "alac", "-sample_fmt", "s16p", "-ar", "48000", str(candidate)],
+            check=True, capture_output=True, text=True, timeout=120)
+        if _file_digest(source) != manifest["source"]["sha256"]:
+            raise PreparationError("insert source changed while conforming")
+        _check_source_av_rate("conformed insert source", candidate, expected_size=(width, height))
+        digest = _file_digest(candidate)
+        tracks = _measure_originals([{"path": str(candidate), "sha256": digest}])[digest]["tracks"]
+        picture = next((row for row in tracks if row["stream"] == "video"), {})
+        sound = next((row for row in tracks if row["stream"] == "audio"), {})
+        if picture.get("count") != frames or sound.get("count") != frames * 2000:
+            raise PreparationError("conformed insert must contain every selected frame and PCM sample, without padding")
+        measurement = options["validate"](candidate)
+        manifest["decoded_av"] = measurement.to_dict() if hasattr(measurement, "to_dict") else dict(measurement)
+        candidate.replace(destination / "source.mp4")
+        manifest["output"]["sha256"] = digest
+        manifest["audio"] = {"sample_rate": 48000, "codec": "alac"}
+        (destination / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        return manifest
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise PreparationError(f"could not losslessly prepare insert: {getattr(exc, 'stderr', '') or exc}") from exc
+    finally:
+        candidate.unlink(missing_ok=True)
+
+
 def _conform_identity(conform: Mapping[str, Any] | None) -> dict[str, Any] | None:
     if not conform:
         return None
@@ -1517,6 +1577,7 @@ def prepare_request(
     is_v2 = request.value.get("version") == 2
     measurements = {}
     resolved_original = request
+    insert_context = None
     if is_v2:
         original_asset_map = dict(asset_map or {})
         if frozen_source is not None:
@@ -1553,7 +1614,7 @@ def prepare_request(
         except H3RequestError as exc:
             raise PreparationError(str(exc)) from exc
         resolved_original = request
-        _admit_insert_placement(resolved_original)
+        insert_context = _admit_insert_placement(resolved_original)
     if out_dir is not None:
         if is_v2:
             candidates = [(i, item) for i, item in enumerate(request.value["media"])
@@ -1581,7 +1642,8 @@ def prepare_request(
                     soundtrack = tuple(str(Fraction(t, 48000)) for t in streams.get("audio", {}).get("range", []))
                     if picture and soundtrack and picture != soundtrack:
                         selections = {"video_range": picture, "audio_range": soundtrack}
-                source_conform = conform_source(
+                conformer = conform_source if insert_context is None else _conform_insert_source
+                source_conform = conformer(
                     original_path, Path(out_dir) / "conformed-source", start=str(start), end=str(end),
                     fit=source.get("fit", "fill"),
                     validate=facts().measure_source_av, canvas=(width, height), **selections,
