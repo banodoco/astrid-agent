@@ -356,9 +356,8 @@ def _transfer_selected(action, *, deadline, client, check, retain_prefix=True, s
     return ('resumed' if resumed else 'downloaded'), resumed
 
 
-def _fetch_model(action, *, name, deadline, client=None):
-    outcome, resumed = _transfer_selected(action, deadline=deadline, client=client,
-        check=lambda: selected_actions.require_current_target(action.target))
+def _fetch_model(action, *, name, deadline, check, client=None):
+    outcome, resumed = _transfer_selected(action, deadline=deadline, client=client, check=check)
     return DownloadResult(model=name, path=str(Path(action.target.models_root) / action.destination),
                           action=outcome, bytes=action.bytes, sha256=action.sha256,
                           verified=True, resumed_from_bytes=resumed)
@@ -831,9 +830,12 @@ def _align_selected(manifests, target, *, entry_id, apply, deadline, client=None
     if report['disk_check']['status'] == 'blocked':
         raise AlignmentError(f"Insufficient disk for missing locked models: need {report['total_missing_bytes']} bytes, free {report['disk_check']['free_bytes']}; free disk and retry {report['align_command']}")
     target.verify_installation(deadline=deadline)
-    selected_actions.require_current_target(selection)
-    selected_actions.require_same_actions(planned, selected_actions.cli_actions(
-        selected_actions.SelectedTarget.from_managed(target), manifests))
+    def revalidate():
+        selected_actions.require_current_target(selection)
+        selected_actions.require_same_actions(planned, selected_actions.cli_actions(
+            selected_actions.SelectedTarget.from_managed(target), manifests))
+
+    revalidate()
     by_destination = {row.destination: row for row in planned}
     actions, seen_models, seen_packs = [], set(), set()
     for manifest in manifests:
@@ -846,7 +848,7 @@ def _align_selected(manifests, target, *, entry_id, apply, deadline, client=None
                     raise IntegrityError('Selected target, model source or destination changed')
                 if model.destination not in seen_models:
                     try:
-                        result = _fetch_model(current, name=model.name, deadline=deadline, client=client)
+                        result = _fetch_model(current, name=model.name, deadline=deadline, check=revalidate, client=client)
                     except EngineError as exc:
                         raise AlignmentError(f'Model {model.destination}: {exc}; retry {report["align_command"]}') from exc
                     actions.append(asdict(result))

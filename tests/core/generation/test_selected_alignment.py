@@ -305,3 +305,19 @@ def test_managed_prepare_passes_receipt_root_and_effective_source_to_native(fake
     assert action['source_url'] == f'https://huggingface.co/org/repo/resolve/{revision}/need.bin'
     assert action['destination'] == 'checkpoints/need.bin'
     assert captured[0]['workflow'] in captured[0]['capsule']
+
+
+def test_changed_cli_source_during_transfer_refuses_final_publication(fake):
+    from contextlib import contextmanager
+    from tests.core.generation.test_generate_align import request_bytes
+
+    class ChangingClient:
+        @contextmanager
+        def stream(self, *args, **kwargs):
+            with request_bytes([]).stream(*args, **kwargs) as response:
+                yield response
+            fake.manifests[0]['modes'][0]['models'][0] = replace(fake.model, url=fake.model.url + '-changed')
+
+    with pytest.raises(alignment.AlignmentError, match='Selected target, model source or destination changed'):
+        alignment.align(target=fake.target, apply=True, consent=['user_env'], client=ChangingClient())
+    assert not (fake.target.models_root / fake.model.destination).exists()
