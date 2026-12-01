@@ -307,7 +307,9 @@ def _stop(process: subprocess.Popen, grace: float, kill_wait: float) -> ScopeRep
     alive: dict[int, str] = dict(members)
     problem = ""
     while True:
-        leader_gone = process.poll() is not None  # a live leader may still fork in a TERM handler
+        # Retain the unreaped group anchor until the final descendant signal.
+        # A live leader may still fork in a TERM handler.
+        leader_gone = platform.tree_exited(process)
         try:
             alive, problem = _alive(pgid, members), ""
         except Exception as exc:
@@ -320,7 +322,7 @@ def _stop(process: subprocess.Popen, grace: float, kill_wait: float) -> ScopeRep
             else:
                 break
         time.sleep(0.02)
-    # Reap the leader last (it may already have been reaped by poll()).
+    # Reap the leader after the final descendant signal.
     try:
         process.wait(timeout=kill_wait)
     except subprocess.TimeoutExpired:
