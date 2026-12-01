@@ -1106,7 +1106,8 @@ class _BridgeContext:
 def _is_bridge_job(job: Mapping[str, Any]) -> bool:
     video = sorted((row for row in job.get("placed", ()) if row.get("stream") == "video"), key=lambda row: row["interval"][0])
     return (len(video) == 2 and all(row.get("modality") == "video" for row in video)
-            and video[0]["interval"][0] == 0 and video[1]["interval"][1] == job["canvas"]["frames"])
+            and video[0]["interval"][0] == 0 and video[1]["interval"][1] == job["canvas"]["frames"]
+            and video[0]["interval"][1] < video[1]["interval"][0])
 
 
 def _bridge_context_plan(canvas: Mapping[str, Any], placed, grants=(), *, preserve_frames: int = 39) -> _BridgeContext:

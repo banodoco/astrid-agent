@@ -1306,7 +1306,7 @@ def test_bridge_delivery_refuses_raw_only_video_and_one_missing_pcm_sample(tmp_p
 
 
 @pytest.mark.parametrize("options,message", [({"left": 38}, "clip-A.*39 \\+ 51k"),
-    ({"right": 38}, "clip-B.*39 \\+ 51k"), ({"gap": 0}, "non-empty generated middle"),
+    ({"right": 38}, "clip-B.*39 \\+ 51k"),
     ({"gap": 13}, "13-frame gap.*5 \\+ 17k"), ({"right_audio": False}, "clip-B.*matching picture and PCM")])
 def test_bridge_public_preparation_refusals_before_compilation(tmp_path, options, message):
     from astrid.packs.h3_av.shared.prepare import PreparationError
@@ -1315,3 +1315,15 @@ def test_bridge_public_preparation_refusals_before_compilation(tmp_path, options
     with pytest.raises((PreparationError, H3RequestError), match=message):
         _bridge_prepared_fixture(tmp_path, **options)
     assert not list(tmp_path.rglob("workflow.py"))
+
+
+def test_bridge_zero_middle_keeps_adjacent_ownership_but_refuses_native_bridge(tmp_path):
+    from astrid.packs.h3_av.shared.generation import _bridge_context_plan, _is_bridge_job
+
+    prepared, _, _, _, _ = _bridge_prepared_fixture(tmp_path, gap=0)
+    job = prepared["job"]
+    # Adjacent exact occurrences already compose without a generated segment.
+    assert prepared["status"] == "prepared"
+    assert not _is_bridge_job(job)
+    with pytest.raises(ValueError, match="non-empty generated middle"):
+        _bridge_context_plan(job["canvas"], job["placed"], job["grants"])
