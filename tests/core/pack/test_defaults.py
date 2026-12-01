@@ -331,3 +331,38 @@ def test_auto_companion_does_not_take_over_user_owned_different_source(repo, pac
     assert set(result.paths) == {"default_one", "default_two"}
     assert read_pin(result.paths["default_two"] / "PIN") == old_pin
     assert (result.paths["default_two"] / "payload.txt").read_bytes() == old_bytes
+
+def test_h3_nkd_default_selection_and_opt_out():
+    """Use the actual H3 declaration and exact reviewed NKD metadata bytes."""
+    from astrid.core.pack import load_pack_manifest
+    from astrid.core.pack.defaults import select_default_addons
+
+    root = Path(__file__).resolve().parents[3]
+    h3 = load_pack_manifest(root / "astrid/packs/h3_av/pack.yaml").to_dict()
+    nkd_root = root / "tests/fixtures/h3_nkd_package/h3_nkd_steering"
+    nkd = load_pack_manifest(nkd_root / "pack.yaml").to_dict()
+    assert h3["default_addons"] == ["h3_nkd_steering"]
+    assert h3["dependencies"]["packs"] == ["vibecomfy"]
+    assert nkd["dependencies"]["packs"] == ["h3_av"]
+    assert not nkd.get("permissions")
+    pin = {
+        "repo": "https://github.com/banodoco/poms_packs",
+        "commit": "314acc060fd7315e23432813c517ad36fc26ddeb",
+        "digest_rule": "pack-tree-v1",
+        "digest": "faeb64cae20990eb1c8859f299dac7e5c623df22ddaec33d218cbee90df22c52",
+    }
+    assert pack_digest(nkd_root) == pin["digest"]
+    args = dict(requested=(), hosts={"h3_av": h3}, approved_pins={"h3_nkd_steering": pin},
+                staged={"h3_nkd_steering": (nkd, pin)}, source=pin["repo"],
+                revision=pin["commit"], origin="default", installed_origins={"h3_av": "core"})
+    result = select_default_addons(**args)
+    assert result.pack_ids == ("h3_nkd_steering",)
+    assert result.skipped == ()
+    assert result.soft_cycles == ()
+    for choice, reason in (("removed", "removed"), ("disabled", "disabled")):
+        result = select_default_addons(**args, **{choice: frozenset({"h3_nkd_steering"})})
+        assert result.pack_ids == ()
+        assert result.skipped == (("h3_av", "h3_nkd_steering", reason),)
+    result = select_default_addons(**{**args, "approved_pins": {}, "staged": {}})
+    assert result.pack_ids == ()
+    assert result.skipped == (("h3_av", "h3_nkd_steering", "missing_approved_pin"),)
