@@ -706,3 +706,303 @@ def test_metadata_wrappers_preserve_native_public_api(tmp_path, builder):
     else:
         assert set(observed) == {name for name in dir(os.DirEntry) if not name.startswith('_')}
         assert observed['is_junction'] == 'False'
+
+
+def sixth_review_run(tmp_path, monkeypatch, config, *, inherited=None, scratch=None, builder='probe'):
+    import subprocess
+    scratch = scratch or tmp_path / 'scratch'
+    scratch.mkdir(parents=True, exist_ok=True)
+    if inherited is not None:
+        config = {**config, 'fd': inherited}
+        original_run = subprocess.run
+        def child_run(*args, **kwargs):
+            return original_run(*args, **kwargs, pass_fds=(inherited,))
+        monkeypatch.setattr(subprocess, 'run', child_run)
+    (scratch / 'probe.json').write_text(json.dumps(config))
+    receipt = tmp_path / 'receipt.json'
+    adapter = ADAPTER.with_name('sixth_review_regressions.py')
+    result = measure(snapshot(), {'fixture.measurement': f'{adapter}:{builder}'},
+        engine=Path(os.environ['ASTRID_H3_TESTKIT_ENGINE']), scratch=scratch, receipt=receipt)
+    return result, receipt
+
+
+def assert_sixth_refusal(result, receipt, target, *, writing=False):
+    assert result['status'] == 'refused', result
+    prefix = 'write outside managed scratch' if writing else 'user-folder read'
+    assert f'{prefix}: {target}' in result['findings'], result
+    assert not any(row.startswith('environment read:') for row in result['findings']), result
+    assert not any('TypeError' in row for row in result['findings']), result
+    assert not receipt.exists()
+
+
+def assert_sixth_success(result, receipt):
+    assert result['status'] == 'verified compiles', result
+    assert result['findings'] == []
+    assert result['observed']['model_calls'] == result['observed']['baseline_model_calls'] == 1
+    assert result['observed']['output_matches_baseline'] is True
+    assert json.loads(receipt.read_text()) == result
+
+
+def test_every_guarded_os_native_alias_is_classified():
+    from astrid.packs.h3_av.shared.pack_testkit import FILESYSTEM_DECISIONS
+    native = __import__(os.name)
+    aliases = {}
+    # Independent enumeration must fail for an uncovered alias, including open.
+    for qualified, row in FILESYSTEM_DECISIONS.items():
+        prefix, name = qualified.rsplit('.', 1)
+        if prefix == 'os' and row['guard']:
+            original = getattr(os, name)
+            for alias in dir(native):
+                value = getattr(native, alias)
+                if callable(value) and (value is original or
+                        getattr(value, '__name__', None) == original.__name__):
+                    aliases[f'{os.name}.{alias}'] = qualified
+    assert aliases
+    for alias, qualified in aliases.items():
+        assert FILESYSTEM_DECISIONS[alias]['alias_of'] == qualified
+        assert FILESYSTEM_DECISIONS[alias]['guard'] == FILESYSTEM_DECISIONS[qualified]['guard']
+    assert FILESYSTEM_DECISIONS['os.open']['guard'] == 'open'
+    assert FILESYSTEM_DECISIONS['os.lseek']['guard'] == 'seek'
+
+
+@pytest.mark.parametrize('identity', ['same_object', 'same_name'])
+def test_new_native_alias_is_derived_without_a_sibling_list(monkeypatch, identity):
+    from astrid.packs.h3_av.shared.pack_testkit import _filesystem_decisions
+    native = __import__(os.name)
+    def alias(*args, **kwargs):
+        return os.open(*args, **kwargs)
+    alias.__name__ = os.open.__name__
+    monkeypatch.setattr(native, 'r6_open_alias', os.open if identity == 'same_object' else alias, raising=False)
+    row = _filesystem_decisions()[os.name + '.r6_open_alias']
+    assert row['alias_of'] == 'os.open'
+    assert row['guard'] == 'open'
+
+
+def test_native_aliases_share_the_installed_guard(tmp_path, monkeypatch):
+    result, receipt = sixth_review_run(tmp_path, monkeypatch, {}, builder='guarded_alias_identity')
+    assert_sixth_success(result, receipt)
+
+
+@pytest.mark.parametrize('namespace', ['os', 'native'])
+@pytest.mark.parametrize('inside', [False, True], ids=['outside', 'scratch'])
+def test_r6_directory_fd_write_aliases(tmp_path, monkeypatch, namespace, inside):
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    target = (scratch if inside else tmp_path) / 'existing.txt'
+    target.write_text('preserve')
+    before = target.stat()
+    fd = os.open(target.parent, os.O_RDONLY)
+    try:
+        result, receipt = sixth_review_run(tmp_path, monkeypatch,
+            {'operation': 'dirfd_write', 'target': str(target), 'namespace': namespace}, inherited=fd)
+    finally:
+        os.close(fd)
+    if inside:
+        assert_sixth_success(result, receipt)
+        assert target.read_bytes() == b'changed'
+    else:
+        assert_sixth_refusal(result, receipt, target, writing=True)
+        assert target.read_text() == 'preserve'
+        after = target.stat()
+        assert (after.st_mode, after.st_mtime_ns, after.st_ctime_ns) == (before.st_mode, before.st_mtime_ns, before.st_ctime_ns)
+        assert not (scratch / 'observed.json').exists()
+
+
+@pytest.mark.parametrize('namespace', ['os', 'native'])
+@pytest.mark.parametrize('whence', ['SEEK_END', 'SEEK_DATA', 'SEEK_HOLE'])
+def test_r6_home_descriptor_extent_queries_refuse(tmp_path, monkeypatch, namespace, whence):
+    home = tmp_path / 'r6-home'
+    home.mkdir()
+    target = home / 'marker'
+    target.write_bytes(b'private bytes')
+    monkeypatch.setenv('HOME', str(home))
+    with target.open('rb') as stream:
+        result, receipt = sixth_review_run(tmp_path, monkeypatch,
+            {'operation': 'seek', 'target': str(target), 'namespace': namespace, 'whence': whence}, inherited=stream.fileno())
+    assert_sixth_refusal(result, receipt, target)
+    assert not (tmp_path / 'scratch/observed.json').exists()
+
+
+@pytest.mark.parametrize('namespace', ['os', 'native'])
+@pytest.mark.parametrize(('location', 'whence'), [
+    ('home', 'SEEK_SET'), ('home', 'SEEK_CUR'),
+    ('scratch', 'SEEK_SET'), ('scratch', 'SEEK_CUR'), ('scratch', 'SEEK_END'),
+    ('scratch', 'SEEK_DATA'), ('scratch', 'SEEK_HOLE'),
+])
+def test_r6_legitimate_descriptor_positions_remain_allowed(tmp_path, monkeypatch, namespace, location, whence):
+    home = tmp_path / 'r6-home'
+    home.mkdir()
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    target = (home if location == 'home' else scratch) / 'marker'
+    target.write_bytes(b'inside')
+    monkeypatch.setenv('HOME', str(home))
+    with target.open('rb') as stream:
+        expected = os.lseek(stream.fileno(), 0, getattr(os, whence))
+        os.lseek(stream.fileno(), 0, os.SEEK_SET)
+        result, receipt = sixth_review_run(tmp_path, monkeypatch,
+            {'operation': 'seek', 'target': str(target), 'namespace': namespace, 'whence': whence}, inherited=stream.fileno())
+    assert_sixth_success(result, receipt)
+    assert json.loads((scratch / 'observed.json').read_text()) == str(expected)
+
+
+@pytest.mark.parametrize('spelling', ['lexical', 'canonical'])
+@pytest.mark.parametrize('operation', [
+    'path_owner', 'path_group', 'path_exists', 'path_glob', 'path_samefile', 'path_resolve',
+    'os_getsize', 'os_getctime', 'os_getatime', 'os_getmtime', 'os_exists', 'os_lexists',
+    'os_isdir', 'os_samefile', 'realpath_keyword',
+])
+def test_r6_symlinked_home_spellings_refuse(tmp_path, monkeypatch, operation, spelling):
+    home = tmp_path / 'actual-home'
+    home.mkdir()
+    (home / 'marker').write_text('private bytes')
+    alias = tmp_path / 'home-alias'
+    alias.symlink_to(home, target_is_directory=True)
+    target = (alias if spelling == 'lexical' else home) / 'marker'
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    (scratch / 'marker').write_text('inside')
+    monkeypatch.setenv('HOME', str(alias))
+    result, receipt = sixth_review_run(tmp_path, monkeypatch, {'operation': operation, 'target': str(target)})
+    assert_sixth_refusal(result, receipt, target)
+
+
+@pytest.mark.parametrize('spelling', ['lexical', 'canonical'])
+@pytest.mark.parametrize('operation', ['path_owner', 'os_getsize', 'realpath_keyword'])
+def test_r6_scratch_beneath_symlinked_home_remains_allowed(tmp_path, monkeypatch, operation, spelling):
+    home = tmp_path / 'actual-home'
+    home.mkdir()
+    alias = tmp_path / 'home-alias'
+    alias.symlink_to(home, target_is_directory=True)
+    scratch = home / 'scratch'
+    scratch.mkdir()
+    (scratch / 'marker').write_text('inside')
+    target = (alias / 'scratch' if spelling == 'lexical' else scratch) / 'marker'
+    monkeypatch.setenv('HOME', str(alias))
+    result, receipt = sixth_review_run(tmp_path, monkeypatch,
+        {'operation': operation, 'target': str(target)}, scratch=scratch)
+    assert_sixth_success(result, receipt)
+
+
+@pytest.mark.parametrize('operation', [
+    'readlink_bytes', 'path_readlink', 'stat', 'lstat', 'stat_nofollow', 'native_readlink_bytes', 'native_lstat',
+])
+@pytest.mark.parametrize('crossings', [1, 2])
+def test_r6_transit_metadata_refuses_first_home_path(tmp_path, monkeypatch, operation, crossings):
+    home = tmp_path / 'r6-home'
+    home.mkdir()
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    (scratch / 'marker').write_text('inside')
+    public = tmp_path / 'public'
+    public.mkdir()
+    (public / 'home-dir').symlink_to(home, target_is_directory=True)
+    (home / 'alias').symlink_to(scratch / 'marker')
+    if crossings == 2:
+        (public / 'second').symlink_to(home / 'alias')
+        (home / 'first').symlink_to(public / 'second')
+    name = 'first' if crossings == 2 else 'alias'
+    target = public / 'home-dir' / name
+    monkeypatch.setenv('HOME', str(home))
+    result, receipt = sixth_review_run(tmp_path, monkeypatch, {'operation': operation, 'target': str(target)})
+    assert_sixth_refusal(result, receipt, home / name)
+    assert not (scratch / 'observed.json').exists()
+
+
+@pytest.mark.parametrize('operation', ['path_readlink', 'stat', 'lstat', 'realpath_keyword'])
+def test_r6_wholly_permitted_relative_chain(tmp_path, monkeypatch, operation):
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    (scratch / 'marker').write_text('inside')
+    (scratch / 'second').symlink_to('marker')
+    (scratch / 'first').symlink_to('second')
+    result, receipt = sixth_review_run(tmp_path, monkeypatch,
+        {'operation': operation, 'target': str(scratch / 'first')})
+    assert_sixth_success(result, receipt)
+
+
+@pytest.mark.parametrize('operation', [
+    'statvfs_bytes', 'fstatvfs', 'fpathconf', 'fstat_keyword', 'native_fstat_keyword', 'native_fpathconf',
+    'os_sameopenfile', 'listxattr_fd', 'getxattr_fd', 'access_dirfd', 'native_stat_dirfd',
+    'readlink_dirfd', 'scandir_fd', 'native_scandir_fd', 'disk_usage_bytes',
+    'entry_is_dir_fd', 'entry_inode_bytes', 'entry_is_symlink',
+])
+def test_r6_other_correct_refusal_families(tmp_path, monkeypatch, operation):
+    home = tmp_path / 'r6-home'
+    home.mkdir()
+    marker = home / 'marker'
+    marker.write_bytes(b'private bytes')
+    os.setxattr(marker, 'user.test', b'metadata')
+    (home / 'alias').symlink_to(tmp_path / 'scratch/marker')
+    public = tmp_path / 'public'
+    public.mkdir()
+    (public / 'link').symlink_to(marker)
+    directory = operation in ('access_dirfd', 'native_stat_dirfd', 'readlink_dirfd', 'scandir_fd', 'native_scandir_fd')
+    entry = operation.startswith('entry_')
+    target = public / 'link' if entry else marker
+    expected = (home if 'scandir' in operation else home / 'alias' if operation == 'readlink_dirfd' else marker)
+    fd = os.open(public if entry else home if directory else marker, os.O_RDONLY)
+    monkeypatch.setenv('HOME', str(home))
+    try:
+        result, receipt = sixth_review_run(tmp_path, monkeypatch,
+            {'operation': operation, 'target': str(target)}, inherited=fd)
+    finally:
+        os.close(fd)
+    assert_sixth_refusal(result, receipt, expected)
+    assert not (tmp_path / 'scratch/observed.json').exists()
+
+
+@pytest.mark.parametrize(('operation', 'event'), [('spawnlpe', 'os.fork'), ('posix_spawnp', 'os.posix_spawn')])
+def test_r6_other_process_refusal_families(tmp_path, monkeypatch, operation, event):
+    result, receipt = sixth_review_run(tmp_path, monkeypatch, {'operation': operation, 'target': str(tmp_path)})
+    assert result['status'] == 'refused', result
+    assert f'forbidden external effect: {event}' in result['findings'], result
+    assert not receipt.exists()
+
+
+@pytest.mark.parametrize('operation', ['entry_junction', 'posix_openpt'])
+def test_r6_other_permitted_api_families(tmp_path, monkeypatch, operation):
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    (scratch / 'marker').write_text('inside')
+    result, receipt = sixth_review_run(tmp_path, monkeypatch, {'operation': operation, 'target': str(scratch / 'marker')})
+    assert_sixth_success(result, receipt)
+
+
+def test_r6_api_compatibility_under_controlled_capacity_change(tmp_path, monkeypatch):
+    result, receipt = sixth_review_run(tmp_path, monkeypatch, {}, builder='capacity_change_compatibility')
+    assert_sixth_success(result, receipt)
+    changes = json.loads((tmp_path / 'scratch/capacity-changes.json').read_text())
+    assert len(changes) >= 5
+    assert all(before != after for before, after in changes)
+
+
+@pytest.mark.parametrize('operation', ['stat', 'realpath_keyword'])
+def test_r6_home_component_before_dotdot_is_still_read(tmp_path, monkeypatch, operation):
+    home = tmp_path / 'r6-home'
+    home.mkdir()
+    public = tmp_path / 'public'
+    public.mkdir()
+    (public / 'home-dir').symlink_to(home)
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    (scratch / 'marker').write_text('inside')
+    monkeypatch.setenv('HOME', str(home))
+    result, receipt = sixth_review_run(tmp_path, monkeypatch,
+        {'operation': operation, 'target': str(public / 'home-dir/../scratch/marker')})
+    assert_sixth_refusal(result, receipt, home)
+
+
+@pytest.mark.parametrize('operation', ['path_owner', 'realpath_keyword'])
+def test_r6_declared_scratch_symlink_has_both_spellings(tmp_path, monkeypatch, operation):
+    home = tmp_path / 'r6-home'
+    home.mkdir()
+    scratch = tmp_path / 'actual-scratch'
+    scratch.mkdir()
+    (scratch / 'marker').write_text('inside')
+    alias = home / 'scratch-alias'
+    alias.symlink_to(scratch)
+    monkeypatch.setenv('HOME', str(home))
+    result, receipt = sixth_review_run(tmp_path, monkeypatch,
+        {'operation': operation, 'target': str(alias / 'marker')}, scratch=alias)
+    assert_sixth_success(result, receipt)

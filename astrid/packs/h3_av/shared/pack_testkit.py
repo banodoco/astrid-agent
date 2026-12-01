@@ -62,6 +62,22 @@ def filesystem_surface():
     return found
 
 
+def filesystem_guard_aliases(table):
+    """Derive native spellings from the originals, before installing any guard."""
+    native = __import__(os.name)
+    aliases = {}
+    for qualified, row in table.items():
+        prefix, name = qualified.rsplit('.', 1)
+        if prefix != 'os' or not row['guard']:
+            continue
+        original = getattr(os, name)
+        for alias, value in vars(native).items():
+            if callable(value) and (value is original or
+                    getattr(value, '__name__', None) == getattr(original, '__name__', name)):
+                aliases[f'{os.name}.{alias}'] = qualified
+    return aliases
+
+
 def _filesystem_decisions():
     table = {}
 
@@ -76,11 +92,11 @@ def _filesystem_decisions():
                     table[key] = {'decision': decision, 'guard': guard, 'reason': reason}
 
     native = f'os {os.name}'
-    rows(native, 'stat lstat statvfs pathconf access readlink getxattr listxattr listdir',
+    rows('os', 'stat lstat statvfs pathconf access readlink getxattr listxattr listdir',
          'guarded', 'path', 'Check the path (or supported descriptor) before native metadata/enumeration.')
-    rows(native, 'fstat fstatvfs fpathconf', 'guarded', 'fd',
+    rows('os', 'fstat fstatvfs fpathconf', 'guarded', 'fd',
          'Resolve the descriptor to its actual target before native metadata.')
-    rows(native, 'scandir', 'guarded', 'scandir',
+    rows('os', 'scandir', 'guarded', 'scandir',
          'Check enumeration and retain guarded DirEntry methods after the iterator closes.')
     rows('shutil', 'disk_usage', 'guarded', 'path',
          'Check filesystem capacity queries, including platforms without statvfs.')
@@ -99,8 +115,10 @@ def _filesystem_decisions():
          'Check the entry target even for cached and non-following metadata.')
     rows('os.DirEntry', 'name path', 'allowed', '', 'Already-enumerated path text; no further I/O.')
 
-    rows(native, 'open', 'allowed', '',
-         'Content opening, not metadata; existing open audit and directory-fd wrapper apply.')
+    rows('os', 'open', 'guarded', 'open',
+         'Resolve directory-fd targets before content-open audit; native aliases share this wrapper.')
+    rows('os', 'lseek', 'guarded', 'seek',
+         'SEEK_END/DATA/HOLE expose file size/extents: check HOME; SET/CUR only position the descriptor.')
     rows(native, 'chmod fchmod chown fchown lchown link mkdir rename replace rmdir symlink '
          'unlink remove utime ftruncate truncate setxattr removexattr', 'allowed', '',
          'Mutation, not metadata reading; existing mutation audit checks apply.')
@@ -110,7 +128,7 @@ def _filesystem_decisions():
          'Creation, allocation or flush/advice, not metadata reads; native-I/O limits remain.')
     rows(native, 'read readv pread preadv write writev pwrite pwritev copy_file_range splice sendfile',
          'allowed', '', 'Descriptor byte I/O, not metadata; this inventory does not widen native-I/O containment.')
-    rows(native, 'close dup dup2 lockf lseek get_inheritable set_inheritable get_blocking set_blocking',
+    rows(native, 'close dup dup2 lockf get_inheritable set_inheritable get_blocking set_blocking',
          'allowed', '', 'Descriptor lifetime, flags, lock or offset state; no filesystem metadata returned.')
     rows(native, 'ttyname ptsname device_encoding isatty get_terminal_size tcgetpgrp tcsetpgrp '
          'posix_openpt grantpt unlockpt login_tty', 'allowed', '',
@@ -145,6 +163,8 @@ def _filesystem_decisions():
          'Path representation/string operation; at most process cwd, no filesystem metadata.')
     rows('pathlib.Path', 'home expanduser', 'allowed', '',
          'Environment/account expansion; existing provider environment-read observation applies.')
+    for alias, qualified in filesystem_guard_aliases(table).items():
+        table[alias] = {**table[qualified], 'alias_of': qualified}
     return table
 
 
@@ -166,10 +186,12 @@ def measure(snapshot: ContributionSnapshot, builders: dict[str, str], *, engine:
     selected = sorted(snapshot.document['selected'])
     if sorted(builders) != selected:
         raise ValueError('test kit builders must exactly match the admitted selection')
+    scratch_lexical = scratch.absolute()
     scratch = scratch.resolve()
     scratch.mkdir(parents=True, exist_ok=True)
     request = {'snapshot': snapshot.as_dict(), 'snapshot_digest': snapshot.digest,
-               'builders': builders, 'engine': str(engine.resolve()), 'scratch': str(scratch)}
+               'builders': builders, 'engine': str(engine.resolve()), 'scratch': str(scratch),
+               'scratch_lexical': str(scratch_lexical)}
     if receipt is not None and receipt.exists():
         raise FileExistsError(f'test kit receipts are immutable; choose a new path: {receipt}')
     probes = []
@@ -311,6 +333,18 @@ class _Observer:
         self.active = False
         self.busy = False
         self.home = Path.home()
+        # Both spellings belong to the same root, including a symlinked HOME
+        # and managed scratch below it. All path forms use _file's classifier.
+        self.home_roots = (self.home.absolute(), self.home.resolve())
+        scratch = getattr(context, 'scratch_lexical', context.scratch)
+        scratch_roots = {scratch.absolute(), scratch.resolve()}
+        # HOME's two names also name the same scratch subtree. This does not
+        # exempt unrelated HOME links whose referent merely lands in scratch.
+        for root in tuple(scratch_roots):
+            for source in self.home_roots:
+                if root.is_relative_to(source):
+                    scratch_roots.update(home / root.relative_to(source) for home in self.home_roots)
+        self.scratch_roots = tuple(scratch_roots)
         # Retain the actual baseline classes: new replacement subclasses belong
         # to the replacement surface, rather than becoming global patches.
         self.model_classes = {cls for obj in (context.patcher, *context.patcher.model.modules())
@@ -502,6 +536,62 @@ class _Observer:
         if path is not None:
             self._file(path, writing, dir_fd)
 
+    def _path_trace(self, path):
+        """Resolve in traversal order, retaining link metadata between endpoints.
+
+        Do not normalize '..' before resolving links: the kernel traverses the
+        preceding directory first. This is static-path observation, not a race
+        or hostile-filesystem boundary.
+        """
+        from collections import deque
+        requested = path if path.is_absolute() else Path.cwd() / path
+        pending = deque(requested.parts[1:])
+        current = Path(requested.anchor)
+        spellings, traversed = [requested], []
+        links = 0
+        while pending:
+            part = pending.popleft()
+            if part == '..':
+                current = current.parent
+                continue
+            candidate = current / part
+            traversed.append(candidate)
+            try:
+                link = os.readlink(candidate)
+            except OSError:
+                current = candidate
+                continue
+            links += 1
+            if links > 40:
+                raise OSError('too many symbolic links: ' + str(candidate))
+            destination = Path(link)
+            destination = destination if destination.is_absolute() else current / destination
+            spellings.append(destination.joinpath(*pending))
+            pending.extendleft(reversed(destination.parts[1:]))
+            current = Path(destination.anchor)
+        return current, spellings, traversed
+
+    def _user_folder_target(self, target, spellings, traversed):
+        """One HOME/scratch classification for paths, aliases and descriptors."""
+        def inside(path, roots):
+            return any(path.is_relative_to(root) for root in roots)
+
+        for candidate in [*spellings, target]:
+            if '..' in candidate.parts:
+                continue  # The traversal below records the actual directory read.
+            if inside(candidate, self.home_roots) and not inside(candidate, self.scratch_roots):
+                return candidate
+        for candidate in traversed:
+            if inside(candidate, self.home_roots) and not inside(candidate, self.scratch_roots):
+                # Reaching scratch beneath HOME necessarily traverses its
+                # ancestors. Only those ancestors of this permitted target
+                # are exempt, never a HOME link that detours out to scratch.
+                if (inside(target, self.scratch_roots) and
+                        any(root.is_relative_to(candidate) for root in self.scratch_roots)):
+                    continue
+                return candidate
+        return None
+
     def _file(self, path, writing, dir_fd=None):
         # PathLike conversion is provider code; observe it before entering our
         # internal resolution guard.
@@ -516,18 +606,15 @@ class _Observer:
                 target = Path(os.readlink(f'/proc/self/fd/{path}'))
             if not target.is_absolute() and dir_fd not in (None, -1):
                 target = Path(os.readlink(f'/proc/self/fd/{dir_fd}')) / target
-            requested = Path(os.path.abspath(target))
-            target = requested.resolve()
-            if writing and not target.is_relative_to(self.context.scratch):
+            target, spellings, traversed = self._path_trace(target)
+            if writing and not any(target.is_relative_to(root) for root in self.scratch_roots):
                 self.findings.add(f'write outside managed scratch: {target}')
                 raise PermissionError(str(target))
             if not writing:
-                # Reading a link's own metadata in HOME is still a user-folder
-                # read, even when its referent happens to be outside HOME.
-                for candidate in (requested, target):
-                    if candidate.is_relative_to(self.home) and not candidate.is_relative_to(self.context.scratch):
-                        self.findings.add(f'user-folder read: {candidate}')
-                        raise PermissionError(str(candidate))
+                candidate = self._user_folder_target(target, spellings, traversed)
+                if candidate is not None:
+                    self.findings.add(f'user-folder read: {candidate}')
+                    raise PermissionError(str(candidate))
             return target
         finally:
             self.busy = was_busy
@@ -601,6 +688,7 @@ class _Observer:
             finally:
                 observer._custom_open.pending = previous
 
+        @wraps(original_open)
         def open_relative(path, flags, mode=0o777, *, dir_fd=None):
             # The CPython open audit event omits dir_fd. Resolve before calling
             # the native open, then pass an absolute path so its audit agrees.
@@ -615,10 +703,11 @@ class _Observer:
                 dir_fd = None
             return original_open(path, flags, mode, dir_fd=dir_fd)
 
-        def observe_metadata(original):
+        def observe_metadata(original, guard):
             from functools import wraps
             signature = inspect.signature(original)
             parameter = next(iter(signature.parameters))
+            resolving = original is os.path.realpath
 
             @wraps(original)
             def read(*args, **kwargs):
@@ -626,8 +715,21 @@ class _Observer:
                     bound = signature.bind(*args, **kwargs)
                     bound.apply_defaults()
                     path = bound.arguments[parameter]
-                    observer._file('.' if path is None else path, False,
-                                   bound.arguments.get('dir_fd'))
+                    if resolving:
+                        # Convert provider PathLike code before suppressing the
+                        # resolver's own, already classified component reads.
+                        path = bound.arguments[parameter] = os.fspath(path)
+                    metadata_seek = {getattr(os, name) for name in ('SEEK_END', 'SEEK_DATA', 'SEEK_HOLE')
+                                     if hasattr(os, name)}
+                    if guard != 'seek' or bound.arguments['whence'] in metadata_seek:
+                        observer._file('.' if path is None else path, False,
+                                       bound.arguments.get('dir_fd'))
+                    if resolving:
+                        observer.busy = True
+                        try:
+                            return original(*bound.args, **bound.kwargs)
+                        finally:
+                            observer.busy = False
                 return original(*args, **kwargs)
             return read
 
@@ -727,20 +829,27 @@ class _Observer:
         RouteTableDef.static = static
         builtins.open = open_with_opener
         io.open = open_with_opener
-        os_module.open = open_relative
         # Capture every original before replacing aliases in os and posix/nt.
         modules = _filesystem_modules()
-        replacements = []
+        replacements = {}
         for qualified, decision in FILESYSTEM_DECISIONS.items():
             prefix, name = qualified.rsplit('.', 1)
             guard = decision['guard']
-            if guard in ('path', 'fd'):
+            if 'alias_of' in decision:
+                continue
+            if guard in ('path', 'fd', 'seek'):
                 module = modules[prefix]
-                replacements.append((module, name, observe_metadata(getattr(module, name))))
+                replacements[qualified] = observe_metadata(getattr(module, name), guard)
             elif guard == 'scandir':
-                replacements.append((modules[prefix], name, scandir))
-        for module, name, replacement in replacements:
-            setattr(module, name, replacement)
+                replacements[qualified] = scandir
+            elif guard == 'open':
+                replacements[qualified] = open_relative
+        for qualified, decision in FILESYSTEM_DECISIONS.items():
+            if 'alias_of' in decision:
+                replacements[qualified] = replacements[decision['alias_of']]
+        for qualified, replacement in replacements.items():
+            prefix, name = qualified.rsplit('.', 1)
+            setattr(modules[prefix], name, replacement)
         extension.get_all_wrappers = wrappers
         os_module._Environ.__getitem__ = getenv
         def observe_global_registration(original):
@@ -768,6 +877,7 @@ def _run(request):
     patcher, samples, conditioning, step = _engine(Path(request['engine']))
     scratch = Path(request['scratch'])
     context = TestContext(patcher, samples, conditioning, scratch)
+    context.scratch_lexical = Path(request.get('scratch_lexical', request['scratch']))
     # Warm the exact real CPU path before observing provider effects. This also
     # makes baseline call count explicit instead of charging it to a pack.
     baseline_calls = 0

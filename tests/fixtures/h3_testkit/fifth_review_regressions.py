@@ -70,6 +70,17 @@ def scratch_api_compatibility(context):
                     if name == 'scandir':
                         with value:
                             return sorted(entry.name for entry in value)
+                    if name in ('statvfs', 'fstatvfs'):
+                        # Successive native calls can observe different capacity.
+                        # Free block/inode counters are volatile, not API identity.
+                        for field in ('f_bfree', 'f_bavail', 'f_ffree', 'f_favail'):
+                            assert isinstance(getattr(value, field), int), (qualified, field)
+                        return tuple(getattr(value, field) for field in (
+                            'f_bsize', 'f_frsize', 'f_blocks', 'f_files', 'f_flag', 'f_namemax', 'f_fsid'))
+                    if name == 'disk_usage':
+                        assert value.used + value.free <= value.total, qualified
+                        assert all(isinstance(field, int) and field >= 0 for field in value), qualified
+                        return value.total  # used/free are live capacity counters.
                     return value
                 expected = normalize(original(*args))
                 assert normalize(function(*args)) == expected, qualified

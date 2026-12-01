@@ -117,6 +117,22 @@ retaining supported positional and keyword forms (`path=`, `fd=`, `dir_fd=` and
 delegate to these guards. An API that catches `OSError` still leaves the finding
 and cannot receive a success receipt.
 
+Native aliases are derived from each guarded `os` function's identity or native
+`__name__`, and every derived table row names its `alias_of` entry. Installation
+assigns the same wrapper object to all those spellings, including directory-fd
+`open`. Independent alias enumeration and real-engine wrapper-identity tests
+fail if a native spelling is absent or gets a different guard. `lseek` is guarded
+for `SEEK_END`, `SEEK_DATA` and `SEEK_HOLE`: these return file-size/extent metadata.
+Scratch descriptors and ordinary `SEEK_SET`/`SEEK_CUR` positioning remain allowed.
+
+One path classifier uses both lexical and fully resolved HOME and scratch roots.
+Resolution retains traversed components and intermediate symlink expansions,
+including a path entering HOME and leaving again for scratch. It reports the
+first attributable HOME path, even for non-following metadata and link text.
+Scratch beneath HOME remains permitted; its necessary parent traversal does not
+authorize metadata queries on HOME itself. Relative targets are expanded at each
+link's directory without collapsing `..` before traversal.
+
 Scanned entries preserve every public native member, including `is_junction`,
 names, paths and PathLike behavior. All metadata methods check their actual
 target before returning even cached/non-following results, including pre-existing
@@ -134,6 +150,12 @@ the existing audit guards and decision 147's native-I/O boundary. Enumeration is
 not a new guarantee for arbitrary descriptor byte I/O, native writers, races or
 deliberate observation evasion. Python/OS upgrades must pass the inventory test;
 this proof does not qualify another platform.
+
+The API compatibility fixture checks signatures, call forms and stable result
+fields. Free block/inode counts and disk usage's used/free counters are explicitly
+volatile and checked for native types/relationships, not equality across calls.
+A separate real-engine control changes capacity with allocation/truncation
+between calls, preserving the original compatibility assertions without retries.
 
 Registered routes are recorded but never served: workers have no HTTP
 server in this harness, and a contribution that tries to bind/connect is refused.
