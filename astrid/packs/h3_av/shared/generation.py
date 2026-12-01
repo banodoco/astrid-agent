@@ -653,6 +653,47 @@ def generation_timing(duration: Fraction | int | float) -> dict[str, Any]:
             "trim_tail_frames": raw - frames, "duration": frames / 24}
 
 
+def still_chunk(frame: int) -> list[int]:
+    """Return the complete H3 1,4,4,4,4 time chunk containing a frame."""
+    if type(frame) is not int or frame < 0:
+        raise ValueError("a still frame must be a non-negative integer")
+    cycle, offset = divmod(frame, 17)
+    first = cycle * 17 if offset == 0 else cycle * 17 + 1 + (offset - 1) // 4 * 4
+    return [first, first + (1 if offset == 0 else 4)]
+
+
+def still_frame_mask(stills: list[Mapping[str, Any]], *, raw_frames: int) -> list[float]:
+    """Keep whole chunk holds, including padding, without freezing frame holds."""
+    if type(raw_frames) is not int or raw_frames < 1:
+        raise ValueError("still mask requires a positive sampled frame count")
+    values = [1.0] * raw_frames
+    for row in stills:
+        frame = row["requested_frame"]
+        chunk = still_chunk(frame)
+        if row.get("snapped_chunk") != chunk or chunk[1] > raw_frames:
+            raise ValueError(f"{row['id']}: still chunk differs from the sampled canvas")
+        if row["hold"] == "chunk":
+            values[chunk[0]:chunk[1]] = [0.0] * (chunk[1] - chunk[0])
+        elif row["hold"] != "frame":
+            raise ValueError(f"{row['id']}: hold must be chunk or frame")
+    return values
+
+
+def bind_still_guides(stills: list[Mapping[str, Any]], bindings: Mapping[str, str]
+                      ) -> tuple[Mapping[str, Any], ...]:
+    """Give frame holds soft context through CC-4's existing ordered guide chain.
+
+    These are builder inputs derived from exact occurrences. They are never
+    additional authored guide occurrences or additional reference slots.
+    """
+    return tuple({"occurrence": row["occurrence"], "id": row["id"],
+                  "modality": "image", "status": "soft", "binding": bindings[row["occurrence"]],
+                  "requested_at": row["requested_at"], "resolved_frame": row["requested_frame"],
+                  "source_range": [row["source_offset"], row["source_offset"] + 1],
+                  "retained_image_frames": 1, "audio_crop": None}
+                 for row in stills if row["hold"] == "frame")
+
+
 def serialize_prompt(prompt: str | list[Mapping[str, Any]]) -> str:
     """Lower resolved 24-fps shot spans once, following the pinned H3 prompt guide.
 

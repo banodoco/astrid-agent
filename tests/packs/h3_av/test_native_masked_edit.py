@@ -1273,3 +1273,162 @@ def test_silent_b_frame_subrange_passes_hook_preflight_with_exact_frames(tmp_pat
     def frames(path):
         return subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-frames:v", "24", "-pix_fmt", "yuv420p", "-f", "rawvideo", "-"], check=True, capture_output=True).stdout
     assert frames(result["assets"]["source_video"]) == frames(source)
+def _cc8_still_canvas_inputs(tmp_path, frames, positions, *, hold="chunk"):
+    """Independent preparation inputs; public off-zero admission is tested separately."""
+    import hashlib
+
+    from PIL import Image
+
+    from astrid.packs.h3_av.shared.prepare import _still_holds
+
+    value = {"duration": Fraction(frames, 24), "media": [
+        {"occurrence_id": f"occurrence-{index}", "id": f"still-{index}", "asset": f"image-{index}",
+         "role": "timeline", "modality": "image", "at": {"frame": frame},
+         "resolved_at": {"value": frame}, "hold": hold}
+        for index, frame in enumerate(positions)]}
+    stills = _still_holds(value)
+    assets, bindings, placed, pixels = [], [], [], []
+    for index, row in enumerate(stills):
+        pixel = ((211, 37, 93), (43, 107, 223))[index % 2]
+        path = tmp_path / f"still-{index}.png"
+        Image.new("RGB", (64, 64), pixel).save(path)
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        asset = f"image-{index}"
+        assets.append({"asset": asset, "path": str(path), "sha256": digest, "status": "resolved"})
+        bindings.append({"occurrence": row["occurrence"], "asset": asset, "prepared_asset": asset,
+                         "prepared_sha256": digest, "prepared_local_offset": 0})
+        placed.append({"occurrence": row["occurrence"], "id": row["id"], "modality": "image",
+                       "stream": "video", "hard": False, "interval": row["delivered_hold"],
+                       "source_offset": 0, "clock": 24, "still": row})
+        pixels.append(bytes(pixel) * (64 * 64))
+    return ({"canvas": {"width": 64, "height": 64, "frames": frames}, "placed": placed,
+             "grants": [], "conditioning": [], "prompt": "Animate the gaps", "model": {}, "sampling": {}},
+            {"assets": assets, "occurrence_bindings": bindings}, pixels)
+
+
+@pytest.mark.parametrize("frames,positions,held", [
+    (124, [0], [[0, 1]]),
+    (124, [51], [[51, 52]]),
+    (124, [61], [[60, 64]]),
+    (63, [62], [[60, 63]]),
+    (63, [0, 62], [[0, 1], [60, 63]]),
+], ids=["frame-0", "singleton-51", "chunk-61", "clipped-last", "both-ends"])
+def test_cc8_full_canvas_has_each_still_and_only_standins_in_gaps(tmp_path, frames, positions, held):
+    from astrid.packs.h3_av.shared.compose import _decode_exact_pcm, _decoded_rgb
+    from astrid.packs.h3_av.shared.generation import still_frame_mask
+    from astrid.packs.h3_av.shared.prepare import _prepare_still_canvas
+
+    job, bindings, pixels = _cc8_still_canvas_inputs(tmp_path, frames, positions)
+    result = _prepare_still_canvas(job, bindings, tmp_path / "canvas")
+    rows = result["stills"]
+    assert [row["requested_frame"] for row in rows] == positions
+    assert [row["delivered_hold"] for row in rows] == held
+    assert all(row["source_offset"] == 0 for row in rows)
+    assert result["requested_frame_count"] == result["delivered_frame_count"] == frames
+    assert result["sampled_frame_count"] == (124 if frames == 124 else 73)
+    actual = list(_decoded_rgb(Path(result["path"]), first=0, count=result["sampled_frame_count"], width=64, height=64))
+    mask = still_frame_mask(rows, raw_frames=len(actual))
+    for frame, picture in enumerate(actual):
+        owner = next((index for index, row in enumerate(rows) if row["snapped_chunk"][0] <= frame < row["snapped_chunk"][1]), None)
+        assert picture == (bytes(64 * 64 * 3) if owner is None else pixels[owner]), frame
+        assert mask[frame] == (1.0 if owner is None else 0.0), frame
+    if frames == 63:
+        assert actual[63] == pixels[-1] and mask[63] == 0  # frozen, never delivered
+        assert mask[64:] == [1.0] * 9
+    pcm, channels = _decode_exact_pcm(Path(result["path"]))
+    assert channels == 2
+    assert pcm == bytes(len(actual) * 2000 * channels * 2)
+
+
+def test_cc8_frame_hold_never_freezes_its_other_chunk_frames(tmp_path):
+    from dataclasses import replace
+
+    from astrid.packs.h3_av.shared.compose import _decoded_rgb
+    from astrid.packs.h3_av.shared.generation import (
+        REF2VA_MODEL,
+        bind_still_guides,
+        build_generation_workflow,
+        generation_inputs_from_bindings,
+        still_frame_mask,
+    )
+    from astrid.packs.h3_av.shared.prepare import _prepare_still_canvas
+
+    job, bindings, pixels = _cc8_still_canvas_inputs(tmp_path, 63, [61], hold="frame")
+    result = _prepare_still_canvas(job, bindings, tmp_path / "canvas")
+    row, = result["stills"]
+    assert row["snapped_chunk"] == [60, 64] and row["delivered_hold"] == [61, 62]
+    assert row["frozen_chunk"] is None and "small jump" in row["warning"]
+    assert still_frame_mask([row], raw_frames=73) == [1.0] * 73
+    pictures = list(_decoded_rgb(Path(result["path"]), first=60, count=4, width=64, height=64))
+    assert pictures == [bytes(64 * 64 * 3), pixels[0], bytes(64 * 64 * 3), bytes(64 * 64 * 3)]
+    guides = bind_still_guides([row], {row["occurrence"]: "still_guide_0"})
+    inputs = generation_inputs_from_bindings(references=[], prompt="Animate", frames=73,
+        model=REF2VA_MODEL, steps=8, seed=7, canvas_size=(64, 64))
+    graph = build_generation_workflow(replace(inputs, guides=guides))
+    api = graph.compile("api")
+    guide, = [node for node in api.values() if node["class_type"] == "MiniMaxH3AddGuide"]
+    assert guide["inputs"]["frame_idx"] == 61
+    assert api[guide["inputs"]["image"][0]]["class_type"] == "LoadImage"
+    assert api[guide["inputs"]["latent"][0]]["class_type"] == "MiniMaxH3ReferenceToVideo"
+    assert not any(node["class_type"] in {"H3V2VGranularFractionalDenoise", "MiniMaxH3SetAVNoiseMask"} for node in api.values())
+
+
+def test_cc8_canvas_keeps_declared_clip_offsets_and_pcm(tmp_path):
+    from astrid.packs.h3_av.shared.compose import _decode_exact_pcm, _decoded_rgb
+    from astrid.packs.h3_av.shared.prepare import _prepare_still_canvas
+
+    job, bindings, _ = _cc8_still_canvas_inputs(tmp_path, 63, [62])
+    clip = tmp_path / "clip.mkv"
+    pixels = [bytes((20 + 20 * index, 41, 97)) * (64 * 64) for index in range(8)]
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                    "-s", "64x64", "-r", "24", "-i", "pipe:0", "-f", "lavfi", "-i",
+                    "sine=frequency=440:sample_rate=48000", "-frames:v", "8", "-t", str(8 / 24),
+                    "-c:v", "ffv1", "-pix_fmt", "gbrp", "-c:a", "pcm_s16le", str(clip)],
+                   input=b"".join(pixels), check=True, capture_output=True)
+    digest = hashlib.sha256(clip.read_bytes()).hexdigest()
+    bindings["assets"].append({"asset": "clip", "path": str(clip), "sha256": digest, "status": "resolved"})
+    bindings["occurrence_bindings"].append({"occurrence": "clip-occurrence", "asset": "clip",
+        "prepared_sha256": digest, "prepared_offsets": {"video": 2, "audio": 4000}})
+    job["placed"].extend([
+        {"occurrence": "clip-occurrence", "id": "trimmed-clip", "modality": "video", "hard": False,
+         "stream": "video", "interval": [10, 14], "source_offset": 2, "clock": 24},
+        {"occurrence": "clip-occurrence", "id": "trimmed-clip", "modality": "video", "hard": False,
+         "stream": "audio", "interval": [20000, 28000], "source_offset": 4000, "clock": 48000},
+    ])
+    result = _prepare_still_canvas(job, bindings, tmp_path / "canvas")
+    actual = list(_decoded_rgb(Path(result["path"]), first=10, count=4, width=64, height=64))
+    assert actual == pixels[2:6]
+    source_pcm, source_channels = _decode_exact_pcm(clip)
+    actual_pcm, channels = _decode_exact_pcm(Path(result["path"]))
+    assert channels == source_channels == 1
+    assert actual_pcm[:20000 * 2] == bytes(20000 * 2)
+    assert actual_pcm[20000 * 2:28000 * 2] == source_pcm[4000 * 2:12000 * 2]
+    assert any(actual_pcm[20000 * 2:28000 * 2])
+    assert actual_pcm[28000 * 2:] == bytes((73 * 2000 - 28000) * 2)
+
+
+@pytest.mark.parametrize("corruption", ["bytes", "hold", "overlap"])
+def test_cc8_canvas_refuses_changed_binding_or_ownership_before_writes(tmp_path, corruption):
+    import copy
+
+    from astrid.packs.h3_av.shared.prepare import _prepare_still_canvas
+
+    job, bindings, _ = _cc8_still_canvas_inputs(tmp_path, 63, [0])
+    if corruption == "bytes":
+        Path(bindings["assets"][0]["path"]).write_bytes(b"changed")
+        reason = "prepared occurrence bytes changed"
+    elif corruption == "hold":
+        job["placed"][0]["still"]["frozen_chunk"] = [0, 5]
+        reason = "metadata differs"
+    else:
+        owner = copy.deepcopy(job["placed"][0])
+        owner.update(occurrence="same-asset-again", id="second-owner", modality="video")
+        del owner["still"]
+        job["placed"].append(owner)
+        binding = dict(bindings["occurrence_bindings"][0], occurrence="same-asset-again")
+        bindings["occurrence_bindings"].append(binding)
+        reason = "still-0 and second-owner overlap"
+    destination = tmp_path / "refused"
+    with pytest.raises(PreparationError, match=reason):
+        _prepare_still_canvas(job, bindings, destination)
+    assert not destination.exists()

@@ -1186,3 +1186,48 @@ def test_native_v2_captured_continuation_with_timed_guide_refuses(tmp_path):
     prepared = prepare_request(request, asset_map={"source": str(source), "guide": str(still)})
     with pytest.raises(CompilationError, match="timed guides with captured continuation are unavailable"):
         compile_preparation(prepared, out_dir=tmp_path / "compiled")
+@pytest.mark.parametrize("hold", ["chunk", "frame"])
+def test_cc8_stills_in_one_latent_chunk_refuse_both_occurrences(hold):
+    from astrid.packs.h3_av.shared.prepare import PreparationError, _still_holds
+    value = {"duration": 3, "media": [
+        {"occurrence_id": name, "id": name, "asset": "same-image.png", "role": "timeline",
+         "modality": "image", "at": {"frame": frame}, "resolved_at": {"value": frame}, "hold": hold}
+        for name, frame in (("first-exact", 61), ("second-exact", 62))]}
+    with pytest.raises(PreparationError, match=r"first-exact.*second-exact.*\[60,64\)"):
+        _still_holds(value)
+
+
+@pytest.mark.parametrize("frame", [-1, 63, 64])
+def test_cc8_still_holds_refuse_resolved_frames_outside_delivery(frame):
+    from fractions import Fraction
+
+    from astrid.packs.h3_av.shared.prepare import PreparationError, _still_holds
+    value = {"duration": Fraction(63, 24), "media": [
+        {"occurrence_id": "last", "id": "last", "asset": "still.png", "role": "timeline",
+         "modality": "image", "at": {"frame": frame}, "resolved_at": {"value": frame}}]}
+    with pytest.raises(PreparationError, match=r"last.*delivered canvas \[0,63\)"):
+        _still_holds(value)
+
+
+def test_cc8_still_dry_run_reports_requested_sampled_and_delivered_time(tmp_path):
+    from PIL import Image
+
+    from astrid.packs.h3_av.shared.compile import compile_preparation
+    from astrid.packs.h3_av.shared.prepare import prepare_request
+    from astrid.packs.h3_av.shared.stages import _resolved_job_view
+    still = tmp_path / "still.png"
+    Image.new("RGB", (64, 64), (211, 37, 93)).save(still)
+    raw = {"version": 2, "duration": 1, "prompt": "Animate", "output": {"size": [64, 64]},
+           "media": [{"id": "opening", "asset": "still", "role": "timeline", "modality": "image", "at": {"frame": 0}}]}
+    preparation = prepare_request(normalize_request(raw), asset_map={"still": str(still)})
+    compilation = compile_preparation(preparation, out_dir=tmp_path / "compile")
+    view = _resolved_job_view(preparation, compilation)
+    row, = view["stills"]
+    assert row["requested_at"] == {"frame": 0} and row["requested_frame"] == 0
+    assert row["snapped_chunk"] == row["delivered_hold"] == row["frozen_chunk"] == [0, 1]
+    assert row["occurrence"] == "occurrence-1" and row["source_offset"] == 0
+    assert row["hold"] == "chunk"
+    assert row["requested_frame_count"] == row["delivered_frame_count"] == 24
+    assert row["sampled_frame_count"] == view["raw_sampled_frame_count"] == 39
+    assert view["delivered_frame_count"] == 24
+    assert view["delivered_ownership"]["audio_samples"] == {"protected": [], "generated": [[0, 48000]]}

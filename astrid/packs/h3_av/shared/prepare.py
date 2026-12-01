@@ -273,6 +273,175 @@ def _native_workflow_sources(job: Mapping[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _still_holds(value: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Resolve exact still ownership without confusing sampled and delivered time."""
+    from .generation import generation_timing, still_chunk
+    from .request_v2 import json_times
+
+    images = [item for item in value["media"]
+              if item.get("role") == "timeline" and item.get("modality") == "image"]
+    if not images:
+        return []
+    delivered = int(Fraction(value["duration"]) * 24)
+    timing = generation_timing(Fraction(delivered, 24))
+    rows = []
+    occupied: dict[tuple[int, int], str] = {}
+    for item in images:
+        name = item.get("id", item["occurrence_id"])
+        frame = item.get("resolved_at", {}).get("value")
+        if type(frame) is not int or not 0 <= frame < delivered:
+            raise PreparationError(f"{name}: still frame must be inside the delivered canvas [0,{delivered})")
+        hold = item.get("hold", "chunk")
+        if hold not in ("chunk", "frame"):
+            raise PreparationError(f"{name}: hold must be chunk or frame")
+        chunk = still_chunk(frame)
+        previous = occupied.get(tuple(chunk))
+        if previous is not None:
+            raise PreparationError(f"stills {previous} and {name} share H3 latent chunk [{chunk[0]},{chunk[1]})")
+        occupied[tuple(chunk)] = name
+        span = [frame, frame + 1] if hold == "frame" else [chunk[0], min(delivered, chunk[1])]
+        rows.append({"occurrence": item["occurrence_id"], "id": name,
+                     "requested_at": json_times(item["at"]), "requested_frame": frame,
+                     "snapped_chunk": chunk, "delivered_hold": span,
+                     "source_offset": 0, "hold": hold,
+                     "frozen_chunk": chunk if hold == "chunk" else None,
+                     "requested_frame_count": delivered, "sampled_frame_count": timing["raw_frames"],
+                     "delivered_frame_count": delivered,
+                     **({"warning": "A single exact frame uses soft guidance; a small jump is possible."}
+                        if hold == "frame" else {})})
+    return rows
+
+
+def _prepare_still_canvas(job: Mapping[str, Any], bindings: Mapping[str, Any], destination: Path
+                          ) -> dict[str, Any]:
+    """Build lossless full-canvas source context from sealed occurrence bindings.
+
+    Black pixels and silent PCM in gaps are stand-ins, never delivered owners.
+    The full sampled chunk remains present when its delivered hold is clipped.
+    The returned prepared stills let the caller bind any size conform explicitly.
+    """
+    import wave
+
+    from PIL import Image
+
+    from .compose import CompositionError, _decode_exact_pcm, _decoded_rgb
+    from .generation import generation_timing
+
+    canvas = job["canvas"]
+    width, height, delivered = canvas["width"], canvas["height"], canvas["frames"]
+    require_resolved_job_fields(job)
+    timing = generation_timing(Fraction(delivered, 24))
+    sampled = timing["raw_frames"]
+    stills = [row["still"] for row in job["placed"] if row.get("modality") == "image"]
+    if not stills:
+        raise PreparationError("full-canvas still preparation requires an exact still")
+    chunks = {}
+    for row in stills:
+        chunk = tuple(row["snapped_chunk"])
+        if chunk in chunks:
+            raise PreparationError(f"stills {chunks[chunk]} and {row['id']} share H3 latent chunk {chunk}")
+        chunks[chunk] = row["id"]
+    by_asset = {row["asset"]: row for row in bindings["assets"]}
+    occurrences = {row["occurrence"]: row for row in bindings["occurrence_bindings"]}
+    paths = {}
+    for row in job["placed"]:
+        occurrence = row["occurrence"]
+        binding = occurrences.get(occurrence)
+        if binding is None:
+            raise PreparationError(f"{row['id']}: missing prepared occurrence binding")
+        record = by_asset.get(binding.get("prepared_asset", binding["asset"]))
+        if not record or record.get("status") != "resolved":
+            raise PreparationError(f"{row['id']}: exact occurrence is unresolved")
+        path = Path(record["path"])
+        if record.get("sha256") != binding.get("prepared_sha256") or _file_digest(path) != record["sha256"]:
+            raise PreparationError(f"{row['id']}: prepared occurrence bytes changed")
+        if row.get("modality") == "image" and row["stream"] != "video":
+            raise PreparationError(f"{row['id']}: a still cannot own audio")
+        paths[occurrence] = path
+    owners = _remaining_ownership(job["placed"], job["grants"])
+    for index, (row, span) in enumerate(owners):
+        for other, previous in owners[:index]:
+            if row["stream"] == other["stream"] and max(span[0], previous[0]) < min(span[1], previous[1]):
+                raise PreparationError(f"exact {row['stream']} owners {other['id']} and {row['id']} overlap")
+    destination.mkdir(parents=True, exist_ok=True)
+    raw = destination / "still-canvas.rgb"
+    audio = destination / "still-canvas.wav"
+    source = destination / "prepared-still-source.mkv"
+    stride = width * height * 3
+    prepared_images = {}
+    decoded_audio = {}
+    channels = None
+    try:
+        with raw.open("w+b") as output:
+            output.truncate(sampled * stride)
+            for row, span in owners:
+                if row["stream"] != "video":
+                    continue
+                occurrence = row["occurrence"]
+                path = paths[occurrence]
+                binding = occurrences[occurrence]
+                offset = binding.get("prepared_offsets", {}).get("video", binding.get("prepared_local_offset", 0))
+                first = offset + span[0] - row["interval"][0]
+                if row["modality"] == "image":
+                    with Image.open(path) as image:
+                        if getattr(image, "n_frames", 1) != 1:
+                            raise PreparationError(f"{row['id']}: exact still must contain one image")
+                        image = image.convert("RGB")
+                        if image.size != (width, height):
+                            image = image.resize((width, height), Image.Resampling.LANCZOS)
+                        prepared = destination / f"still-{len(prepared_images)}.png"
+                        image.save(prepared, format="PNG")
+                    prepared_images[occurrence] = {"path": str(prepared), "sha256": _file_digest(prepared),
+                                                    "source_sha256": binding["prepared_sha256"]}
+                    path, first = prepared, 0
+                    if row["still"]["hold"] == "chunk":
+                        span = row["still"]["snapped_chunk"]
+                output.seek(span[0] * stride)
+                for picture in _decoded_rgb(path, first=first, count=span[1] - span[0],
+                                            width=width, height=height, still=row["modality"] == "image"):
+                    output.write(picture)
+        pieces = []
+        for row, span in owners:
+            if row["stream"] != "audio":
+                continue
+            occurrence = row["occurrence"]
+            path = paths[occurrence]
+            if path not in decoded_audio:
+                pcm, channels = _decode_exact_pcm(path, expected_channels=channels)
+                decoded_audio[path] = pcm
+            pcm = decoded_audio[path]
+            binding = occurrences[occurrence]
+            offset = binding.get("prepared_offsets", {}).get("audio", binding.get("prepared_local_offset", 0))
+            first = offset + span[0] - row["interval"][0]
+            count = span[1] - span[0]
+            if first < 0 or len(pcm) < (first + count) * channels * 2:
+                raise PreparationError(f"{row['id']}: source PCM does not cover its owned samples")
+            pieces.append((span[0], pcm[first * channels * 2:(first + count) * channels * 2]))
+        channels = channels or 2
+        baseline = bytearray(sampled * 2000 * channels * 2)
+        for first, pcm in pieces:
+            baseline[first * channels * 2:first * channels * 2 + len(pcm)] = pcm
+        with wave.open(str(audio), "wb") as output:
+            output.setnchannels(channels)
+            output.setsampwidth(2)
+            output.setframerate(48000)
+            output.writeframes(baseline)
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pixel_format", "rgb24",
+                        "-video_size", f"{width}x{height}", "-framerate", "24", "-i", str(raw),
+                        "-i", str(audio), "-map", "0:v:0", "-map", "1:a:0", "-fflags", "+bitexact",
+                        "-flags:v", "+bitexact", "-flags:a", "+bitexact", "-c:v", "ffv1",
+                        "-level", "3", "-pix_fmt", "gbrp", "-c:a", "pcm_s16le", str(source)],
+                       check=True, capture_output=True)
+    except (CompositionError, OSError, subprocess.SubprocessError) as exc:
+        raise PreparationError(f"could not prepare exact-still canvas: {exc}") from exc
+    finally:
+        raw.unlink(missing_ok=True)
+        audio.unlink(missing_ok=True)
+    return {"path": str(source), "sha256": _file_digest(source), "stills": stills,
+            "prepared_stills": prepared_images, "requested_frame_count": delivered,
+            "sampled_frame_count": sampled, "delivered_frame_count": delivered}
+
+
 def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str, Any]],
                   measurements: Mapping[str, Any], source_conform: Any,
                   source_binding_asset: str | None = None,
@@ -291,6 +460,7 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
     from .stages import stable_digest
 
     value = resolved.value
+    stills = {row["occurrence"]: row for row in _still_holds(value)}
     prompt = value["prompt"]
     if isinstance(prompt, list):
         end_frame = int(Fraction(value["duration"]) * FPS)
@@ -375,10 +545,13 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
                 else:
                     selected = [0, int(Fraction(value["duration"]) * clock)]
             count = 1 if item.get("modality") == "image" else selected[1] - selected[0]
+            still = stills.get(occurrence)
             placed.append({"occurrence": occurrence, "id": name, "stream": stream,
                            "modality": item.get("modality"), "hard": item.get("hard", False),
-                           "interval": [start, min(int(Fraction(value["duration"]) * clock), start + count)],
-                           "source_offset": selected[0], "clock": clock})
+                           "interval": list(still["delivered_hold"]) if still else
+                               [start, min(int(Fraction(value["duration"]) * clock), start + count)],
+                           "source_offset": selected[0], "clock": clock,
+                           **({"still": still} if still else {})})
         for index, edit in enumerate(item.get("edit", [])):
             guides = edit.get("guides", default_references if edit["stream"] == "video" and edit["action"] == "generate" else [])
             grant = {"id": f"{name}.edit[{index}]", "occurrence": occurrence,
@@ -507,6 +680,25 @@ def require_resolved_job_fields(job: Mapping[str, Any], *, error_type: type[Exce
     require(job, "record", ("canvas", "placed", "grants", "conditioning", "prompt", "model", "sampling"))
     for index, row in enumerate(job["placed"]):
         require(row, f"placed[{index}]", ("modality", "hard"))
+        if "still" in row:
+            from .generation import generation_timing, still_chunk
+            hold = row["still"]
+            require(hold, f"placed[{index}].still", ("occurrence", "id", "requested_at", "requested_frame",
+                "snapped_chunk", "delivered_hold", "source_offset", "hold", "frozen_chunk",
+                "requested_frame_count", "sampled_frame_count", "delivered_frame_count"))
+            frame, mode, frames = hold["requested_frame"], hold["hold"], job["canvas"]["frames"]
+            if (row["modality"] != "image" or row["stream"] != "video" or type(frame) is not int
+                    or not 0 <= frame < frames or mode not in ("chunk", "frame")):
+                raise error_type(f"{row['id']}: invalid exact-still owner")
+            chunk = still_chunk(frame)
+            span = [frame, frame + 1] if mode == "frame" else [chunk[0], min(frames, chunk[1])]
+            if (hold["occurrence"] != row["occurrence"] or hold["id"] != row["id"]
+                    or hold["source_offset"] != row["source_offset"] or row["source_offset"] != 0
+                    or hold["snapped_chunk"] != chunk or hold["delivered_hold"] != span or row["interval"] != span
+                    or hold["frozen_chunk"] != (chunk if mode == "chunk" else None)
+                    or hold["requested_frame_count"] != frames or hold["delivered_frame_count"] != frames
+                    or hold["sampled_frame_count"] != generation_timing(Fraction(frames, 24))["raw_frames"]):
+                raise error_type(f"{row['id']}: exact-still metadata differs from its owned span")
     for index, row in enumerate(job["conditioning"]):
         if row.get("modality") == "video":
             require(row, f"conditioning[{index}]", ("audio",))
@@ -1288,11 +1480,12 @@ def _v2_mask_schedule(
     duration = float(value["duration"])
     baselines: dict[str, list[list[float]]] = {"video": [], "audio": []}
     changes: dict[str, list[dict[str, Any]]] = {"video": [], "audio": []}
+    stills = {row["occurrence"]: row for row in _still_holds(value)}
 
     for item in value["media"]:
         if item["role"] == "timeline":
             if item.get("modality") == "image":
-                baselines["video"].append([0, 1 / 24])
+                baselines["video"].append([frame / 24 for frame in stills[item["occurrence_id"]]["delivered_hold"]])
                 continue
             start = float(item["resolved_at"]["value"]) / 24.0
             raw_range = item.get("range")
