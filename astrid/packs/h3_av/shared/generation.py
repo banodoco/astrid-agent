@@ -173,13 +173,42 @@ LIMITS = {
     },
     "control": {
         "family": "Process",
-        "shared_fields": {"asset": {"required": True}},
-        "params": {},
+        "shared_fields": {
+            "asset": {"required": True, "description": "Control video covering the whole job after its range trim."},
+            "strength": {"default": 1.0},
+            "phase": {"default": [0, 1], "clock": "denoising_progress"},
+            "mask": {"description": "An edit grant to H3, never a direct noise-mask write."},
+        },
+        "params": {
+            "type": {"required": True, "description": "A supported control type and its pinned patch weights."},
+            "source": {"description": "Optional source video behind the control mask."},
+        },
+        "types": {},
         "conflicts": [],
         "node_requirements": [],
         "source_kind": "astrid_rule",
-        "source_ref": "Plan 66 CC-2",
+        "source_ref": (
+            "Plan 116 CS-5; "
+            "https://github.com/banodoco/astrid-agent/blob/32f2986a93fa79a8fcb1d5655f23770fe60e100c/astrid/packs/runpod/models.lock.json; "
+            "https://huggingface.co/Comfy-Org/MiniMax-H3/blob/e5eb578a89295337b8ff433a035929ce0279e0b6/model_patches/minimax_h3_fun_controlnet_union_pruned_int8_convrot.safetensors; "
+            "https://github.com/Comfy-Org/docs/blob/43e689bd2b390f1fbd0b58dbbf272f7baad82679/tutorials/video/minimax/minimax-h3-fun-controlnet.mdx#L7-L40; "
+            "https://github.com/Comfy-Org/ComfyUI/blob/6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy_extras/nodes_model_patch.py#L272-L312; "
+            "https://github.com/Comfy-Org/ComfyUI/blob/6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy/ldm/minimax/controlnet.py#L44-L50"
+        ),
         "status": "unavailable",
+        "reason": (
+            "The effective H3 recipe has no Fun ControlNet asset, and loading the published patch "
+            "with the pinned Ref2VA model has not been verified on CPU. Upstream Ref2VA support is documented."
+        ),
+        # Published file metadata is evidence only, not a selected ModelAsset.
+        "weight_candidates": [{
+            "repository": "Comfy-Org/MiniMax-H3",
+            "revision": "e5eb578a89295337b8ff433a035929ce0279e0b6",
+            "path": "model_patches/minimax_h3_fun_controlnet_union_pruned_int8_convrot.safetensors",
+            "sha256": "9c645c0a308c8af361efd43b409710f6f8fec0db297c29503e141a84991fed0c",
+            "size_bytes": 2296635360,
+            "status": "unavailable",
+        }],
         "fix": "Remove the control media item or use a supported reference.",
         "limits": {
         },

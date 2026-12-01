@@ -1332,3 +1332,40 @@ def test_character_swap_adapter_phase_sealed_graph(tmp_path, phase):
     assert attach["inputs"]["set_cond_area"] == "default"
     assert guider["inputs"]["conditioning"] == [attach_id, 0]
     assert not any(row["class_type"] == "SetClipHooks" for row in api.values())
+
+
+@pytest.mark.parametrize("adapter_mode", ["none", "static", "scheduled"])
+@pytest.mark.parametrize("turbo_enabled", [False, True])
+def test_unavailable_control_adds_no_assets_or_nodes(adapter_mode, turbo_enabled):
+    from astrid.packs.h3_av.shared import generation
+    from vibecomfy.model_assets import resolve_referenced_assets
+
+    inputs = generation_inputs_from_bindings(
+        references=["portrait.png"], prompt="A scene.", frames=24,
+        model=generation.REF2VA_MODEL, steps=8, seed=1,
+        adapter_strength=0.7 if adapter_mode != "none" else None,
+        turbo_enabled=turbo_enabled,
+    )
+    if adapter_mode == "scheduled":
+        inputs = replace(inputs, model={**inputs.model,
+            "adapter": {**inputs.model["adapter"], "phase": [0.6, 1]}})
+    workflow = generation.build_generation_workflow(inputs)
+    api = workflow.compile("api", run_inputs={"reference_0": "portrait.png"})
+    expected = {
+        "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+        "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "vae/minimax_h3_video_vae_int8_convrot.safetensors",
+        "vae/minimax_h3_audio_vae_fp32.safetensors",
+    }
+    if turbo_enabled:
+        expected.add("loras/" + generation.PIKA_REF2VA_FILENAME)
+    if adapter_mode != "none":
+        expected.add("loras/" + generation.CHARACTER_SWAP_FILENAME)
+    assets = workflow.metadata["model_assets"]
+    assert {f"{row['subdir']}/{row['name']}" for row in assets} == expected
+    connected, unresolved = resolve_referenced_assets(workflow)
+    assert not unresolved
+    assert {row["name"] for row in assets} == {row["name"] for row in connected}
+    assert not any(row["class_type"] in {"ModelPatchLoader", "MiniMaxH3FunControlNetApply"}
+                   for row in api.values())
+    assert not any(row["class_type"] == "MiniMaxH3SetAVNoiseMask" for row in api.values())

@@ -1082,3 +1082,48 @@ def test_reference_character_labels_follow_effective_audio_and_video_ports(tmp_p
         assert upstream["class_type"] == "TrimAudioDuration"
         loader = api[upstream["inputs"]["audio"][0]]
         assert loader["inputs"]["audio"] == compiled["workflow_inputs"][f"audio_reference_{index}"]
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_control_unavailable_public_refusal_precedes_build_and_claim(tmp_path, monkeypatch, capsys, dry_run):
+    from astrid.core.generation import cli, entries, preflight, settings
+    from astrid.core.generation.preflight import GenerationReadinessError
+    from astrid.packs.h3_av.shared import generation, prepare
+    from astrid.sdk import generation as sdk_generation
+
+    monkeypatch.setattr(settings, "read", lambda *a, **k: settings.Snapshot({"defaults": {}}, 1, "runtime"))
+    monkeypatch.setattr(preflight, "select_generation_target", lambda *a, **k: None)
+    monkeypatch.setattr(preflight, "require_generation_target_readiness", lambda *a, **k: None)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("unavailable control reached prepare, assets, build or machine claim")
+
+    monkeypatch.setattr(entries, "build_entry", forbidden)
+    monkeypatch.setattr(prepare, "prepare_request", forbidden)
+    monkeypatch.setattr(generation, "select_native_model_pins", forbidden)
+    monkeypatch.setattr(sdk_generation, "_require_claimed_machine", forbidden)
+    document = {"version": 2, "prompt": "Follow the pose video.", "duration": 5,
+                "media": [{"asset": "pose.mp4", "role": "control", "modality": "video",
+                           "range": [0, 5], "strength": 0.8, "phase": [0, 0.6],
+                           "mask": {"asset": "mask.png"},
+                           "params": {"type": "pose", "source": "source.mp4"}}],
+                "settings": {}}
+    jsonschema.validate(document, json.loads((PACK / "schemas/request.v2.json").read_text()))
+    request_path = tmp_path / "control-request.json"
+    request_path.write_text(json.dumps(document))
+    with pytest.raises(GenerationReadinessError) as caught:
+        sdk_generation.GenerationFacade().video(
+            entry="h3", placement="local", request=str(request_path), dry_run=dry_run)
+    for text in ("media[0].role control is unavailable", "supported control types: none",
+                 generation.LIMITS["control"]["reason"], generation.LIMITS["control"]["source_ref"]):
+        assert text in str(caught.value)
+    inputs = tmp_path / "inputs.json"
+    inputs.write_text(json.dumps({"request": str(request_path)}))
+    args = ["video", "--entry", "h3", "--placement", "local", "--inputs-json", str(inputs), "--json"]
+    if dry_run:
+        args.append("--dry-run")
+    assert cli.main(args) == 2
+    output = capsys.readouterr().out
+    assert "media[0].role control is unavailable" in output
+    assert generation.LIMITS["control"]["reason"] in output
+    assert not list(tmp_path.rglob("managed-assets.zip"))
