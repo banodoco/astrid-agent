@@ -4,13 +4,16 @@ A contribution declares a ready root, a list of VibeComfy thin entries, and opti
 ``build: file.py:fn`` and ``after_outputs: file.py:fn``. This module only reads that data and
 hands the hooks to the engine; it never calls them. The comfyui engine's run site is the
 one place that does (``comfyui_engine.ComfyUIEngine.prepare`` and ``.finish``). The optional
-``inspect_inputs`` hook is called by the controller before preparing a job.
+``inspect_inputs`` hook is called by the controller before preparing a job. An optional
+``capabilities`` hook returns a mapping for entry description using injected engine facts.
 
 ``after_outputs`` is not VibeComfy's template finalize (templates.py:1381). It runs once, on
 the machine that executed the job, after execute and before copy-back.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,7 +21,7 @@ from typing import Any, Callable
 
 POINT = "vibecomfy.workflows"
 HOOKS = ("build", "after_outputs")
-CONTROLLER_HOOKS = ("inspect_inputs",)
+CONTROLLER_HOOKS = ("inspect_inputs", "capabilities")
 ASTRID_ENTRY_FIELDS = frozenset({"default_for", "inputs", "default_mode"})
 
 
@@ -51,6 +54,51 @@ class BuildTransport:
     lineage: Mapping[str, Any] | None = None
     preflight_source_video: bool = True
     remote: RemoteBuildTransport | None = None
+    build_commitment: Mapping[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class HookResult:
+    """An after_outputs result with optional, explicitly opted-in producer evidence."""
+
+    outputs: tuple[Any, ...]
+    evidence: Mapping[str, Any] | None = None
+
+
+def seal_hook_evidence(value: Mapping[str, Any], *, capability: str, max_bytes: int,
+                       authority: Mapping[str, Any]) -> dict[str, Any]:
+    """Canonicalize bounded JSON evidence; its enclosing managed result authenticates custody."""
+    if (not isinstance(value, Mapping) or not isinstance(authority, Mapping)
+            or not isinstance(capability, str) or not capability
+            or type(max_bytes) is not int or not 1 <= max_bytes <= 262144):
+        raise ValueError("workflow producer evidence contract is invalid")
+    try:
+        data = json.dumps({"authority": authority, "value": value}, sort_keys=True,
+                          separators=(",", ":"), ensure_ascii=False,
+                          allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise ValueError("workflow producer evidence must be finite JSON") from exc
+    if len(data) > max_bytes:
+        raise ValueError(f"workflow producer evidence exceeds its {max_bytes}-byte limit")
+    return {"schema": "astrid.workflow-hook-evidence.v1", "capability": capability,
+            "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+            "authority": dict(authority), "value": json.loads(data)["value"]}
+
+
+def validate_hook_evidence(value: Any, *, capability: str, max_bytes: int,
+                           authority: Mapping[str, Any]) -> dict[str, Any]:
+    """Fail closed on altered, oversized, or wrongly opted-in producer evidence."""
+    if not isinstance(value, Mapping) or value.get("schema") != "astrid.workflow-hook-evidence.v1":
+        raise ValueError("workflow producer evidence is missing or has an unsupported schema")
+    if value.get("capability") != capability:
+        raise ValueError("workflow producer evidence capability differs from the entry opt-in")
+    if value.get("authority") != dict(authority):
+        raise ValueError("workflow producer evidence authority differs from the settled result")
+    sealed = seal_hook_evidence(value.get("value"), capability=capability, max_bytes=max_bytes,
+                                authority=authority)
+    if (value.get("bytes") != sealed["bytes"] or value.get("sha256") != sealed["sha256"]):
+        raise ValueError("workflow producer evidence digest or byte count is invalid")
+    return sealed
 
 
 def build_transport(result: Mapping[str, Any]) -> BuildTransport:
@@ -77,6 +125,14 @@ def build_transport(result: Mapping[str, Any]) -> BuildTransport:
             raise ValueError("workflow build returned invalid remote transport source descriptor") from exc
         if "sha256" in remote.descriptor and remote.descriptor["sha256"] != digest.removeprefix("sha256:"):
             raise ValueError("workflow build returned inconsistent remote transport source digests")
+    if transport.build_commitment is not None:
+        from astrid.core.execution.build_commitment import validate_proposal
+        from astrid.core.execution.host_errors import HostError
+
+        try:
+            validate_proposal(transport.build_commitment)
+        except HostError as exc:
+            raise ValueError("workflow build returned invalid build commitment") from exc
     return transport
 
 
@@ -150,8 +206,19 @@ def workflow_entries(registry: Any) -> list[dict[str, Any]]:
     for contribution in contributions(registry):
         declared = hooks(registry, contribution)
         for row in entries(contribution, with_inputs=True):
+            evidence = contribution.fields.get("producer_evidence")
+            if evidence is not None and (
+                not isinstance(evidence, Mapping)
+                or set(evidence) != {"capability", "max_bytes"}
+                or not isinstance(evidence.get("capability"), str)
+                or not evidence.get("capability")
+                or type(evidence.get("max_bytes")) is not int
+                or not 1 <= evidence["max_bytes"] <= 262144
+            ):
+                raise ValueError("workflow producer_evidence opt-in is invalid")
             rows.append({**row, "source": "workflow-contribution", "contribution": contribution.id,
-                         **({"hooks": declared} if declared else {})})
+                         **({"hooks": declared} if declared else {}),
+                         **({"producer_evidence": dict(evidence)} if evidence is not None else {})})
     return rows
 
 

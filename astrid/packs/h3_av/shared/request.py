@@ -342,22 +342,37 @@ def _normalize_v1(raw: Mapping[str, Any]) -> H3Request:
     return H3Request(value=value, digest=hashlib.sha256(encoded).hexdigest())
 
 
+def _admit_ordered_v1(raw: Mapping[str, Any]) -> H3Request:
+    # Lead #7253564917 retains only ordered v1 roots until Plan 107 adds
+    # v2 pass ordering and removes this exception and its dependencies.
+    from .spec import canonical_spec
+
+    try:
+        normalized = _normalize_v1(raw)
+        ordered = len(canonical_spec(normalized).sampling_passes()) > 1
+    except H3RequestError:
+        ordered = False
+    if not ordered:
+        raise H3RequestError(
+            "Request version 1 is no longer supported; rewrite it as request v2.",
+            field="version", fix="Rewrite the request as request v2",
+        )
+    return normalized
+
+
 def normalize_request(
     raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] | None = None
 ) -> H3Request:
-    """Normalize either the retained parent-v1 or native-v2 contract.
-
-    The v1 branch includes source-free generation. Native-v2 is a separate
-    media-list contract and is imported
-    lazily so the parent-v1 path has no new dependency surface.
-    """
+    """Admit native-v2 documents or the fenced ordered-v1 exception."""
     if not isinstance(raw, Mapping):
         raise H3RequestError("request must be an object")
     if raw.get("version") == 2:
         from .request_v2 import normalize_v2
 
         return normalize_v2(raw, asset_modalities=asset_modalities)
-    return _normalize_v1(raw)
+    if raw.get("version") == 1:
+        return _admit_ordered_v1(raw)
+    raise H3RequestError("version must be 2", field="version")
 
 
 def load_request_document(path: str | Path) -> dict[str, Any]:
@@ -385,6 +400,8 @@ def load_request_document(path: str | Path) -> dict[str, Any]:
         raise H3RequestError(f"request is not valid JSON/YAML: {exc}") from exc
     if not isinstance(raw, Mapping):
         raise H3RequestError("request must be an object")
+    if raw.get("version") == 1:
+        _admit_ordered_v1(raw)
     return dict(raw)
 
 

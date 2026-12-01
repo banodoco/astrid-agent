@@ -25,20 +25,14 @@ def _source(path: Path, *, frames: int) -> None:
 
 
 def _request(path: Path, *, source_frames: int) -> Path:
-    end = source_frames / 24
-    output = (source_frames + 1) / 24
+    end = f"{source_frames}/24"
+    output = f"{source_frames + 1}/24"
     document = {
-        "version": 1,
-        "operation": "continue",
-        "source": {"asset": "source", "range": [0, end]},
-        "output": {"duration": output},
-        "content": {"prompt": "Continue the selected audiovisual context."},
-        "changes": {
-            "video": [{"during": [end, output], "area": {"full_frame": True}, "action": "generate"}],
-            "audio": [{"during": [end, output], "action": "generate"}],
-        },
-        "references": [],
-        "overrides": {"seed": 7, "steps": 8},
+        "version": 2, "duration": output, "prompt": "Continue the selected audiovisual context.",
+        "continuation": True,
+        "media": [{"id": "source", "asset": "source", "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0, end]}],
+        "settings": {"seed": 7, "steps": 8},
     }
     path.write_text(json.dumps(document), encoding="utf-8")
     return path

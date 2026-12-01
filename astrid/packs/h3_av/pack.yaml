@@ -45,14 +45,19 @@ agent:
   normal_entrypoints:
   - generate video --entry h3
   required_context:
-  - schemas/request.v1.json
-  - profiles/native-v1.yaml
+  - docs/SKILL.md
+  - docs/reference.md
+  - docs/recipes/source-free.json
 documentation:
   kind: skill
   path: docs/SKILL.md
 resources:
 - kind: skill
   path: docs/recast-scene/SKILL.md
+- kind: documentation
+  path: docs/reference.md
+- kind: documentation
+  path: docs/recast-scene/brief.md
 - kind: documentation
   path: README.md
 - kind: implementation

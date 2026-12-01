@@ -23,7 +23,7 @@ SCHEMA_V2 = json.loads((PACK / "schemas/request.v2.json").read_text())
 
 
 def _continue(**output: object) -> dict[str, object]:
-    return _request(output={"duration": 8, **output})
+    return _v2(**({"output": output} if output else {}))
 
 
 def _v2(**extra: object) -> dict[str, object]:
@@ -39,7 +39,7 @@ def _v2(**extra: object) -> dict[str, object]:
 
 def test_lead_in_defaults_to_drop_and_leaves_existing_digests_alone() -> None:
     plain = normalize_request(_continue())
-    assert "lead_in" not in plain.value["output"]
+    assert "lead_in" not in plain.value.get("output", {})
     assert take.lead_in_of(plain.value) == "drop"
     assert plain.digest == normalize_request(_continue()).digest
     keep = normalize_request(_continue(lead_in="keep"))
@@ -49,20 +49,25 @@ def test_lead_in_defaults_to_drop_and_leaves_existing_digests_alone() -> None:
 
 
 def test_lead_in_validates_and_schema_agrees() -> None:
-    jsonschema.validate(_continue(lead_in="keep"), SCHEMA)
+    jsonschema.validate(_continue(lead_in="keep"), SCHEMA_V2)
     with pytest.raises(H3RequestError, match="one of"):
         normalize_request(_continue(lead_in="trim"))
-    edit = _request(operation="edit", output={"duration": 8, "lead_in": "keep"})
-    with pytest.raises(H3RequestError, match="only for operation continue"):
+    edit = _v2(continuation=False, output={"lead_in": "keep"})
+    with pytest.raises(H3RequestError, match="only for a continuation"):
         normalize_request(edit)
     with pytest.raises(Exception):
-        jsonschema.validate(_request(operation="edit", output={"duration": 8, "lead_in": "keep"}), SCHEMA)
+        jsonschema.validate(_v2(continuation=False, output={"lead_in": "keep"}), SCHEMA_V2)
 
 
 @pytest.mark.parametrize("flag", [True, False])
 def test_clip_lead_in_is_refused_by_requests_and_schemas(flag) -> None:
+    legacy = _request(output={"duration": 8, "clip_lead_in": flag})
+    with pytest.raises(H3RequestError) as caught:
+        normalize_request(legacy)
+    assert str(caught.value) == "Request version 1 is no longer supported; rewrite it as request v2."
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(legacy, SCHEMA)
     for normalize, raw, schema in (
-        (normalize_request, _continue(clip_lead_in=flag), SCHEMA),
         (normalize_v2, _v2(output={"clip_lead_in": flag}), SCHEMA_V2),
     ):
         with pytest.raises(H3RequestError, match=r"unsupported field.*clip_lead_in.*astrid media trim"):
@@ -124,8 +129,34 @@ def _install_hook_fakes(monkeypatch, tmp_path: Path, candidate: Path, calls: lis
     composition = {**_manifest(), "candidate": {"path": str(candidate)}}
 
     stages = ModuleType("fake_stages")
-    stages.load_build_state = lambda work: {"preparation": {}, "source": None,
-                                            "request_object": H3Request(value=request_value, digest="0" * 64)}
+    request_digest, prepared_digest = "0" * 64, "1" * 64
+    compilation = {"request_digest": prepared_digest, "compilation_digest": "2" * 64}
+    preparation = {"request_digest": prepared_digest, "intent_digest": request_digest,
+                   "compiled": {"manifest_path": str(tmp_path / "retained-compilation.json"),
+                                "compilation_digest": compilation["compilation_digest"]}}
+    view = {"request_digest": request_digest, "job_digest": "3" * 64,
+            "compilation_digest": compilation["compilation_digest"],
+            "contribution_snapshot_digest": "4" * 64}
+    plan = {"compilation_digest": compilation["compilation_digest"], "resolved_job_view": dict(view)}
+    stages.load_build_state = lambda work: {
+        "preparation": preparation, "source": None, "request_digest": request_digest, "plan": plan,
+        "request_object": H3Request(value=request_value, digest=request_digest)}
+
+    def load_compilation_manifest(work, *, expected_digest, expected_request_digest, preparation):
+        assert work == tmp_path / "job" / "h3"
+        assert expected_digest == preparation["compiled"]["compilation_digest"] == compilation["compilation_digest"]
+        assert expected_request_digest == preparation["request_digest"] == compilation["request_digest"]
+        assert preparation["intent_digest"] == request_digest
+        return dict(compilation)
+
+    def sealed_plan(manifest, *, preparation):
+        assert manifest == compilation
+        assert preparation["compiled"]["compilation_digest"] == view["compilation_digest"]
+        assert preparation["intent_digest"] == view["request_digest"]
+        return {"compilation_digest": manifest["compilation_digest"], "resolved_job_view": dict(view)}
+
+    stages.load_compilation_manifest = load_compilation_manifest
+    stages._sealed_plan = sealed_plan
     compose = ModuleType("fake_compose")
     compose.compose_candidate = lambda **kwargs: composition
     verify = ModuleType("fake_verify")
@@ -190,7 +221,7 @@ def test_take_json_is_written_for_every_continuation(tmp_path, monkeypatch, mode
 
 
 def test_no_take_json_for_a_non_continuation(tmp_path, monkeypatch) -> None:
-    value = normalize_request(_request(operation="edit", output={"duration": 8})).value
+    value = normalize_request(_v2(continuation=False)).value
     source = _source(tmp_path / "candidate.mkv")
     job = tmp_path / "job"
     job.mkdir()

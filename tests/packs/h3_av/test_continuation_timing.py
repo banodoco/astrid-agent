@@ -20,27 +20,12 @@ from astrid.packs.h3_av.shared.verify import verify_candidate
 
 
 def _request():
-    return normalize_request(
-        {
-            "version": 1,
-            "operation": "continue",
-            "source": {"asset": "source", "range": [0, 5]},
-            "output": {"duration": 6},
-            "content": {"prompt": "Continue the speaker into the requested end state."},
-            "changes": {
-                "video": [
-                    {
-                        "during": [5, 6],
-                        "area": {"full_frame": True},
-                        "action": "generate",
-                    }
-                ],
-                "audio": [{"during": [5, 6], "action": "generate"}],
-            },
-            "references": [],
-            "overrides": {},
-        }
-    )
+    return normalize_request({
+        "version": 2, "duration": 6, "prompt": "Continue the speaker into the requested end state.", "continuation": True,
+        "media": [{"id": "source", "asset": "source", "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0, 5]}],
+        "settings": {},
+    })
 
 
 def _run(command: list[str]) -> None:

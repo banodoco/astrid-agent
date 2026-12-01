@@ -45,7 +45,7 @@ LEGACY_DIGESTS = {
 }
 SCHEMA_DIGESTS = {
     1: "bfe29da1691178d78d3c7b6664909fdc7fa707ab1db6acca7e946bd0620b053b",
-    2: "b5501572b5d519dad8eb63f06c95d9e0eeb47ecc95b63ab009e66227223245f7",
+    2: "d4d8a10aa8ac284b515b13db7dd398662860c48e9640c1f7ad731821179e4fdd",
 }
 
 
@@ -114,19 +114,18 @@ def _assert_g21(error: BaseException, code: str | None = None) -> None:
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case["name"])
-def test_v1_v2_and_typed_spec_have_equal_semantics_without_changing_identity(case: dict) -> None:
-    requests = [normalize_request(case[f"v{version}"]) for version in (1, 2)]
+def test_v2_and_typed_spec_have_equal_semantics_without_changing_identity(case: dict) -> None:
+    requests = [normalize_request(case["v2"])]
     snapshots = [copy.deepcopy(request.value) for request in requests]
     semantics = [request.canonical for request in requests]
     expected = normalize_spec(_typed_case(case["name"]))
 
-    assert semantics == [expected, expected]
+    assert semantics == [expected]
     assert all(spec.sampling_passes() == expected.sampling_passes() for spec in semantics)
     assert normalize_spec(expected) == expected
     assert [request.value for request in requests] == snapshots
-    assert tuple(request.digest for request in requests) == LEGACY_DIGESTS[case["name"]]
-    assert requests[0].digest != requests[1].digest
-    assert [request.value["version"] for request in requests] == [1, 2]
+    assert requests[0].digest == LEGACY_DIGESTS[case["name"]][1]
+    assert requests[0].value["version"] == 2
     assert expected.refs == (Reference("ref-1", "look.png"),)
     if case["name"] == "source_free_generate":
         assert expected.source is None
@@ -149,27 +148,30 @@ def test_versioned_schema_bytes_and_legacy_fixture_validation(version: int) -> N
         jsonschema.validate(case[f"v{version}"], schema)
 
 
-def test_canonical_view_preserves_v1_prompt_bytes_and_legacy_digest() -> None:
-    raw = copy.deepcopy(CASES[0]["v1"])
-    raw["content"]["prompt"] = " \tA café scene.  \n"
+def test_canonical_view_preserves_v2_prompt_bytes_and_digest() -> None:
+    raw = copy.deepcopy(CASES[0]["v2"])
+    raw["prompt"] = " \tA café scene.  \n"
     request = normalize_request(raw)
     digest = request.digest
-    assert request.canonical.prompt == raw["content"]["prompt"]
+    assert request.canonical.prompt.encode("utf-8") == raw["prompt"].encode("utf-8")
+    trimmed = copy.deepcopy(raw)
+    trimmed["prompt"] = raw["prompt"].strip()
+    assert request.digest != normalize_request(trimmed).digest
     assert request.digest == digest
-    assert request.digest != normalize_request(CASES[0]["v1"]).digest
+    assert request.digest != normalize_request(CASES[0]["v2"]).digest
 
 
-def test_legacy_edit_uses_native_model_and_keeps_sampling_defaults_and_explicit_settings() -> None:
-    raw = copy.deepcopy(CASES[1]["v1"])
-    raw["overrides"] = {}
+def test_v2_edit_uses_native_model_and_keeps_sampling_defaults_and_explicit_settings() -> None:
+    raw = copy.deepcopy(CASES[1]["v2"])
+    raw["settings"] = {}
     legacy = normalize_request(raw).canonical
     native = normalize_request(CASES[1]["v2"]).canonical
     assert legacy.settings["model"] == native.settings["model"]
     assert legacy.settings["model"] == "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
     assert legacy.settings["steps"] == 8
-    assert legacy.settings["seed"] == 0
-    assert legacy != native
-    raw["overrides"] = {"model": native.settings["model"], "steps": 12, "seed": 42}
+    assert legacy.settings["seed"] == 123456789
+    assert legacy == native
+    raw["settings"] = {"model": native.settings["model"], "steps": 12, "seed": 42}
     customized = normalize_request(raw).canonical
     assert customized.settings["model"] == native.settings["model"]
     assert customized.settings["steps"] == 12
@@ -221,10 +223,9 @@ def test_legacy_v2_dangling_guides_have_the_g21_error_fields() -> None:
     assert "dangling" in str(error.value)
 
 
-@pytest.mark.parametrize("version", (1, 2))
-def test_legacy_import_rejects_overlapping_edit_and_preservation(version: int) -> None:
-    raw = copy.deepcopy(CASES[1][f"v{version}"])
-    edits = raw["changes"]["video"] if version == 1 else raw["media"][0]["edit"]
+def test_v2_import_rejects_overlapping_edit_and_preservation() -> None:
+    raw = copy.deepcopy(CASES[1]["v2"])
+    edits = raw["media"][0]["edit"]
     preserve = copy.deepcopy(edits[0])
     preserve["action"] = "preserve"
     preserve.pop("guides", None)
@@ -234,15 +235,14 @@ def test_legacy_import_rejects_overlapping_edit_and_preservation(version: int) -
     _assert_g21(error.value, "conflicting_permissions")
 
 
-def test_mask_file_v1_v2_and_typed_spec_are_equivalent() -> None:
-    v1, v2 = (copy.deepcopy(CASES[1][f"v{version}"]) for version in (1, 2))
-    v1["changes"]["video"][0]["area"] = {"mask_asset": "area.png"}
+def test_mask_file_v2_and_typed_spec_are_equivalent() -> None:
+    v2 = copy.deepcopy(CASES[1]["v2"])
     v2["media"][0]["edit"][0]["mask"] = {"asset": "area.png"}
     typed = replace(
         _typed_case(CASES[1]["name"]), regions=(Region("subject", mask_asset="area.png"),)
     )
     assert (
-        normalize_request(v1).canonical == normalize_request(v2).canonical == normalize_spec(typed)
+        normalize_request(v2).canonical == normalize_spec(typed)
     )
 
 
@@ -647,13 +647,18 @@ def test_multi_pass_planner_preserves_requested_canvas(tmp_path):
                        {"stream": "video", "during": [0, 1], "mask": {"rectangle": [0, 0, 256, 144]}},
                        {"stream": "video", "during": [0, 1], "mask": {"rectangle": [512, 288, 256, 144]}}]}]})
     plan = plan_request(request, asset_map={"source": str(source)}, out_dir=tmp_path / "plan")
-    assert plan["pass_count"] == 2
+    assert plan["pass_count"] == 1
     # Owner ruling 21 Nov: 3badab4d6, 461c4d91f, Plan 64 R1.1.
     assert request.value["canvas"] == {"width": 512, "height": 288}
     assert plan["compilation"]["status"] == "compiled"
     assert plan["compilation"]["size"] == {"width": 512, "height": 288}
-    for item in plan["passes"]:
-        child = json.loads(Path(item["preparation_path"]).read_text())
+    from vibecomfy.cli_loader import load_workflow_any
+    manifest = json.loads(Path(plan["compilation"]["manifest_path"]).read_text())
+    workflow = load_workflow_any(manifest["workflow"]["workflow.py"]["path"])
+    graph = workflow.compile("api", run_inputs=plan["compilation"]["workflow_inputs"])
+    assert sum(node["class_type"] == "SamplerCustomAdvanced" for node in graph.values()) == 1
+    for index in (1, 2):
+        child = json.loads((tmp_path / "plan" / "passes" / f"{index:02d}" / "preparation.json").read_text())
         assert child["request"]["canvas"] == {"width": 512, "height": 288}
         assert child["runtime_submission"] == "blocked_inspection_only"
 
@@ -681,7 +686,7 @@ def test_multi_pass_root_preparation_rejects_composition_and_verification(tmp_pa
     assert request.value["canvas"] == {"width": 512, "height": 288}
     assert plan["compilation"]["status"] == "compiled"
     assert plan["compilation"]["size"] == {"width": 512, "height": 288}
-    for item in plan["passes"]:
-        handoff = json.loads(Path(item["preparation_path"]).read_text())
+    for index in (1, 2):
+        handoff = json.loads((tmp_path / "plan" / "passes" / f"{index:02d}" / "preparation.json").read_text())
         assert handoff["request"]["canvas"] == {"width": 512, "height": 288}
         assert handoff["runtime_submission"] == "blocked_inspection_only"

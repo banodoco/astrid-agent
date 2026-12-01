@@ -12509,6 +12509,10 @@ class GenericPackHost:
 
         try:
             _assert_fixed_request_scope(record, task_data)
+            from . import build_commitment as _build_commitment
+            build_context = _build_commitment.retain_context(
+                _admitted_task_spec(task_data).get("authority_context", {}) if "spec" in task_data else {},
+                task_id=task_id, attempt_id=attempt_id)
             execution_contract = _terminal["execution_contract"]
             contract_limits = execution_contract.get("limits", {}) if execution_contract else {}
             queue_limit = contract_limits.get("max_queue_seconds")
@@ -12821,7 +12825,11 @@ class GenericPackHost:
                     harvested, output_root=Path(output_root), task_id=task_id, attempt_id=attempt_id,
                 )
                 typed = self._typed_outputs(record, harvested, root,
-                    output_root=Path(output_root) if record.id == "rendering.render" else None)
+                    output_root=Path(output_root) if record.id == "rendering.render" else None,
+                    **({"generation_intent": _task_generation_intent(task_data),
+                        "unselected_generation_port": _named_raw_publication_port(task_data)}
+                       if build_context is not None else {}))
+                typed = _build_commitment._verify_build_outputs(build_context, typed, terminal=True)
                 task_epoch = task_data.get("runtime_epoch")
                 upload_started = bool(typed)
                 uploaded = self._upload_outputs(
@@ -12988,6 +12996,7 @@ class GenericPackHost:
             # Freeze admitted bytes before any canonical import or trusted
             # alignment command can read them. Cancellation guards recheck this
             # baseline during preparation as well as execution.
+            inputs = _build_commitment._prepare_build_execution(build_context, inputs)
             immutable_input_baseline = {}
             for input_root in (root / "inputs", root / "managed-objects"):
                 immutable_input_baseline.update(self.execution_policy.immutable_input_baseline(input_root))
@@ -13543,6 +13552,7 @@ class GenericPackHost:
                 output_root=output_root if capability_id == "rendering.render" else None,
             )
             _bind_named_parent_output(task_data, typed_outputs)
+            _build_commitment._verify_build_outputs(build_context, typed_outputs)
             _terminal["outputs"] = typed_outputs
             thumbnail_outputs, thumbnail_diagnostics = self._generation_thumbnail_outputs(
                 typed_outputs,

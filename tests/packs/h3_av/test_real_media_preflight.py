@@ -201,7 +201,7 @@ def test_44100hz_continuation_and_preserve_only_keep_existing_admission(tmp_path
     timeline = {"asset": "source", "role": "timeline", "modality": "video", "at": {"frame": 0}, "range": [0, 1]}
     continuation = {"version": 2, "duration": 2, "prompt": "Continue", "continuation": True, "media": [timeline]}
     prep = prepare_request(normalize_request(continuation), asset_map={"source": str(source)})
-    assert prep["mask_schedule"]["branch"] == "extension_context"
+    assert prep["request"]["continuation"] is True
     timeline["edit"] = [{"stream": "audio", "during": [0, 1], "action": "preserve"}]
     preserve = {"version": 2, "duration": 1, "prompt": "Keep", "media": [timeline]}
     prep = prepare_request(normalize_request(preserve), asset_map={"source": str(source)})
