@@ -553,11 +553,16 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
     for index, raw_item in enumerate(media_raw):
         path = f"media[{index}]"
         item = _object(raw_item, path) or {}
-        _unknown(item, {"id", "asset", "role", "modality", "at", "range", "edit", "audio", "hard", "for"}, path)
         role = item.get("role")
+        fields = {"id", "asset", "role", "modality", "at", "range", "edit", "audio", "hard", "for"}
+        if role == "control":
+            fields.update({"strength", "phase", "mask", "params"})
+        _unknown(item, fields, path)
         if role not in _ROLES: raise H3RequestError(f"{path}.role must be timeline or reference")
         if "for" in item and role != "reference":
             raise H3RequestError(f"{path}.for is only valid for reference occurrences")
+        if role == "control" and item.get("asset") is None:
+            raise H3RequestError(f"{path}.asset control video is required; mask and params.source do not replace it")
         asset, inspected = _asset(item.get("asset"), f"{path}.asset", asset_modalities)
         modality = item.get("modality", inspected)
         if modality is not None and modality not in _MODALITIES: raise H3RequestError(f"{path}.modality must be image, video, or audio")
@@ -565,7 +570,19 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
         if identifier in ids: raise H3RequestError(f"{path}.occurrence_id {identifier!r} is duplicated")
         ids.add(identifier)
         if role == "control" and LIMITS["control"]["status"] == "unavailable":
-            raise H3RequestError(f"{path}.role control is unavailable; " + LIMITS["control"]["fix"])
+            row = LIMITS["control"]
+            params = _object(item.get("params", {}), f"{path}.params") or {}
+            _unknown(params, {"type", "source"}, f"{path}.params")
+            selected = (f"{path}.params.type {_nonblank(params['type'], f'{path}.params.type')!r}; "
+                        if "type" in params else "")
+            supported = ", ".join(sorted(row["types"])) or "none"
+            # Refuse before a control mask/source can become a grant, asset,
+            # provider selection or model patch. Candidate metadata is not proof.
+            raise H3RequestError(
+                f"{path}.role control is unavailable; {selected}supported control types: {supported}; "
+                f"{row['reason']} Source: {row['source_ref']}. {row['fix']}",
+                field=f"{path}.role", fix=row["fix"],
+            )
         occurrence: dict[str, Any] = {"occurrence_id": f"occurrence-{index + 1}", "asset": asset, "role": role}
         if "id" in item: occurrence["id"] = identifier
         if modality is not None:

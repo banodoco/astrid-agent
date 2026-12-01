@@ -710,3 +710,97 @@ def test_adapter_phase_malformed_numeric_interval_refused(phase):
     request["settings"]["adapter"] = {"id": LIMITS["LoRA"]["adapters"][0], "phase": phase}
     with pytest.raises(H3RequestError, match=r"settings\.adapter\.phase is unavailable; expected a numeric"):
         normalize_request(request)
+
+
+def test_control_unavailable_row_records_candidate_without_admitting_weights():
+    from astrid.packs.h3_av.shared.engine_facts import facts
+    from astrid.packs.h3_av.shared.generation import describe_capabilities
+
+    row = describe_capabilities()["control"]
+    assert row["status"] == "unavailable"
+    assert row["types"] == {}
+    assert "effective H3 recipe" in row["reason"]
+    assert "not been verified on CPU" in row["reason"]
+    assert "Ref2VA" in row["reason"]
+    candidate, = row["weight_candidates"]
+    assert candidate == {
+        "repository": "Comfy-Org/MiniMax-H3",
+        "revision": "e5eb578a89295337b8ff433a035929ce0279e0b6",
+        "path": "model_patches/minimax_h3_fun_controlnet_union_pruned_int8_convrot.safetensors",
+        "sha256": "9c645c0a308c8af361efd43b409710f6f8fec0db297c29503e141a84991fed0c",
+        "size_bytes": 2296635360,
+        "status": "unavailable",
+    }
+    assert candidate["path"] not in facts().locked_models()
+    assert "43e689bd2b390f1fbd0b58dbbf272f7baad82679" in row["source_ref"]
+    assert facts().comfy_commit() in row["source_ref"]
+    assert "controlnet.py#L44-L50" in row["source_ref"]
+    assert row["node_requirements"] == []
+    assert row["footprint"]["writes"] == []
+    assert row["footprint"]["node_classes"] == []
+    assert "models" not in row
+
+
+@pytest.mark.parametrize("masked", [False, True])
+@pytest.mark.parametrize("adapter", [False, True])
+def test_control_complete_request_refuses_with_source_evidence(masked, adapter, monkeypatch):
+    from astrid.packs.h3_av.shared import request_v2
+
+    request = _request()
+    control = {"asset": "pose.mp4", "role": "control", "modality": "video",
+               "range": [0, 5], "strength": 0.8, "phase": [0, 0.6],
+               "params": {"type": "minimax_h3_fun_controlnet_union_pruned_int8_convrot.safetensors"}}
+    if masked:
+        control["mask"] = {"asset": "mask.png"}
+        control["params"]["source"] = "source.mp4"
+    request["media"].append(control)
+    if adapter:
+        request["settings"]["adapter"] = {"id": "character_swap_v1", "phase": [0.6, 1]}
+        request["media"].insert(1, {"asset": "performance.mp4", "role": "reference", "modality": "video"})
+    jsonschema.validate(request, SCHEMA)
+    monkeypatch.setattr(request_v2, "_mask", lambda *a, **k: pytest.fail("unavailable control made a mask claim"))
+    with pytest.raises(H3RequestError) as caught:
+        normalize_request(request)
+    row = LIMITS["control"]
+    message = str(caught.value)
+    assert f"media[{len(request['media']) - 1}].role control is unavailable" in message
+    assert control["params"]["type"] in message
+    assert "supported control types: none" in message
+    assert row["reason"] in message
+    assert row["source_ref"] in message
+    assert row["fix"] in message
+
+
+def test_control_unknown_type_refusal_lists_the_supported_table():
+    request = _request()
+    request["media"] = [{"asset": "pose.mp4", "role": "control", "modality": "video",
+                         "params": {"type": "not-a-pinned-control"}}]
+    with pytest.raises(H3RequestError) as caught:
+        normalize_request(request)
+    assert "media[0].params.type 'not-a-pinned-control'" in str(caught.value)
+    assert "supported control types: none" in str(caught.value)
+    assert LIMITS["control"]["reason"] in str(caught.value)
+
+
+@pytest.mark.parametrize("role", ["reference", "timeline"])
+@pytest.mark.parametrize("field,value", [
+    ("strength", 0.8), ("phase", [0, 0.6]),
+    ("mask", {"full_frame": True}), ("params", {"type": "pose"}),
+])
+def test_control_fields_are_not_silently_accepted_on_other_roles(role, field, value):
+    request = _request()
+    request["media"][0].update(role=role, **{field: value})
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(request, SCHEMA)
+    with pytest.raises(H3RequestError, match="unsupported field"):
+        normalize_request(request)
+
+
+def test_control_without_video_refuses_even_with_mask_and_source():
+    request = _request()
+    request["media"] = [{"role": "control", "mask": {"full_frame": True},
+                         "params": {"type": "pose", "source": "source.mp4"}}]
+    with pytest.raises(H3RequestError) as caught:
+        normalize_request(request)
+    assert "media[0].asset" in str(caught.value)
+    assert "control video is required" in str(caught.value)
