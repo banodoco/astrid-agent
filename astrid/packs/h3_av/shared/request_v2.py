@@ -571,6 +571,8 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
         item = _object(raw_item, path) or {}
         role = item.get("role")
         fields = {"id", "asset", "role", "modality", "at", "range", "edit", "audio", "hard", "for"}
+        if role == "timeline":
+            fields.add("hold")
         if role == "control":
             fields.update({"strength", "phase", "mask", "params"})
         _unknown(item, fields, path)
@@ -582,6 +584,8 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
         asset, inspected = _asset(item.get("asset"), f"{path}.asset", asset_modalities)
         modality = item.get("modality", inspected)
         if modality is not None and modality not in _MODALITIES: raise H3RequestError(f"{path}.modality must be image, video, or audio")
+        if "hold" in item and (modality != "image" or item["hold"] not in ("chunk", "frame")):
+            raise H3RequestError(f"{path}.hold must be chunk or frame and is only valid for timeline images")
         identifier = _nonblank(item["id"], f"{path}.id") if "id" in item else f"occurrence-{index + 1}"
         if identifier in ids: raise H3RequestError(f"{path}.occurrence_id {identifier!r} is duplicated")
         ids.add(identifier)
@@ -600,6 +604,8 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
                 field=f"{path}.role", fix=row["fix"],
             )
         occurrence: dict[str, Any] = {"occurrence_id": f"occurrence-{index + 1}", "asset": asset, "role": role}
+        if "hold" in item:
+            occurrence["hold"] = item["hold"]
         if "id" in item: occurrence["id"] = identifier
         if modality is not None:
             occurrence["modality"] = modality
@@ -787,15 +793,24 @@ def read_prepared_request(raw: Mapping[str, Any], expected_digest: Any, *, requi
 
 
 def timeline_image_limit_error(value: Mapping[str, Any]) -> str | None:
-    from .generation import LIMITS
     for item in value["media"]:
         if item.get("role") != "timeline" or item.get("modality") != "image":
             continue
-        frame = LIMITS["place"]["limits"]["timeline_image_frame"]["value"]
-        if item["resolved_at"]["value"] != frame:
-            return f"timeline image frame: only frame {frame} is supported by this lowering"
         if item.get("edit") or item.get("hard") or item.get("latent_pin") or value.get("continuation"):
             return "timeline image lowering does not support explicit edits, anchors or continuation"
+        if item.get("hold", "chunk") not in ("chunk", "frame"):
+            return "timeline image hold must be chunk or frame"
+        duration = value.get("duration")
+        if duration is None:
+            return "timeline image frame requires a resolved delivered duration"
+        delivered = int(Fraction(duration) * FPS)
+        try:
+            frame = resolve_time(item["at"], clock=FPS, end=delivered,
+                                 path=f"{item.get('id', item['occurrence_id'])}.at", point=True)
+        except H3RequestError as exc:
+            return f"timeline image frame must be inside the delivered canvas [0,{delivered}): {exc}"
+        if not 0 <= frame < delivered:
+            return f"timeline image frame must be inside the delivered canvas [0,{delivered})"
     return None
 
 

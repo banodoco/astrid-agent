@@ -442,6 +442,53 @@ def _prepare_still_canvas(job: Mapping[str, Any], bindings: Mapping[str, Any], d
             "sampled_frame_count": sampled, "delivered_frame_count": delivered}
 
 
+def _prepare_still_bindings(preparation: dict[str, Any], out_dir: str | Path | None) -> None:
+    """Seal resized stills per occurrence before compilation or composition."""
+    import tempfile
+
+    from PIL import Image
+
+    from .stages import stable_digest
+
+    job = preparation["job"]
+    size = (job["canvas"]["width"], job["canvas"]["height"])
+    assets = {row["asset"]: row for row in preparation["assets"]}
+    owners = {row["occurrence"]: row for row in job["placed"] if row.get("modality") == "image"}
+    root = None
+    for binding in preparation["occurrence_bindings"]:
+        if binding["occurrence"] not in owners:
+            continue
+        record = assets.get(binding["prepared_asset"], {})
+        if record.get("status") != "resolved":
+            continue
+        path = Path(record["path"])
+        if _file_digest(path) != binding["prepared_sha256"]:
+            raise PreparationError(f"{binding['occurrence']}: still changed during preparation")
+        try:
+            with Image.open(path) as image:
+                if getattr(image, "n_frames", 1) != 1:
+                    raise PreparationError(f"{binding['occurrence']}: exact still must contain one image")
+                if image.size == size:
+                    continue
+                if root is None:
+                    root = (Path(out_dir) / "still-inputs" if out_dir is not None
+                            else Path(tempfile.mkdtemp(prefix="h3-still-inputs-")))
+                    root.mkdir(parents=True, exist_ok=True)
+                prepared = root / f"{binding['occurrence']}.png"
+                image.convert("RGB").resize(size, Image.Resampling.LANCZOS).save(prepared, format="PNG")
+        except (OSError, ValueError) as exc:
+            raise PreparationError(f"{binding['occurrence']}: could not prepare exact still: {exc}") from exc
+        identity = f"h3-still:{binding['occurrence']}"
+        if identity in assets:
+            raise PreparationError(f"{identity}: prepared still binding collides with an authored asset")
+        digest = _file_digest(prepared)
+        preparation["assets"].append({"asset": identity, "status": "resolved", "path": str(prepared.resolve()),
+                                       "sha256": digest, "size": prepared.stat().st_size})
+        binding.update(prepared_asset=identity, prepared_sha256=digest, conform_transform="resize_lanczos")
+    keys = ("job", "occurrence_bindings", "measurements", "intent", "intent_digest")
+    preparation["job_digest"] = stable_digest({key: preparation[key] for key in keys})
+
+
 def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str, Any]],
                   measurements: Mapping[str, Any], source_conform: Any,
                   source_binding_asset: str | None = None,
@@ -680,6 +727,8 @@ def require_resolved_job_fields(job: Mapping[str, Any], *, error_type: type[Exce
     require(job, "record", ("canvas", "placed", "grants", "conditioning", "prompt", "model", "sampling"))
     for index, row in enumerate(job["placed"]):
         require(row, f"placed[{index}]", ("modality", "hard"))
+        if row.get("modality") == "image":
+            require(row, f"placed[{index}]", ("still",))
         if "still" in row:
             from .generation import generation_timing, still_chunk
             hold = row["still"]
@@ -687,12 +736,19 @@ def require_resolved_job_fields(job: Mapping[str, Any], *, error_type: type[Exce
                 "snapped_chunk", "delivered_hold", "source_offset", "hold", "frozen_chunk",
                 "requested_frame_count", "sampled_frame_count", "delivered_frame_count"))
             frame, mode, frames = hold["requested_frame"], hold["hold"], job["canvas"]["frames"]
-            if (row["modality"] != "image" or row["stream"] != "video" or type(frame) is not int
+            if (row["modality"] != "image" or row["stream"] != "video" or row["hard"]
+                    or row["clock"] != 24 or type(frame) is not int
                     or not 0 <= frame < frames or mode not in ("chunk", "frame")):
                 raise error_type(f"{row['id']}: invalid exact-still owner")
+            from .request_v2 import FPS, resolve_time
+            try:
+                requested = resolve_time(hold["requested_at"], clock=FPS, end=frames,
+                                         path=f"{row['id']}.at", point=True)
+            except H3RequestError as exc:
+                raise error_type(f"{row['id']}: invalid exact-still requested position") from exc
             chunk = still_chunk(frame)
             span = [frame, frame + 1] if mode == "frame" else [chunk[0], min(frames, chunk[1])]
-            if (hold["occurrence"] != row["occurrence"] or hold["id"] != row["id"]
+            if (requested != frame or hold["occurrence"] != row["occurrence"] or hold["id"] != row["id"]
                     or hold["source_offset"] != row["source_offset"] or row["source_offset"] != 0
                     or hold["snapped_chunk"] != chunk or hold["delivered_hold"] != span or row["interval"] != span
                     or hold["frozen_chunk"] != (chunk if mode == "chunk" else None)
@@ -2011,6 +2067,9 @@ def prepare_request(
             manifest.update(status="blocked_until_compilation", runtime_submission="blocked_until_compilation")
             exc.preparation = manifest
             raise
+        _prepare_still_bindings(manifest, out_dir)
+        warnings.extend({"limit": "timeline_image_hold", "message": row["still"]["warning"]}
+                        for row in manifest["job"]["placed"] if "warning" in row.get("still", {}))
         if manifest["status"] == "prepared":
             from .compose import CompositionError, _exact_delivery_audio_clock
             try:
