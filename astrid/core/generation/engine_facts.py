@@ -42,14 +42,30 @@ class EngineFacts:
     remote_build_transport: Callable[..., Any] | None = None
     extension_facts: Mapping[str, Mapping[str, Any]] = field(
         default_factory=lambda: MappingProxyType({}))
+    extension_metadata: Mapping[str, Mapping[str, Any]] = field(
+        default_factory=lambda: MappingProxyType({}))
 
 
-def current_extension_facts(registry: Any) -> Mapping[str, Mapping[str, Any]]:
+def _freeze_extension_metadata(value: Any) -> Any:
+    """Detach nested manifest containers from the registry's parsed YAML."""
+    if isinstance(value, Mapping):
+        return MappingProxyType({key: _freeze_extension_metadata(item)
+                                 for key, item in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_extension_metadata(item) for item in value)
+    return value
+
+
+def current_extension_facts(registry: Any, *, with_metadata: bool = False) -> (
+        Mapping[str, Mapping[str, Any]]
+        | tuple[Mapping[str, Mapping[str, Any]], Mapping[str, Mapping[str, Any]]]):
     """Project only current registry contributions with matching committed group bytes.
 
     Listing, a sidecar digest and a PIN alone confer no admission. The existing
     group transaction is the authority for source and definition identity.
-    Nothing here imports or runs contribution code.
+    Nothing here imports or runs contribution code. The optional paired result
+    carries metadata from the same admission pass without changing facts rows
+    or the mapping returned to existing callers.
     """
     import hashlib
     import re
@@ -67,6 +83,7 @@ def current_extension_facts(registry: Any) -> Mapping[str, Mapping[str, Any]]:
                 candidates.setdefault(contribution.path.parents[2], []).append(contribution)
 
     result: dict[str, Mapping[str, Any]] = {}
+    metadata: dict[str, Mapping[str, Any]] = {}
     for root, contributions in candidates.items():
         pack_id = contributions[0].pack
         try:
@@ -119,10 +136,20 @@ def current_extension_facts(registry: Any) -> Mapping[str, Mapping[str, Any]]:
                 })
                 for contribution in current:
                     result[contribution.id] = row
+                    metadata[contribution.id] = _freeze_extension_metadata({
+                        "point": contribution.point,
+                        "api": contribution.api,
+                        "version": contribution.version,
+                        "digest": contribution.digest,
+                        "fields": contribution.fields,
+                    })
         except (OSError, ValueError, KeyError, TypeError):
             # Missing or changed group receipts never become admitted facts.
             continue
-    return MappingProxyType(dict(sorted(result.items())))
+    facts = MappingProxyType(dict(sorted(result.items())))
+    if with_metadata:
+        return facts, MappingProxyType(dict(sorted(metadata.items())))
+    return facts
 
 
 def comfyui_facts(registry: Any = None) -> EngineFacts:
@@ -132,7 +159,7 @@ def comfyui_facts(registry: Any = None) -> EngineFacts:
 
     if registry is None:
         registry = ExtensionRegistry()
-    extension_facts = current_extension_facts(registry)
+    extension_facts, extension_metadata = current_extension_facts(registry, with_metadata=True)
 
     def comfy_commit() -> str:
         from astrid.core.generation.engine_recipe import engine_source_revision
@@ -208,4 +235,5 @@ def comfyui_facts(registry: Any = None) -> EngineFacts:
                        probe_media=probe_media, clip_media=clip_media,
                        probe_streams=probe_streams, fill_filter=fill_filter,
                        invocation_error=CapabilityInvocationError, build_transport=BuildTransport,
-                       remote_build_transport=RemoteBuildTransport, extension_facts=extension_facts)
+                       remote_build_transport=RemoteBuildTransport, extension_facts=extension_facts,
+                       extension_metadata=extension_metadata)
