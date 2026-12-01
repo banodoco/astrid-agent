@@ -46,8 +46,14 @@ be checked; still report the change without implying you visually reviewed the
 scene. Inspect and report each change. Ask for feedback at the cadence recorded
 in the checklist; gates still require an explicit decision regardless of
 cadence. If the creator asks for the cadence to apply to future scenes in this
-project, record that preference in the project's existing notes and copy it
-into each new scene checklist. Otherwise, cadence applies only to this scene.
+project, persist it in project preferences and copy it into each new scene
+checklist. Otherwise, cadence applies only to this scene. To persist a requested
+project preference, read it with
+`astrid preferences project --project P`, then use
+`astrid preferences checkout --scope project --project P --file FILE`, edit the
+Markdown checkout to include the cadence, and save it with
+`astrid preferences checkin FILE`. Re-read with `astrid preferences project
+--project P` to confirm it.
 
 ## S1 — Sequencing
 
@@ -169,7 +175,10 @@ approve the voice track and timing before making final picture takes. Track this
 
 ## S6 — Takes
 
-Work in scene order, one shot at a time. For each:
+Work in scene order, one shot at a time. First check its planned method. For
+`K`, record the unchanged shot in its shot plan and skip the remaining steps:
+there is no recipe, voice-slice inspection, dry run, take or take approval.
+For each changed shot, then:
 
 1. Select the actual occurrence and cut, source range, whether the cut can grow,
    and whether a continuation's lead-in belongs in it.
@@ -178,15 +187,13 @@ Work in scene order, one shot at a time. For each:
    their sources in the shot plan. The guide owns request-building.
 3. Inspect mask edges across the shot and listen to the chosen voice slice.
    Check that it fits, including the last word and syllable. Dry-run the filled
-   recipe and resolve named refusals before making a take. If the method is `K`,
-   skip take generation: its plan records an unchanged shot and needs no take.
+   recipe and resolve named refusals before making a take.
 4. Inspect the take across the changed region and listen for the exact words,
    voice and sync. Check the final syllable, picture and cut boundaries. Record
    the take and its verified method coverage in the shot plan; keep the shot in
    progress until a take covers every planned method. A changed-shot take
    requires the person's explicit approval in its shot plan, regardless of
-   feedback cadence. `K` needs no take approval. At assembly, trim a
-   continuation's lead-in if the
+   feedback cadence. At assembly, trim a continuation's lead-in if the
    preceding line already plays, so it is not heard twice.
 
 Track this stage with checklist items S6.1–S6.2. Inspect and report each shot

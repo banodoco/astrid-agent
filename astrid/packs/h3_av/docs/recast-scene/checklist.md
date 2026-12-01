@@ -14,8 +14,10 @@ ask for an explicit yes at every project gate, including with gates-only
 cadence. A changed-shot take also needs explicit approval in its shot plan.
 For `K`, record the method in the shot plan and make no take or take-approval
 request. If the creator asks to reuse this cadence for future scenes in the
-project, record that preference in the project's existing notes; otherwise it
-applies to this scene only.
+project, persist it with `astrid preferences checkout --scope project --project
+P --file FILE` and `astrid preferences checkin FILE`, after reading it with
+`astrid preferences project --project P`; copy it into each new scene
+checklist. Otherwise it applies to this scene only.
 
 ### Scene questions
 
