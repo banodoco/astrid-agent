@@ -39,10 +39,15 @@ the current source timeline: load
 the [timeline visualization skill](../../../timeline/docs/visualize/SKILL.md),
 run `timelines visualize T --project P --preset overview`, and open the generated
 page. Then report the timeline revision and full time range with the constructed
-editor link, and ask a specific question about an open choice. If visualization
-fails, state exactly what failed and what could not be checked; still report the
-change and ask the question without implying you visually reviewed the scene.
-At the cadence recorded in the checklist, use [Look, report, get feedback](#look-report-get-feedback).
+editor link. Ask a specific question about an open choice unless the creator
+chose gates-only feedback; in that case, report the change without an S0
+question. If visualization fails, state exactly what failed and what could not
+be checked; still report the change without implying you visually reviewed the
+scene. Inspect and report each change. Ask for feedback at the cadence recorded
+in the checklist; gates still require an explicit decision regardless of
+cadence. If the creator asks for the cadence to apply to future scenes in this
+project, record that preference in the project's existing notes and copy it
+into each new scene checklist. Otherwise, cadence applies only to this scene.
 
 ## S1 — Sequencing
 
@@ -55,7 +60,9 @@ S1 decision once in the feedback log; keep unresolved creative choices visible
 in the scene questions.
 Record each answer once in the feedback log; point to it from scene questions
 and progress rows instead of copying it.
-Track this stage with checklist items S1.1–S1.5. At the cadence recorded in the checklist, use [Look, report, get feedback](#look-report-get-feedback).
+Track this stage with checklist items S1.1–S1.5. Inspect and report the cut
+change. Ask for the S1 gate decision explicitly, including when cadence is
+gates-only; this approval is required before mapping the cut.
 
 ## S2 — Map the cut and structure
 
@@ -171,15 +178,21 @@ Work in scene order, one shot at a time. For each:
    their sources in the shot plan. The guide owns request-building.
 3. Inspect mask edges across the shot and listen to the chosen voice slice.
    Check that it fits, including the last word and syllable. Dry-run the filled
-   recipe and resolve named refusals before making a take.
+   recipe and resolve named refusals before making a take. If the method is `K`,
+   skip take generation: its plan records an unchanged shot and needs no take.
 4. Inspect the take across the changed region and listen for the exact words,
    voice and sync. Check the final syllable, picture and cut boundaries. Record
    the take and its verified method coverage in the shot plan; keep the shot in
-   progress until a take covers every planned method. The person approves the
-   take in the shot plan. At assembly, trim a continuation's lead-in if the
+   progress until a take covers every planned method. A changed-shot take
+   requires the person's explicit approval in its shot plan, regardless of
+   feedback cadence. `K` needs no take approval. At assembly, trim a
+   continuation's lead-in if the
    preceding line already plays, so it is not heard twice.
 
-Track this stage with checklist items S6.1–S6.2. At the cadence recorded in the checklist, use [Look, report, get feedback](#look-report-get-feedback).
+Track this stage with checklist items S6.1–S6.2. Inspect and report each shot
+result. Ask for feedback at the recorded cadence, while always obtaining
+explicit approval for each changed-shot take in its shot plan. A `K` shot needs
+no take or take approval.
 
 ## S7 — Edit
 
@@ -283,8 +296,11 @@ reference, voice slice or take not yet on the timeline, offer a review cut or
 a preview tied to its media ID. Render when requested or when the person cannot
 or prefers not to use the App, and say which revision the render shows.
 
-Ask a specific question about the result and apply the cadence recorded in the
+Ask a specific question about the result at the cadence recorded in the
 checklist: after every change by default, or at the moments the person chose.
+Gates are always exceptions to cadence: ask for their decision when reached,
+even when the cadence is gates-only. Gates-only means do not ask optional
+questions between gates; it does not skip looking at or reporting changes.
 Record the initial creator brief and each later project-level answer once in
 the checklist's feedback log; scene questions, progress rows (including
 creator-added rows), and Project-specific notes point to that entry instead of
@@ -296,11 +312,13 @@ fields in the log. Take approvals belong in the shot plan.
 ## Gates
 
 A gate is signed only when the person explicitly says yes to a named revision
-or media ID; silence is not approval. Record who, when, the revision or media
+or media ID; silence is not approval. This applies even when cadence is
+gates-only. Record who, when, the revision or media
 ID, range and whether it was seen in the App or as a render in the feedback
 log, and point the checklist's gate line to that decision. Take approval
 lives only in the shot plan; use
-`astrid timelines shots plan list --project P --timeline T` to see it. A later
+`astrid timelines shots plan list --project P --timeline T` to see it. Changed-
+shot takes need an explicit yes there; `K` shots need no take approval. A later
 change that touches a signed gate reopens it:
 for example, a re-timed cut reopens the cut gate, and final-review notes can
 reopen edit lock or the mix. Pending optional feedback does not block work
