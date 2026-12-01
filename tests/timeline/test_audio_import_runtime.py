@@ -29,9 +29,25 @@ def session_for(service, writer, candidate, path):
             page = service.list_variants(generation_id, cursor=cursor, limit=limit)
             return page['items'], page.get('next_cursor')
 
-        def import_project_media(self, project_id, payload, *, filename, **kwargs):
-            return service.import_media(project_id, payload, original_name=filename,
-                                        actor_id='author', **kwargs)
+        def import_project_media(self, project_id, payload, *, filename, size=None, **kwargs):
+            if not callable(getattr(payload, 'read', None)):
+                if size is not None:
+                    raise TypeError("size is only supported for readable streams")
+                return service.import_media(project_id, payload, original_name=filename,
+                                            actor_id='author', **kwargs)
+
+            # This in-process transport skips the HTTP socket, not Runtime's
+            # Content-Length validation, bounded reads, or staged ingress.
+            from runtime_protocol.server import RuntimeHandler
+
+            handler = object.__new__(RuntimeHandler)
+            handler.server = SimpleNamespace(runtime=service)
+            handler.headers = {} if size is None else {'Content-Length': str(size)}
+            handler.rfile = payload
+            with service.stage_object(handler._binary_chunks(),
+                                      expected_digest=kwargs.get('expected_digest')) as staged:
+                return service.import_media(project_id, staged, original_name=filename,
+                                            actor_id='author', **kwargs)
 
         def get_project_media_selection(self, project_id, selectors):
             return writer.get_project_media_selection(project_id, selectors)

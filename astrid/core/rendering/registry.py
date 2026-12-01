@@ -164,6 +164,7 @@ class _RenderingRegistry(CapabilityRegistry[str, RenderingCandidate[ManifestT]],
         inspection_alias_resolver: AliasResolver | None = None,
     ) -> None:
         super().__init__(alias_resolver=alias_resolver)
+        self.active_pack_order: list[dict[str, Any]] | None = None
         self.inspection_alias_resolver = inspection_alias_resolver or alias_resolver
         self._discovered: dict[str, list[RenderingCandidate[ManifestT]]] = {}
         for candidate in candidates:
@@ -476,6 +477,11 @@ def load_default_registries(
         for item in discovered
     }
     renderers = RendererRegistry()
+    renderers.active_pack_order = [
+        {"id": item.id, "source_kind": item.source_kind,
+         "priority_index": item.priority_index, "root": str(item.pack_dir)}
+        for item in discovered
+    ]
     planners = PlannerRegistry()
     finalizers = FinalizerRegistry()
 

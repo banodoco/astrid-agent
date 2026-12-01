@@ -374,6 +374,17 @@ def _emit(data: Mapping[str, Any], *, json_mode: bool) -> None:
         print(f"{key}: {value}")
 
 
+def _next_action(code: str) -> str:
+    """Return recovery advice that addresses the reported failure."""
+    return {
+        "workspace_identity_mismatch": "check that the selected workspace matches the requested workspace",
+        "workspace_ambiguous": "select one workspace with astrid projects select <project>",
+        "observation_timeout": "retry the command; if it continues, inspect astrid doctor",
+        "workspace_missing": "configure or select a workspace with astrid projects select <project>",
+        "runtime_unavailable": "run the Astrid install line again",
+    }.get(code, "check the error details and correct the reported configuration or path")
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _wrapper_parser().parse_args(argv)
     try:
@@ -432,7 +443,7 @@ def main(argv: list[str] | None = None) -> int:
             "ok": False,
             "problem_code": getattr(exc, "code", "runtime_unavailable"),
             "error": str(exc),
-            "next_action": "run the Astrid install line again",
+            "next_action": _next_action(getattr(exc, "code", "invalid_configuration")),
         }
         _emit(payload, json_mode=getattr(args, "json", False))
         return 1
