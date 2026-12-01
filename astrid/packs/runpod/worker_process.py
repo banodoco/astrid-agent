@@ -39,7 +39,7 @@ from runtime_protocol import platform
 from runtime_protocol.dirfd import filesystem as os
 
 from astrid.core.execution.platform_helpers import owned_by_current_user, process_control_report
-from astrid.core.execution.process_group import process_birth_identity
+from astrid.core.execution.process_group import linux_birth_scope, process_birth_identity
 
 OWNERSHIP_ROOT = "/tmp/astrid-runpod-worker-owners"
 _SAFE_ID = re.compile(r"[A-Za-z0-9_.:/@+-]{1,512}\Z")
@@ -176,7 +176,11 @@ class WorkerProcessHandle:
         for field in ("pid", "pgid", "sid", "lock_fd"):
             if type(row[field]) is not int or row[field] < (0 if field == "lock_fd" else 1):
                 raise WorkerProcessError("invalid process identity in ownership marker")
-        _identity(row["birth_id"])
+        birth = row["birth_id"]
+        if not isinstance(birth, str) or len(birth) > 512:
+            raise WorkerProcessError("invalid process birth identity")
+        if linux_birth_scope(birth) is None:
+            _identity(birth)  # Legacy markers remain diagnostic input.
         _absolute(row["marker_path"])
         _absolute(row["lock_path"])
         return cls(**row)

@@ -867,3 +867,19 @@ def test_ambiguous_nonempty_reservation_is_not_written(tmp_path: Path) -> None:
             )
         )
     assert destination.read_bytes() == b"unknown-existing-secret" and transport.uploads == []
+
+
+
+def test_worker_handle_round_trips_complete_linux_birth_scope(tmp_path: Path) -> None:
+    owned = dataclasses.replace(
+        handle(tmp_path),
+        birth_id="proc-start-ticks:1234;boot:12345678-1234-4234-8234-123456789abc;pidns:4026531836",
+    )
+    assert subject.WorkerProcessHandle.from_dict(owned.as_dict()) == owned
+
+
+@pytest.mark.parametrize("birth", ["boot:123;garbage", ";", "bad\nbirth", "x" * 513])
+def test_worker_handle_refuses_malformed_birth_fields(tmp_path: Path, birth: str) -> None:
+    value = dataclasses.replace(handle(tmp_path), birth_id=birth).as_dict()
+    with pytest.raises(subject.WorkerProcessError):
+        subject.WorkerProcessHandle.from_dict(value)
