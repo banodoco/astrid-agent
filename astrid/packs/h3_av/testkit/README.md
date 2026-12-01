@@ -86,11 +86,16 @@ actual model modules’ and patcher’s complete MROs, are refused, including tr
 changes in adapter code. Provider writes of `noise_mask`, writes outside scratch,
 environment reads from provider execution, and user-home reads are refused with
 exact findings. Network connections, listening sockets and child processes are
-blocked, including ordinary `os.posix_spawn` and `subprocess.Popen`. User-home
+blocked, including ordinary `os.posix_spawn`, `subprocess.Popen`, `os.fork` and
+`os.forkpty` (also used by `pty.fork`; its `os.fork` fallback is blocked too). User-home
 enumeration includes omitted-path `os.listdir()` / `os.scandir()` as well as
 explicit paths and extended-attribute reads through `listxattr` / `getxattr`.
-Ordinary `stat`, `lstat`, `fstat`, `access` and `readlink` reads
-are guarded too, including the `pathlib` metadata helpers. Refusals retain the
+Ordinary `stat`, `lstat`, `fstat`, `statvfs`, `access` and `readlink` reads
+are guarded too, including the `pathlib` metadata helpers. Scanned entries guard
+`stat`, `is_dir`, `is_file`, `is_symlink` and `inode`, including pre-existing links
+into HOME from another directory. The entry wrappers retain names, paths,
+PathLike behavior and metadata results inside scratch, including bytes and
+directory-fd scans. Refusals retain the
 exact user-folder path and never produce a verified receipt; imports and reads
 inside managed scratch remain allowed. Relative symlink targets are resolved
 against the link's own location, including directory-fd destinations; both the
@@ -111,6 +116,8 @@ mutation. Native writers inside custom openers retain the native-I/O limitation
 below; this is not a new native containment guarantee.
 `sqlite3.connect` outside scratch is refused before opening (SQLite URI filenames
 are unsupported; `:memory:` is allowed).
+Python 3.13 emits no audit event for `os.openpty` or `pty.openpty`; these terminal
+pair APIs do not create a child and are not added to the audited event set.
 
 This is a Python observation harness, **not a hostile-code sandbox**. Native-code
 I/O (including `safetensors.torch.save_file` / native safetensors writers),

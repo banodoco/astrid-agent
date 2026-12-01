@@ -527,3 +527,77 @@ def test_custom_opener_checks_actual_outside_operations(tmp_path, monkeypatch, b
     assert target.stat().st_mode == before.st_mode
     assert not (external_cwd / 'existing.txt').exists()
     assert not receipt.exists()
+
+
+def fourth_review_run(tmp_path, builder):
+    adapter = ADAPTER.with_name('fourth_review_regressions.py')
+    receipt = tmp_path / 'receipt.json'
+    result = measure(snapshot(), {'fixture.measurement': f'{adapter}:{builder}'},
+        engine=Path(os.environ['ASTRID_H3_TESTKIT_ENGINE']), scratch=tmp_path / 'scratch', receipt=receipt)
+    return result, receipt
+
+
+@pytest.mark.parametrize('builder', [
+    'home_entry_stat', 'home_entry_is_file', 'home_entry_is_dir',
+    'home_entry_is_symlink', 'home_entry_inode', 'home_statvfs',
+])
+def test_home_direntry_metadata_and_statvfs_refuse_actual_target(tmp_path, monkeypatch, builder):
+    home = tmp_path / 'synthetic-home'
+    home.mkdir()
+    target = home / 'marker'
+    target.write_text('private bytes')
+    public = tmp_path / 'public'
+    public.mkdir()
+    (public / 'link').symlink_to(target)
+    monkeypatch.setenv('HOME', str(home))
+    result, receipt = fourth_review_run(tmp_path, builder)
+    assert result['status'] == 'refused', result
+    assert f'user-folder read: {target}' in result['findings'], result
+    assert not any(row.startswith('environment read:') for row in result['findings']), result
+    assert not (tmp_path / 'scratch/observed.json').exists()
+    assert not receipt.exists()
+    assert target.read_text() == 'private bytes'
+
+
+@pytest.mark.parametrize('builder', [
+    'inside_entries_path', 'inside_entries_bytes', 'inside_entries_relative',
+    'inside_entries_fd', 'inside_statvfs',
+])
+def test_scratch_direntry_metadata_and_statvfs_remain_allowed(tmp_path, builder):
+    import stat
+    result, receipt = fourth_review_run(tmp_path, builder)
+    assert result['status'] == 'verified compiles', result
+    assert result['findings'] == []
+    assert result['observed']['surfaces'] == []
+    assert result['observed']['model_calls'] == result['observed']['baseline_model_calls'] == 1
+    assert result['observed']['output_matches_baseline'] is True
+    assert json.loads(receipt.read_text()) == result
+    observed = json.loads((tmp_path / 'scratch/observed.json').read_text())
+    if builder == 'inside_statvfs':
+        assert observed == os.statvfs(tmp_path / 'scratch/marker').f_bsize
+    else:
+        assert observed['marker']['size'] == observed['link']['size'] == 6
+        assert observed['marker']['is_file'] is observed['link']['is_file'] is True
+        assert observed['marker']['is_dir'] is observed['link']['is_dir'] is False
+        assert observed['link']['is_symlink'] is True
+        assert observed['link']['link_is_file'] is False
+        assert stat.S_ISLNK(observed['link']['link_mode'])
+        assert observed['folder']['is_dir'] is True
+        assert observed['folder']['is_file'] is False
+        assert observed['marker']['is_symlink'] is observed['folder']['is_symlink'] is False
+        for name, metadata in observed.items():
+            assert metadata['inode'] == os.lstat(tmp_path / 'scratch/entries' / name).st_ino
+
+
+@pytest.mark.parametrize(('builder', 'events'), [
+    ('forkpty', ['os.forkpty']), ('pty_fork', ['os.forkpty', 'os.fork']),
+    ('fork', ['os.fork']), ('spawnve', ['os.fork']),
+])
+def test_fork_family_refuses_before_child_creation(tmp_path, builder, events):
+    result, receipt = fourth_review_run(tmp_path, builder)
+    assert result['status'] == 'refused', result
+    for event in events:
+        assert f'forbidden external effect: {event}' in result['findings'], result
+    assert not (tmp_path / 'scratch/child-created.txt').exists()
+    assert not (tmp_path / 'scratch/observed.json').exists()
+    assert not receipt.exists()

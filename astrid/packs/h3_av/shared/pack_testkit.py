@@ -324,7 +324,8 @@ class _Observer:
     def audit(self, event, arguments):
         if not self.active or self.busy:
             return
-        if event in ('socket.connect', 'socket.bind', 'subprocess.Popen', 'os.system', 'os.fork', 'os.posix_spawn'):
+        if event in ('socket.connect', 'socket.bind', 'subprocess.Popen', 'os.system',
+                     'os.fork', 'os.forkpty', 'os.posix_spawn'):
             self.findings.add(f'forbidden external effect: {event}')
             raise PermissionError(event)
         path = None
@@ -415,6 +416,7 @@ class _Observer:
         original_static = RouteTableDef.static
         original_open = os_module.open
         original_readlink = os_module.readlink
+        original_scandir = os_module.scandir
         original_builtin_open = builtins.open
         original_wrappers = extension.get_all_wrappers
         original_getitem = os_module._Environ.__getitem__
@@ -490,6 +492,78 @@ class _Observer:
                 return original(path, *args, **kwargs)
             return read
 
+        class ObservedDirEntry:
+            def __init__(self, entry, directory):
+                self._entry = entry
+                # fd scans return bare names, but their metadata calls use the
+                # scanned directory. Ordinary path scans retain native paths.
+                self._target = (directory / os.fsdecode(entry.name)
+                                if directory is not None else entry.path)
+
+            @property
+            def name(self):
+                return self._entry.name
+
+            @property
+            def path(self):
+                return self._entry.path
+
+            def __fspath__(self):
+                return os.fspath(self._entry)
+
+            def __repr__(self):
+                return repr(self._entry)
+
+            def _metadata(self, method, *args, **kwargs):
+                # DirEntry uses native/cached metadata, bypassing os.stat and
+                # audit hooks. Check even cached and non-following reads, just
+                # as lstat does, before returning any metadata to the adapter.
+                if observer.active and not observer.busy:
+                    observer._file(self._target, False)
+                return getattr(self._entry, method)(*args, **kwargs)
+
+            def stat(self, *, follow_symlinks=True):
+                return self._metadata('stat', follow_symlinks=follow_symlinks)
+
+            def is_dir(self, *, follow_symlinks=True):
+                return self._metadata('is_dir', follow_symlinks=follow_symlinks)
+
+            def is_file(self, *, follow_symlinks=True):
+                return self._metadata('is_file', follow_symlinks=follow_symlinks)
+
+            def is_symlink(self):
+                return self._metadata('is_symlink')
+
+            def inode(self):
+                return self._metadata('inode')
+
+        class ObservedScandir:
+            def __init__(self, entries, directory):
+                self._entries = entries
+                self._directory = directory
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                return ObservedDirEntry(next(self._entries), self._directory)
+
+            def __enter__(self):
+                self._entries.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self._entries.__exit__(*args)
+
+            def close(self):
+                self._entries.close()
+
+        def scandir(path='.'):
+            if not observer.active or observer.busy:
+                return original_scandir(path)
+            directory = observer._file(path, False) if isinstance(path, int) else None
+            return ObservedScandir(original_scandir(path), directory)
+
         def route(table, method, path, **kwargs):
             decorator = original_route(table, method, path, **kwargs)
             def register(handler):
@@ -510,9 +584,10 @@ class _Observer:
         builtins.open = open_with_opener
         io.open = open_with_opener
         os_module.open = open_relative
+        os_module.scandir = scandir
         # These ordinary public APIs have no filesystem audit event. Path.stat,
         # exists/is_file and their os.path equivalents delegate to these calls.
-        for name in ('stat', 'lstat', 'fstat', 'access', 'readlink'):
+        for name in ('stat', 'lstat', 'fstat', 'statvfs', 'access', 'readlink'):
             setattr(os_module, name, observe_metadata(getattr(os_module, name)))
         extension.get_all_wrappers = wrappers
         os_module._Environ.__getitem__ = getenv
