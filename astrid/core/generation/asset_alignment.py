@@ -16,13 +16,15 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit
 
-from .asset_gaps import align_argv, workflow_asset_gaps
+from . import selected_model_actions as selected_actions
+from .asset_gaps import _rename_noreplace, align_argv, workflow_asset_gaps
 from .engine_contracts import (
     DeadlineExceeded,
     DownloadError,
@@ -35,8 +37,7 @@ from .engine_contracts import (
     effective_models_root,
 )
 from .engine_recipe import load_model_lock, load_recipe, load_recipe_index
-from .model_downloader import _matches, _root_and_destination, _safe_relative, _validate_model
-from . import selected_model_actions as selected_actions
+from .model_downloader import _digest, _root_and_destination, _safe_relative
 
 
 class AlignmentError(EngineError):
@@ -56,6 +57,10 @@ class ManagedAssetTarget:
     receipt_sha256: str | None = None
     locked_models: tuple[ModelSpec, ...] = ()
     recipe: EngineRecipe | None = None
+
+    def plan_models(self, manifest, mode, *, placement, sources, deadline, observer):
+        target = selected_actions.SelectedTarget.from_managed(self, placement_class=placement)
+        return selected_actions.SelectedModels.inspect(target, manifest, mode, sources, deadline, observer)
 
     def object_info(self) -> dict[str, Any]:
         from .backends.comfy_target import ComfyTarget, ComfyTargetClient
@@ -224,7 +229,7 @@ class _SplicedResponse:
 
 
 def fetch_verified(entry: dict[str, Any], path: Path, *, root: Path, part: Path, label: str,
-                   client=None, deadline: float | None = None, progress=None) -> int:
+                   client=None, deadline: float | None = None, progress=None, retain_prefix=True) -> int:
     """Fetch one file through VibeComfy fetch into `path`, resuming from `part`, then check it against `entry`.
 
     `part` keeps an interrupted transfer's bytes for the next call, which asks for the rest with a Range
@@ -235,17 +240,18 @@ def fetch_verified(entry: dict[str, Any], path: Path, *, root: Path, part: Path,
     """
     from vibecomfy import fetch
 
-    if part.exists() and part.stat().st_size >= entry['size_bytes']:
+    if retain_prefix and part.exists() and part.stat().st_size >= entry['size_bytes']:
         part.unlink()  # nothing left to resume from
     owned = None
     if client is None:
         # The operating system's trust store, so antivirus and company proxies that inspect HTTPS work.
         from astrid.core.util.http import trusted_httpx_client
         client = owned = trusted_httpx_client()
-    resuming = _ResumingClient(client, part, deadline, progress, expected_size=entry['size_bytes'])
+    resuming = (_ResumingClient(client, part, deadline, progress, expected_size=entry['size_bytes'])
+                if retain_prefix else None)
     error = None
     try:
-        fetch.download(entry, root=root, client=resuming, quiet=True)
+        fetch.download(entry, root=root, client=resuming or client, quiet=True)
     except Exception as exc:  # noqa: BLE001 - reported through the raised error or fallback; diagnostic at debug, never a user-facing traceback
         # Keep failures for the no-published-file error below; a published file is still
         # force-verified before it can be accepted.
@@ -254,6 +260,12 @@ def fetch_verified(entry: dict[str, Any], path: Path, *, root: Path, part: Path,
     finally:
         if owned is not None:
             owned.close()
+    if not retain_prefix:
+        # The native worker budgets one full transfer. Its pinned downloader
+        # verifies its own stream and records the resolving URL and stat.
+        if error is not None:
+            raise error
+        return 0
     # A caller may pre-claim `path` as an empty placeholder: only bytes fetch actually published count here.
     # An overlong body is a lock mismatch, even if the verified downloader
     # stopped before it could publish its staging file.
@@ -286,25 +298,70 @@ def fetch_verified(entry: dict[str, Any], path: Path, *, root: Path, part: Path,
     return resuming.resumed_from
 
 
-def _fetch_model(model: ModelSpec, models_root: Path, *, deadline: float, client=None) -> DownloadResult:
-    """Fetch one locked model through VibeComfy fetch, then check it against the lock."""
-    relative, url = _validate_model(model)
-    _, path = _root_and_destination(str(models_root), relative)
-    _safe_path(models_root, path)
+def _transfer_selected(action, *, deadline, client, check, retain_prefix=True, source_entry=None):
+    """Apply one action with its target-owned verification policy and exclusive publication."""
+    from vibecomfy import fetch
+
+    check()
+    root, path = _root_and_destination(action.target.models_root, _safe_relative(action.destination))
+    _safe_path(root, path)
+    if not action.source_url:
+        raise IntegrityError('Selected model has no bound source')
+    if (action.policy != 'locked_sha256' or type(action.bytes) is not int
+                         or action.bytes <= 0 or not re.fullmatch(r'[0-9a-f]{64}', action.sha256 or '')):
+        raise IntegrityError('Selected model has no bound lock')
     if path.exists():
-        if _matches(path, model, deadline=deadline):
-            return DownloadResult(model=model.name, path=str(path), action='skipped', bytes=model.bytes,
-                                  sha256=model.sha256, verified=True, resumed_from_bytes=0)
-        raise IntegrityError(f'Existing asset {model.destination} differs from its lock; restore verified bytes')
+        if _digest(path, deadline=deadline) != (action.bytes, action.sha256):
+            raise IntegrityError(f'Existing asset {action.destination} differs from its lock; restore verified bytes')
+        return 'skipped', 0
     part = path.with_name(path.name + '.part')
-    _safe_path(models_root, part)
+    if retain_prefix:
+        _safe_path(root, part)
     path.parent.mkdir(parents=True, exist_ok=True)
-    entry = {'name': path.name, 'subdir': relative.parent.as_posix(), 'url': url,
-             'sha256': model.sha256, 'size_bytes': model.bytes}
-    resumed = fetch_verified(entry, path, root=models_root, part=part, label=f'locked model {model.destination}',
-                             client=client, deadline=deadline)
-    return DownloadResult(model=model.name, path=str(path), action='resumed' if resumed else 'downloaded',
-                          bytes=model.bytes, sha256=model.sha256, verified=True, resumed_from_bytes=resumed)
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix='.astrid-align-', suffix='.partial')
+    os.close(fd)
+    staged = Path(name)
+    entry = {'name': staged.name, 'subdir': path.parent.relative_to(root).as_posix(),
+             'url': action.source_url, 'sha256': action.sha256, 'size_bytes': action.bytes}
+    if source_entry:
+        entry.update({key: source_entry[key] for key in ('url', 'hf_revision') if key in source_entry})
+    try:
+        # Passing the explicit root is essential for a worker with COMFYUI_PATH configured.
+        receipt = _safe_path(root, fetch._verification_receipt_path(staged, root=root))
+        try:
+            resumed = fetch_verified(entry, staged, root=root, part=part,
+                                     label=f'locked model {action.destination}', client=client,
+                                     deadline=deadline, retain_prefix=retain_prefix)
+            witness = fetch.read_resolution_receipt(entry, root=root) if not retain_prefix else None
+            check()
+            _safe_path(root, path)
+            try:
+                _rename_noreplace(staged, path)
+            except FileExistsError as exc:
+                raise IntegrityError(f'Existing asset {action.destination} appeared while downloading') from exc
+            # The verification witness is keyed by the final path and inode.
+            fingerprint = fetch._model_stat_fingerprint(path)
+            if witness and fingerprint == witness['stat']:
+                final_receipt = _safe_path(root, fetch._verification_receipt_path(path, root=root))
+                fetch._write_source_receipt(final_receipt, path=path, requested_url=witness['requested_url'],
+                    requested_revision=witness.get('hf_revision'), fetch_url=witness['fetch_url'],
+                    effective_url=witness['effective_url'], fingerprint=fingerprint,
+                    observed_sha256=witness['observed_sha256'])
+            else:
+                fetch.verify({**entry, 'name': path.name}, path, root=root, force=True)
+        finally:
+            receipt.unlink(missing_ok=True)
+    finally:
+        staged.unlink(missing_ok=True)
+    return ('resumed' if resumed else 'downloaded'), resumed
+
+
+def _fetch_model(action, *, name, deadline, client=None):
+    outcome, resumed = _transfer_selected(action, deadline=deadline, client=client,
+        check=lambda: selected_actions.require_current_target(action.target))
+    return DownloadResult(model=name, path=str(Path(action.target.models_root) / action.destination),
+                          action=outcome, bytes=action.bytes, sha256=action.sha256,
+                          verified=True, resumed_from_bytes=resumed)
 
 
 def selected_target(*, root=None) -> ManagedAssetTarget:
@@ -789,7 +846,7 @@ def _align_selected(manifests, target, *, entry_id, apply, deadline, client=None
                     raise IntegrityError('Selected target, model source or destination changed')
                 if model.destination not in seen_models:
                     try:
-                        result = _fetch_model(model, target.models_root, deadline=deadline, client=client)
+                        result = _fetch_model(current, name=model.name, deadline=deadline, client=client)
                     except EngineError as exc:
                         raise AlignmentError(f'Model {model.destination}: {exc}; retry {report["align_command"]}') from exc
                     actions.append(asdict(result))

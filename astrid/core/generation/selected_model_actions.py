@@ -1,7 +1,7 @@
 """F4 selected-model identity and read-only observation shared by align ingress.
 
-The descriptor is supplied by the existing target authority. This module does
-not choose a placement, grant consent, compute a public P90 digest, or write.
+Both alignment entry points use the target selected by the existing authority.
+The managed worker revalidates the action against its admitted workflow.
 The exact-plan coordinator must revalidate the selected binding at mutation.
 """
 from __future__ import annotations
@@ -52,8 +52,10 @@ class ModelObservation:
 
 
 def locked_action(target: SelectedTarget, model: ModelSpec) -> ModelAction:
+    from vibecomfy.model_assets import _strip_download_true
+
     relative, source = _validate_model(model)
-    return ModelAction(target, relative.as_posix(), source, model.bytes, model.sha256)
+    return ModelAction(target, relative.as_posix(), _strip_download_true(source), model.bytes, model.sha256)
 
 
 def engine_action(target: SelectedTarget, row: dict[str, Any]) -> ModelAction:
@@ -94,10 +96,35 @@ def cli_actions(target: SelectedTarget, manifests: Iterable[dict[str, Any]]) -> 
         for manifest in manifests for mode in manifest["modes"] for model in mode["models"])
 
 
-def engine_actions(target: SelectedTarget, manifest: dict[str, Any]) -> tuple[ModelAction, ...]:
+def workflow_sources(workflow):
+    """Retain the fetcher's effective revision without changing the portable manifest."""
+    from vibecomfy.fetch import _effective_fetch_url
+    from vibecomfy.model_assets import _strip_download_true
+
+    sources = {}
+    for entry in workflow.metadata.get("model_assets", ()):
+        key = (entry.get("subdir") or "", entry["name"])
+        raw = entry.get("url")
+        revision = entry.get("hf_revision") or entry.get("revision")
+        effective = _effective_fetch_url(_strip_download_true(raw), revision) if raw else None
+        identity = (raw, effective)
+        if sources.setdefault(key, identity) != identity:
+            raise IntegrityError("Conflicting selected model declarations")
+    return sources
+
+
+def engine_actions(target: SelectedTarget, manifest: dict[str, Any], sources=None) -> tuple[ModelAction, ...]:
     if manifest.get("models_root") != target.models_root:
         raise IntegrityError("Selected target model destination root changed")
-    return canonical_actions(engine_action(target, row) for row in manifest.get("models", []))
+    actions = []
+    for row in manifest.get("models", []):
+        if sources is not None:
+            identity = sources.get((row.get("subdir") or "", row["name"]))
+            if identity is None or identity[0] != row.get("url"):
+                raise IntegrityError("Selected target, model source or destination changed")
+            row = {**row, "url": identity[1]}
+        actions.append(engine_action(target, row))
+    return canonical_actions(actions)
 
 
 def require_same_actions(expected: tuple[ModelAction, ...], current: tuple[ModelAction, ...]) -> None:
@@ -138,3 +165,43 @@ def observe_action(action: ModelAction, *, deadline: float, observer=None) -> Mo
         size, digest = _digest(path, deadline=deadline)
     return ModelObservation(action, path,
         "verified" if (size, digest) == (action.bytes, action.sha256) else "mismatch")
+
+@dataclass(frozen=True)
+class SelectedModels:
+    target: SelectedTarget
+    actions: tuple[ModelAction, ...]
+    missing: frozenset[str]
+
+    @classmethod
+    def inspect(cls, target, manifest, mode, sources, deadline, observer):
+        import time
+
+        require_current_target(target)
+        if manifest.get("models_root") != target.models_root:
+            raise IntegrityError("Selected target model destination root changed")
+        if mode == "trust":
+            return cls(target, (), frozenset())
+        actions = engine_actions(target, manifest, sources)
+        missing = set()
+        if deadline is None:
+            deadline = time.monotonic() + 3600
+        for action in actions:
+            status = observe_action(action, deadline=deadline, observer=observer).status
+            if status == "mismatch":
+                raise IntegrityError("managed model bytes differ from the declared digest: "
+                                     + Path(action.destination).name)
+            if status == "missing":
+                missing.add(action.destination)
+        return cls(target, actions, frozenset(missing))
+
+    def revalidate(self, target, placement, manifest, sources):
+        current = SelectedTarget.from_managed(target, placement_class=placement)
+        require_current_target(self.target)
+        if current != self.target:
+            raise IntegrityError("Selected target, model source or destination changed")
+        require_same_actions(self.actions, engine_actions(current, manifest, sources))
+
+    def fetch_missing(self, transport):
+        if transport is None:
+            raise IntegrityError("Selected model fetch has no bound target transport")
+        transport(tuple(action for action in self.actions if action.destination in self.missing))

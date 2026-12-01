@@ -100,9 +100,10 @@ class VibeComfyCommands:
     """
 
     def __init__(self, workflow: str = "", lockfile: str | None = None, *, runner: Any = None,
-                 approvals: str | None = None, placement_class: str = "local") -> None:
+                 approvals: str | None = None, placement_class: str = "local", selected_fetch: Any = None) -> None:
         self.workflow, self.lockfile, self.runner = workflow, lockfile, runner
         self.approvals, self.placement_class = approvals, placement_class
+        self.selected_fetch = selected_fetch
 
     def argv(self, step: str) -> list[str]:
         if step == "doctor":
@@ -136,7 +137,7 @@ class VibeComfyCommands:
         self._run("nodes_restore")
 
     def fetch(self, rows: Any) -> None:
-        self._run("fetch")  # per workflow; VibeComfy skips the rows already present
+        self._run("fetch")  # legacy VibeComfy argv-only command transport
 
 
 def _job_dir(job: Any) -> Any:
@@ -154,6 +155,7 @@ class ComfyUIEngine:
         self.selected_asset_placement = "local"
         self.selected_asset_deadline = None
         self.selected_asset_observer = None
+        self.selected_asset_sources = None
 
     def requirements(self, entry: Any, inputs: Any) -> dict[str, Any]:
         return self.workflow_requirements(_workflows(entry, inputs))
@@ -226,30 +228,14 @@ class ComfyUIEngine:
         """
         if mode not in MODES:
             raise ValueError(f"align mode must be one of {MODES}, not {mode!r}")
+        commands = self.commands or VibeComfyCommands(str(workflow or manifest.get("workflow", "")), manifest.get("lockfile"))
         models_root = Path(manifest.get("models_root") or self.models_root or "")
         selection = None
-        planned = ()
         if self.selected_asset_target is not None:
-            from astrid.core.generation import selected_model_actions as selected_actions
-            from astrid.core.generation.engine_contracts import IntegrityError
-
-            selection = selected_actions.SelectedTarget.from_managed(
-                self.selected_asset_target, placement_class=self.selected_asset_placement)
-            selected_actions.require_current_target(selection)
-            if manifest.get("models_root") != selection.models_root:
-                raise IntegrityError("Selected target model destination root changed")
+            selection = self.selected_asset_target.plan_models(manifest, mode, placement=self.selected_asset_placement,
+                sources=self.selected_asset_sources, deadline=self.selected_asset_deadline, observer=self.selected_asset_observer)
         if selection is not None and mode != "trust":
-            import time
-
-            planned = selected_actions.engine_actions(selection, manifest)
-            deadline = (self.selected_asset_deadline if self.selected_asset_deadline is not None
-                        else time.monotonic() + 3600)
-            observations = {action.destination: selected_actions.observe_action(
-                action, deadline=deadline, observer=self.selected_asset_observer) for action in planned}
-            for row in manifest.get("models", []):
-                if observations[_key(row)].status == "mismatch":
-                    raise IntegrityError("managed model bytes differ from the declared digest: " + row["name"])
-            missing = [row for row in manifest.get("models", []) if observations[_key(row)].status == "missing"]
+            missing = [row for row in manifest.get("models", []) if _key(row) in selection.missing]
         else:
             missing = [row for row in manifest.get("models", []) if not _present(models_root, row)]
         result = {"mode": mode, "missing": [_key(r) for r in missing], "fetched": [], "verified": mode != "trust"}
@@ -259,15 +245,14 @@ class ComfyUIEngine:
         if mode == "check":
             result["status"] = "ready" if not missing else "missing"
             return result
-        commands = self.commands or VibeComfyCommands(str(workflow or manifest.get("workflow", "")), manifest.get("lockfile"))
         commands.nodes_restore((manifest.get("extra") or {}).get("nodes", []))
         if selection is not None:
-            selected_actions.require_current_target(selection)
-            selected_actions.require_same_actions(planned, selected_actions.engine_actions(
-                selected_actions.SelectedTarget.from_managed(
-                    self.selected_asset_target, placement_class=self.selected_asset_placement), manifest))
+            selection.revalidate(self.selected_asset_target, self.selected_asset_placement, manifest, self.selected_asset_sources)
         if missing:
-            commands.fetch(missing)
+            if selection is not None and isinstance(commands, VibeComfyCommands):
+                selection.fetch_missing(commands.selected_fetch)
+            else:
+                commands.fetch(missing)
         commands.prepare_deps_sync()
         commands.doctor()
         result.update(fetched=[_key(r) for r in missing], status="ready")
