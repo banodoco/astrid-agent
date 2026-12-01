@@ -127,10 +127,14 @@ def test_unavailable_contributions_refuse_before_claim(key, reason):
 
 
 def test_mask_action_refuses_without_outputs(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
+    action_root = tmp_path / 'mask-action'
+    action_root.mkdir()
+    monkeypatch.chdir(action_root)
+    before = set(tmp_path.rglob('*'))
     with pytest.raises(ValueError, match='two complementary MASK outputs'):
         _rules().run_mask_profile()
-    assert not list(tmp_path.iterdir())
+    assert not list(action_root.iterdir())
+    assert set(tmp_path.rglob('*')) == before
 
 
 def test_offset_parameter_and_single_wrapper_admission():
