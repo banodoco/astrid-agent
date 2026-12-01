@@ -1331,6 +1331,46 @@ def test_native_reaped_root_between_census_reads_can_refresh(monkeypatch, during
 
 
 @linux_only
+def test_native_reaped_root_after_qualified_record_requires_a_fresh_census(monkeypatch):
+    from runtime_protocol import linux_process_binding as provider
+
+    owner, process = _bound_sleeper()
+    _exit_without_reaping(process)
+    original_record = provider._read_census_record
+    original_snapshot = groups._process_snapshot
+    captured, snapshots = [], []
+
+    def read_record(root, pid, boot):
+        record = original_record(root, pid, boot)
+        if pid == process.pid and record is not None and not captured:
+            captured.append(record)
+            assert record[1] == "exited"
+            assert process.wait(timeout=5) == -signal.SIGKILL
+        return record
+
+    def snapshot():
+        observed = original_snapshot()
+        snapshots.append(observed)
+        return observed
+
+    try:
+        monkeypatch.setattr(provider, "_read_census_record", read_record)
+        monkeypatch.setattr(groups, "_process_snapshot", snapshot)
+        assert groups.observe_tree(process) == {}
+        assert captured and len(snapshots) == 2
+        assert snapshots[0].unknown[process.pid] == "process disappeared during census"
+        assert not groups._tree_census_complete(process, snapshots[0])
+        assert groups._tree_census_complete(process, snapshots[1])
+        assert owner._uncertain is None
+        groups.verify_tree_absent(process)
+        assert (process.pid, process._astrid_process_birth) in owner._linux_final_dispositions
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait(timeout=5)
+
+
+@linux_only
 def test_retained_pidfd_exit_proof_rejects_lost_or_substituted_descriptor():
     owner, process = _bound_sleeper()
     birth, descriptor = owner._handles[process.pid]

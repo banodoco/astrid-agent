@@ -338,9 +338,25 @@ def _can_refresh_reaped_root(process, snapshot) -> bool:
     entry = custody._handles.get(pid)
     if (entry is None or entry[0] != birth or entry[1] is None
             or snapshot.unknown.get(pid) != "process disappeared during census"
-            or pid in snapshot or pid in snapshot.topology or pid in snapshot.unverified_parents
+            or pid in snapshot or pid in snapshot.unverified_parents
             or snapshot.exited.get(pid) not in (None, birth)):
         return False
+    if pid in snapshot.topology:
+        row = snapshot.topology[pid]
+        clock = _clock_for_birth(birth, getattr(custody, "_linux_birth_clocks", {}).get((pid, birth)))
+        if (not isinstance(row, Mapping) or row.get("observation") != "before-disappearance"
+                or type(row.get("pid")) is not int or row["pid"] != pid
+                or row.get("start_ticks") != linux_birth_scope(birth)[0]
+                or row.get("kind") not in {"live", "exited"}
+                or any(type(row.get(key)) is not int or row[key] < 0
+                       for key in ("parent_pid", "process_group", "session_id"))
+                or clock is None or _eligible_linux_clock(snapshot.topology_clock) != clock
+                or snapshot.topology_scope != {"boot_id": clock["boot_id"],
+                                               "pidns_inode": clock["pidns_inode"]}):
+            return False
+        # This is the original root's historical observation, not a current
+        # row or exit witness. Its independently retained wait still gates
+        # the one fresh census; this partial sample cannot establish absence.
     # The retained original child's wait is independent of the census.
     # All other unresolved rows must already meet the existing scoped rule.
     # The original sample remains partial; the caller must validate a fresh one.

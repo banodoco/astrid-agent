@@ -820,6 +820,95 @@ def test_reaped_root_refresh_is_bounded_and_preserves_other_obligations(tmp_path
     assert set(owner._handles) == {100}
 
 
+@pytest.mark.parametrize("fault", [
+    "none-live", "none-exited", "missing-marker", "appeared", "before-exit",
+    "wrong-pid", "wrong-tick", "malformed-row", "missing-clock", "missing-original-clock",
+    "other-boot", "other-pidns", "other-time", "other-rate", "other-scope", "nonzero-offset",
+    "unreaped", "missing-handle", "wrong-handle", "uncertain", "live-root", "root-edge",
+    "wrong-witness", "unknown-child", "classified-child", "fresh-unknown", "fresh-root", "fresh-private",
+])
+def test_historical_reaped_root_requires_provenance_and_a_fresh_census(tmp_path, monkeypatch, fault):
+    owner, process = _modeled_bound_owner(tmp_path, monkeypatch, reaped=fault != "unreaped")
+    process._astrid_tree_members = {100: _BOUND}
+    initial, fresh, final = _scoped_snapshot(), _scoped_snapshot(), _scoped_snapshot()
+    initial.unknown[100] = "process disappeared during census"
+    initial.topology[100] = row = {
+        "pid": 100, "start_ticks": "100", "parent_pid": 1, "process_group": 100,
+        "session_id": 100, "kind": "exited" if fault == "none-exited" else "live",
+        "observation": "before-disappearance",
+    }
+    if fault == "missing-marker":
+        del row["observation"]
+    elif fault in {"appeared", "before-exit"}:
+        row["observation"] = fault
+    elif fault == "wrong-pid":
+        row["pid"] = 101
+    elif fault == "wrong-tick":
+        row["start_ticks"] = "101"
+    elif fault == "malformed-row":
+        row["parent_pid"] = None
+    elif fault == "missing-clock":
+        initial.topology_clock = None
+    elif fault == "missing-original-clock":
+        owner._linux_birth_clocks.clear()
+    elif fault in {"other-boot", "other-pidns", "other-time", "other-rate", "nonzero-offset"}:
+        key, value = {"other-boot": ("boot_id", "different-boot"),
+                      "other-pidns": ("pidns_inode", 43), "other-time": ("time_ns_inode", 8),
+                      "other-rate": ("clock_ticks_per_second", 250),
+                      "nonzero-offset": ("boottime_offset_ns", 1)}[fault]
+        initial.topology_clock[key] = value
+    elif fault == "other-scope":
+        initial.topology_scope["pidns_inode"] = 43
+    elif fault == "missing-handle":
+        owner._handles[100] = (_BOUND, None)
+    elif fault == "wrong-handle":
+        owner._handles[100] = (_BOUND.replace("ticks:100", "ticks:101"), object())
+    elif fault == "uncertain":
+        owner._uncertain = groups.CleanupUncertainError("prior uncertainty")
+    elif fault == "live-root":
+        initial[100] = groups._ProcessInfo(100, 1, 100, _BOUND, uid=501, session=100)
+    elif fault == "root-edge":
+        initial.unverified_parents = frozenset({100})
+    elif fault == "wrong-witness":
+        initial.exited[100] = _BOUND.replace("ticks:100", "ticks:101")
+    elif fault == "unknown-child":
+        initial.unknown[103] = "unresolved child"
+    elif fault == "classified-child":
+        initial.identity_unavailable[103] = "unavailable identity"
+    elif fault == "fresh-unknown":
+        fresh.unknown[103] = "unresolved child"
+    elif fault == "fresh-root":
+        fresh.unknown[100] = initial.unknown[100]
+        fresh.topology[100] = dict(row)
+    elif fault == "fresh-private":
+        fresh[103] = groups._ProcessInfo(103, 1, 100, _BOUND.replace("ticks:100", "ticks:103"),
+                                        uid=501, session=100)
+    calls = []
+    samples = (initial, fresh, final)
+
+    def sample():
+        calls.append(1)
+        return samples[len(calls) - 1]
+
+    monkeypatch.setattr(groups, "_process_snapshot", sample)
+    monkeypatch.setattr(owner, "signal", lambda *_a, **_k: pytest.fail("historical row authorized signal"))
+    monkeypatch.setattr(groups.platform, "pidfd_open", lambda *_: pytest.fail("historical row authorized admission"))
+    if fault.startswith("none-"):
+        groups.verify_tree_absent(process)
+        assert calls == [1, 1, 1]
+        assert not getattr(process, "_astrid_tree_uncertain", None)
+        assert owner._linux_final_dispositions == {(100, _BOUND)}
+    else:
+        with pytest.raises(groups.CleanupUncertainError):
+            groups.verify_tree_absent(process)
+        if fault != "uncertain":
+            assert len(calls) == (2 if fault.startswith("fresh-") else 1)
+        assert not getattr(owner, "_linux_final_dispositions", set())
+    assert initial.status == "partial" and 100 in initial.unknown
+    assert not groups._tree_census_complete(process, initial)
+    assert set(owner._handles) == {100}
+
+
 def test_linux_root_only_cleanup_avoids_empty_descendant_signal_sweeps(tmp_path, monkeypatch):
     # A modeled lifecycle, not a native timing result. Preserve the fresh
     # pre-escalation census, the real signal helper and final verification.
