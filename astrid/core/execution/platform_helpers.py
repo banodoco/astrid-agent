@@ -13,7 +13,6 @@ from collections.abc import Mapping
 from typing import Any
 
 from runtime_protocol import platform, process_binding
-from runtime_protocol.platform import owner_only, spawn_tree
 
 
 def runtime_dirfd_filesystem():
@@ -368,7 +367,12 @@ def _validate_linux_zombies(process, snapshot, custody, *, observed_members=(), 
 
 
 def _signal_linux_observed_group(pgid: int, signum: int, leader_birth: str) -> None:
-    from .process_group import _census_complete, _process_snapshot, linux_birth_scope, scoped_linux_identity
+    from .process_group import (
+        _census_complete,
+        _process_snapshot,
+        linux_birth_scope,
+        scoped_linux_identity,
+    )
 
     if linux_birth_scope(leader_birth) is None:
         raise OSError("legacy or unscoped process group journal cannot authorize signalling")

@@ -949,7 +949,7 @@ class AuthenticatedCleanupActor:
         except BaseException as error:
             try:
                 retained.close()
-            except BaseException as close_error:
+            except BaseException as close_error:  # noqa: BLE001 - a failed close must not mask the original failure
                 error.add_note(f"native peer close also failed: {close_error}")
             raise
 
@@ -3330,8 +3330,11 @@ class ProcessCustody:
 
     def _prepare_linux_replacement(self, pid, old_birth, birth):
         from astrid.core.execution.process_group import (
-            _capture_linux_birth, _clock_for_birth, _linux_later_birth,
-            _remember_linux_birth, process_birth_identity,
+            _capture_linux_birth,
+            _clock_for_birth,
+            _linux_later_birth,
+            _remember_linux_birth,
+            process_birth_identity,
         )
 
         if (not sys.platform.startswith("linux") or pid == getattr(self.process, "pid", None)
@@ -3360,9 +3363,9 @@ class ProcessCustody:
     def _register_linux(self, pid: int, birth: str, observation: Mapping[str, Any] | None,
                         *, replacement_clock=None) -> None:
         from astrid.core.execution.process_group import (
-            _PidfdExitProof,
             _capture_linux_birth,
             _linux_parent_edge,
+            _PidfdExitProof,
             _remember_linux_birth,
             held_child_birth_identity,
             process_birth_identity,
@@ -3589,8 +3592,12 @@ class ProcessCustody:
     def _linux_terminal_candidate(self, pid, birth, parent, parent_birth, parent_uid):
         """Observe a declined incarnation independently, not its subtree."""
         from astrid.core.execution.process_group import (
-            _capture_linux_birth, _linux_later_birth, _zombie_birth_identity,
-            linux_birth_scope, process_birth_identity, scoped_linux_identity,
+            _capture_linux_birth,
+            _linux_later_birth,
+            _zombie_birth_identity,
+            linux_birth_scope,
+            process_birth_identity,
+            scoped_linux_identity,
         )
 
         def verify_parent():
@@ -3627,7 +3634,8 @@ class ProcessCustody:
     def _check_linux_terminal_census(self, census, *, observed_members=()):
         """Keep terminal observations distinct from admitted capabilities."""
         from astrid.core.execution.platform_helpers import (
-            _validate_linux_terminal_replacement, _validate_linux_zombies,
+            _validate_linux_terminal_replacement,
+            _validate_linux_zombies,
         )
         snapshot = getattr(census, "snapshot", None)
         if snapshot is not None:
@@ -3658,7 +3666,10 @@ class ProcessCustody:
 
     def _observe_linux_census(self, members, census, fresh_census):
         """Admit through retained ancestry; reconcile only verified declines."""
-        from astrid.core.execution.platform_helpers import _linux_private_selectors, _validate_linux_zombies
+        from astrid.core.execution.platform_helpers import (
+            _linux_private_selectors,
+            _validate_linux_zombies,
+        )
         from astrid.core.execution.process_group import _remember_linux_birth, _tree_census_complete
         with self._lock:
             if self._uncertain is not None:
@@ -4487,7 +4498,10 @@ class ProcessCustody:
             return self.process is not None and self.process.poll() is not None
         from astrid.core.execution.platform_helpers import _linux_kernel_pid_absent
         from astrid.core.execution.process_group import (
-            _capture_linux_birth, _clock_for_birth, _linux_later_birth, linux_birth_scope,
+            _capture_linux_birth,
+            _clock_for_birth,
+            _linux_later_birth,
+            linux_birth_scope,
             scoped_linux_identity,
         )
         pid = target.identity["pid"]

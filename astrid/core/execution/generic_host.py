@@ -67,6 +67,18 @@ from astrid.core.execution.execution_contract_helpers import (
 )
 from astrid.core.execution.host_errors import HostError
 from astrid.core.execution.host_matrix import load_matrix as _load_host_matrix
+from astrid.core.execution.host_render_support import (
+    _command_visualize_lease,
+    _defer_readiness,
+    _invoke_visualize_lease,
+    _network_admission,
+    _prepare_action_environment,
+    _recompute_render_selection,
+    _refresh_render_record,
+    _remotion_selected,
+    _render_preflight,
+    _route_omitted_selector,
+)
 from astrid.core.execution.pipe_io import PipeReader, PipeWriter, close_pipe_workers
 from astrid.core.execution.platform_helpers import (
     PROCESS_CONTROL_SUPPORT_ENV,
@@ -75,12 +87,6 @@ from astrid.core.execution.platform_helpers import (
     process_control_support,
 )
 from astrid.core.execution.stall_diagnostics import process_stall_diagnostics
-from astrid.core.execution.host_render_support import (
-    _route_omitted_selector, _defer_readiness, _command_visualize_lease,
-    _invoke_visualize_lease, _render_preflight, _remotion_selected,
-    _refresh_render_record, _recompute_render_selection,
-    _prepare_action_environment, _network_admission,
-)
 from astrid.core.execution.worker_admission import (
     _capability_digest,
     _source_digest_for_roots,
@@ -252,7 +258,9 @@ from astrid.core.execution.thumbnails import (
     extract_thumbnail,
     is_visual_media_type,
 )
-from astrid.core.execution.vibecomfy_engine_adapter import selected_birth_matches as _selected_birth_matches
+from astrid.core.execution.vibecomfy_engine_adapter import (
+    selected_birth_matches as _selected_birth_matches,
+)
 from astrid.core.execution.warm_hold import DEFAULT_IDLE_SECONDS, WarmHolds, WarmLease, idle_seconds
 from astrid.core.foundation.hash import sha256_file
 from astrid.core.generation.engine_local_endpoint import LOCAL_ENGINE_HOST_ENV
@@ -17655,7 +17663,7 @@ class _NativeEngineGraph:
         launch = self.profile["engine_launch"]
         listener_identity = default_process_identity(listener_pid)
         from astrid.core.execution.vibecomfy_engine_adapter import verify_registry_parent
-        verify_registry_parent(self.process, listener_pid, self.custody._handles[listener_pid][0])
+        verify_registry_parent(self.process, listener_pid, cast(Any, self.custody)._handles[listener_pid][0])
         if (data["pid"] != str(self.process.pid) or data["comfy_pid"] != str(listener_pid)
                 or data["url"] != self.profile["engine_endpoint"] or marker.get("launch_token") != nonce
                 or marker.get("pid") != self.process.pid or marker.get("url") != data["url"]
@@ -17670,7 +17678,7 @@ class _NativeEngineGraph:
             observation = subprocess.run(["lsof", *(["-O"] if sys.platform == "darwin" else []), "-nP", "-a", "-p", str(listener_pid), "-iTCP:" + str(endpoint.port), "-sTCP:LISTEN"], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=2, check=False)
             if observation.returncode != 0 or f":{endpoint.port} (LISTEN)" not in observation.stdout:
                 raise HostError("selected listener socket ownership is uncertain")
-        verify_registry_parent(self.process, listener_pid, self.custody._handles[listener_pid][0])
+        verify_registry_parent(self.process, listener_pid, cast(Any, self.custody)._handles[listener_pid][0])
         for broker in (self.engine, self.listener):
             if broker.state == "sealed":
                 broker.bind_ready_token(expected_pid=int(broker.registration["pid"]), expected_identity=broker.registration["identity"])

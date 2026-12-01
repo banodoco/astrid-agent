@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import errno
 import json
 import os
 import re
 import select
-import signal
 import subprocess
 import sys
 import time
@@ -15,7 +13,7 @@ from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from runtime_protocol import platform, process_binding
 
@@ -32,8 +30,11 @@ from astrid.core.execution.custody_broker import (
     _ps_lstart_birth,
 )
 from astrid.core.execution.platform_helpers import (
-    _eligible_linux_clock, _linux_private_selectors, _read_linux_clock,
-    _scoped_linux_census_complete, _scoped_linux_rows_excludable,
+    _eligible_linux_clock,
+    _linux_private_selectors,
+    _read_linux_clock,
+    _scoped_linux_census_complete,
+    _scoped_linux_rows_excludable,
 )
 
 
@@ -798,7 +799,7 @@ def _tree_members(
                 clock = None if entry is not None and entry[0] == info.birth else getattr(snapshot, "topology_clock", None)
                 _remember_linux_birth(custody, info.pid, info.birth, clock)
                 if not edge_live:
-                    snapshot.declined_edges.add(info.pid)
+                    cast(Any, snapshot).declined_edges.add(info.pid)
                     continue  # Keep the first row for broker reconciliation; do not traverse it.
             pending.append(info.pid)
     return {
