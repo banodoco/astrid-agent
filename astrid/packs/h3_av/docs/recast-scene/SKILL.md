@@ -24,8 +24,7 @@ path and reconcile before checking in. At each session start, show the same
 document again and use a fresh checkout for changes. Import source footage not
 already in project media with `astrid media import FILE --project P --json`;
 record its media ID with checklist item S0.7. Track setup with checklist
-items S0.1–S0.8. Look at what changed, report it and anything you could not
-check, and ask for feedback. Apply the chosen cadence as described in [Look, report, get feedback](#look-report-get-feedback).
+items S0.1–S0.8. At the cadence recorded in the checklist, use [Look, report, get feedback](#look-report-get-feedback).
 
 ## S1 — Sequencing
 
@@ -35,8 +34,7 @@ cut on the source timeline with temporary voice and source footage or stills.
 Watch and revise the order and timing together. Ask the creator to approve the
 script and low-fidelity timeline revision before mapping the cut. Record the
 S1 decision in the checklist; keep unresolved creative choices visible there.
-Track this stage with checklist items S1.1–S1.5. Look at the cut, report what
-changed and what you could not check, and ask for feedback using [Look, report, get feedback](#look-report-get-feedback).
+Track this stage with checklist items S1.1–S1.5. At the cadence recorded in the checklist, use [Look, report, get feedback](#look-report-get-feedback).
 
 ## S2 — Map the cut and structure
 
@@ -53,8 +51,7 @@ shot write a [shot plan](../../../timeline/docs/shots/SKILL.md#shot-plans) with
 the on-screen people, line label, intent, check and inputs (references, masks
 and voice slice as available). The `line` is a label; put the actual script in
 the shot's `voiceover_script` text. Use the S2 checklist items to track the map
-and plans. Track this stage with checklist items S2.1–S2.4. Look at the map
-and plans, report what changed and what you could not check, and ask for feedback using [Look, report, get feedback](#look-report-get-feedback).
+and plans. Track this stage with checklist items S2.1–S2.4. At the cadence recorded in the checklist, use [Look, report, get feedback](#look-report-get-feedback).
 
 ## S3 — Choose a method
 
@@ -92,8 +89,8 @@ check, inputs and `status=planned` in each shot plan, including `K`. One candida
 take must cover **every** planned method before `take_ready` or approval; record
 its verified `covers` in the plan. A `K` shot needs no take. Review the S3
 choices with the creator and record the gate decision in the checklist. Track
-this stage with checklist items S3.1–S3.2. Look at the method choices, report
-what changed and what you could not check, and ask for feedback using [Look, report, get feedback](#look-report-get-feedback).
+this stage with checklist items S3.1–S3.2. At the cadence recorded in the
+checklist, use [Look, report, get feedback](#look-report-get-feedback).
 
 ## S4 — Source material
 
@@ -130,8 +127,8 @@ audio replacement over the remaining matching span; dry-run it. Check the
 delivered audio level and picture. A lossy source clip does not preserve the
 original still bit for bit. Review the source-material choices with the creator
 and record the S4 gate decision once in the feedback log. Track this stage with
-checklist items S4.1–S4.4. Look at the source material, report what changed and
-what you could not check, and ask for feedback using [Look, report, get feedback](#look-report-get-feedback).
+checklist items S4.1–S4.4. At the cadence recorded in the checklist, use
+[Look, report, get feedback](#look-report-get-feedback).
 
 ## S5 — Voice track
 
@@ -140,8 +137,7 @@ truncating a line to fit. Listen to the performance and select the voice media
 and ranges for each shot in `inputs.voice`; a long recording can be sliced, or
 a voice-led continuation can supply the performance. Reference stills and the
 work needed to get the voice can happen before this gate. Ask the person to
-approve the voice track and timing before making final picture takes. Track this stage with checklist items S5.1–S5.2. Look
-at the voice track, report what changed and what you could not check, and ask for feedback using [Look, report, get feedback](#look-report-get-feedback).
+approve the voice track and timing before making final picture takes. Track this stage with checklist items S5.1–S5.2. At the cadence recorded in the checklist, use [Look, report, get feedback](#look-report-get-feedback).
 
 ## S6 — Takes
 
@@ -160,8 +156,9 @@ Work in scene order, one shot at a time. For each:
    the take and its verified method coverage in the shot plan; keep the shot in
    progress until a take covers every planned method. The person approves the
    take in the shot plan. At assembly, trim a continuation's lead-in if the
-   preceding line already plays, so it is not heard twice. Track this stage with checklist items S6.1–S6.2. Look at
-the takes, report what changed and what you could not check, and ask for feedback using [Look, report, get feedback](#look-report-get-feedback).
+   preceding line already plays, so it is not heard twice.
+
+Track this stage with checklist items S6.1–S6.2. At the cadence recorded in the checklist, use [Look, report, get feedback](#look-report-get-feedback).
 
 ## S7 — Edit
 
@@ -182,7 +179,7 @@ Resolve every `unplanned`, `invalid` and `not_approved` item before edit lock.
 and ask for explicit approval of the named revision before edit lock. The S5
 voice gate protects making final picture takes; edit lock follows assembly
 and protects the sound pass. Track this stage with checklist items S7.1–S7.6.
-Look at the edit, report what changed and what you could not check, and ask for feedback using [Look, report, get feedback](#look-report-get-feedback).
+At the cadence recorded in the checklist, use [Look, report, get feedback](#look-report-get-feedback).
 
 ## S8 — Sound
 
@@ -227,7 +224,7 @@ cleared for use. The generation pack's `Generate Audio` action currently
 supports music; its SFX mode is reserved and not implemented. Generate SFX
 through a separate pack only if one is installed. Ask for explicit approval
 of the named mixed revision at the mix gate before final review. Track this stage with checklist items S8.1–S8.3.
-Listen to the mix, report what changed and what you could not check, and ask for feedback using [Look, report, get feedback](#look-report-get-feedback).
+At the cadence recorded in the checklist, use [Look, report, get feedback](#look-report-get-feedback).
 
 ## S9 — Final review and delivery
 
@@ -240,8 +237,7 @@ the named final revision (or rendered media ID); silence is not approval.
 Record delivery destination and the delivered revision or media ID; agree its
 format, aspect ratio, platform, and destination, add captions if wanted, and
 archive the approved revision. Track this stage
-with checklist items S9.1–S9.5. Look at the final scene, report what changed
-and what you could not check, and ask for feedback using [Look, report, get feedback](#look-report-get-feedback).
+with checklist items S9.1–S9.5. At the cadence recorded in the checklist, use [Look, report, get feedback](#look-report-get-feedback).
 
 ## S10 — Close-out
 
@@ -251,8 +247,7 @@ the shot plans and checklist pointing to the same final revision; retain the
 document for the next session so the work can be resumed without duplicating
 the scene checklist. Record what the skill got wrong and what you fixed, or
 file an issue for anything left unresolved. Track close-out with checklist
-items S10.1–S10.3. Look over the close-out, report what changed, and ask for
-feedback using [Look, report, get feedback](#look-report-get-feedback).
+items S10.1–S10.3. At the cadence recorded in the checklist, use [Look, report, get feedback](#look-report-get-feedback).
 
 ## Look, report, get feedback
 
