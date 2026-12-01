@@ -815,8 +815,8 @@ def test_a_completed_render_prints_its_video_handle(capsys) -> None:
     assert rc == 0
     data = json.loads(capsys.readouterr().out)["data"]
     assert data["video"] == "run:R-1/video#0"
-    # Plan 59 emits a shell-quoted materialization command (33ac96188).
-    assert data["export"] == "media open --project demo 'run:R-1/video#0' --materialize --cache-root ./rendered-video"
+    # The export hint names the render run, which `runs open` resolves.
+    assert data["export"] == "runs open R-1 --project demo --no-open"
 
 
 def test_timelines_render_detach_is_explicit_and_truthfully_labeled(capsys) -> None:
@@ -1981,6 +1981,57 @@ def test_timelines_show_allows_runtime_selected_scope(capsys) -> None:
     assert client.calls[0][1]["project"] is None
     assert client.calls[0][1]["ref"] is None
     assert json.loads(capsys.readouterr().out)["ok"] is True
+
+
+def test_timelines_show_json_page_flags_follow_inspection_cursors(capsys) -> None:
+    calls = []
+
+    class _Timelines:
+        def open_composition(self, project, ref, **kwargs):
+            calls.append(kwargs)
+            page = len(calls)
+            return DomainResult.success({
+                "kind": "timeline-inspection", "clips": [{"clip_id": f"clip-{page}"}],
+                "page": {"returned_clips": 1},
+                "pagination": {"next_cursor": "cursor-2" if page == 1 else None},
+            })
+
+    class _Client:
+        timelines = _Timelines()
+
+    assert _run("timelines", ["show", "--project", "demo", "main", "--json",
+                              "--page", "2", "--page-size", "25"], client=_Client()) == 0
+    output = json.loads(capsys.readouterr().out)
+    assert len(calls) == 2
+    assert calls[0]["limit"] == calls[1]["limit"] == 25
+    assert calls[0]["cursor"] is None
+    assert calls[1]["cursor"] == "cursor-2"
+    assert output["data"]["clips"] == [{"clip_id": "clip-2"}]
+
+
+def test_timelines_show_json_page_past_last_returns_empty_page(capsys) -> None:
+    calls = []
+
+    class _Timelines:
+        def open_composition(self, project, ref, **kwargs):
+            calls.append(kwargs)
+            page = len(calls)
+            return DomainResult.success({
+                "kind": "timeline-inspection", "clips": [{"clip_id": f"clip-{page}"}],
+                "page": {"returned_clips": 1},
+                "pagination": {"next_cursor": f"cursor-{page + 1}" if page < 3 else None},
+            })
+
+    class _Client:
+        timelines = _Timelines()
+
+    assert _run("timelines", ["show", "--project", "demo", "main", "--json",
+                              "--page", "9", "--page-size", "25"], client=_Client()) == 0
+    output = json.loads(capsys.readouterr().out)
+    assert len(calls) == 3
+    assert output["data"]["clips"] == []
+    assert output["data"]["page"]["returned_clips"] == 0
+    assert output["data"]["pagination"]["next_cursor"] is None
 
 
 def test_timelines_show_summary_is_bounded_and_keeps_clip_timing(capsys) -> None:

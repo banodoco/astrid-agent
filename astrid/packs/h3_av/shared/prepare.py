@@ -12,7 +12,7 @@ from contextvars import ContextVar
 from dataclasses import asdict
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, cast
 
 from .errors import CompilationError, PreparationError
 from .generation import _BUILDER_SLOT_VALUES, DEFAULT_SIZE, LIMITS
@@ -692,7 +692,7 @@ def schedule_from_job(preparation: Mapping[str, Any]) -> dict[str, Any]:
         for start, end in zip(boundaries, boundaries[1:]):
             if start >= count or end <= start:
                 continue
-            keep = any(a <= start and end <= b for a, b in kept) and not any(a <= start and end <= b for a, b in partial)
+            keep = any(a <= start and end <= b for a, b in cast(Any, kept)) and not any(a <= start and end <= b for a, b in cast(Any, partial))
             target = protected if keep else generated
             interval = [float(Fraction(start, clock)), float(Fraction(end, clock))]
             if target and target[-1][1] == interval[0]:
@@ -1807,7 +1807,7 @@ def prepare_request(
                                           (frozen_source or {}).get("contribution_snapshot")))
         except CompilationError as exc:
             manifest.update(status="blocked_until_compilation", runtime_submission="blocked_until_compilation")
-            exc.preparation = manifest
+            cast(Any, exc).preparation = manifest
             raise
         if manifest["status"] == "prepared":
             from .compose import CompositionError, _exact_delivery_audio_clock

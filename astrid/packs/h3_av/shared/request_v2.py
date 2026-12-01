@@ -25,6 +25,7 @@ from .request import (
 FPS = Fraction(24, 1)
 SAMPLE_RATE = 48000
 PROFILE = "h3_av.native.v2"
+
 CHARACTER_SWAP_ID = "character_swap_v1"
 _NATIVE_SAMPLERS = frozenset({
     "euler", "euler_cfg_pp", "euler_ancestral", "euler_ancestral_cfg_pp",

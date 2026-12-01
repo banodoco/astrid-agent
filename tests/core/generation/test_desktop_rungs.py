@@ -169,7 +169,8 @@ def test_classifier_to_ladder(case, rung, reason):
     if case == "stale":
         assert action["alternative"] == {
             "kind": "separate_copy", "owner": "plan-94", "available": False,
-            "step": "Set up a separate copy of ComfyUI, with your consent.",
+            "step": "Managed ComfyUI install is not available in Release 16. "
+                    "For a separate copy, manually install and start your own ComfyUI.",
         }
     if case == "incomplete":
         assert ladder["rungs"][0]["state"] == "unchecked"

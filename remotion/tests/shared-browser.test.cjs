@@ -7,7 +7,7 @@ const {test} = require('node:test');
 
 // Pure module: no renderer, Chromium or network. The Remotion version comes from a
 // fake installed package under a temp project root.
-const {sharedBrowserExecutable, browserRelativePath, BROWSER_ENV} = require('../shared-browser.mjs');
+const {sharedBrowserExecutable, sharedBrowserRoot, browserRelativePath, BROWSER_ENV} = require('../shared-browser.mjs');
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shared-browser-'));
 const project = path.join(tmp, 'project');
@@ -92,7 +92,7 @@ test('unsupported platform fetch prints one note and never calls ensureBrowser',
   const result = spawnSync(process.execPath, ['--require', preload, 'scripts/fetch-shared-browser.mjs'], {
     cwd: remotion,
     encoding: 'utf8',
-    env: {...process.env, HOME: path.join(fixture, 'home'), USERPROFILE: path.join(fixture, 'home')},
+    env: {...process.env, HOME: path.join(fixture, 'home'), USERPROFILE: path.join(fixture, 'home'), XDG_CACHE_HOME: '', LOCALAPPDATA: path.join(fixture, 'home', 'AppData', 'Local')},
   });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, '');
@@ -146,7 +146,7 @@ test('cross-volume staging copies the downloaded browser after rename returns EX
   const renderer = path.join(remotion, 'node_modules', '@remotion', 'renderer');
   const downloaded = path.join(remotion, 'node_modules', '.remotion', 'chrome-headless-shell');
   const downloadedExecutable = path.join(downloaded, browserRelativePath().replace(/^chrome-headless-shell[/\\]/, ''));
-  const sharedRoot = path.join(fixture, 'home', 'Library', 'Caches', 'astrid-remotion-browser');
+  const sharedRoot = sharedBrowserRoot({env: {}, home: path.join(fixture, 'home')});
   const sharedBrowserDir = path.join(sharedRoot, '4.0.509', 'chrome-headless-shell');
   const expectedSharedExecutable = path.join(sharedBrowserDir, browserRelativePath().replace(/^chrome-headless-shell[/\\]/, ''));
   const preload = path.join(fixture, 'exdev.cjs');
@@ -166,7 +166,7 @@ test('cross-volume staging copies the downloaded browser after rename returns EX
   const result = spawnSync(process.execPath, ['--require', preload, 'scripts/fetch-shared-browser.mjs'], {
     cwd: remotion,
     encoding: 'utf8',
-    env: {...process.env, HOME: path.join(fixture, 'home'), USERPROFILE: path.join(fixture, 'home')},
+    env: {...process.env, HOME: path.join(fixture, 'home'), USERPROFILE: path.join(fixture, 'home'), XDG_CACHE_HOME: '', LOCALAPPDATA: path.join(fixture, 'home', 'AppData', 'Local')},
   });
 
   assert.equal(result.status, 0, result.stderr);
@@ -191,4 +191,13 @@ test('native ESM defaults to the module Remotion project, independent of cwd', (
   const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], {cwd: tmp, encoding: 'utf8'});
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout.trim(), browser);
+});
+
+test('cache root is platform-appropriate', () => {
+  assert.equal(sharedBrowserRoot({platform: 'darwin', env: {}, home: '/Users/a'}), '/Users/a/Library/Caches/astrid-remotion-browser');
+  assert.equal(sharedBrowserRoot({platform: 'linux', env: {}, home: '/home/a'}), '/home/a/.cache/astrid-remotion-browser');
+  assert.equal(sharedBrowserRoot({platform: 'linux', env: {XDG_CACHE_HOME: '/x/cache'}, home: '/home/a'}), '/x/cache/astrid-remotion-browser');
+  assert.equal(sharedBrowserRoot({platform: 'linux', env: {XDG_CACHE_HOME: 'relative'}, home: '/home/a'}), '/home/a/.cache/astrid-remotion-browser');
+  assert.equal(sharedBrowserRoot({platform: 'win32', env: {LOCALAPPDATA: 'C:\\Users\\a\\AppData\\Local'}, home: 'C:\\Users\\a'}), 'C:\\Users\\a\\AppData\\Local\\astrid-remotion-browser');
+  assert.equal(sharedBrowserRoot({platform: 'win32', env: {}, home: 'C:\\Users\\a'}), 'C:\\Users\\a\\AppData\\Local\\astrid-remotion-browser');
 });
