@@ -4213,12 +4213,21 @@ def test_selected_host_fact_rejects_unbound_request_before_any_helper(change):
 
 
 @pytest.mark.parametrize("change", ["unknown-pid", "bool-pid", "different-birth", "changed-token", "changed-source"])
-def test_selected_host_fact_rejects_unknown_or_changed_retained_fact(change):
-    graph, frame, actor, calls, values, target, _ = _selected_source_fact_graph()
+def test_selected_host_fact_rejects_unknown_or_changed_retained_fact(change, monkeypatch):
+    graph, frame, actor, calls, values, target, listener = _selected_source_fact_graph()
+    if sys.platform.startswith("linux") and change in {"changed-token", "different-birth"}:
+        from astrid.core.execution import process_group as groups
+        scope = ";boot:12345678-1234-4234-8234-123456789abc;pidns:42"
+        target["birth_id"] = "proc-start-ticks:201" + scope
+        listener["birth_id"] = "proc-start-ticks:202" + scope
+        values["_process_start_identity"] = "202"
+        native = groups.platform.process_identity
+        monkeypatch.setattr(groups.platform, "process_identity",
+                            lambda pid: dict(listener) if pid == 202 else native(pid))
     frame.update(fact="_process_start_identity", pid=202)
     if change == "unknown-pid": frame["pid"] = 203
     elif change == "bool-pid": frame["pid"] = True
-    elif change == "different-birth": values["_process_start_identity"] = "other-birth"
+    elif change == "different-birth": values["_process_start_identity"] = "203" if sys.platform.startswith("linux") else "other-birth"
     elif change == "changed-token":
         original = graph._source_observer.observe
         def changed(fact, pid):

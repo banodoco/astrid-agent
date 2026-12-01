@@ -1701,12 +1701,24 @@ def test_native_engine_graph_listener_commands_keep_platform_timeout_and_parsing
         monkeypatch.setattr(gh, "_is_posix", lambda: False, raising=False)
     root = tmp_path / "engine"; root.mkdir()
     birth = "ps-lstart:Mon Oct 12 20:00:00 2026"
+    registry_birth = birth
+    if platform == "linux" and phase == "registry":
+        from astrid.core.execution import process_group as groups
+        birth = "proc-start-ticks:5;boot:12345678-1234-4234-8234-123456789abc;pidns:42"
+        registry_birth = "5"
+        native = groups.platform.process_identity
+        identities = {
+            pid: {"pid": pid, "birth_id": birth, "parent_pid": parent, "uid": 501}
+            for pid, parent in ((910001, 1), (910002, 910001))
+        }
+        monkeypatch.setattr(groups.platform, "process_identity",
+                            lambda pid: dict(identities[pid]) if pid in identities else native(pid))
     config = b"{}"; digest = "sha256:" + hashlib.sha256(config).hexdigest()
-    for name, value in [("pid", "910001"), ("comfy_pid", "910002"), ("comfy_process_start_identity", birth),
+    for name, value in [("pid", "910001"), ("comfy_pid", "910002"), ("comfy_process_start_identity", registry_birth),
             ("url", "http://127.0.0.1:8188"), ("source_revision", "revision"), ("source_content_digest", "content")]:
         (root / name).write_text(value)
     (root / "config.json").write_bytes(config)
-    (root / "launch.json").write_text(json.dumps({"launch_token":"nonce", "pid":910001, "url":"http://127.0.0.1:8188", "process_start_identity":birth}))
+    (root / "launch.json").write_text(json.dumps({"launch_token":"nonce", "pid":910001, "url":"http://127.0.0.1:8188", "process_start_identity":registry_birth}))
     reference = {"generation":1,"target":{"pid":910001}}
     broker = SimpleNamespace(state="ready-bound", channel=None, role_authority=SimpleNamespace(reference=lambda:reference))
     graph = gh._NativeEngineGraph.__new__(gh._NativeEngineGraph)

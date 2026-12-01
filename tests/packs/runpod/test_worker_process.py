@@ -33,6 +33,17 @@ def pidfd_probe(monkeypatch: Any) -> dict[str, Any]:
 EVIDENCE = "sha256:" + "e" * 64
 
 
+def _record_fake_pidfd_close(monkeypatch, record):
+    real_close = os.close
+
+    def close(fd):
+        if fd == 77:
+            return record(fd)
+        return real_close(fd)
+
+    monkeypatch.setattr(os, "close", close)
+
+
 @pytest.mark.parametrize("acl_allows", [True, False])
 def test_private_dir_uses_acl_and_only_secures_new_directories(tmp_path, monkeypatch, acl_allows):
     path = tmp_path / "owner-root"
@@ -228,7 +239,7 @@ def test_stop_pins_process_and_never_signals_after_identity_drift(
     monkeypatch.setattr(
         subject.platform, "pidfd_send_signal", lambda *args: events.append(("signal", args)), raising=False
     )
-    monkeypatch.setattr(os, "close", lambda fd: events.append(("close", fd)))
+    _record_fake_pidfd_close(monkeypatch, lambda fd: events.append(("close", fd)))
     states = iter(["same", "different"])
     monkeypatch.setattr(subject, "_exact_incarnation_state", lambda _handle: next(states))
     result = subject.stop_owned_process(owned)
@@ -265,7 +276,7 @@ def test_stop_native_pidfd_failure_keeps_exact_handle_and_closes_it(
     monkeypatch.setattr(subject, "_exact_incarnation_state", lambda _: "same")
     monkeypatch.setattr(subject, "observe_owned_process", lambda _: {"observed": True})
     closed = Mock()
-    monkeypatch.setattr(subject.os, "close", closed)
+    _record_fake_pidfd_close(monkeypatch, closed)
     if operation == "open":
         with pytest.raises(subject.WorkerProcessError, match="could not be pinned"):
             subject.stop_owned_process(handle(tmp_path))
@@ -294,7 +305,7 @@ def test_stop_refuses_owner_identity_failure_after_pinning(tmp_path: Path, monke
     opened, sent, closed = Mock(return_value=77), Mock(), Mock()
     monkeypatch.setattr(subject.platform, "pidfd_open", opened)
     monkeypatch.setattr(subject.platform, "pidfd_send_signal", sent)
-    monkeypatch.setattr(subject.os, "close", closed)
+    _record_fake_pidfd_close(monkeypatch, closed)
     monkeypatch.setattr(subject, "_exact_incarnation_state", lambda _: "same")
     monkeypatch.setattr(subject, "observe_owned_process", Mock(side_effect=subject.WorkerProcessError("identity differs")))
     with pytest.raises(subject.WorkerProcessError, match="identity differs"):
@@ -741,7 +752,7 @@ def test_stop_requires_pinned_exit_proof_before_stopped_receipt(
     monkeypatch.setattr(
         subject.platform, "pidfd_send_signal", lambda fd, sig: events.append(("signal", fd)), raising=False
     )
-    monkeypatch.setattr(os, "close", lambda fd: events.append(("close", fd)))
+    _record_fake_pidfd_close(monkeypatch, lambda fd: events.append(("close", fd)))
     monkeypatch.setattr(subject, "observe_owned_process", lambda value: {"observed": True})
     monkeypatch.setattr(
         subject.select,

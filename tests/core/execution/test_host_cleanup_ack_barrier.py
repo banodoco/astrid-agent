@@ -128,7 +128,7 @@ def test_failed_cleanup_ack_does_not_release_exit_barrier(monkeypatch):
     preparation = host.LocalExecutionPreparation(operation_id="op", channel_id="ch")
     preparation._control_cleanup_done.clear()
     monkeypatch.setattr(custody.AuthenticatedCleanupActor, "private_peer",
-                        staticmethod(lambda sock: SimpleNamespace()))
+                        staticmethod(lambda sock: SimpleNamespace(verify=lambda: {}, close=lambda: None)))
     monkeypatch.setattr(preparation, "dispatch", lambda frame: {"status": "cleaned"})
     def fail_send(sock, reply):
         raise BrokenPipeError("closed cleanup receiver")
