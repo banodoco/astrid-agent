@@ -39,8 +39,8 @@ class ModelAction:
     target: SelectedTarget
     destination: str
     source_url: str | None
-    bytes: int
-    sha256: str
+    bytes: int | None
+    sha256: str | None
     policy: str = "locked_sha256"
 
 
@@ -58,7 +58,7 @@ def locked_action(target: SelectedTarget, model: ModelSpec) -> ModelAction:
     return ModelAction(target, relative.as_posix(), _strip_download_true(source), model.bytes, model.sha256)
 
 
-def engine_action(target: SelectedTarget, row: dict[str, Any]) -> ModelAction:
+def engine_action(target: SelectedTarget, row: dict[str, Any], *, allow_observed=False) -> ModelAction:
     if "target_path" in row:
         raise IntegrityError("Selected custom-node destination is not bound to the model target")
     # Preserve the selected manifest's exact destination; do not derive it
@@ -70,6 +70,20 @@ def engine_action(target: SelectedTarget, row: dict[str, Any]) -> ModelAction:
     relative = _safe_relative(destination)
     digest = row.get("sha256")
     size = row.get("size")
+    if allow_observed and digest in (None, ""):
+        from urllib.parse import urlsplit
+        from vibecomfy.model_assets import _strip_download_true
+
+        source = row.get("url")
+        if not isinstance(source, str):
+            raise ModelLockValidationError("Selected URL-only model has no bound source")
+        parsed = urlsplit(source)
+        if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+                or parsed.password is not None or parsed.fragment):
+            raise ModelLockValidationError("model URL must be credential-free HTTPS")
+        if size is not None and (type(size) is not int or size <= 0):
+            raise ModelLockValidationError("model byte count must be a positive integer")
+        return ModelAction(target, relative.as_posix(), _strip_download_true(source), size, None, "observed_url")
     if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest.removeprefix("sha256:")):
         raise ModelLockValidationError("model SHA-256 must be 64 lowercase hexadecimal characters")
     digest = digest.removeprefix("sha256:")
@@ -118,7 +132,7 @@ def workflow_sources(workflow):
     return sources
 
 
-def engine_actions(target: SelectedTarget, manifest: dict[str, Any], sources=None) -> tuple[ModelAction, ...]:
+def engine_actions(target: SelectedTarget, manifest: dict[str, Any], sources=None, *, allow_observed=False) -> tuple[ModelAction, ...]:
     if manifest.get("models_root") != target.models_root:
         raise IntegrityError("Selected target model destination root changed")
     actions = []
@@ -130,7 +144,7 @@ def engine_actions(target: SelectedTarget, manifest: dict[str, Any], sources=Non
             if len(identity) > 2 and identity[2]:
                 raise IntegrityError("Selected custom-node destination is not bound to the model target")
             row = {**row, "url": identity[1]}
-        actions.append(engine_action(target, row))
+        actions.append(engine_action(target, row, allow_observed=allow_observed))
     return canonical_actions(actions)
 
 
@@ -152,11 +166,40 @@ def require_current_target(target: SelectedTarget) -> None:
             raise IntegrityError("Selected target receipt changed")
 
 
+def observed_receipt(action: ModelAction):
+    """Report a current resolution receipt, not a publisher-supplied digest."""
+    import json
+    from vibecomfy import fetch
+    from .asset_alignment import _safe_path
+
+    root, path = _root_and_destination(action.target.models_root, _safe_relative(action.destination))
+    _safe_path(root, path)
+    if not path.is_file():
+        return None
+    receipt_path = _safe_path(root, fetch._verification_receipt_path(path, root=root))
+    try:
+        witness = json.loads(receipt_path.read_text(encoding="utf-8"))
+        if (not isinstance(witness, dict) or witness.get("fetch_url") != action.source_url
+                or witness.get("stat") != fetch._model_stat_fingerprint(path)
+                or not re.fullmatch(r"[0-9a-f]{64}", witness.get("observed_sha256") or "")
+                or action.bytes not in (None, witness.get("size_bytes"))):
+            return None
+        entry = {"name": path.name, "subdir": path.parent.relative_to(root).as_posix(),
+                 "url": witness["requested_url"], "hf_revision": witness.get("hf_revision")}
+        return fetch.read_resolution_receipt(entry, root=root)
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+
+
 def observe_action(action: ModelAction, *, deadline: float, observer=None) -> ModelObservation:
     from .asset_alignment import _safe_path
 
     root, path = _root_and_destination(action.target.models_root, _safe_relative(action.destination))
     _safe_path(root, path)
+    if action.policy == "observed_url":
+        if not path.exists():
+            return ModelObservation(action, path, "missing")
+        return ModelObservation(action, path, "observed" if observed_receipt(action) else "mismatch")
     if observer is not None:
         # Managed preparation owns its deadline, cancellation and configured
         # model-verification policy (including any verified unchanged receipt).
@@ -178,9 +221,10 @@ class SelectedModels:
     target: SelectedTarget
     actions: tuple[ModelAction, ...]
     missing: frozenset[str]
+    allow_observed: bool = False
 
     @classmethod
-    def inspect(cls, target, manifest, mode, sources, deadline, observer):
+    def inspect(cls, target, manifest, mode, sources, deadline, observer, *, allow_observed=False):
         import time
 
         require_current_target(target)
@@ -188,27 +232,46 @@ class SelectedModels:
             raise IntegrityError("Selected target model destination root changed")
         if mode == "trust":
             return cls(target, (), frozenset())
-        actions = engine_actions(target, manifest, sources)
+        actions = engine_actions(target, manifest, sources, allow_observed=allow_observed)
         missing = set()
         if deadline is None:
             deadline = time.monotonic() + 3600
         for action in actions:
             status = observe_action(action, deadline=deadline, observer=observer).status
             if status == "mismatch":
+                if action.policy == "observed_url":
+                    raise IntegrityError("Existing URL-only model has no matching observed receipt: " + action.destination)
                 raise IntegrityError("managed model bytes differ from the declared digest: "
                                      + Path(action.destination).name)
             if status == "missing":
                 missing.add(action.destination)
-        return cls(target, actions, frozenset(missing))
+        return cls(target, actions, frozenset(missing), allow_observed)
 
     def revalidate(self, target, placement, manifest, sources):
         current = SelectedTarget.from_managed(target, placement_class=placement)
         require_current_target(self.target)
         if current != self.target:
             raise IntegrityError("Selected target, model source or destination changed")
-        require_same_actions(self.actions, engine_actions(current, manifest, sources))
+        require_same_actions(self.actions, engine_actions(current, manifest, sources, allow_observed=self.allow_observed))
 
     def fetch_missing(self, transport):
         if not callable(transport):
             raise IntegrityError("Selected model fetch has no bound target transport")
         transport(tuple(action for action in self.actions if action.destination in self.missing))
+
+
+    def report_observed(self, result, *, require_all=False):
+        rows = [action for action in self.actions if action.policy == "observed_url"]
+        if not rows:
+            return
+        result["verified"] = False
+        receipts = {}
+        for action in rows:
+            receipt = observed_receipt(action)
+            if receipt is None:
+                if require_all:
+                    raise IntegrityError("Selected URL-only model has no matching observed receipt: " + action.destination)
+                continue
+            receipts[action.destination] = {"observed_sha256": receipt["observed_sha256"],
+                                            "size_bytes": receipt["size_bytes"]}
+        result["observed_receipts"] = receipts

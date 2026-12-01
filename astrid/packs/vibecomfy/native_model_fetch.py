@@ -2,7 +2,7 @@
 
 
 def run_selected_fetch(workflow, actions, capsule, deadline, *, transfer, target_type, action_type,
-                       safe_relative, root_and_destination, check_deadline):
+                       safe_relative, root_and_destination, check_deadline, direct=False):
     """Run in the owned interpreter. A portable manifest alone cannot select a writer."""
     import hashlib
     import json
@@ -19,21 +19,34 @@ def run_selected_fetch(workflow, actions, capsule, deadline, *, transfer, target
     if not actions or workflow not in capsule:
         raise ValueError("managed fetch has no selected actions or canonical capsule")
     target = target_type(**actions[0]["target"])
-    configuration = json.loads(os.environ["VIBECOMFY_COMFY_CONFIGURATION"])
+    configuration = None if direct else json.loads(os.environ["VIBECOMFY_COMFY_CONFIGURATION"])
     receipt = Path(target.root) / ".astrid-engine/install.json"
 
     def check():
         check_deadline(deadline)
-        if (str(Path(target.root) / "runtime") != configuration["runtime_root"]
+        if direct:
+            roots = fetch.resolve_asset_roots()
+            nodes = os.environ.get("VIBECOMFY_CUSTOM_NODES_DIR", str(roots.comfyui / "custom_nodes"))
+            if (target.interpreter != sys.executable or target.models_root != str(roots.models)
+                    or target.custom_nodes_root != nodes):
+                raise ValueError("direct fetch selected target changed")
+        elif (str(Path(target.root) / "runtime") != configuration["runtime_root"]
                 or target.interpreter != configuration["python"] or target.interpreter != sys.executable
                 or target.models_root != configuration["models_root"]
                 or target.models_root != os.environ["VIBECOMFY_MODELS_ROOT"]
                 or target.custom_nodes_root != os.environ["VIBECOMFY_CUSTOM_NODES_DIR"]
                 or not target.receipt_sha256):
             raise ValueError("managed fetch selected target changed")
-        for path, digest in [(receipt, target.receipt_sha256), *((Path(p), h) for p, h in capsule.items())]:
-            if (not path.is_absolute() or any(p.is_symlink() for p in (path, *path.parents))
-                    or not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest):
+        members = [(Path(p), h) for p, h in capsule.items()]
+        if not direct or target.receipt_sha256:
+            members.append((receipt, target.receipt_sha256))
+        for path, digest in members:
+            if not path.is_absolute() or any(p.is_symlink() for p in (path, *path.parents)):
+                raise ValueError("managed fetch receipt or canonical capsule changed")
+            if direct and digest is None and path != Path(workflow):
+                if path.exists():
+                    raise ValueError("direct fetch canonical capsule changed")
+            elif not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
                 raise ValueError("managed fetch receipt or canonical capsule changed")
 
     check()
@@ -55,6 +68,8 @@ def run_selected_fetch(workflow, actions, capsule, deadline, *, transfer, target
         entry = declared.get(path)
         # Missing digest or size in the capsule can be supplied by the already
         # verified recipe lock. A declared value can never override that lock.
+        if (action.policy == "observed_url" and not direct):
+            raise ValueError("managed fetch requires a locked digest")
         if (entry is None or "target_path" in entry or not entry.get("url") or not action.source_url
                 or fetch._effective_fetch_url(entry["url"], entry.get("hf_revision")) != action.source_url
                 or (entry.get("sha256") and entry["sha256"].removeprefix("sha256:") != action.sha256)

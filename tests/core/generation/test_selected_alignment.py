@@ -379,3 +379,115 @@ def test_selected_custom_node_destination_not_silently_translated(fake, declarat
         engine.align(manifest, "align")
     assert commands.calls == []
     assert not fake.target.root.exists()
+
+
+def _direct_url_fixture(fake, tmp_path, monkeypatch, *, target_path=None):
+    """Real built-in selected command and native worker; fake HTTP and other commands."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    import vibecomfy
+    from vibecomfy.nodes.core import EmptyImage, SaveImage
+    from vibecomfy.security.provenance import Provenance
+    from vibecomfy.templates import OutputSpec, ReadyMetadata, new_workflow
+    from vibecomfy.workflow_bundle import emit_bundle_with_candidate
+
+    manifest = manifest_for(fake)
+    row = manifest["models"][0]
+    row["sha256"] = row["size"] = None
+    declaration = {"name": row["name"], "subdir": row["subdir"], "url": row["url"]}
+    if target_path is not None:
+        declaration["target_path"] = target_path
+    other = {"name": "unselected.bin", "subdir": row["subdir"], "url": "https://other.invalid/file"}
+    with new_workflow(ReadyMetadata.build(template_id="direct-url", capability="image",
+                                         model_assets=[declaration, other])) as wf:
+        image = EmptyImage(width=16, height=16, batch_size=1, color=0)
+        wf.finalize({}, outputs=[OutputSpec(node=SaveImage(images=image.out("IMAGE"), filename_prefix="test"))])
+    workflow = emit_bundle_with_candidate(wf, tmp_path / "direct.py", Provenance.USER_CONFIRMED, None).python_path
+    monkeypatch.setenv("VIBECOMFY_MODELS_ROOT", str(fake.target.models_root))
+    monkeypatch.setenv("COMFYUI_PATH", str(fake.target.custom_nodes_root.parent))
+    monkeypatch.setenv("VIBECOMFY_CUSTOM_NODES_DIR", str(fake.target.custom_nodes_root))
+    calls = tmp_path / "direct-urls"
+    final = fake.target.models_root / fake.model.destination
+    setup = f"""
+import sys, httpx
+from pathlib import Path
+from contextlib import contextmanager
+sys.path.insert(0, {str(Path(vibecomfy.__file__).resolve().parents[1])!r})
+@contextmanager
+def stream(method, url, **kwargs):
+    assert url == {fake.model.url!r}
+    with Path({str(calls)!r}).open('a') as log:
+        print(url, file=log)
+    yield httpx.Response(200, content={DATA!r}, request=httpx.Request(method, url))
+httpx.stream = stream
+"""
+    fixture = SimpleNamespace(engine=mod.ComfyUIEngine(mod.VibeComfyCommands(str(workflow)),
+        selected_asset_target=fake.target), manifest=manifest, declaration=declaration, final=final,
+        calls=calls, setup=setup, processes=[])
+    run = subprocess.run
+    def native(argv, *, check):
+        if "def run_selected_fetch(" not in argv[2]:
+            return None  # nodes/prepare/doctor: no real installs or engine
+        program = fixture.setup + "\nexec(compile(" + repr(argv[2]) + ", '<direct-fetch>', 'exec'))"
+        completed = run([sys.executable, "-c", program, *argv[3:]], env=os.environ.copy(),
+                        capture_output=True, text=True, timeout=30)
+        fixture.processes.append(completed)
+        if check:
+            completed.check_returncode()
+        return completed
+    monkeypatch.setattr(subprocess, "run", native)
+    return fixture
+
+
+def test_bound_builtin_url_only_reports_observed_receipt_without_locked_claim(fake, tmp_path, monkeypatch):
+    from vibecomfy import fetch
+
+    c = _direct_url_fixture(fake, tmp_path, monkeypatch)
+    assert c.engine.align(c.manifest, "check")["status"] == "missing"
+    assert not c.calls.exists()
+    result = c.engine.align(c.manifest, "align")
+    assert result["fetched"] == [fake.model.destination] and result["verified"] is False
+    assert result["observed_receipts"] == {fake.model.destination: {
+        "observed_sha256": hashlib.sha256(DATA).hexdigest(), "size_bytes": len(DATA)}}
+    assert c.final.read_bytes() == DATA
+    receipt = fetch.read_resolution_receipt(c.declaration, root=fake.target.models_root)
+    assert receipt["observed_sha256"] == hashlib.sha256(DATA).hexdigest()
+    assert c.calls.read_text().splitlines() == [fake.model.url]
+    assert not (c.final.parent / "unselected.bin").exists()
+    warm = c.engine.align(c.manifest, "align")
+    assert warm["fetched"] == [] and warm["observed_receipts"] == result["observed_receipts"]
+    assert len(c.processes) == 1
+    assert c.engine.align(c.manifest, "trust")["verified"] is False
+
+
+@pytest.mark.parametrize("change", ["target", "source", "custom-node", "appeared"])
+def test_bound_builtin_url_only_refuses_wrong_binding_and_no_clobber(fake, tmp_path, monkeypatch, change):
+    import subprocess
+
+    c = _direct_url_fixture(fake, tmp_path, monkeypatch,
+        target_path="custom_nodes/demo/other.bin" if change == "custom-node" else None)
+    if change == "target":
+        monkeypatch.setenv("VIBECOMFY_MODELS_ROOT", str(tmp_path / "other-root"))
+    elif change == "source":
+        c.manifest["models"][0]["url"] += "-changed"
+    elif change == "appeared":
+        c.setup = c.setup.replace("    yield httpx.Response", f"    Path({str(c.final)!r}).write_bytes(b'concurrent')\n    yield httpx.Response")
+    with pytest.raises(subprocess.CalledProcessError):
+        c.engine.align(c.manifest, "align")
+    if change == "appeared":
+        assert c.final.read_bytes() == b"concurrent"
+        assert c.calls.exists()
+    else:
+        assert not c.final.exists() and not c.calls.exists()
+    assert not (tmp_path / "other-root").exists()
+
+
+def test_bound_builtin_url_only_does_not_adopt_unreceipted_existing_bytes(fake, tmp_path, monkeypatch):
+    c = _direct_url_fixture(fake, tmp_path, monkeypatch)
+    c.final.parent.mkdir(parents=True)
+    c.final.write_bytes(DATA)
+    with pytest.raises(IntegrityError, match="no matching observed receipt"):
+        c.engine.align(c.manifest, "align")
+    assert c.final.read_bytes() == DATA and not c.calls.exists()

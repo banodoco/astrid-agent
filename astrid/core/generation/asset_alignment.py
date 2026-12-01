@@ -58,9 +58,10 @@ class ManagedAssetTarget:
     locked_models: tuple[ModelSpec, ...] = ()
     recipe: EngineRecipe | None = None
 
-    def plan_models(self, manifest, mode, *, placement, sources, deadline, observer):
+    def plan_models(self, manifest, mode, *, placement, sources, deadline, observer, allow_observed=False):
         target = selected_actions.SelectedTarget.from_managed(self, placement_class=placement)
-        return selected_actions.SelectedModels.inspect(target, manifest, mode, sources, deadline, observer)
+        return selected_actions.SelectedModels.inspect(target, manifest, mode, sources, deadline, observer,
+                                                       allow_observed=allow_observed)
 
     def object_info(self) -> dict[str, Any]:
         from .backends.comfy_target import ComfyTarget, ComfyTargetClient
@@ -307,11 +308,20 @@ def _transfer_selected(action, *, deadline, client, check, retain_prefix=True, s
     _safe_path(root, path)
     if not action.source_url:
         raise IntegrityError('Selected model has no bound source')
-    if (action.policy != 'locked_sha256' or type(action.bytes) is not int
+    observed = action.policy == 'observed_url'
+    if observed:
+        if (retain_prefix or source_entry is None or action.sha256 is not None
+                or (action.bytes is not None and (type(action.bytes) is not int or action.bytes <= 0))):
+            raise IntegrityError('Selected URL-only model has no bound native source')
+    elif (action.policy != 'locked_sha256' or type(action.bytes) is not int
                          or action.bytes <= 0 or not re.fullmatch(r'[0-9a-f]{64}', action.sha256 or '')):
         raise IntegrityError('Selected model has no bound lock')
     if path.exists():
-        if _digest(path, deadline=deadline) != (action.bytes, action.sha256):
+        if observed:
+            witness = fetch.read_resolution_receipt(source_entry, root=root)
+            if not witness or action.bytes not in (None, witness.get('size_bytes')):
+                raise IntegrityError(f'Existing asset {action.destination} has no matching observed receipt')
+        elif _digest(path, deadline=deadline) != (action.bytes, action.sha256):
             raise IntegrityError(f'Existing asset {action.destination} differs from its lock; restore verified bytes')
         return 'skipped', 0
     part = path.with_name(path.name + '.part')
@@ -333,6 +343,8 @@ def _transfer_selected(action, *, deadline, client, check, retain_prefix=True, s
                                      label=f'locked model {action.destination}', client=client,
                                      deadline=deadline, retain_prefix=retain_prefix)
             witness = fetch.read_resolution_receipt(entry, root=root) if not retain_prefix else None
+            if observed and (not witness or fetch._model_stat_fingerprint(staged) != witness['stat']):
+                raise IntegrityError('Selected URL-only model has no matching staged receipt')
             check()
             _safe_path(root, path)
             try:
@@ -347,8 +359,12 @@ def _transfer_selected(action, *, deadline, client, check, retain_prefix=True, s
                     requested_revision=witness.get('hf_revision'), fetch_url=witness['fetch_url'],
                     effective_url=witness['effective_url'], fingerprint=fingerprint,
                     observed_sha256=witness['observed_sha256'])
+            elif observed:
+                raise IntegrityError('Selected URL-only model changed during publication')
             else:
                 fetch.verify({**entry, 'name': path.name}, path, root=root, force=True)
+            if observed and not fetch.read_resolution_receipt(source_entry, root=root):
+                raise IntegrityError('Selected URL-only model has no matching published receipt')
         finally:
             receipt.unlink(missing_ok=True)
     finally:

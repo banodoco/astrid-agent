@@ -139,6 +139,30 @@ class VibeComfyCommands:
     def fetch(self, rows: Any) -> None:
         self._run("fetch")  # legacy VibeComfy argv-only command transport
 
+    def _fetch_bound(self, actions, *, deadline):
+        """Built-in transport only: the native process must agree with the explicit target."""
+        import hashlib
+        import json
+        import subprocess
+        import sys
+        import time
+        from dataclasses import asdict
+        from astrid.core.generation.engine_contracts import IntegrityError
+        from astrid.packs.vibecomfy.native_model_fetch import native_selected_fetch_program
+
+        if self.runner is not None:
+            raise IntegrityError("Selected model fetch has no bound target transport")
+        workflow = Path(self.workflow).absolute()
+        if workflow.suffix != ".py" or not workflow.is_file():
+            raise IntegrityError("Selected direct fetch requires a bound canonical workflow")
+        sidecar = workflow.with_suffix(".vibe.json")
+        capsule = {str(path): hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+                   for path in (workflow, sidecar)}
+        request = {"workflow": str(workflow), "actions": [asdict(action) for action in actions],
+                   "capsule": capsule, "deadline": deadline if deadline is not None else time.monotonic() + 3600,
+                   "direct": True}
+        subprocess.run([sys.executable, "-c", native_selected_fetch_program(), json.dumps(request)], check=True)
+
 
 def _job_dir(job: Any) -> Any:
     """The one directory build and after_outputs share: the job's job_dir, else its out."""
@@ -231,9 +255,13 @@ class ComfyUIEngine:
         commands = self.commands or VibeComfyCommands(str(workflow or manifest.get("workflow", "")), manifest.get("lockfile"))
         models_root = Path(manifest.get("models_root") or self.models_root or "")
         selection = None
+        direct = (isinstance(commands, VibeComfyCommands) and commands.runner is None
+                  and commands.selected_fetch is None)
         if self.selected_asset_target is not None:
+            options = {"allow_observed": True} if direct else {}
             selection = self.selected_asset_target.plan_models(manifest, mode, placement=self.selected_asset_placement,
-                sources=self.selected_asset_sources, deadline=self.selected_asset_deadline, observer=self.selected_asset_observer)
+                sources=self.selected_asset_sources, deadline=self.selected_asset_deadline,
+                observer=self.selected_asset_observer, **options)
         if selection is not None and mode != "trust":
             missing = [row for row in manifest.get("models", []) if _key(row) in selection.missing]
         else:
@@ -244,6 +272,8 @@ class ComfyUIEngine:
             return result
         if mode == "check":
             result["status"] = "ready" if not missing else "missing"
+            if selection is not None:
+                selection.report_observed(result)
             return result
         commands.nodes_restore((manifest.get("extra") or {}).get("nodes", []))
         if selection is not None:
@@ -252,12 +282,16 @@ class ComfyUIEngine:
             if selection is not None:
                 # The legacy argv/fetch(rows) interface is not a selected-write
                 # capability: it may fetch the entire workflow on another host.
-                selection.fetch_missing(getattr(commands, "selected_fetch", None))
+                transport = (lambda rows: commands._fetch_bound(rows, deadline=self.selected_asset_deadline)
+                             ) if direct else getattr(commands, "selected_fetch", None)
+                selection.fetch_missing(transport)
             else:
                 commands.fetch(missing)
         commands.prepare_deps_sync()
         commands.doctor()
         result.update(fetched=[_key(r) for r in missing], status="ready")
+        if selection is not None:
+            selection.report_observed(result, require_all=True)
         return result
 
     def probe(self, endpoint: str, timeout: float = 5.0) -> dict[str, Any]:
