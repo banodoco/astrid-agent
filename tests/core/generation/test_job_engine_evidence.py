@@ -232,7 +232,7 @@ def managed_host_job(host_case, tmp_path, monkeypatch):
     manifest.write_text(json.dumps(definition))
     case.host.discover()
     case.host.capabilities["vibecomfy.run"] = replace(case.host.capabilities["vibecomfy.run"], ready=True)
-    monkeypatch.setattr(case.host, "preflight", lambda *args: None)
+    monkeypatch.setattr(case.host, "preflight", lambda *args, **kwargs: None)
     case.task["task"]["capability"] = "vibecomfy.run"
     root = tmp_path / "managed-engine"
     log = Path(engine_custody.engine_log_path(str(root), "comfyui"))

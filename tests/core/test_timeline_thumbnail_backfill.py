@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import pytest
@@ -7,6 +8,8 @@ import pytest
 from astrid.core.execution import thumbnail_backfill as backfill
 
 SOURCE = "sha256:" + "a" * 64
+# Runtime wire grammar for Idempotency-Key (astrid-runtime runtime_protocol/service.py:132).
+RUNTIME_IDEMPOTENCY_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._~-]{0,255}$")
 
 
 def _candidate(*, missing: bool = False, nonvisual: bool = False) -> dict[str, Any]:
@@ -184,3 +187,32 @@ def test_import_helper_attaches_typed_thumbnail_without_creating_generation(monk
     assert descriptor["selection"] == {"kind": "source_frame", "source_time_seconds": 0.001}
     assert len(runtime.uploads) == 1
     assert len(runtime.ensures) == 1
+
+
+@pytest.mark.parametrize("parent", ["import-1", "file-key:with-colon", "x" * 250])
+def test_import_thumbnail_sub_keys_obey_runtime_key_grammar(monkeypatch, parent):
+    runtime = FakeRuntime()
+    monkeypatch.setattr(backfill, "extract_thumbnail", lambda _source, output, _type, *, source_time_seconds: output.write_bytes(b"jpeg"))
+
+    backfill.ensure_imported_source_thumbnail(
+        runtime,
+        project_id="p1",
+        source_object_id=SOURCE,
+        source_bytes=b"video bytes",
+        media_type="video/mp4",
+        idempotency_key=parent,
+    )
+
+    keys = [row["key"] for row in runtime.uploads + runtime.ensures]
+    assert len(keys) == 2 and len(set(keys)) == 2
+    for key in keys:
+        assert RUNTIME_IDEMPOTENCY_KEY_RE.fullmatch(key), key
+
+
+def test_timeline_thumbnail_keys_obey_runtime_key_grammar(fake_runtime):
+    backfill.run_timeline_thumbnail_backfill(fake_runtime, project="p1", timeline="t1")
+
+    keys = [row["key"] for row in fake_runtime.uploads + fake_runtime.ensures]
+    assert len(keys) == 10
+    for key in keys:
+        assert RUNTIME_IDEMPOTENCY_KEY_RE.fullmatch(key), key
