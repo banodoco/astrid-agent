@@ -285,7 +285,7 @@ def _linux_appeared_row_excludable(snapshot, pid, owned, *, groups=(), sessions=
         return False
     try:
         row = scoped_linux_identity(pid)
-        if (row is None or _clock_for_birth(row.get("birth_id"), clock) != clock
+        if (row is None or _clock_for_birth(row["birth_id"], clock) != clock
                 or any(type(row.get(key)) is not int or row[key] < 0
                                for key in ("parent_pid", "process_group", "session_id"))):
             return False
