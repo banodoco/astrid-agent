@@ -3,10 +3,7 @@
 
 from __future__ import annotations
 
-from astrid.pack_api import checkout_root
-
-from astrid.pack_api import AstridValueError
-from astrid.pack_api import guard_canonical_entrypoint
+from astrid.pack_api import AstridValueError, checkout_root, guard_canonical_entrypoint
 
 guard_canonical_entrypoint('vibecomfy.run')
 import argparse
@@ -19,30 +16,33 @@ import shutil
 import subprocess
 import sys
 import traceback
-from types import SimpleNamespace
-from uuid import uuid4
 from datetime import datetime, timezone
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
 from typing import Any, Protocol, cast
-from types import ModuleType
+from uuid import uuid4
 
-from astrid.pack_api import build_manifest, write_manifest
-from astrid.pack_api import AstridError, render_astrid_error  # noqa: E402
-from astrid.pack_api import add_choice_arg  # noqa: E402
 from astrid.core.contracts.managed_generation_result import (  # noqa: E402
     ManagedGenerationResultError,
     read_managed_generation_result,
-    validate_evidence_reference,
     redact_evidence,
+    validate_evidence_reference,
 )
-from astrid.packs.vibecomfy.shared.bundle_inputs import (  # noqa: E402
-    staged_workflow_path,
+from astrid.pack_api import (  # noqa: E402
+    AstridError,
+    add_choice_arg,  # noqa: E402
+    build_manifest,
+    render_astrid_error,
+    write_manifest,
 )
 from astrid.packs.vibecomfy.asset_manifest import (  # noqa: E402
     AssetManifestError,
     ResolvedAssetManifest,
     read_archive,
     resolve_inputs,
+)
+from astrid.packs.vibecomfy.shared.bundle_inputs import (  # noqa: E402
+    staged_workflow_path,
 )
 
 
@@ -808,7 +808,7 @@ def _after_outputs(spec: Any) -> Any:
                "job_dir": job.get("job_dir")}
     if job.get("execution_context") is not None:
         run_job["execution_context"] = job["execution_context"]
-    callback = lambda outputs: engine.finish(run_job, outputs)
+    callback = lambda outputs: engine.finish(run_job, outputs)  # noqa: E731 - the callable carries producer_evidence
     callback.producer_evidence = row.get("producer_evidence") if row else None
     return callback
 
@@ -941,8 +941,8 @@ def _run_and_settle(
     if (readiness_profile_path == "-") != (readiness_profile_hash == "-"):
         raise AstridValueError("readiness profile path and hash must be supplied together")
     if readiness_profile_path != "-":
-        from astrid.core.generation.engine_endpoint import read_readiness_profile
         from astrid.core.generation.engine_contracts import EngineError
+        from astrid.core.generation.engine_endpoint import read_readiness_profile
         try:
             readiness_profile = read_readiness_profile(readiness_profile_path, readiness_profile_hash)
         except (EngineError, OSError):

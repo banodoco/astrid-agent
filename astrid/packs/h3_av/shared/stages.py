@@ -517,7 +517,7 @@ def load_build_state(directory: Path, *, execution_context: Mapping[str, Any] | 
                 or plan.get("workflow_inputs_sha256") != stable_digest(compilation["workflow_inputs"])):
             raise ValueError("H3 saved plan differs from its compilation manifest")
     if plan.get('compilation_digest'):
-        from .contributions import snapshot_from_job, selected_provider_metadata
+        from .contributions import selected_provider_metadata, snapshot_from_job
         snapshot = snapshot_from_job(preparation['job'])
         if (plan.get('contribution_snapshot_digest') != snapshot.digest
                 or plan.get('providers') != selected_provider_metadata(snapshot)

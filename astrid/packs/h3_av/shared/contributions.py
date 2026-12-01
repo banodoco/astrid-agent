@@ -9,15 +9,15 @@ import hashlib
 import json
 import math
 import re
-from datetime import date
 from dataclasses import dataclass
-from types import MappingProxyType
+from datetime import date
 from pathlib import Path
+from types import MappingProxyType
+from typing import Any, Callable, Mapping, Sequence
 
 import jsonschema
 from referencing import Registry
 from referencing.exceptions import NoSuchResource, Unresolvable
-from typing import Any, Callable, Mapping, Sequence
 
 API_VERSION = 1
 SOCKETS = ('actions', 'conditioning', 'model', 'guider', 'sampler_wrap', 'loop', 'media')

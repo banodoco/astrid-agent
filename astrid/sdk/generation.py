@@ -7,8 +7,6 @@ generation method is actually invoked.
 
 from __future__ import annotations
 
-from astrid.sdk.command_timing import set_stage_detail, stage, timed_call
-
 import builtins
 import importlib
 import json
@@ -17,6 +15,8 @@ from dataclasses import asdict, dataclass, field, replace
 from functools import partial, wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, Protocol
+
+from astrid.sdk.command_timing import set_stage_detail, stage, timed_call
 
 from ._module import _sdk_module
 from .exceptions import (
@@ -851,8 +851,8 @@ def _resolve_invoke_destination(
         FIRST_PROJECT_SLUG,
         format_first_project_dry_run_notice,
         format_first_project_notice,
-        format_project_required_guidance,
         format_project_listing,
+        format_project_required_guidance,
         selected_project,
     )
 
@@ -2103,7 +2103,9 @@ class GenerationFacade:
                                 **build_options)
                             transport = build_transport(built)
                             if transport.build_commitment is not None:
-                                from astrid.core.execution.build_commitment import freeze_proposal_authority
+                                from astrid.core.execution.build_commitment import (
+                                    freeze_proposal_authority,
+                                )
                                 from astrid.core.execution.host_errors import HostError
                                 try:
                                     candidate_controls['idempotency_context'] = freeze_proposal_authority(

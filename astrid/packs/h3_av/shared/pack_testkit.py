@@ -9,10 +9,10 @@ import argparse
 import hashlib
 import importlib.util
 import inspect
-import re
-import shutil
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -664,11 +664,11 @@ class _Observer:
             self.busy = was_busy
 
     def start(self):
-        import os as os_module
         import builtins
         import io
-        from threading import local
+        import os as os_module
         from functools import wraps
+        from threading import local
 
         import comfy.patcher_extension as extension
         import torch.nn.modules.module as module_api

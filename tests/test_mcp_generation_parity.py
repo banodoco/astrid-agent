@@ -24,6 +24,8 @@ EXPECTED = {
     "generate_settings_checkout", "generate_settings_checkin",  # r13/compose
     "generate_fetch_models", "generate_scan",  # Plan 20 phase 4
     "generate_settings_set", "generate_settings_unset",  # Plan 20 phase 4
+    "generate_install_comfyui",  # already exposed on release main
+    "generate_templates_list", "generate_templates_show",  # Plan 66 CC-5
 }
 
 
@@ -83,7 +85,9 @@ def test_phase_one_tools_list_and_parser_registration():
                          "generate_defaults_set", "generate_defaults_unset",  # r13/compose
                          "generate_settings_checkout", "generate_settings_checkin",  # r13/compose
                          "generate_fetch_models", "generate_scan",  # Plan 20 phase 4
-                         "generate_settings_set", "generate_settings_unset"}  # Plan 20 phase 4
+                         "generate_settings_set", "generate_settings_unset",  # Plan 20 phase 4
+                         "generate_install_comfyui",  # already exposed on release main
+                         "generate_templates_list", "generate_templates_show"}  # Plan 66 CC-5
     assert gen_names == {name for name in EXPECTED if name.startswith("generate_")}
 
     state = {"tools": tools, "prompts": {}}
@@ -195,7 +199,13 @@ def test_generate_schema_and_argv_for_all_leaves():
     describe = tools["generate_describe"]["definition"]["inputSchema"]
     assert {key: value["type"] for key, value in describe["properties"].items()} == {
         "workflow": "string", "entry": "string", "mode": "string", "placement": "string", "engine": "string",
-        "gpu": "array", "datacenter": "string", "max_hourly_usd": "number"}
+        "gpu": "array", "datacenter": "string", "max_hourly_usd": "number", "intent": "boolean"}
+    argv, parsed = _parse_tool(tools["generate_describe"], {"entry": "h3", "intent": True})
+    assert argv == ["generate", "describe", "--entry", "h3", "--intent", "--json"]
+    assert parsed.entry == "h3" and parsed.intent is True
+    argv, parsed = _parse_tool(tools["generate_describe"], {"entry": "h3", "intent": False})
+    assert argv == ["generate", "describe", "--entry", "h3", "--json"]
+    assert parsed.intent is False
 
     for name in ("generate_image", "generate_video"):
         props = tools[name]["definition"]["inputSchema"]["properties"]
@@ -210,6 +220,10 @@ def test_generate_schema_and_argv_for_all_leaves():
         }
         if name == "generate_video":
             expected_types["video_ref"] = "string"  # r13/compose: --video-ref on video (and audio)
+            expected_types.update({
+                "template": "string", "set": "array", "from_shot": "string",
+                "timeline": "string", "write": "string",
+            })  # Plan 66 CC-5: template fill and write
         assert {key: value["type"] for key, value in props.items()} == expected_types
         consent_item = props["consent"]["items"]
         assert "enum" not in consent_item
@@ -270,6 +284,38 @@ def test_generate_schema_and_argv_for_all_leaves():
     assert parsed.workflow == "bundle.json" and parsed.consent == ["user_env"]
     assert parsed.recovery_path == "receipt.json"
     assert mcp_inputs == {"node:5.value": [1, 2]}
+
+
+def test_template_schemas_and_exact_parser_ordered_argv():
+    tools = _tools()
+    for name, types, required, arguments, expected_argv in (
+        ("generate_templates_list", {}, [], {}, ["generate", "templates", "list"]),
+        ("generate_templates_show", {"name": "string"}, ["name"], {"name": "h3/redub"},
+         ["generate", "templates", "show", "h3/redub"]),
+    ):
+        schema = tools[name]["definition"]["inputSchema"]
+        assert {key: value["type"] for key, value in schema["properties"].items()} == types
+        assert schema["required"] == required
+        assert schema["additionalProperties"] is False
+        argv, parsed = _parse_tool(tools[name], arguments)
+        assert argv == expected_argv
+        if name == "generate_templates_show":
+            assert parsed.name == "h3/redub"
+
+    video = tools["generate_video"]
+    assert video["definition"]["inputSchema"]["properties"]["set"]["items"] == {"type": "string"}
+    argv, parsed = _parse_tool(video, {
+        "entry": "h3", "template": "redub", "set": ['line="Hello"', "duration=2"],
+        "from_shot": "occurrence-1", "timeline": "timeline-1", "write": "request.json",
+        "project": "p", "dry_run": True,
+    })
+    assert argv == ["generate", "video", "--entry", "h3", "--template", "redub",
+                    "--set", 'line="Hello"', "--set", "duration=2", "--from-shot", "occurrence-1",
+                    "--timeline", "timeline-1", "--write", "request.json", "--project", "p", "--dry-run", "--json"]
+    assert (parsed.entry, parsed.template, parsed.set) == ("h3", "redub", ['line="Hello"', "duration=2"])
+    assert (parsed.from_shot, parsed.timeline, parsed.write, parsed.project, parsed.dry_run) == (
+        "occurrence-1", "timeline-1", "request.json", "p", True)
+    assert parsed.json is True
 
 
 def test_engine_install_schema_and_argv_including_defaults():
