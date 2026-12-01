@@ -17,9 +17,22 @@ import subprocess
 import tempfile
 from importlib import metadata
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from astrid.installer.core import absolute
+
+if TYPE_CHECKING:  # the names _load() binds at run time; type checkers see the real ones
+    from astrid.core.pack.identity import _validate_pin, pack_digest, read_pin
+    from astrid.core.pack.install import PackInstallError, _git_source
+    from astrid.core.pack.release_manifest import (
+        _default_pins,
+        install_release_manifest,
+        installed_release_manifest,
+        load_release_manifest,
+        release_pins,
+        verify_release_default,
+    )
+    from astrid.core.pack.transaction import group_read_lock, read_group, rollback_group
 
 # The pack machinery needs third-party packages that the stdlib-only installer bootstrap does not have, while
 # this module runs in the installed version's own environment. Bind it on first use so that importing every
