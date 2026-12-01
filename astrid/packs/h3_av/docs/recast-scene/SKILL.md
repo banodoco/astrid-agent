@@ -57,6 +57,8 @@ Record each answer once in the feedback log; point to it from scene questions
 and progress rows instead of copying it.
 Track this stage with checklist items S1.1–S1.5. At the cadence recorded in the checklist, use [Look, report, get feedback](#look-report-get-feedback).
 
+For a low-fidelity cut, use the timeline skill's [Open and edit](../../../timeline/docs/SKILL.md#open-and-edit) quick start: `Timeline.open(...)` and `tl.commit(...)` add temporary voice and source footage or stills to the source timeline. Use [timeline editing](../../../timeline/docs/editing/SKILL.md#practical) for edit operations and [visualize](../../../timeline/docs/visualize/SKILL.md) to inspect the cut.
+
 ## S2 — Map the cut and structure
 
 Look at the approved timeline with [visualize](../../../timeline/docs/visualize/SKILL.md):
@@ -73,6 +75,13 @@ the on-screen people, line label, intent, check and inputs (references, masks
 and voice slice as available). The `line` is a label; put the actual script in
 the shot's `voiceover_script` text. Use the S2 checklist items to track the map
 and plans. Track this stage with checklist items S2.1–S2.4. At the cadence recorded in the checklist, use [Look, report, get feedback](#look-report-get-feedback).
+
+Use `timelines visualize T --project P --revision-id REV --preset overview`
+to map the approved cut and `timelines shots plan set SHOT --project P --timeline T --json-file PLAN.json`
+to write each plan. Use
+`timelines shots plan list --project P --timeline T --revision-id REV` to read
+the plans at that cut. The [shots skill](../../../timeline/docs/shots/SKILL.md#shot-plans)
+documents the plan fields and commands.
 
 ## S3 — Choose a method
 
@@ -159,6 +168,15 @@ and ranges for each shot in `inputs.voice`; a long recording can be sliced, or
 a voice-led continuation can supply the performance. Reference stills and the
 work needed to get the voice can happen before this gate. Ask the person to
 approve the voice track and timing before making final picture takes. Track this stage with checklist items S5.1–S5.2. At the cadence recorded in the checklist, use [Look, report, get feedback](#look-report-get-feedback).
+
+For a creator-supplied or recorded performance, import it with
+`astrid media import FILE --project P --json`. Use the timeline skill's
+[Open and edit](../../../timeline/docs/SKILL.md#open-and-edit) `Timeline.open`
+and `tl.commit(...)` path to place the whole performance on an audio track;
+record each shot's selected media and source-file range with
+`timelines shots plan set SHOT --project P --timeline T --set
+inputs.voice.media=MEDIA_ID --set inputs.voice.range=START,END` (see the
+[shots guide](../../../timeline/docs/shots/SKILL.md#shot-plans)).
 
 ## S6 — Takes
 
@@ -253,7 +271,12 @@ Review the complete named revision from beginning to end in the App. Check
 that the picture, dialogue, music and effects work together, that no source
 audio is doubled, and that words, levels, cuts and continuity hold through
 the ending. If the creator cannot use the App or asks for a render, render
-that revision and identify the revision shown. Ask for explicit approval of
+that exact revision: make a render copy with
+`timelines duplicate T --project P --revision REV --slug review-REV`, then
+render that copy with `timelines render review-REV --project P --wait --json`.
+The duplicate command's `--revision` selects the saved source revision; the
+render guide documents the [supported render command](../../../rendering/actions/render/STAGE.md).
+Identify both the source revision and render media ID. Ask for explicit approval of
 the named final revision (or rendered media ID); silence is not approval.
 Record delivery destination and the delivered revision or media ID; agree its
 format, aspect ratio, platform, and destination, add captions if wanted, and
@@ -262,15 +285,22 @@ with checklist items S9.1–S9.5. At the cadence recorded in the checklist, use 
 
 ## S10 — Close-out
 
-Record the final revision and delivery media ID in the checklist, close any
-remaining notes with their outcome, and check in the project document. Leave
-the shot plans and checklist pointing to the same final revision; retain the
-document for the next session so the work can be resumed without duplicating
-the scene checklist. Record what the skill got wrong and what you fixed, or
-file an issue for anything left unresolved. Track close-out with checklist
-items S10.1–S10.3. At the cadence recorded in the checklist, use [Look, report, get feedback](#look-report-get-feedback).
+Record the approved revision A and delivery media ID in the checklist, close
+any remaining notes with their outcome, and check in the project document
+with `astrid documents checkin WORK`. Read the approved revision's shot plans
+with `timelines shots plan list --project P --timeline T --revision-id A`; do
+not write shot plans after final approval. They are already stored in A. Run
+`timelines history T` before and after check-in to confirm the timeline head
+remains A. Make no timeline commit during close-out: record approval and
+delivery in the checklist only. Retain the document
+for the next session so work can resume without duplicating the scene
+checklist. Record what the skill got wrong and what you fixed, or file an
+issue for anything left unresolved. Track close-out with checklist items
+S10.1–S10.3. At the cadence recorded in the checklist, use [Look, report, get feedback](#look-report-get-feedback).
 
 ## Look, report, get feedback
+
+Follow the timeline skill's [Look and report](../../../timeline/docs/SKILL.md#look-and-report) loop: use `timelines visualize` to inspect the saved revision, then report what changed, the revision and range, and the constructed editor link below. If a render is needed, use the exact-revision copy and render route in [S9](#s9--final-review-and-delivery).
 
 Look and listen to the changed range first when possible. Report what changed,
 what you checked or could not check and why, the timeline revision and time
