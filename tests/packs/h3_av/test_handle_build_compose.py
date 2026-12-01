@@ -389,3 +389,77 @@ def test_bridge_digest_handles_reach_public_build_and_exact_av_finish(tmp_path, 
         + generated_pcm[120 * stride:183 * stride]
         + pcm_b[offsets[1] * stride:(offsets[1] + 90) * stride])
     assert observed["verification"]["preservation"]["exact_delivery"]["status"] == "byte_identical"
+
+
+def test_native_insert_digest_handle_reaches_build_and_exact_av_delivery(tmp_path, monkeypatch):
+    from astrid.core.generation import entries
+    from astrid.sdk import generation
+    from astrid.packs.h3_av.shared.compose import _decoded_rgb, _decode_exact_pcm
+    from tests.packs.h3_av.test_native_v2_contract import _native_insert_exact_av
+
+    source, generated = tmp_path / "source.mkv", tmp_path / "generated.mkv"
+    source_pcm = _native_insert_exact_av(source, frames=120, marker=23)
+    generated_pcm = _native_insert_exact_av(generated, frames=141, marker=149)
+    source_bytes = source.read_bytes()
+    digest = "sha256:" + hashlib.sha256(source_bytes).hexdigest()
+    client = SimpleNamespace(media=_ProjectMedia(digest, source))
+    request_path = tmp_path / "insert.json"
+    request_path.write_text(json.dumps({"version": 2, "prompt": "Insert this clip between generated time.",
+        "duration": "141/24", "output": {"size": [64, 32]}, "media": [
+            {"id": "insert", "asset": digest, "role": "timeline", "modality": "video",
+             "at": {"frame": 51}, "range": [{"frame": 7}, {"frame": 46}]}]}))
+    job_dir = tmp_path / "insert-job"
+    admission = {}
+    monkeypatch.setattr(generation, "_resolve_invoke_destination", lambda **_kwargs: (None, "h3-handle-project"))
+
+    def build_and_finish(self, **kwargs):
+        inputs = kwargs["inputs"]
+        assert set(inputs["asset_map"]) == {digest}
+        materialized = Path(inputs["asset_map"][digest])
+        assert materialized.read_bytes() == source_bytes
+        admission.update(materialized=materialized, context=kwargs["idempotency_context"])
+        import astrid.packs.vibecomfy.extensions  # noqa: F401
+        entry = entries.find_entry("h3")
+        hooks = entries.entry_hooks(entry)
+        job = {**entries.entry_job(entry, inputs, job_dir, hooks=hooks),
+               "manifest": {"models": [], "extra": {"nodes": []}}}
+        built = entries.build_entry(entry, inputs, job_dir)
+        assert built is not None and built["workflow"] is not None
+        state = json.loads((job_dir / "h3" / "build-state.json").read_text())
+        assert state["preparation"]["source_conform"]["source"]["sha256"] == digest[7:]
+        assert state["preparation"]["source_conform"]["source"]["range_seconds"] == ["7/24", "23/12"]
+        owners = state["preparation"]["job"]["placed"]
+        assert next(row for row in owners if row["stream"] == "video")["interval"] == [51, 90]
+        assert next(row for row in owners if row["stream"] == "audio")["interval"] == [102000, 180000]
+        assert built["bindings"]["source_video"]
+        admission["prepared_source"] = Path(built["assets"]["source_video"])
+        assert admission["prepared_source"].is_file()
+        engine = entries.engine_table()["comfyui"]
+        finished = engine.finish(job, [str(generated)])
+        assert finished and Path(finished[0]).is_file()
+        admission["verification"] = json.loads((job_dir / "h3" / "verify.json").read_text())
+        admission["candidate"] = Path(finished[0])
+        return finished
+
+    monkeypatch.setattr(GenerationFacade, "_generate_on_target_impl", build_and_finish)
+    request_inputs = {"request": str(request_path)}
+    result = GenerationFacade()._generate_on_target(model="h3", inputs=request_inputs, client=client,
+        project="caller-project", out=None, project_root=None, idempotency_context={})
+    assert "asset_map" not in request_inputs
+    assert result and Path(result[0]) == admission["candidate"]
+    assert not admission["materialized"].exists()
+    assert admission["context"]["media_handles"] == [{"port": "request.asset", "handle": digest, "digest": digest}]
+    assert admission["verification"]["preservation"]["exact_delivery"]["status"] == "byte_identical"
+    rgb = lambda path, first, count: b"".join(_decoded_rgb(path, first=first, count=count, width=64, height=32))
+    candidate = admission["candidate"]
+    assert rgb(admission["prepared_source"], 0, 39) == rgb(source, 7, 39)
+    assert rgb(candidate, 51, 39) == rgb(admission["prepared_source"], 0, 39)
+    assert rgb(candidate, 0, 51) == rgb(generated, 0, 51)
+    assert rgb(candidate, 90, 51) == rgb(generated, 90, 51)
+    delivered, channels = _decode_exact_pcm(candidate)
+    prepared_pcm, prepared_channels = _decode_exact_pcm(admission["prepared_source"])
+    assert channels == prepared_channels == 2 and len(delivered) == 141 * 2000 * 4
+    assert delivered[51 * 2000 * 4:90 * 2000 * 4] == prepared_pcm
+    assert prepared_pcm == source_pcm[7 * 2000 * 4:46 * 2000 * 4]
+    assert delivered[:51 * 2000 * 4] == generated_pcm[:51 * 2000 * 4]
+    assert delivered[90 * 2000 * 4:] == generated_pcm[90 * 2000 * 4:]

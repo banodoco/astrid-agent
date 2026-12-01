@@ -538,6 +538,10 @@ def job_snapshot_facts(job: Mapping[str, Any]) -> tuple[dict[str, Any], list[str
     conditions = ['continuation'] if continuation else ['generated_builder']
     if bridge:
         conditions.append('bridge')
+    from .generation import _is_insert_job
+    if _is_insert_job(job):
+        source_latent = False
+        conditions.append('insert')
     if source_latent:
         conditions.append('masked_edit')
         from .prepare import _remaining_ownership, _subtract_owned_interval
