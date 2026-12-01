@@ -3124,6 +3124,15 @@ class ProcessCustody:
                 self.register(process.pid, birth)
                 if process.pid not in self._handles:
                     raise CustodyError("launch identity unavailable at registration")
+                if sys.platform.startswith("linux"):
+                    # Native binding already observed this original root. Keep
+                    # that obligation even if its owner waits before the first
+                    # tree census; descendant coverage still needs that census.
+                    known = getattr(process, "_astrid_tree_members", {})
+                    if known.get(process.pid, birth) != birth:
+                        raise CustodyError("bound launch differs from remembered root")
+                    known[process.pid] = birth
+                    process._astrid_tree_members = known
         except BaseException as exc:
             self._uncertain = exc
             process._astrid_tree_uncertain = str(exc) or type(exc).__name__
