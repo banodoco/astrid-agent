@@ -1026,7 +1026,18 @@ def _observe_tree(process: subprocess.Popen, *, deadline: float | None = None,
         # census lists exactly the incarnation custody bound at launch.
         bound = getattr(process, "_astrid_process_birth", None)
         if not (bound and getattr(snapshot, "exited", {}).get(process.pid) == bound):
-            raise CleanupUncertainError("owned leader exited before ancestry capture")
+            custody = getattr(process, "_astrid_custody", None)
+            entry = getattr(custody, "_handles", {}).get(process.pid)
+            if (not sys.platform.startswith("linux") or not isinstance(custody, ProcessCustody)
+                    or custody.process is not process or linux_birth_scope(bound) is None
+                    or entry is None or entry[0] != bound or entry[1] is None
+                    or type(process.poll()) is not int):
+                raise CleanupUncertainError("owned leader exited before ancestry capture")
+            # Binding observed this original child before target execution.
+            # Its owner's wait proves only that lifetime; retain its parent
+            # obligation before checking the census for unverified children.
+            known[process.pid] = bound
+            root_previously_observed = True
     custody = getattr(process, "_astrid_custody", None)
     clocks = getattr(custody, "_linux_birth_clocks", {})
     terminal = getattr(custody, "_linux_unadmitted_terminal", {})

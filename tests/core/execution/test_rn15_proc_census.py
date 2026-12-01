@@ -913,3 +913,40 @@ def test_owner_reaped_root_transition_allows_only_one_verified_refresh(tmp_path,
     assert not groups._tree_census_complete(process, initial)
     if fault == "owner-reaps":
         assert process.returncode == 7 and polls
+
+
+@pytest.mark.parametrize("fault", ["none", "unreaped", "missing-handle", "mismatched-handle",
+                                    "wrong-owner", "unscoped", "unknown", "live-child", "private-child"])
+def test_first_census_after_bound_owner_wait_preserves_descendant_obligations(tmp_path, monkeypatch, fault):
+    owner, process = _modeled_bound_owner(tmp_path, monkeypatch, reaped=fault != "unreaped")
+    process._astrid_tree_members = {}
+    first, final = _final_snapshot(False), _final_snapshot(False)
+    if fault == "missing-handle":
+        owner._handles.clear()
+    elif fault == "mismatched-handle":
+        owner._handles[100] = (_BOUND.replace("ticks:100", "ticks:101"), object())
+    elif fault == "wrong-owner":
+        owner.process = object()
+    elif fault == "unscoped":
+        process._astrid_process_birth = "legacy-birth"
+        owner._handles[100] = ("legacy-birth", object())
+    elif fault == "unknown":
+        first.status = "partial"
+        first.unknown[103] = "truly unclassified"
+    elif fault in {"live-child", "private-child"}:
+        first[103] = groups._ProcessInfo(103, 100 if fault == "live-child" else 1,
+                                       777 if fault == "live-child" else 100,
+                                       _BOUND.replace("ticks:100", "ticks:103"), uid=501,
+                                       session=777 if fault == "live-child" else 100)
+    samples = iter([first, final])
+    monkeypatch.setattr(groups, "_process_snapshot", lambda: next(samples))
+    monkeypatch.setattr(owner, "signal", lambda *_a, **_k: pytest.fail("wait authorized signal"))
+    monkeypatch.setattr(groups.platform, "pidfd_open", lambda *_: pytest.fail("wait authorized admission"))
+    if fault == "none":
+        groups.verify_tree_absent(process)
+        assert owner._linux_final_dispositions == {(100, _BOUND)}
+        assert process._astrid_tree_members == {100: _BOUND}
+    else:
+        with pytest.raises(groups.CleanupUncertainError):
+            groups.observe_tree(process)
+        assert not owner._linux_final_dispositions
