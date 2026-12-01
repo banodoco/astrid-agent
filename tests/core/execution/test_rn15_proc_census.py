@@ -205,6 +205,82 @@ def _original_clock(monkeypatch, owner, birth=_BOUND):
     return owner._linux_birth_clocks
 
 
+def test_observer_scope_classification_keeps_launch_coverage_obligations():
+    snapshot = _scoped_snapshot()
+    groups._classify_linux_census_scope(snapshot, 100, _BOUND, _SCOPE_CLOCK)
+    assert snapshot.status == "complete" and snapshot.failure is None
+    assert snapshot.unknown == {}
+    assert snapshot.outside_scope == {20: "PID namespace observation unavailable"}
+    assert 20 not in snapshot and 20 not in snapshot.exited
+    assert not groups._census_complete(snapshot)
+    assert groups._scoped_linux_census_complete(
+        snapshot, {(100, _BOUND)}, {(100, _BOUND): _SCOPE_CLOCK})
+    older = _BOUND.replace("ticks:100", "ticks:98")
+    assert not groups._scoped_linux_census_complete(
+        snapshot, {(101, older)}, {(101, older): _SCOPE_CLOCK})
+    assert not groups._scoped_linux_census_complete(
+        snapshot, {(100, _BOUND)}, {(100, _BOUND): _SCOPE_CLOCK}, sessions={1})
+
+
+def test_observer_inbound_edge_is_classified_but_never_proves_its_own_cleanup():
+    snapshot = _scoped_snapshot()
+    snapshot[100] = groups._ProcessInfo(100, 20, 100, _BOUND, uid=123, session=100)
+    snapshot.topology[100] = {**snapshot.topology[20], "pid": 100,
+                              "parent_pid": 20, "start_ticks": "100",
+                              "process_group": 100, "session_id": 100}
+    snapshot.unverified_parents = frozenset({100})
+    groups._classify_linux_census_scope(snapshot, 100, _BOUND, _SCOPE_CLOCK)
+    assert snapshot.status == "complete" and snapshot.failure is None
+    assert set(snapshot.outside_scope) == {20, 100}
+    assert not snapshot.unverified_parents
+    assert not groups._tree_census_complete(object(), snapshot)
+    assert not groups._scoped_linux_census_complete(
+        snapshot, {(100, _BOUND)}, {(100, _BOUND): _SCOPE_CLOCK})
+    child = _BOUND.replace("ticks:100", "ticks:101")
+    assert groups._scoped_linux_census_complete(
+        snapshot, {(101, child)}, {(101, child): _SCOPE_CLOCK}, groups={101}, sessions={101})
+
+
+@pytest.mark.parametrize("field", ["PID namespace", "effective UID"])
+@pytest.mark.parametrize("opaque", [False, True])
+def test_unavailable_identity_is_classified_without_excluding_a_possible_descendant(field, opaque):
+    snapshot = _scoped_snapshot()
+    reason = f"Linux {field} observation unavailable"
+    snapshot.unknown[20] = reason
+    snapshot.topology[20]["start_ticks"] = "101"
+    snapshot.topology[20]["parent_pid"] = 100
+    if opaque:
+        snapshot.topology.clear()
+    groups._classify_linux_census_scope(snapshot, 100, _BOUND, _SCOPE_CLOCK)
+    assert snapshot.status == ("partial" if opaque else "complete")
+    assert snapshot.identity_unavailable == ({} if opaque else {20: reason})
+    assert snapshot.outside_scope == {}
+    assert not groups._census_complete(snapshot)
+    assert not groups._scoped_linux_census_complete(
+        snapshot, {(100, _BOUND)}, {(100, _BOUND): _SCOPE_CLOCK})
+    assert 20 not in snapshot and 20 not in snapshot.exited
+
+
+@pytest.mark.parametrize("fault", ["opaque", "equal", "newer", "child", "clock", "unavailable"])
+def test_observer_scope_never_classifies_possible_descendants(fault):
+    snapshot = _scoped_snapshot()
+    clock = _SCOPE_CLOCK
+    if fault == "opaque":
+        snapshot.topology.clear()
+    elif fault in {"equal", "newer"}:
+        snapshot.topology[20]["start_ticks"] = "100" if fault == "equal" else "101"
+    elif fault == "child":
+        snapshot.topology[20]["parent_pid"] = 100
+    elif fault == "clock":
+        clock = None
+    else:
+        snapshot.status = "unavailable"
+    groups._classify_linux_census_scope(snapshot, 100, _BOUND, clock)
+    assert snapshot.status != "complete" and snapshot.failure
+    assert snapshot.unknown == {20: "PID namespace observation unavailable"}
+    assert snapshot.outside_scope == {}
+
+
 def test_scoped_census_excludes_only_older_unrelated_rows(monkeypatch):
     from types import SimpleNamespace
     snapshot = _scoped_snapshot()

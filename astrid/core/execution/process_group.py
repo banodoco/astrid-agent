@@ -64,6 +64,12 @@ class _Census(dict):
     ``exited`` maps pid -> birth token for rows this census saw as unreaped
     zombies (Linux).  Such a row is not in the census proper, which lists live
     processes only; it is positive proof that exactly that incarnation exited.
+
+    Linux ``status`` describes completion of the classified observation. Rows
+    with readable topology but unavailable identity fields are recorded in
+    ``identity_unavailable``; proven pre-observer rows in ``outside_scope``.
+    Both retain their coverage obligations. Only the coverage helpers can
+    establish completeness for a launch, never this status alone.
     """
 
     failure: str | None = None
@@ -78,6 +84,10 @@ class _Census(dict):
         self.topology_scope: dict[str, Any] | None = None
         self.topology_clock: dict[str, Any] | None = None
         self.declined_edges: set[int] = set()
+        # Classified against this observer, not discarded. A caller with an
+        # older retained launch must recheck these rows against that launch.
+        self.outside_scope: dict[int, str] = {}
+        self.identity_unavailable: dict[int, str] = {}
 
 
 def _failed_census(reason: str) -> _Census:
@@ -164,6 +174,10 @@ def scoped_linux_identity(pid: int) -> Mapping[str, Any] | None:
 def _linux_process_snapshot() -> _Census:
     """Adapt the producer's non-atomic, explicitly qualified observations."""
     try:
+        observer_clock = _read_linux_clock()
+        observer = scoped_linux_identity(os.getpid()) if observer_clock is not None else None
+        if _read_linux_clock() != observer_clock:
+            observer_clock = None
         # An older diagnostic pin cannot supply age evidence.
         observed = (process_binding.census(include_topology=True)
                     if callable(getattr(process_binding, "observation_clock", None))
@@ -191,13 +205,73 @@ def _linux_process_snapshot() -> _Census:
             raise OSError("Linux census status unavailable")
         if entries.status == "complete" and (entries.unknown or entries.unverified_parents or entries.failure):
             raise OSError("Linux census status contradicts its observations")
+        if observer is not None:
+            _classify_linux_census_scope(entries, observer["pid"], observer["birth_id"], observer_clock)
         return entries
     except (OSError, ValueError, UnicodeError, KeyError, AttributeError, TypeError) as exc:
         return _failed_census(f"Linux census unavailable: {exc}")
 
 
 def _census_complete(snapshot: Mapping[int, _ProcessInfo]) -> bool:
-    return bool(snapshot) and getattr(snapshot, "status", "complete") == "complete" and not getattr(snapshot, "failure", None)
+    return (bool(snapshot) and getattr(snapshot, "status", "complete") == "complete"
+            and not getattr(snapshot, "failure", None) and not getattr(snapshot, "outside_scope", {})
+            and not getattr(snapshot, "identity_unavailable", {}))
+
+
+def _classify_linux_census_scope(snapshot, observer_pid, observer_birth, observer_clock) -> None:
+    """Classify scope and identity visibility without absence or custody.
+
+    Native proc can describe an older process while denying its namespace or
+    UID. Such a row is outside this observer's descendant scope, not an opaque
+    possible descendant. Keep the topology and the reason: cleanup must still
+    qualify it against every retained launch's original clock and birth.
+    """
+    if snapshot.status != "partial":
+        return
+    births = {(observer_pid, observer_birth)}
+    clocks = {(observer_pid, observer_birth): observer_clock}
+    unresolved = set(snapshot.unknown) | set(snapshot.unverified_parents)
+    excluded = {
+        pid for pid in unresolved
+        if _scoped_linux_rows_excludable(snapshot, births, clocks, {pid})
+    }
+    # A denied namespace on the caller's parent leaves the caller's inbound
+    # edge unverified. The exactly observed caller is not its own descendant;
+    # retain this edge for the same per-launch recheck as the older rows.
+    observer = snapshot.get(observer_pid)
+    if (observer_pid in snapshot.unverified_parents and observer_pid not in snapshot.unknown
+            and observer is not None and observer.birth == observer_birth
+            and observer.ppid in excluded
+            and _clock_for_birth(observer_birth, observer_clock) == snapshot.topology_clock
+            and observer_clock is not None):
+        excluded.add(observer_pid)
+    for pid in excluded:
+        snapshot.outside_scope[pid] = snapshot.unknown.pop(pid, "unverified parent edge")
+    snapshot.unverified_parents -= excluded
+    # The producer distinguishes unavailable identity fields from opaque
+    # topology. Classify those visibility limits without inventing a birth or
+    # claiming they are unrelated: the launch coverage check still refuses
+    # every one that could be owned, including a younger inaccessible row.
+    for pid, reason in tuple(snapshot.unknown.items()):
+        row = snapshot.topology.get(pid)
+        if (reason in {"Linux PID namespace observation unavailable",
+                       "Linux effective UID observation unavailable"}
+                and isinstance(row, Mapping) and row.get("pid") == pid
+                and row.get("kind") in {"live", "exited"}
+                and isinstance(row.get("start_ticks"), str)
+                and row["start_ticks"].isascii() and row["start_ticks"].isdigit()
+                and all(type(row.get(key)) is int and row[key] >= 0
+                        for key in ("parent_pid", "process_group", "session_id"))):
+            snapshot.identity_unavailable[pid] = snapshot.unknown.pop(pid)
+    classified = excluded or snapshot.identity_unavailable
+    if classified and snapshot and not snapshot.unknown and not snapshot.unverified_parents:
+        snapshot.status = "complete"
+        snapshot.failure = None
+    elif classified:
+        snapshot.failure = (f"Linux proc census partial: {len(snapshot.unknown)} unknown rows, "
+                            f"{len(snapshot.unverified_parents)} unverified parent edges, "
+                            f"{len(snapshot.outside_scope)} rows outside observer scope, "
+                            f"{len(snapshot.identity_unavailable)} unavailable identities")
 
 
 def _clock_for_birth(birth: str, clock: Any) -> dict[str, Any] | None:
