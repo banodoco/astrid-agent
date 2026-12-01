@@ -111,9 +111,97 @@ def _installed_receipt(root, manifest, *, trees=TREES, file_counts=FILE_COUNTS):
             "packs": rows, "removals": list(snapshot.removals)}
 
 
-def _prior_receipt(root, manifest):
-    return _installed_receipt(root, manifest, trees={MOTION: PRIOR_TREE},
-                              file_counts={MOTION: PRIOR_FILE_COUNT})
+def _prior_python(previous, home, code, *args):
+    env = {**os.environ, **previous.env, "HOME": str(home), "USERPROFILE": str(home)}
+    return subprocess.check_output(
+        [str(previous.python), "-I", "-B", "-c", code, str(previous.root), *map(str, args)],
+        env=env, text=True,
+    )
+
+
+def _prior_receipt(root, manifest, previous, home):
+    """Prove historical admission with its own reader, never waive R16 authority."""
+    from astrid.core.pack.install import PackInstallError
+    from astrid.core.pack.release_manifest import verify_release_default
+    from astrid.core.pack.transaction import group_read_lock, read_group
+
+    code = """
+import hashlib
+import json
+import re
+import sys
+from pathlib import Path
+from astrid.core.pack import identity, release_manifest, transaction
+
+folder, root = map(Path, sys.argv[1:3])
+expected, tree, count, pack_id = json.loads(sys.argv[3]), sys.argv[4], int(sys.argv[5]), sys.argv[6]
+assert Path(sys.prefix) == folder / "py"
+assert all(Path(module.__file__).is_relative_to(Path(sys.prefix))
+           for module in (identity, release_manifest, transaction))
+assert root == Path.home() / "Astrid/packs"
+manifest = release_manifest.load_release_manifest(folder / "manifest.json")
+assert manifest["release"] == 15 and manifest["packs"] == {pack_id: expected}
+with transaction.group_read_lock(root):
+    snapshot = transaction.read_group(root)
+    path = snapshot.paths[pack_id]
+    assert path == root / pack_id and pack_id not in snapshot.removals
+    assert "h3_nkd_steering" not in snapshot.paths
+    pin = identity.read_pin(path / "PIN")
+    assert pin == {"version": 1, "origin": "default",
+                   "source": expected["repo"] + "#" + pack_id,
+                   "commit": expected["commit"], "digest_rule": expected["digest_rule"],
+                   "digest": expected["digest"]}
+    assert identity.pack_digest(path) == expected["digest"]
+    admission = snapshot.admissions[pack_id]
+    assert admission["packId"] == pack_id and admission["sourceDigest"] == expected["digest"]
+    assert type(admission["committedRevision"]) is int
+    assert 1 <= admission["committedRevision"] <= snapshot.revision
+    assert re.fullmatch(r"[0-9a-f]{32}", admission["transactionId"])
+    if admission["committedRevision"] == snapshot.revision:
+        assert admission["transactionId"] == snapshot.transaction_id
+    transaction._retained_build_records(root, {pack_id: admission}, snapshot.revision)
+    raw = (path / ".build/definitions.json").read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == admission["definitionsDigest"]
+    definitions = json.loads(raw)
+    assert definitions["version"] == 1
+    assert definitions["repository"] == expected["repo"]
+    assert definitions["revision"] == expected["commit"]
+    assert definitions["tree"] == tree and definitions["subpath"] == pack_id
+    assert definitions["source"] == {"kind": "git", "repository": expected["repo"],
+                                     "revision": expected["commit"], "tree": tree}
+    files = [p for p in path.rglob("*") if p.is_file()
+             and p.name != "PIN" and ".build" not in p.relative_to(path).parts]
+    assert len(files) == count
+    receipt = {"transaction_id": snapshot.transaction_id, "revision": snapshot.revision,
+               "removals": list(snapshot.removals),
+               "packs": {pack_id: {"pin": pin, "admission": admission,
+                                   "definitions": definitions, "source_files": len(files)}},
+               "reader": {"prefix": sys.prefix, "python": sys.version}}
+print(json.dumps(receipt, sort_keys=True))
+"""
+    expected = manifest["packs"][MOTION]
+    assert expected == _pin(MOTION, PRIOR)
+    receipt = json.loads(_prior_python(previous, home, code, root, json.dumps(expected),
+                                       PRIOR_TREE, PRIOR_FILE_COUNT, MOTION))
+    # R15's wire format predates independent group PIN bindings. Confirm the
+    # R16 view of this same group, and expose its strict refusal separately.
+    # This is NOT a successful R16 admission of historical bytes.
+    with group_read_lock(root):
+        snapshot = read_group(root)
+        assert (snapshot.transaction_id, snapshot.revision) == (
+            receipt["transaction_id"], receipt["revision"])
+        assert snapshot.admissions[MOTION] == receipt["packs"][MOTION]["admission"]
+        assert MOTION not in snapshot.pins
+        try:
+            verify_release_default(snapshot.paths[MOTION], expected)
+        except PackInstallError as exc:
+            assert exc.code == "pin_mismatch"
+            assert str(exc) == "Default source or canonical admission differs from the selected release."
+            receipt["r16_strict_verifier"] = {"status": "REFUSED", "code": exc.code,
+                                              "message": str(exc), "pin_binding": None}
+        else:
+            raise AssertionError("R16 unexpectedly admitted a historical unbound default")
+    return receipt
 
 
 def _install_prior(previous, root, home):
@@ -164,11 +252,14 @@ def _discovery(present):
 
 def _native_graph(out):
     """CPU compilation only; no workflow submission, node or model setup."""
+    from astrid.core.generation.engine_facts import comfyui_facts
+    from astrid.packs.h3_av.shared import engine_facts
     from astrid.packs.h3_av.shared.compile import compile_preparation
     from astrid.packs.h3_av.shared.prepare import prepare_request
     from astrid.packs.h3_av.shared.request import normalize_request
     from vibecomfy.cli_loader import load_workflow_any
 
+    engine_facts.install(comfyui_facts())
     prompt = "A quiet blue square on a table."
     request = normalize_request({"version": 2, "duration": 5, "prompt": prompt, "media": [],
                                  "settings": {"seed": 42, "steps": 8}})
@@ -182,7 +273,7 @@ def _native_graph(out):
     return {"classes": classes, "prompt": prompt, "profile": compiled["profile"]}
 
 
-def _add_user(root, home, packages):
+def _add_user(root, home, packages, *, previous=None):
     from astrid.core.pack.transaction import install_group
 
     source = home / "user-source"
@@ -191,8 +282,29 @@ def _add_user(root, home, packages):
         'schema_version: 3\nid: user_fixture\nname: User fixture\nversion: 1.0.0\n'
         'pack_api: "2.0"\ndocumentation: {kind: none, reason: Proof fixture.}\n')
     (source / "notes.txt").write_bytes(b"CS-11 unrelated user bytes\x00preserved\n")
-    install_group(source=source, packs={"user_fixture": "."}, packs_root=root,
-                  python_packages=packages, origin="folder")
+    if previous is None:
+        install_group(source=source, packs={"user_fixture": "."}, packs_root=root,
+                      python_packages=packages, origin="folder")
+    else:
+        # The user pack must also predate the update. Installing it with the
+        # R16 transaction would introduce a new-format PIN binding into the
+        # R15 group and make a genuine historical rollback unreadable by R15.
+        code = """
+import sys
+from importlib import metadata
+from pathlib import Path
+from astrid.core.pack import transaction
+
+folder, root, source = map(Path, sys.argv[1:4])
+assert Path(sys.prefix) == folder / "py"
+assert Path(transaction.__file__).is_relative_to(Path(sys.prefix))
+assert root == Path.home() / "Astrid/packs"
+packages = {d.metadata["Name"].lower().replace("_", "-").replace(".", "-"): d.version
+            for d in metadata.distributions() if d.metadata["Name"]}
+transaction.install_group(source=source, packs={"user_fixture": "."}, packs_root=root,
+                          python_packages=packages, origin="folder")
+"""
+        _prior_python(previous, home, code, root, source)
     return _snapshot(root / "user_fixture")
 
 
@@ -275,11 +387,15 @@ def main():
         assert prior_manifest["packs"] == {MOTION: _pin(MOTION, PRIOR)}
         _install_prior(previous, root, home)
         switch(program, previous)
-        prior_receipt = _prior_receipt(root, prior_manifest)
+        prior_receipt = _prior_receipt(root, prior_manifest, previous, home)
         assert set(read_group(root).paths) == {MOTION}
-        user_before = _add_user(root, home, packages)
+        user_before = _add_user(root, home, packages, previous=previous)
+        prior_with_user = _prior_receipt(root, prior_manifest, previous, home)
+        assert prior_with_user["packs"][MOTION] == prior_receipt["packs"][MOTION]
+        assert set(read_group(root).paths) == {MOTION, "user_fixture"}
+        assert not read_group(root).pins
         passed("actual-motion-only-prior-fixture", previous_manifest_sha256=_sha(previous_folder / "manifest.json"),
-               previous_manifest=prior_manifest, installed=prior_receipt)
+               previous_manifest=prior_manifest, installed=prior_receipt, with_user=prior_with_user)
 
     # Refusal after real staging/consent and before group publication; the
     # adapter's durable prepared receipt is subsequently replayed by Backend.
@@ -324,12 +440,15 @@ def main():
     assert rolled_back["status"] == "rolled_back"
     assert NKD not in read_group(root).paths
     if previous:
-        assert _prior_receipt(root, prior_manifest)["packs"][MOTION]["pin"] == prior_receipt["packs"][MOTION]["pin"]
+        restored_prior = _prior_receipt(root, prior_manifest, previous, home)
+        assert restored_prior["packs"][MOTION]["pin"] == prior_receipt["packs"][MOTION]["pin"]
+        assert restored_prior["packs"][MOTION]["definitions"] == prior_receipt["packs"][MOTION]["definitions"]
         assert _snapshot(root / "user_fixture") == user_before
         switch(program, previous)
+        passed("rollback", receipt=rolled_back, restored_prior=restored_prior)
     else:
         assert not read_group(root).paths
-    passed("rollback", receipt=rolled_back)
+        passed("rollback", receipt=rolled_back)
     backend.apply_default_packs(version, previous or version)
     switch(program, version)
     _installed_receipt(root, manifest)
