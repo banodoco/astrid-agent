@@ -59,6 +59,8 @@ def locked_action(target: SelectedTarget, model: ModelSpec) -> ModelAction:
 
 
 def engine_action(target: SelectedTarget, row: dict[str, Any]) -> ModelAction:
+    if "target_path" in row:
+        raise IntegrityError("Selected custom-node destination is not bound to the model target")
     # Preserve the selected manifest's exact destination; do not derive it
     # from the URL or let a configured default override the selected root.
     name, folder = row["name"], row.get("subdir") or ""
@@ -107,7 +109,10 @@ def workflow_sources(workflow):
         raw = entry.get("url")
         revision = entry.get("hf_revision") or entry.get("revision")
         effective = _effective_fetch_url(_strip_download_true(raw), revision) if raw else None
-        identity = (raw, effective)
+        # The portable manifest has no custom-node destination authority.
+        # Retain this fact until selected-action validation, rather than
+        # silently translating a custom-node path to subdir/name.
+        identity = (raw, effective, "target_path" in entry)
         if sources.setdefault(key, identity) != identity:
             raise IntegrityError("Conflicting selected model declarations")
     return sources
@@ -122,6 +127,8 @@ def engine_actions(target: SelectedTarget, manifest: dict[str, Any], sources=Non
             identity = sources.get((row.get("subdir") or "", row["name"]))
             if identity is None or identity[0] != row.get("url"):
                 raise IntegrityError("Selected target, model source or destination changed")
+            if len(identity) > 2 and identity[2]:
+                raise IntegrityError("Selected custom-node destination is not bound to the model target")
             row = {**row, "url": identity[1]}
         actions.append(engine_action(target, row))
     return canonical_actions(actions)
@@ -202,6 +209,6 @@ class SelectedModels:
         require_same_actions(self.actions, engine_actions(current, manifest, sources))
 
     def fetch_missing(self, transport):
-        if transport is None:
+        if not callable(transport):
             raise IntegrityError("Selected model fetch has no bound target transport")
         transport(tuple(action for action in self.actions if action.destination in self.missing))

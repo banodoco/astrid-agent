@@ -249,8 +249,10 @@ class ComfyUIEngine:
         if selection is not None:
             selection.revalidate(self.selected_asset_target, self.selected_asset_placement, manifest, self.selected_asset_sources)
         if missing:
-            if selection is not None and isinstance(commands, VibeComfyCommands):
-                selection.fetch_missing(commands.selected_fetch)
+            if selection is not None:
+                # The legacy argv/fetch(rows) interface is not a selected-write
+                # capability: it may fetch the entire workflow on another host.
+                selection.fetch_missing(getattr(commands, "selected_fetch", None))
             else:
                 commands.fetch(missing)
         commands.prepare_deps_sync()

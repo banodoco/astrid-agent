@@ -321,3 +321,61 @@ def test_changed_cli_source_during_transfer_refuses_final_publication(fake):
     with pytest.raises(alignment.AlignmentError, match='Selected target, model source or destination changed'):
         alignment.align(target=fake.target, apply=True, consent=['user_env'], client=ChangingClient())
     assert not (fake.target.models_root / fake.model.destination).exists()
+
+
+@pytest.mark.parametrize("kind", ["argv-only", "fetch-rows", "non-callable"])
+def test_selected_external_runner_without_explicit_capability_refuses(fake, kind):
+    calls = []
+    if kind == "argv-only":
+        commands = mod.VibeComfyCommands("workflow", runner=calls.append)
+    else:
+        commands = FakeCommands()
+        calls = commands.calls
+        if kind == "non-callable":
+            commands.selected_fetch = True
+    engine = mod.ComfyUIEngine(commands, selected_asset_target=fake.target)
+    with pytest.raises(IntegrityError, match="no bound target transport"):
+        engine.align(manifest_for(fake), "align")
+    assert len(calls) == 1
+    assert (calls[0] == "nodes restore" if kind != "argv-only"
+            else calls[0][0] == "nodes")
+    assert not fake.target.root.exists()
+
+
+def test_explicit_external_selected_capability_receives_exact_actions(fake):
+    commands = FakeCommands()
+    selected = []
+    commands.selected_fetch = selected.extend
+    manifest = manifest_for(fake)
+    engine = mod.ComfyUIEngine(commands, selected_asset_target=fake.target)
+    result = engine.align(manifest, "align")
+    assert selected == list(actions.cli_actions(
+        actions.SelectedTarget.from_managed(fake.target), fake.manifests))
+    assert result["fetched"] == [fake.model.destination]
+    assert commands.calls == ["nodes restore", "prepare --deps sync", "doctor"]
+
+
+def test_unselected_external_argv_runner_keeps_legacy_transport(fake):
+    calls = []
+    commands = mod.VibeComfyCommands("workflow", runner=calls.append)
+    result = mod.ComfyUIEngine(commands).align(manifest_for(fake), "align")
+    assert ["fetch", "workflow", "--non-interactive"] in calls
+    assert result["fetched"] == [fake.model.destination]
+
+
+@pytest.mark.parametrize("declaration", ["row", "workflow"])
+def test_selected_custom_node_destination_not_silently_translated(fake, declaration):
+    manifest = manifest_for(fake)
+    row = manifest["models"][0]
+    commands = FakeCommands()
+    commands.selected_fetch = lambda _: pytest.fail("unbound custom-node asset fetched")
+    engine = mod.ComfyUIEngine(commands, selected_asset_target=fake.target)
+    if declaration == "row":
+        row["target_path"] = "custom_nodes/demo/model.bin"
+    else:
+        engine.selected_asset_sources = actions.workflow_sources(SimpleNamespace(
+            metadata={"model_assets": [{**row, "target_path": "custom_nodes/demo/model.bin"}]}))
+    with pytest.raises(IntegrityError, match="custom-node destination is not bound"):
+        engine.align(manifest, "align")
+    assert commands.calls == []
+    assert not fake.target.root.exists()

@@ -55,7 +55,7 @@ def run_selected_fetch(workflow, actions, capsule, deadline, *, transfer, target
         entry = declared.get(path)
         # Missing digest or size in the capsule can be supplied by the already
         # verified recipe lock. A declared value can never override that lock.
-        if (entry is None or not entry.get("url") or not action.source_url
+        if (entry is None or "target_path" in entry or not entry.get("url") or not action.source_url
                 or fetch._effective_fetch_url(entry["url"], entry.get("hf_revision")) != action.source_url
                 or (entry.get("sha256") and entry["sha256"].removeprefix("sha256:") != action.sha256)
                 or entry.get("size_bytes") not in (None, action.bytes)):
