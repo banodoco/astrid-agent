@@ -11,7 +11,9 @@ plans.
 
 ### Scene questions
 
-Answer each question or record the open decision here.
+List each question or open decision here. Once a project-level question is
+answered, replace the answer with a pointer to its feedback-log entry; keep the
+answer itself only in the log.
 
 | Question | Answer or open decision |
 | --- | --- |
@@ -21,14 +23,18 @@ Answer each question or record the open decision here.
 | What still needs the creator's judgment? |  |
 
 Use `Progress` for `[ ]` not started, `[~]` in progress, or `[x]` done. The
-`Done when` column says what evidence closes each item. Record each gate answer
-once in the feedback log below, then point to that decision here; do not repeat
-the answer in the checklist. A gate is complete only when the creator has
+`Done when` column says what evidence closes each item. Record each project-level
+answer once in the feedback log below, then point to that entry; do not repeat
+the answer in the checklist. A direction-only answer is not a gate and does not
+need a revision or media ID. A gate is complete only when the creator has
 answered yes for the named revision or media ID.
 
 ### Feedback log
 
-Record each decision once. For `Seen in`, write `App` or `render`.
+Record each project-level decision once. For a direction-only answer that is
+not a media review, use `N/A` for revision and range and `N/A (direction only)`
+for `Seen in`; this does not imply approval. For review gates, write `App` or
+`render` in `Seen in` and name the revision or media ID.
 
 | Decision / gate | Who | Date | Revision or media ID | Range | Seen in (App or render) | Answer |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -174,6 +180,8 @@ Guide: Recast skill S10 — Close-out.
 
 ## Project-specific
 
-Add project-wide decisions, constraints, references, or reminders here. Keep
-shot-specific details in shot plans.
+Add project-wide constraints, references, or reminders here. Point to feedback
+log entries for decisions instead of repeating their answers. Feedback cadence
+is a setting recorded in the header; do not repeat it here. Keep shot-specific
+details in shot plans.
 

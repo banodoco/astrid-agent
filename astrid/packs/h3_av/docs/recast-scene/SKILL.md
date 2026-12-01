@@ -269,8 +269,10 @@ or prefers not to use the App, and say which revision the render shows.
 
 Ask a specific question about the result and apply the cadence recorded in the
 checklist: after every change by default, or at the moments the person chose.
-Record each answer once in the checklist's feedback log, except take approvals,
-which belong in the shot plan.
+Record each project-level answer once in the checklist's feedback log; other
+checklist sections point to that entry instead of repeating the answer. A
+direction-only answer is not an approval and needs no revision or media ID; use
+`N/A` for those fields in the log. Take approvals belong in the shot plan.
 
 ## Gates
 
