@@ -12,7 +12,6 @@ from astrid.pack_api import checkout_root
 CHECKOUT_ROOT = checkout_root()
 
 import copy
-from collections import Counter
 import hashlib
 import json
 import os
@@ -23,12 +22,13 @@ import tempfile
 import threading
 import uuid
 import zlib
+from collections import Counter  # noqa: E402
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import unquote, urlsplit
 
-from .ffmpeg_frame_grab import FFMPEG_RENDERER_IDENTITY, FrameGrab, grab_frames, plan_frame_grab
+from .ffmpeg_frame_grab import FFMPEG_RENDERER_IDENTITY, FrameGrab, grab_frames, plan_frame_grab  # noqa: E402
 
 RENDERER_IDENTITY = "astrid.remotion.frame-capture.v1|backend=1.0.0|remotion=4.0.509|fonts=local-bundle-v1"
 DEFAULT_MAX_ENTRIES = 256

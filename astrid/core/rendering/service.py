@@ -22,7 +22,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Literal
 
-from astrid.core.env_vars import ASTRID_INTERNAL_INVOCATION, ASTRID_PACKS_PATH, ASTRID_TASK_PROJECT, ASTRID_TASK_RUN_ID
+from astrid.core.env_vars import (
+    ASTRID_INTERNAL_INVOCATION,
+    ASTRID_PACKS_PATH,
+    ASTRID_TASK_PROJECT,
+    ASTRID_TASK_RUN_ID,
+)
 from astrid.core.foundation.atomic_io import write_json_atomic
 from astrid.core.foundation.hash import sha256_file
 from astrid.core.foundation.project_paths import resolve_projects_root, run_dir
@@ -1947,8 +1952,7 @@ class RenderService:
         if candidate.id == "rendering.ffmpeg" and verb == "render":
             order = getattr(self.renderers, "active_pack_order", None)
             if order is None:
-                from astrid.core.pack.discovery import discover_pack_metadata
-                from astrid.core.pack.discovery import pack_discovery_scope
+                from astrid.core.pack.discovery import discover_pack_metadata, pack_discovery_scope
                 with pack_discovery_scope():
                     order = [
                         {"id": item.id, "source_kind": item.source_kind,
