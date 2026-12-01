@@ -64,7 +64,12 @@
           "GUIDER",
           "SAMPLER",
           "SIGMAS",
-          "NOISE"
+          "NOISE",
+          "INT",
+          "FLOAT",
+          "STRING",
+          "BOOLEAN",
+          "MASK"
         ]
       }
     },
@@ -687,13 +692,16 @@
           "items": {
             "type": "integer",
             "minimum": 0
-          }
+          },
+          "description": "sampled index -> canvas frame; for 120+24 continuation, sampled 0 is canvas 81 and sampled 62 is canvas 143."
         },
         "arrangement": {
           "type": "string",
-          "minLength": 1
+          "minLength": 1,
+          "description": "Executable lowerings use native for the generated builder or continuation for the preserved-prefix sampled segment, as selected once by compile_job."
         }
-      }
+      },
+      "description": "length counts sampled raw frames. time_map maps each sampled-frame index to its canvas-frame index, including the internal trim tail. compile_job supplies the expected native or continuation arrangement; a selected executable loop must match its length, map and arrangement."
     },
     "media": {
       "type": "object",
@@ -769,6 +777,18 @@
         }
       },
       "uniqueItems": true
+    },
+    "lowerings": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/lowering"
+      }
+    },
+    "mask_claims": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/mask_claim"
+      }
     }
   },
   "required": [
@@ -820,5 +840,182 @@
         ]
       }
     }
-  ]
+  ],
+  "$defs": {
+    "input_binding": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "source": {
+              "enum": [
+                "model",
+                "conditioning",
+                "guider",
+                "sampler",
+                "latent",
+                "sigmas",
+                "noise",
+                "length"
+              ]
+            }
+          },
+          "required": [
+            "source"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "parameter": {
+              "type": "string",
+              "minLength": 1
+            },
+            "index": {
+              "description": "Select the start (0) or exclusive end (1) of a converted two-value clock range.",
+              "enum": [0, 1]
+            }
+          },
+          "required": [
+            "parameter"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "value": {}
+          },
+          "required": [
+            "value"
+          ]
+        }
+      ]
+    },
+    "lowering": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "One data-only node call. Port names/types come from ports; inputs map only compiler sockets, admitted top-level parameters or pinned JSON literals. No callbacks or graph edit programs.",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*$"
+        },
+        "socket": {
+          "enum": [
+            "conditioning",
+            "model",
+            "guider",
+            "sampler_wrap",
+            "loop"
+          ]
+        },
+        "node": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "repository": {
+              "type": "string",
+              "minLength": 1
+            },
+            "commit": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            },
+            "class": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "repository",
+            "commit",
+            "class"
+          ]
+        },
+        "inputs": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/input_binding"
+          }
+        },
+        "outputs": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "output": {
+          "type": "string",
+          "minLength": 1
+        },
+        "anchor": {
+          "enum": [
+            "loaded",
+            "after_adapters",
+            "after_shift",
+            "before_sample"
+          ]
+        },
+        "stage": {
+          "enum": [
+            "per_branch",
+            "post_join"
+          ]
+        },
+        "branch": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "id",
+        "socket",
+        "node",
+        "inputs",
+        "outputs",
+        "output"
+      ]
+    },
+    "mask_claim": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "A multiplicative restriction of H3-owned sampler strength. during names a mask_time parameter in frame space. Values outside the interval stay 1; claims multiply and cannot grant permission. H3 applies the result before its mask writer.",
+      "properties": {
+        "stream": {
+          "enum": [
+            "video",
+            "audio"
+          ]
+        },
+        "during": {
+          "type": "string",
+          "minLength": 1
+        },
+        "strength": {
+          "oneOf": [
+            {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            {
+              "type": "string",
+              "minLength": 1
+            }
+          ]
+        }
+      },
+      "required": [
+        "stream",
+        "during",
+        "strength"
+      ]
+    }
+  }
 }

@@ -143,14 +143,18 @@ def _state_dir(job_dir) -> Path:
     return (Path(job_dir) if job_dir else Path(tempfile.mkdtemp(prefix="astrid-h3-"))) / "h3"
 
 
-def capabilities(*, engine):
+def capabilities(*, engine, intent=False):
     """Expose the builtin admission table using the host's pinned engine facts."""
     _shared("engine_facts").install(engine)
     contributions = _shared('contributions')
     injected = contributions.host_provider_inputs(engine)
     snapshot = contributions.assemble_snapshot(_shared('generation').LIMITS, injected.contributions,
         admitted_actions=injected.admitted_actions, available_requirements=injected.available_requirements)
-    return _shared("generation").describe_capabilities(snapshot)
+    generation = _shared('generation')
+    capabilities = generation.describe_capabilities(snapshot)
+    if intent:
+        return {'capabilities': capabilities, 'intent_index': generation.describe_intent_index(snapshot)}
+    return capabilities
 
 
 def inspect_inputs(inputs, *, host):

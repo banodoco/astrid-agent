@@ -154,10 +154,39 @@ def test_settled_hook_refuses_same_digest_resolved_view_corruption(tmp_path):
         run._after_outputs(spec)([generated])
 
 
-def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_removal(tmp_path):
+@pytest.mark.parametrize("receipt_case", ["absent-receipt", "unverified", "verified", "absent-labels"])
+def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_removal(tmp_path, monkeypatch, receipt_case):
     import hashlib
     import importlib
     import shutil
+
+    # Load the actual private pack module used by the public build hook.
+    # Only the test fixture supplies hypothetical identity-matched label data;
+    # normal compilation has no receipt intake and remains untested.
+    entry = entries.find_entry("h3")
+    build = entries.entry_hooks(entry)["build"]
+    generation = build.__globals__["_shared"]("generation")
+    original_labels = generation.contribution_receipt_labels
+    original_assembly = generation.prepare_socket_assembly
+    if receipt_case in {"verified", "unverified"}:
+        from tests.packs.h3_av.test_socket_receipt_labels import fixture_receipt_for_native_snapshot
+
+        def fixture_labels(snapshot):
+            receipt, expected = fixture_receipt_for_native_snapshot(snapshot)
+            if receipt_case == "unverified":
+                with pytest.raises(ValueError, match="independent expected proof identity"):
+                    original_labels(snapshot, receipt)
+                return original_labels(snapshot)
+            return original_labels(snapshot, receipt, expected=expected)
+
+        monkeypatch.setattr(generation, "contribution_receipt_labels", fixture_labels)
+    elif receipt_case == "absent-labels":
+        def assembly_without_labels(*args, **kwargs):
+            result = original_assembly(*args, **kwargs)
+            del result["receipt_labels"]
+            return result
+
+        monkeypatch.setattr(generation, "prepare_socket_assembly", assembly_without_labels)
 
     from astrid.sdk.results import InvocationResult, _reconstruct_generation_result
     from tests.test_producer_evidence_f06 import _managed_payload, _write_production
@@ -180,6 +209,26 @@ def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_rem
                             "reference": str(image)}}
     job_dir = tmp_path / "job"
     built = entries.build_entry(entry, inputs, job_dir)
+    compilation = json.loads((job_dir / "h3/retained-compilation/compilation.json").read_text())
+    dry_view = built["plan"]["resolved_job_view"]
+    labels = dry_view["contribution_receipt_labels"]
+    if receipt_case == "absent-labels":
+        assert "receipt_labels" not in compilation["socket_assembly"]
+    else:
+        assert labels == compilation["socket_assembly"]["receipt_labels"]
+    assert labels["cost"]["declared_evaluations_per_step"] == dry_view["job"]["contribution_snapshot"]["document"]["cost"]
+    if receipt_case == "verified":
+        assert labels["combination_status"] == "verified"
+        assert labels["cost"]["measured_additional_evaluations"] == {
+            "step_index": 0, "value": 0, "scope": "tiny CPU test-kit step"}
+        assert labels["testkit"]["limits"] == ["synthetic projection fixture; no executed kit or live proof"]
+        assert labels["testkit"]["scope"] == "verified compilation in the CPU test kit"
+    else:
+        assert labels["combination_status"] == "untested"
+        assert labels["cost"]["measured_additional_evaluations"] is None
+        assert labels["testkit"] is None
+    assert dry_view["job"]["contribution_snapshot"]["document"]["combination_status"] == "untested"
+
     job = entries.entry_job(entry, inputs, job_dir, hooks={})
     spec = json.dumps({"entry": "h3", "job_dir": str(job_dir),
                        "inputs": job["inputs"], "files": job["files"]})
@@ -228,6 +277,7 @@ def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_rem
     reconstructed = _reconstruct_generation_result(result)
     evidence = reconstructed.manifest["_producer_hook_evidence"]
     view = evidence["value"]["view"]
+    assert view["contribution_receipt_labels"] == labels
     assert view["prompt"] == prompt
     assert built["plan"]["resolved_job_view"]["prompt"] == prompt
     assert view["resource_estimate"] == built["plan"]["resource_estimate"]

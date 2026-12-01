@@ -309,6 +309,15 @@ def _resolved_job_view(preparation: Mapping[str, Any], compilation: Mapping[str,
                                  "description": "Shot starts are prompt text; end frames do not impose hard isolation."}
     if isinstance(preparation.get("resource_estimate"), Mapping):
         view["resource_estimate"] = deepcopy(preparation["resource_estimate"])
+    # Project the compiler's data-only labels, not a receipt or a new trust
+    # decision. Older compilations without socket assembly retain their view.
+    assembly = compilation.get("socket_assembly")
+    if isinstance(assembly, Mapping):
+        labels = assembly.get("receipt_labels")
+        if labels is None:
+            from .generation import contribution_receipt_labels
+            labels = contribution_receipt_labels(snapshot)
+        view["contribution_receipt_labels"] = deepcopy(labels)
     return view
 
 
