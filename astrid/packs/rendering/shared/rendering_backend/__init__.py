@@ -19,20 +19,19 @@ from astrid.pack_api import checkout_root
 CHECKOUT_ROOT = checkout_root()
 
 import json
-from copy import deepcopy
+from copy import deepcopy  # noqa: E402
 from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Mapping
 
-from astrid.pack_api import Timeline
 from astrid.core.foundation.paths import WORKSPACE_ROOT
 from astrid.core.media import ffprobe_metadata_strict
 from astrid.core.pack.discovery import discover_pack_metadata
 from astrid.core.rendering.contracts import RenderProfile
 from astrid.core.rendering.profile import resolve_render_profile
 from astrid.core.theme import builtin_theme, load_runtime_theme
-
+from astrid.pack_api import Timeline
 
 # Review exports are deliberately small enough for a browser/editorial pass
 # while retaining the authored composition canvas in the Remotion props.

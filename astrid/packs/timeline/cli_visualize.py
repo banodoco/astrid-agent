@@ -13,8 +13,8 @@ import re
 import shlex
 import sys
 import time
-from functools import wraps
 from collections.abc import Mapping
+from functools import wraps
 from pathlib import Path
 from typing import Any
 

@@ -5,23 +5,30 @@ executor inherits it, and the host fixes the executable and helper directory.
 """
 from __future__ import annotations
 
-import json
 import hashlib
-import shutil
-import stat
+import json
 import os
+import shutil
 import socket
+import stat
 import subprocess
 import tempfile
 import threading
 import time
 from contextvars import copy_context
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Mapping
 
 from astrid.core.subprocess_env import build_child_subprocess_env
+
 from .pipe_io import PipeReader, PipeWriter, close_pipe_workers
-from .process_group import popen_owned_group, observe_tree, verify_tree_absent, release_group, terminate_tree
+from .process_group import (
+    observe_tree,
+    popen_owned_group,
+    release_group,
+    terminate_tree,
+    verify_tree_absent,
+)
 from .warm_hold import WarmHolds, idle_seconds
 
 _LIMIT = 8 * 1024 * 1024
@@ -203,7 +210,7 @@ class HostRemotionSession:
         """Give a just-exited child's stderr reader a bounded moment to hit EOF."""
         try:
             self.process.wait(timeout=timeout)
-        except Exception:
+        except Exception:  # noqa: BLE001 - settling stderr is best-effort and must never raise
             return
         thread = getattr(self._stderr_reader, "_thread", None)
         if thread is not None:
@@ -609,7 +616,7 @@ class DeferredRemotionLease:
                         # Forward through the original lease's host-owned channel.
                         _write(self.lease.child, frame)
                         response = _read(self.lease.child)
-                except BaseException as error:
+                except BaseException as error:  # noqa: BLE001 - any failure is returned to the lease as a structured error
                     response = {"ok": False, "error": str(error)}
                 _write(self.parent, response)
         except (EOFError, OSError):
