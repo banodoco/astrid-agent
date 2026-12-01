@@ -1085,3 +1085,53 @@ def test_native_v2_captured_continuation_with_timed_guide_refuses(tmp_path):
     prepared = prepare_request(request, asset_map={"source": str(source), "guide": str(still)})
     with pytest.raises(CompilationError, match="timed guides with captured continuation are unavailable"):
         compile_preparation(prepared, out_dir=tmp_path / "compiled")
+
+
+def test_native_prefix_144_frame_standin_composes_exact_pixels_and_pcm(tmp_path):
+    """Exercise the compositor with native-sized output, without GPU inference.
+
+    The public continuation dispatch still has its captured-output assertion
+    migration pending. This tests the real composition operation, not that
+    dispatch, and deliberately uses a contrasting complete generated prefix.
+    """
+    from array import array
+    import wave
+    from astrid.packs.h3_av.shared.compose import _compose_media, _decode_exact_pcm, _decoded_rgb
+
+    def av(path, count, colour, amplitude):
+        pcm = array("h", [0]) * (count * 2000 * 2)
+        for sample in range(count * 2000):
+            pcm[2 * sample] = amplitude if sample % 13 else -amplitude
+            pcm[2 * sample + 1] = -amplitude if sample % 17 else amplitude // 2
+        audio = path.with_suffix(".wav")
+        with wave.open(str(audio), "wb") as handle:
+            handle.setnchannels(2)
+            handle.setsampwidth(2)
+            handle.setframerate(48000)
+            handle.writeframes(pcm.tobytes())
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                        f"color=c={colour}:s=64x32:r=24", "-i", str(audio),
+                        "-frames:v", str(count), "-c:v", "ffv1", "-pix_fmt", "gbrp",
+                        "-c:a", "pcm_s16le", str(path)], check=True, capture_output=True)
+        return pcm.tobytes()
+
+    source, generated, candidate = [tmp_path / f"{name}.mkv" for name in ("source", "generated", "candidate")]
+    original_pcm = av(source, 120, "blue", 17003)
+    generated_pcm = av(generated, 144, "red", 8001)
+    _compose_media(source=source, generated=generated, destination=candidate, duration=6,
+                   generated_video=[[5, 6]], generated_audio=[[5, 6]], source_offset=0,
+                   video_fps=24, preserve_rgb=True)
+    original_rgb = b"".join(_decoded_rgb(source, first=0, count=120, width=64, height=32))
+    prefix_rgb = b"".join(_decoded_rgb(candidate, first=0, count=120, width=64, height=32))
+    assert len(prefix_rgb) == len(original_rgb) == 120 * 64 * 32 * 3
+    assert prefix_rgb == original_rgb
+    suffix_rgb = b"".join(_decoded_rgb(candidate, first=120, count=24, width=64, height=32))
+    standin_suffix = b"".join(_decoded_rgb(generated, first=120, count=24, width=64, height=32))
+    assert len(suffix_rgb) == len(standin_suffix) == 24 * 64 * 32 * 3
+    assert suffix_rgb == standin_suffix
+    assert suffix_rgb != original_rgb[:len(suffix_rgb)]
+    delivered, channels = _decode_exact_pcm(candidate)
+    boundary = 120 * 2000 * 4
+    assert channels == 2 and len(delivered) == 144 * 2000 * 4
+    assert delivered[:boundary] == original_pcm
+    assert delivered[boundary:] == generated_pcm[boundary:]

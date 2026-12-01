@@ -8,13 +8,13 @@ import json
 import os
 import re
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Mapping, TypedDict
 
 from .engine_facts import facts
-from .timing import frame_index, smallest_h3_run_at_least
+from .timing import ContinuationTiming, frame_index, plan_continuation, smallest_h3_run_at_least
 
 
 class _BuilderSlotValues(TypedDict):
@@ -1047,7 +1047,121 @@ def chain_guides(wf, guides, positive, latent, video_vae, audio_vae):
     return positive
 
 
-def build_generation_workflow(inputs: GenerationInputs):
+@dataclass(frozen=True)
+class _PrefixContext:
+    source: Mapping[str, Any]
+    timing: ContinuationTiming
+    guide_clocks: tuple[Mapping[str, Any], ...]
+
+
+def build_prefix_continuation_workflow(inputs: GenerationInputs):
+    """Lower one measured, unchanged AV prefix and one generated suffix.
+
+    These are prepared occurrence bindings, not authored request flags. Public
+    admission and compilation must still authenticate the job and its sources.
+    The returned graph is model output; composition restores exact source pixels
+    and PCM after mux. Captured-workflow dispatch is deliberately separate until
+    its assertion and call-site migration is authorized (Plan 70 CC-7a).
+    """
+    video = [row for row in inputs.placed if row.get("stream") == "video"]
+    prefix = next((row for row in video if row.get("modality") == "video"
+                   and row.get("interval", [None])[0] == 0), None)
+    if prefix is None:
+        raise ValueError("prefix continuation requires one video prefix at frame 0")
+    name = prefix.get("id", prefix["occurrence"])
+    others = [row for row in inputs.placed if row.get("occurrence") != prefix["occurrence"]]
+    if others:
+        other = others[0].get("id", others[0]["occurrence"])
+        raise ValueError(f"{other} and prefix {name}: exact placements cannot share this context; use two jobs")
+    if len(video) != 1:
+        raise ValueError(f"{name}: prefix continuation requires one picture owner")
+    if prefix.get("source_offset") != 0:
+        raise ValueError(f"{name}: source trim must start at the prefix origin; use an explicit timeline placement")
+    frames = prefix["interval"][1]
+    if (type(frames) is not int or prefix.get("frame_count") != frames
+            or not isinstance(prefix.get("input_binding"), str) or not prefix["input_binding"]):
+        raise ValueError(f"{name}: prefix requires a measured complete source binding, without padding")
+    audio = [row for row in inputs.placed if row.get("stream") == "audio"]
+    if (len(audio) != 1 or audio[0].get("interval") != [0, frames * 2000]
+            or audio[0].get("source_offset") != 0):
+        raise ValueError(f"{name}: prefix continuation requires source audio covering the complete prefix")
+    if inputs.canvas.get("fps", 24) != 24 or inputs.canvas.get("sample_rate", 48000) != 48000:
+        raise ValueError(f"{name}: prefix requires the prepared 24 fps and 48000 Hz clocks")
+    for grant in inputs.grants:
+        end = frames * 2000 if grant.get("stream") == "audio" else frames
+        first, last = grant["interval"]
+        if (grant.get("action") == "generate" and grant.get("strength", 1) > 0
+                and max(first, 0) < min(last, end)):
+            raise ValueError(f"{grant['id']}: cannot modify continuation prefix {name}; use two jobs")
+    sockets = inputs.socket_assembly or {}
+    if sockets.get("mask_claims"):
+        owners = ", ".join(dict.fromkeys(row["provider"] for row in sockets["mask_claims"]))
+        raise ValueError(f"{owners}: provider mask_claims and captured continuation context are unsupported; "
+                         "use Omni or native masked edit, or remove the claim")
+    try:
+        timing = plan_continuation(source_end=Fraction(frames, 24),
+                                   output_duration=Fraction(inputs.canvas["frames"], 24))
+    except ValueError as exc:
+        raise ValueError(f"{name}: {exc}") from exc
+    origin = timing.source_frames - timing.context_frames
+    frame_map = list(range(origin, origin + timing.raw_extension_frames))
+    if "frame_map" in sockets and sockets["frame_map"] != frame_map:
+        raise ValueError(f"{name}: socket clocks do not match the sampled prefix segment")
+    guides, clocks = [], []
+    for guide in inputs.guides:
+        label = guide.get("id", guide.get("occurrence", "guide"))
+        delivered = guide["resolved_frame"]
+        local = delivered - origin
+        if local < 0 or delivered >= timing.requested_output_frames:
+            raise ValueError(f"{label}: guide is outside the sampled segment "
+                             f"[{origin}, {timing.requested_output_frames}); use a separate job")
+        crop = guide_crop(guide["modality"], local, list(guide["source_range"]),
+                          timing.context_frames + timing.requested_new_frames, label=label)
+        guides.append({**guide, **crop, "resolved_frame": local})
+        clocks.append({"id": label, "delivered_frame": delivered, "sampled_frame": local,
+                       "audio_tick": round(Fraction(local * 40, 24))})
+    return build_generation_workflow(
+        replace(inputs, canvas={**inputs.canvas, "frames": timing.raw_extension_frames}, guides=tuple(guides)),
+        _source_context=_PrefixContext(prefix, timing, tuple(clocks)),
+    )
+
+
+def _existing_video_context(wf, context: _PrefixContext, inputs, target, video_vae, audio_vae):
+    """Bind the pinned context node; insert will share this source preparation."""
+    from vibecomfy.nodes.core import LoadAudio
+    from vibecomfy.nodes.videohelpersuite import VHS_LoadVideoFFmpeg
+    from vibecomfy.templates import node
+
+    source = VHS_LoadVideoFFmpeg(
+        custom_width=inputs.canvas["width"], custom_height=inputs.canvas["height"],
+        force_rate=24, format="AnimateDiff", frame_load_cap=context.timing.source_frames,
+        start_time=0.0, video="", videopreview={"hidden": False, "paused": False, "params": {}, "muted": False},
+        _id="99")
+    wf.register_input(context.source["input_binding"], "99", "video", "", type="CHOICE", default="",
+                      required=True, media_semantics="video")
+    source_audio = source.out(2)
+    if context.source.get("audio_input_binding"):
+        binding = context.source["audio_input_binding"]
+        sound = LoadAudio(audio="", _id=binding)
+        wf.register_input(binding, binding, "audio", "", type="CHOICE", default="",
+                          required=True, media_semantics="audio")
+        source_audio = sound.out("audio")
+    prepared = node("MiniMaxH3ExistingVideoMaskedContext", _id="prefix_context",
+        _outputs=("latent", "trim_frames", "insert_frame", "preserved_frames"),
+        _native_ports={
+            "native_input_names": ["latent", "vae", "audio_vae", "source_frames", "source_audio",
+                                   "source_fps", "context_length", "crop", "audio_feather_ticks", "insert_frame"],
+            "native_input_types": ["LATENT", "VAE", "VAE", "IMAGE", "AUDIO", "FLOAT", "INT", "COMBO", "INT", "INT"],
+            "native_output_names": ["latent", "trim_frames", "insert_frame", "preserved_frames"],
+            "native_output_types": ["LATENT", "INT", "INT", "INT"]},
+        latent=target, vae=video_vae, audio_vae=audio_vae, source_frames=source.out("IMAGE"),
+        source_audio=source_audio, source_fps=24.0, context_length=context.timing.context_frames,
+        crop="disabled", audio_feather_ticks=8, insert_frame=0)
+    return {"sampling_latent": prepared.out("latent"), "context_source_frames": source.out("IMAGE"),
+            "context_source_audio": source_audio}
+
+
+def build_generation_workflow(inputs: GenerationInputs, *, _source_context: _PrefixContext | None = None):
     """Build ordinary H3 nodes and one muxed sink, ready for canonical emission.
 
     ``masked_edit`` (keys ``source_binding``, ``start_time``, ``frame_load_cap``,
@@ -1156,15 +1270,27 @@ def build_generation_workflow(inputs: GenerationInputs):
                  "url": motion.repository,
                  "commit": motion.revision,
                  "classes": ["MiniMaxH3AudioVAECompatibility"]
+                            + (["MiniMaxH3ExistingVideoMaskedContext", "MiniMaxH3AssembleExtension"] if _source_context else [])
                             + (["H3V2VGranularFractionalDenoise"] if masked_edit else [])
                             + (["MiniMaxH3SetAVNoiseMask"] if masked_edit and masked_edit.get("audio_mask_binding") else [])},
                 {"slug": "ComfyUI-VideoHelperSuite", "source": "git",
                  "url": video_helper.repository,
                  "commit": video_helper.revision,
-                 "classes": (["VHS_LoadVideoFFmpeg"] if video_references or masked_edit or any(row["modality"] == "video" for row in inputs.guides) else []) + ["VHS_VideoCombine"]},
+                 "classes": (["VHS_LoadVideoFFmpeg"] if video_references or masked_edit or _source_context or any(row["modality"] == "video" for row in inputs.guides) else []) + ["VHS_VideoCombine"]},
             ],
         },
     )
+    if _source_context is not None:
+        timing = _source_context.timing
+        origin = timing.source_frames - timing.context_frames
+        metadata["prefix_context"] = {
+            "source_frames": timing.source_frames, "context_frames": timing.context_frames,
+            "raw_frames": timing.raw_extension_frames, "generated_frames": timing.requested_new_frames,
+            "delivered_frames": timing.requested_output_frames, "discarded_capacity_frames": timing.trim_tail_frames,
+            "frame_map": list(range(origin, origin + timing.raw_extension_frames)),
+            "guides": list(_source_context.guide_clocks),
+            "delivery": "composition restores source pixels and PCM after model-output mux",
+        }
     if inputs.contribution_snapshot is not None:
         # Preserve native ordering and append only additional admitted pins.
         refs = metadata['requirements']['custom_node_refs']
@@ -1296,6 +1422,10 @@ def build_generation_workflow(inputs: GenerationInputs):
             audio = state["audio"]
             sampling_model = state['shifted']
             sampling_latent = target.out("LATENT")
+            if _source_context is not None:
+                context = _existing_video_context(wf, _source_context, inputs, sampling_latent,
+                                                  video_vae.out("VAE"), audio.out("audio_vae"))
+                return {**context, "sampling_model": sampling_model, "video_vae": video_vae, "audio": audio}
             if masked_edit:
                 from vibecomfy.nodes.core import LoadImageMask
                 source = VHS_LoadVideoFFmpeg(
@@ -1440,7 +1570,22 @@ def build_generation_workflow(inputs: GenerationInputs):
             audio = state["audio"]
             video = VAEDecode(samples=sampled, vae=video_vae.out("VAE"))
             sound = VAEDecodeAudio(samples=sampled, vae=audio.out("audio_vae"))
-            movie = VHS_VideoCombine(images=video.out("IMAGE"), audio=sound.out("AUDIO"),
+            pictures, waveform = video.out("IMAGE"), sound.out("AUDIO")
+            if _source_context is not None:
+                timing = _source_context.timing
+                pictures = ImageFromBatch(image=pictures, batch_index=timing.context_frames,
+                    length=timing.requested_new_frames, _id="prefix_generated_pictures").out("IMAGE")
+                waveform = TrimAudioDuration(audio=waveform, start_index=timing.context_frames / 24,
+                    duration=timing.requested_new_frames / 24, _id="prefix_generated_audio").out("AUDIO")
+                assembled = node("MiniMaxH3AssembleExtension", _id="prefix_assemble", _outputs=("images", "audio"),
+                    _native_ports={
+                        "native_input_names": ["source_frames", "source_audio", "source_fps", "continuation_images", "continuation_audio", "fps", "crop"],
+                        "native_input_types": ["IMAGE", "AUDIO", "FLOAT", "IMAGE", "AUDIO", "FLOAT", "COMBO"],
+                        "native_output_names": ["images", "audio"], "native_output_types": ["IMAGE", "AUDIO"]},
+                    source_frames=state["context_source_frames"], source_audio=state["context_source_audio"],
+                    source_fps=24.0, continuation_images=pictures, continuation_audio=waveform, fps=24.0, crop="disabled")
+                pictures, waveform = assembled.out("images"), assembled.out("audio")
+            movie = VHS_VideoCombine(images=pictures, audio=waveform,
                                     frame_rate=24, loop_count=0, filename_prefix="h3_av/generated",
                                     format="video/h264-mp4", pingpong=False, save_output=True,
                                     crf=19, pix_fmt="yuv420p", save_metadata=False, trim_to_audio=False)

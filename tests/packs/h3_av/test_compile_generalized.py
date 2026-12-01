@@ -438,3 +438,183 @@ def test_compile_job_first_frame_branch_emits_bound_graph(tmp_path):
     assert row["source_ref"] == "Plan 66 CC-15"
     assert "schema marked unresolved" in row["node_provenance"]
     assert "unverified" in row["verification"]
+
+
+def _native_prefix_inputs(*, source_frames=120, new_frames=24, images=1, speaker=False, adapter=False):
+    """Graph-only prepared bindings; no model weights or ComfyUI are loaded."""
+    from dataclasses import replace
+    from astrid.packs.h3_av.shared.generation import generation_inputs_from_bindings, REF2VA_MODEL
+
+    inputs = generation_inputs_from_bindings(
+        references=[f"reference_{i}" for i in range(images)],
+        video_references=[{"binding": "speaker", "audio": True, "frame_load_cap": 48}] if speaker else [],
+        prompt="Continue <Picture 1> with <Video 1> and <Audio 1>.",
+        frames=source_frames + new_frames, canvas_size=(512, 288),
+        model=REF2VA_MODEL, steps=8, seed=123456789,
+        adapter_strength=0.7 if adapter else None,
+    )
+    return replace(inputs, placed=(
+        {"occurrence": "prefix", "id": "prefix", "modality": "video", "stream": "video",
+         "interval": [0, source_frames], "source_offset": 0,
+         "input_binding": "source_video", "frame_count": source_frames},
+        {"occurrence": "prefix", "id": "prefix", "modality": "video", "stream": "audio",
+         "interval": [0, source_frames * 2000], "source_offset": 0},
+    ))
+
+
+def _prefix_api(inputs):
+    from astrid.packs.h3_av.shared.generation import build_prefix_continuation_workflow
+
+    workflow = build_prefix_continuation_workflow(inputs)
+    bindings = {name: f"{name}.mkv" if port.media_semantics == "video" else f"{name}.png"
+                for name, port in workflow.inputs.items() if port.media_semantics}
+    return workflow, workflow.compile("api", run_inputs=bindings)
+
+
+def test_native_prefix_context_edges_trim_and_shared_canvas():
+    workflow, api = _prefix_api(_native_prefix_inputs())
+    target = api["target"]["inputs"]
+    context = api["prefix_context"]["inputs"]
+    source = api["99"]["inputs"]
+    assert api["prefix_context"]["class_type"] == "MiniMaxH3ExistingVideoMaskedContext"
+    assert (target["width"], target["height"], target["length"]) == (512, 288, 73)
+    assert (source["custom_width"], source["custom_height"], source["force_rate"]) == (512, 288, 24)
+    assert source["frame_load_cap"] == 120 and source["start_time"] == 0
+    assert context["latent"] == ["target", 1]
+    assert context["source_frames"] == ["99", 0]
+    assert context["source_audio"] == ["99", 2]
+    assert (context["source_fps"], context["context_length"], context["insert_frame"]) == (24, 39, 0)
+    assert context["audio_feather_ticks"] == 8 and context["crop"] == "disabled"
+    sampled = next(row["inputs"] for row in api.values() if row["class_type"] == "SamplerCustomAdvanced")
+    assert sampled["latent_image"] == ["prefix_context", 0]
+    picture = api["prefix_generated_pictures"]["inputs"]
+    audio = api["prefix_generated_audio"]["inputs"]
+    assert (picture["batch_index"], picture["length"]) == (39, 24)
+    assert (audio["start_index"], audio["duration"]) == (39 / 24, 1)
+    assert api[picture["image"][0]]["class_type"] == "VAEDecode"
+    assert api[audio["audio"][0]]["class_type"] == "VAEDecodeAudio"
+    assembled = api["prefix_assemble"]["inputs"]
+    assert api["prefix_assemble"]["class_type"] == "MiniMaxH3AssembleExtension"
+    assert assembled["source_frames"] == context["source_frames"]
+    assert assembled["source_audio"] == context["source_audio"]
+    assert assembled["continuation_images"] == ["prefix_generated_pictures", 0]
+    assert assembled["continuation_audio"] == ["prefix_generated_audio", 0]
+    assert assembled["source_fps"] == assembled["fps"] == 24
+    assert not {"trim_frames", "preserved_frames", "context_length"}.intersection(assembled)
+    mux = next(row["inputs"] for row in api.values() if row["class_type"] == "VHS_VideoCombine")
+    assert mux["images"] == ["prefix_assemble", 0] and mux["audio"] == ["prefix_assemble", 1]
+    assert mux["frame_rate"] == 24 and mux["trim_to_audio"] is False
+    assert workflow.metadata["prefix_context"]["delivered_frames"] == 144
+    assert workflow.metadata["prefix_context"]["frame_map"][62] == 143
+    assert workflow.metadata["prefix_context"]["discarded_capacity_frames"] == 10
+    assert not {"MiniMaxH3StartMaskedContext", "MiniMaxH3StreamLiveExtensionAVToVHS",
+                "ResolutionSelector", "RepeatImageBatch"}.intersection(row["class_type"] for row in api.values())
+
+
+@pytest.mark.parametrize("count", [0, 1, 2, 3])
+def test_native_prefix_binds_each_reference_once_and_keeps_speaker(count):
+    inputs = _native_prefix_inputs(images=count, speaker=count == 3)
+    workflow, api = _prefix_api(inputs)
+    target = api["target"]["inputs"]
+    assert [name for name in target if name.startswith("ref_images.")] == [
+        f"ref_images.ref_image_{i}" for i in range(count)]
+    for i in range(count):
+        assert target[f"ref_images.ref_image_{i}"] == [f"reference_{i}", 0]
+        assert inputs.conditioning[i]["tag"] == f"<Picture {i + 1}>"
+    assert sum(row["class_type"] == "LoadImage" for row in api.values()) == count
+    assert target["prompt"] == inputs.prompt
+    if count == 3:
+        assert target["ref_videos.ref_video_0"] == ["speaker", 0]
+        assert target["ref_video_audios.ref_video_audio_0"] == ["speaker", 2]
+        assert inputs.conditioning[3]["tag"] == "<Video 1>"
+        assert inputs.conditioning[3]["input_binding"]["soundtrack"]["tag"] == "<Audio 1>"
+        assert workflow.inputs["speaker"].media_semantics == "video"
+
+
+def test_native_prefix_character_swap_keeps_both_adapters_and_reference():
+    from astrid.packs.h3_av.shared.generation import CHARACTER_SWAP_FILENAME, PIKA_REF2VA_FILENAME
+
+    inputs = _native_prefix_inputs(source_frames=39, adapter=True)
+    _, api = _prefix_api(inputs)
+    assert api["character_swap"]["inputs"]["lora_name"] == CHARACTER_SWAP_FILENAME
+    assert api["turbo_lora"]["inputs"]["lora_name"] == PIKA_REF2VA_FILENAME
+    assert api["turbo_lora"]["inputs"]["model"] == ["character_swap", 0]
+    assert api["target"]["inputs"]["ref_images.ref_image_0"] == ["reference_0", 0]
+    assert inputs.conditioning[0]["tag"] == "<Picture 1>"
+    guider = next(row["inputs"] for row in api.values() if row["class_type"] == "BasicGuider")
+    shifted = api[guider["model"][0]]
+    assert shifted["class_type"] == "MiniMaxH3SigmaShift"
+    assert shifted["inputs"]["model"] == ["turbo_lora", 0]
+    sampled = next(row["inputs"] for row in api.values() if row["class_type"] == "SamplerCustomAdvanced")
+    assert api[sampled["guider"][0]]["inputs"]["model"] == guider["model"]
+    assert api["prefix_generated_pictures"]["inputs"]["length"] == 24
+    assert api["prefix_context"]["inputs"]["insert_frame"] == 0
+
+
+@pytest.mark.parametrize("case,message", [
+    ("short", "prefix.*at least 39"), ("silent", "prefix continuation requires source audio"),
+    ("trim", "prefix.*origin.*explicit timeline placement"),
+    ("region", "prefix.edit.*two jobs"), ("regenerate", "prefix.edit.*two jobs"),
+    ("audio", "prefix.edit.*two jobs"), ("replacement", "prefix.edit.*two jobs"),
+    ("end_still", "end-still.*prefix.*two jobs"),
+    ("provider_mask", "masker.*provider mask_claims.*captured continuation context.*Omni"),
+    ("guide_before", "early-guide.*sampled segment"),
+])
+def test_native_prefix_refusals_name_the_item_before_graph_build(monkeypatch, case, message):
+    from dataclasses import replace
+    from astrid.packs.h3_av.shared import generation
+
+    inputs = _native_prefix_inputs(source_frames=38 if case == "short" else 120)
+    placed = [dict(row) for row in inputs.placed]
+    if case == "silent":
+        placed = placed[:1]
+    elif case == "trim":
+        placed[0]["source_offset"] = 1
+    elif case == "end_still":
+        placed.append({"occurrence": "end-still", "id": "end-still", "modality": "image",
+                       "stream": "video", "interval": [143, 144], "source_offset": 0})
+    elif case in {"region", "regenerate", "audio", "replacement"}:
+        grant = {"id": "prefix.edit[0]", "occurrence": "prefix", "action": "generate", "strength": 1,
+                 "stream": "audio" if case in {"audio", "replacement"} else "video", "interval": [0, 1],
+                 "region": {"rectangle": [0, 0, 32, 32]} if case == "region" else {"full_frame": True},
+                 "references": [{"occurrence": "new-voice"}] if case == "replacement" else []}
+        inputs = replace(inputs, grants=(grant,))
+    elif case == "provider_mask":
+        inputs = replace(inputs, socket_assembly={"mask_claims": [{"provider": "masker"}]})
+    elif case == "guide_before":
+        inputs = replace(inputs, guides=({"id": "early-guide", "modality": "image",
+                                         "resolved_frame": 80, "source_range": [0, 1], "binding": "guide"},))
+    inputs = replace(inputs, placed=tuple(placed))
+    monkeypatch.setattr(generation, "build_generation_workflow", lambda *a, **k: pytest.fail("graph built before refusal"))
+    with pytest.raises(ValueError, match=message):
+        generation.build_prefix_continuation_workflow(inputs)
+
+
+def test_native_prefix_rebases_guide_to_sampled_segment_without_tail_padding():
+    from dataclasses import replace
+
+    inputs = replace(_native_prefix_inputs(), guides=({"id": "last-guide", "modality": "image",
+        "resolved_frame": 143, "source_range": [0, 1], "binding": "guide"},))
+    workflow, api = _prefix_api(inputs)
+    assert api["timed_guide_0"]["inputs"]["frame_idx"] == 62
+    assert api["timed_guide_0"]["inputs"]["latent"] == ["target", 1]
+    assert workflow.metadata["prefix_context"]["guides"] == [
+        {"id": "last-guide", "delivered_frame": 143, "sampled_frame": 62, "audio_tick": 103}]
+
+
+def test_native_prefix_emitted_bundle_retains_context_edges_and_requirements(tmp_path):
+    from vibecomfy.security.provenance import Provenance
+    from vibecomfy.workflow_bundle import emit_bundle, load_bundle
+
+    workflow, api = _prefix_api(_native_prefix_inputs(images=3, speaker=True))
+    emitted = tmp_path / "native-prefix" / "workflow.py"
+    emit_bundle(workflow, emitted, provenance=Provenance.AGENT_AUTHORED)
+    loaded = load_bundle(emitted, trust=Provenance.USER_CONFIRMED).workflow
+    bindings = {name: f"{name}.mkv" if port.media_semantics == "video" else f"{name}.png"
+                for name, port in loaded.inputs.items() if port.media_semantics}
+    assert loaded.compile("api", run_inputs=bindings) == api
+    sources = loaded.requirements.custom_node_refs
+    motion = next(row for row in sources if "ComfyUI-H3-Motion-Context-MultiRef" in row["url"])
+    assert motion["commit"] == "361624fb406b63eb6694442eac6c895fc1533a70"
+    assert {"MiniMaxH3ExistingVideoMaskedContext", "MiniMaxH3AssembleExtension"} <= set(motion["classes"])
+    assert len(loaded.outputs) == 1 and loaded.outputs[0].expected_cardinality == "one"

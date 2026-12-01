@@ -191,5 +191,38 @@ def test_muxed_continuation_composes_real_suffix_and_rejects_prior_noop(tmp_path
     assert suffix_red != source_blue
 
 
+def test_native_prefix_minimum_usable_source_is_39_frames():
+    from fractions import Fraction
+
+    with pytest.raises(ContinuationTimingError, match="at least 39 source frames; received 38"):
+        plan_continuation(source_end=Fraction(38, 24), output_duration=Fraction(62, 24))
+    plan = plan_continuation(source_end=Fraction(39, 24), output_duration=Fraction(63, 24))
+    assert (plan.context_frames, plan.raw_extension_frames, plan.requested_new_frames) == (39, 73, 24)
+
+
+def test_full_canvas_sr5_audio_weights_do_not_establish_context_equivalence():
+    """A hand-built canvas tests actual SR5 reduction against native row weights.
+
+    This cannot certify VAE parity: the source comparison separately records
+    all-sample V2V replacement versus context-window replacement, and the
+    unproved independent-tail/full-canvas temporal encoding phase.
+    """
+    import json
+    from astrid.packs.h3_av.shared.compile import _resample_audio_mask
+
+    fixture = json.loads((Path(__file__).parent / "fixtures/prefix_context_comparison.json").read_text())
+    full_canvas = _resample_audio_mask(fixture["full_canvas_frame_mask"], fixture["target_audio_ticks"])
+    native = fixture["native_audio_weights"]
+    assert len(full_canvas) == len(native) == 122
+    differing = [index for index, (first, second) in enumerate(zip(full_canvas, native, strict=True))
+                 if abs(first - second) > 1e-8]
+    assert differing == fixture["differing_audio_ticks"] == list(range(57, 66))
+    assert native[57:65] == pytest.approx([
+        0.0380602337, 0.1464466094, 0.3086582838, 0.5,
+        0.6913417162, 0.8535533906, 0.9619397663, 1.0])
+    assert full_canvas[57:64] == [0] * 7
+    assert full_canvas[64:66] == pytest.approx([0.0942622951, 0.6926229508])
+
+
 
 
