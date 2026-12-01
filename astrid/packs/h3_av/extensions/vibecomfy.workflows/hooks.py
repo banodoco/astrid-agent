@@ -367,7 +367,8 @@ def after_outputs(job_dir, inputs, files, outputs, *, engine=None, execution_con
         raise ValueError("H3 settled resolved-job view differs from its authenticated preparation and compilation")
     composition = compose_candidate(preparation=preparation, generated=outputs[0], source=source,
                                     out_dir=work / "compose")
-    verification = verify_candidate(preparation=preparation, composition=composition, source=source,
+    verification = verify_candidate(preparation=preparation, composition=composition,
+                                    source=source if source is not None else (composition.get("source") or {}).get("path"),
                                     candidate=composition["candidate"]["path"])
     # Keep the path-free sealed view with settled verification. The separate
     # CPU re-decode derives the VHS frame count from the exact managed bytes and
