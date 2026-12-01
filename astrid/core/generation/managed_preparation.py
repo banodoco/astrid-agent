@@ -573,7 +573,16 @@ class ManagedEnginePreparation:
         staged_digests[approval_file] = self._canonical_members[approval_file]
         if engine.commands is None:
             engine.commands = commands_type(str(canonical_path), str(lockfile), runner=self._command,
-                approvals=str(approval_file), placement_class=self.placement_class)
+                approvals=str(approval_file), placement_class=self.placement_class,
+                selected_fetch=lambda actions: self._command(["fetch", str(canonical_path)], actions=actions))
+            # Bind to this preparation's receipt-owned root, never the global default.
+            from .asset_alignment import selected_target
+            from .selected_model_actions import workflow_sources
+            engine.selected_asset_target = selected_target(root=self.root)
+            engine.selected_asset_sources = workflow_sources(canonical_workflow)
+            engine.selected_asset_placement = self.placement_class
+            engine.selected_asset_deadline = self.deadline
+            engine.selected_asset_observer = self._model_fact
         self.check()
         self._alignment_runner = runner
         self._alignment_verification = (canonical_workflow, runner, staged_digests, manifest, receipt)
@@ -931,7 +940,7 @@ print(json.dumps(compare_runtime(requirements,target=actual)))
         except Exception:  # noqa: BLE001 - keeping logs must never change the step's failure
             return False
 
-    def _command(self, argv):
+    def _command(self, argv, *, actions=()):
         """Run the pinned CLI in its verified installation, through host custody."""
         from .engine_contracts import IntegrityError
         if any(path.is_symlink() or not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected
@@ -976,7 +985,20 @@ print(json.dumps(compare_runtime(requirements,target=actual)))
         else:
             step = "nodes_restore" if argv[0] == "nodes" else argv[0]
             try:
-                self._native(program, *argv, step=step)
+                if step == "fetch":
+                    from dataclasses import asdict
+
+                    from astrid.packs.vibecomfy.native_model_fetch import (
+                        native_selected_fetch_program,
+                    )
+
+                    request = {"workflow": argv[1], "actions": [asdict(action) for action in actions],
+                               "capsule": {str(path): digest for path, digest in
+                                           getattr(self, "_canonical_members", {}).items()},
+                               "deadline": self.deadline}
+                    self._native(native_selected_fetch_program(), json.dumps(request), step=step)
+                else:
+                    self._native(program, *argv, step=step)
             except (OSError, IntegrityError) as error:
                 if step == "fetch" and (getattr(error, "errno", None) in {errno.EDQUOT, errno.ENOSPC}
                                         or getattr(error, "storage_exhausted", False)):
