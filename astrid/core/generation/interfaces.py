@@ -92,6 +92,18 @@ class PublicWorkflowSemantic(TypedDict):
     nodes: list[PublicWorkflowNode]
 
 
+class PublicWorkflowMember(TypedDict):
+    name: Literal["workflow.json"]
+    sha256: str
+    size_bytes: int
+
+
+class PublicWorkflowBinding(TypedDict):
+    kind: Literal["file"]
+    members: list[PublicWorkflowMember]
+    semantic: PublicWorkflowSemantic
+
+
 class RequirementsGap(TypedDict):
     code: str
     state: Literal["blocked", "unknown", "timeout", "unapproved"]
@@ -104,7 +116,7 @@ class RequirementsPlan(TypedDict):
     """The producer's exact returned JSON, not a second Agent plan model."""
 
     schema: str
-    workflow: dict[str, Any]
+    workflow: PublicWorkflowBinding
     target: dict[str, Any]
     target_observed: dict[str, Any]
     inputs: dict[str, Any]
