@@ -483,6 +483,12 @@ def test_unchanged_retained_extension_problems_do_not_gate_unrelated_transaction
     pin = read_pin(packs_root / "alpha/PIN")
     pin.update(commit=repo.commit, digest=pack_digest(packs_root / "alpha"))
     write_pin(packs_root / "alpha/PIN", pin)
+    # This legacy collection predates independent canonical PIN bindings.
+    # Keep its admissions and source bytes in the original v1 wire format.
+    state_path = packs_root / ".group.json"
+    state = json.loads(state_path.read_bytes())
+    state.pop("pins")
+    state_path.write_text(json.dumps(state), encoding="utf-8")
     assert pin["digest"] == pack_digest(source)
     before = tree_snapshot(packs_root / "alpha")
     previous_revision = read_group(packs_root).revision
