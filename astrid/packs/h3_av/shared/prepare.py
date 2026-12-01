@@ -12,7 +12,7 @@ from contextvars import ContextVar
 from dataclasses import asdict
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, cast
 
 from .errors import CompilationError, PreparationError
 from .generation import _BUILDER_SLOT_VALUES, DEFAULT_SIZE, LIMITS
@@ -188,7 +188,7 @@ def _resolve_v2_job_times(request: H3Request, assets: list[dict[str, Any]],
                 raise PreparationError(f"{name}.edit[{index}].during must have end > start")
             edit["resolved"] = {"unit": "frames" if edit["stream"] == "video" else "samples", "range": span}
             # Temporary adapter for the existing mask/compile entry points.
-            edit["during"] = [Fraction(t, clock) for t in span]
+            edit["during"] = [Fraction(t, clock) for t in cast(Any, span)]
         if item.get("resolved_range"):
             clock = SAMPLE_RATE if item.get("modality") == "audio" else FPS
             item["range"] = [Fraction(t, clock) for t in item["resolved_range"]]
@@ -654,7 +654,7 @@ def schedule_from_job(preparation: Mapping[str, Any]) -> dict[str, Any]:
         for start, end in zip(boundaries, boundaries[1:]):
             if start >= count or end <= start:
                 continue
-            keep = any(a <= start and end <= b for a, b in kept) and not any(a <= start and end <= b for a, b in partial)
+            keep = any(a <= start and end <= b for a, b in cast(Any, kept)) and not any(a <= start and end <= b for a, b in cast(Any, partial))
             target = protected if keep else generated
             interval = [float(Fraction(start, clock)), float(Fraction(end, clock))]
             if target and target[-1][1] == interval[0]:
@@ -1615,7 +1615,7 @@ def prepare_request(
                     except ContinuationTimingError:
                         pass  # The continuation lowering reports its own unsupported timing.
                     else:
-                        target_timing["raw_frames"] = continuation.raw_extension_frames
+                        target_timing["raw_frames"] = cast(Any, continuation).raw_extension_frames
         unresolved = [record["asset"] for record in assets if record["status"] != "resolved"]
         timeline_audio_presence: dict[str, bool] = {}
         adapter = request.value.get("settings", {}).get("adapter")
@@ -1761,7 +1761,7 @@ def prepare_request(
                                           (frozen_source or {}).get("contribution_snapshot")))
         except CompilationError as exc:
             manifest.update(status="blocked_until_compilation", runtime_submission="blocked_until_compilation")
-            exc.preparation = manifest
+            cast(Any, exc).preparation = manifest
             raise
         if manifest["status"] == "prepared":
             from .compose import CompositionError, _exact_delivery_audio_clock
