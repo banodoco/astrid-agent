@@ -9,7 +9,6 @@ import select
 import subprocess
 import sys
 import time
-from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -221,9 +220,9 @@ def _census_complete(snapshot: Mapping[int, _ProcessInfo]) -> bool:
 
 
 
-# Original synchronous identity observations for journal decisions in this
-# process. Eviction loses an optimization, never makes an unknown clock usable.
-_linux_observed_birth_clocks: OrderedDict[tuple[int, str], dict[str, Any] | None] = OrderedDict()
+# Keep original synchronous identity observations for this reader's lifetime.
+# A later read must never replace missing or incomparable original provenance.
+_linux_observed_birth_clocks: dict[tuple[int, str], dict[str, Any] | None] = {}
 
 
 def _observed_linux_birth_clock(pid: int, birth: str) -> dict[str, Any] | None:
@@ -536,8 +535,6 @@ def process_birth_identity(pid: int | None = None) -> str:
             key = (process_id, birth)
             _linux_observed_birth_clocks.setdefault(
                 key, _clock_for_birth(birth, before) if before == after else None)
-            if len(_linux_observed_birth_clocks) > 4096:
-                _linux_observed_birth_clocks.popitem(last=False)
         return birth
     info = _process_snapshot().get(process_id)
     return info.birth if info is not None else ""

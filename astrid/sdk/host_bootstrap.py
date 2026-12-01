@@ -1092,7 +1092,7 @@ def _terminate_old_host(state: Mapping[str, Any], *, foreground: bool = False,
         )
     if status != "reused":
         pid, birth = int(state["pid"]), str(state.get("process_birth_id") or "") or None
-        clock_options = ({"leader_clocks": {(pid, birth): state["process_birth_clock"]}}
+        clock_options: dict[str, Any] = ({"leader_clocks": {(pid, birth): state["process_birth_clock"]}}
                          if "process_birth_clock" in state else {})
         return _stop_group(pid, leader_birth=birth, **clock_options)
     return False

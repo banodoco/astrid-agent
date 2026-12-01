@@ -223,3 +223,11 @@ def test_task_journal_carries_original_clock_to_recovery(tmp_path, monkeypatch, 
     monkeypatch.setattr(task_scope, "signal_observed_group", lambda *args, **kwargs: calls.append((args, kwargs)))
     assert task_scope.reap_orphans(path) == ["killed orphan task scope 100 () left by a crashed host"]
     assert calls[0][1] == {"leader_birth": BIRTH, "leader_clocks": {(100, BIRTH): CLOCK}}
+
+
+def test_unavailable_original_clock_survives_other_identity_observations(monkeypatch, original_clock):
+    groups._linux_observed_birth_clocks[100, BIRTH] = None
+    for pid in range(1000, 5200):
+        assert groups.process_birth_identity(pid) == BIRTH
+    assert groups.process_birth_identity(100) == BIRTH
+    assert not groups._registered_census_complete(snapshot(), 100, BIRTH)
