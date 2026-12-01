@@ -195,7 +195,7 @@ def test_generate_schema_and_argv_for_all_leaves():
     describe = tools["generate_describe"]["definition"]["inputSchema"]
     assert {key: value["type"] for key, value in describe["properties"].items()} == {
         "workflow": "string", "entry": "string", "mode": "string", "placement": "string", "engine": "string",
-        "gpu": "array", "datacenter": "string", "max_hourly_usd": "number"}
+        "gpu": "array", "datacenter": "string", "max_hourly_usd": "number", "intent": "boolean"}
 
     for name in ("generate_image", "generate_video"):
         props = tools[name]["definition"]["inputSchema"]["properties"]

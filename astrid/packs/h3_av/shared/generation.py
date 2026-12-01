@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 import re
-from copy import deepcopy
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -109,7 +108,7 @@ LIMITS = {
             },
         },
         "limits": {
-            "builder_slots": {"value": _BUILDER_SLOT_VALUES, "source_kind": "node_schema", "source_ref": "vibecomfy@55c3948212d23cf037fae8a4c6faad77d33e7279/porting/cache/object_info/comfy_core@cpu-runtime.json#MiniMaxH3ReferenceToVideo.inputs.optional.ref_images,ref_videos,ref_audios.template.max"},
+            "builder_slots": {"value": _BUILDER_SLOT_VALUES, "source_kind": "node_schema", "source_ref": "vibecomfy@pinned/porting/cache/object_info/comfy_core@cpu-runtime.json#MiniMaxH3ReferenceToVideo.inputs.optional.ref_images,ref_videos,ref_audios.template.max"},
             "clip_seconds": {"value": [2, 15], "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-2"},
             "modality_seconds": {"value": 15, "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-2"},
             "conditioning_files": {"value": 12, "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-2"},
@@ -176,7 +175,7 @@ LIMITS = {
             "turbo_strength": {"value": {"min": 0}, "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-2"},
             "steps": {"value": [1, 200], "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-2"},
             "seed": {"value": [0, 2**64 - 1], "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-2"},
-            "canvas_dimension": {"value": {"min": 32, "max": 16384, "multiple": 32}, "source_kind": "node_schema", "source_ref": "vibecomfy@55c3948212d23cf037fae8a4c6faad77d33e7279/porting/cache/object_info/comfy_core@cpu-runtime.json#MiniMaxH3ReferenceToVideo.inputs.required.width,height"},
+            "canvas_dimension": {"value": {"min": 32, "max": 16384, "multiple": 32}, "source_kind": "node_schema", "source_ref": "vibecomfy@pinned/porting/cache/object_info/comfy_core@cpu-runtime.json#MiniMaxH3ReferenceToVideo.inputs.required.width,height"},
             "job_length_frames": {"value": _JOB_LENGTH_FRAME_VALUES, "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-2"},
             "job_duration_seconds": {"value": [124 / 24, 362 / 24], "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-2", "warning": "Outside 124–362 frames is outside the tested range."},
         },
@@ -807,8 +806,11 @@ def prepare_socket_assembly(snapshot: Any, job: Mapping[str, Any], *,
                             kept_audio_samples: tuple[tuple[int, int], ...] = ()) -> dict[str, Any]:
     """Resolve admitted data once, without provider imports or re-admission."""
     from .contributions import (
-        SOCKET_OUTPUTS, resolve_provider_parameters, validate_lowering_records,
-        validate_socket_data, validate_socket_value,
+        SOCKET_OUTPUTS,
+        resolve_provider_parameters,
+        validate_lowering_records,
+        validate_socket_data,
+        validate_socket_value,
     )
     from .timing import convert_clock_parameter, validate_loop_time_map
 
@@ -930,6 +932,7 @@ def _socket_mask(assembly: Mapping[str, Any], stream: str, *, frames: int,
     masks stay in the graph instead of passing through an 8-bit image file.
     """
     from itertools import groupby
+
     from vibecomfy.nodes.core import ImageBatch, MaskToImage, RepeatImageBatch, SolidMask
     from vibecomfy.templates import node
 
@@ -976,7 +979,6 @@ def build_generation_workflow(inputs: GenerationInputs):
     model = inputs.model["base"]
     adapter = inputs.model.get("adapter")
     adapter_strength = adapter["strength"] if adapter else None
-    character_swap_sha256 = adapter.get("sha256", CHARACTER_SWAP_SHA256) if adapter else CHARACTER_SWAP_SHA256
     steps = inputs.sampling["steps"]
     seed = inputs.sampling["seed"]
     sampler = inputs.sampling.get("sampler", "res_multistep")
@@ -1318,7 +1320,6 @@ def build_generation_workflow(inputs: GenerationInputs):
             sampling_model = _apply_socket_lowerings(sockets, 'model',
                 {'model': state['sampling_model']}, anchor='before_sample')['model']
             sampling_latent = state["sampling_latent"]
-            target = state["target"]
             schedule = BasicScheduler(model=sampling_model, scheduler=scheduler, steps=steps, denoise=1.0, _id="schedule")
             selected = KSamplerSelect(sampler_name=sampler, _id="sampler")
             noise = RandomNoise(noise_seed=seed, _id="noise")
