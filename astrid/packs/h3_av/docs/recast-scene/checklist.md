@@ -9,6 +9,16 @@ plans.
 | --- | --- | --- | --- | --- |
 |  |  |  |  | after every change |
 
+Inspect and report each change. The cadence controls optional questions only;
+ask for an explicit yes at every project gate, including with gates-only
+cadence. A changed-shot take also needs explicit approval in its shot plan.
+For `K`, record the method in the shot plan and make no take or take-approval
+request. If the creator asks to reuse this cadence for future scenes in the
+project, persist it with `astrid preferences checkout --scope project --project
+P --file FILE` and `astrid preferences checkin FILE`, after reading it with
+`astrid preferences project --project P`; copy it into each new scene
+checklist. Otherwise it applies to this scene only.
+
 ### Scene questions
 
 Use this section for questions and open decisions. Keep resolved questions here
@@ -48,9 +58,9 @@ Guide: Recast skill S0 — Start.
 | ID | Task | Done when | Progress |
 | --- | --- | --- | --- |
 | S0.1 | Confirm the scene, project, and source timeline | The header identifies the scene, project ID, and timeline | [ ] |
-| S0.2 | Set the feedback cadence | The creator's chosen cadence is in the header (default: after every change) | [ ] |
+| S0.2 | Set the feedback cadence | The creator's chosen cadence is in the header (default: after every change; gates always need an explicit yes) | [ ] |
 | S0.3 | Create or reopen this scene's project checklist document | Its document ID is in the header | [ ] |
-| S0.4 | Optional default — confirm the brief: intent, tone, audience, delivery format, and target length | Creator-provided brief constraints are in the feedback log; this row points to the entry | [ ] |
+| S0.4 | Optional default — confirm the brief: intent, tone, audience, delivery format, and target length | Creator-provided brief constraints are in the feedback log; this row points to the entry; skip an optional question here for gates-only cadence | [ ] |
 | S0.5 | Optional default — confirm rights and consent | Required rights and consent are checked for this project | [ ] |
 | S0.6 | Optional default — set budget and placement | Budget and placement are set; creator-provided values point to feedback-log entries | [ ] |
 | S0.7 | Import or confirm source footage | Source footage is project media and its media IDs are noted | [ ] |
@@ -122,7 +132,7 @@ Guide: Recast skill S6 — Takes.
 
 | ID | Task | Done when | Progress |
 | --- | --- | --- | --- |
-| S6.1 | Track take work in the shot plans | Each shot plan records its takes and their review status | [ ] |
+| S6.1 | Track changed-shot takes in the shot plans | Changed shots have an explicitly approved take in the shot plan; `K` shots have no take and need no take approval | [ ] |
 | S6.2 | Add your own |  | [ ] |
 
 Take approval lives in shot plans. See `timelines shots plan list` for the
