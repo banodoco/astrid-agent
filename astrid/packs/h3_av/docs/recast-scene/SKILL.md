@@ -29,8 +29,11 @@ path and reconcile before checking in. At each session start, show the same
 document again and use a fresh checkout for changes. Import source footage not
 already in project media with `astrid media import FILE --project P --json`;
 record its media ID with checklist item S0.7. Track setup with checklist
-items S0.1–S0.8. Put creator answers about the brief in the feedback log and
-use only a pointer in S0.4 and the scene questions. Creating the checklist is
+items S0.1–S0.8. At creation, record the creator-provided brief and constraints
+once in the feedback log, including exact words, length, cast and visual
+requirements, and any open creative direction. Use pointers in S0.4, scene
+questions, and progress rows; keep independent source facts such as media IDs
+and timeline inspection in Project-specific notes. Creating the checklist is
 the first project change. Before reporting it, attempt a visual inspection of
 the current source timeline: load
 the [timeline visualization skill](../../../timeline/docs/visualize/SKILL.md),
@@ -282,9 +285,11 @@ or prefers not to use the App, and say which revision the render shows.
 
 Ask a specific question about the result and apply the cadence recorded in the
 checklist: after every change by default, or at the moments the person chose.
-Record each project-level answer once in the checklist's feedback log; scene
-questions, progress rows (including creator-added rows), and Project-specific
-notes point to that entry instead of repeating the answer. A direction-only
+Record the initial creator brief and each later project-level answer once in
+the checklist's feedback log; scene questions, progress rows (including
+creator-added rows), and Project-specific notes point to that entry instead of
+repeating the answer. Independent source facts and observations can be recorded
+in Project-specific notes. A direction-only
 answer is not an approval and needs no revision or media ID; use `N/A` for those
 fields in the log. Take approvals belong in the shot plan.
 
