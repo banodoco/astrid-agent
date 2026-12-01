@@ -208,3 +208,29 @@ def test_startup_never_signals_a_recorded_pid_now_owned_by_an_unrelated_process(
     finally:
         bystander.kill()
         bystander.wait()
+
+
+
+def test_linux_scope_birth_retains_clock_without_global_enumeration(monkeypatch):
+    from astrid.core.execution import process_group
+
+    if not sys.platform.startswith("linux"):
+        pytest.skip("Linux birth-clock witness")
+    monkeypatch.setattr(process_group, "_process_snapshot",
+                        lambda: pytest.fail("selected birth must not enumerate unrelated processes"))
+    birth = task_scope._birth(os.getpid())
+    assert process_group.linux_birth_scope(birth) is not None
+    assert birth == process_group.scoped_linux_identity(os.getpid())["birth_id"]
+    assert process_group._observed_linux_birth_clock(os.getpid(), birth) is not None
+
+
+def test_linux_scope_unavailable_selected_birth_refuses(monkeypatch):
+    from astrid.core.execution import process_group
+
+    monkeypatch.setattr(task_scope.sys, "platform", "linux")
+    def denied(_pid):
+        raise PermissionError("selected identity denied")
+    monkeypatch.setattr(process_group, "process_birth_identity", denied)
+    monkeypatch.setattr(process_group, "_process_snapshot",
+                        lambda: pytest.fail("unrelated census cannot replace selected birth"))
+    assert task_scope._birth(1234) is None

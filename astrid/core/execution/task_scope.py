@@ -99,7 +99,9 @@ def _journal_edit(path: Path, edit) -> None:
 def _birth(pid: int) -> str | None:
     from astrid.core.execution import process_group as pg
     try:
-        if sys.platform == "win32":
+        if sys.platform == "win32" or sys.platform.startswith("linux"):
+            # Select the launched process directly and retain its original
+            # Linux observation clock; global enumeration can miss a new row.
             return pg.process_birth_identity(pid) or None
         info = pg._process_snapshot().get(pid)
     except Exception:
