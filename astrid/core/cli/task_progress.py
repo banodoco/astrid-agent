@@ -20,10 +20,6 @@ _SUCCESS_STATES = frozenset({"completed", "succeeded"})
 _FAILURE_STATES = frozenset({"cancelled", "canceled", "expired", "failed"})
 _TERMINAL_STATES = _SUCCESS_STATES | _FAILURE_STATES
 _KEEPALIVE_SECONDS = 30.0
-# A derived ETA needs a real sample: the first frames of a render include warm-up
-# (browser start, first paint) and would extrapolate into a bogus estimate.
-_ETA_MIN_PERCENT = 5.0
-_ETA_MIN_ELAPSED_SECONDS = 5
 
 
 def task_handoff(*, project: str, task_id: str, run_id: str | None) -> dict[str, str]:
@@ -92,14 +88,7 @@ def _number(value: object) -> float | None:
     return value if value >= 0 else None
 
 
-def _eta_sampled(completed: float | None, total: float | None, elapsed_seconds: int | None) -> bool:
-    """Whether enough work and time have passed to extrapolate a remaining-time estimate."""
-    if completed is None or total is None or total <= 0 or elapsed_seconds is None:
-        return False
-    return completed * 100.0 / total >= _ETA_MIN_PERCENT and elapsed_seconds >= _ETA_MIN_ELAPSED_SECONDS
-
-
-def _progress_view(task: Mapping[str, Any], state: str, elapsed_seconds: int | None = None) -> dict[str, Any]:
+def _progress_view(task: Mapping[str, Any], state: str) -> dict[str, Any]:
     """Expose reported progress and calculate only dimensionally sound values."""
     raw_progress = task.get("progress")
     if not isinstance(raw_progress, Mapping):
@@ -155,7 +144,6 @@ def _progress_view(task: Mapping[str, Any], state: str, elapsed_seconds: int | N
         and completed <= total
         and speed is not None
         and speed_unit in {"units/s", "unit/s", "items/s", "item/s"}
-        and _eta_sampled(completed, total, elapsed_seconds)
     ):
         eta = (total - completed) / speed
         eta_source = "remaining/current_speed"
@@ -165,10 +153,6 @@ def _progress_view(task: Mapping[str, Any], state: str, elapsed_seconds: int | N
         eta_reason = "task is terminal"
     elif state in {"queued", "ready", "retrying"}:
         eta_reason = "task has not reported processing speed"
-    elif completed is not None and total is not None and speed is not None:
-        eta_reason = (
-            f"warming up: needs {_ETA_MIN_PERCENT:g}% of work and {_ETA_MIN_ELAPSED_SECONDS} s of progress"
-        )
     else:
         eta_reason = "runtime did not report compatible remaining work and speed"
 
@@ -268,7 +252,7 @@ def task_observation(
         "version": task.get("version"),
         "updated_at": task.get("updated_at"),
     }
-    observation.update(_progress_view(task, state, elapsed))
+    observation.update(_progress_view(task, state))
     return observation
 
 

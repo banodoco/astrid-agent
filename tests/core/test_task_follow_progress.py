@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import io
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 from astrid.core.cli.task_progress import follow_task, task_observation
@@ -68,30 +68,3 @@ def test_follow_without_a_progress_reader_is_unchanged() -> None:
     )
     assert result.ok
     assert "phase=running" in stream.getvalue()
-
-
-def _eta_at(completed: int, total: int, *, seconds_in: int, speed: float = 15.0) -> dict:
-    progress = {"phase": f"rendered {completed}/{total} frames", "current": completed, "total": total,
-                "current_speed": speed}
-    return task_observation(
-        {**_RUNNING, "progress": progress},
-        kind="observed",
-        followed_for_seconds=seconds_in,
-        now=datetime(2026, 10, 9, 14, 0, tzinfo=timezone.utc) + timedelta(seconds=seconds_in),
-    )
-
-
-def test_eta_is_withheld_during_render_warm_up() -> None:
-    # frame 16 of 2500 three seconds in: a speed-derived ETA here would be bogus
-    early = _eta_at(16, 2500, seconds_in=3)
-    assert early["eta_seconds"] is None
-    assert early["eta_unavailable_reason"].startswith("warming up")
-    # 8% done but only 2 s of rendering: still too early to extrapolate
-    assert _eta_at(200, 2500, seconds_in=2)["eta_seconds"] is None
-
-
-def test_eta_appears_once_a_render_has_a_sample() -> None:
-    later = _eta_at(500, 2500, seconds_in=120)
-    assert later["eta_seconds"] == 133  # (2500 - 500) / 15 units/s
-    assert later["eta_source"] == "remaining/current_speed"
-    assert later["eta_unavailable_reason"] is None
