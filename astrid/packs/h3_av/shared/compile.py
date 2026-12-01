@@ -698,6 +698,7 @@ def _publish_masked(graph: Any, request: H3Request, destination: Path, *,
     from vibecomfy.model_assets import resolve_referenced_assets
     from vibecomfy.security.provenance import Provenance
     from vibecomfy.workflow_bundle import emit_bundle
+
     from .generation import LIMITS
 
     settings = context["settings"]
@@ -806,8 +807,14 @@ def _publish_character_swap(graph: Any, request: H3Request, bindings: Mapping[st
     """Publish and verify an already assembled graph; no lowering or sampling."""
     from vibecomfy.security.provenance import Provenance
     from vibecomfy.workflow_bundle import emit_bundle
-    from .generation import (CHARACTER_SWAP_FILENAME, CHARACTER_SWAP_REPOSITORY,
-                             CHARACTER_SWAP_REVISION, DEFAULT_SIZE, PIKA_REF2VA_FILENAME)
+
+    from .generation import (
+        CHARACTER_SWAP_FILENAME,
+        CHARACTER_SWAP_REPOSITORY,
+        CHARACTER_SWAP_REVISION,
+        DEFAULT_SIZE,
+        PIKA_REF2VA_FILENAME,
+    )
 
     value = request.value
     prompt = value["prompt"]
@@ -947,6 +954,7 @@ def _apply_continuation_sockets(workflow: Any, assembly: Mapping[str, Any],
     from vibecomfy.handles import Handle
     from vibecomfy.nodes.core import ConditioningCombine, PrimitiveString
     from vibecomfy.templates import node
+
     from .generation import _apply_socket_lowerings, _branch_specs
 
     branch_rows = _branch_specs(branches)
@@ -1051,7 +1059,7 @@ def _continuation_bundle(source: Path, destination: Path, settings: Mapping[str,
     from vibecomfy.security.provenance import Provenance
     from vibecomfy.workflow_bundle import emit_bundle, load_bundle
 
-    from .generation import PIKA_REF2VA_FILENAME, _h3_locked_urls, _required_locked_url
+    from .generation import PIKA_REF2VA_FILENAME, _h3_locked_urls
 
     if not settings["turbo"]["enabled"]:
         raise CompilationError("native-v2 continuation cannot disable its Turbo loader")
@@ -1449,7 +1457,14 @@ def _job_lowering_inputs(job: Mapping[str, Any], bindings: Mapping[str, Any], *,
 
 def _lower_job_model(state: dict[str, Any]) -> None:
     """Resolve model/adapters into the shared builder input, once per pass."""
-    from .generation import GenerationInputs, LIMITS, PIKA_REF2VA_FILENAME, character_swap_asset_sha256, character_swap_asset_size_bytes, generation_timing
+    from .generation import (
+        LIMITS,
+        PIKA_REF2VA_FILENAME,
+        GenerationInputs,
+        character_swap_asset_sha256,
+        character_swap_asset_size_bytes,
+        generation_timing,
+    )
 
     job, settings = state["job"], state["request"].value["settings"]
     adapter = settings.get("adapter")
@@ -1481,6 +1496,7 @@ def _lower_job_model(state: dict[str, Any]) -> None:
 def _lower_job_references(state: dict[str, Any]) -> None:
     """Bind the effective reference slots independently of source and adapter."""
     from PIL import Image
+
     from .generation import LIMITS
 
     job, request = state["job"], state["request"]
@@ -1535,8 +1551,8 @@ def _lower_job_masks(state: dict[str, Any]) -> None:
     """Add source context, permission/strength rasters and fixed PCM artifacts."""
     if not state["source_latent"]:
         return
-    from .spec import canonical_spec
     from .generation import LIMITS, _socket_mask_values
+    from .spec import canonical_spec
 
     request, assets, destination = state["request"], state["assets"], state["destination"]
     try:
@@ -1598,8 +1614,9 @@ def _lower_job_masks(state: dict[str, Any]) -> None:
 
 def _lower_job_sample(state: dict[str, Any]) -> None:
     """Assemble the same executable graph contributions for every feature set."""
-    from .generation import build_generation_workflow
     from vibecomfy.model_assets import resolve_referenced_assets
+
+    from .generation import build_generation_workflow
 
     try:
         graph = build_generation_workflow(state["inputs"])
@@ -1620,9 +1637,10 @@ def _lower_job_sample(state: dict[str, Any]) -> None:
 
 def _lower_job_compose(state: dict[str, Any]) -> dict[str, Any]:
     """Seal sampled output plus exact-placement evidence for the composer."""
-    from .generation import IMAGE_REFERENCE_CAPACITY
     from vibecomfy.security.provenance import Provenance
     from vibecomfy.workflow_bundle import emit_bundle
+
+    from .generation import IMAGE_REFERENCE_CAPACITY
 
     graph, request, destination = state["graph"], state["request"], state["destination"]
     if "mask_evidence" in state:
@@ -1768,7 +1786,7 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
         job = asdict(job)
     if not isinstance(job, Mapping):
         raise CompilationError("compile_job requires a resolved GenerationInputs job")
-    from .prepare import require_resolved_job_fields, _remaining_ownership
+    from .prepare import _remaining_ownership, require_resolved_job_fields
     require_resolved_job_fields(job, error_type=CompilationError)
     _validate_job_pass_controls(job)
     from .contributions import snapshot_from_job, validate_snapshot_job
@@ -1794,7 +1812,11 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
     continuation = placed_prefix and not video_grants
     adapters = job["model"].get("adapters", [])
     source_latent = bool(video_owners and (not adapters or regional or audio_grants))
-    request, assets, preparation = _job_lowering_inputs(job, bindings, continuation=continuation)
+    from .generation import serialize_prompt
+    # Keep the admitted job and intent untouched. All existing native publishers
+    # consume the same private dispatch string, including continuation and masks.
+    lowering_job = {**job, "prompt": serialize_prompt(job["prompt"])}
+    request, assets, preparation = _job_lowering_inputs(lowering_job, bindings, continuation=continuation)
     try:
         validate_snapshot_job(snapshot, job)
         _validate_snapshot_host(snapshot, job)
@@ -1840,7 +1862,7 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
             if grant["stream"] == "audio" and grant.get("channels", "all") != "all":
                 raise CompilationError(f"character_swap_v1 grant {grant['id']} requests channel-specific audio; "
                                        "the current composer supports whole-stream audio intervals only")
-    state = {"job": job, "request": request, "assets": assets, "preparation": preparation,
+    state = {"job": lowering_job, "request": request, "assets": assets, "preparation": preparation,
              "destination": destination, "source_latent": source_latent, 'socket_assembly': sockets}
     _lower_job_model(state)
     _lower_job_references(state)
