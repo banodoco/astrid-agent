@@ -42,7 +42,7 @@ def _manifest(root=PACK):
 def test_fixture_is_exact_independent_source_metadata():
     receipt = json.loads((FIXTURE / "source.json").read_text())
     assert receipt["repository"] == "banodoco/poms_packs"
-    assert receipt["commit"] == "314acc060fd7315e23432813c517ad36fc26ddeb"
+    assert receipt["commit"] == "601ae1a2ea19079191c410085f6b4fa1af403a9e"
     assert receipt["subpath"] == PACK.name
     assert {str(p.relative_to(PACK)) for p in PACK.rglob("*") if p.is_file()} == set(receipt["blobs"])
     for relative, expected in receipt["blobs"].items():

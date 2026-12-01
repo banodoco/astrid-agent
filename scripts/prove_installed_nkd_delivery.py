@@ -3,15 +3,17 @@
 
 Stage the scratch candidate with the real Backend.stage, as for
 prove_installed_default_delivery.py. For an update, stage a second version
-using the R15 motion-only pin and the same compatible installer/Agent tuple.
+using the genuine R15 manifest and its own Backend.stage (R15 predates the
+R16 default-delivery adapter). The prior's installed interpreter applies its
+frozen manifest through the existing release pack group transaction.
 Do not start services or select either version beforehand. Run this file with
 the candidate's noneditable Python (-I), HOME/USERPROFILE set to the isolated
 home, and a clean checkout of the exact reviewed poms_packs source.
 
 Both program and home must be separate direct children of --scratch. Run
 fresh and update in different scratch directories; --previous selects the
-update case. The prior fixture is R15-compatible, not a claim about the
-historical R15 executable. This does not publish a release or provision ComfyUI.
+update case. The prior uses the historical R15 executable and motion pin.
+This does not publish a release or provision ComfyUI.
 """
 from __future__ import annotations
 
@@ -24,24 +26,29 @@ import sys
 from pathlib import Path
 
 REPO = "https://github.com/banodoco/poms_packs"
-COMMIT = "314acc060fd7315e23432813c517ad36fc26ddeb"
+COMMIT = "601ae1a2ea19079191c410085f6b4fa1af403a9e"
 PRIOR = "2379ab54aca522019ff4f869cfdf9375bdb56dfc"
 MOTION = "astrid_motion"
 NKD = "h3_nkd_steering"
 DIGESTS = {
-    MOTION: "75234c10217e67ec0f111a4cb6be4a6252e172a9cd382506498d07ce1d241029",
+    MOTION: "be6abd1feb9759eca56364c6a2ccded470977aaf965a8e208cdd4f1bedcf77cf",
     NKD: "faeb64cae20990eb1c8859f299dac7e5c623df22ddaec33d218cbee90df22c52",
 }
 TREES = {
-    MOTION: "94f99abf95305d46b5bea205b39228f4246b98b1",
+    MOTION: "9668568025190d0a8b5742cda0aec32ffaf9d5d0",
     NKD: "f2d4ae8bc07db77b8df04bfded193f133f91e917",
 }
 FILE_COUNTS = {MOTION: 64, NKD: 5}
+PRIOR_AGENT = "dc45d97c6bc2734cbfb9b2a25b43cb40ed5757e5"
+PRIOR_DIGEST = "75234c10217e67ec0f111a4cb6be4a6252e172a9cd382506498d07ce1d241029"
+PRIOR_TREE = "94f99abf95305d46b5bea205b39228f4246b98b1"
+PRIOR_FILE_COUNT = 64
 
 
 def _pin(pack_id, commit=COMMIT):
+    assert commit == COMMIT or (commit == PRIOR and pack_id == MOTION)
     return {"repo": REPO, "commit": commit, "digest_rule": "pack-tree-v1",
-            "digest": DIGESTS[pack_id]}
+            "digest": PRIOR_DIGEST if commit == PRIOR else DIGESTS[pack_id]}
 
 
 def _json(path):
@@ -80,7 +87,7 @@ def _source_receipt(source):
     return receipt
 
 
-def _installed_receipt(root, manifest):
+def _installed_receipt(root, manifest, *, trees=TREES, file_counts=FILE_COUNTS):
     from astrid.core.pack.identity import pack_digest
     from astrid.core.pack.release_manifest import verify_release_default
     from astrid.core.pack.transaction import read_group
@@ -94,14 +101,42 @@ def _installed_receipt(root, manifest):
         admission = snapshot.admissions[pack_id]
         definitions = path / ".build/definitions.json"
         assert _sha(definitions) == admission["definitionsDigest"]
-        assert _json(definitions)["tree"] == TREES[pack_id]
+        assert _json(definitions)["tree"] == trees[pack_id]
         files = [p for p in path.rglob("*") if p.is_file()
                  and p.name != "PIN" and ".build" not in p.relative_to(path).parts]
-        assert len(files) == FILE_COUNTS[pack_id]
+        assert len(files) == file_counts[pack_id]
         rows[pack_id] = {"pin": pin, "admission": admission,
                          "definitions": _json(definitions), "source_files": len(files)}
     return {"transaction_id": snapshot.transaction_id, "revision": snapshot.revision,
             "packs": rows, "removals": list(snapshot.removals)}
+
+
+def _prior_receipt(root, manifest):
+    return _installed_receipt(root, manifest, trees={MOTION: PRIOR_TREE},
+                              file_counts={MOTION: PRIOR_FILE_COUNT})
+
+
+def _install_prior(previous, root, home):
+    """Use R15's real, installed frozen-manifest group route, not R16's adapter."""
+    code = """
+import sys
+from pathlib import Path
+from importlib import metadata
+from astrid.core.pack import release_manifest
+
+assert Path(release_manifest.__file__).is_relative_to(Path(sys.prefix))
+assert Path(sys.prefix) == Path(sys.argv[1]) / "py"
+packages = {d.metadata["Name"].lower().replace("_", "-").replace(".", "-"): d.version
+            for d in metadata.distributions() if d.metadata["Name"]}
+release_manifest.install_release_manifest(
+    manifest=Path(sys.argv[1]) / "manifest.json", packs_root=Path(sys.argv[2]),
+    python_packages=packages,
+)
+"""
+    assert not root.exists()
+    env = {**os.environ, **previous.env, "HOME": str(home), "USERPROFILE": str(home)}
+    subprocess.run([str(previous.python), "-I", "-c", code, str(previous.root), str(root)],
+                   env=env, check=True)
 
 
 def _discovery(present):
@@ -236,10 +271,11 @@ def main():
         previous = Version.load(_json(previous_folder / "version.json"))
         prior_manifest = _json(previous_folder / "manifest.json")
         assert prior_manifest["release"] == 15
+        assert prior_manifest["agent"]["sha"] == PRIOR_AGENT
         assert prior_manifest["packs"] == {MOTION: _pin(MOTION, PRIOR)}
-        backend.apply_default_packs(previous)
+        _install_prior(previous, root, home)
         switch(program, previous)
-        prior_receipt = _installed_receipt(root, prior_manifest)
+        prior_receipt = _prior_receipt(root, prior_manifest)
         assert set(read_group(root).paths) == {MOTION}
         user_before = _add_user(root, home, packages)
         passed("actual-motion-only-prior-fixture", previous_manifest_sha256=_sha(previous_folder / "manifest.json"),
@@ -288,7 +324,7 @@ def main():
     assert rolled_back["status"] == "rolled_back"
     assert NKD not in read_group(root).paths
     if previous:
-        assert _installed_receipt(root, prior_manifest)["packs"][MOTION]["pin"] == prior_receipt["packs"][MOTION]["pin"]
+        assert _prior_receipt(root, prior_manifest)["packs"][MOTION]["pin"] == prior_receipt["packs"][MOTION]["pin"]
         assert _snapshot(root / "user_fixture") == user_before
         switch(program, previous)
     else:

@@ -353,7 +353,7 @@ def test_h3_nkd_default_selection_and_opt_out():
     assert not nkd.get("permissions")
     pin = {
         "repo": "https://github.com/banodoco/poms_packs",
-        "commit": "314acc060fd7315e23432813c517ad36fc26ddeb",
+        "commit": "601ae1a2ea19079191c410085f6b4fa1af403a9e",
         "digest_rule": "pack-tree-v1",
         "digest": "faeb64cae20990eb1c8859f299dac7e5c623df22ddaec33d218cbee90df22c52",
     }
