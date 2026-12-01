@@ -1258,6 +1258,9 @@ def test_bridge_exact_complete_owner_pixels_pcm_and_generated_middle(tmp_path, l
 
     prepared, source_a, source_b, _, _ = _bridge_prepared_fixture(
         tmp_path, left=left, right=right, gap=gap, offsets=offsets, repeated=repeated)
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    assert compiled["capabilities"]["bridge_context"]["delivered_frames"] == left + gap + right
+    assert compiled["capabilities"]["bridge_context"]["raw_frames"] == 78 + gap
     total = left + gap + right
     generated = tmp_path / "standin.mkv"
     _, generated_pcm = _bridge_media_fixture(generated, total, 101)
@@ -1327,3 +1330,20 @@ def test_bridge_zero_middle_keeps_adjacent_ownership_but_refuses_native_bridge(t
     assert not _is_bridge_job(job)
     with pytest.raises(ValueError, match="non-empty generated middle"):
         _bridge_context_plan(job["canvas"], job["placed"], job["grants"])
+
+
+@pytest.mark.parametrize("owner,change", [("A", "missing"), ("B", "changed")])
+def test_bridge_derived_baseline_requires_each_authenticated_occurrence(tmp_path, owner, change):
+    from tests.packs.h3_av.test_handle_build_compose import _bridge_media_fixture
+
+    prepared, source_a, source_b, _, _ = _bridge_prepared_fixture(tmp_path)
+    compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    generated = tmp_path / "generated.mkv"
+    _bridge_media_fixture(generated, 141, 101)
+    source = source_a if owner == "A" else source_b
+    if change == "missing":
+        source.unlink()
+    else:
+        source.write_bytes(source.read_bytes() + b"changed")
+    with pytest.raises(CompositionError, match=f"clip-{owner}: prepared occurrence digest mismatch"):
+        compose_candidate(preparation=prepared, generated=generated, out_dir=tmp_path / "refused")

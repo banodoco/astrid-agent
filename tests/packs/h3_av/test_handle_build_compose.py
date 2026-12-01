@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from astrid.sdk.generation import GenerationFacade
 
@@ -287,3 +288,104 @@ def test_bridge_pinned_audio_assembler_refuses_wrong_raw_decoder_clock():
         with pytest.raises(ValueError, match="decoded audio length differs"):
             assemble(None, audio(count), audio(78000), audio(78000), np.zeros((39, 1, 1, 3)),
                      np.zeros((39, 1, 1, 3)), 141, 39)
+
+
+class _BridgeProjectMedia:
+    def __init__(self, sources):
+        self.sources = sources
+        self.opened = []
+
+    def show(self, project, digest):
+        assert project == "h3-handle-project"
+        source = self.sources[digest]
+        return SimpleNamespace(ok=True, data={"digest": digest, "filename": source.name,
+            "media_type": "video/x-matroska", "size": source.stat().st_size})
+
+    def open(self, project, digest, **kwargs):
+        assert project == "h3-handle-project"
+        root = Path(kwargs["cache_root"])
+        root.mkdir(parents=True, exist_ok=True)
+        path = root / (digest[7:] + ".mkv")
+        path.write_bytes(self.sources[digest].read_bytes())
+        self.opened.append(path)
+        return SimpleNamespace(ok=True, data={"local_path": str(path)})
+
+
+@pytest.mark.parametrize("repeated", [False, True])
+def test_bridge_digest_handles_reach_public_build_and_exact_av_finish(tmp_path, monkeypatch, repeated):
+    from astrid.core.generation import entries
+    from astrid.packs.h3_av.shared.compose import _decode_exact_pcm, _decoded_rgb
+    from astrid.sdk import generation
+    from tests.packs.h3_av.test_native_v2_contract import _bridge_prepared_fixture
+    from vibecomfy.cli_loader import load_workflow_any
+
+    offsets = (17, 157 if repeated else 29)
+    _, source_a, source_b, raw, files = _bridge_prepared_fixture(
+        tmp_path, left=120, right=90, gap=63, offsets=offsets, repeated=repeated)
+    digests = {name: "sha256:" + hashlib.sha256(Path(path).read_bytes()).hexdigest()
+               for name, path in files.items()}
+    sources = {digests[name]: Path(path) for name, path in files.items()}
+    for item in raw["media"]:
+        item["asset"] = digests[item["asset"]]
+    request_path = tmp_path / "bridge-request.json"
+    request_path.write_text(json.dumps(raw))
+    media = _BridgeProjectMedia(sources)
+    generated = tmp_path / "generated.mkv"
+    _, generated_pcm = _bridge_media_fixture(generated, 273, 101)
+    job_dir = tmp_path / "public-bridge-job"
+    observed = {}
+    monkeypatch.setattr(generation, "_resolve_invoke_destination", lambda **kwargs: (None, "h3-handle-project"))
+
+    def build_and_finish(self, **kwargs):
+        inputs = kwargs["inputs"]
+        assert set(inputs["asset_map"]) == set(sources)
+        for digest, path in inputs["asset_map"].items():
+            assert Path(path).read_bytes() == sources[digest].read_bytes()
+        observed["handles"] = kwargs["idempotency_context"]["media_handles"]
+        import astrid.packs.vibecomfy.extensions  # noqa: F401
+        entry = entries.find_entry("h3")
+        hooks = entries.entry_hooks(entry)
+        job = {**entries.entry_job(entry, inputs, job_dir, hooks=hooks),
+               "manifest": {"models": [], "extra": {"nodes": []}}}
+        built = entries.build_entry(entry, inputs, job_dir)
+        state = json.loads((job_dir / "h3/build-state.json").read_text())
+        assert state["source"] is None
+        owners = state["preparation"]["occurrence_bindings"]
+        assert len(owners) == 2 and len({row["occurrence"] for row in owners}) == 2
+        assert [row["prepared_sha256"] for row in owners] == [digests["a"][7:], digests["a" if repeated else "b"][7:]]
+        for index, source in enumerate((source_a, source_b)):
+            assert Path(built["assets"][f"bridge_source_{index}"]).read_bytes() == source.read_bytes()
+        compiled = json.loads((job_dir / "h3/retained-compilation/compilation.json").read_text())
+        api = load_workflow_any(compiled["workflow"]["workflow.py"]["path"]).compile(
+            "api", run_inputs=compiled["workflow_inputs"])
+        assert api["target"]["inputs"]["length"] == 141
+        assert api["bridge_context"]["class_type"] == "MiniMaxH3MaskedAVBridge"
+        assert api["bridge_assemble_audio"]["class_type"] == "MiniMaxH3AssembleBridgeAudio"
+        assert compiled["capabilities"]["bridge_context"]["delivered_frames"] == 273
+        finished = entries.engine_table()["comfyui"].finish(job, [str(generated)])
+        observed["verification"] = json.loads((job_dir / "h3/verify.json").read_text())
+        return finished
+
+    monkeypatch.setattr(GenerationFacade, "_generate_on_target_impl", build_and_finish)
+    request_inputs = {"request": str(request_path)}
+    result = GenerationFacade()._generate_on_target(model="h3", inputs=request_inputs,
+        client=SimpleNamespace(media=media), project="caller-project", out=None,
+        project_root=None, idempotency_context={})
+    assert request_inputs == {"request": str(request_path)}
+    assert {row["digest"] for row in observed["handles"]} == set(sources)
+    assert media.opened and all(not path.exists() for path in media.opened)
+    assert len(result) == 1
+    candidate = Path(result[0])
+    rgb = lambda path, first, count: b"".join(_decoded_rgb(path, first=first, count=count, width=64, height=32))
+    assert rgb(candidate, 0, 273) == (rgb(source_a, offsets[0], 120)
+        + rgb(generated, 120, 63) + rgb(source_b, offsets[1], 90))
+    pcm_a, channels_a = _decode_exact_pcm(source_a)
+    pcm_b, channels_b = _decode_exact_pcm(source_b)
+    pcm, channels = _decode_exact_pcm(candidate)
+    assert channels_a == channels_b == channels == 2
+    stride = 8000
+    assert len(pcm) == 273 * stride
+    assert pcm == (pcm_a[offsets[0] * stride:(offsets[0] + 120) * stride]
+        + generated_pcm[120 * stride:183 * stride]
+        + pcm_b[offsets[1] * stride:(offsets[1] + 90) * stride])
+    assert observed["verification"]["preservation"]["exact_delivery"]["status"] == "byte_identical"

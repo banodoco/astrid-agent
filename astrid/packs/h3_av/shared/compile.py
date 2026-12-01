@@ -1471,11 +1471,17 @@ def _lower_job_model(state: dict[str, Any]) -> None:
                   "raw_frames": prefix_timing.raw_extension_frames,
                   "trim_tail_frames": prefix_timing.trim_tail_frames,
                   "duration": prefix_timing.requested_output_duration}
+    elif state.get("bridge") is not None:
+        bridge = state["bridge"]
+        timing = {"fps": 24, "requested_frames": bridge.delivered_frames,
+                  "raw_frames": bridge.raw_frames, "trim_tail_frames": 0,
+                  "duration": bridge.delivered_frames / 24}
     else:
         timing = generation_timing(Fraction(job["canvas"]["frames"], 24))
     state.update(settings=settings, timing=timing, adapter_sha256=adapter_sha256)
     state["inputs"] = GenerationInputs(
-        canvas={**job["canvas"], "frames": job["canvas"]["frames"] if state.get("prefix") else timing["raw_frames"]},
+        canvas={**job["canvas"], "frames": job["canvas"]["frames"]
+                if state.get("prefix") or state.get("bridge") is not None else timing["raw_frames"]},
         placed=(), grants=(), conditioning=(),
         prompt=job["prompt"], branches=tuple(job.get("branches", ())),
         contribution_snapshot=job.get("contribution_snapshot"),
@@ -1509,7 +1515,7 @@ def _lower_job_references(state: dict[str, Any]) -> None:
                 raise CompilationError(f"{binding} must be a decodable still image") from exc
     if state["settings"].get("adapter"):
         minimum = LIMITS["LoRA"]["limits"]["character_swap_references"]["value"]
-        required = ("image",) if state.get("prefix") else ("image", "video")
+        required = ("image",) if state.get("prefix") or state.get("bridge") is not None else ("image", "video")
         if any(sum(row["modality"] == kind for row in conditioning) < minimum[kind] for kind in required):
             raise CompilationError("Character Swap effective references: lowering requires at least one video and one image reference")
     # Guide media bind by occurrence, independently of reference ports and tags.
@@ -1543,6 +1549,13 @@ def _lower_job_references(state: dict[str, Any]) -> None:
 
 def _lower_job_masks(state: dict[str, Any]) -> None:
     """Add source context, permission/strength rasters and fixed PCM artifacts."""
+    if state.get("bridge") is not None:
+        from .generation import _bind_bridge_inputs
+        try:
+            _bind_bridge_inputs(state)
+        except ValueError as exc:
+            raise CompilationError(str(exc)) from exc
+        return
     if state.get("prefix"):
         owners = state["job"]["placed"]
         prefix = next(row for row in owners if row["stream"] == "video")
@@ -1650,7 +1663,7 @@ def _lower_job_compose(state: dict[str, Any]) -> dict[str, Any]:
     if "mask_evidence" in state:
         return _publish_masked(graph, request, destination, context=state["mask_evidence"], active_assets=state["active_assets"])
     settings, conditioning = state["settings"], state["conditioning"]
-    if settings.get("adapter") and not state.get("prefix"):
+    if settings.get("adapter") and not state.get("prefix") and state.get("bridge") is None:
         return _publish_character_swap(graph, request, state["paths"], destination,
             settings=settings, conditioning=conditioning, timing=state["timing"],
             adapter_sha256=state["adapter_sha256"], active_assets=state["active_assets"])
@@ -1681,6 +1694,7 @@ def _lower_job_compose(state: dict[str, Any]) -> dict[str, Any]:
         workflow_inputs=workflow_inputs, asset_bindings=paths, profile_id="h3_av.native.v2",
         continuation_timing=continuation_timing,
         capabilities={"operation": "transform", **prefix_capabilities,
+            **({"bridge_context": graph.metadata["bridge_context"]} if state.get("bridge") is not None else {}),
             "reference_capacity": IMAGE_REFERENCE_CAPACITY, "references": len(images),
             "reference_order": [media[row["occurrence"]]["asset"] for row in images],
             "reference_binding": "ordered image conditioning; Picture 1..N",
@@ -1811,7 +1825,14 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
         raise CompilationError(str(exc)) from exc
     video_owners = [row for row in job["placed"] if row["stream"] == "video"]
     video_occurrences = {row["occurrence"] for row in video_owners}
-    if len(video_occurrences) > 1:
+    from .generation import _bridge_context_plan, _is_bridge_job
+    bridge = None
+    if _is_bridge_job(job):
+        try:
+            bridge = _bridge_context_plan(job["canvas"], job["placed"], job["grants"])
+        except ValueError as exc:
+            raise CompilationError(str(exc)) from exc
+    if len(video_occurrences) > 1 and bridge is None:
         prefix = next((row for row in video_owners if row.get("modality") == "video"
                        and row["interval"][0] == 0 and row["interval"][1] < job["canvas"]["frames"]), None)
         if prefix is not None:
@@ -1840,7 +1861,7 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
                                        "edit it first, then continue that result in a second job (two jobs)")
     continuation = placed_prefix and not video_grants
     adapters = job["model"].get("adapters", [])
-    source_latent = bool(video_owners and (not adapters or regional or audio_grants))
+    source_latent = bool(video_owners and (not adapters or regional or audio_grants)) and bridge is None
     request, assets, preparation = _job_lowering_inputs(job, bindings, continuation=continuation)
     try:
         validate_snapshot_job(snapshot, job)
@@ -1856,6 +1877,8 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
                 output_duration=Fraction(job['canvas']['frames'], 24))
             origin = continuation_time.source_frames - continuation_time.context_frames
             frame_map = tuple(range(origin, origin + continuation_time.raw_extension_frames))
+        elif bridge is not None:
+            frame_map = bridge.frame_map
         else:
             frame_map = tuple(range(generation_timing(Fraction(job['canvas']['frames'], 24))['raw_frames']))
         ownership = _remaining_ownership(job['placed'], job['grants'])
@@ -1868,7 +1891,7 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
         kept_audio_samples += tuple(tuple(grant['interval']) for grant in audio_grants
             if any(ref['occurrence'] in replacement_occurrences for ref in grant['references']))
         sockets = prepare_socket_assembly(snapshot, job, frame_map=frame_map,
-            arrangement='continuation' if continuation else 'native', kept_frames=kept_frames,
+            arrangement='continuation' if continuation else 'bridge' if bridge is not None else 'native', kept_frames=kept_frames,
             kept_audio_samples=kept_audio_samples)
     except (ValueError, KeyError, TypeError) as exc:
         label = f"{video_owners[0]['id']}: " if continuation else ""
@@ -1886,7 +1909,7 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
                                        "the current composer supports whole-stream audio intervals only")
     state = {"job": job, "request": request, "assets": assets, "preparation": preparation,
              "destination": destination, "source_latent": source_latent, 'socket_assembly': sockets,
-             "prefix": continuation}
+             "prefix": continuation, "bridge": bridge}
     _lower_job_model(state)
     _lower_job_references(state)
     _lower_job_masks(state)

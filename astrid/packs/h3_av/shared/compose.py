@@ -2105,6 +2105,15 @@ def compose_candidate(
         raise CompositionError("source and baseline are mutually exclusive")
     if source is None:
         source = baseline
+    if source is None:
+        from .generation import _bridge_context_plan, _is_bridge_job
+        job = preparation.get("job", {})
+        if _is_bridge_job(job):
+            # A bridge has two authenticated owners, not one authored baseline.
+            # Seed the existing occurrence compositor from their sealed binding;
+            # it then resolves and verifies every owner's independent AV trim.
+            context = _bridge_context_plan(job["canvas"], job["placed"], job["grants"])
+            source, _ = _occurrence_source(preparation, context.sources[0])
     source_path: Path | None = None
     if source is not None:
         source_path = Path(source).expanduser().resolve()

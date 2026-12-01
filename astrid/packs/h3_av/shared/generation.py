@@ -193,6 +193,18 @@ LIMITS = {
 }
 # These are compiler-owned operations, not provider patches. The footprint
 # describes managed ComfyUI patch surfaces only; H3 remains the sole mask writer.
+LIMITS["place"]["node_requirements"].extend([
+    {"when": "bridge", "source": "ComfyUI-H3-Motion-Context-MultiRef",
+     "repository": "https://github.com/seitanism/ComfyUI-H3-Motion-Context-MultiRef.git",
+     "commit": "361624fb406b63eb6694442eac6c895fc1533a70",
+     "classes": ["MiniMaxH3MaskedAVBridge", "MiniMaxH3AssembleBridgeAudio"],
+     "source_kind": "astrid_rule", "source_ref": "Plan 70 CC-7b"},
+    {"when": "bridge", "source": "ComfyUI-VideoHelperSuite",
+     "repository": "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git",
+     "commit": "4ee72c065db22c9d96c2427954dc69e7b908444b",
+     "classes": ["VHS_LoadVideoFFmpeg", "VHS_VideoCombine"],
+     "source_kind": "astrid_rule", "source_ref": "Plan 70 CC-7b"},
+])
 LIMITS["place"]["conflicts"].extend([
     {"pair_kind": "arrangement_limit", "features": ["continuation=true", "exact end still"],
      "reason": "the prefix context cannot also preserve an exact end still",
@@ -1167,6 +1179,26 @@ def _bridge_context_plan(canvas: Mapping[str, Any], placed, grants=(), *, preser
     return _BridgeContext((left, right), preserve_frames, raw, total)
 
 
+def _bind_bridge_inputs(state: dict[str, Any]) -> None:
+    """Bind each sealed occurrence independently, including reused assets."""
+    job = state["job"]
+    context = _bridge_context_plan(job["canvas"], job["placed"], job["grants"])
+    media = {item["occurrence_id"]: item for item in state["request"].value["media"]}
+    bindings = {}
+    for index, owner in enumerate(context.sources):
+        item = media[owner["occurrence"]]
+        count = owner["interval"][1] - owner["interval"][0]
+        selected = [owner["source_offset"], owner["source_offset"] + count]
+        if item.get("resolved_range") != selected:
+            raise ValueError(f"{owner['id']}: bridge occurrence binding differs from its complete source trim")
+        binding = f"bridge_source_{index}"
+        state["paths"][binding] = state["assets"][item["asset"]]
+        bindings[owner["occurrence"]] = {"input_binding": binding, "frame_count": count}
+    placed = tuple({**owner, **(bindings[owner["occurrence"]] if owner["stream"] == "video" else {})}
+                   for owner in job["placed"])
+    state["inputs"] = replace(state["inputs"], placed=placed, grants=tuple(job["grants"]))
+
+
 def build_bridge_workflow(inputs: GenerationInputs, *, preserve_frames: int = 39):
     """Lower a native two-ended initializer and complete-owner AV assembly."""
     context = _bridge_context_plan(inputs.canvas, inputs.placed, inputs.grants, preserve_frames=preserve_frames)
@@ -1399,6 +1431,9 @@ def build_generation_workflow(inputs: GenerationInputs, *, _source_context: _Pre
     managed run bindings, not graph defaults; ordered slots bind Picture 1..N
     without implicit keyframe constraints.
     """
+    if (_source_context is None and _placement_context is None
+            and _is_bridge_job({"placed": inputs.placed, "canvas": inputs.canvas})):
+        return build_bridge_workflow(inputs)
     if _source_context is None and _placement_context is None and any(
         row.get("stream") == "video" and row.get("modality") == "video"
         and row.get("interval", [None])[0] == 0
