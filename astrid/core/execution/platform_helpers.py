@@ -6,6 +6,7 @@ existing metadata, and recovery of an observed, birth-anchored POSIX group.
 from __future__ import annotations
 
 import errno
+import ctypes
 import os
 import stat
 import sys
@@ -218,6 +219,8 @@ def _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved, *, group
     topology = getattr(snapshot, "topology", {})
     for pid in (set(unresolved) | set(getattr(snapshot, "outside_scope", {}))
                 | set(getattr(snapshot, "identity_unavailable", {}))):
+        if _linux_appeared_row_excludable(snapshot, pid, owned, groups=groups, sessions=sessions):
+            continue
         row = topology.get(pid)
         if not isinstance(row, Mapping) or pid in owned:
             return False
@@ -244,6 +247,67 @@ def _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved, *, group
             if scope is None or scope[0] != tick or row["kind"] != "exited":
                 return False
     return True
+
+
+def _linux_parent_subreaper(pid: int) -> bool | None:
+    """Read a kernel fact only where Linux exposes it: the calling process.
+
+    PR_GET_CHILD_SUBREAPER has no target-PID argument. A remote parent is
+    unknown, never assumed non-adopting from its name or current children.
+    """
+    if pid != os.getpid():
+        return None
+    try:
+        prctl = ctypes.CDLL(None, use_errno=True).prctl
+        prctl.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+        prctl.restype = ctypes.c_int
+        value = ctypes.c_int()
+        if prctl(37, ctypes.byref(value), 0, 0, 0) == 0 and value.value in (0, 1):
+            return bool(value.value)
+    except (OSError, AttributeError):
+        pass
+    return None
+
+
+def _linux_appeared_row_excludable(snapshot, pid, owned, *, groups=(), sessions=()) -> bool:
+    """Qualify a post-epoch row without granting it ancestry or signal authority."""
+    from .process_group import _clock_for_birth, scoped_linux_identity
+
+    if (getattr(snapshot, "unknown", {}).get(pid) != "process appeared during census"
+            or pid in owned or pid in snapshot or pid in getattr(snapshot, "topology", {})
+            or pid in getattr(snapshot, "unverified_parents", ())):
+        return False
+    clock = _eligible_linux_clock(getattr(snapshot, "topology_clock", None))
+    observer = getattr(snapshot, "observer", None)
+    if (clock is None or _read_linux_clock() != clock or not isinstance(observer, Mapping)
+            or observer.get("clock") != clock
+            or any(type(observer.get(key)) is not int for key in ("pgid", "session"))):
+        return False
+    try:
+        row = scoped_linux_identity(pid)
+        if (row is None or _clock_for_birth(row.get("birth_id"), clock) != clock
+                or any(type(row.get(key)) is not int or row[key] < 0
+                               for key in ("parent_pid", "process_group", "session_id"))):
+            return False
+        parent = row["parent_pid"]
+        if (parent <= 1 or parent in owned or parent == pid
+                or row["process_group"] in {*groups, observer["pgid"]}
+                or row["session_id"] in {*sessions, observer["session"]}):
+            return False
+        original_parent = snapshot.get(parent)
+        before = scoped_linux_identity(parent)
+        if (original_parent is None or before is None
+                or before["birth_id"] != original_parent.birth
+                or _linux_parent_subreaper(parent) is not False):
+            return False
+        # Reparenting, reuse and a changing subreaper flag cannot make an
+        # orphan look like a new independent process in this observation.
+        if (scoped_linux_identity(pid) != row or scoped_linux_identity(parent) != before
+                or _linux_parent_subreaper(parent) is not False):
+            return False
+    except OSError:
+        return False
+    return _read_linux_clock() == clock
 
 
 def _linux_kernel_pid_absent(pid: int, original_clock) -> bool:
