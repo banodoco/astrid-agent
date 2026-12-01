@@ -1001,7 +1001,7 @@ def observe_tree(process: subprocess.Popen, *, deadline: float | None = None,
             uncertainty = getattr(process, "_astrid_tree_uncertain", None)
             if uncertainty is not None:
                 raise CleanupUncertainError(uncertainty)
-            return _observe_tree(process, deadline=deadline if bounded else None,
+            return _observe_tree(process, deadline=deadline if bounded or sys.platform.startswith("linux") else None,
                                  _transaction=transaction if bounded else None)
     except CustodyLockBusy:
         raise  # lock never taken: no observation, no uncertainty
@@ -1218,7 +1218,9 @@ def _verify_tree_absent(process: subprocess.Popen, *, deadline: float | None = N
     guard = (custody._observation_guard(deadline) if bounded
              else getattr(custody, "_lock", nullcontext()))
     with guard as transaction:
-        if observe_tree(process, **({"deadline": deadline, "_transaction": transaction} if bounded else {})):
+        options = ({"deadline": deadline, "_transaction": transaction} if bounded else
+                   {"deadline": deadline} if sys.platform.startswith("linux") else {})
+        if observe_tree(process, **options):
             raise CleanupUncertainError("owned command descendants remain")
         if isinstance(custody, ProcessCustody) or hasattr(process, "_astrid_process_group_id"):
             snapshot = _process_snapshot()
@@ -1335,7 +1337,7 @@ def _terminate_tree(process: subprocess.Popen, *, grace_seconds: float,
         cleanup_deadline = time.monotonic() + max(0.0, grace_seconds) + max(_CLEANUP_FLOOR_SECONDS, grace_seconds)
     custody = getattr(process, "_astrid_custody", None)
     observation_options = ({"deadline": cleanup_deadline}
-                           if isinstance(custody, ProcessCustody) and sys.platform == "darwin" else {})
+                           if isinstance(custody, ProcessCustody) and sys.platform in {"darwin", "linux"} else {})
     if isinstance(custody, ProcessCustody):
         custody.cancel_inventory_owner()
     live = observe_tree(process, **observation_options)

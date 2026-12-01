@@ -388,9 +388,26 @@ def _linux_zombie_ancestry(snapshot, pid, birth):
     return row
 
 
+def _reap_linux_adopted_zombie(pid, birth):
+    """Wait only on an exact child incarnation, without installing custody."""
+    from .process_group import _zombie_birth_identity
+
+    if _zombie_birth_identity(pid) != birth:
+        return False
+    descriptor = platform.pidfd_open(pid)
+    try:
+        os.set_inheritable(descriptor, False)
+        if _zombie_birth_identity(pid) != birth:
+            return False
+        result = os.waitid(os.P_PIDFD, descriptor, os.WEXITED | os.WNOHANG)
+        return result is not None and result.si_pid == pid
+    finally:
+        os.close(descriptor)
+
+
 def _validate_linux_zombies(process, snapshot, custody, *, observed_members=(), exited=None):
     """Z rows are never live/admitted members, but their ancestry can block."""
-    from .process_group import CleanupUncertainError, linux_birth_scope
+    from .process_group import CleanupUncertainError, _linux_stat_absence_clock, linux_birth_scope
 
     handles = getattr(custody, "_handles", {})
     known = dict(getattr(process, "_astrid_tree_members", {}))
@@ -430,8 +447,17 @@ def _validate_linux_zombies(process, snapshot, custody, *, observed_members=(), 
             if pid not in handles:
                 raise CleanupUncertainError("unadmitted observed zombie ancestry unresolved")
             continue  # Final verification independently proves retained exit.
+        if (row is None and _linux_stat_absence_clock(
+                pid, birth, previous_clock=getattr(snapshot, "topology_clock", None)) is not None):
+            continue  # A reaped row has no remaining incarnation to admit.
         if row is None or not coordinates_match or relevant or pid in owned:
-            raise CleanupUncertainError("unverified zombie child or private group member")
+            private = row is not None and (row["process_group"] in groups or row["session_id"] in sessions)
+            if (row is not None and coordinates_match
+                    and custody._record_linux_owned_zombie(snapshot, pid, birth, row, private=private)):
+                continue
+            raise CleanupUncertainError(
+                "unverified zombie child or private group member"
+                f"; pid={pid}; birth={birth}; topology={row!r}")
 
 
 def _signal_linux_observed_group(pgid: int, signum: int, leader_birth: str, *, clocks=None) -> None:

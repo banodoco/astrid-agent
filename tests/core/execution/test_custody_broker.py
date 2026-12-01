@@ -5629,3 +5629,317 @@ def test_linux_terminal_stat_absence_observes_a_reaped_native_child():
             process.wait(timeout=5)
         if process.stdin is not None:
             process.stdin.close()
+
+
+@pytest.mark.parametrize("fault", ["active", "converges", "survives", "deadline", "unknown",
+                                    "unverified", "parent-reused", "private-orphan", "native-edge",
+                                    "grandchild", "declined-new-child"])
+def test_linux_terminal_fresh_descendants_converge_only_with_retained_parent(
+    observed_descendant, monkeypatch, fault,
+):
+    owner, groups, initial, fresh, native, zombies, birth, replacement, _ = _linux_terminal_fixture(
+        observed_descendant, monkeypatch)
+    owner.process._astrid_process_birth = initial[100].birth
+    owner.process._astrid_process_group_id = 100
+    native.pop(103)
+    zombies[103] = birth
+    child_birth = birth.replace("ticks:103", "ticks:104")
+    fresh[104] = groups._ProcessInfo(104, 100, 100, child_birth, uid=501, session=100)
+    native[104] = groups._census_evidence(fresh)[104]
+    if fault == "grandchild":
+        fresh[105] = groups._ProcessInfo(105, 104, 100, child_birth.replace("104", "105"), uid=501, session=100)
+        native[105] = groups._census_evidence(fresh)[105]
+    elif fault == "unknown":
+        fresh.status, fresh.unknown[999] = "partial", "truly unclassified"
+    elif fault == "unverified":
+        fresh.status, fresh.unverified_parents = "partial", frozenset({104})
+    elif fault == "parent-reused":
+        native[100] = {**native[100], "birth_id": replacement}
+    elif fault == "private-orphan":
+        fresh[104] = groups._ProcessInfo(104, 1, 100, child_birth, uid=501, session=100)
+    elif fault == "native-edge":
+        native[104] = {**native[104], "parent_pid": 999}
+    elif fault == "declined-new-child":
+        native.pop(104)
+        zombies[104] = child_birth
+    opened, descriptors, signals, reads = [], [], [], []
+    def capture(pid):
+        opened.append(pid)
+        fd = os.open(os.devnull, os.O_RDONLY)
+        descriptors.append(fd)
+        return fd
+    monkeypatch.setattr(custody.platform, "pidfd_open", capture)
+    monkeypatch.setattr(groups, "_PidfdExitProof", lambda fd: SimpleNamespace(close=lambda: None, exited=lambda _fd: False))
+    def send(pid, observed_birth, signum, **kwargs):
+        assert pid in opened and owner._handles[pid][0] == observed_birth
+        signals.append((pid, signum))
+        if fault in {"converges", "grandchild"}:
+            fresh.pop(pid)
+            native.pop(pid)
+    monkeypatch.setattr(owner, "signal", send)
+    monkeypatch.setattr(custody.time, "sleep", lambda _: None)
+    def read():
+        reads.append(1)
+        if fault == "declined-new-child" and len(reads) == 2:
+            fresh.pop(104)
+        return groups._census_evidence(fresh)
+    deadline = None if fault == "active" else time.monotonic() + (1 if fault != "deadline" else -1)
+    succeeds = fault in {"active", "converges", "grandchild", "declined-new-child"}
+    try:
+        if succeeds:
+            live = owner.observe_census({103: birth}, census=groups._census_evidence(initial),
+                                        fresh_census=read, deadline=deadline)
+            assert owner._uncertain is None
+            if fault == "active":
+                assert live == {104: child_birth} and not signals and len(reads) == 1
+            elif fault == "declined-new-child":
+                assert not live and not opened and not signals and len(reads) == 2
+            else:
+                assert not live and len(reads) == 2
+                assert set(opened) == ({104, 105} if fault == "grandchild" else {104})
+                assert {pid for pid, _ in signals} == set(opened)
+        else:
+            with pytest.raises(custody.CustodyError):
+                owner.observe_census({103: birth}, census=groups._census_evidence(initial),
+                                     fresh_census=read, deadline=deadline)
+            assert owner._uncertain is not None
+            if fault == "survives":
+                assert len(reads) == 4 and len(signals) == 4
+            else:
+                assert not signals
+                assert len(reads) == (0 if fault in {"deadline", "parent-reused"} else 1)
+    finally:
+        for descriptor in descriptors:
+            os.close(descriptor)
+
+
+@pytest.mark.parametrize("kind", ["owned-parent", "init", "subreaper", "outside", "unproved-subreaper",
+                                   "unadmitted-parent", "wrong-birth", "clock-change", "live-child"])
+def test_linux_owned_zombie_is_terminal_without_signal_authority(observed_descendant, monkeypatch, kind):
+    from astrid.core.execution import platform_helpers
+    owner, groups, initial, _, native, zombies, birth, _, clock = _linux_terminal_fixture(
+        observed_descendant, monkeypatch)
+    owner.process._astrid_process_birth = initial[100].birth
+    owner.process._astrid_process_group_id = 100
+    initial.pop(103)
+    parent = {"init": 1, "subreaper": 999, "outside": 888,
+              "unproved-subreaper": 999, "unadmitted-parent": 103}.get(kind, 100)
+    _terminal_zombie_row(initial, 104, birth, parent, group=100, session=100)
+    zombies[104] = birth if kind != "wrong-birth" else birth.replace("ticks:103", "ticks:200")
+    monkeypatch.setattr(custody.os, "getpid", lambda: 999)
+    monkeypatch.setattr(platform_helpers, "_linux_parent_subreaper", lambda pid: True if kind == "subreaper" else None)
+    if kind == "clock-change":
+        monkeypatch.setattr(groups.process_binding, "observation_clock", lambda: {**clock, "time_ns_inode": 92})
+    if kind == "live-child":
+        initial[105] = groups._ProcessInfo(105, 104, 100, birth.replace("103", "105"), uid=501, session=100)
+    waits = []
+    monkeypatch.setattr(platform_helpers, "_reap_linux_adopted_zombie", lambda pid, token: waits.append((pid, token)) or True)
+    monkeypatch.setattr(custody.platform, "pidfd_open", lambda *_: pytest.fail("zombie acquired signal capability"))
+    monkeypatch.setattr(owner, "signal", lambda *_a, **_k: pytest.fail("zombie signalled"))
+    if kind in {"owned-parent", "init", "subreaper"}:
+        assert owner.observe_census({}, census=groups._census_evidence(initial),
+                                    fresh_census=lambda: pytest.fail("active observation waited")) == {}
+        assert owner._linux_unadmitted_terminal[104]["capability"] == "NONE"
+        assert owner._linux_unadmitted_terminal[104]["subtree"] == "UNPROVED"
+        assert set(owner._handles) == {100} and owner._uncertain is None
+        assert waits == ([(104, birth)] if kind == "subreaper" else [])
+    else:
+        with pytest.raises(custody.CustodyError):
+            owner.observe_census({}, census=groups._census_evidence(initial),
+                                 fresh_census=lambda: pytest.fail("unknown zombie refreshed"))
+        assert owner._uncertain is not None and not waits
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux exact child reap")
+def test_linux_zombie_wait_uses_the_original_kernel_child():
+    from astrid.core.execution import platform_helpers, process_group
+    child = os.fork()
+    if child == 0:
+        os._exit(97)
+    try:
+        ready = os.waitid(os.P_PID, child, os.WEXITED | os.WNOWAIT)
+        assert ready.si_pid == child and ready.si_status == 97
+        birth = process_group._zombie_birth_identity(child)
+        assert process_group.linux_birth_scope(birth) is not None
+        assert platform_helpers._reap_linux_adopted_zombie(child, birth)
+        with pytest.raises(ChildProcessError):
+            os.waitpid(child, os.WNOHANG)
+    finally:
+        try:
+            os.waitpid(child, 0)
+        except ChildProcessError:
+            pass
+
+
+@pytest.mark.parametrize("fault", ["before-open", "after-open", "not-child"])
+def test_linux_zombie_wait_never_reaps_a_replaced_or_foreign_child(monkeypatch, fault):
+    from astrid.core.execution import platform_helpers, process_group
+    observations = iter(["changed"] if fault == "before-open" else
+                        ["original", "changed" if fault == "after-open" else "original"])
+    monkeypatch.setattr(process_group, "_zombie_birth_identity", lambda _: next(observations))
+    descriptors, waits = [], []
+    def capture(pid):
+        assert pid == 104
+        descriptor = os.open(os.devnull, os.O_RDONLY)
+        descriptors.append(descriptor)
+        return descriptor
+    monkeypatch.setattr(platform_helpers.platform, "pidfd_open", capture)
+    def wait(kind, descriptor, flags):
+        assert kind == os.P_PIDFD and descriptor == descriptors[0]
+        waits.append(descriptor)
+        raise ChildProcessError("not this owner's child")
+    monkeypatch.setattr(platform_helpers.os, "waitid", wait)
+    if fault == "not-child":
+        with pytest.raises(ChildProcessError):
+            platform_helpers._reap_linux_adopted_zombie(104, "original")
+    else:
+        assert not platform_helpers._reap_linux_adopted_zombie(104, "original")
+    assert len(waits) == (1 if fault == "not-child" else 0)
+    assert len(descriptors) == (0 if fault == "before-open" else 1)
+    for descriptor in descriptors:
+        with pytest.raises(OSError):
+            os.fstat(descriptor)
+
+
+@pytest.mark.parametrize("fault", ["reaped", "survives", "unknown", "deadline"])
+def test_linux_terminal_zombie_cleanup_requires_a_reaped_fresh_sample(
+    observed_descendant, monkeypatch, fault,
+):
+    owner, groups, initial, fresh, _, zombies, birth, _, _ = _linux_terminal_fixture(
+        observed_descendant, monkeypatch)
+    owner.process._astrid_process_birth = initial[100].birth
+    owner.process._astrid_process_group_id = 100
+    owner.process.returncode = 0
+    observer = groups._ProcessInfo(999, 1, 999, birth.replace("ticks:103", "ticks:1"), uid=501, session=999)
+    initial.clear()
+    fresh.clear()
+    initial[999] = fresh[999] = observer
+    _terminal_zombie_row(initial, 104, birth, 1, group=100, session=100)
+    zombies[104] = birth
+    if fault == "survives":
+        _terminal_zombie_row(fresh, 104, birth, 1, group=100, session=100)
+    elif fault == "unknown":
+        fresh.status, fresh.unknown[105] = "partial", "truly unclassified"
+    monkeypatch.setattr(custody.time, "sleep", lambda _: None)
+    reads = []
+    def read():
+        reads.append(1)
+        return groups._census_evidence(fresh)
+    deadline = time.monotonic() + (-1 if fault == "deadline" else 1)
+    if fault == "reaped":
+        assert owner.observe_census({}, census=groups._census_evidence(initial),
+                                    fresh_census=read, deadline=deadline) == {}
+        assert len(reads) == 1 and owner._uncertain is None
+    else:
+        with pytest.raises(custody.CustodyError):
+            owner.observe_census({}, census=groups._census_evidence(initial),
+                                 fresh_census=read, deadline=deadline)
+        assert len(reads) == {"survives": 4, "unknown": 1, "deadline": 0}[fault]
+        assert owner._uncertain is not None
+    assert set(owner._handles) == {100}
+    assert owner._linux_unadmitted_terminal[104]["capability"] == "NONE"
+
+
+@pytest.mark.parametrize("fault", ["absent", "unreadable", "changed-clock"])
+def test_linux_reaped_zombie_without_topology_requires_independent_stat_absence(
+    observed_descendant, monkeypatch, fault,
+):
+    owner, groups, initial, _, native, _, birth, _, clock = _linux_terminal_fixture(
+        observed_descendant, monkeypatch)
+    initial.pop(103)
+    native.pop(103)
+    initial.exited[103] = birth
+    _terminal_stat_enoent(monkeypatch, groups)
+    if fault == "unreadable":
+        monkeypatch.setattr(groups, "_linux_stat_absence_clock", lambda *_a, **_k: None)
+    elif fault == "changed-clock":
+        monkeypatch.setattr(groups.process_binding, "observation_clock", lambda: {**clock, "time_ns_inode": 92})
+    monkeypatch.setattr(custody.platform, "pidfd_open", lambda *_: pytest.fail("vanished zombie admitted"))
+    if fault == "absent":
+        assert owner.observe_census({}, census=groups._census_evidence(initial),
+                                    fresh_census=lambda: pytest.fail("vanished row repeated")) == {}
+        assert set(owner._handles) == {100} and owner._uncertain is None
+        assert 103 not in owner._linux_unadmitted_terminal
+    else:
+        with pytest.raises(custody.CustodyError):
+            owner.observe_census({}, census=groups._census_evidence(initial),
+                                 fresh_census=lambda: pytest.fail("unverified row refreshed"))
+        assert owner._uncertain is not None
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux native descendant convergence")
+def test_linux_terminal_reconciliation_signals_and_waits_for_a_real_new_child(monkeypatch):
+    import select
+
+    from astrid.core.execution import process_group as groups
+    script = '''
+import subprocess,sys
+first=subprocess.Popen([sys.executable,'-c','import sys; sys.stdin.read(1); sys.exit(97)'],stdin=subprocess.PIPE)
+print(first.pid,flush=True)
+sys.stdin.readline();first.stdin.close();assert first.wait()==97
+print('reaped',flush=True)
+sys.stdin.readline()
+second=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)'])
+print(second.pid,flush=True)
+second.wait();print('drained',flush=True)
+sys.stdin.readline()
+'''
+    owner = custody.ProcessCustody()
+    argv, _ = owner.prepare_launch([sys.executable, "-c", script], start_new_session=True)
+    process = subprocess.Popen(argv, start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    process._astrid_custody = owner
+    process._astrid_process_group_id = process.pid
+    reads = []
+    def line():
+        assert select.select([process.stdout], [], [], 5)[0], "owned child did not acknowledge"
+        return process.stdout.readline().decode().strip()
+    def snapshot(pids):
+        sample = groups._Census()
+        sample.topology_clock = groups._read_linux_clock()
+        sample.topology_scope = {key: sample.topology_clock[key] for key in ("boot_id", "pidns_inode")}
+        for pid in pids:
+            row = groups.scoped_linux_identity(pid)
+            assert row is not None
+            sample[pid] = groups._ProcessInfo(pid, row["parent_pid"], row["process_group"], row["birth_id"],
+                                             uid=row["uid"], session=row["session_id"])
+        return sample
+    try:
+        owner.bind_launch(process)
+        process._astrid_process_birth = owner._handles[process.pid][0]
+        process._astrid_tree_members = {process.pid: process._astrid_process_birth}
+        first = int(line())
+        initial = snapshot([os.getpid(), process.pid, first])
+        process.stdin.write(b"exit\n")
+        process.stdin.flush()
+        assert line() == "reaped"
+        second = None
+        def fresh():
+            nonlocal second
+            reads.append(1)
+            if len(reads) == 1:
+                process.stdin.write(b"spawn\n")
+                process.stdin.flush()
+                second = int(line())
+                return groups._census_evidence(snapshot([os.getpid(), process.pid, second]))
+            assert line() == "drained"
+            return groups._census_evidence(snapshot([os.getpid(), process.pid]))
+        live = owner.observe_census({pid: initial[pid].birth for pid in (process.pid, first)},
+                                    census=groups._census_evidence(initial), fresh_census=fresh,
+                                    deadline=time.monotonic() + 5)
+        assert live == {process.pid: process._astrid_process_birth}
+        assert len(reads) == 2 and second in owner._handles
+        assert owner.retained_incarnation_exited(second, owner._handles[second][0])
+        assert first not in owner._handles and owner._linux_unadmitted_terminal[first]["capability"] == "NONE"
+        assert owner._uncertain is None
+    finally:
+        process.stdin.close()
+        # This test created a private session and has not reaped its leader;
+        # remove its controlled children even if an assertion interrupted bind.
+        if process.returncode is None:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        process.wait(timeout=5)
+        process.stdout.close()
+        owner.release_pidfds()
