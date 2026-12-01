@@ -556,6 +556,69 @@ def _units(bundle: Mapping[str, Any], *, whole: bool = False) -> dict[tuple[str,
     return units
 
 
+def catalog_project_object(transport: Any, project: str, digest: str) -> None:
+    """Catalog a verified project CAS object through Runtime's atomic import.
+
+    Use the recorded location metadata, not the presentation filename returned
+    by a media handle. Copy and hash in bounded chunks into a private snapshot;
+    the original CAS path is never exposed as an editable file or sent by name.
+    """
+    import mimetypes
+    import tempfile
+
+    from astrid.core.media import MediaProbeError
+    from astrid.sdk.authoring_media import _hash_local_file, _metadata
+    from astrid.sdk.timeline_media_replacement import _plain
+
+    location = _plain(transport.get_project_object_location(project, digest))
+    if (not isinstance(location, Mapping) or location.get("storage") != "runtime_cas"
+            or location.get("verified") is not True or location.get("digest") != digest
+            or location.get("object_id") != digest):
+        raise TimelineEditError("media handle has no verified project object location")
+    filename, media_type, size = (location.get(key) for key in ("filename", "media_type", "size"))
+    if filename is not None and (not isinstance(filename, str) or not filename
+                                 or filename in {".", ".."} or "/" in filename or "\\" in filename):
+        raise TimelineEditError("media handle has an invalid recorded filename")
+    if (not isinstance(media_type, str) or not media_type.startswith(("image/", "video/", "audio/"))
+            or type(size) is not int or size <= 0):
+        raise TimelineEditError("media handle has invalid recorded media metadata")
+    raw_path = location.get("local_path")
+    if not isinstance(raw_path, str):
+        raise TimelineEditError("media handle has no local project object bytes")
+    source = Path(raw_path)
+    raw_digest = digest.removeprefix("sha256:")
+    if (not source.is_absolute() or source.name != raw_digest[2:]
+            or source.parent.name != raw_digest[:2] or source.parent.parent.name != "sha256"
+            or source.parent.parent.parent.name != "cas"
+            or any(part.is_symlink() for part in (source, *source.parents))
+            or not source.is_file()):
+        raise TimelineEditError("media handle has no canonical local project object bytes")
+
+    # The probe uses a private, extension-bearing copy. Its name is not the
+    # catalog filename: the latter must remain exactly the Runtime record.
+    suffix = mimetypes.guess_extension(media_type)
+    if not suffix:
+        raise TimelineEditError("media handle has an unsupported recorded media type")
+    with tempfile.TemporaryDirectory(prefix="astrid-handle-") as directory:
+        staged = Path(directory) / ("media" + suffix)
+        try:
+            with staged.open("wb") as output:
+                actual_digest, actual_size = _hash_local_file(source, copy_to=output)
+            if (actual_digest, actual_size) != (digest, size):
+                raise TimelineEditError("project media bytes changed during import")
+            metadata = _metadata(staged)
+            if (metadata["digest"], metadata["size"]) != (digest, size):
+                raise TimelineEditError("project media bytes changed during import")
+        except (MediaProbeError, OSError, ValueError) as exc:
+            raise TimelineEditError(f"could not stage project media handle: {exc}") from exc
+        with staged.open("rb") as payload:
+            transport.import_project_media(
+                project, payload, size=size, filename=filename, media_type=media_type,
+                expected_digest=digest, idempotency_key="timeline-handle-" + raw_digest,
+                **{key: metadata[key] for key in ("width", "height", "duration_seconds") if key in metadata},
+            )
+
+
 def import_media(path: Path, project: Any) -> dict[str, Any]:
     """Import a local file into the project's media store; return a registry entry."""
     import subprocess

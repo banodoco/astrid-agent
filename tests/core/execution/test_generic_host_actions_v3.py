@@ -1097,7 +1097,7 @@ def test_startup_phase_skips_unadmitted_sink_without_flag_changes(tmp_path, monk
                 def foreign_owner(fd):
                     info = actual_fstat(fd)
                     return SimpleNamespace(st_mode=info.st_mode, st_uid=info.st_uid + 1) if fd == 2 else info
-                monkeypatch.setattr(module.os, 'fstat', foreign_owner)
+                monkeypatch.setattr(module.filesystem, 'fstat', foreign_owner)
         before = fcntl.fcntl(2, fcntl.F_GETFL)
         module._emit_startup_phase('never-emit-secret-input' if case == 'phase' else 'preflight_begin')
         assert fcntl.fcntl(2, fcntl.F_GETFL) == before
@@ -1119,7 +1119,7 @@ def test_startup_phase_write_failure_cannot_replace_original_exception(tmp_path,
         return actual_write(fd, data)
     try:
         os.dup2(descriptor, 2)
-        monkeypatch.setattr(module.os, 'write', failed_write)
+        monkeypatch.setattr(module.filesystem, 'write', failed_write)
         with pytest.raises(HostError) as error:
             try: raise original
             finally: module._emit_startup_phase('preflight_begin')

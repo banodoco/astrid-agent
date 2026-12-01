@@ -1098,20 +1098,56 @@ def _cmd_show(parsed: argparse.Namespace) -> int:
         # ``summary`` remains accepted as a presentation flag for CLI
         # compatibility, but both forms read the same bounded canonical
         # projection and never expose the legacy document.
-        result = opener(
-            parsed.project,
-            parsed.ref,
-            limit=values.get("limit") or 50,
-            cursor=values.get("cursor"),
-            clip=normalized["clip"],
-            occurrence=normalized["occurrence"],
-            shot=normalized["shot"],
-            track=normalized["tracks"],
-            asset=normalized["asset"],
-            range_value=values.get("range"),
-            detail=normalized["detail"],
-            revision_id=values.get("revision_id"),
-        )
+        limit = getattr(parsed, "page_size", None) or values.get("limit") or 50
+        cursor = values.get("cursor")
+        page = getattr(parsed, "page", None)
+        result = None
+        requested_page = max(1, page or 1)
+        actual_page = 0
+        for _ in range(requested_page):
+            result = opener(
+                parsed.project,
+                parsed.ref,
+                limit=limit,
+                cursor=cursor,
+                clip=normalized["clip"],
+                occurrence=normalized["occurrence"],
+                shot=normalized["shot"],
+                track=normalized["tracks"],
+                asset=normalized["asset"],
+                range_value=values.get("range"),
+                detail=normalized["detail"],
+                revision_id=values.get("revision_id"),
+            )
+            actual_page += 1
+            if not result.ok or not isinstance(result.data, Mapping):
+                break
+            pagination = result.data.get("pagination")
+            next_cursor = pagination.get("next_cursor") if isinstance(pagination, Mapping) else None
+            if not next_cursor:
+                break
+            cursor = next_cursor
+        if (
+            result is not None
+            and result.ok
+            and isinstance(result.data, Mapping)
+            and page is not None
+            and actual_page < requested_page
+        ):
+            data = dict(result.data)
+            if isinstance(data.get("clips"), list):
+                data["clips"] = []
+            page_info = data.get("page")
+            if isinstance(page_info, Mapping):
+                data["page"] = {**page_info, "returned_clips": 0}
+            pagination = data.get("pagination")
+            if isinstance(pagination, Mapping):
+                data["pagination"] = {**pagination, "next_cursor": None}
+            result = DomainResult.success(
+                data,
+                receipt=result.receipt,
+                idempotency_key=result.idempotency_key,
+            )
     if result.ok and isinstance(result.data, Mapping):
         data = dict(result.data)
         data["navigation"] = _show_navigation_help(
@@ -2516,10 +2552,11 @@ def _render_video_handle(result: Any, project: Any) -> dict[str, str]:
     for row in (outputs.get("managed_outputs") or []) if isinstance(outputs, Mapping) else []:
         if isinstance(row, Mapping) and str(row.get("output_port")) == "video" and run_id:
             handle = f"run:{run_id}/video#{row.get('ordinal') or 0}"
+            # `media open` resolves only project media rows, not render runs;
+            # `runs open --no-open` materializes the render and prints its path.
             return {
                 "video": handle,
-                "export": f"media open --project {shlex.quote(str(project))} {shlex.quote(handle)} "
-                          "--materialize --cache-root ./rendered-video",
+                "export": f"runs open {shlex.quote(str(run_id))} --project {shlex.quote(str(project))} --no-open",
             }
     return {}
 

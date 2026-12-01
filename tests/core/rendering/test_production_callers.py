@@ -109,6 +109,16 @@ _ALLOWED_FILES: dict[str, str] = {
         "there is no registry-level frame-capture API, and this is the only "
         "action that needs per-frame Remotion stills"
     ),
+    "astrid/core/rendering/routing.py": (
+        "shared renderer routing rule: delegates the structural decision to "
+        "the FFmpeg backend's public API, whose backend-owned support rule "
+        "must remain the single source of truth"
+    ),
+    "astrid/packs/rendering/actions/timeline_visualize/ffmpeg_frame_grab.py": (
+        "timeline_visualize FFmpeg frame-grab action: uses the FFmpeg "
+        "backend's public still-frame helpers for the frames that backend "
+        "can render without Remotion"
+    ),
     "astrid/packs/rendering/actions/render/__init__.py": (
         "render facade package marker"
     ),

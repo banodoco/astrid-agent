@@ -402,15 +402,15 @@ class Timeline(Checkout):
         if cached is not None:
             pin = copy.deepcopy(cached["pin"])
             from astrid.core.media import MediaProbeError
-            from astrid.sdk.authoring_media import _metadata
+            from astrid.sdk.authoring_media import _hash_local_file, _metadata
 
             try:
                 metadata = _metadata(local_path)
-                payload = local_path.read_bytes()
+                digest, size = _hash_local_file(local_path)
             except (MediaProbeError, OSError, ValueError) as exc:
                 raise TimelineEditError(f"invalid local media {source!r}: {exc}; use a readable image, video, or audio file") from exc
-            if "sha256:" + hashlib.sha256(payload).hexdigest() != pin.get("object_id") \
-                    or metadata.get("digest") != pin.get("object_id"):
+            if (digest != pin.get("object_id") or metadata.get("digest") != pin.get("object_id")
+                    or size != metadata["size"]):
                 raise TimelineEditError("local media changed during import; retry after the file is saved")
             pin, verified = _verified(transport, self.session.project_id, pin)
         else:
@@ -515,16 +515,16 @@ class Timeline(Checkout):
         cache_key = cached["pin"]["object_id"] if cached is not None else None
         if cached is None and local_path is not None and local_path.is_file():
             from astrid.core.media import MediaProbeError
-            from astrid.sdk.authoring_media import _metadata
+            from astrid.sdk.authoring_media import _hash_local_file, _metadata
 
             try:
                 metadata = _metadata(local_path)
-                payload = local_path.read_bytes()
+                digest, size = _hash_local_file(local_path)
             except (MediaProbeError, OSError, ValueError) as exc:
                 raise TimelineEditError(f"invalid local media {str(local_path)!r}: {exc}; "
                                         "use a readable image, video, or audio file") from exc
             cache_key = metadata["digest"]
-            if "sha256:" + hashlib.sha256(payload).hexdigest() != cache_key:
+            if digest != cache_key or size != metadata["size"]:
                 raise TimelineEditError("local media changed during import; retry after the file is saved")
             cached = self._media_cache.get(cache_key)
         reused = None

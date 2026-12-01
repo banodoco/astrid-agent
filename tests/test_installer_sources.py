@@ -1135,3 +1135,60 @@ def test_every_windows_source_git_command_enables_long_paths(repository, tmp_pat
         result = real_run([executable, "-C", str(destination), "config", "--get", "core.longpaths"],
                           check=True, capture_output=True, text=True)
         assert result.stdout.strip() == "true"
+
+
+@pytest.mark.parametrize(("pack_ids", "requested"), [
+    pytest.param(("alpha", "toolkit"), None, id="omitted"),
+    pytest.param(("alpha", "toolkit"), ["toolkit", "alpha"], id="all-pins"),
+    pytest.param((), [], id="empty-pin-list"),
+])
+def test_installed_manifest_accepts_complete_requested_pins(pack_ids, requested):
+    value = manifest()
+    value["release"] = 16
+    value["packs"] = {
+        pack_id: {"repo": "https://github.com/example/packs.git", "commit": "a" * 40,
+                  "digest_rule": "pack-tree-v1", "digest": "b" * 64}
+        for pack_id in pack_ids
+    }
+    if requested is not None:
+        value["requested_packs"] = requested
+    before = json.dumps(value, sort_keys=True)
+    assert tools.validate_manifest(value) is value
+    assert json.dumps(value, sort_keys=True) == before
+
+
+@pytest.mark.parametrize("requested", [
+    pytest.param(["alpha"], id="strict-subset"),
+    pytest.param([], id="empty-selection"),
+    pytest.param(["alpha", "alpha"], id="duplicate"),
+    pytest.param(["alpha", "other"], id="unknown"),
+    pytest.param(["alpha", "toolkit", "other"], id="extra"),
+    pytest.param("alpha", id="string"),
+    pytest.param(None, id="null"),
+    pytest.param(["alpha", {}], id="nonstring"),
+])
+def test_installed_manifest_refuses_incomplete_requested_pins(requested):
+    value = manifest()
+    value["release"] = 16
+    value["packs"] = {
+        pack_id: {"repo": "https://github.com/example/packs.git", "commit": "a" * 40,
+                  "digest_rule": "pack-tree-v1", "digest": "b" * 64}
+        for pack_id in ("alpha", "toolkit")
+    }
+    value["requested_packs"] = requested
+    before = json.dumps(value, sort_keys=True)
+    with pytest.raises(ValueError, match="requested_packs to name every approved pin exactly once"):
+        tools.validate_manifest(value)
+    assert json.dumps(value, sort_keys=True) == before
+
+
+def test_installed_manifest_all_pins_still_requires_exact_pin_identity():
+    value = manifest()
+    value["release"] = 16
+    value["packs"] = {
+        "alpha": {"repo": "https://github.com/example/packs.git", "commit": "a" * 40,
+                  "digest_rule": "pack-tree-v1", "digest": "invalid"}
+    }
+    value["requested_packs"] = ["alpha"]
+    with pytest.raises(ValueError, match="full SHA-256 digest|and digest"):
+        tools.validate_manifest(value)

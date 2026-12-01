@@ -9,15 +9,15 @@ import hashlib
 import json
 import math
 import re
-from datetime import date
 from dataclasses import dataclass
-from types import MappingProxyType
+from datetime import date
 from pathlib import Path
+from types import MappingProxyType
+from typing import Any, Callable, Mapping, Sequence
 
 import jsonschema
 from referencing import Registry
 from referencing.exceptions import NoSuchResource, Unresolvable
-from typing import Any, Callable, Mapping, Sequence
 
 API_VERSION = 1
 SOCKETS = ('actions', 'conditioning', 'model', 'guider', 'sampler_wrap', 'loop', 'media')
@@ -497,14 +497,32 @@ class ProviderInputs:
         object.__setattr__(self, 'parameters', freeze(self.parameters or {}))
 
 
+def _provider_inputs_from_extension_facts(
+        facts: Mapping[str, Any], metadata: Mapping[str, Any]) -> ProviderInputs:
+    """Pair admitted identities with this point's metadata from the same host snapshot."""
+    if not isinstance(metadata, Mapping):
+        raise ValueError('engine extension_metadata must be a mapping')
+    providers = []
+    actions = set()
+    for identifier, admitted in sorted(facts.items()):
+        record = metadata.get(identifier)
+        if not isinstance(record, Mapping) or record.get('point') != 'h3_av.provider':
+            continue
+        providers.append(ProviderContribution(identifier, record['api'],
+            {'pack': admitted['pack_id'], 'version': record['version'], 'digest': record['digest']},
+            record['fields']))
+        actions.update(admitted['action_ids'])
+    return ProviderInputs(contributions=tuple(providers), admitted_actions=tuple(sorted(actions)))
+
+
 def host_provider_inputs(engine: Any) -> ProviderInputs:
-    """Read an injected value only; never load or discover an installed pack."""
+    """Read explicit host values; never load or discover an installed pack."""
     injected = getattr(engine, 'extension_facts', {})
     if not isinstance(injected, Mapping):
         raise ValueError('engine extension_facts must be a mapping')
     value = injected.get('h3_av.provider')
     if value is None:
-        return ProviderInputs()
+        return _provider_inputs_from_extension_facts(injected, getattr(engine, 'extension_metadata', {}))
     # Hooks load their own pack namespace. Structural conversion avoids requiring
     # the host and hook to have imported the identical Python module instance.
     if not all(hasattr(value, field) for field in ProviderInputs.__dataclass_fields__):
