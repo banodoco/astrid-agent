@@ -1,0 +1,62 @@
+{
+  "template": {
+    "namespace": "h3",
+    "name": "soft-keyframes",
+    "purpose": "Steer a three-second shot at two soft image keyframes; the intervening and guided frames are generated.",
+    "holes": [
+      {
+        "name": "prompt",
+        "type": "string",
+        "help": "Describe the desired audiovisual shot.",
+        "source": {
+          "set": "prompt"
+        }
+      },
+      {
+        "name": "first_image",
+        "type": "string",
+        "help": "Asset ID for frame 17.",
+        "source": {
+          "set": "first_image"
+        }
+      },
+      {
+        "name": "second_image",
+        "type": "string",
+        "help": "Asset ID for frame 51.",
+        "source": {
+          "set": "second_image"
+        }
+      }
+    ]
+  },
+  "request": {
+    "version": 2,
+    "duration": 3,
+    "prompt": {
+      "$hole": "prompt"
+    },
+    "media": [
+      {
+        "asset": {
+          "$hole": "first_image"
+        },
+        "role": "guide",
+        "modality": "image",
+        "at": {
+          "frame": 17
+        }
+      },
+      {
+        "asset": {
+          "$hole": "second_image"
+        },
+        "role": "guide",
+        "modality": "image",
+        "at": {
+          "frame": 51
+        }
+      }
+    ]
+  }
+}

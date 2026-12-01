@@ -212,3 +212,30 @@ provider input order cannot change the refusal; the refusal names both labels
 and gives the declared reason and fix. Model-failure pairs still require their
 observed evidence. Malformed feature declarations fail closed. Native rule
 accessors, evaluation order and messages remain unchanged.
+
+## Timed guides and exact placed stills
+
+CC-4 and CC-8 compile through the existing admitted job and H3 assembler.
+`role: guide` is soft conditioning, distinct from `edit.guides` (edit
+reference selection). A guide at frame -1 binds the last **delivered** frame,
+not the rounded sampled end. The dry run records requested and resolved
+positions and the retained image frames or cropped audio ticks. Picture
+guides chain in occurrence order; two same-stream guides at one frame are
+refused. Guides do not claim exact ownership.
+
+Timeline images can be placed at any delivered frame. The default
+`hold: chunk` freezes its H3 1,4,4,4,4 latent chunk, clipping the delivered
+hold at the output end. `hold: frame` uses soft guidance and exact
+composition of that one frame; a small jump is possible. Exact owners may
+not overlap, and two stills in one latent chunk are refused. Still images
+never own audio. The requested, sampled and delivered clocks stay distinct.
+The dry run exposes each occurrence, source offset, snapped chunk and hold;
+exact delivery is verified from the composed media, not inferred from guidance.
+
+Installed CC-11 recipes: [guided-end](recipes/guided-end.json),
+[soft-keyframes](recipes/soft-keyframes.json),
+[exact-first-last](recipes/exact-first-last.json) and
+[exact-mid-shot-still](recipes/exact-mid-shot-still.json). These are CPU
+admission and graph-compilation examples, not evidence of live guide
+adherence, GPU compatibility or aesthetic quality. Plan 67 CS-8 owns the
+editorial skill section.
