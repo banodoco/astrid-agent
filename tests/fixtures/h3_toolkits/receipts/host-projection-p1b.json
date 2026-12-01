@@ -1,0 +1,484 @@
+{
+  "actual_worker_selection": {
+    "entries": [],
+    "entry": "h3",
+    "packs": [],
+    "schema": "astrid.machine-selection.v1"
+  },
+  "claims": {
+    "limits": [
+      "Local Git transport commits differ from the preserved upstream source receipt.",
+      "No fabricated active source state or injected ProviderInputs.",
+      "No machine claim, node/model installation, GPU or paid work.",
+      "No shipped NKD curve action or NKD-owned preset point exists in these fixture bytes."
+    ],
+    "remaining": "Actual worker selection still omits all three installed packs. Full provider shipping, selected external lowering, pre-claim provider refusal and worker custody are not proved.",
+    "superseded": "The historical empty-host observation is resolved: the unchanged installed NKD and both toolkit metadata records reach paired host facts, the H3 adapter and public intent discovery."
+  },
+  "collection_unchanged_by_observation": true,
+  "effective_h3_registry_contributions": [
+    {
+      "digest": "a84811656ea9",
+      "id": "h3_nkd_steering.nkd",
+      "pack": "h3_nkd_steering",
+      "point": "h3_av.provider",
+      "scope": "installed",
+      "version": "0.1.0"
+    },
+    {
+      "digest": "a806e1499c32",
+      "id": "h3_toolkit_finish.recipe",
+      "pack": "h3_toolkit_finish",
+      "point": "h3_av.provider",
+      "scope": "installed",
+      "version": "1.0.0"
+    },
+    {
+      "digest": "111f1864c946",
+      "id": "h3_toolkit_story.recipe",
+      "pack": "h3_toolkit_story",
+      "point": "h3_av.provider",
+      "scope": "installed",
+      "version": "1.0.0"
+    }
+  ],
+  "extension_facts": {
+    "h3_nkd_steering.nkd": {
+      "action_ids": [],
+      "group_identity": {
+        "committedRevision": 1,
+        "definitionsDigest": "7f0643163ed2ca822b9f274ebceacf0e0afe462b447227d923b166f5f03efec4",
+        "sourceDigest": "faeb64cae20990eb1c8859f299dac7e5c623df22ddaec33d218cbee90df22c52"
+      },
+      "pack_id": "h3_nkd_steering"
+    },
+    "h3_toolkit_finish.recipe": {
+      "action_ids": [],
+      "group_identity": {
+        "committedRevision": 2,
+        "definitionsDigest": "a5f5d306178f4c1cdf09d17e126cd64584dcf9abad44858f9c03207aae3f85a3",
+        "sourceDigest": "acdda87920cd0f0bd5d700c3dc85f01014063f691254285d6fc11f8cdbbb2309"
+      },
+      "pack_id": "h3_toolkit_finish"
+    },
+    "h3_toolkit_story.recipe": {
+      "action_ids": [],
+      "group_identity": {
+        "committedRevision": 2,
+        "definitionsDigest": "df879d8be7b9fbaef4994038be593ed0b45f28939057093467e3e3c35ab6a01c",
+        "sourceDigest": "02b5a3fb3b6caaac34e438fb878618bfb074a3fcbc92793f1ca44102afb13412"
+      },
+      "pack_id": "h3_toolkit_story"
+    }
+  },
+  "extension_metadata": {
+    "h3_nkd_steering.nkd": {
+      "api": 1,
+      "digest": "a84811656ea9",
+      "fields": {
+        "actions": [],
+        "capabilities": {},
+        "clocks": {},
+        "dependencies": [],
+        "footprint": {
+          "cost": 0,
+          "refuses": [],
+          "requirements": [],
+          "writes": []
+        },
+        "intent": {
+          "choose_when": "Checking which source would supply event-curve and MiniMax guide tools.",
+          "gives_up": "No runnable action, guide lowering, node installation, or quality guarantee in this release.",
+          "line": "Identify the optional pinned NKD steering node provider."
+        },
+        "nodes": [
+          {
+            "classes": [
+              "NKDEventCurveAudio",
+              "NKDMiniMaxGuides"
+            ],
+            "commit": "c157722a2b484d80dee6b6d3f166c90d9ec197b8",
+            "repository": "https://github.com/Nekodificador/ComfyUI-NKD-Basic-Tools.git"
+          }
+        ],
+        "parameters_schema": {
+          "additionalProperties": false,
+          "type": "object"
+        },
+        "ports": {},
+        "skill_section": "docs/SKILL.md#availability",
+        "sockets": [],
+        "templates": [
+          "docs/templates/nkd-availability.md"
+        ]
+      },
+      "point": "h3_av.provider",
+      "version": "0.1.0"
+    },
+    "h3_toolkit_finish.recipe": {
+      "api": 1,
+      "digest": "a806e1499c32",
+      "fields": {
+        "actions": [],
+        "capabilities": {},
+        "clocks": {},
+        "dependencies": [],
+        "footprint": {
+          "cost": 0,
+          "refuses": [],
+          "requirements": [],
+          "writes": []
+        },
+        "intent": {
+          "choose_when": "Testing independent toolkit admission and shared package custody.",
+          "gives_up": "No curve action, guide phase, executable lowering, or quality claim.",
+          "line": "Use the finish toolkit native H3 recipe."
+        },
+        "nodes": [],
+        "parameters_schema": {
+          "additionalProperties": false,
+          "type": "object"
+        },
+        "ports": {},
+        "skill_section": "docs/SKILL.md#recipe",
+        "sockets": [],
+        "templates": [
+          "docs/recipes/shot.json"
+        ]
+      },
+      "point": "h3_av.provider",
+      "version": "1.0.0"
+    },
+    "h3_toolkit_story.recipe": {
+      "api": 1,
+      "digest": "111f1864c946",
+      "fields": {
+        "actions": [],
+        "capabilities": {},
+        "clocks": {},
+        "dependencies": [],
+        "footprint": {
+          "cost": 0,
+          "refuses": [],
+          "requirements": [],
+          "writes": []
+        },
+        "intent": {
+          "choose_when": "Testing independent toolkit admission and shared package custody.",
+          "gives_up": "No curve action, guide phase, executable lowering, or quality claim.",
+          "line": "Use the story toolkit native H3 recipe."
+        },
+        "nodes": [],
+        "parameters_schema": {
+          "additionalProperties": false,
+          "type": "object"
+        },
+        "ports": {},
+        "skill_section": "docs/SKILL.md#recipe",
+        "sockets": [],
+        "templates": [
+          "docs/recipes/shot.json"
+        ]
+      },
+      "point": "h3_av.provider",
+      "version": "1.0.0"
+    }
+  },
+  "group": {
+    "packs": {
+      "h3_nkd_steering": {
+        "admission": {
+          "committedRevision": 1,
+          "definitionsDigest": "7f0643163ed2ca822b9f274ebceacf0e0afe462b447227d923b166f5f03efec4",
+          "packId": "h3_nkd_steering",
+          "sourceDigest": "faeb64cae20990eb1c8859f299dac7e5c623df22ddaec33d218cbee90df22c52",
+          "transactionId": "9c8644c2ed584e08975a68ce7bd5b45c"
+        },
+        "definitions_sha256": "7f0643163ed2ca822b9f274ebceacf0e0afe462b447227d923b166f5f03efec4",
+        "pack_digest": "faeb64cae20990eb1c8859f299dac7e5c623df22ddaec33d218cbee90df22c52",
+        "pin": {
+          "commit": "3477011c4c19344832a790fb1ecd7a4c1d88d4a1",
+          "digest": "faeb64cae20990eb1c8859f299dac7e5c623df22ddaec33d218cbee90df22c52",
+          "digest_rule": "pack-tree-v1",
+          "origin": "default",
+          "source": "file:///tmp/h3-u13-projection-receipt-d7al4iv2/nkd-source/source.git#h3_nkd_steering",
+          "version": 1
+        }
+      },
+      "h3_toolkit_finish": {
+        "admission": {
+          "committedRevision": 2,
+          "definitionsDigest": "a5f5d306178f4c1cdf09d17e126cd64584dcf9abad44858f9c03207aae3f85a3",
+          "packId": "h3_toolkit_finish",
+          "sourceDigest": "acdda87920cd0f0bd5d700c3dc85f01014063f691254285d6fc11f8cdbbb2309",
+          "transactionId": "6cc3f2c65b0b40cf850766ba612416ee"
+        },
+        "definitions_sha256": "a5f5d306178f4c1cdf09d17e126cd64584dcf9abad44858f9c03207aae3f85a3",
+        "pack_digest": "acdda87920cd0f0bd5d700c3dc85f01014063f691254285d6fc11f8cdbbb2309",
+        "pin": {
+          "commit": "7ae70123c5bd66e83e057118df596427bf79ca23",
+          "digest": "acdda87920cd0f0bd5d700c3dc85f01014063f691254285d6fc11f8cdbbb2309",
+          "digest_rule": "pack-tree-v1",
+          "origin": "user",
+          "source": "file:///tmp/h3-u13-projection-receipt-d7al4iv2/toolkit-source/source.git#h3_toolkit_finish",
+          "version": 1
+        }
+      },
+      "h3_toolkit_story": {
+        "admission": {
+          "committedRevision": 2,
+          "definitionsDigest": "df879d8be7b9fbaef4994038be593ed0b45f28939057093467e3e3c35ab6a01c",
+          "packId": "h3_toolkit_story",
+          "sourceDigest": "02b5a3fb3b6caaac34e438fb878618bfb074a3fcbc92793f1ca44102afb13412",
+          "transactionId": "6cc3f2c65b0b40cf850766ba612416ee"
+        },
+        "definitions_sha256": "df879d8be7b9fbaef4994038be593ed0b45f28939057093467e3e3c35ab6a01c",
+        "pack_digest": "02b5a3fb3b6caaac34e438fb878618bfb074a3fcbc92793f1ca44102afb13412",
+        "pin": {
+          "commit": "7ae70123c5bd66e83e057118df596427bf79ca23",
+          "digest": "02b5a3fb3b6caaac34e438fb878618bfb074a3fcbc92793f1ca44102afb13412",
+          "digest_rule": "pack-tree-v1",
+          "origin": "user",
+          "source": "file:///tmp/h3-u13-projection-receipt-d7al4iv2/toolkit-source/source.git#h3_toolkit_story",
+          "version": 1
+        }
+      }
+    },
+    "revision": 2,
+    "transaction_id": "6cc3f2c65b0b40cf850766ba612416ee"
+  },
+  "host_provider_inputs": {
+    "admitted_actions": [],
+    "available_requirements": [],
+    "contributions": [
+      {
+        "api": 1,
+        "fields": {
+          "actions": [],
+          "capabilities": {},
+          "clocks": {},
+          "dependencies": [],
+          "footprint": {
+            "cost": 0,
+            "refuses": [],
+            "requirements": [],
+            "writes": []
+          },
+          "intent": {
+            "choose_when": "Checking which source would supply event-curve and MiniMax guide tools.",
+            "gives_up": "No runnable action, guide lowering, node installation, or quality guarantee in this release.",
+            "line": "Identify the optional pinned NKD steering node provider."
+          },
+          "nodes": [
+            {
+              "classes": [
+                "NKDEventCurveAudio",
+                "NKDMiniMaxGuides"
+              ],
+              "commit": "c157722a2b484d80dee6b6d3f166c90d9ec197b8",
+              "repository": "https://github.com/Nekodificador/ComfyUI-NKD-Basic-Tools.git"
+            }
+          ],
+          "parameters_schema": {
+            "additionalProperties": false,
+            "type": "object"
+          },
+          "ports": {},
+          "skill_section": "docs/SKILL.md#availability",
+          "sockets": [],
+          "templates": [
+            "docs/templates/nkd-availability.md"
+          ]
+        },
+        "has_admit_callable": false,
+        "id": "h3_nkd_steering.nkd",
+        "provenance": {
+          "digest": "a84811656ea9",
+          "pack": "h3_nkd_steering",
+          "version": "0.1.0"
+        }
+      },
+      {
+        "api": 1,
+        "fields": {
+          "actions": [],
+          "capabilities": {},
+          "clocks": {},
+          "dependencies": [],
+          "footprint": {
+            "cost": 0,
+            "refuses": [],
+            "requirements": [],
+            "writes": []
+          },
+          "intent": {
+            "choose_when": "Testing independent toolkit admission and shared package custody.",
+            "gives_up": "No curve action, guide phase, executable lowering, or quality claim.",
+            "line": "Use the finish toolkit native H3 recipe."
+          },
+          "nodes": [],
+          "parameters_schema": {
+            "additionalProperties": false,
+            "type": "object"
+          },
+          "ports": {},
+          "skill_section": "docs/SKILL.md#recipe",
+          "sockets": [],
+          "templates": [
+            "docs/recipes/shot.json"
+          ]
+        },
+        "has_admit_callable": false,
+        "id": "h3_toolkit_finish.recipe",
+        "provenance": {
+          "digest": "a806e1499c32",
+          "pack": "h3_toolkit_finish",
+          "version": "1.0.0"
+        }
+      },
+      {
+        "api": 1,
+        "fields": {
+          "actions": [],
+          "capabilities": {},
+          "clocks": {},
+          "dependencies": [],
+          "footprint": {
+            "cost": 0,
+            "refuses": [],
+            "requirements": [],
+            "writes": []
+          },
+          "intent": {
+            "choose_when": "Testing independent toolkit admission and shared package custody.",
+            "gives_up": "No curve action, guide phase, executable lowering, or quality claim.",
+            "line": "Use the story toolkit native H3 recipe."
+          },
+          "nodes": [],
+          "parameters_schema": {
+            "additionalProperties": false,
+            "type": "object"
+          },
+          "ports": {},
+          "skill_section": "docs/SKILL.md#recipe",
+          "sockets": [],
+          "templates": [
+            "docs/recipes/shot.json"
+          ]
+        },
+        "has_admit_callable": false,
+        "id": "h3_toolkit_story.recipe",
+        "provenance": {
+          "digest": "111f1864c946",
+          "pack": "h3_toolkit_story",
+          "version": "1.0.0"
+        }
+      }
+    ],
+    "selected": [],
+    "used_kinds": []
+  },
+  "inputs": {
+    "accepted_p1b_merge": "99117975b72835f4454691011cb3d5d06ed311cb",
+    "accepted_p1b_tree": "a4ff59350ae86a32a3b05e438652c10d30c1284f",
+    "automatic_merge_tree": "4179b632a3d5a87c976c3b2f1f989a7ba95e61e9",
+    "environment": {
+      "lifecycle": "9f88ef7640bc664f697112d966ecefa123d44340",
+      "python": "3.13.5",
+      "runtime": "6edc705decbd5218ac9bb4278d7655e6e7f67537",
+      "vibecomfy": "3ec908513a6c953c57d3e068c05248bc74f3e56f"
+    },
+    "executed_file_sha256": {
+      "astrid/core/extensions/registry.py": "28243fae4604fb1c2ad0e9f61c0458d010266c08d797658d190765fd44c9bf26",
+      "astrid/core/generation/engine_facts.py": "03e6b7656327913c5775edb14a49d2f8b5d3718555041ed2e914f1b6d50b18df",
+      "astrid/core/generation/entries.py": "db0d8a6fdbbdfdf9eb85326105f477356eb264e1ac415c6786dd1059fb64c5a6",
+      "astrid/core/pack/source_setup.py": "f32e6e1118cd0772d9fc27432a493d776d16b70e7d2afb479d96ec338df069e2",
+      "astrid/packs/h3_av/extensions/vibecomfy.workflows/hooks.py": "7a8b02e981861ec75350415b48be1f158be6bbe140e4b3c6f1721f013efdc704",
+      "astrid/packs/h3_av/shared/contributions.py": "b5b968cf787ba2c7e790b77c7ea18881878346c60068dabd438dbebb1c60ad2f",
+      "astrid/packs/runpod/machine.py": "12a1b367e4506a0316a7151fd65174fed04aea3c815505a9fdfa8691d7d5d325",
+      "tests/packs/h3_av/test_composed_toolkit_projection.py": "daa47798b22d1efd9373098d0520c0a023d5b45ffab31dbce2e0beef222fd719",
+      "tests/packs/h3_av/test_composed_toolkits.py": "2e099a071745c5f6f508cb50049052285b3924ba12bb926f26e02aa35763cc49"
+    },
+    "execution_state": "automatic task merge plus the additive projection test helper; pre-publication",
+    "original_task_head": "79238336b8605573af5a4a9b0fb6972ac034bb3e",
+    "prior_receipt_sha256": "1390b9acd90b6151decce1067883b7f14fd6b619d1ed1ae2801ae0e5d8290a90",
+    "upstream_nkd_pack_digest": "faeb64cae20990eb1c8859f299dac7e5c623df22ddaec33d218cbee90df22c52",
+    "upstream_nkd_source_receipt": {
+      "blobs": {
+        "docs/SKILL.md": "1bfb4619dd617c0db43696b573d7118b9387c603",
+        "docs/templates/nkd-availability.md": "5fda5496a3815d79a0c3aef87f6786194fd5d2ed",
+        "extensions/h3_av.provider/nkd.yaml": "1ba798f51b2fe78e47ff3835c2cf63a072b1cde0",
+        "node-source.json": "d195f52ba112419ed1f5506b893b471929857909",
+        "pack.yaml": "0a8af1ea01635cd244e5e27885bb9527ff9fb5db"
+      },
+      "commit": "601ae1a2ea19079191c410085f6b4fa1af403a9e",
+      "repository": "banodoco/poms_packs",
+      "subpath": "h3_nkd_steering"
+    }
+  },
+  "installed_ids_missing_from_worker_selection": [
+    "h3_nkd_steering",
+    "h3_toolkit_finish",
+    "h3_toolkit_story"
+  ],
+  "kind": "bounded CS-9 installed-group and host projection observation; worker custody remains unproved",
+  "legacy_source_state_exists": false,
+  "local_transport": {
+    "nkd_commit": "3477011c4c19344832a790fb1ecd7a4c1d88d4a1",
+    "toolkit_commit": "7ae70123c5bd66e83e057118df596427bf79ca23"
+  },
+  "nkd_admission_unchanged": true,
+  "observed_at": "2026-12-01T22:57:20.555917+00:00",
+  "public_h3_intent": [
+    {
+      "actions": [],
+      "capabilities": [],
+      "choose_when": "Checking which source would supply event-curve and MiniMax guide tools.",
+      "gives_up": "No runnable action, guide lowering, node installation, or quality guarantee in this release.",
+      "id": "h3_nkd_steering.nkd",
+      "provenance": {
+        "digest": "a84811656ea9",
+        "pack": "h3_nkd_steering",
+        "version": "0.1.0"
+      },
+      "skill_section": "docs/SKILL.md#availability",
+      "templates": [
+        "docs/templates/nkd-availability.md"
+      ]
+    },
+    {
+      "actions": [],
+      "capabilities": [],
+      "choose_when": "Testing independent toolkit admission and shared package custody.",
+      "gives_up": "No curve action, guide phase, executable lowering, or quality claim.",
+      "id": "h3_toolkit_finish.recipe",
+      "provenance": {
+        "digest": "a806e1499c32",
+        "pack": "h3_toolkit_finish",
+        "version": "1.0.0"
+      },
+      "skill_section": "docs/SKILL.md#recipe",
+      "templates": [
+        "docs/recipes/shot.json"
+      ]
+    },
+    {
+      "actions": [],
+      "capabilities": [],
+      "choose_when": "Testing independent toolkit admission and shared package custody.",
+      "gives_up": "No curve action, guide phase, executable lowering, or quality claim.",
+      "id": "h3_toolkit_story.recipe",
+      "provenance": {
+        "digest": "111f1864c946",
+        "pack": "h3_toolkit_story",
+        "version": "1.0.0"
+      },
+      "skill_section": "docs/SKILL.md#recipe",
+      "templates": [
+        "docs/recipes/shot.json"
+      ]
+    }
+  ],
+  "selection_archive_sha256": "92abcf1698672090ab4f84b49337b57bc4e8aaffe04e7656a30b0d6adc354883",
+  "unshipped_entry_reason_h3": null
+}

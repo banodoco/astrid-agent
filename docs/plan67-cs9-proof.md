@@ -1,13 +1,15 @@
-# Plan 67 / CS-9 independent proof and join blockers
+# Plan 67 / CS-9 projection proof and remaining integration claims
 
 Author: `h3-p67-u13-author`, to `h3-p67-manager`, board
 [astrid-dev #2090](https://github.com/banodoco/astrid-dev/issues/2090).
 
-**Disposition: independent candidate; final CS-9 provider/worker proof is blocked.**
-This candidate adds two ordinary toolkit fixtures and focused tests. It changes
-no production code, existing assertions, pins, installer scripts, or CS-11
-source receipts. It adds no framework, shipped NKD action, executable lowering,
-automatic node/model installation, PR, merge, or additional review round.
+**Disposition: installed-provider projection proved; final CS-9 is blocked.**
+The original independent candidate adds two ordinary toolkit fixtures and
+focused tests. The manager-authorized resume integrates exact accepted P1-B
+merge `99117975b72835f4454691011cb3d5d06ed311cb` into this task branch and adds
+projection proof. No U13-authored production change, assertion migration, pin
+change, new framework, shipped NKD action, automatic node/model installation,
+plan merge, PR, or additional review round is introduced.
 
 ## Source and authority
 
@@ -25,8 +27,47 @@ automatic node/model installation, PR, merge, or additional review round.
   VibeComfy `3ec908513a6c953c57d3e068c05248bc74f3e56f`;
   lifecycle `9f88ef7640bc664f697112d966ecefa123d44340`.
 
-The final exact candidate SHA and hosted run belong in the signed board
-handoff. The commit's `Proof:` trailer selects the two new test modules below.
+Original candidate `79238336b8605573af5a4a9b0fb6972ac034bb3e` passed its 19
+focused cases locally and in hosted run
+[46711726119](https://github.com/banodoco/astrid-agent/actions/runs/46711726119).
+The resumed candidate's exact SHA, tree, parents and hosted run belong in the
+signed board handoff. Its contiguous `Proof:` trailer selects the inventory at
+the end of this document.
+
+## Accepted P1-B integration
+
+[Manager acceptance #7328314033](https://github.com/banodoco/astrid-dev/issues/2090#issuecomment-7328314033)
+authorizes exact Agent merge `99117975b72835f4454691011cb3d5d06ed311cb`, tree
+`a4ff59350ae86a32a3b05e438652c10d30c1284f`. Its exact merged-tree run
+[46758042900](https://github.com/banodoco/astrid-agent/actions/runs/46758042900)
+succeeded with 104 cases. The manager resumed this sole author in
+[#7328359762](https://github.com/banodoco/astrid-dev/issues/2090#issuecomment-7328359762).
+Reservations precede edits in
+[#7328460834](https://github.com/banodoco/astrid-dev/issues/2090#issuecomment-7328460834)
+and [#7328490627](https://github.com/banodoco/astrid-dev/issues/2090#issuecomment-7328490627).
+
+The verified live task head was the original candidate above. Live Plan 116
+had advanced to `154c9cc236a24c019cb03ed5c489de4371579008`; the exact accepted
+P1-B merge was verified as its ancestor. The task imports only `99117975`,
+not the later selected-closure merge. Ordered parents of the task integration
+are `79238336b8605573af5a4a9b0fb6972ac034bb3e` and
+`99117975b72835f4454691011cb3d5d06ed311cb`; their common ancestor is
+`55636b0176a6e7493e6a04d569d6db083ad69e4f`.
+
+The conflict-free automatic merge tree is
+`4179b632a3d5a87c976c3b2f1f989a7ba95e61e9`. All 62 imported changed files are
+byte-identical to the accepted incoming commit; no merged function body or
+test assertion was hand-resolved. That input includes earlier Plan 66 work,
+including typed lowering, and its already-authorized watermark identity
+recapture ([Lead #7325576160](https://github.com/banodoco/astrid-dev/issues/2090#issuecomment-7325576160));
+Plan 116 R retains that recapture's review obligation.
+
+The task's existing Runtime/VibeComfy/lifecycle pins, CS-11 installer witness,
+NKD source receipt and fixture, default selection, frozen release group,
+transaction validation ordering and legacy fixture setup all remain exact.
+The original CS-9 tests and toolkit pack bytes also remain exact. The existing
+pinned environment above is reused; this does not create a new
+installed-interpreter or platform qualification receipt.
 
 ## Carried CS-11 evidence
 
@@ -97,7 +138,7 @@ native H3 recipe compiler. It also checks hard-owner removal and incompatible
 point upgrades refuse. This is an arbitrary ordinary owner-chain witness; it
 does not stand in for the missing NKD-owned point or curve-action consumption.
 
-The native recipe/worker module proves:
+On the original candidate, the native recipe/worker module proved:
 
 - Native generation and masked-edit graph equality before installing, while
   installed, and after removing NKD/toolkits, through `entries.build_entry`.
@@ -113,17 +154,20 @@ The native recipe/worker module proves:
   Only engine readiness/preparation and sampling are faked. Seed and attempt
   substitutions refuse before preparation/sampling.
 
-These are native worker controls with unused external metadata present. They
-are not installed-provider projection, external lowering or provider worker
-custody proof. No provider inputs or active-source records are injected to
-make those claims appear to pass.
+Those original tests are native worker controls with unused external metadata
+present. The additive module below now proves installed-provider projection;
+selected external lowering and provider worker custody remain separate. No
+provider inputs or active-source records are injected to make those claims
+appear to pass.
 
-## Runtime-observed missing join
+## Historical runtime observation before P1-B
 
 A separate CPU diagnostic used the same fixture installers, then called real
 `ExtensionRegistry().load()`, `comfyui_facts()` / `host_provider_inputs()`, and
 `runpod.machine.build_selection("h3", staging)` without a `sources` override.
 No machine was claimed and no legacy source-state file was seeded.
+This historical receipt is retained unchanged. The resumed observation below
+supersedes only its empty-host finding.
 
 Observed 2026-12-01 at 18:04:09 UTC on the exact base plus the new fixtures:
 
@@ -192,21 +236,115 @@ with tempfile.TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as
 PY
 ```
 
+## Resumed installed-group projection observation
+
+The new module `tests/packs/h3_av/test_composed_toolkit_projection.py` uses the
+same `_case` and `_install` helpers without modifying either. Six cases prove:
+
+- Exact NKD and toolkit group admissions reach immutable paired
+  `EngineFacts.extension_facts` and `extension_metadata`, then real
+  `host_provider_inputs`, without provider-code import or injected facts.
+- Public `describe_entry("h3", mode="i2v", intent=True)` exposes each of the
+  three IDs once with its actual provenance, skill link and recipe templates.
+  These unchanged packs have no actions or executable capabilities; public
+  intent metadata is the appropriate observation, not an invented action.
+- Real project disable/re-enable configuration updates both paired maps,
+  the H3 adapter and public discovery without changing the installed group.
+- Unadmitted source or definition bytes exclude only the damaged toolkit from
+  fresh host facts. The prior immutable snapshot and the other toolkit/NKD
+  identities remain intact; projection does not repair or mutate the group.
+- The chained fixture's fourth contribution remains in generic host metadata
+  under the story-owned preset point and is excluded from H3-provider inputs.
+- An actual native recipe build carries all three installed provider
+  identities into its sealed snapshot. Snapshot digests agree across the job,
+  compilation and resolved view; unused external providers are not selected
+  and add no NKD node requirement.
+
+The [new captured diagnostic](../tests/fixtures/h3_toolkits/receipts/host-projection-p1b.json)
+repeats the actual group, registry, host and worker-selection boundary. It
+records both exact merge inputs and hashes of executed production/helper
+files. It was captured before publication on the automatic merge plus the
+additive test helper; it does not pretend the uncommitted observation already
+had the final commit SHA.
+
+| Boundary | Before P1-B | After exact accepted input |
+| --- | --- | --- |
+| Installed group | NKD and both toolkits | Same three package IDs and source digests |
+| Effective H3 registry | Three contribution IDs | Same three contribution IDs |
+| Production host provider inputs | Empty | `h3_nkd_steering.nkd`, `h3_toolkit_finish.recipe`, `h3_toolkit_story.recipe` |
+| Public H3 intent discovery | Not claimed in original receipt | All three IDs, with real provenance/templates |
+| Actual worker selection | Empty `packs` / `entries` | Still empty `packs` / `entries` |
+| Entry-level shipping guard | `None` | Still `None` |
+
+New receipt SHA256:
+`2c4d1d6b2c8afa9ee247ceddfdbc18cfe137af1a031ad3d8dfabc91e928b4915`.
+The installed collection and retained NKD admission were unchanged by this
+observation. No legacy active-source state was created, no machine was
+claimed, and no nodes/models were installed. `build_selection` was called
+without a `sources` override. This demonstrates B projection and the still
+missing C connection separately; it is not acceptance of empty worker
+selection as correct provider execution behavior.
+
+## Preserved worker assertion blocks this integrated candidate
+
+The resumed local focused run completed **131 passed, 1 failed, 1 existing
+warning in 377.77 seconds**. The sole failed ID is:
+
+```text
+tests/packs/h3_av/test_composed_toolkit_workers.py::test_native_worker_keeps_existing_custody_assertions_with_toolkits_installed[none]
+```
+
+The delegated, unchanged assertion is in
+`tests/core/generation/test_build_commitment_worker.py`, in
+`test_machine_job_binds_rebuilt_h3_and_returned_output_to_current_admission`:
+
+```python
+assert evidence["value"]["view"]["job_digest"] == state["preparation"]["job_digest"]
+```
+
+The worker/controller digest is
+`sha256:dac56c4cba3d152c7c5f14b7d79f86104836ec667928f714889517c0ab6cc572`;
+the shared fixture's digest is
+`sha256:774c8dc44da0b407493291fc138bb554c6a83cde8a31e8a3d70be7071feb330b`.
+Read-only inspection of both saved states shows the same request digest,
+`8b643e29b99219897f4d8cdcddf84d4f8cd14ae03f8f0a41fbf8214f122b011e`.
+The shared `test_rs1_custody.py::admitted_build` calls `prepare_request`
+directly without provider inputs and has zero external providers. The actual
+public controller and rebuilt worker have all three installed provider IDs.
+Their commitment, returned output and evidence-authority checks completed
+before the comparison with the native-only fixture failed.
+
+This same test ID passed on original task head `79238336` in hosted run
+[46711726119](https://github.com/banodoco/astrid-agent/actions/runs/46711726119),
+job `142872727062`; its PASSED record was independently read. It is therefore
+a newly failing retained test, not an inherited red or an accepted waiver.
+The two mutation-refusal cases, both native graph parity cases and chained
+native preset consumption still pass. No existing assertion, fixture or
+production custody function was changed to obtain a pass.
+
+[Ruling request #7328756864](https://github.com/banodoco/astrid-dev/issues/2090#issuecomment-7328756864)
+reports the exact failure before any repair. The proposed bounded follow-up
+is a task-local admitted-build fixture using actual installed-group host
+inputs, while preserving all current digest/evidence assertions and shared
+RS1/core controls. This is a recommendation, not an implemented migration.
+The complete failing selector remains in the final `Proof:` trailer.
+
 ## Remaining claims and recommendation
 
 | Missing input | Claim still blocked | Existing owner / evidence |
 | --- | --- | --- |
-| 116-P1 B | Actual installed-provider projection into H3 discovery/build | [#7298109295](https://github.com/banodoco/astrid-dev/issues/2090#issuecomment-7298109295), [#7319116853](https://github.com/banodoco/astrid-dev/issues/2090#issuecomment-7319116853) |
-| 116-P1 C | Exact group-installed provider shipping/custody and provider-level pre-claim refusal on local/attached/RunPod paths | Same protected P1 ownership; runtime diagnostic above |
-| Joined Plan 66 executable typed seam | Actual fixture lowering through existing sockets, used-node/model reconciliation, duplicate-kind/conflict and stale/untrusted/unshipped-provider execution refusals | Current point is `protocol: data`; this base's compiler invokes native lowering only; CC-14 join remains external |
+| Disposition of the retained worker fixture comparison | Green original CS-9 worker success control with real projected metadata | Exact failure and bounded fixture recommendation in #7328756864; no repair written |
+| 116-P1 C | Exact group-installed provider shipping/custody and provider-level pre-claim refusal on local/attached/RunPod paths | Protected P1 ownership; new runtime observation still returns empty worker selection |
+| Selected executable fixture proof | Actual toolkit lowering through existing sockets, used-node/model reconciliation, duplicate-kind/conflict and stale/untrusted/unshipped-provider execution refusals | Typed lowering code is now present through the accepted input; these unchanged toolkit sidecars still contain no executable lowering, and no selected external execution is claimed |
 | CS-3 / 67-U5 | Phased guide scheduling in the final composition | Pending Plan 68 CC-4 input |
 | CS-4 / 67-U7 | Real NKD curve action and consumption of a toolkit preset at an NKD-owned point | Current exact NKD source has no action or owned point |
 | CS-8 / 67-U11 and Plan 70 recipe | Programme and continuation recipe integration, final exact/soft report | Not landed in the assigned base |
 
-Recommendation: keep this independent candidate on its sole task branch; the
-manager/orchestrator joins accepted exact prerequisites in the prescribed
-order, then resumes CS-9 on the resulting authorized base for external
-activation/lowering/custody and real curve/preset consumption. Do not copy or
+Recommendation: retain this task integration, with the old empty-host finding
+closed by the new evidence, and resolve the named retained-test disposition
+before claiming a green integrated candidate. The manager/orchestrator joins the remaining
+accepted exact prerequisites in the prescribed order, then resumes CS-9 for
+selected external lowering/custody and real curve/preset consumption. Do not
 replace P1/RS1 production functions from this task. Plan 67 R remains the one
 final review round; this work commissions no review.
 
@@ -219,20 +357,49 @@ tests/core/generation/test_build_commitment_worker.py::test_machine_job_binds_re
 tests/packs/h3_av/test_provider_snapshot_integration.py::test_provider_absence_leaves_native_graph_and_requirements_unchanged
 ```
 
-Candidate selectors, also the final commit's exact `Proof:` trailer:
+Resumed candidate selectors, also the final commit's contiguous `Proof:` trailer:
 
 ```text
 tests/packs/h3_av/test_composed_toolkits.py
 tests/packs/h3_av/test_composed_toolkit_workers.py
+tests/packs/h3_av/test_composed_toolkit_projection.py
+tests/core/generation/test_extension_facts.py
+tests/core/extensions/test_installed_provider_host.py::test_group_install_remains_metadata_only_and_discoverable
+tests/core/extensions/test_installed_provider_host.py::test_group_installed_provider_reaches_public_capability_projection
+tests/core/extensions/test_installed_provider_host.py::test_group_extension_facts_are_exact_immutable_and_metadata_only
+tests/core/extensions/test_installed_provider_host.py::test_group_extension_facts_refuse_unadmitted_bytes
+tests/core/extensions/test_installed_provider_host.py::test_group_extension_facts_follow_current_disable
+tests/core/extensions/test_installed_provider_host.py::test_group_extension_facts_reach_both_factories
+tests/core/test_core_sdk_pack_neutral.py
+tests/packs/h3_av/test_host_provider_inputs.py
+tests/packs/h3_av/test_provider_contributions.py
+tests/core/pack/test_defaults.py::test_h3_nkd_default_selection_and_opt_out
+tests/core/pack/test_release_manifest.py::test_h3_nkd_frozen_release_pin_group
+tests/packs/h3_av/test_runtime_declaration_sync.py::test_nkd_cache_join_is_exact_and_not_a_worker_checkout
 ```
 
 Run locally with `bash scripts/worker-env/agent-pytest.sh <selectors> -q -rA`.
-The first module contains 13 cases and the second 6. Initial new-harness
+The first module contains 13 cases and the second 6. Initial original-harness
 failures checked the consumer ID in the human error string instead of
 `compatibility.pack_id`, and looked for the literal word `soft` in a report
 that exposes conditioning/ownership fields. The final harness checks those
 real structured fields, preserves full graph equality and all existing worker
 assertions, and changes no pre-existing test or production behavior. The final
-exact counts and hosted run are recorded in the board handoff.
+exact counts and hosted run are recorded in the board handoff. The six new
+projection cases passed without changing an existing test assertion. The
+integrated inventory retains all 104 accepted B cases and adds three CS-11
+default-selection/frozen-group/cache preservation controls. The deliberately
+unresolved P1-C worker-selection test is not part of B's accepted inventory;
+the actual worker diagnostic above keeps that gap visible.
 
-Adjacent edits: none. Existing CS-11 receipts and source files: unchanged.
+The 132-case local inventory is: original CS-9 **18 passed / 1 failed**, new
+projection **6 passed**, accepted P1-B **104 passed**, and CS-11 preservation
+**3 passed**. The separate initial projection-only run passed all six cases
+in 68.82 seconds. Runtime/test source bytes stayed fixed throughout the final
+run; this proof document was then updated to record its failure. The exact
+published tree's hosted result is recorded in the signed board handoff.
+
+Resume-authored paths: this document, the new projection test module and its
+new diagnostic JSON. All other incoming changes are the exact accepted merge
+input. Adjacent authored production edits: none. Existing CS-11 receipts,
+source files, original CS-9 test assertions and fixture pack bytes: unchanged.

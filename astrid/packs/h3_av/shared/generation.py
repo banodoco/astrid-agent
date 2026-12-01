@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 import re
-from copy import deepcopy
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -90,7 +89,9 @@ LIMITS = {
     "reference": {
         "family": "Context",
         "shared_fields": {"asset": {"required": True}, "range": {"default": None}},
-        "params": {"modality": {"default": "inferred"}, "audio": {"default": True, "when": "video"}},
+        "params": {"modality": {"default": "inferred"}, "audio": {"default": True, "when": "video"},
+                   "for": {"status": "soft", "description": "Reports the intended character for an occurrence and its soundtrack; write the binding in the prompt. No character routing.",
+                           "source_kind": "astrid_rule", "source_ref": "Plan 116 CS-6"}},
         "conflicts": [],
         "node_requirements": [{"when": "video_reference", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-2", "source": "ComfyUI-VideoHelperSuite", "repository": "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git", "commit": "4ee72c065db22c9d96c2427954dc69e7b908444b", "classes": ["VHS_LoadVideoFFmpeg"]}],
         "source_kind": "astrid_rule",
@@ -109,7 +110,7 @@ LIMITS = {
             },
         },
         "limits": {
-            "builder_slots": {"value": _BUILDER_SLOT_VALUES, "source_kind": "node_schema", "source_ref": "vibecomfy@55c3948212d23cf037fae8a4c6faad77d33e7279/porting/cache/object_info/comfy_core@cpu-runtime.json#MiniMaxH3ReferenceToVideo.inputs.optional.ref_images,ref_videos,ref_audios.template.max"},
+            "builder_slots": {"value": _BUILDER_SLOT_VALUES, "source_kind": "node_schema", "source_ref": "vibecomfy@pinned/porting/cache/object_info/comfy_core@cpu-runtime.json#MiniMaxH3ReferenceToVideo.inputs.optional.ref_images,ref_videos,ref_audios.template.max"},
             "clip_seconds": {"value": [2, 15], "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-2"},
             "modality_seconds": {"value": 15, "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-2"},
             "conditioning_files": {"value": 12, "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-2"},
@@ -118,7 +119,9 @@ LIMITS = {
     "prompt": {
         "family": "Context",
         "shared_fields": {},
-        "params": {"prompt": {"required": True}},
+        "params": {"prompt": {"required": True},
+                   "during": {"status": "soft", "description": "Shot start times are serialized into prompt text; resolved end frames are report evidence, not hard isolation.",
+                              "source_kind": "model_card", "source_ref": "MiniMax-AI/MiniMax-H3@1ce88e916de7c15b63cbaf347642503f9bc21d3d/.agents/skills/h3-prompt-writing/references/ref-en.txt; Plan 116 CS-2 / decision 220"}},
         "conflicts": [],
         "node_requirements": [],
         "source_kind": "astrid_rule",
@@ -129,7 +132,26 @@ LIMITS = {
     },
     "LoRA": {
         "family": "Process",
-        "shared_fields": {"strength": {"default": 1.0}, "phase": {"status": "unavailable", "fix": "Remove settings.adapter.phase.", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-2"}},
+        "shared_fields": {
+            "strength": {"default": 1.0},
+            "phase": {
+                "status": "compiles",
+                "reason": "CPU-proven H3 graph attaches scheduled model-only LoRA hooks through positive CONDITIONING; the shifted MODEL remains the sampler model. Native execution and per-step weights are unverified.",
+                "fix": "Remove settings.adapter.phase to use the static adapter.",
+                "source_kind": "astrid_rule",
+                "source_ref": (
+                    "Plan 116 CS-7, decision 219; CPU graph probe 46526355507; "
+                    "https://github.com/Comfy-Org/ComfyUI/blob/6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy_extras/nodes_hooks.py#L90-L114; "
+                    "https://github.com/Comfy-Org/ComfyUI/blob/6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy_extras/nodes_hooks.py#L338-L359; "
+                    "https://github.com/Comfy-Org/ComfyUI/blob/6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy_extras/nodes_hooks.py#L446-L499; "
+                    "https://github.com/Comfy-Org/ComfyUI/blob/6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy_extras/nodes_hooks.py#L602-L618; "
+                    "https://github.com/Comfy-Org/ComfyUI/blob/6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy/model_base.py#L2141-L2176; "
+                    "https://github.com/Comfy-Org/ComfyUI/blob/6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy/hooks.py#L426-L435; "
+                    "https://github.com/Comfy-Org/ComfyUI/blob/6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy/hooks.py#L501-L533; "
+                    "https://github.com/Comfy-Org/ComfyUI/blob/6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy/sampler_helpers.py#L215-L241"
+                ),
+            },
+        },
         "params": {"id": {"required": True}},
         "conflicts": [{"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "continuation=true"], "reason": "character_swap_v1 does not support continuation", "fix": "Remove settings.adapter or continue the result in a separate job.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "settings.model"], "reason": "settings.adapter requires its supported base model", "fix": "Select the supported settings.model or remove settings.adapter.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "media[].role=timeline with modality=audio"], "reason": "character_swap_v1 does not support an audio-only timeline", "fix": "Remove the adapter or use a supported video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "media[].role=timeline with modality other than video"], "reason": "character_swap_v1 supports at most one video timeline source; separate timeline audio or image anchors are unsupported", "fix": "Remove the adapter or use a single video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "multiple media[].role=timeline videos"], "reason": "character_swap_v1 supports at most one timeline video source", "fix": "Remove the adapter or use a single video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}],
         "node_requirements": [],
@@ -150,13 +172,42 @@ LIMITS = {
     },
     "control": {
         "family": "Process",
-        "shared_fields": {"asset": {"required": True}},
-        "params": {},
+        "shared_fields": {
+            "asset": {"required": True, "description": "Control video covering the whole job after its range trim."},
+            "strength": {"default": 1.0},
+            "phase": {"default": [0, 1], "clock": "denoising_progress"},
+            "mask": {"description": "An edit grant to H3, never a direct noise-mask write."},
+        },
+        "params": {
+            "type": {"required": True, "description": "A supported control type and its pinned patch weights."},
+            "source": {"description": "Optional source video behind the control mask."},
+        },
+        "types": {},
         "conflicts": [],
         "node_requirements": [],
         "source_kind": "astrid_rule",
-        "source_ref": "Plan 66 CC-2",
+        "source_ref": (
+            "Plan 116 CS-5; "
+            "https://github.com/banodoco/astrid-agent/blob/32f2986a93fa79a8fcb1d5655f23770fe60e100c/astrid/packs/runpod/models.lock.json; "
+            "https://huggingface.co/Comfy-Org/MiniMax-H3/blob/e5eb578a89295337b8ff433a035929ce0279e0b6/model_patches/minimax_h3_fun_controlnet_union_pruned_int8_convrot.safetensors; "
+            "https://github.com/Comfy-Org/docs/blob/43e689bd2b390f1fbd0b58dbbf272f7baad82679/tutorials/video/minimax/minimax-h3-fun-controlnet.mdx#L7-L40; "
+            "https://github.com/Comfy-Org/ComfyUI/blob/6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy_extras/nodes_model_patch.py#L272-L312; "
+            "https://github.com/Comfy-Org/ComfyUI/blob/6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy/ldm/minimax/controlnet.py#L44-L50"
+        ),
         "status": "unavailable",
+        "reason": (
+            "The effective H3 recipe has no Fun ControlNet asset, and loading the published patch "
+            "with the pinned Ref2VA model has not been verified on CPU. Upstream Ref2VA support is documented."
+        ),
+        # Published file metadata is evidence only, not a selected ModelAsset.
+        "weight_candidates": [{
+            "repository": "Comfy-Org/MiniMax-H3",
+            "revision": "e5eb578a89295337b8ff433a035929ce0279e0b6",
+            "path": "model_patches/minimax_h3_fun_controlnet_union_pruned_int8_convrot.safetensors",
+            "sha256": "9c645c0a308c8af361efd43b409710f6f8fec0db297c29503e141a84991fed0c",
+            "size_bytes": 2296635360,
+            "status": "unavailable",
+        }],
         "fix": "Remove the control media item or use a supported reference.",
         "limits": {
         },
@@ -176,7 +227,7 @@ LIMITS = {
             "turbo_strength": {"value": {"min": 0}, "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-2"},
             "steps": {"value": [1, 200], "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-2"},
             "seed": {"value": [0, 2**64 - 1], "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-2"},
-            "canvas_dimension": {"value": {"min": 32, "max": 16384, "multiple": 32}, "source_kind": "node_schema", "source_ref": "vibecomfy@55c3948212d23cf037fae8a4c6faad77d33e7279/porting/cache/object_info/comfy_core@cpu-runtime.json#MiniMaxH3ReferenceToVideo.inputs.required.width,height"},
+            "canvas_dimension": {"value": {"min": 32, "max": 16384, "multiple": 32}, "source_kind": "node_schema", "source_ref": "vibecomfy@pinned/porting/cache/object_info/comfy_core@cpu-runtime.json#MiniMaxH3ReferenceToVideo.inputs.required.width,height"},
             "job_length_frames": {"value": _JOB_LENGTH_FRAME_VALUES, "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-2"},
             "job_duration_seconds": {"value": [124 / 24, 362 / 24], "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-2", "warning": "Outside 124–362 frames is outside the tested range."},
         },
@@ -192,6 +243,16 @@ for _kind, _row in LIMITS.items():
         "runtime_hooks": [], "self_clocking": False, "node_classes": [],
     }
 del _kind, _row
+
+# Decision 174: this initializer owns its complete context and feather masks;
+# the pinned setter has replacement semantics and cannot restrict them safely.
+LIMITS['place']['conflicts'].append({
+    'pair_kind': 'arrangement_limit',
+    'features': ['provider mask_claims', 'captured continuation context'],
+    'reason': 'the captured initializer owns context and feather masks and exposes no mask inlet',
+    'fix': 'Use source-free Omni or native masked edit, or remove the provider mask claim.',
+    'source_kind': 'astrid_rule', 'source_ref': 'Plan 66 CC-13b; H3 decision 174',
+})
 
 
 def authored_control_refusal(kind: str, rule_name: str, edits: Any) -> str | None:
@@ -230,6 +291,149 @@ def describe_capabilities(snapshot: Any = None) -> dict[str, Any]:
     if actions:
         rows['preprocessing_actions'] = actions
     return rows
+
+
+def describe_intent_index(snapshot: Any) -> list[dict[str, Any]]:
+    """Index authored skill sections without rewriting the capability table.
+
+    Native labels point into the existing editorial guide. Provider labels and
+    links are their admitted manifest metadata. Equal intent lines form a group;
+    no semantic guess, generated skill prose, or provider execution is involved.
+    """
+    native = {
+        'place': ('Keep part of the shot', 'Keep existing picture or sound.',
+                  'Exact placements constrain what can be generated.', ['h3:continuation']),
+        'edit': ('Change part of the shot', 'Open time or a region for generation.',
+                 'Generated content still needs creative inspection.', ['h3:temporal-edit', 'h3:regional-mask']),
+        'reference': ('Steer appearance, motion or sound', 'Influence a newly generated shot.',
+                      'References do not promise exact copies.', ['h3:references']),
+        'guide': ('Steer appearance, motion or sound', 'Select references for an edit.',
+                  'Soft timed guides are not available.', ['h3:mouth-mask-speaker']),
+        'prompt': ('Describe the shot', 'Describe the desired shot and spoken words.',
+                   'Prompted details are not exact delivery claims.', ['h3:source-free']),
+        'LoRA': ('Change appearance with an adapter', 'Use the supported Character Swap adapter.',
+                 'The adapter has model and arrangement limits.', ['h3:character-swap']),
+        'settings': ('Choose generation settings', 'Choose seed, steps and turbo settings.',
+                     'Changing settings can change cost and results.', ['h3:source-free']),
+        'control': ('Steer with a control', 'Inspect current availability before authoring a control.',
+                    'Control contributions are unavailable in the native table.', []),
+    }
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for provider in snapshot.as_dict()['providers']:
+        fields = provider['fields']
+        if 'intent' not in fields:
+            for kind, row in fields['capabilities'].items():
+                if kind not in native:
+                    continue
+                line, choose_when, gives_up, templates = native[kind]
+                item = {'id': provider['id'], 'kind': kind, 'status': row['status'],
+                        'choose_when': choose_when, 'gives_up': gives_up,
+                        'skill_section': 'docs/SKILL.md#time-regions-and-kinds',
+                        'templates': templates, 'provenance': provider['provenance']}
+                groups.setdefault(line, []).append(item)
+        else:
+            intent = fields['intent']
+            item = {'id': provider['id'], 'choose_when': intent['choose_when'],
+                    'gives_up': intent['gives_up'], 'skill_section': fields['skill_section'],
+                    'templates': fields['templates'], 'provenance': provider['provenance'],
+                    'capabilities': [{'kind': kind, 'status': row['status']}
+                                     for kind, row in sorted(fields.get('capabilities', {}).items())],
+                    'actions': fields.get('actions', [])}
+            groups.setdefault(intent['line'], []).append(item)
+    return [{'intent': line, 'contributions': sorted(items, key=lambda item: item['id'])}
+            for line, items in sorted(groups.items())]
+
+
+def contribution_receipt_labels(snapshot: Any, receipt: Mapping[str, Any] | None = None, *,
+                                expected: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Project CC-14 evidence without changing admission or capability status.
+
+    ``expected`` must come from the caller's independent proof record, never be
+    derived from the supplied receipt. This function checks matching bytes and
+    scope; it does not authenticate an installation or discover proof files.
+    A receipt proves the kit's first CPU step, not a whole schedule or live GPU.
+    """
+    document = snapshot.as_dict()
+    labels = {'combination_status': 'untested',
+              'cost': {'declared_evaluations_per_step': list(document['cost']),
+                       'measured_additional_evaluations': None},
+              'testkit': None}
+    if receipt is None:
+        return labels
+    if not isinstance(expected, Mapping) or set(expected) != {
+            'receipt_digest', 'kit_sha256', 'engine', 'adapters'}:
+        raise ValueError('test-kit receipt requires an independent expected proof identity')
+
+    def digest(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'),
+                                         allow_nan=False).encode()).hexdigest()
+
+    def require_hash(value, name):
+        if not isinstance(value, str) or re.fullmatch(r'[0-9a-f]{64}', value) is None:
+            raise ValueError(f'test-kit {name} must be a full SHA256')
+
+    selected = sorted(document['selected'])
+    require_hash(expected['receipt_digest'], 'expected receipt identity')
+    require_hash(expected['kit_sha256'], 'expected kit identity')
+    adapters = expected['adapters']
+    if not isinstance(adapters, Mapping) or sorted(adapters) != selected:
+        raise ValueError('test-kit expected adapters must match the admitted selection')
+    for owner, adapter in adapters.items():
+        if not isinstance(adapter, Mapping) or set(adapter) != {'source_tree_sha256', 'adapter_sha256', 'symbol'}:
+            raise ValueError(f'test-kit adapter identity is incomplete: {owner}')
+        require_hash(adapter['source_tree_sha256'], 'adapter source tree')
+        require_hash(adapter['adapter_sha256'], 'adapter source')
+        if not isinstance(adapter['symbol'], str) or not adapter['symbol']:
+            raise ValueError(f'test-kit adapter symbol is missing: {owner}')
+
+    def check(probe, owners):
+        if not isinstance(probe, Mapping):
+            raise ValueError('test-kit receipt must be an object')
+        payload = {key: value for key, value in probe.items() if key != 'receipt_digest'}
+        if probe.get('receipt_digest') != digest(payload):
+            raise ValueError('test-kit receipt digest mismatch')
+        if type(probe.get('api')) is not int or probe['api'] != 1:
+            raise ValueError('test-kit receipt API is unsupported')
+        if probe.get('status') != 'verified compiles' or probe.get('findings') != []:
+            raise ValueError('test-kit receipt does not verify compilation')
+        if probe.get('snapshot_digest') != snapshot.digest or probe.get('selected') != owners:
+            raise ValueError('test-kit receipt differs from the admitted job or selection')
+        if (probe.get('kit_sha256') != expected['kit_sha256']
+                or probe.get('engine') != expected['engine']
+                or probe.get('adapters') != {owner: adapters[owner] for owner in owners}):
+            raise ValueError('test-kit kit, engine or adapter identity mismatch')
+        observed = probe.get('observed')
+        if not isinstance(observed, Mapping) or any(
+                type(observed.get(key)) is not int or observed[key] < 0
+                for key in ('model_calls', 'baseline_model_calls')):
+            raise ValueError('test-kit receipt has no measured model-call counts')
+        extra = observed['model_calls'] - observed['baseline_model_calls']
+        declared = sum(document['footprints'][owner]['cost'][0] for owner in owners)
+        if extra != declared:
+            raise ValueError('test-kit measured first-step cost differs from admission')
+        if observed.get('worker_routes_reachable') is not False:
+            raise ValueError('test-kit receipt does not show unreachable worker HTTP routes')
+        limits = probe.get('limits')
+        if not isinstance(limits, list) or not limits or any(not isinstance(item, str) or not item for item in limits):
+            raise ValueError('test-kit receipt must retain its proof limitations')
+        return extra
+
+    extra = check(receipt, selected)
+    if receipt['receipt_digest'] != expected['receipt_digest']:
+        raise ValueError('test-kit receipt differs from the independently recorded proof')
+    individuals = receipt.get('individual_measurements')
+    expected_groups = [[owner] for owner in selected] if len(selected) > 1 else []
+    if not isinstance(individuals, list) or len(individuals) != len(expected_groups):
+        raise ValueError('test-kit receipt lacks individual contribution measurements')
+    for probe, owners in zip(individuals, expected_groups, strict=True):
+        check(probe, owners)
+    labels['combination_status'] = 'verified'
+    labels['cost']['measured_additional_evaluations'] = {'step_index': 0, 'value': extra,
+                                                       'scope': 'tiny CPU test-kit step'}
+    labels['testkit'] = {'receipt_digest': receipt['receipt_digest'],
+                        'scope': 'verified compilation in the CPU test kit',
+                        'limits': list(receipt['limits'])}
+    return labels
 
 
 IMAGE_REFERENCE_CAPACITY = _BUILDER_SLOT_VALUES["image"]
@@ -440,18 +644,45 @@ def generation_timing(duration: Fraction | int | float) -> dict[str, Any]:
             "trim_tail_frames": raw - frames, "duration": frames / 24}
 
 
+def serialize_prompt(prompt: str | list[Mapping[str, Any]]) -> str:
+    """Lower resolved 24-fps shot spans once, following the pinned H3 prompt guide.
+
+    The opening shot has no timestamp; later start times strictly increase.
+    End frames stay in the sealed job, not in the model's soft prompt syntax.
+    """
+    if isinstance(prompt, str):
+        return prompt
+    groups: dict[int, list[str]] = {}
+    for segment in sorted(prompt, key=lambda row: row["interval"][0]):
+        groups.setdefault(segment["interval"][0], []).append(segment["text"])
+    shots: list[str] = []
+    if 0 not in groups:
+        shots.append("[Shot 1] No opening is specified.")
+    for frame, texts in groups.items():
+        prefix = f"[Shot {len(shots) + 1}]"
+        if frame:
+            # Convert exact frame ticks to nearest millisecond without floats.
+            milliseconds = (frame * 1000 + 12) // 24
+            minutes, remainder = divmod(milliseconds, 60_000)
+            seconds, millis = divmod(remainder, 1000)
+            prefix += f" At {minutes:02d}:{seconds:02d}.{millis:03d},"
+        shots.append(prefix + " " + "; ".join(texts))
+    return "\n".join(shots)
+
+
 @dataclass(frozen=True)
 class GenerationInputs:
     canvas: Mapping[str, Any]
     placed: tuple[Mapping[str, Any], ...]
     grants: tuple[Mapping[str, Any], ...]
     conditioning: tuple[Mapping[str, Any], ...]
-    prompt: str
+    prompt: str | list[Mapping[str, Any]]
     model: Mapping[str, Any]
     sampling: Mapping[str, Any]
     passes: tuple[Mapping[str, Any], ...] = ()
     branches: tuple[Mapping[str, Any], ...] = ()
     contribution_snapshot: Mapping[str, Any] | None = None
+    socket_assembly: Mapping[str, Any] | None = None
 
 
 
@@ -610,6 +841,199 @@ def native_runtime_requirements() -> dict[str, Any]:
     }
 
 
+def _branch_specs(branches: Any) -> tuple[Mapping[str, Any], ...]:
+    """Keep branch identity and encoder selection explicit before graph building."""
+    branches = branches or ({"encoder": "Omni"},)
+    if not isinstance(branches, (tuple, list)):
+        raise ValueError("generation branches must be an array")
+    seen = set()
+    for index, branch in enumerate(branches):
+        if not isinstance(branch, Mapping):
+            raise ValueError(f"branch {index} must be an object")
+        identifier = branch.get("id", f"branch-{index}")
+        if not isinstance(identifier, str) or not identifier.strip():
+            raise ValueError(f"branch {index} requires a nonempty id")
+        if identifier in seen:
+            raise ValueError(f"duplicate branch id: {identifier}")
+        seen.add(identifier)
+        if branch.get("encoder") not in ("Omni", "FirstFrame"):
+            raise ValueError(f"unsupported branch encoder: {branch.get('encoder')!r}")
+        # No previous compiler consumed these optional arrangement fields. Do
+        # not silently discard them while adding the multi-encoder path.
+        if branch.get("region") is not None or branch.get("transform") is not None:
+            raise ValueError(f"branch {identifier}: region and transform require a declared arrangement")
+    return tuple(branches)
+
+
+def _ordered_socket_providers(document: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    pending = {row['id']: row for row in document['providers'] if row['id'] in document['selected']}
+    result = []
+    while pending:
+        ready = [key for key, row in pending.items()
+                 if not set(row['fields'].get('dependencies', ())).intersection(pending)]
+        if not ready:
+            raise ValueError(f"provider dependency cycle: {', '.join(sorted(pending))}")
+        for key in sorted(ready):
+            result.append(pending.pop(key))
+    return result
+
+
+def prepare_socket_assembly(snapshot: Any, job: Mapping[str, Any], *,
+                            frame_map: tuple[int, ...], arrangement: str,
+                            kept_frames: tuple[int, ...] = (),
+                            kept_audio_samples: tuple[tuple[int, int], ...] = ()) -> dict[str, Any]:
+    """Resolve admitted data once, without provider imports or re-admission."""
+    from .contributions import (
+        SOCKET_OUTPUTS,
+        resolve_provider_parameters,
+        validate_lowering_records,
+        validate_socket_data,
+        validate_socket_value,
+    )
+    from .timing import convert_clock_parameter, validate_loop_time_map
+
+    document = snapshot.as_dict()
+    lowerings: list[dict[str, Any]] = []
+    mask_claims: list[dict[str, Any]] = []
+    parameters_by_owner: dict[str, Any] = {}
+    assembly = {'arrangement': arrangement, 'frame_map': list(frame_map),
+                'lowerings': lowerings, 'mask_claims': mask_claims, 'parameters': parameters_by_owner,
+                'receipt_labels': contribution_receipt_labels(snapshot)}
+    branches = _branch_specs(job.get('branches', ()))
+    branch_ids = {row.get('id', f'branch-{index}') for index, row in enumerate(branches)}
+    if any(row['encoder'] == 'FirstFrame' for row in branches):
+        references = job['conditioning']
+        if len(references) != 1 or references[0]['modality'] != 'image':
+            raise ValueError('FirstFrame requires exactly one image and no video or audio references')
+    providers = _ordered_socket_providers(document)
+    claiming = [row['id'] for row in providers if row['fields'].get('mask_claims')]
+    if claiming and arrangement == 'continuation':
+        conflict = next(row for row in document['capabilities']['place']['conflicts']
+                        if row['features'] == ['provider mask_claims', 'captured continuation context'])
+        raise ValueError(f"{', '.join(claiming)}: {' and '.join(conflict['features'])}: {conflict['reason']}; {conflict['fix']}")
+    for provider in providers:
+        owner, fields = provider['id'], provider['fields']
+        validate_lowering_records(owner, fields)
+        implemented = {record['socket'] for record in fields.get('lowerings', ())}
+        missing = set(fields.get('sockets', ())).intersection(SOCKET_OUTPUTS) - implemented
+        if missing:
+            raise ValueError(f"{owner}: selected socket {', '.join(sorted(missing))} has no lowering")
+        if not fields.get('lowerings') and not fields.get('mask_claims'):
+            continue
+        parameters = resolve_provider_parameters(owner, fields,
+            document['job_facts'].get('parameters', {}).get(owner, {}))
+        validate_socket_data(parameters, owner)
+        for name, declaration in fields.get('clocks', {}).items():
+            if name in parameters:
+                parameters[name] = convert_clock_parameter(parameters[name], declaration,
+                    canvas_frames=job['canvas']['frames'], frame_map=frame_map,
+                    kept_frames=kept_frames, kept_audio_samples=kept_audio_samples,
+                    path=f'{owner}.parameters.{name}')
+        parameters_by_owner[owner] = parameters
+        for record in fields.get('lowerings', ()):
+            if record.get('branch') is not None and record['branch'] not in branch_ids:
+                raise ValueError(f"{owner}.{record['id']}: selected branch is absent")
+            if record['socket'] == 'loop':
+                validate_loop_time_map(fields['loop'], frame_map=frame_map,
+                    arrangement=arrangement, path=f'{owner}.{record["id"]}')
+            resolved = {}
+            for port, binding in record['inputs'].items():
+                if 'parameter' in binding:
+                    name = binding['parameter']
+                    if name not in parameters:
+                        raise ValueError(f'{owner}: missing lowering parameter {name}')
+                    value = parameters[name]
+                    if 'index' in binding:
+                        if not isinstance(value, (tuple, list)) or len(value) != 2:
+                            raise ValueError(f'{owner}.{name}: indexed socket parameter must be a two-value clock range')
+                        value = value[binding['index']]
+                    validate_socket_value(value, fields['ports'][port], f'{owner}.{record["id"]}.{port}')
+                    resolved[port] = {'value': value}
+                else:
+                    resolved[port] = dict(binding)
+            lowerings.append({**record, 'provider': owner,
+                'node_id': f"socket_{owner.replace('_', '__').replace('.', '_')}_{record['id']}",
+                'inputs': resolved, 'ports': dict(fields['ports'])})
+        for claim in fields.get('mask_claims', ()):
+            if claim['during'] not in parameters:
+                raise ValueError(f"{owner}: missing mask time parameter {claim['during']}")
+            strength = claim['strength']
+            if isinstance(strength, str):
+                if strength not in parameters:
+                    raise ValueError(f'{owner}: missing mask strength parameter {strength}')
+                strength = parameters[strength]
+            if isinstance(strength, bool) or not isinstance(strength, (int, float)) or not 0 <= strength <= 1:
+                raise ValueError(f'{owner}: mask strength must be between zero and one')
+            mask_claims.append({'provider': owner, 'stream': claim['stream'],
+                'interval': parameters[claim['during']], 'strength': strength})
+    return assembly
+
+
+def _apply_socket_lowerings(assembly: Mapping[str, Any], socket: str, values: Mapping[str, Any], *,
+                            anchor: str | None = None, stage: str | None = None,
+                            branch: str | None = None) -> dict[str, Any]:
+    from vibecomfy.templates import node
+
+    result = dict(values)
+    output_key = {'conditioning': 'conditioning', 'sampler_wrap': 'sampler', 'loop': 'latent'}.get(socket, socket)
+    for row in assembly.get('lowerings', ()):
+        if (row['socket'] != socket or row.get('anchor') != anchor or row.get('stage') != stage
+                or row.get('branch') is not None and row['branch'] != branch):
+            continue
+        ident = row['node_id'] + (f'::{branch}' if stage == 'per_branch' else '')
+        bound = {port: result[binding['source']] if 'source' in binding else binding['value']
+                 for port, binding in row['inputs'].items()}
+        built = node(row['node']['class'], _id=ident, _outputs=tuple(row['outputs']),
+            _native_ports={'native_input_names': list(bound),
+                           'native_input_types': [row['ports'][port] for port in bound],
+                           'native_output_names': list(row['outputs']),
+                           'native_output_types': [row['ports'][port] for port in row['outputs']]},
+            **bound)
+        result[output_key] = built.out(row['output'])
+    return result
+
+
+def _socket_mask_values(assembly: Mapping[str, Any], stream: str, *, frames: int) -> list[float] | None:
+    """Share the provider multipliers between emitted masks and their evidence."""
+    claims = [claim for claim in assembly.get('mask_claims', ()) if claim['stream'] == stream]
+    if not claims:
+        return None
+    values = [1.0] * frames
+    for claim in claims:
+        for index in range(*claim['interval']):
+            values[index] *= claim['strength']
+    return values
+
+
+def _socket_mask(assembly: Mapping[str, Any], stream: str, *, frames: int,
+                 width: int, height: int):
+    """Build a float mask of restrictions; an unclaimed cell remains one.
+
+    These are compiler-owned core nodes, not a provider mask writer. Float
+    masks stay in the graph instead of passing through an 8-bit image file.
+    """
+    from itertools import groupby
+
+    from vibecomfy.nodes.core import ImageBatch, MaskToImage, RepeatImageBatch, SolidMask
+    from vibecomfy.templates import node
+
+    values = _socket_mask_values(assembly, stream, frames=frames)
+    if values is None:
+        return None
+    combined = None
+    for index, (value, run) in enumerate(groupby(values)):
+        count = sum(1 for _ in run)
+        ident = f'socket_mask_{stream}_{index}'
+        mask = SolidMask(value=value, width=width, height=height, _id=ident)
+        image = MaskToImage(mask=mask.out('MASK'), _id=f'{ident}_image').out('IMAGE')
+        if count > 1:
+            image = RepeatImageBatch(image=image, amount=count, _id=f'{ident}_repeat').out('IMAGE')
+        combined = image if combined is None else ImageBatch(
+            image1=combined, image2=image, _id=f'{ident}_join').out('IMAGE')
+    return node('ImageToMask', _outputs=('MASK',), image=combined,
+                channel='red', _id=f'socket_mask_{stream}').out('MASK')
+
+
 def build_generation_workflow(inputs: GenerationInputs):
     """Build ordinary H3 nodes and one muxed sink, ready for canonical emission.
 
@@ -620,27 +1044,48 @@ def build_generation_workflow(inputs: GenerationInputs):
     H3 rounding tail is extended (last video frame, silent audio, black video masks);
     a genuinely short decoded source still fails the native node's fit checks.
 
-    Graph shape depends only on reference list length. Filenames remain managed
-    run bindings, not graph defaults; ordered slots bind Picture 1..N without
-    implicit keyframe constraints.
+    Graph shape follows the admitted branches and references. Filenames remain
+    managed run bindings, not graph defaults; ordered slots bind Picture 1..N
+    without implicit keyframe constraints.
     """
     references = [row["input_binding"]["binding"] for row in inputs.conditioning if row["modality"] == "image"]
     video_references = [dict(row["input_binding"]) for row in inputs.conditioning if row["modality"] == "video"]
     audio_references = [dict(row["input_binding"]) for row in inputs.conditioning if row["modality"] == "audio"]
-    branches = inputs.branches or ({"encoder": "Omni"},)
-    if len(branches) != 1:
-        raise ValueError("generation currently supports exactly one branch")
-    encoder = branches[0].get("encoder")
-    if encoder not in ("Omni", "FirstFrame"):
-        raise ValueError(f"unsupported branch encoder: {encoder!r}")
-    if encoder == "FirstFrame" and (len(references) != 1 or video_references or audio_references):
+    branches = _branch_specs(inputs.branches)
+    sockets = inputs.socket_assembly or {}
+    if any(branch["encoder"] == "FirstFrame" for branch in branches) and (len(references) != 1 or video_references or audio_references):
         raise ValueError("FirstFrame requires exactly one image and no video or audio references")
-    prompt = inputs.prompt
+    prompt = serialize_prompt(inputs.prompt)
     frames = inputs.canvas["frames"]
     model = inputs.model["base"]
     adapter = inputs.model.get("adapter")
+    # Do not silently flatten a phased adapter to a full-pass MODEL patch if
+    # an internal caller bypasses public request admission.
+    phase = LIMITS["LoRA"]["shared_fields"]["phase"]
+    adapter_phase = None
+    if adapter is not None and "phase" in adapter:
+        if phase["status"] != "compiles":
+            raise ValueError("settings.adapter.phase is unavailable; " + phase["fix"])
+        adapter_phase = adapter["phase"]
+        if (not isinstance(adapter_phase, list) or len(adapter_phase) != 2
+                or any(type(endpoint) not in (int, float) for endpoint in adapter_phase)
+                or not 0 <= adapter_phase[0] < adapter_phase[1] <= 1):
+            raise ValueError("settings.adapter.phase is unavailable; expected a numeric [start, end] with 0 <= start < end <= 1")
+        try:
+            from vibecomfy.nodes.core import (
+                ConditioningSetProperties,
+                CreateHookKeyframe,
+                CreateHookLoraModelOnly,
+                SetHookKeyframes,
+            )
+        except ImportError as exc:
+            raise ValueError("settings.adapter.phase is unavailable; pinned hook route is absent. " + phase["fix"]) from exc
+        if not all(callable(kind) for kind in (ConditioningSetProperties, CreateHookKeyframe, CreateHookLoraModelOnly, SetHookKeyframes)):
+            raise ValueError("settings.adapter.phase is unavailable; pinned hook route is absent. " + phase["fix"])
     adapter_strength = adapter["strength"] if adapter else None
-    character_swap_sha256 = adapter.get("sha256", CHARACTER_SWAP_SHA256) if adapter else CHARACTER_SWAP_SHA256
+    if adapter:
+        # Preserve the mapping access; model selection owns the digest value.
+        adapter.get("sha256", CHARACTER_SWAP_SHA256)
     steps = inputs.sampling["steps"]
     seed = inputs.sampling["seed"]
     sampler = inputs.sampling.get("sampler", "res_multistep")
@@ -666,6 +1111,7 @@ def build_generation_workflow(inputs: GenerationInputs):
         BasicGuider,
         BasicScheduler,
         CLIPLoader,
+        ConditioningCombine,
         CropMask,
         EmptyAudio,
         EmptyImage,
@@ -675,6 +1121,8 @@ def build_generation_workflow(inputs: GenerationInputs):
         LoadAudio,
         LoadImage,
         LoraLoaderModelOnly,
+        MaskComposite,
+        PrimitiveString,
         RandomNoise,
         RepeatImageBatch,
         SamplerCustomAdvanced,
@@ -729,6 +1177,18 @@ def build_generation_workflow(inputs: GenerationInputs):
             ],
         },
     )
+    if inputs.contribution_snapshot is not None:
+        # Preserve native ordering and append only additional admitted pins.
+        refs = metadata['requirements']['custom_node_refs']
+        for requirement in inputs.contribution_snapshot['document']['node_requirements']:
+            existing = next((row for row in refs if row['url'] == requirement['repository']
+                             and row['commit'] == requirement['commit']), None)
+            if existing is None:
+                existing = {'slug': requirement['repository'].rstrip('/').rsplit('/', 1)[-1].removesuffix('.git'),
+                            'source': 'git', 'url': requirement['repository'],
+                            'commit': requirement['commit'], 'classes': []}
+                refs.append(existing)
+            existing['classes'].extend(name for name in requirement['classes'] if name not in existing['classes'])
     with new_workflow(metadata, source_path=__file__) as wf:
         def lower_model(state):
             unet = UNETLoader(unet_name=model, weight_dtype="default", _id="model")
@@ -736,9 +1196,10 @@ def build_generation_workflow(inputs: GenerationInputs):
             video_vae = VAELoader(vae_name=names["video_vae"][1])
             audio_vae = VAELoader(vae_name=names["audio_vae"][1])
             audio = node("MiniMaxH3AudioVAECompatibility", _outputs=("audio_vae",), audio_vae=audio_vae.out("VAE"))
-            attention = node("ModelAttentionBackend", _outputs=("MODEL",), model=unet.out("MODEL"), attention="comfy kitchen attention")
+            loaded = _apply_socket_lowerings(sockets, 'model', {'model': unet.out('MODEL')}, anchor='loaded')['model']
+            attention = node("ModelAttentionBackend", _outputs=("MODEL",), model=loaded, attention="comfy kitchen attention")
             upstream = attention.out("MODEL")
-            if adapter_strength is not None:
+            if adapter_strength is not None and adapter_phase is None:
                 character_swap = LoraLoaderModelOnly(
                     model=upstream, lora_name=CHARACTER_SWAP_FILENAME,
                     strength_model=adapter_strength, _id="character_swap",
@@ -750,8 +1211,10 @@ def build_generation_workflow(inputs: GenerationInputs):
                     strength_model=guidance, _id="turbo_lora",
                 )
                 upstream = turbo.out("MODEL")
+            upstream = _apply_socket_lowerings(sockets, 'model', {'model': upstream}, anchor='after_adapters')['model']
             shifted = node("MiniMaxH3SigmaShift", _outputs=("MODEL",), model=upstream, shift_audio=audio_shift, shift_video=video_shift)
-            return {"clip": clip, "video_vae": video_vae, "audio": audio, "shifted": shifted}
+            model_output = _apply_socket_lowerings(sockets, 'model', {'model': shifted.out('MODEL')}, anchor='after_shift')['model']
+            return {"clip": clip, "video_vae": video_vae, "audio": audio, "shifted": model_output}
 
         def lower_references(state):
             clip = state["clip"]
@@ -795,41 +1258,55 @@ def build_generation_workflow(inputs: GenerationInputs):
                 if isinstance(selected, list):
                     audio_output = TrimAudioDuration(audio=audio_output, start_index=float(selected[0]) / 48000, duration=float(selected[1] - selected[0]) / 48000).out("AUDIO")
                 refs[f"ref_audios.ref_audio_{index}"] = audio_output
-            if encoder == "FirstFrame":
-                # The captured native workflow describes these ports; its schema
-                # is marked unresolved, so live node compatibility remains unverified.
-                target = node("MiniMaxH3ImageToVideo", _id="target", _outputs=("positive", "LATENT"),
-                              _native_ports={
-                                  "native_input_names": ["clip", "vae", "first_frame", "last_frame", "prompt", "width", "height", "length"],
-                                  "native_input_types": ["CLIP", "VAE", "IMAGE", "IMAGE", "STRING", "INT", "INT", "INT"],
-                                  "native_input_optional": [False, False, True, True, False, False, False, False],
-                                  "native_output_names": ["positive", "LATENT"],
-                                  "native_output_types": ["CONDITIONING", "LATENT"],
-                              },
-                              clip=clip.out("CLIP"), vae=video_vae.out("VAE"),
-                              first_frame=refs["ref_images.ref_image_0"], prompt=prompt,
-                              width=inputs.canvas["width"], height=inputs.canvas["height"], length=frames)
-                return {"target": target, "positive": target.out("positive"), "references": refs}
-            # Retain the pinned define_schema contract: the offline schema predates
-            # this node. Declare only the exact dynamic reference ports used here.
-            target_inputs = ["clip", "vae", "audio_vae", "prompt", "width", "height", "length", "ref_image_size", *refs]
-            target = node("MiniMaxH3ReferenceToVideo", _id="target", _outputs=("positive", "LATENT"),
-                          _native_ports={
-                              "native_input_names": target_inputs,
-                              "native_input_types": ["CLIP", "VAE", "VAE", "STRING", "INT", "INT", "INT", "COMBO", *["AUDIO" if name in video_audio_inputs or name.startswith("ref_audios.") else "IMAGE" for name in refs]],
-                              "native_output_names": ["positive", "LATENT"],
-                              "native_output_types": ["CONDITIONING", "LATENT"],
-                          },
-                          clip=clip.out("CLIP"), vae=video_vae.out("VAE"), audio_vae=audio.out("audio_vae"),
-                          prompt=prompt, width=inputs.canvas["width"], height=inputs.canvas["height"], length=frames, ref_image_size="match", **refs)
-            return {"target": target, "positive": target.out("positive"), "references": refs}
+            branch_prompt = prompt
+            if len(branches) > 1:
+                branch_prompt = PrimitiveString(value=prompt, _id="branch_prompt").out("STRING")
+            targets = []
+            for index, branch in enumerate(branches):
+                target_id = "target" if index == 0 else f"target_{index}"
+                if branch["encoder"] == "FirstFrame":
+                    # The captured native workflow describes these ports; its
+                    # schema remains unresolved, so live compatibility is unverified.
+                    target = node("MiniMaxH3ImageToVideo", _id=target_id, _outputs=("positive", "LATENT"),
+                                  _native_ports={
+                                      "native_input_names": ["clip", "vae", "first_frame", "last_frame", "prompt", "width", "height", "length"],
+                                      "native_input_types": ["CLIP", "VAE", "IMAGE", "IMAGE", "STRING", "INT", "INT", "INT"],
+                                      "native_input_optional": [False, False, True, True, False, False, False, False],
+                                      "native_output_names": ["positive", "LATENT"],
+                                      "native_output_types": ["CONDITIONING", "LATENT"],
+                                  },
+                                  clip=clip.out("CLIP"), vae=video_vae.out("VAE"),
+                                  first_frame=refs["ref_images.ref_image_0"], prompt=branch_prompt,
+                                  width=inputs.canvas["width"], height=inputs.canvas["height"], length=frames)
+                else:
+                    # Retain the pinned define_schema contract and exact dynamic
+                    # reference ports; loading the media is shared by all branches.
+                    target_inputs = ["clip", "vae", "audio_vae", "prompt", "width", "height", "length", "ref_image_size", *refs]
+                    target = node("MiniMaxH3ReferenceToVideo", _id=target_id, _outputs=("positive", "LATENT"),
+                                  _native_ports={
+                                      "native_input_names": target_inputs,
+                                      "native_input_types": ["CLIP", "VAE", "VAE", "STRING", "INT", "INT", "INT", "COMBO", *["AUDIO" if name in video_audio_inputs or name.startswith("ref_audios.") else "IMAGE" for name in refs]],
+                                      "native_output_names": ["positive", "LATENT"],
+                                      "native_output_types": ["CONDITIONING", "LATENT"],
+                                  },
+                                  clip=clip.out("CLIP"), vae=video_vae.out("VAE"), audio_vae=audio.out("audio_vae"),
+                                  prompt=branch_prompt, width=inputs.canvas["width"], height=inputs.canvas["height"], length=frames, ref_image_size="match", **refs)
+                targets.append(target)
+            positives = [_apply_socket_lowerings(sockets, 'conditioning', {'conditioning': target.out('positive')},
+                stage='per_branch', branch=branch.get('id', f'branch-{index}'))['conditioning']
+                for index, (branch, target) in enumerate(zip(branches, targets, strict=True))]
+            positive = positives[0]
+            for index, next_positive in enumerate(positives[1:], 1):
+                positive = ConditioningCombine(conditioning_1=positive,
+                    conditioning_2=next_positive, _id=f"branch_join_{index}").out("CONDITIONING")
+            positive = _apply_socket_lowerings(sockets, 'conditioning', {'conditioning': positive}, stage='post_join')['conditioning']
+            return {"target": targets[0], "positive": positive, "references": refs}
 
         def lower_masks(state):
             target = state["target"]
-            shifted = state["shifted"]
             video_vae = state["video_vae"]
             audio = state["audio"]
-            sampling_model = shifted.out("MODEL")
+            sampling_model = state['shifted']
             sampling_latent = target.out("LATENT")
             if masked_edit:
                 from vibecomfy.nodes.core import LoadImageMask
@@ -900,12 +1377,17 @@ def build_generation_workflow(inputs: GenerationInputs):
                                "native_output_names": ["latent", "model", "diagnostics"],
                                "native_output_types": ["LATENT", "MODEL", "STRING"],
                            },
-                           latent=target.out("LATENT"), model=shifted.out("MODEL"), vae=video_vae.out("VAE"),
+                           latent=target.out("LATENT"), model=sampling_model, vae=video_vae.out("VAE"),
                            audio_vae=audio.out("audio_vae"), source_frames=source_frames,
                            source_audio=source_audio, source_fps=24.0, mode="spatial",
                            global_strength=0.9995, inside_strength=masked_edit.get("strength", 1), outside_strength=0, audio_strength=0,
                            source_fit="start", crop="disabled", mask_temporal_reduce="max", invert_mask=False,
-                           source_mask=mask.out("MASK"))
+                           source_mask=(MaskComposite(
+                               destination=video_claims, source=mask.out('MASK'), x=0, y=0,
+                               operation='multiply', _id='socket_mask_video_restrict').out('MASK')
+                               if (video_claims := _socket_mask(sockets, 'video', frames=frames,
+                                   width=inputs.canvas['width'], height=inputs.canvas['height'])) is not None
+                               else mask.out('MASK')))
                 sampling_model = v2v.out("MODEL")
                 sampling_latent = v2v.out("LATENT")
                 if masked_edit.get("audio_mask_binding"):
@@ -917,39 +1399,86 @@ def build_generation_workflow(inputs: GenerationInputs):
                     wf.register_input(ident, ident, "video", "", type="CHOICE", default="", required=True, media_semantics="video")
                     red = node("ImageToMask", _outputs=("MASK",), image=audio_mask_loader.out("IMAGE"), channel="red")
                     scalar = CropMask(mask=red.out("MASK"), x=0, y=0, width=1, height=1)
+                    audio_mask = scalar.out('MASK')
+                    audio_claims = _socket_mask(sockets, 'audio', frames=frames, width=1, height=1)
+                    if audio_claims is not None:
+                        audio_mask = MaskComposite(destination=audio_claims, source=audio_mask,
+                            x=0, y=0, operation='multiply', _id='socket_mask_audio_restrict').out('MASK')
                     av_mask = node("MiniMaxH3SetAVNoiseMask", _id="audio_time_mask_apply", _outputs=("latent",),
                                    _native_ports={"native_input_names": ["latent", "audio_mask"],
                                                   "native_input_types": ["LATENT", "MASK"],
                                                   "native_output_names": ["latent"], "native_output_types": ["LATENT"]},
-                                   latent=v2v.out("LATENT"), audio_mask=scalar.out("MASK"))
+                                   latent=v2v.out("LATENT"), audio_mask=audio_mask)
                     sampling_latent = av_mask.out("latent")
+            elif sockets.get('mask_claims'):
+                masks = {f'{stream}_mask': mask for stream in ('video', 'audio')
+                         if (mask := _socket_mask(sockets, stream, frames=frames,
+                             width=inputs.canvas['width'] if stream == 'video' else 1,
+                             height=inputs.canvas['height'] if stream == 'video' else 1)) is not None}
+                sampling_latent = node('MiniMaxH3SetAVNoiseMask', _id='socket_mask_apply', _outputs=('latent',),
+                    _native_ports={'native_input_names': ['latent', *masks],
+                                   'native_input_types': ['LATENT', *['MASK' for _ in masks]],
+                                   'native_output_names': ['latent'], 'native_output_types': ['LATENT']},
+                    latent=sampling_latent, **masks).out('latent')
             return {"sampling_model": sampling_model, "sampling_latent": sampling_latent,
                     "video_vae": video_vae, "audio": audio}
 
         def lower_sample(state):
-            sampling_model = state["sampling_model"]
+            sampling_model = _apply_socket_lowerings(sockets, 'model',
+                {'model': state['sampling_model']}, anchor='before_sample')['model']
             sampling_latent = state["sampling_latent"]
-            target = state["target"]
             schedule = BasicScheduler(model=sampling_model, scheduler=scheduler, steps=steps, denoise=1.0, _id="schedule")
             selected = KSamplerSelect(sampler_name=sampler, _id="sampler")
             noise = RandomNoise(noise_seed=seed, _id="noise")
-            guider = BasicGuider(model=sampling_model, conditioning=target.out("positive"))
-            sampled = SamplerCustomAdvanced(guider=guider.out("GUIDER"), latent_image=sampling_latent,
-                                           noise=noise.out("NOISE"), sampler=selected.out("SAMPLER"), sigmas=schedule.out("SIGMAS"))
+            positive = state["positive"]
+            if adapter_phase is not None:
+                start, end = adapter_phase
+                hook = CreateHookLoraModelOnly(
+                    lora_name=CHARACTER_SWAP_FILENAME, strength_model=adapter_strength, _id="character_swap_hook",
+                )
+                # Native keyframes are on the model's denoising-percent clock.
+                # At zero the hook is off unless the requested interval starts there.
+                # The end keyframe switches off; actual sampling steps follow
+                # ComfyUI's native guaranteed-step semantics.
+                initial = {}
+                if start > 0:
+                    off = CreateHookKeyframe(start_percent=0.0, strength_mult=0.0, _id="character_swap_phase_initial")
+                    initial["prev_hook_kf"] = off.out("HOOK_KF")
+                on = CreateHookKeyframe(start_percent=start, strength_mult=1.0, _id="character_swap_phase_start", **initial)
+                end_key = CreateHookKeyframe(start_percent=end, strength_mult=0.0, prev_hook_kf=on.out("HOOK_KF"),
+                                             _id="character_swap_phase_end")
+                scheduled = SetHookKeyframes(hooks=hook.out("HOOKS"), hook_kf=end_key.out("HOOK_KF"),
+                                            _id="character_swap_phase_schedule")
+                conditioned = ConditioningSetProperties(cond_NEW=positive, hooks=scheduled.out("HOOKS"),
+                                                        strength=1.0, set_cond_area="default",
+                                                        _id="character_swap_phase_conditioning")
+                positive = conditioned.out("CONDITIONING")
+            guider = BasicGuider(model=sampling_model, conditioning=positive)
+            sampler_output = _apply_socket_lowerings(sockets, 'sampler_wrap', {'sampler': selected.out('SAMPLER')})['sampler']
+            guider_output = _apply_socket_lowerings(sockets, 'guider',
+                {'model': sampling_model, 'conditioning': positive, 'guider': guider.out('GUIDER')})['guider']
+            if any(row['socket'] == 'loop' for row in sockets.get('lowerings', ())):
+                sampled = _apply_socket_lowerings(sockets, 'loop', {'guider': guider_output,
+                    'sampler': sampler_output, 'latent': sampling_latent,
+                    'noise': noise.out('NOISE'), 'sigmas': schedule.out('SIGMAS'), 'length': frames})['latent']
+            else:
+                sampled = SamplerCustomAdvanced(guider=guider_output, latent_image=sampling_latent,
+                    noise=noise.out("NOISE"), sampler=sampler_output, sigmas=schedule.out("SIGMAS")).out('OUTPUT')
             return {"sampled": sampled, "video_vae": state["video_vae"], "audio": state["audio"]}
 
         def lower_compose(state):
             sampled = state["sampled"]
             video_vae = state["video_vae"]
             audio = state["audio"]
-            video = VAEDecode(samples=sampled.out("OUTPUT"), vae=video_vae.out("VAE"))
-            sound = VAEDecodeAudio(samples=sampled.out("OUTPUT"), vae=audio.out("audio_vae"))
+            video = VAEDecode(samples=sampled, vae=video_vae.out("VAE"))
+            sound = VAEDecodeAudio(samples=sampled, vae=audio.out("audio_vae"))
             movie = VHS_VideoCombine(images=video.out("IMAGE"), audio=sound.out("AUDIO"),
                                     frame_rate=24, loop_count=0, filename_prefix="h3_av/generated",
                                     format="video/h264-mp4", pingpong=False, save_output=True,
                                     crf=19, pix_fmt="yuv420p", save_metadata=False, trim_to_audio=False)
             input_rows = [
-                ("prompt", "target", "prompt", prompt, "STRING"),
+                (("prompt", "target", "prompt", prompt, "STRING") if len(branches) == 1 else
+                 ("prompt", "branch_prompt", "value", prompt, "STRING")),
                 ("model", "model", "unet_name", model, "CHOICE"),
                 ("steps", "schedule", "steps", steps, "INT"),
                 ("seed", "noise", "noise_seed", seed, "INT"),
