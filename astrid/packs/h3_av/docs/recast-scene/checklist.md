@@ -35,17 +35,23 @@ Record each decision once. For `Seen in`, write `App` or `render`.
 |  |  |  |  |  |  |  |
 
 ## S0 — Start
+Guide: Recast skill S0 — Start.
+
 
 | ID | Task | Done when | Progress |
 | --- | --- | --- | --- |
 | S0.1 | Confirm the scene, project, and source timeline | The header identifies the scene, project ID, and timeline | [ ] |
 | S0.2 | Set the feedback cadence | The creator's chosen cadence is in the header (default: after every change) | [ ] |
 | S0.3 | Create or reopen this scene's project checklist document | Its document ID is in the header | [ ] |
-| S0.4 | Optional default — confirm rights and consent | Required rights and consent are checked for this project | [ ] |
-| S0.5 | Optional default — set the budget | The creator has set or confirmed the budget | [ ] |
-| S0.6 | Add your own |  | [ ] |
+| S0.4 | Optional default — confirm the brief | Intent, tone, audience, delivery format, and target length are clear | [ ] |
+| S0.5 | Optional default — confirm rights and consent | Required rights and consent are checked for this project | [ ] |
+| S0.6 | Optional default — set budget and placement | Budget and generation placement are set or confirmed | [ ] |
+| S0.7 | Import or confirm source footage | Source footage is project media and its media IDs are noted | [ ] |
+| S0.8 | Add your own |  | [ ] |
 
 ## S1 — Sequencing
+Guide: Recast skill S1 — Sequencing.
+
 
 | ID | Task | Done when | Progress |
 | --- | --- | --- | --- |
@@ -58,6 +64,8 @@ Record each decision once. For `Seen in`, write `App` or `render`.
 **S1 gate:** See the sequencing decision in the feedback log.
 
 ## S2 — Map the cut and structure
+Guide: Recast skill S2 — Map the cut and structure.
+
 
 | ID | Task | Done when | Progress |
 | --- | --- | --- | --- |
@@ -67,6 +75,8 @@ Record each decision once. For `Seen in`, write `App` or `render`.
 | S2.4 | Add your own |  | [ ] |
 
 ## S3 — Choose a method
+Guide: Recast skill S3 — Choose a method.
+
 
 | ID | Task | Done when | Progress |
 | --- | --- | --- | --- |
@@ -76,16 +86,21 @@ Record each decision once. For `Seen in`, write `App` or `render`.
 **S3 gate:** See the method decision in the feedback log.
 
 ## S4 — Source material
+Guide: Recast skill S4 — Source material.
+
 
 | ID | Task | Done when | Progress |
 | --- | --- | --- | --- |
 | S4.1 | List the source material this scene needs | Each needed image, edit, mask, voice reference, or shared reference has a source and destination | [ ] |
 | S4.2 | Prepare and check the source material | The media is attached to its shot plan or marked as shared scene material here | [ ] |
-| S4.3 | Add your own |  | [ ] |
+| S4.3 | Optional default — make a continuity sheet | Wardrobe, props, lighting, and eyeline are captured in a shared reference | [ ] |
+| S4.4 | Add your own |  | [ ] |
 
 **S4 gate:** See the source-material decision in the feedback log.
 
 ## S5 — Voice track
+Guide: Recast skill S5 — Voice track.
+
 
 | ID | Task | Done when | Progress |
 | --- | --- | --- | --- |
@@ -95,6 +110,8 @@ Record each decision once. For `Seen in`, write `App` or `render`.
 **S5 gate:** See the voice-track decision in the feedback log.
 
 ## S6 — Takes
+Guide: Recast skill S6 — Takes.
+
 
 | ID | Task | Done when | Progress |
 | --- | --- | --- | --- |
@@ -105,6 +122,8 @@ Take approval lives in shot plans. See `timelines shots plan list` for the
 scene's shot-plan status; do not add a checklist sign-off here.
 
 ## S7 — Edit
+Guide: Recast skill S7 — Edit.
+
 
 | ID | Task | Done when | Progress |
 | --- | --- | --- | --- |
@@ -118,6 +137,8 @@ scene's shot-plan status; do not add a checklist sign-off here.
 **S7 gate:** See the edit-lock decision in the feedback log.
 
 ## S8 — Sound
+Guide: Recast skill S8 — Sound.
+
 
 | ID | Task | Done when | Progress |
 | --- | --- | --- | --- |
@@ -128,22 +149,28 @@ scene's shot-plan status; do not add a checklist sign-off here.
 **S8 gate:** See the mix decision in the feedback log.
 
 ## S9 — Final review and delivery
+Guide: Recast skill S9 — Final review and delivery.
+
 
 | ID | Task | Done when | Progress |
 | --- | --- | --- | --- |
 | S9.1 | Review the finished scene with the creator | The creator's final decision is recorded once in the feedback log for the named revision or media ID | [ ] |
 | S9.2 | Prepare the agreed delivery | The delivery matches the creator's requested format and destination | [ ] |
-| S9.3 | Optional default — confirm delivery | The expected format and destination are agreed | [ ] |
-| S9.4 | Add your own |  | [ ] |
+| S9.3 | Optional default — confirm delivery | Format, aspect ratio, platform, and destination are agreed | [ ] |
+| S9.4 | Optional default — captions and archive | Add captions if wanted and archive the approved revision | [ ] |
+| S9.5 | Add your own |  | [ ] |
 
 **S9 gate:** See the final-review decision in the feedback log.
 
 ## S10 — Close-out
+Guide: Recast skill S10 — Close-out.
+
 
 | ID | Task | Done when | Progress |
 | --- | --- | --- | --- |
 | S10.1 | Confirm the scene and its project document are ready to close | The agreed delivery is recorded and the checklist is up to date | [ ] |
-| S10.2 | Add your own |  | [ ] |
+| S10.2 | Record what the skill got wrong and what you fixed | The guide is corrected or the remaining issue is filed | [ ] |
+| S10.3 | Add your own |  | [ ] |
 
 ## Project-specific
 
