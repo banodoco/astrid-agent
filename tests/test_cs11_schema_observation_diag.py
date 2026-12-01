@@ -16,7 +16,7 @@ def test_real_r15_r16_schema_observation(tmp_path):
     assert subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=agent, text=True).strip()
     root = tmp_path / 'program'
     data = tmp_path / 'data'
-    home = tmp_path / 'home'
+    home = tmp_path / 'witness-home'
     root.mkdir(); data.mkdir(); home.mkdir()
     os.environ.update(HOME=str(home), USERPROFILE=str(home), ASTRID_NO_BROWSER='1')
     uv = Path(shutil.which('uv')).resolve()
