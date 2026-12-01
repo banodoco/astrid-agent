@@ -1,0 +1,53 @@
+{
+  "schema_version": 3,
+  "id": "dials",
+  "name": "Dials (optional beta)",
+  "version": "0.1.0",
+  "pack_api": "2.0",
+  "status": "experimental",
+  "stability": "experimental",
+  "description": "Independent optional Dials provider, pinned library and fail-closed beta preflight.",
+  "dependencies": {
+    "packs": [
+      "h3_av"
+    ]
+  },
+  "documentation": {
+    "kind": "skill",
+    "path": "docs/SKILL.md"
+  },
+  "resources": [
+    {
+      "kind": "implementation",
+      "path": "__init__.py"
+    },
+    {
+      "kind": "asset",
+      "path": "data/library.json"
+    },
+    {
+      "kind": "asset",
+      "path": "data/source-contract.json"
+    },
+    {
+      "kind": "extension",
+      "path": "extensions/h3_av.provider/library.yaml"
+    },
+    {
+      "kind": "extension",
+      "path": "extensions/h3_av.provider/make_dial.yaml"
+    },
+    {
+      "kind": "extension",
+      "path": "extensions/h3_av.provider/rack.yaml"
+    },
+    {
+      "kind": "implementation",
+      "path": "admission.py"
+    },
+    {
+      "kind": "template",
+      "path": "templates/motion-rack.json"
+    }
+  ]
+}

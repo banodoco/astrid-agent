@@ -1,0 +1,29 @@
+{
+  "provider": "dials.rack",
+  "intent": "Steer motion through a clip",
+  "status": "unavailable",
+  "parameters": {
+    "scope": "global",
+    "rows": [
+      {
+        "dial": "dials.motion",
+        "strength": 1,
+        "time": {
+          "type": "keys",
+          "unit": "normalized",
+          "points": [
+            [
+              0,
+              0
+            ],
+            [
+              1,
+              1
+            ]
+          ],
+          "steps": 2
+        }
+      }
+    ]
+  }
+}

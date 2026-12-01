@@ -1,0 +1,76 @@
+{
+  "api": 1,
+  "summary": "Beta Make Dial action: unavailable until managed dial output is proven.",
+  "example": "Inspect the Dials beta skill before choosing an optional contribution.",
+  "version": "0.1.0",
+  "effects": "none",
+  "sockets": [
+    "actions"
+  ],
+  "nodes": [
+    {
+      "repository": "https://github.com/matlowai/ComfyUI-Dials.git",
+      "commit": "a0a8a8f6ebe3f2b78904a6a106501f1bfdcb3a0c",
+      "classes": [
+        "MAIDialMake",
+        "MAIDialMakeFromPictures",
+        "MAIDialMakeFromVideos"
+      ]
+    }
+  ],
+  "ports": {},
+  "parameters_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "mode": {
+        "enum": [
+          "prompts",
+          "pictures",
+          "videos"
+        ]
+      }
+    },
+    "required": [
+      "mode"
+    ]
+  },
+  "clocks": {},
+  "footprint": {
+    "writes": [],
+    "requirements": [],
+    "refuses": [],
+    "cost": 0
+  },
+  "dependencies": [],
+  "capabilities": {
+    "dials.make_dial": {
+      "family": "Process",
+      "shared_fields": {},
+      "params": {},
+      "limits": {},
+      "conflicts": [],
+      "node_requirements": [],
+      "status": "unavailable",
+      "source_kind": "node_schema",
+      "source_ref": "https://github.com/matlowai/ComfyUI-Dials/blob/a0a8a8f6ebe3f2b78904a6a106501f1bfdcb3a0c/dials/nodes.py#L234-L250",
+      "footprint": {
+        "writes": [],
+        "requirements": [],
+        "refuses": [],
+        "cost": 0
+      }
+    }
+  },
+  "actions": [],
+  "templates": [
+    "dials.motion-rack"
+  ],
+  "skill_section": "docs/SKILL.md#make-dial",
+  "admit": "../../admission.py:admit_make",
+  "intent": {
+    "line": "Make a new steering dial from paired prompts, pictures or videos (beta; unavailable).",
+    "choose_when": "Matched examples isolate one creative quality.",
+    "gives_up": "Pinned Make nodes save named tensors into the LoRA root, not managed attempt outputs; an unnamed result is an in-memory DIAL. Refused before execution until a managed asset action is proven."
+  }
+}

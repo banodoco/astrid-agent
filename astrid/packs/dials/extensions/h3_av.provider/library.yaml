@@ -1,0 +1,87 @@
+{
+  "api": 1,
+  "summary": "Beta Dials library; pinned data references, no runtime effects.",
+  "example": "Inspect the Dials beta skill before choosing an optional contribution.",
+  "version": "0.1.0",
+  "effects": "none",
+  "sockets": [],
+  "nodes": [],
+  "ports": {},
+  "parameters_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {},
+    "required": []
+  },
+  "clocks": {},
+  "footprint": {
+    "writes": [],
+    "requirements": [],
+    "refuses": [],
+    "cost": 0
+  },
+  "dependencies": [],
+  "capabilities": {},
+  "actions": [],
+  "templates": [
+    "dials.motion-rack"
+  ],
+  "skill_section": "docs/SKILL.md#dial-library",
+  "data_points": [
+    {
+      "asset": "https://raw.githubusercontent.com/matlowai/ComfyUI-Dials/a0a8a8f6ebe3f2b78904a6a106501f1bfdcb3a0c/dials/h3_evil_cold.safetensors",
+      "sha256": "e41b279fc8748a631223be59a2c1c3f4513bf2f942ebb44b1c522b8ddeb36737",
+      "license": "MiniMax H3 Community License Agreement"
+    },
+    {
+      "asset": "https://raw.githubusercontent.com/matlowai/ComfyUI-Dials/a0a8a8f6ebe3f2b78904a6a106501f1bfdcb3a0c/dials/h3_evil_corrupted.safetensors",
+      "sha256": "94da86a2acb2822b752bb9153cfbd8022e79ff997a4b80cc9440dee28c6278f3",
+      "license": "MiniMax H3 Community License Agreement"
+    },
+    {
+      "asset": "https://raw.githubusercontent.com/matlowai/ComfyUI-Dials/a0a8a8f6ebe3f2b78904a6a106501f1bfdcb3a0c/dials/h3_evil_creepy.safetensors",
+      "sha256": "ed41a51d07b2f0a795a5fd3618a2c680942d574467d47d6d39544f107c334a76",
+      "license": "MiniMax H3 Community License Agreement"
+    },
+    {
+      "asset": "https://raw.githubusercontent.com/matlowai/ComfyUI-Dials/a0a8a8f6ebe3f2b78904a6a106501f1bfdcb3a0c/dials/h3_evil_dread.safetensors",
+      "sha256": "ff73015845d64ddd964368c12af33f6867b2dad2f3df0f83c848da04fbfd0637",
+      "license": "MiniMax H3 Community License Agreement"
+    },
+    {
+      "asset": "https://raw.githubusercontent.com/matlowai/ComfyUI-Dials/a0a8a8f6ebe3f2b78904a6a106501f1bfdcb3a0c/dials/h3_evil_impish.safetensors",
+      "sha256": "06438522bfe08d37de07cdfcdcb18cfd7e3992af2d0185996cad9070eb866d8b",
+      "license": "MiniMax H3 Community License Agreement"
+    },
+    {
+      "asset": "https://raw.githubusercontent.com/matlowai/ComfyUI-Dials/a0a8a8f6ebe3f2b78904a6a106501f1bfdcb3a0c/dials/h3_evil_seductive.safetensors",
+      "sha256": "87355861908ed7e786825f28e49b0c49477f6b8dcf5e3181a7b8f18058ac7513",
+      "license": "MiniMax H3 Community License Agreement"
+    },
+    {
+      "asset": "https://raw.githubusercontent.com/matlowai/ComfyUI-Dials/a0a8a8f6ebe3f2b78904a6a106501f1bfdcb3a0c/dials/h3_evil_sinister.safetensors",
+      "sha256": "59708bfe2f01c5c11e6a7f8508a521c52dec3931782abfbbe096f834635b26b4",
+      "license": "MiniMax H3 Community License Agreement"
+    },
+    {
+      "asset": "https://raw.githubusercontent.com/matlowai/ComfyUI-Dials/a0a8a8f6ebe3f2b78904a6a106501f1bfdcb3a0c/dials/h3_evil_unhinged.safetensors",
+      "sha256": "63ea3a05c3186d8ffd3880b0ed87c92c34bbbfaa4672be3718a3ac8fc5f51cf3",
+      "license": "MiniMax H3 Community License Agreement"
+    },
+    {
+      "asset": "https://raw.githubusercontent.com/matlowai/ComfyUI-Dials/a0a8a8f6ebe3f2b78904a6a106501f1bfdcb3a0c/dials/h3_motion.safetensors",
+      "sha256": "e9f1f4812f6868c3d3fc73936d7283b1dae00f8cdc06cb55a89f317c155f4392",
+      "license": "MiniMax H3 Community License Agreement"
+    },
+    {
+      "asset": "https://raw.githubusercontent.com/matlowai/ComfyUI-Dials/a0a8a8f6ebe3f2b78904a6a106501f1bfdcb3a0c/dials/h3_motion_lora.safetensors",
+      "sha256": "8118fc666905a2a47c89c8b669993c4a5d6ee2cd1baab885be660a25f0bf1385",
+      "license": "MiniMax H3 Community License Agreement"
+    }
+  ],
+  "intent": {
+    "line": "Browse pinned steering dials (beta).",
+    "choose_when": "Compare motion, cold, corrupted, creepy, dread, impish, seductive, sinister and unhinged dial assets; pin a0a8a8f6.",
+    "gives_up": "The ten pinned assets have no dial_info header. Both ends, useful and overcook strengths, kind and evidence are unknown; no measured-strength or installation claim."
+  }
+}

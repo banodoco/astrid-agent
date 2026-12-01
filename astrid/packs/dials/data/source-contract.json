@@ -1,0 +1,154 @@
+{
+  "repository": "https://github.com/matlowai/ComfyUI-Dials.git",
+  "commit": "a0a8a8f6ebe3f2b78904a6a106501f1bfdcb3a0c",
+  "code_license": "AGPL-3.0",
+  "asset_license": "MiniMax H3 Community License Agreement",
+  "license_source": "https://github.com/matlowai/ComfyUI-Dials/blob/a0a8a8f6ebe3f2b78904a6a106501f1bfdcb3a0c/dials/LICENSE-NOTICE.md#L1-L8",
+  "classes": [
+    "DialsMakeDial",
+    "DialsApplyDial",
+    "DialsLoadDial",
+    "DialsCombineDials",
+    "DialsSaveDial",
+    "MAIDialRack",
+    "MAIDialHoldMap",
+    "MAIDialMake",
+    "MAIDialMakeFromPictures",
+    "MAIDialMakeFromVideos",
+    "MAIDialCombine"
+  ],
+  "rack_classes": [
+    "MAIDialRack",
+    "MAIDialHoldMap",
+    "MAIDialMake",
+    "MAIDialMakeFromPictures",
+    "MAIDialMakeFromVideos",
+    "MAIDialCombine"
+  ],
+  "ownership_source": "https://github.com/matlowai/ComfyUI-Dials/blob/a0a8a8f6ebe3f2b78904a6a106501f1bfdcb3a0c/ownership.py#L27-L69",
+  "routes": {
+    "source": "https://github.com/matlowai/ComfyUI-Dials/blob/a0a8a8f6ebe3f2b78904a6a106501f1bfdcb3a0c/dials/routes.py#L32-L104",
+    "registered_at": "https://github.com/matlowai/ComfyUI-Dials/blob/a0a8a8f6ebe3f2b78904a6a106501f1bfdcb3a0c/dials/nodes.py#L16",
+    "served_on_worker": false,
+    "paths": [
+      [
+        "GET",
+        "/mainodes/dials/presets"
+      ],
+      [
+        "GET",
+        "/mainodes/dials/presets/{name}"
+      ],
+      [
+        "POST",
+        "/mainodes/dials/presets/{name}"
+      ],
+      [
+        "POST",
+        "/mainodes/dials/geometry"
+      ],
+      [
+        "POST",
+        "/mainodes/dials/interactions"
+      ],
+      [
+        "GET",
+        "/mainodes/dials/catalog"
+      ],
+      [
+        "GET",
+        "/mainodes/dials/info"
+      ],
+      [
+        "GET",
+        "/mainodes/dials/file"
+      ],
+      [
+        "POST",
+        "/mainodes/dials/info"
+      ],
+      [
+        "GET",
+        "/mainodes/dials/profile"
+      ],
+      [
+        "GET",
+        "/mainodes/dials/editor"
+      ],
+      [
+        "POST",
+        "/mainodes/dials/editor/export"
+      ]
+    ]
+  },
+  "prospective_footprints": [
+    {
+      "when": "pre",
+      "writes": [
+        {
+          "surface": "weights:diffusion_model.condition_proj.bias",
+          "mode": "additive"
+        }
+      ],
+      "source": "https://github.com/matlowai/ComfyUI-Dials/blob/a0a8a8f6ebe3f2b78904a6a106501f1bfdcb3a0c/dials/core.py#L145-L154"
+    },
+    {
+      "when": "constant post (including rack holds)",
+      "writes": [
+        {
+          "surface": "wrapper:diffusion_model/mai_dial_post",
+          "mode": "chain"
+        }
+      ],
+      "source": "https://github.com/matlowai/ComfyUI-Dials/blob/a0a8a8f6ebe3f2b78904a6a106501f1bfdcb3a0c/dials/core.py#L105-L154"
+    },
+    {
+      "when": "post envelope",
+      "writes": [
+        {
+          "surface": "wrapper:sampler_sample/mai_dial_envelopes",
+          "mode": "chain"
+        },
+        {
+          "surface": "wrapper:diffusion_model/mai_dial_envelopes",
+          "mode": "chain"
+        }
+      ],
+      "runtime_hooks": [
+        "wrapper:diffusion_model/mai_dial_envelopes"
+      ],
+      "source": "https://github.com/matlowai/ComfyUI-Dials/blob/a0a8a8f6ebe3f2b78904a6a106501f1bfdcb3a0c/dials/envelopes.py#L156-L196"
+    },
+    {
+      "when": "block profile",
+      "writes": [
+        {
+          "surface": "patch_replace:dit/*",
+          "mode": "chain"
+        }
+      ],
+      "note": "Exact kit key: patch_replace:dit/('double_block', i). Only nonzero successive block-gain deltas are installed; envelope mode installs replacements during model calls.",
+      "source": "https://github.com/matlowai/ComfyUI-Dials/blob/a0a8a8f6ebe3f2b78904a6a106501f1bfdcb3a0c/dials/blocks.py#L14-L76",
+      "application_source": "https://github.com/matlowai/ComfyUI-Dials/blob/a0a8a8f6ebe3f2b78904a6a106501f1bfdcb3a0c/dials/blocks.py#L87-L117"
+    },
+    {
+      "when": "time curve",
+      "writes": [
+        {
+          "surface": "wrapper:sampler_sample/mai_dial_timecurve",
+          "mode": "chain"
+        },
+        {
+          "surface": "wrapper:diffusion_model/mai_dial_timecurve",
+          "mode": "chain"
+        }
+      ],
+      "runtime_hooks": [
+        "wrapper:diffusion_model/mai_dial_timecurve"
+      ],
+      "cost": "Worst-case additional calls G for distinct active normalized specs during their first k steps (total 1 + G); zero and single all-one branches cost less. Exact cost requires latent shapes, resolved curves and sigmas.",
+      "source": "https://github.com/matlowai/ComfyUI-Dials/blob/a0a8a8f6ebe3f2b78904a6a106501f1bfdcb3a0c/dials/timecurve.py#L137-L207"
+    }
+  ],
+  "measurement": "unmeasured; these source-derived alternatives are not an executable union or a test-kit receipt"
+}

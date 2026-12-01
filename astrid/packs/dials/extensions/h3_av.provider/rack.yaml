@@ -1,0 +1,277 @@
+{
+  "api": 1,
+  "summary": "Beta model Dial Rack: typed request metadata; unavailable until exact asset binding and measured admission.",
+  "example": "Inspect the Dials beta skill before choosing an optional contribution.",
+  "version": "0.1.0",
+  "effects": "none",
+  "sockets": [
+    "model"
+  ],
+  "nodes": [
+    {
+      "repository": "https://github.com/matlowai/ComfyUI-Dials.git",
+      "commit": "a0a8a8f6ebe3f2b78904a6a106501f1bfdcb3a0c",
+      "classes": [
+        "MAIDialRack"
+      ]
+    }
+  ],
+  "ports": {
+    "model": "MODEL",
+    "rack": "STRING",
+    "curve_audio": "AUDIO",
+    "output": "MODEL"
+  },
+  "parameters_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "scope": {
+        "type": "string",
+        "default": "global"
+      },
+      "rows": {
+        "type": "array",
+        "minItems": 1,
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "dial": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_-]*\\.[a-z][a-z0-9_-]*$",
+              "description": "Qualified data point ID, not a local filename."
+            },
+            "strength": {
+              "type": "number"
+            },
+            "on": {
+              "type": "boolean"
+            },
+            "solo": {
+              "type": "boolean"
+            },
+            "hold": {
+              "type": "boolean"
+            },
+            "envelope": {
+              "oneOf": [
+                {
+                  "enum": [
+                    "constant",
+                    "early",
+                    "late",
+                    "bell"
+                  ]
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "type": {
+                      "enum": [
+                        "constant",
+                        "early",
+                        "late",
+                        "bell",
+                        "manual"
+                      ]
+                    },
+                    "points": {
+                      "type": "array",
+                      "minItems": 1,
+                      "items": {
+                        "type": "array",
+                        "minItems": 2,
+                        "maxItems": 2,
+                        "items": {
+                          "type": "number"
+                        }
+                      }
+                    },
+                    "smooth": {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
+                    }
+                  },
+                  "required": [
+                    "type"
+                  ]
+                }
+              ],
+              "description": "Denoising progress (0..1)."
+            },
+            "time": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "type": {
+                      "const": "keys"
+                    },
+                    "points": {
+                      "type": "array",
+                      "minItems": 1,
+                      "items": {
+                        "type": "array",
+                        "minItems": 2,
+                        "maxItems": 2,
+                        "items": {
+                          "type": "number"
+                        }
+                      }
+                    },
+                    "unit": {
+                      "enum": [
+                        "seconds",
+                        "normalized"
+                      ]
+                    },
+                    "interp": {
+                      "enum": [
+                        "linear",
+                        "step"
+                      ]
+                    },
+                    "smooth": {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
+                    },
+                    "steps": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "audio": {
+                      "enum": [
+                        "follow",
+                        "protect"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "points"
+                  ]
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "type": {
+                      "const": "audio"
+                    },
+                    "feature": {
+                      "enum": [
+                        "rms",
+                        "onset",
+                        "low",
+                        "mid",
+                        "high"
+                      ]
+                    },
+                    "steps": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "audio": {
+                      "enum": [
+                        "follow",
+                        "protect"
+                      ]
+                    },
+                    "gain": {
+                      "type": "number"
+                    },
+                    "offset": {
+                      "type": "number"
+                    },
+                    "threshold": {
+                      "type": "number",
+                      "minimum": 0,
+                      "exclusiveMaximum": 1
+                    },
+                    "attack": {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    "release": {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    "invert": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "type"
+                  ]
+                }
+              ],
+              "description": "Clip-time seconds/normalized keys or a bound audio curve."
+            },
+            "blocks": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "number"
+              },
+              "description": "Block-depth gains in model block order."
+            }
+          },
+          "required": [
+            "dial",
+            "strength"
+          ]
+        }
+      }
+    },
+    "required": [
+      "rows"
+    ]
+  },
+  "clocks": {},
+  "footprint": {
+    "writes": [],
+    "requirements": [],
+    "refuses": [],
+    "cost": 0
+  },
+  "dependencies": [],
+  "capabilities": {
+    "dials.rack": {
+      "family": "Process",
+      "shared_fields": {},
+      "params": {
+        "rows": {
+          "description": "Clock-typed rows using qualified data point IDs."
+        }
+      },
+      "limits": {},
+      "conflicts": [],
+      "node_requirements": [],
+      "status": "unavailable",
+      "source_kind": "node_schema",
+      "source_ref": "https://github.com/matlowai/ComfyUI-Dials/blob/a0a8a8f6ebe3f2b78904a6a106501f1bfdcb3a0c/dials/nodes.py#L50-L175",
+      "footprint": {
+        "writes": [],
+        "requirements": [],
+        "refuses": [],
+        "cost": 0
+      }
+    }
+  },
+  "actions": [],
+  "templates": [
+    "dials.motion-rack"
+  ],
+  "skill_section": "docs/SKILL.md#dial-rack",
+  "admit": "../../admission.py:admit_rack",
+  "intent": {
+    "line": "Steer a generated clip with a rack of dials (beta; unavailable).",
+    "choose_when": "Use constant strength, denoising envelopes, clip-time keys/audio curves, block-depth profiles or holds with admitted pinned dials.",
+    "gives_up": "No per-branch steering or time curves on a self-arranging loop. The pinned node reads LoRA filenames from rack JSON; missing asset/owner receipts and dynamic footprint proof refuse before claim."
+  }
+}
