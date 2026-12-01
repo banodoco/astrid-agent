@@ -8,8 +8,8 @@ import json
 import math
 import shutil
 import subprocess
-from dataclasses import asdict
 from contextvars import ContextVar
+from dataclasses import asdict
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Mapping
@@ -24,7 +24,6 @@ from .masks import (
 )
 from .request import H3Request, H3RequestError, _asset_ids
 from .request_v2 import timeline_image_limit_error
-
 
 _MEASURED_SOURCE_PROBES: ContextVar[Mapping[str, Mapping[str, Any]]] = ContextVar(
     "h3_measured_source_probes", default={},
@@ -112,7 +111,7 @@ def _measure_originals(assets: list[dict[str, Any]]) -> dict[str, Any]:
 
 def _resolve_v2_job_times(request: H3Request, assets: list[dict[str, Any]],
                           measurements: Mapping[str, Any], *, conform_timeline: bool = False) -> H3Request:
-    from .request_v2 import FPS, SAMPLE_RATE, resolve_time
+    from .request_v2 import FPS, SAMPLE_RATE, guide_frame, resolve_time
     value = copy.deepcopy(request.value)
     identities = {row["asset"]: row.get("sha256") for row in assets}
     duration = value.get("duration")
@@ -124,7 +123,8 @@ def _resolve_v2_job_times(request: H3Request, assets: list[dict[str, Any]],
         item["resolved_streams"] = {}
         modality = item.get("modality")
         selected_kinds = ({"audio"} if modality == "audio" else {"video"} if modality == "image"
-                          or modality == "video" and item["role"] == "reference" and not item.get("audio", True)
+                          or modality == "video" and (item["role"] == "guide"
+                              or item["role"] == "reference" and not item.get("audio", True))
                           else {"video", "audio"})
         for track in tracks:
             kind = track["stream"]
@@ -180,16 +180,19 @@ def _resolve_v2_job_times(request: H3Request, assets: list[dict[str, Any]],
         value["duration"] = Fraction(duration_frames, FPS)
     for item in value["media"]:
         name = item.get("id", item["occurrence_id"])
+        if item["role"] == "guide":
+            frame = guide_frame(item["at"], end=duration_frames, path=f"{name}.at")
+            item["resolved_at"] = {"unit": "frames", "value": frame}
         for index, edit in enumerate(item.get("edit", [])):
             clock = FPS if edit["stream"] == "video" else Fraction(SAMPLE_RATE)
             end = int(Fraction(value["duration"]) * clock)
-            span = [resolve_time(t, clock=clock, end=end, path=f"{name}.edit[{index}].during[{i}]")
-                    for i, t in enumerate(edit["during"])]
-            if span[1] <= span[0]:
+            edit_span = [resolve_time(t, clock=clock, end=end, path=f"{name}.edit[{index}].during[{i}]")
+                         for i, t in enumerate(edit["during"])]
+            if edit_span[1] <= edit_span[0]:
                 raise PreparationError(f"{name}.edit[{index}].during must have end > start")
-            edit["resolved"] = {"unit": "frames" if edit["stream"] == "video" else "samples", "range": span}
+            edit["resolved"] = {"unit": "frames" if edit["stream"] == "video" else "samples", "range": edit_span}
             # Temporary adapter for the existing mask/compile entry points.
-            edit["during"] = [Fraction(t, clock) for t in span]
+            edit["during"] = [Fraction(t, clock) for t in edit_span]
         if item.get("resolved_range"):
             clock = SAMPLE_RATE if item.get("modality") == "audio" else FPS
             item["range"] = [Fraction(t, clock) for t in item["resolved_range"]]
@@ -209,10 +212,16 @@ def _conform_identity(conform: Mapping[str, Any] | None) -> dict[str, Any] | Non
 
 def _native_model_pins(job: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Read existing host/native bundle data before the one snapshot is sealed."""
-    from .generation import (_h3_locked_urls, select_native_model_pins,
-        character_swap_asset_sha256, character_swap_asset_size_bytes)
-    from .contributions import job_snapshot_facts
     from copy import deepcopy
+
+    from .contributions import job_snapshot_facts
+    from .generation import (
+        _h3_locked_urls,
+        character_swap_asset_sha256,
+        character_swap_asset_size_bytes,
+        select_native_model_pins,
+    )
+
     selected = deepcopy(job)
     adapters = selected['model'].get('adapters', [])
     if adapters:
@@ -221,8 +230,9 @@ def _native_model_pins(job: Mapping[str, Any]) -> list[dict[str, Any]]:
     _, _, conditions = job_snapshot_facts(job)
     captured = {}
     if 'continuation' in conditions:
-        from vibecomfy.workflow_bundle import load_bundle
         from vibecomfy.security.provenance import Provenance
+        from vibecomfy.workflow_bundle import load_bundle
+
         root = Path(__file__).resolve().parents[1]
         folder = 'native_h3_continuation_refs' if job['conditioning'] else 'native_h3_continuation'
         bundle = load_bundle(root / 'workflows' / folder / 'workflow.py', trust=Provenance.USER_CONFIRMED)
@@ -269,15 +279,41 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
                   original_bindings: Mapping[str, str] | None = None,
                   provider_inputs: Any = None, admitted_snapshot: Any = None) -> dict[str, Any]:
     """Freeze path-free job semantics separately from prepared file bindings."""
-    from .generation import GenerationInputs, LIMITS
     from .compile import _reference_port_order
-    from .request_v2 import continuation_prefix_conflict, effective_settings, json_times
+    from .generation import LIMITS, GenerationInputs, guide_crop
+    from .request_v2 import (
+        FPS,
+        continuation_prefix_conflict,
+        effective_settings,
+        json_times,
+        resolve_time,
+    )
     from .stages import stable_digest
+
     value = resolved.value
+    prompt = value["prompt"]
+    if isinstance(prompt, list):
+        end_frame = int(Fraction(value["duration"]) * FPS)
+        segments = []
+        for index, segment in enumerate(prompt):
+            path = f"prompt[{index}].during"
+            try:
+                span = [resolve_time(t, clock=FPS, end=end_frame, path=f"{path}[{i}]")
+                        for i, t in enumerate(segment["during"])]
+            except H3RequestError as exc:
+                raise PreparationError(str(exc)) from exc
+            if span[1] <= span[0]:
+                raise PreparationError(f"{path} must have end > start")
+            segments.append({"authored_index": index, "interval": span, "text": segment["text"]})
+        # The sort is stable; each authored span (including overlap or gaps)
+        # remains independently inspectable on the final delivery clock.
+        prompt = sorted(segments, key=lambda row: row["interval"][0])
     prefix_conflict = continuation_prefix_conflict(value["media"], value.get("continuation", False), value.get("duration"))
     if prefix_conflict:
         raise PreparationError(prefix_conflict)
     placed, grants, conditioning, bindings = [], [], [], []
+    timed_guides = []
+    guide_positions: dict[tuple[str, int], str] = {}
     by_asset = {row["asset"]: row for row in assets}
     by_name = {row.get("id", row["occurrence_id"]): row["occurrence_id"] for row in value["media"]}
     references = {row.get("id", row["occurrence_id"]): row for row in value["media"] if row["role"] == "reference"}
@@ -300,10 +336,28 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
                          "prepared_offsets": {stream: 0 if conformed else row["range"][0]
                                               for stream, row in item.get("resolved_streams", {}).items()},
                          "destination_frame": item.get("resolved_at", {}).get("value")})
+        if item["role"] == "guide":
+            modality = item.get("modality")
+            stream = "audio" if modality == "audio" else "video"
+            selected = item.get("resolved_streams", {}).get(stream, {}).get("range")
+            frame = item["resolved_at"]["value"]
+            try:
+                crop = guide_crop(modality, frame, selected, int(Fraction(value["duration"]) * 24), label=name)
+            except ValueError as exc:
+                raise PreparationError(str(exc)) from exc
+            position = (stream, frame)
+            if position in guide_positions:
+                raise PreparationError(f"guides {guide_positions[position]} and {name} share the same {stream} guide frame {frame}")
+            guide_positions[position] = name
+            timed_guides.append({"occurrence": occurrence, "id": name, "asset": item["asset"],
+                           "modality": modality, "status": "soft", "requested_at": json_times(item["at"]),
+                           "resolved_frame": frame, "source_range": list(selected), **crop})
+            continue
         if item["role"] == "reference":
             conditioning.append({"occurrence": occurrence, "id": name, "asset": item["asset"],
                                  "modality": item.get("modality"), "use": item.get("use", "conditioning"),
                                  **({"audio": item["audio"]} if "audio" in item else {}),
+                                 **({"for": item["for"]} if "for" in item else {}),
                                  "streams": copy.deepcopy(item.get("resolved_streams", {}))})
             continue
         for stream in (("video",) if item.get("modality") == "image" else
@@ -388,10 +442,14 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
     job = asdict(GenerationInputs(
         canvas={**value.get("canvas", {"width": DEFAULT_SIZE[0], "height": DEFAULT_SIZE[1]}),
                 "fps": 24, "sample_rate": 48000, "frames": int(Fraction(value["duration"]) * 24)},
-        placed=tuple(placed), grants=tuple(grants), conditioning=tuple(conditioning), prompt=value["prompt"],
+        placed=tuple(placed), grants=tuple(grants), conditioning=tuple(conditioning), prompt=prompt,
         model={"base": settings.get("model"), "adapters": [settings["adapter"]] if settings.get("adapter") else []},
         sampling={**{key: val for key, val in settings.items() if key not in {"model", "adapter"}}, "seed": pass_seed},
         passes=({"id": "pass-1"},), branches=({"id": "omni", "encoder": "Omni"},)))
+    # Keep historical no-guide jobs byte-compatible.
+    job.pop("guides", None)
+    if timed_guides:
+        job["guides"] = timed_guides
     job = json.loads(json.dumps(json_times(job)))
     from .contributions import snapshot_for_job, snapshot_from_job
     if admitted_snapshot is None:
@@ -471,23 +529,93 @@ def has_resolved_job_envelope(preparation: Mapping[str, Any]) -> bool:
 
 def _bound_prepared_mask(grant: Mapping[str, Any], assets: Mapping[str, Any]) -> Mapping[str, Any] | None:
     """Find the existing compiler handoff for this grant, outside frozen intent."""
+    matches = []
     for asset in assets.values():
         derivation = asset.get("derivation", {})
         index = derivation.get("index")
         if (str(asset.get("binding", "")).startswith("permission_mask_")
+                and type(index) is int and index >= 0
                 and derivation.get("occurrence_id") == grant["occurrence"]
                 and grant["id"].endswith(f".edit[{index}]")
                 and derivation.get("selector") == grant.get("region")):
-            return asset
-    return None
+            matches.append(asset)
+    if len(matches) > 1:
+        raise PreparationError(f"grant {grant['id']} has ambiguous prepared permission masks")
+    return matches[0] if matches else None
+
+
+def validate_prepared_permissions(preparation: Mapping[str, Any], *,
+                                  compilation: Mapping[str, Any] | None = None) -> None:
+    """Bind each derived raster to its sealed grant and compiled byte identity.
+
+    This checks the local handoff's consistency. Only comparison with the
+    host-retained build commitment authenticates a reopened worker build.
+    Original mask files may have been replaced by their compiled derivatives;
+    their sealed selectors and original digests remain in the resolved job.
+    """
+    job = preparation.get("job")
+    if not isinstance(job, Mapping):
+        return
+    validate_resolved_job(preparation)
+    assets = preparation.get("assets", [])
+    derived = [row for row in assets if str(row.get("binding", "")).startswith("permission_mask_")]
+    changes = preparation.get("mask_schedule", {}).get("video", {}).get("changes", [])
+    selected = [change for change in changes if change.get("prepared_mask_asset") is not None]
+    by_id = {row.get("asset"): row for row in derived}
+    if len(by_id) != len(derived):
+        raise PreparationError("prepared permission asset identities are duplicated")
+    if any(change["prepared_mask_asset"] not in by_id for change in selected):
+        raise PreparationError("prepared permission mask is missing from its scheduled grant")
+    if not derived:
+        return
+    if compilation is None:
+        from .stages import _load_compilation
+        compilation = _load_compilation(preparation)
+    published = compilation.get("managed_assets", {}).get("manifest", {}).get("assets", [])
+    expected = {row.get("binding"): row for row in published
+                if str(row.get("binding", "")).startswith("permission_mask_")}
+    if set(expected) != {row.get("binding") for row in derived} or len(expected) != len(derived):
+        raise PreparationError("prepared permission set differs from its compilation")
+    grant_ids = set()
+    for row in derived:
+        derivation = row.get("derivation")
+        if not isinstance(derivation, Mapping) or type(derivation.get("index")) is not int:
+            raise PreparationError("prepared permission has no exact grant association")
+        grants = [grant for grant in job["grants"]
+                  if grant["occurrence"] == derivation.get("occurrence_id")
+                  and grant["id"].endswith(f".edit[{derivation['index']}]")
+                  and grant["stream"] == "video" and grant["action"] == "generate"
+                  and grant["strength"] > 0]
+        if (len(grants) != 1 or grants[0]["id"] in grant_ids
+                or derivation.get("selector") != grants[0].get("region")):
+            raise PreparationError("prepared permission differs from its sealed grant selector or occurrence")
+        grant_ids.add(grants[0]["id"])
+        linked = [change for change in selected if change["prepared_mask_asset"] == row["asset"]]
+        if not linked or any(derivation != {
+                "selector": change.get("area"), "mask_asset": change.get("mask_asset"),
+                "occurrence_id": change.get("occurrence_id"), "index": change.get("index")}
+                for change in linked):
+            raise PreparationError("prepared permission differs from its scheduled grant association")
+        sealed = expected[row["binding"]]
+        try:
+            path = Path(row["path"])
+            valid = (row.get("status") == "resolved" and row.get("member") == sealed["member"]
+                     and row.get("sha256") == sealed["sha256"]
+                     and _file_digest(path) == sealed["sha256"]
+                     and path.stat().st_size == row.get("size"))
+        except (OSError, KeyError, TypeError) as exc:
+            raise PreparationError("prepared permission artifact cannot be read") from exc
+        if not valid:
+            raise PreparationError("prepared permission artifact bytes differ from its compiled grant")
 
 
 def validate_resolved_job(preparation: Mapping[str, Any]) -> None:
     """Validate the frozen job independently of its legacy compile adapter."""
     if not has_resolved_job_envelope(preparation):
         return  # Legacy inputs without a resolved-job envelope use their adapter.
-    from .stages import stable_digest
     from .request_v2 import read_prepared_request
+    from .stages import stable_digest
+
     keys = ("job", "occurrence_bindings", "measurements", "intent", "intent_digest")
     for key in keys:
         if key not in preparation:
@@ -555,8 +683,8 @@ def schedule_from_job(preparation: Mapping[str, Any]) -> dict[str, Any]:
         if grant is None:
             video_changes.append(change)
             continue
-        partial = not (grant.get("region") or {}).get("full_frame")
-        if partial:
+        is_partial = not (grant.get("region") or {}).get("full_frame")
+        if is_partial:
             spans = [[max(grant["interval"][0], span[0]), min(grant["interval"][1], span[1])]
                      for owner, span in owners
                      if owner["stream"] == "video" and owner["occurrence"] == grant["occurrence"]]
@@ -568,7 +696,7 @@ def schedule_from_job(preparation: Mapping[str, Any]) -> dict[str, Any]:
                     spans = _subtract_owned_interval(spans, span)
         for span in spans:
             video_changes.append({**change, "during": [float(Fraction(t, 24)) for t in span]})
-            if partial:
+            if is_partial:
                 spatial_intervals.append(span)
     schedule["video"]["changes"] = video_changes
     for stream in ("video", "audio"):
@@ -1538,11 +1666,11 @@ def prepare_request(
                 selected = timeline.get("resolved_range") if timeline else None
                 if isinstance(selected, list) and len(selected) == 2:
                     try:
-                        continuation = plan_continuation(source_end=Fraction(int(selected[1]) - int(selected[0]), 24), output_duration=request.value["duration"])
+                        continuation_timing = plan_continuation(source_end=Fraction(int(selected[1]) - int(selected[0]), 24), output_duration=request.value["duration"])
                     except ContinuationTimingError:
                         pass  # The continuation lowering reports its own unsupported timing.
                     else:
-                        target_timing["raw_frames"] = continuation.raw_extension_frames
+                        target_timing["raw_frames"] = continuation_timing.raw_extension_frames
         unresolved = [record["asset"] for record in assets if record["status"] != "resolved"]
         timeline_audio_presence: dict[str, bool] = {}
         adapter = request.value.get("settings", {}).get("adapter")
@@ -1674,7 +1802,7 @@ def prepare_request(
                 "reference_raw_rgb_bytes": (sum(row["resource_estimate"]["raw_bytes"] for row in conditioning_measurements if row["modality"] in {"image", "video"}) if all(row["resource_estimate"]["raw_bytes"] is not None for row in conditioning_measurements if row["modality"] in {"image", "video"}) else None),
                 "reference_raw_rgb_bytes_upper_bound": (sum((row["resource_estimate"].get("raw_bytes_upper_bound") if row["modality"] == "video" else row["resource_estimate"]["raw_bytes"]) for row in conditioning_measurements if row["modality"] in {"image", "video"}) if all((row["resource_estimate"].get("raw_bytes_upper_bound") if row["modality"] == "video" else row["resource_estimate"]["raw_bytes"]) is not None for row in conditioning_measurements if row["modality"] in {"image", "video"}) else None),
                 "reference_raw_audio_bytes": (None if any(row.get("audio_enabled") for row in conditioning_measurements) or any(row["resource_estimate"]["raw_bytes"] is None for row in conditioning_measurements if row["modality"] == "audio") else sum(row["resource_estimate"]["raw_bytes"] for row in conditioning_measurements if row["modality"] == "audio")),
-                "guide_rows": len(guide_occurrences),
+                "guide_rows": len(guide_occurrences) + sum(item.get("role") == "guide" for item in request.value["media"]),
                 "unit": "bytes",
             },
             "unresolved_assets": unresolved,

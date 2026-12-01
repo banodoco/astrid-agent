@@ -2070,6 +2070,14 @@ class GenerationFacade:
                                 candidate, build_inputs, job_dir, check_runtime=not dry_run and not is_remote_target,
                                 **build_options)
                             transport = build_transport(built)
+                            if transport.build_commitment is not None:
+                                from astrid.core.execution.build_commitment import freeze_proposal_authority
+                                from astrid.core.execution.host_errors import HostError
+                                try:
+                                    candidate_controls['idempotency_context'] = freeze_proposal_authority(
+                                        candidate_controls.get('idempotency_context'), transport.build_commitment)
+                                except HostError as exc:
+                                    raise CapabilityValidationError(str(exc)) from exc
                             if transport.remote is not None:
                                 descriptor = dict(transport.remote.descriptor)
                                 published = next((source for source in published_sources if source == descriptor), None)

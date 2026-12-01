@@ -698,6 +698,7 @@ def _publish_masked(graph: Any, request: H3Request, destination: Path, *,
     from vibecomfy.model_assets import resolve_referenced_assets
     from vibecomfy.security.provenance import Provenance
     from vibecomfy.workflow_bundle import emit_bundle
+
     from .generation import LIMITS
 
     settings = context["settings"]
@@ -806,8 +807,14 @@ def _publish_character_swap(graph: Any, request: H3Request, bindings: Mapping[st
     """Publish and verify an already assembled graph; no lowering or sampling."""
     from vibecomfy.security.provenance import Provenance
     from vibecomfy.workflow_bundle import emit_bundle
-    from .generation import (CHARACTER_SWAP_FILENAME, CHARACTER_SWAP_REPOSITORY,
-                             CHARACTER_SWAP_REVISION, DEFAULT_SIZE, PIKA_REF2VA_FILENAME)
+
+    from .generation import (
+        CHARACTER_SWAP_FILENAME,
+        CHARACTER_SWAP_REPOSITORY,
+        CHARACTER_SWAP_REVISION,
+        DEFAULT_SIZE,
+        PIKA_REF2VA_FILENAME,
+    )
 
     value = request.value
     prompt = value["prompt"]
@@ -941,15 +948,118 @@ def _publish_character_swap(graph: Any, request: H3Request, bindings: Mapping[st
     return manifest
 
 
+def _apply_continuation_sockets(workflow: Any, assembly: Mapping[str, Any],
+                                branches: Any, snapshot: Any) -> None:
+    """Attach sockets to the captured graph's single active sampling pass."""
+    from vibecomfy.handles import Handle
+    from vibecomfy.nodes.core import ConditioningCombine, PrimitiveString
+    from vibecomfy.templates import node
+
+    from .generation import _apply_socket_lowerings, _branch_specs
+
+    branch_rows = _branch_specs(branches)
+    with workflow:
+        loaded = _apply_socket_lowerings(assembly, 'model', {'model': Handle('1', 0, 'MODEL')}, anchor='loaded')['model']
+        workflow.replace_edge('988.model', loaded)
+        adapted = _apply_socket_lowerings(assembly, 'model', {'model': Handle('935', 0, 'MODEL')}, anchor='after_adapters')['model']
+        workflow.replace_edge('5.model', adapted)
+        shifted = _apply_socket_lowerings(assembly, 'model', {'model': Handle('5', 0, 'MODEL')}, anchor='after_shift')['model']
+        model = _apply_socket_lowerings(assembly, 'model', {'model': shifted}, anchor='before_sample')['model']
+        workflow.replace_edge('121.model', model)
+        workflow.replace_edge('976.model', model)
+        target = workflow.nodes['110']
+        target_inputs = dict(target.inputs)
+        for edge in workflow.edges:
+            if edge.to_node == '110':
+                target_inputs[edge.to_input] = Handle(edge.from_node, edge.from_output)
+        if len(branch_rows) > 1 or branch_rows[0]['encoder'] == 'FirstFrame':
+            prompt = workflow.inputs['prompt']
+            shared_prompt = PrimitiveString(value=prompt.default, _id='branch_prompt').out('STRING')
+            if 'prompt' not in target.native_input_names:
+                # The capture lists connected sockets; promote its known
+                # STRING widget before connecting the shared branch prompt.
+                target.native_input_names.append('prompt')
+                target.native_input_types.append('STRING')
+                if target.native_input_optional is not None:
+                    target.native_input_optional.append(False)
+                if target.native_input_asset_kinds is not None:
+                    target.native_input_asset_kinds.append(None)
+            target.inputs.pop('prompt')
+            workflow.replace_edge('110.prompt', shared_prompt)
+            workflow.register_input('prompt', 'branch_prompt', 'value', prompt.default,
+                                    type='STRING', default=prompt.default)
+            target_inputs['prompt'] = shared_prompt
+        positives = []
+        for index, branch in enumerate(branch_rows):
+            if branch['encoder'] == 'FirstFrame':
+                encoded = node('MiniMaxH3ImageToVideo', _id=f'continuation_branch_{index}',
+                    _outputs=('positive', 'LATENT'), _native_ports={
+                        'native_input_names': ['clip', 'vae', 'first_frame', 'prompt', 'width', 'height', 'length'],
+                        'native_input_types': ['CLIP', 'VAE', 'IMAGE', 'STRING', 'INT', 'INT', 'INT'],
+                        'native_output_names': ['positive', 'LATENT'],
+                        'native_output_types': ['CONDITIONING', 'LATENT']},
+                    **{name: target_inputs[name] for name in ('clip', 'vae', 'prompt', 'width', 'height', 'length')},
+                    first_frame=target_inputs['ref_images.ref_image_0'])
+                positive = encoded.out('positive')
+                if index == 0:
+                    workflow.replace_edge('103.latent', encoded.out('LATENT'))
+            elif index == 0:
+                positive = Handle('110', 0, 'CONDITIONING')
+            else:
+                encoded = node('MiniMaxH3ReferenceToVideo', _id=f'continuation_branch_{index}',
+                    _outputs=('positive', 'LATENT'), _native_ports={name: list(getattr(target, name))
+                        for name in ('native_input_names', 'native_input_types',
+                                     'native_input_optional', 'native_output_names',
+                                     'native_output_types', 'native_output_slots')}, **target_inputs)
+                positive = encoded.out('positive')
+            positives.append(_apply_socket_lowerings(assembly, 'conditioning', {'conditioning': positive},
+                stage='per_branch', branch=branch.get('id', f'branch-{index}'))['conditioning'])
+        positive = positives[0]
+        for index, other in enumerate(positives[1:], 1):
+            positive = ConditioningCombine(conditioning_1=positive, conditioning_2=other,
+                _id=f'branch_join_{index}').out('CONDITIONING')
+        positive = _apply_socket_lowerings(assembly, 'conditioning', {'conditioning': positive}, stage='post_join')['conditioning']
+        workflow.replace_edge('121.conditioning', positive)
+        guider = _apply_socket_lowerings(assembly, 'guider',
+            {'model': model, 'conditioning': positive, 'guider': Handle('121', 0, 'GUIDER')})['guider']
+        sampler = _apply_socket_lowerings(assembly, 'sampler_wrap', {'sampler': Handle('937', 0, 'SAMPLER')})['sampler']
+        workflow.replace_edge('124.guider', guider)
+        workflow.replace_edge('124.sampler', sampler)
+        if any(row['socket'] == 'loop' for row in assembly.get('lowerings', ())):
+            latent = _apply_socket_lowerings(assembly, 'loop', {'guider': guider, 'sampler': sampler,
+                'latent': Handle('103', 0, 'LATENT'), 'sigmas': Handle('976', 0, 'SIGMAS'),
+                'noise': Handle('120', 0, 'NOISE'), 'length': len(assembly['frame_map'])})['latent']
+            for edge in list(workflow.edges):
+                if edge.from_node == '124':
+                    if str(edge.from_output) != '0':
+                        raise CompilationError('captured continuation has an unexpected sampler output')
+                    workflow.replace_edge(f'{edge.to_node}.{edge.to_input}', latent)
+            workflow.remove_node('124')
+    refs = [dict(row) for row in workflow.requirements.custom_node_refs]
+    for requirement in snapshot.as_dict()['node_requirements']:
+        existing = next((row for row in refs if row['url'] == requirement['repository']
+                         and row['commit'] == requirement['commit']), None)
+        if existing is None:
+            existing = {'slug': requirement['repository'].rstrip('/').rsplit('/', 1)[-1].removesuffix('.git'),
+                        'source': 'git', 'url': requirement['repository'],
+                        'commit': requirement['commit'], 'classes': []}
+            refs.append(existing)
+        existing['classes'].extend(name for name in requirement['classes'] if name not in existing['classes'])
+    workflow.requirements.custom_node_refs = refs
+    workflow.metadata['requirements']['custom_node_refs'] = [dict(row) for row in refs]
+
+
 def _continuation_bundle(source: Path, destination: Path, settings: Mapping[str, Any], *,
-                         admitted_models: list[Mapping[str, Any]] | None = None) -> Path:
+                         admitted_models: list[Mapping[str, Any]] | None = None,
+                         socket_assembly: Mapping[str, Any] | None = None,
+                         branches: Any = (), contribution_snapshot: Any = None) -> Path:
     """Emit a request-specific copy of the captured continuation graph."""
     import shutil
 
     from vibecomfy.security.provenance import Provenance
     from vibecomfy.workflow_bundle import emit_bundle, load_bundle
 
-    from .generation import PIKA_REF2VA_FILENAME, _h3_locked_urls, _required_locked_url
+    from .generation import PIKA_REF2VA_FILENAME, _h3_locked_urls
 
     if not settings["turbo"]["enabled"]:
         raise CompilationError("native-v2 continuation cannot disable its Turbo loader")
@@ -972,15 +1082,24 @@ def _continuation_bundle(source: Path, destination: Path, settings: Mapping[str,
         raise CompilationError('native model pins differ from the admitted contribution snapshot')
     for inventory in (workflow.requirements.models, workflow.metadata['model_assets'], workflow.metadata['requirements']['models']):
         inventory[:] = [dict(row) for row in selected.values()]
+    assembled = bool(socket_assembly and (socket_assembly['lowerings'] or len(branches) > 1
+                            or any(row['encoder'] == 'FirstFrame' for row in branches)))
+    if assembled:
+        _apply_continuation_sockets(workflow, socket_assembly, branches, contribution_snapshot)
     destination.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(source / "workflow.vibe.json", destination / "workflow.vibe.json")
+    if not assembled:
+        shutil.copyfile(source / "workflow.vibe.json", destination / "workflow.vibe.json")
+    # A changed topology needs a newly emitted companion, not the capture's
+    # stale edge references. emit_bundle still validates the complete pair.
     shutil.copyfile(source / "source.json", destination / "source.json")
     emit_bundle(workflow, destination / "workflow.py", provenance=Provenance.AGENT_AUTHORED)
     return destination
 
 
 def _compile_continuation_context(request: H3Request, assets: Mapping[str, Path], destination: Path,
-                                  *, settings: Mapping[str, Any], contribution_snapshot: Any = None) -> dict[str, Any]:
+                                  *, settings: Mapping[str, Any], contribution_snapshot: Any = None,
+                                  socket_assembly: Mapping[str, Any] | None = None,
+                                  branches: Any = ()) -> dict[str, Any]:
     """Lower a measured unchanged prefix and its uncovered suffix."""
     from .generation import LIMITS, authored_control_refusal
     refusal = authored_control_refusal("place", "legacy_continuation", (
@@ -1092,7 +1211,8 @@ def _compile_continuation_context(request: H3Request, assets: Mapping[str, Path]
         admitted_models = next(row['fields'].get('models', []) for row in contribution_snapshot.as_dict()['providers']
                                if row['id'] == 'h3_av.settings')
     resource_root = _continuation_bundle(_pack_root() / resource_root, destination / "continuation-bundle", settings,
-                                         admitted_models=admitted_models)
+        admitted_models=admitted_models, socket_assembly=socket_assembly,
+        branches=branches, contribution_snapshot=contribution_snapshot)
     return _compile_manifest(
         request=request,
         destination=destination,
@@ -1120,7 +1240,8 @@ def _compile_continuation_context(request: H3Request, assets: Mapping[str, Path]
         ],
         continuation_timing=continuation_timing,
         profile_id="h3_av.native.v2",
-        extra_manifest={"effective_settings": settings},
+        extra_manifest={"effective_settings": settings,
+                        **({'socket_assembly': socket_assembly} if socket_assembly is not None else {})},
     )
 
 
@@ -1196,6 +1317,19 @@ def _job_lowering_inputs(job: Mapping[str, Any], bindings: Mapping[str, Any], *,
     conditioning = {row["occurrence"]: row for row in job["conditioning"]}
     if len(conditioning) != len(job["conditioning"]):
         raise CompilationError("resolved job has duplicate conditioning occurrences")
+    from .generation import guide_crop
+    guide_rows = job.get("guides", [])
+    if (not isinstance(guide_rows, (list, tuple))
+            or any(not isinstance(row, Mapping) or not isinstance(row.get("occurrence"), str)
+                   for row in guide_rows)):
+        raise CompilationError("resolved job guides must be ordered occurrence rows")
+    guides = {row["occurrence"]: row for row in guide_rows}
+    if (len(guides) != len(guide_rows) or set(guides) & (set(conditioning) | {row["occurrence"] for row in placed})):
+        raise CompilationError("guide occurrences must be distinct from owners and references")
+    if guides and continuation:
+        raise CompilationError("timed guides with captured continuation are unavailable; use a separate generated shot")
+    guide_positions = set()
+    guide_order = []
     seen: set[str] = set()
     media = []
     for binding in occurrences:
@@ -1205,7 +1339,8 @@ def _job_lowering_inputs(job: Mapping[str, Any], bindings: Mapping[str, Any], *,
         seen.add(occurrence)
         owners = [row for row in placed if row["occurrence"] == occurrence]
         reference = conditioning.get(occurrence)
-        if not owners and reference is None:
+        guide = guides.get(occurrence)
+        if not owners and reference is None and guide is None:
             raise CompilationError(f"occurrence {occurrence!r} has no job row")
         prepared_asset = binding.get("prepared_asset", binding["asset"])
         asset = by_asset.get(prepared_asset)
@@ -1213,14 +1348,32 @@ def _job_lowering_inputs(job: Mapping[str, Any], bindings: Mapping[str, Any], *,
             raise CompilationError(f"occurrence {occurrence!r} prepared asset is unresolved")
         if binding.get("prepared_sha256") != asset.get("sha256"):
             raise CompilationError(f"occurrence {occurrence!r} prepared bytes changed")
-        row = reference if reference is not None else owners[0]
+        row = guide if guide is not None else reference if reference is not None else owners[0]
         modality = row.get("modality")
         if modality not in {"image", "video", "audio"}:
             raise CompilationError(f"occurrence {occurrence!r} has no resolved modality")
         item: dict[str, Any] = {"occurrence_id": occurrence, "id": row.get("id", occurrence),
                                 "asset": prepared_asset, "modality": modality,
-                                "role": "reference" if reference is not None else "timeline"}
-        if reference is not None:
+                                "role": "guide" if guide is not None else "reference" if reference is not None else "timeline"}
+        if guide is not None:
+            stream = "audio" if modality == "audio" else "video"
+            selected = binding.get("tracks", {}).get(stream, {}).get("range")
+            frame = guide.get("resolved_frame")
+            try:
+                crop = guide_crop(modality, frame, selected, job["canvas"]["frames"], label=row.get("id", occurrence))
+            except ValueError as exc:
+                raise CompilationError(str(exc)) from exc
+            if (guide.get("status") != "soft" or guide.get("asset") != binding["asset"]
+                    or guide.get("source_range") != selected or frame != binding.get("destination_frame")
+                    or any(guide.get(key) != val for key, val in crop.items())):
+                raise CompilationError(f"{occurrence}: guide row differs from its sealed measured binding")
+            position = (stream, frame)
+            if position in guide_positions:
+                raise CompilationError(f"{occurrence}: duplicate timed guide position {position}")
+            guide_positions.add(position)
+            guide_order.append(occurrence)
+            item.update(at=guide["requested_at"], resolved_at={"unit": "frames", "value": frame})
+        elif reference is not None:
             item["use"] = reference.get("use", "conditioning")
             if modality == "video":
                 item["audio"] = reference.get("audio", True)
@@ -1246,7 +1399,9 @@ def _job_lowering_inputs(job: Mapping[str, Any], bindings: Mapping[str, Any], *,
                 item["resolved_range"] = [offset, offset + count]
                 item["range"] = [Fraction(offset, clock), Fraction(offset + count, clock)]
         media.append(item)
-    expected = {row["occurrence"] for row in placed} | set(conditioning)
+    expected = {row["occurrence"] for row in placed} | set(conditioning) | set(guides)
+    if guide_order != list(guides):
+        raise CompilationError("resolved guide order differs from occurrence binding order")
     if expected != seen:
         raise CompilationError(f"job occurrence bindings are missing {sorted(expected - seen)}")
     by_occurrence = {item["occurrence_id"]: item for item in media}
@@ -1302,7 +1457,14 @@ def _job_lowering_inputs(job: Mapping[str, Any], bindings: Mapping[str, Any], *,
 
 def _lower_job_model(state: dict[str, Any]) -> None:
     """Resolve model/adapters into the shared builder input, once per pass."""
-    from .generation import GenerationInputs, LIMITS, PIKA_REF2VA_FILENAME, character_swap_asset_sha256, character_swap_asset_size_bytes, generation_timing
+    from .generation import (
+        LIMITS,
+        PIKA_REF2VA_FILENAME,
+        GenerationInputs,
+        character_swap_asset_sha256,
+        character_swap_asset_size_bytes,
+        generation_timing,
+    )
 
     job, settings = state["job"], state["request"].value["settings"]
     adapter = settings.get("adapter")
@@ -1323,6 +1485,7 @@ def _lower_job_model(state: dict[str, Any]) -> None:
         canvas={**job["canvas"], "frames": timing["raw_frames"]}, placed=(), grants=(), conditioning=(),
         prompt=job["prompt"], branches=tuple(job.get("branches", ())),
         contribution_snapshot=job.get("contribution_snapshot"),
+        socket_assembly=state.get('socket_assembly'),
         model={"base": job["model"]["base"], "turbo_filename": PIKA_REF2VA_FILENAME,
                "adapter": ({**adapter, "sha256": adapter_sha256, "size_bytes": adapter_size} if adapter else None)},
         sampling={**job["sampling"], "guidance": settings["turbo"]["strength"],
@@ -1333,6 +1496,7 @@ def _lower_job_model(state: dict[str, Any]) -> None:
 def _lower_job_references(state: dict[str, Any]) -> None:
     """Bind the effective reference slots independently of source and adapter."""
     from PIL import Image
+
     from .generation import LIMITS
 
     job, request = state["job"], state["request"]
@@ -1354,16 +1518,41 @@ def _lower_job_references(state: dict[str, Any]) -> None:
         minimum = LIMITS["LoRA"]["limits"]["character_swap_references"]["value"]
         if any(sum(row["modality"] == kind for row in conditioning) < minimum[kind] for kind in ("image", "video")):
             raise CompilationError("Character Swap effective references: lowering requires at least one video and one image reference")
+    # Guide media bind by occurrence, independently of reference ports and tags.
+    media = {item["occurrence_id"]: item for item in request.value["media"]}
+    guides = []
+    for index, row in enumerate(job.get("guides", ())):
+        item = media[row["occurrence"]]
+        binding = f"guide_{index}"
+        path = state["assets"][item["asset"]]
+        if row["modality"] == "image":
+            try:
+                with Image.open(path) as image:
+                    if getattr(image, "n_frames", 1) != 1:
+                        raise CompilationError(f"{binding} must be a still image")
+                    image.verify()
+            except (OSError, ValueError) as exc:
+                raise CompilationError(f"{binding} must be a decodable still image") from exc
+        paths[binding] = path
+        guides.append({**row, "binding": binding})
+    if guides:
+        # Do not emit a graph whose selected native capability or loader was
+        # not admitted.
+        snapshot = job["contribution_snapshot"]["document"]
+        if "guide" not in snapshot["used_kinds"]:
+            raise CompilationError("timed guide capability is missing from the admitted snapshot")
+        if any(row["modality"] == "video" for row in guides) and "video_guide" not in snapshot["requirement_conditions"]:
+            raise CompilationError("timed clip guide loader is missing from the admitted snapshot")
     state.update(conditioning=conditioning, paths=paths)
-    state["inputs"] = _with_v2_intent(replace(state["inputs"], conditioning=tuple(conditioning)), request)
+    state["inputs"] = _with_v2_intent(replace(state["inputs"], conditioning=tuple(conditioning), guides=tuple(guides)), request)
 
 
 def _lower_job_masks(state: dict[str, Any]) -> None:
     """Add source context, permission/strength rasters and fixed PCM artifacts."""
     if not state["source_latent"]:
         return
+    from .generation import LIMITS, _socket_mask_values
     from .spec import canonical_spec
-    from .generation import LIMITS
 
     request, assets, destination = state["request"], state["assets"], state["destination"]
     try:
@@ -1391,6 +1580,17 @@ def _lower_job_masks(state: dict[str, Any]) -> None:
     contribution = _prepare_source_grants(request, assets, destination, spec=spec, passes=passes,
         video_passes=video, audio_passes=audio, operation=operation, frame_load_cap=frames,
         canvas_size=size, preparation=state["preparation"])
+    audio_mask = contribution['audio_mask_values']
+    if audio_mask is not None:
+        decoded = audio_mask['decoded_frame_values']
+        factors = _socket_mask_values(state['socket_assembly'], 'audio', frames=len(decoded))
+        if factors is not None:
+            # The native node resamples the graph's product, not its operands.
+            effective = [value * factor for value, factor in zip(decoded, factors, strict=True)]
+            source_ticks = audio_mask['resampled_40hz']
+            audio_mask.update(source_resampled_40hz=source_ticks,
+                provider_frame_multipliers=factors, effective_frame_values=effective,
+                resampled_40hz=_resample_audio_mask(effective, len(source_ticks)))
     state["paths"].update(contribution["bindings"])
     inputs = state["inputs"]
     grants = [dict(grant) for grant in inputs.grants]
@@ -1414,8 +1614,9 @@ def _lower_job_masks(state: dict[str, Any]) -> None:
 
 def _lower_job_sample(state: dict[str, Any]) -> None:
     """Assemble the same executable graph contributions for every feature set."""
-    from .generation import build_generation_workflow
     from vibecomfy.model_assets import resolve_referenced_assets
+
+    from .generation import build_generation_workflow
 
     try:
         graph = build_generation_workflow(state["inputs"])
@@ -1436,9 +1637,10 @@ def _lower_job_sample(state: dict[str, Any]) -> None:
 
 def _lower_job_compose(state: dict[str, Any]) -> dict[str, Any]:
     """Seal sampled output plus exact-placement evidence for the composer."""
-    from .generation import IMAGE_REFERENCE_CAPACITY
     from vibecomfy.security.provenance import Provenance
     from vibecomfy.workflow_bundle import emit_bundle
+
+    from .generation import IMAGE_REFERENCE_CAPACITY
 
     graph, request, destination = state["graph"], state["request"], state["destination"]
     if "mask_evidence" in state:
@@ -1474,7 +1676,7 @@ def _lower_job_compose(state: dict[str, Any]) -> dict[str, Any]:
             "public_generation": {"modality": "video", "selectors": [{"selector": "main-0", "ordinal": 0,
                 "variant_key": "original", "required": True}], "internal_outputs": []},
             "validation": "CPU structural; live GPU acceptance pending"},
-        limitations=["no timed keyframes or source-free masks", "single pass, up to 3592 frames at 24 fps; outside 124–362 frames is untested"],
+        limitations=["no source-free masks", "timed guides are soft conditioning; live adherence is untested", "single pass, up to 3592 frames at 24 fps; outside 124–362 frames is untested"],
         extra_manifest={"effective_settings": settings})
 
 
@@ -1542,7 +1744,18 @@ def _validate_snapshot_graph(snapshot: Any, graph: Any) -> None:
 def _seal_contribution_snapshot(manifest: dict[str, Any], snapshot: Any) -> dict[str, Any]:
     """Bind the existing admitted snapshot to every native compiler result."""
     from vibecomfy.cli_loader import load_workflow_any
-    _validate_snapshot_graph(snapshot, load_workflow_any(manifest['workflow']['workflow.py']['path']))
+    graph = load_workflow_any(manifest['workflow']['workflow.py']['path'])
+    _validate_snapshot_graph(snapshot, graph)
+    if 'socket_assembly' in manifest:
+        api = graph.compile('api', run_inputs=manifest['workflow_inputs'])
+        calls = []
+        for row in manifest['socket_assembly']['lowerings']:
+            for ident in sorted(api):
+                if ident == row['node_id'] or ident.startswith(row['node_id'] + '::'):
+                    calls.append({'provider': row['provider'], 'lowering': row['id'], 'node_id': ident,
+                                  'node': row['node'], 'inputs': api[ident]['inputs'],
+                                  'output': row['output'], 'outputs': row['outputs']})
+        manifest['socket_assembly']['calls'] = calls
     document = snapshot.as_dict()
     manifest['contribution_snapshot_digest'] = snapshot.digest
     from .contributions import selected_provider_metadata
@@ -1573,7 +1786,7 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
         job = asdict(job)
     if not isinstance(job, Mapping):
         raise CompilationError("compile_job requires a resolved GenerationInputs job")
-    from .prepare import require_resolved_job_fields
+    from .prepare import _remaining_ownership, require_resolved_job_fields
     require_resolved_job_fields(job, error_type=CompilationError)
     _validate_job_pass_controls(job)
     from .contributions import snapshot_from_job, validate_snapshot_job
@@ -1599,7 +1812,11 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
     continuation = placed_prefix and not video_grants
     adapters = job["model"].get("adapters", [])
     source_latent = bool(video_owners and (not adapters or regional or audio_grants))
-    request, assets, preparation = _job_lowering_inputs(job, bindings, continuation=continuation)
+    from .generation import serialize_prompt
+    # Keep the admitted job and intent untouched. All existing native publishers
+    # consume the same private dispatch string, including continuation and masks.
+    lowering_job = {**job, "prompt": serialize_prompt(job["prompt"])}
+    request, assets, preparation = _job_lowering_inputs(lowering_job, bindings, continuation=continuation)
     try:
         validate_snapshot_job(snapshot, job)
         _validate_snapshot_host(snapshot, job)
@@ -1607,10 +1824,34 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
         raise CompilationError(str(exc)) from exc
     if job["placed"] and not video_owners:
         raise CompilationError("media timeline audio requires a paired video input; supply a video timeline or remove the audio placement.")
+    from .generation import generation_timing, prepare_socket_assembly
+    try:
+        if continuation:
+            continuation_time = plan_continuation(source_end=Fraction(video_owners[0]['interval'][1], 24),
+                output_duration=Fraction(job['canvas']['frames'], 24))
+            origin = continuation_time.source_frames - continuation_time.context_frames
+            frame_map = tuple(range(origin, origin + continuation_time.raw_extension_frames))
+        else:
+            frame_map = tuple(range(generation_timing(Fraction(job['canvas']['frames'], 24))['raw_frames']))
+        ownership = _remaining_ownership(job['placed'], job['grants'])
+        kept_frames = tuple(sorted({frame for owner, span in ownership
+                                    if owner['stream'] == 'video' for frame in range(*span)}))
+        kept_audio_samples = tuple(tuple(span) for owner, span in ownership if owner['stream'] == 'audio')
+        replacement_occurrences = {row['occurrence'] for row in job['conditioning']
+                                   if row['use'] == 'replacement'}
+        # Supplied PCM remains exact after its grant releases the source owner.
+        kept_audio_samples += tuple(tuple(grant['interval']) for grant in audio_grants
+            if any(ref['occurrence'] in replacement_occurrences for ref in grant['references']))
+        sockets = prepare_socket_assembly(snapshot, job, frame_map=frame_map,
+            arrangement='continuation' if continuation else 'native', kept_frames=kept_frames,
+            kept_audio_samples=kept_audio_samples)
+    except (ValueError, KeyError, TypeError) as exc:
+        raise CompilationError(str(exc)) from exc
     destination.mkdir(parents=True, exist_ok=True)
     if continuation:
         return _seal_contribution_snapshot(_compile_continuation_context(
-            request, assets, destination, settings=request.value["settings"], contribution_snapshot=snapshot), snapshot)
+            request, assets, destination, settings=request.value["settings"], contribution_snapshot=snapshot,
+            socket_assembly=sockets, branches=job['branches']), snapshot)
     if adapters:
         # Preserve the admitted adapter's authored-control refusals before any
         # output artifact is built. Effective per-pass controls remain sealed.
@@ -1621,14 +1862,16 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
             if grant["stream"] == "audio" and grant.get("channels", "all") != "all":
                 raise CompilationError(f"character_swap_v1 grant {grant['id']} requests channel-specific audio; "
                                        "the current composer supports whole-stream audio intervals only")
-    state = {"job": job, "request": request, "assets": assets, "preparation": preparation,
-             "destination": destination, "source_latent": source_latent}
+    state = {"job": lowering_job, "request": request, "assets": assets, "preparation": preparation,
+             "destination": destination, "source_latent": source_latent, 'socket_assembly': sockets}
     _lower_job_model(state)
     _lower_job_references(state)
     _lower_job_masks(state)
     _lower_job_sample(state)
     _validate_snapshot_graph(snapshot, state["graph"])
-    return _seal_contribution_snapshot(_lower_job_compose(state), snapshot)
+    manifest = _lower_job_compose(state)
+    manifest['socket_assembly'] = sockets
+    return _seal_contribution_snapshot(manifest, snapshot)
 
 
 def compile_preparation(preparation: Mapping[str, Any], *, out_dir: str | Path) -> dict[str, Any]:
@@ -1636,7 +1879,11 @@ def compile_preparation(preparation: Mapping[str, Any], *, out_dir: str | Path) 
     request = _resolved_request(preparation)
     destination = Path(out_dir).expanduser().resolve()
     destination.mkdir(parents=True, exist_ok=True)
-    from .prepare import has_resolved_job_envelope, validate_resolved_job
+    from .prepare import (
+        has_resolved_job_envelope,
+        validate_prepared_permissions,
+        validate_resolved_job,
+    )
     if has_resolved_job_envelope(preparation):
         validate_resolved_job(preparation)
         job = preparation["job"]
@@ -1651,6 +1898,8 @@ def compile_preparation(preparation: Mapping[str, Any], *, out_dir: str | Path) 
     managed = result.get("managed_assets", {})
     records = managed.get("manifest", {}).get("assets", [])
     permission_records = [r for r in records if str(r.get("binding", "")).startswith("permission_mask_")]
+    # This locator is a consistency handoff, never admission authority.
+    compiled = {"manifest_path": result["manifest_path"], "compilation_digest": result["compilation_digest"]}
     if permission_records and isinstance(preparation.get("mask_schedule"), Mapping):
         import os
         import tempfile
@@ -1725,11 +1974,16 @@ def compile_preparation(preparation: Mapping[str, Any], *, out_dir: str | Path) 
                 {key: value for key, value in schedule.items() if key != "digest"},
                 sort_keys=True, separators=(",", ":"),
             ).encode("utf-8")).hexdigest()
-            preparation.update({"assets": new_assets, "mask_schedule": schedule})
+            candidate = {**preparation, "assets": new_assets, "mask_schedule": schedule, "compiled": compiled}
+            validate_prepared_permissions(candidate, compilation=result)
+            preparation.update({"assets": new_assets, "mask_schedule": schedule, "compiled": compiled})
         except BaseException:
             for path in published:
                 path.unlink(missing_ok=True)
             raise
+    elif isinstance(preparation, dict):
+        validate_prepared_permissions({**preparation, "compiled": compiled}, compilation=result)
+        preparation["compiled"] = compiled
     return result
 
 
