@@ -49,7 +49,7 @@ Guide: Recast skill S0 — Start.
 | S0.1 | Confirm the scene, project, and source timeline | The header identifies the scene, project ID, and timeline | [ ] |
 | S0.2 | Set the feedback cadence | The creator's chosen cadence is in the header (default: after every change) | [ ] |
 | S0.3 | Create or reopen this scene's project checklist document | Its document ID is in the header | [ ] |
-| S0.4 | Optional default — confirm the brief | Brief choices are resolved or still open; resolved answers point to feedback-log entries | [ ] |
+| S0.4 | Optional default — confirm the brief: intent, tone, audience, delivery format, and target length | Brief choices are resolved or still open; resolved answers point to feedback-log entries | [ ] |
 | S0.5 | Optional default — confirm rights and consent | Required rights and consent are checked for this project | [ ] |
 | S0.6 | Optional default — set budget and placement | Budget and generation placement are set or confirmed | [ ] |
 | S0.7 | Import or confirm source footage | Source footage is project media and its media IDs are noted | [ ] |
