@@ -3620,7 +3620,9 @@ class ProcessCustody:
                     birth, current,
                     previous_clock=getattr(self, "_linux_birth_clocks", {}).get((pid, birth)),
                     current_clock=clock):
-                raise CustodyError("census candidate exited before retained admission; terminal evidence unproved")
+                raise CustodyError(
+                    "census candidate exited before retained admission; terminal evidence unproved"
+                    f"; pid={pid}; parent={parent}; birth={birth}; current={current!r}")
             witness = "verified-later-birth"
             replacement = current
         verify_parent()

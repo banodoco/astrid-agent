@@ -871,6 +871,7 @@ def _group_survivors(pgid: int, *, leader_birth: str | None = None, leader_clock
         raise PackHostBootstrapError("process census unavailable; field=process_group") from exc
     if sys.platform.startswith("linux"):
         from astrid.core.execution.process_group import (
+            _census_message,
             _registered_census_complete,
             linux_birth_scope,
         )
@@ -879,7 +880,7 @@ def _group_survivors(pgid: int, *, leader_birth: str | None = None, leader_clock
         root = census.get(pgid)
         birth = leader_birth or (root.birth if root is not None else None)
         if not _registered_census_complete(census, pgid, birth, clocks=leader_clocks, groups={pgid}, sessions={pgid}):
-            raise PackHostBootstrapError("process group census incomplete")
+            raise PackHostBootstrapError(_census_message("process group census incomplete", census))
     leader = census.get(pgid)
     observed_leader_birth = (str(leader.birth) if leader is not None else
                              getattr(census, "exited", {}).get(pgid))

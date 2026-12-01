@@ -104,7 +104,15 @@ def _failed_census(reason: str) -> _Census:
 
 def _census_message(message: str, census: Mapping[int, _ProcessInfo]) -> str:
     reason = getattr(census, "failure", None)
-    return f"{message}: {reason}" if reason else message
+    details = [str(reason)] if reason else []
+    for label in ("unknown", "identity_unavailable"):
+        rows = getattr(census, label, {})
+        if isinstance(rows, Mapping) and rows:
+            details.append(f"{label}=" + repr(list(rows.items())[:8]))
+    edges = getattr(census, "unverified_parents", ())
+    if edges:
+        details.append("unverified_parents=" + repr(list(edges)[:8]))
+    return f"{message}: {'; '.join(details)}" if details else message
 
 
 def _process_snapshot() -> dict[int, _ProcessInfo]:
