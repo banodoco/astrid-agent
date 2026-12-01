@@ -69,9 +69,9 @@ For a vague span such as "the intro", look first, clarify, then edit. Report the
 edit summary, what you inspected, and the editor link. Build it from the ids:
 `https://astrid.haus/tools/video-editor?project=<project-id>&timeline=<timeline>`
 for installed setups, or `http://127.0.0.1:5180/tools/video-editor?project=<project-id>&timeline=<timeline>`
-from source. Ask for feedback after each change by default, at the cadence the
-person chose, unless they declined feedback. Render when asked; in Recast, also render
-if they decline or cannot use the App.
+from source. Then ask a specific question about it, after every change unless the
+person chose a lighter cadence or said not to. Render when asked, or when they cannot
+use the App.
 
 Load `timeline-narrated` for words, beats, shots, or music beds;
 `timeline-review` when a person approves exact values first; `timeline-series`
