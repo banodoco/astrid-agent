@@ -21,7 +21,10 @@ edit it, then save with `astrid documents checkin WORK`. Keep the working file
 and its adjacent `.astrid.json` sidecar together until check-in succeeds. On a
 conflict, preserve that copy, check out the current document to another new
 path and reconcile before checking in. At each session start, show the same
-document again and use a fresh checkout for changes.
+document again and use a fresh checkout for changes. Import source footage not
+already in project media with `astrid media import FILE --project P --json`;
+record its media ID with checklist item S0.7. Track setup with checklist
+items S0.1–S0.8. At the cadence recorded in the checklist, use [Look, report, get feedback](#look-report-get-feedback).
 
 ## S1 — Sequencing
 
@@ -31,6 +34,7 @@ cut on the source timeline with temporary voice and source footage or stills.
 Watch and revise the order and timing together. Ask the creator to approve the
 script and low-fidelity timeline revision before mapping the cut. Record the
 S1 decision in the checklist; keep unresolved creative choices visible there.
+Track this stage with checklist items S1.1–S1.5. At the cadence recorded in the checklist, use [Look, report, get feedback](#look-report-get-feedback).
 
 ## S2 — Map the cut and structure
 
@@ -47,7 +51,7 @@ shot write a [shot plan](../../../timeline/docs/shots/SKILL.md#shot-plans) with
 the on-screen people, line label, intent, check and inputs (references, masks
 and voice slice as available). The `line` is a label; put the actual script in
 the shot's `voiceover_script` text. Use the S2 checklist items to track the map
-and plans.
+and plans. Track this stage with checklist items S2.1–S2.4. At the cadence recorded in the checklist, use [Look, report, get feedback](#look-report-get-feedback).
 
 ## S3 — Choose a method
 
@@ -84,14 +88,17 @@ the region pass on that result and check both changes. Record methods, intent,
 check, inputs and `status=planned` in each shot plan, including `K`. One candidate
 take must cover **every** planned method before `take_ready` or approval; record
 its verified `covers` in the plan. A `K` shot needs no take. Review the S3
-choices with the creator and record the gate decision in the checklist.
+choices with the creator and record the gate decision in the checklist. Track
+this stage with checklist items S3.1–S3.2. At the cadence recorded in the
+checklist, use [Look, report, get feedback](#look-report-get-feedback).
 
 ## S4 — Source material
 
 Decide what each shot needs and where its result belongs. Import output files
 with `astrid media import FILE --project P --json` and use the resulting project
 media ID. Attach shot-specific material with `timelines shots plan set`; mark
-material used across the scene as shared in the checklist.
+material used across the scene as shared in the checklist. For a continuity
+sheet, capture wardrobe, props, lighting, and eyeline as a shared reference.
 
 | Need | Tool | Output | Destination |
 | --- | --- | --- | --- |
@@ -118,7 +125,10 @@ silence. Until an admitted recipe covers it, author a v2 source-backed video
 edit that preserves the first four frames and uses the silent WAV as fixed
 audio replacement over the remaining matching span; dry-run it. Check the
 delivered audio level and picture. A lossy source clip does not preserve the
-original still bit for bit.
+original still bit for bit. Review the source-material choices with the creator
+and record the S4 gate decision once in the feedback log. Track this stage with
+checklist items S4.1–S4.4. At the cadence recorded in the checklist, use
+[Look, report, get feedback](#look-report-get-feedback).
 
 ## S5 — Voice track
 
@@ -127,7 +137,7 @@ truncating a line to fit. Listen to the performance and select the voice media
 and ranges for each shot in `inputs.voice`; a long recording can be sliced, or
 a voice-led continuation can supply the performance. Reference stills and the
 work needed to get the voice can happen before this gate. Ask the person to
-approve the voice track and timing before making final picture takes.
+approve the voice track and timing before making final picture takes. Track this stage with checklist items S5.1–S5.2. At the cadence recorded in the checklist, use [Look, report, get feedback](#look-report-get-feedback).
 
 ## S6 — Takes
 
@@ -148,6 +158,8 @@ Work in scene order, one shot at a time. For each:
    take in the shot plan. At assembly, trim a continuation's lead-in if the
    preceding line already plays, so it is not heard twice.
 
+Track this stage with checklist items S6.1–S6.2. At the cadence recorded in the checklist, use [Look, report, get feedback](#look-report-get-feedback).
+
 ## S7 — Edit
 
 Assemble the approved takes in the source timeline, preserving its intended
@@ -166,7 +178,8 @@ Resolve every `unplanned`, `invalid` and `not_approved` item before edit lock.
 `K` (keep) shots do not need take approval. Show the creator the revised cut
 and ask for explicit approval of the named revision before edit lock. The S5
 voice gate protects making final picture takes; edit lock follows assembly
-and protects the sound pass.
+and protects the sound pass. Track this stage with checklist items S7.1–S7.6.
+At the cadence recorded in the checklist, use [Look, report, get feedback](#look-report-get-feedback).
 
 ## S8 — Sound
 
@@ -210,7 +223,8 @@ Choose music and sound effects only when they support the scene and are
 cleared for use. The generation pack's `Generate Audio` action currently
 supports music; its SFX mode is reserved and not implemented. Generate SFX
 through a separate pack only if one is installed. Ask for explicit approval
-of the named mixed revision at the mix gate before final review.
+of the named mixed revision at the mix gate before final review. Track this stage with checklist items S8.1–S8.3.
+At the cadence recorded in the checklist, use [Look, report, get feedback](#look-report-get-feedback).
 
 ## S9 — Final review and delivery
 
@@ -220,7 +234,10 @@ audio is doubled, and that words, levels, cuts and continuity hold through
 the ending. If the creator cannot use the App or asks for a render, render
 that revision and identify the revision shown. Ask for explicit approval of
 the named final revision (or rendered media ID); silence is not approval.
-Record delivery destination and the delivered revision or media ID.
+Record delivery destination and the delivered revision or media ID; agree its
+format, aspect ratio, platform, and destination, add captions if wanted, and
+archive the approved revision. Track this stage
+with checklist items S9.1–S9.5. At the cadence recorded in the checklist, use [Look, report, get feedback](#look-report-get-feedback).
 
 ## S10 — Close-out
 
@@ -228,12 +245,14 @@ Record the final revision and delivery media ID in the checklist, close any
 remaining notes with their outcome, and check in the project document. Leave
 the shot plans and checklist pointing to the same final revision; retain the
 document for the next session so the work can be resumed without duplicating
-the scene checklist.
+the scene checklist. Record what the skill got wrong and what you fixed, or
+file an issue for anything left unresolved. Track close-out with checklist
+items S10.1–S10.3. At the cadence recorded in the checklist, use [Look, report, get feedback](#look-report-get-feedback).
 
 ## Look, report, get feedback
 
 Look and listen to the changed range first. Report what changed, what you
-checked, the timeline revision and time range, and an App editor link. The
+checked or could not check, the timeline revision and time range, and an App editor link. The
 timeline commit result has no link: build it from the project ID and timeline
 as `https://astrid.haus/tools/video-editor?project=<project-id>&timeline=<timeline>`.
 Use `http://127.0.0.1:5180/tools/video-editor?project=<project-id>&timeline=<timeline>`

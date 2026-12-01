@@ -69,7 +69,8 @@ For a vague span such as "the intro", look first, say what you mean, then edit.
 Report the edit summary, what you looked at, and the editor link. The commit
 result has no link; build it from the ids: `https://astrid.haus/tools/video-editor?project=<project-id>&timeline=<timeline>`
 for an installed setup, or `http://127.0.0.1:5180/tools/video-editor?project=<project-id>&timeline=<timeline>` from a
-source checkout. Render only when asked.
+source checkout. Ask for feedback after each change by default, at the cadence
+the person chose, unless they declined feedback. Render only when asked.
 
 Load `timeline-narrated` for words, beats, shots, or music beds;
 `timeline-review` when a person approves exact values first; `timeline-series`
