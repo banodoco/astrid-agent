@@ -10,6 +10,7 @@ from copy import deepcopy
 from fractions import Fraction
 from typing import Any, Mapping
 
+from .generation import REF2VA_MODEL
 from .request import (
     DEFAULT_LEAD_IN,
     H3Request,
@@ -24,7 +25,6 @@ from .request import (
 FPS = Fraction(24, 1)
 SAMPLE_RATE = 48000
 PROFILE = "h3_av.native.v2"
-from .generation import REF2VA_MODEL
 CHARACTER_SWAP_ID = "character_swap_v1"
 _NATIVE_SAMPLERS = frozenset({
     "euler", "euler_cfg_pp", "euler_ancestral", "euler_ancestral_cfg_pp",

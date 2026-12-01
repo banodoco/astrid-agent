@@ -889,6 +889,7 @@ def test_media_preview_list_reuse_keeps_verified_selection_without_reimport(conn
     imports = []
     monkeypatch.setattr("astrid.sdk.authoring_media._metadata", lambda _path: {
         "digest": digest, "media_type": "image/png", "filename": source.name,
+        "size": len(payload),
         "width": 1, "height": 1,
     })
     monkeypatch.setattr(media_add, "_selection", lambda *_args: (imports.append(pin) or pin, verified))

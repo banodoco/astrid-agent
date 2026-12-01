@@ -12,17 +12,28 @@ from collections import Counter
 from itertools import islice
 from pathlib import Path
 from textwrap import dedent
+from typing import TypedDict
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = "astrid/core/execution/"
 HOST = PACKAGE + "generic_host.py"
+
+
+class _HostGrowthAllowance(TypedDict):
+    name: str
+    function: str
+    lines: int
+    reason: str
+    before: str
+    after: str
+
 
 # Exact, one-time call-site growth approved for RS1 custody. These entries do
 # not provide a reusable line budget: only these executable snippets in these
 # scopes are removed from the comparison, and only when absent from the base.
 # Long-term host decomposition: https://github.com/banodoco/astrid-dev/issues/2324
 _RS1_RULING = "https://github.com/banodoco/astrid-dev/issues/2030#issuecomment-7266738378"
-HOST_GROWTH_ALLOWANCES = (
+HOST_GROWTH_ALLOWANCES: tuple[_HostGrowthAllowance, ...] = (
     {
         "name": "RS1 retain admitted build context", "function": "GenericPackHost._run_task_impl",
         "lines": 4, "reason": _RS1_RULING + "; astrid-dev#2324",

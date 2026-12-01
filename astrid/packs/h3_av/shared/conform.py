@@ -11,7 +11,6 @@ from fractions import Fraction
 from pathlib import Path
 
 from .engine_facts import facts
-
 from .errors import PreparationError
 from .generation import DEFAULT_SIZE
 from .prepare import _check_source_av_rate
@@ -286,7 +285,6 @@ def conform_source(source: Path, destination: Path, *, start: str, end: str, fit
     target_samples = frames * 2000
     anchor = video_start + first
     requested_end = video_start + last
-    target_end = anchor + target_duration
     audio_target_end = audio_anchor + target_duration
     audio_offset_samples = head_pad = tail_pad = trimmed_head = trimmed_tail = 0
     audio_end = None

@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 import re
-from copy import deepcopy
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -111,7 +110,7 @@ LIMITS = {
             },
         },
         "limits": {
-            "builder_slots": {"value": _BUILDER_SLOT_VALUES, "source_kind": "node_schema", "source_ref": "vibecomfy@55c3948212d23cf037fae8a4c6faad77d33e7279/porting/cache/object_info/comfy_core@cpu-runtime.json#MiniMaxH3ReferenceToVideo.inputs.optional.ref_images,ref_videos,ref_audios.template.max"},
+            "builder_slots": {"value": _BUILDER_SLOT_VALUES, "source_kind": "node_schema", "source_ref": "vibecomfy@pinned/porting/cache/object_info/comfy_core@cpu-runtime.json#MiniMaxH3ReferenceToVideo.inputs.optional.ref_images,ref_videos,ref_audios.template.max"},
             "clip_seconds": {"value": [2, 15], "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-2"},
             "modality_seconds": {"value": 15, "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-2"},
             "conditioning_files": {"value": 12, "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-2"},
@@ -228,7 +227,7 @@ LIMITS = {
             "turbo_strength": {"value": {"min": 0}, "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-2"},
             "steps": {"value": [1, 200], "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-2"},
             "seed": {"value": [0, 2**64 - 1], "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-2"},
-            "canvas_dimension": {"value": {"min": 32, "max": 16384, "multiple": 32}, "source_kind": "node_schema", "source_ref": "vibecomfy@55c3948212d23cf037fae8a4c6faad77d33e7279/porting/cache/object_info/comfy_core@cpu-runtime.json#MiniMaxH3ReferenceToVideo.inputs.required.width,height"},
+            "canvas_dimension": {"value": {"min": 32, "max": 16384, "multiple": 32}, "source_kind": "node_schema", "source_ref": "vibecomfy@pinned/porting/cache/object_info/comfy_core@cpu-runtime.json#MiniMaxH3ReferenceToVideo.inputs.required.width,height"},
             "job_length_frames": {"value": _JOB_LENGTH_FRAME_VALUES, "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-2"},
             "job_duration_seconds": {"value": [124 / 24, 362 / 24], "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-2", "warning": "Outside 124–362 frames is outside the tested range."},
         },
@@ -885,14 +884,20 @@ def prepare_socket_assembly(snapshot: Any, job: Mapping[str, Any], *,
                             kept_audio_samples: tuple[tuple[int, int], ...] = ()) -> dict[str, Any]:
     """Resolve admitted data once, without provider imports or re-admission."""
     from .contributions import (
-        SOCKET_OUTPUTS, resolve_provider_parameters, validate_lowering_records,
-        validate_socket_data, validate_socket_value,
+        SOCKET_OUTPUTS,
+        resolve_provider_parameters,
+        validate_lowering_records,
+        validate_socket_data,
+        validate_socket_value,
     )
     from .timing import convert_clock_parameter, validate_loop_time_map
 
     document = snapshot.as_dict()
+    lowerings: list[dict[str, Any]] = []
+    mask_claims: list[dict[str, Any]] = []
+    parameters_by_owner: dict[str, Any] = {}
     assembly = {'arrangement': arrangement, 'frame_map': list(frame_map),
-                'lowerings': [], 'mask_claims': [], 'parameters': {},
+                'lowerings': lowerings, 'mask_claims': mask_claims, 'parameters': parameters_by_owner,
                 'receipt_labels': contribution_receipt_labels(snapshot)}
     branches = _branch_specs(job.get('branches', ()))
     branch_ids = {row.get('id', f'branch-{index}') for index, row in enumerate(branches)}
@@ -924,7 +929,7 @@ def prepare_socket_assembly(snapshot: Any, job: Mapping[str, Any], *,
                     canvas_frames=job['canvas']['frames'], frame_map=frame_map,
                     kept_frames=kept_frames, kept_audio_samples=kept_audio_samples,
                     path=f'{owner}.parameters.{name}')
-        assembly['parameters'][owner] = parameters
+        parameters_by_owner[owner] = parameters
         for record in fields.get('lowerings', ()):
             if record.get('branch') is not None and record['branch'] not in branch_ids:
                 raise ValueError(f"{owner}.{record['id']}: selected branch is absent")
@@ -946,7 +951,7 @@ def prepare_socket_assembly(snapshot: Any, job: Mapping[str, Any], *,
                     resolved[port] = {'value': value}
                 else:
                     resolved[port] = dict(binding)
-            assembly['lowerings'].append({**record, 'provider': owner,
+            lowerings.append({**record, 'provider': owner,
                 'node_id': f"socket_{owner.replace('_', '__').replace('.', '_')}_{record['id']}",
                 'inputs': resolved, 'ports': dict(fields['ports'])})
         for claim in fields.get('mask_claims', ()):
@@ -959,7 +964,7 @@ def prepare_socket_assembly(snapshot: Any, job: Mapping[str, Any], *,
                 strength = parameters[strength]
             if isinstance(strength, bool) or not isinstance(strength, (int, float)) or not 0 <= strength <= 1:
                 raise ValueError(f'{owner}: mask strength must be between zero and one')
-            assembly['mask_claims'].append({'provider': owner, 'stream': claim['stream'],
+            mask_claims.append({'provider': owner, 'stream': claim['stream'],
                 'interval': parameters[claim['during']], 'strength': strength})
     return assembly
 
@@ -1008,6 +1013,7 @@ def _socket_mask(assembly: Mapping[str, Any], stream: str, *, frames: int,
     masks stay in the graph instead of passing through an 8-bit image file.
     """
     from itertools import groupby
+
     from vibecomfy.nodes.core import ImageBatch, MaskToImage, RepeatImageBatch, SolidMask
     from vibecomfy.templates import node
 
@@ -1067,14 +1073,19 @@ def build_generation_workflow(inputs: GenerationInputs):
             raise ValueError("settings.adapter.phase is unavailable; expected a numeric [start, end] with 0 <= start < end <= 1")
         try:
             from vibecomfy.nodes.core import (
-                ConditioningSetProperties, CreateHookKeyframe, CreateHookLoraModelOnly, SetHookKeyframes,
+                ConditioningSetProperties,
+                CreateHookKeyframe,
+                CreateHookLoraModelOnly,
+                SetHookKeyframes,
             )
         except ImportError as exc:
             raise ValueError("settings.adapter.phase is unavailable; pinned hook route is absent. " + phase["fix"]) from exc
         if not all(callable(kind) for kind in (ConditioningSetProperties, CreateHookKeyframe, CreateHookLoraModelOnly, SetHookKeyframes)):
             raise ValueError("settings.adapter.phase is unavailable; pinned hook route is absent. " + phase["fix"])
     adapter_strength = adapter["strength"] if adapter else None
-    character_swap_sha256 = adapter.get("sha256", CHARACTER_SWAP_SHA256) if adapter else CHARACTER_SWAP_SHA256
+    if adapter:
+        # Preserve the mapping access; model selection owns the digest value.
+        adapter.get("sha256", CHARACTER_SWAP_SHA256)
     steps = inputs.sampling["steps"]
     seed = inputs.sampling["seed"]
     sampler = inputs.sampling.get("sampler", "res_multistep")
@@ -1416,7 +1427,6 @@ def build_generation_workflow(inputs: GenerationInputs):
             sampling_model = _apply_socket_lowerings(sockets, 'model',
                 {'model': state['sampling_model']}, anchor='before_sample')['model']
             sampling_latent = state["sampling_latent"]
-            target = state["target"]
             schedule = BasicScheduler(model=sampling_model, scheduler=scheduler, steps=steps, denoise=1.0, _id="schedule")
             selected = KSamplerSelect(sampler_name=sampler, _id="sampler")
             noise = RandomNoise(noise_seed=seed, _id="noise")

@@ -2183,6 +2183,12 @@ def ensure_pack_host(
         runtime_client = RuntimeProtocolClient(str(value["endpoint"]).rstrip("/"), worker_token)
         health = runtime_client.health()
     except Exception as exc:
+        if getattr(exc, "code", "") == "transport_timeout":
+            raise PackHostBootstrapError(
+                "generic Astrid pack host could not reach Runtime before the request timed out; try again",
+                code="transport_timeout",
+                request_id=str(getattr(exc, "request_id", "")),
+            ) from exc
         raise PackHostBootstrapError(
             f"generic Astrid pack host could not verify runtime identity; {reconfigure_action}"
         ) from exc

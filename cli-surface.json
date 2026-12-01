@@ -136,10 +136,19 @@
         },
         "import": {
           "flags": {
+            "--dry-run": {
+              "required": false
+            },
             "--idempotency-key": {
               "required": false
             },
+            "--include": {
+              "required": false
+            },
             "--json": {
+              "required": false
+            },
+            "--no-recursive": {
               "required": false
             },
             "--project": {

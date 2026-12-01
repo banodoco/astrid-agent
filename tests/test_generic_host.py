@@ -2918,7 +2918,8 @@ def _selected_render_host(tmp_path, monkeypatch, *, remotion_ok: bool, argv_exit
     root.mkdir(parents=True)
     (root / "executor.yaml").write_text(json.dumps({
         "schema_version": 1, "id": "test.render", "name": "Render", "kind": "external", "version": "1.0",
-        "inputs": [{"name": "selector", "type": "string", "required": False}],
+        "inputs": [{"name": "selector", "type": "string", "required": False},
+                   {"name": "timeline", "type": "string", "required": False}],
         "command": {
             "argv": ["{python_exec}", "-c", code],
             "input_args": [{"input": "selector", "flag": "--selector", "optional": True}],
@@ -2937,8 +2938,12 @@ def _selected_render_host(tmp_path, monkeypatch, *, remotion_ok: bool, argv_exit
     host = GenericPackHost(pack_roots=[tmp_path / "packs"], client=runtime)
     host.register()
 
-    def run(selector=None, *, name="task-1"):
+    def run(selector=None, *, name="task-1", timeline=None):
         inputs = {} if selector is None else {"selector": selector}
+        if timeline is not None:
+            timeline_file = tmp_path / f"{name}-timeline.json"
+            timeline_file.write_text(json.dumps(timeline), encoding="utf-8")
+            inputs["timeline"] = str(timeline_file)
         task = {"task": {"id": name, "capability": "test.render", "project_id": "demo",
                          "attempt_id": f"attempt-{name}", "fence": 1, "spec": {"spec": {"inputs": inputs}}}}
         runtime.tasks[name] = task
@@ -2989,6 +2994,76 @@ def test_an_omitted_selector_renders_with_remotion_when_available(tmp_path, monk
     assert result["renderer_selection"] == {
         "selector": "rendering.remotion", "chosen_by": "host", "remotion_ok": True, "remotion_reason": None,
     }
+
+
+def test_an_omitted_selector_is_chosen_by_the_timeline_content(tmp_path, monkeypatch):
+    from tests.packs.rendering.test_ffmpeg_sdk_shapes import _sdk_cut_list
+
+    world = _selected_render_host(tmp_path, monkeypatch, remotion_ok=True)
+    media = _sdk_cut_list(24, [24, 48, 24], audio=True)
+    world.run(timeline=media, name="media")
+    assert world.child_argv()[:2] == ["--selector", "rendering.ffmpeg"]
+    selection = world.runtime.settlements[0][2]["result"]["renderer_selection"]
+    assert (selection["selector"], selection["chosen_by"]) == ("rendering.ffmpeg", "host")
+
+    titled = _sdk_cut_list(24, [48], audio=False)
+    titled["clips"].append({
+        "id": "title", "at": 0, "track": "V1", "clipType": "text", "text": "Hello",
+        "hold": 1, "entrance": {"type": "fade", "duration": 0.3},
+    })
+    world.run(timeline=titled, name="titled")
+    assert world.child_argv()[:2] == ["--selector", "rendering.remotion"]
+    selection = world.runtime.settlements[1][2]["result"]["renderer_selection"]
+    assert (selection["selector"], selection["chosen_by"]) == ("rendering.remotion", "content")
+    assert "entrance" in selection["selector_reason"]
+
+
+def test_default_ffmpeg_skips_remotion_probe_until_timeline_requires_it(tmp_path, monkeypatch):
+    from astrid.core.rendering import remotion_runtime
+    from tests.packs.rendering.test_ffmpeg_sdk_shapes import _sdk_cut_list
+
+    world = _selected_render_host(tmp_path, monkeypatch, remotion_ok=True)
+    counts = {"validation": 0, "status": 0}
+
+    def validate():
+        counts["validation"] += 1
+
+    def status(*, require_explicit_project=False):
+        counts["status"] += 1
+        return remotion_runtime.RemotionRuntimeStatus(True, tmp_path)
+
+    monkeypatch.setattr(remotion_runtime, "ensure_remotion_validation", validate)
+    monkeypatch.setattr(remotion_runtime, "remotion_runtime_status", status)
+
+    media = _sdk_cut_list(24, [24, 48, 24], audio=True)
+    world.run(timeline=media, name="media")
+    assert world.child_argv()[:2] == ["--selector", "rendering.ffmpeg"]
+    assert counts == {"validation": 0, "status": 0}
+    selection = world.runtime.settlements[0][2]["result"]["renderer_selection"]
+    assert selection["remotion_ok"] is None
+    assert selection["remotion_reason"] is None
+
+    titled = _sdk_cut_list(24, [48], audio=False)
+    titled["clips"].append({
+        "id": "title", "at": 0, "track": "V1", "clipType": "text", "text": "Hello",
+        "hold": 1, "entrance": {"type": "fade", "duration": 0.3},
+    })
+    world.run(timeline=titled, name="titled")
+    assert world.child_argv()[:2] == ["--selector", "rendering.remotion"]
+    assert counts["validation"] >= 1
+    assert counts["status"] >= 1
+
+
+def test_unreadable_timeline_requires_availability_check(tmp_path):
+    from astrid.core.execution.generic_host import _route_omitted_selector
+
+    selection = {"chosen_by": "host", "remotion_ok": None}
+    invalid = tmp_path / "invalid.json"
+    invalid.write_text("not json", encoding="utf-8")
+    non_object = tmp_path / "array.json"
+    non_object.write_text("[]", encoding="utf-8")
+    for timeline in (None, tmp_path / "missing.json", invalid, non_object):
+        assert _route_omitted_selector(selection, timeline) is True
 
 
 @pytest.mark.parametrize("remotion_ok", [True, False])
