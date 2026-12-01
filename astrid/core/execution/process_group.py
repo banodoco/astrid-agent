@@ -78,6 +78,9 @@ class _Census(dict):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.exited: dict[int, str] = {}
+        # Resolved EXITED rows without an incarnation witness. These never
+        # substitute for a retained handle's exit or a canonical zombie birth.
+        self.vanished: frozenset[int] = frozenset()
         self.status = "complete"
         self.unknown: dict[int, str] = {}
         self.unverified_parents: frozenset[int] = frozenset()
@@ -207,11 +210,44 @@ def _linux_process_snapshot() -> _Census:
             raise OSError("Linux census status unavailable")
         if entries.status == "complete" and (entries.unknown or entries.unverified_parents or entries.failure):
             raise OSError("Linux census status contradicts its observations")
+        _resolve_vanished_linux_rows(entries)
         if observer is not None:
             _classify_linux_census_scope(entries, observer["pid"], observer["birth_id"], observer_clock)
         return entries
     except (OSError, ValueError, UnicodeError, KeyError, AttributeError, TypeError) as exc:
         return _failed_census(f"Linux census unavailable: {exc}")
+
+
+def _resolve_vanished_linux_rows(snapshot) -> None:
+    """Resolve enumeration churn only after stat ENOENT in the same coordinates."""
+    clock = _eligible_linux_clock(snapshot.topology_clock)
+    if (snapshot.status != "partial" or clock is None or _read_linux_clock() != clock
+            or snapshot.topology_scope != {"boot_id": clock["boot_id"],
+                                           "pidns_inode": clock["pidns_inode"]}):
+        return
+    vanished = set()
+    for pid, reason in snapshot.unknown.items():
+        if (reason not in {"process disappeared during census", "enumerated process disappeared"}
+                or pid in snapshot.topology or pid in snapshot
+                or pid in snapshot.unverified_parents):
+            continue
+        try:
+            Path(f"/proc/{pid}/stat").stat()
+        except FileNotFoundError:
+            vanished.add(pid)
+        except OSError:
+            pass  # Permission and I/O failures are still unclassified.
+    if not vanished or _read_linux_clock() != clock:
+        return
+    snapshot.vanished = frozenset(vanished)
+    for pid in vanished:
+        del snapshot.unknown[pid]
+    if snapshot and not snapshot.unknown and not snapshot.unverified_parents:
+        snapshot.status = "complete"
+        snapshot.failure = None
+    else:
+        snapshot.failure = (f"Linux proc census partial: {len(snapshot.unknown)} unknown rows, "
+                            f"{len(snapshot.unverified_parents)} unverified parent edges")
 
 
 def _census_complete(snapshot: Mapping[int, _ProcessInfo]) -> bool:
