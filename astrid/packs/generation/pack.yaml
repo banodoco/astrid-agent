@@ -193,6 +193,8 @@ actions:
       env:
       - FAL_KEY
       - WAVESPEED_API_KEY
+      secrets_required:
+      - FAL_KEY
       runtime_entrypoint: run_sdk
       runtime_entrypoint_note: run_sdk is the in-process entrypoint returning a JSON-safe
         payload dict; subprocess / CLI compatibility remains via main() and the __main__

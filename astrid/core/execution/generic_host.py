@@ -55,7 +55,7 @@ from typing import IO, TYPE_CHECKING, Any, Callable, Literal, Mapping, Protocol,
 from urllib.parse import quote, urlsplit
 
 from runtime_protocol import platform
-from runtime_protocol.dirfd import filesystem as os
+from runtime_protocol.dirfd import filesystem as filesystem
 from runtime_protocol.errors import ConflictError
 from runtime_protocol.storage import free_disk_floor_bytes
 
@@ -75,6 +75,17 @@ from astrid.core.execution.platform_helpers import (
     process_control_support,
 )
 from astrid.core.execution.stall_diagnostics import process_stall_diagnostics
+from astrid.core.execution.host_render_support import (
+    _route_omitted_selector, _defer_readiness, _command_visualize_lease,
+    _invoke_visualize_lease, _render_preflight, _remotion_selected,
+    _refresh_render_record, _recompute_render_selection,
+    _prepare_action_environment, _network_admission,
+)
+from astrid.core.execution.worker_admission import (
+    _capability_digest,
+    _source_digest_for_roots,
+    _verify_action_admission,
+)
 from astrid.core.rendering.revision_notice import (
     NOTICE_ACK_NAME,
     pending_notice_phase,
@@ -106,7 +117,7 @@ _STARTUP_OBSERVATION_PHASES = frozenset({
 
 
 def _is_posix() -> bool:
-    return os.name == "posix"
+    return filesystem.name == "posix"
 
 
 def _emit_startup_phase(phase: str) -> None:
@@ -132,15 +143,15 @@ def _emit_startup_phase(phase: str) -> None:
         except (OSError, ValueError):
             pass
     try:
-        info = os.fstat(2)
+        info = filesystem.fstat(2)
         if (not stat.S_ISREG(info.st_mode) or not owned_by_current_user(2, info, mode=0o600)):
             return
         elapsed = max(0, int((time.monotonic() - _STARTUP_OBSERVATION_STARTED) * 1000))
         row = {"diagnostic": "astrid.host_startup_phase", "phase": phase,
-               "process_id": os.getpid(), "elapsed_ms": elapsed}
+               "process_id": filesystem.getpid(), "elapsed_ms": elapsed}
         encoded = (json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
         if len(encoded) <= 512:
-            os.write(2, encoded)
+            filesystem.write(2, encoded)
     except Exception:
         # Observation must never mask the original startup branch/exception.
         pass
@@ -368,7 +379,7 @@ def _persist_terminal_request(path: Path, request: Mapping[str, Any]) -> None:
         owner_only(stream.fileno())  # 0600 on POSIX; owner-only DACL on Windows
         json.dump(request, stream, separators=(",", ":"), allow_nan=False)
         stream.flush()
-        os.fsync(stream.fileno())
+        filesystem.fsync(stream.fileno())
     temporary.replace(path)
 
 
@@ -807,8 +818,8 @@ class _ManagedWanChildAdapter:
         self.spec["init"]["output_dir"] = str(spool)
         # Inherited by the child: a host crash cannot unlock a live orphan.
         # Never read a PID file, adopt an orphan, or terminate a foreign child.
-        fd = os.open(owner_dir / "wan-child.lock", os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        self._owner_lock = os.fdopen(fd, "a+b")
+        fd = filesystem.open(owner_dir / "wan-child.lock", filesystem.O_CREAT | filesystem.O_RDWR | getattr(filesystem, "O_NOFOLLOW", 0), 0o600)
+        self._owner_lock = filesystem.fdopen(fd, "a+b")
         try:
             platform.lock_file(fd, blocking=False)
         except BlockingIOError as exc:
@@ -818,7 +829,7 @@ class _ManagedWanChildAdapter:
         self._diagnostic = (owner_dir / f"wan-{self.binding.process_birth_id}.stderr").open("xb")
         from astrid.core.generation._engine_python_bootstrap import engine_process_env
 
-        environment = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL", "SYSTEMROOT") if key in os.environ}
+        environment = {key: filesystem.environ[key] for key in ("PATH", "LANG", "LC_ALL", "SYSTEMROOT") if key in filesystem.environ}
         environment["PYTHONPATH"] = str(Path(__file__).resolve().parents[3])
         environment = engine_process_env(environment, str(owner_dir))
         self.process = popen_owned_group(
@@ -1198,12 +1209,12 @@ def _installed_vibecomfy_source(profile: Any) -> dict[str, Any] | None:
 
 def _read_readiness_profile_document() -> Mapping[str, Any] | None:
     """Read the Worker-issued readiness document with its hash fence."""
-    profile_path = os.environ.get("ASTRID_HOST_READINESS_PROFILE_PATH")
+    profile_path = filesystem.environ.get("ASTRID_HOST_READINESS_PROFILE_PATH")
     if not profile_path:
         return None
     from astrid.core.generation.engine_endpoint import read_readiness_profile
     try:
-        return read_readiness_profile(profile_path, os.environ.get("ASTRID_HOST_READINESS_PROFILE_HASH", ""))
+        return read_readiness_profile(profile_path, filesystem.environ.get("ASTRID_HOST_READINESS_PROFILE_HASH", ""))
     except Exception:
         raise HostError("readiness profile is unreadable or its hash does not match") from None
 
@@ -1395,15 +1406,15 @@ def _bind_host_owned_command_values(
     if "engine_python" in declared:
         values.setdefault("engine_python", sys.executable)
     if "readiness_profile_json" in declared and not values.get("readiness_profile_json"):
-        profile_path = os.environ.get("ASTRID_HOST_READINESS_PROFILE_PATH")
+        profile_path = filesystem.environ.get("ASTRID_HOST_READINESS_PROFILE_PATH")
         if profile_path and Path(profile_path).is_file():
             values["readiness_profile_json"] = Path(profile_path).read_text(encoding="utf-8")
         else:
             values["readiness_profile_json"] = "{}"
     if "readiness_profile_path" in declared:
-        values["readiness_profile_path"] = os.environ.get("ASTRID_HOST_READINESS_PROFILE_PATH") or "-"
+        values["readiness_profile_path"] = filesystem.environ.get("ASTRID_HOST_READINESS_PROFILE_PATH") or "-"
     if "readiness_profile_hash" in declared:
-        values["readiness_profile_hash"] = os.environ.get("ASTRID_HOST_READINESS_PROFILE_HASH") or "-"
+        values["readiness_profile_hash"] = filesystem.environ.get("ASTRID_HOST_READINESS_PROFILE_HASH") or "-"
     return values
 
 
@@ -1422,8 +1433,8 @@ def _prepare_vibecomfy_execution_identity(
     )
     from astrid.packs.vibecomfy.shared.bundle_inputs import staged_workflow_path
 
-    previous_headless = os.environ.get("VIBECOMFY_HEADLESS")
-    os.environ["VIBECOMFY_HEADLESS"] = "1"
+    previous_headless = filesystem.environ.get("VIBECOMFY_HEADLESS")
+    filesystem.environ["VIBECOMFY_HEADLESS"] = "1"
     try:
         with staged_workflow_path(
             workflow=inputs.get("workflow"),
@@ -1465,15 +1476,15 @@ def _prepare_vibecomfy_execution_identity(
         raise error from exc
     finally:
         if previous_headless is None:
-            os.environ.pop("VIBECOMFY_HEADLESS", None)
+            filesystem.environ.pop("VIBECOMFY_HEADLESS", None)
         else:
-            os.environ["VIBECOMFY_HEADLESS"] = previous_headless
+            filesystem.environ["VIBECOMFY_HEADLESS"] = previous_headless
 
 
 def _dependency_pythonpath(environment: Mapping[str, str] | None = None) -> tuple[str, ...]:
     """Keep only approved dependency roots across children."""
     roots = dependency_pythonpath(environment)
-    if (os.environ if environment is None else environment).get("ASTRID_HOST_EXECUTION_PROFILE") == "installed":
+    if (filesystem.environ if environment is None else environment).get("ASTRID_HOST_EXECUTION_PROFILE") == "installed":
         return roots
     # Source-mode workers need the Runtime already selected by this host.
     # Carry its actual origin, without inheriting the caller's PYTHONPATH.
@@ -1500,9 +1511,9 @@ def _install_host_vibecomfy_import_root() -> Path | None:
     this process lifetime; task preflight never changes the global import path.
     Installed product roots keep precedence, and ambient PYTHONPATH is ignored.
     """
-    if os.environ.get("ASTRID_HOST_EXECUTION_PROFILE") != "installed":
+    if filesystem.environ.get("ASTRID_HOST_EXECUTION_PROFILE") != "installed":
         return None
-    raw = os.environ.get(ASTRID_VIBECOMFY_CHECKOUT)
+    raw = filesystem.environ.get(ASTRID_VIBECOMFY_CHECKOUT)
     if not raw:
         return None
     lexical = Path(raw).expanduser()
@@ -1519,13 +1530,13 @@ def _install_host_vibecomfy_import_root() -> Path | None:
     if (candidate.get("checkout") != str(lexical)
             or candidate.get("revision") != revision
             or candidate.get("source_content_digest") != content
-            or os.environ.get(VIBECOMFY_ATTESTED_REVISION_ENV) != revision
-            or os.environ.get(VIBECOMFY_ATTESTED_CONTENT_DIGEST_ENV) != content
+            or filesystem.environ.get(VIBECOMFY_ATTESTED_REVISION_ENV) != revision
+            or filesystem.environ.get(VIBECOMFY_ATTESTED_CONTENT_DIGEST_ENV) != content
             or not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision)
             or not isinstance(content, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", content)):
         raise HostError("installed host VibeComfy readiness source identity differs")
     try:
-        checkout = configured_vibecomfy_checkout(os.environ)
+        checkout = configured_vibecomfy_checkout(filesystem.environ)
     except ValueError as exc:
         raise HostError(f"installed host VibeComfy dependency is invalid: {exc}") from exc
     if checkout != lexical:
@@ -1680,11 +1691,6 @@ class AdapterRegistry:
 
 
 
-def _capability_digest(value: Any) -> str:
-    """Return the wire-format digest required by the Runtime capability contract."""
-    return "sha256:" + _canonical_digest(value)
-
-
 def _json_safe(value: Any) -> Any:
     """Convert request values to the small JSON wire format used by workers."""
     if value is None or isinstance(value, (str, int, float, bool)):
@@ -1743,11 +1749,11 @@ def _observe_owned_review_session(process: subprocess.Popen, attempt: Path,
     if attempt != attempt.resolve(strict=False):
         raise HostError("review receiver attempt alias")
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK)
+        fd = filesystem.open(path, filesystem.O_RDONLY | getattr(filesystem, "O_NOFOLLOW", 0) | filesystem.O_NONBLOCK)
     except FileNotFoundError:
         return previous
-    with os.fdopen(fd, "rb") as stream:
-        info = os.fstat(stream.fileno())
+    with filesystem.fdopen(fd, "rb") as stream:
+        info = filesystem.fstat(stream.fileno())
         raw = stream.read(8193)
     if (not stat.S_ISREG(info.st_mode) or not owned_by_current_user(path, info, mode=0o600) or info.st_nlink != 1 or len(raw) > 8192):
         raise HostError("review receiver observation is not private")
@@ -1786,11 +1792,11 @@ def _retire_owned_review_session(attempt: Path, snapshot: tuple[int, int, bytes]
     """Use only a previously retained observation, after positive child cleanup."""
     path = attempt / _REVIEW_SESSION_NAME
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK)
+        fd = filesystem.open(path, filesystem.O_RDONLY | getattr(filesystem, "O_NOFOLLOW", 0) | filesystem.O_NONBLOCK)
     except FileNotFoundError:
         return  # The action completed its own server-close finalizer.
-    with os.fdopen(fd, "rb") as stream:
-        info = os.fstat(stream.fileno())
+    with filesystem.fdopen(fd, "rb") as stream:
+        info = filesystem.fstat(stream.fileno())
         raw = stream.read(8193)
     if (snapshot is None or not stat.S_ISREG(info.st_mode) or not owned_by_current_user(path, info, mode=0o600) or info.st_nlink != 1
             or (info.st_dev, info.st_ino, raw) != snapshot
@@ -1853,8 +1859,9 @@ def _renderer_selection(record: "CapabilityRecord", task_data: Mapping[str, Any]
     from astrid.core.rendering.contracts import FFMPEG_RENDERER_ID, REMOTION_RENDERER_ID
     check = record.preflight.get("remotion")
     check = check if isinstance(check, Mapping) else {}
-    remotion_ok = check.get("ok") is True
-    reason = None if remotion_ok else str(check.get("reason") or "remotion check failed")
+    deferred = check.get("pending") is True
+    remotion_ok = None if deferred else check.get("ok") is True
+    reason = None if remotion_ok or deferred else str(check.get("reason") or "remotion check failed")
     requested = _task_selector(task_data)
     if requested is None:
         selector, chosen_by = (REMOTION_RENDERER_ID if remotion_ok else FFMPEG_RENDERER_ID), "host"
@@ -2073,7 +2080,7 @@ def _launch_worker_probe_environments(pack_roots: tuple[Path, ...], environment:
     dependencies = _dependency_pythonpath(environment)
     baseline = build_child_subprocess_env(base=environment, parent=environment)
     installed = (environment.get('ASTRID_HOST_EXECUTION_PROFILE') == 'installed'
-                 or os.environ.get('ASTRID_HOST_EXECUTION_PROFILE') == 'installed')
+                 or filesystem.environ.get('ASTRID_HOST_EXECUTION_PROFILE') == 'installed')
     if installed:
         from astrid.core.rendering.remotion_runtime import _registry_context
         _registry_context(environment, generator=False)
@@ -2133,7 +2140,7 @@ def _launch_worker_probe_environments(pack_roots: tuple[Path, ...], environment:
         # The command builder supplies a canonical default, then command/env
         # and required nonsecret configuration override it, in the real order.
         command_defaults = {} if installed else {
-            'PYTHONPATH': os.pathsep.join((str(Path(__file__).resolve().parents[3]), *dependencies)),
+            'PYTHONPATH': filesystem.pathsep.join((str(Path(__file__).resolve().parents[3]), *dependencies)),
         }
         command_fixed = _fixed_worker_environment(record, {
             **command_defaults, **fixed}, environment)
@@ -2182,10 +2189,10 @@ def _worker_import_environment(record: 'CapabilityRecord', environment: Mapping[
         selection_env = {}
     if kind == 'native':
         if not installed:
-            env[ASTRID_PACKS_PATH] = os.pathsep.join(str(root) for root in pack_roots)
+            env[ASTRID_PACKS_PATH] = filesystem.pathsep.join(str(root) for root in pack_roots)
             roots = python_roots if python_roots is not None else tuple(
                 str(root) for root in _admitted_python_roots(record.source_root, record.definition))
-            env['PYTHONPATH'] = os.pathsep.join(dict.fromkeys((
+            env['PYTHONPATH'] = filesystem.pathsep.join(dict.fromkeys((
                 *network_hook_roots, str(Path(__file__).resolve().parents[3]),
                 *_dependency_pythonpath(environment), *roots)))
         env.update(selection_env)
@@ -2195,19 +2202,19 @@ def _worker_import_environment(record: 'CapabilityRecord', environment: Mapping[
     if selected is not None:
         env.update(selection_env)
         if not installed:
-            env['PYTHONPATH'] = os.pathsep.join((*network_hook_roots,
+            env['PYTHONPATH'] = filesystem.pathsep.join((*network_hook_roots,
                 str(Path(__file__).resolve().parents[3]), *_dependency_pythonpath(environment)))
     elif not installed:
         existing = env.get('PYTHONPATH', '')
         if network_hook_roots:
-            hook_prefix = os.pathsep.join(network_hook_roots)
+            hook_prefix = filesystem.pathsep.join(network_hook_roots)
             if existing == hook_prefix:
                 existing = ''
-            elif existing.startswith(hook_prefix + os.pathsep):
+            elif existing.startswith(hook_prefix + filesystem.pathsep):
                 existing = existing[len(hook_prefix) + 1:]
             else:
                 raise HostError('host network hook context differs before command dispatch')
-        env['PYTHONPATH'] = os.pathsep.join((*network_hook_roots, _command_worker_pythonpath(record, existing)))
+        env['PYTHONPATH'] = filesystem.pathsep.join((*network_hook_roots, _command_worker_pythonpath(record, existing)))
     return env
 
 
@@ -2220,7 +2227,7 @@ def _command_worker_pythonpath(record: 'CapabilityRecord', existing: str) -> str
         pack_root = Path(raw).expanduser().resolve()
         builtin_root = (Path(__file__).resolve().parents[2] / 'packs' / source_pack).resolve()
         if pack_root != builtin_root:
-            return os.pathsep.join((str(pack_root), existing))
+            return filesystem.pathsep.join((str(pack_root), existing))
     return existing
 
 
@@ -2239,7 +2246,7 @@ def _resolve_credential_value(
     # process environment remains the process tier.  Shared-file lookup is
     # deliberately performed by the canonical resolver in both cases.
     if explicit:
-        environ = dict(os.environ)
+        environ = dict(filesystem.environ)
         for config_name in ("ASTRID_HOME", "ASTRID_ENV_FILE"):
             if config_name in source:
                 environ[config_name] = str(source[config_name])
@@ -2419,7 +2426,7 @@ def _network_startup_argv(argv: list[str], attempt: Path, env: Mapping[str, str]
         "hook_sha256": hashlib.sha256(_STRICT_NETWORK_HOOK_SOURCE.encode()).hexdigest(),
         "policy": str(policy_path),
         "policy_sha256": hashlib.sha256(policy_path.read_bytes()).hexdigest(),
-        "imports": [path for path in env.get("PYTHONPATH", "").split(os.pathsep) if path],
+        "imports": [path for path in env.get("PYTHONPATH", "").split(filesystem.pathsep) if path],
         "module": arguments[1],
         "broker_required": broker_required,
         "captured": "--external-source-fd" in arguments or bool(direct),
@@ -2433,7 +2440,7 @@ def _captured_worker_argv(argv: list[str]) -> list[str]:
     if "-I" in argv:
         return argv
     roots = []
-    if os.environ.get("ASTRID_HOST_EXECUTION_PROFILE") != "installed":
+    if filesystem.environ.get("ASTRID_HOST_EXECUTION_PROFILE") != "installed":
         for name in ("astrid", "runtime_protocol", "astrid_runtime_client"):
             module = sys.modules.get(name)
             if module is not None and module.__file__:
@@ -4457,18 +4464,6 @@ def _admitted_python_roots(root: Path, definition: Any) -> tuple[Path, ...]:
     return (pack_root.resolve(),)
 
 
-def _source_digest_for_roots(
-    roots: tuple[Path, ...] | list[Path], *, captured_roots: Mapping[Path, Path] | None = None,
-) -> str:
-    from astrid.core.pack.identity import pack_digest
-
-    # Relocation preserves legacy multi-root identity labels while measuring
-    # independent captured bytes with the same pack-tree-v1 identity function.
-    measured = [{"root": str(root.resolve()),
-                 "digest": pack_digest((captured_roots or {}).get(root, root).resolve())} for root in roots]
-    return measured[0]["digest"] if len(measured) == 1 else _canonical_digest(measured)
-
-
 def _run_source_digest(record: "CapabilityRecord") -> str:
     """Observe an action's live source and validate its declared import route."""
     if not record.definition.metadata.get("action_invocation"):
@@ -4538,7 +4533,7 @@ def _remove_pack_snapshot(private: Path) -> None:
     def failed_walk(error):
         raise error
 
-    for directory, _dirs, files in os.walk(private, followlinks=False, onerror=failed_walk):
+    for directory, _dirs, files in filesystem.walk(private, followlinks=False, onerror=failed_walk):
         platform.owner_only(directory)
         for name in files:
             path = Path(directory) / name
@@ -4691,9 +4686,9 @@ def _selected_pack_capture(generation, *, lease_api):
         for path, identity in inventory.items():
             if not stat.S_ISREG(identity[2]):
                 continue
-            descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+            descriptor = filesystem.open(path, filesystem.O_RDONLY | filesystem.O_NONBLOCK | filesystem.O_NOFOLLOW | filesystem.O_CLOEXEC)
             descriptors.append(descriptor)
-            info = os.fstat(descriptor)
+            info = filesystem.fstat(descriptor)
             opened_identity = (info.st_dev, info.st_ino, info.st_mode, info.st_size,
                                info.st_mtime_ns, info.st_ctime_ns)
             if opened_identity != identity:
@@ -4713,7 +4708,7 @@ def _selected_pack_capture(generation, *, lease_api):
         # Closing the last reference releases even a breaking lease, promptly
         # unblocking writers on success, admission refusal, and read errors.
         for descriptor in reversed(descriptors):
-            os.close(descriptor)
+            filesystem.close(descriptor)
 
 
 def _selected_pack_generation(
@@ -4811,40 +4806,6 @@ def _run_pack_provenance(
         "observed_digest": observed_digest,
         "modified": installed_digest != observed_digest if installed_digest is not None else None,
     }]
-
-
-def _verify_action_admission(definition: Mapping[str, Any], admission: Mapping[str, Any]) -> None:
-    """Tie Python source authority to the exact admitted whole-pack root."""
-    metadata = definition.get("metadata", {})
-    invocation = metadata.get("action_invocation") if isinstance(metadata, Mapping) else None
-    if not isinstance(invocation, Mapping) or invocation.get("kind") != "python":
-        return
-    raw_root = metadata.get("pack_root")
-    if not isinstance(raw_root, str) or not raw_root:
-        raise HostError("Python action requires an admitted pack root")
-    root = Path(raw_root).expanduser().resolve()
-    roots = tuple(Path(str(value)).expanduser().resolve() for value in admission.get("source_roots", ()))
-    if (not root.is_dir() or roots != (root,)
-            or Path(str(admission.get("source_root") or "")).expanduser().resolve() != root):
-        raise HostError("Python action pack root does not match the admitted source selection")
-    if (not admission.get("source_digest") or not admission.get("capability_digest")
-            or _capability_digest(definition) != admission["capability_digest"]):
-        raise HostError("Python action requires a matching admitted definition digest")
-    if admission.get("python_path_roots"):
-        raise HostError("Python action pack imports must use the selected canonical namespace")
-    selected = admission.get("selected_pack_map")
-    if selected is not None:
-        from astrid.core.pack.imports import validate_selected_pack_map
-
-        try:
-            selected = validate_selected_pack_map(selected, verify_digests=False,
-                                                  verified_relocations=admission.get("verified_pack_relocations"))
-        except (OSError, ValueError) as exc:
-            raise HostError(str(exc)) from exc
-        if selected.get(str(metadata.get("source_pack") or root.name)) != {
-                "root": str(root), "source_digest": admission["source_digest"]}:
-            raise HostError("Python action differs from the admitted pack map")
-
 
 
 def _verify_admitted_source(admission: Mapping[str, Any]) -> None:
@@ -6103,7 +6064,7 @@ def _configured_claim_target(raw_value: str | None = None) -> dict[str, Any] | N
     queue-wide claim behavior.
     """
     raw = (
-        os.environ.get("ASTRID_EXECUTION_TARGET_JSON", "")
+        filesystem.environ.get("ASTRID_EXECUTION_TARGET_JSON", "")
         if raw_value is None
         else raw_value
     ).strip()
@@ -6210,14 +6171,14 @@ def _publish_busy(path: Path | None, delta: int) -> None:
         _busy_active = max(0, _busy_active + delta)
         if path is None:
             return
-        record = {"pid": os.getpid(), "active": _busy_active,
+        record = {"pid": filesystem.getpid(), "active": _busy_active,
                   "updated_at": datetime.now(timezone.utc).isoformat(timespec="milliseconds")}
         try:
-            tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            tmp = path.with_name(path.name + f".{filesystem.getpid()}.tmp")
+            fd = filesystem.open(tmp, filesystem.O_WRONLY | filesystem.O_CREAT | filesystem.O_TRUNC, 0o600)
+            with filesystem.fdopen(fd, "w", encoding="utf-8") as handle:
                 json.dump(record, handle)
-            os.replace(tmp, path)
+            filesystem.replace(tmp, path)
         except OSError:
             pass  # A missing record only makes replacement more cautious.
 
@@ -6408,7 +6369,7 @@ def _local_machine(inputs: Mapping[str, Any]) -> dict[str, Any]:
     url = inputs.get("comfy_url")
     if url:
         return {"placement": "attached", "machine": "attached", "id": str(url), "lease": None, "device": None}
-    device = os.environ.get("CUDA_VISIBLE_DEVICES")
+    device = filesystem.environ.get("CUDA_VISIBLE_DEVICES")
     return {"placement": "local", "machine": "local", "id": socket.gethostname(), "lease": None,
             "device": device if device not in (None, "") else "auto"}
 
@@ -6461,7 +6422,7 @@ class GenericPackHost:
         # ASTRID_PACKS_PATH is an explicit discovery input, never an implicit
         # directory. Keep it in the same admitted root set so env-only packs
         # receive identical discovery, digest, and child import treatment.
-        for raw_root in os.environ.get(ASTRID_PACKS_PATH, "").split(os.pathsep):
+        for raw_root in filesystem.environ.get(ASTRID_PACKS_PATH, "").split(filesystem.pathsep):
             if raw_root:
                 configured_roots.append(Path(raw_root).expanduser().resolve())
         self._explicit_pack_roots = tuple(dict.fromkeys(configured_roots))
@@ -6513,9 +6474,9 @@ class GenericPackHost:
         self._runtime_restarted = False
         self._registration_refresh_blocked = False
         self.capability_matrix_path = Path(capability_matrix).expanduser().resolve() if capability_matrix else self._default_matrix_path()
-        # Keep the mapping live when the default is os.environ so test/runtime
+        # Keep the mapping live when the default is filesystem.environ so test/runtime
         # credential rotation is observed without snapshotting secret values.
-        self.credential_source = os.environ if credential_source is None else credential_source
+        self.credential_source = filesystem.environ if credential_source is None else credential_source
         # A supplied mapping is the caller's explicit credential tier.  Keep
         # process environment fallback available so shared astrid.env still
         # wins over stale process values and fills an empty mapping.
@@ -6615,7 +6576,7 @@ class GenericPackHost:
         self._claim_loop_lock = threading.Lock()
 
     @staticmethod
-    def _check_attempt_directory(path: Path, metadata: os.stat_result, *, private: bool,
+    def _check_attempt_directory(path: Path, metadata: filesystem.stat_result, *, private: bool,
                                  require_private_mode: bool = True) -> None:
         reason = None
         if not stat.S_ISDIR(metadata.st_mode):
@@ -6624,12 +6585,12 @@ class GenericPackHost:
             if private and not platform.is_owner_only(path, directory=True):
                 reason = "not owner-only"
         elif private:
-            if metadata.st_uid != os.getuid():
-                reason = f"owner uid {metadata.st_uid}, expected {os.getuid()}"
+            if metadata.st_uid != filesystem.getuid():
+                reason = f"owner uid {metadata.st_uid}, expected {filesystem.getuid()}"
             elif require_private_mode and stat.S_IMODE(metadata.st_mode) != 0o700:
                 reason = f"mode {stat.S_IMODE(metadata.st_mode):04o}, expected 0700"
-        elif metadata.st_uid not in {0, os.getuid()}:
-            reason = f"ancestor owner uid {metadata.st_uid}, expected root or {os.getuid()}"
+        elif metadata.st_uid not in {0, filesystem.getuid()}:
+            reason = f"ancestor owner uid {metadata.st_uid}, expected root or {filesystem.getuid()}"
         elif metadata.st_mode & 0o022 and not metadata.st_mode & stat.S_ISVTX:
             reason = "group/world-writable ancestor without sticky bit"
         if reason:
@@ -6648,9 +6609,9 @@ class GenericPackHost:
                 raise HostError(f"private default attempt base refused at {base}: expected an absolute path "
                                 "without '..'; repair the configured path before restarting")
             if sys.platform != "win32":
-                flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-                descriptor = os.open(current, flags)
-                GenericPackHost._check_attempt_directory(current, os.fstat(descriptor), private=False)
+                flags = filesystem.O_RDONLY | filesystem.O_DIRECTORY | filesystem.O_NOFOLLOW
+                descriptor = filesystem.open(current, flags)
+                GenericPackHost._check_attempt_directory(current, filesystem.fstat(descriptor), private=False)
             for part in base.parts[1:]:
                 current /= part
                 private = private_root is not None and (current == private_root or private_root in current.parents)
@@ -6662,7 +6623,7 @@ class GenericPackHost:
                                 platform.private_directory(current)
                                 created = True
                         else:
-                            os.mkdir(part, mode=0o700, dir_fd=descriptor)
+                            filesystem.mkdir(part, mode=0o700, dir_fd=descriptor)
                             created = True
                     except FileExistsError:
                         pass
@@ -6674,18 +6635,18 @@ class GenericPackHost:
                 GenericPackHost._check_attempt_directory(
                     current, metadata, private=private or created, require_private_mode=not tighten)
                 if descriptor is not None:
-                    child = os.open(part, flags, dir_fd=descriptor)
-                    os.close(descriptor)
+                    child = filesystem.open(part, flags, dir_fd=descriptor)
+                    filesystem.close(descriptor)
                     descriptor = child
-                    opened = os.fstat(descriptor)
+                    opened = filesystem.fstat(descriptor)
                     GenericPackHost._check_attempt_directory(
                         current, opened, private=private or created, require_private_mode=not tighten)
                     if (opened.st_dev, opened.st_ino) != (metadata.st_dev, metadata.st_ino):
                         raise HostError(f"private default attempt base refused at {current}: swapped identity; "
                                         "remove the replacement path and restart")
                     if tighten and stat.S_IMODE(opened.st_mode) != 0o700:
-                        os.fchmod(descriptor, 0o700)
-                        repaired = os.fstat(descriptor)
+                        filesystem.fchmod(descriptor, 0o700)
+                        repaired = filesystem.fstat(descriptor)
                         GenericPackHost._check_attempt_directory(current, repaired, private=True)
                         after = current.lstat()
                         if ((repaired.st_dev, repaired.st_ino) != (opened.st_dev, opened.st_ino)
@@ -6708,7 +6669,7 @@ class GenericPackHost:
                             "repair or remove this path before restarting") from exc
         finally:
             if descriptor is not None:
-                os.close(descriptor)
+                filesystem.close(descriptor)
 
     @staticmethod
     def _ensure_private_attempt_directory(base: Path, *, private_root: Path | None = None) -> tuple[int, int]:
@@ -6768,7 +6729,7 @@ class GenericPackHost:
                 if descriptor is None:
                     platform.private_directory(root)
                 else:
-                    os.mkdir(name, mode=0o700, dir_fd=descriptor)
+                    filesystem.mkdir(name, mode=0o700, dir_fd=descriptor)
                 after = base.lstat()
                 if (after.st_dev, after.st_ino) != expected:
                     raise HostError(f"private default attempt base refused at {base}: swapped identity; "
@@ -7375,7 +7336,7 @@ class GenericPackHost:
 
         try:
             fetched = run_on_machine(machine, job, destination=output_root, cancelled=cancelled,
-                                     poll_seconds=float(os.environ.get("ASTRID_MACHINE_POLL_SECONDS") or 5.0),
+                                     poll_seconds=float(filesystem.environ.get("ASTRID_MACHINE_POLL_SECONDS") or 5.0),
                                      on_claim=claimed, on_failure=failed)
         finally:
             # Success and failure both carry the one timing block (release is done by now).
@@ -7394,7 +7355,7 @@ class GenericPackHost:
         observe = getattr(bindings, "observe", None)
         if not callable(observe):
             return
-        every = float(os.environ.get("ASTRID_MACHINE_LIVENESS_SECONDS") or 60.0)
+        every = float(filesystem.environ.get("ASTRID_MACHINE_LIVENESS_SECONDS") or 60.0)
         if now < getattr(owner, "_machines_observed_at", float("-inf")) + every:
             return
         owner._machines_observed_at = now
@@ -7415,7 +7376,7 @@ class GenericPackHost:
                 if not callable(factory):
                     raise HostError("target provider has no retained host binding")
                 owner._target_bindings = factory(
-                    pack_roots=owner.pack_roots, holds=owner.warm_holds, environ=os.environ,
+                    pack_roots=owner.pack_roots, holds=owner.warm_holds, environ=filesystem.environ,
                     credentials=lambda name: _resolve_credential_value(
                         owner.credential_source, name, explicit=owner._credential_source_is_explicit),
                 )
@@ -7804,7 +7765,7 @@ class GenericPackHost:
         """
         from astrid.core.rendering import remotion_runtime as runtime
 
-        env = os.environ
+        env = filesystem.environ
         try:
             context = runtime.probe_context(environment=env, python_executable=sys.executable)
             context["registry_context"] = runtime._registry_context(env, generator=False)
@@ -7860,11 +7821,15 @@ class GenericPackHost:
             if context is not None and prior is not None and prior[0] == context:
                 owner._remotion_full_preflight.pop(capability_id, None)
 
-    def preflight(self, capability_id: str | None = None) -> tuple[CapabilityRecord, ...]:
-        """Full readiness validation for initial/explicit registration or work."""
-        return self._preflight(capability_id, full_remotion=not (
-            capability_id is None and getattr(self, "_defer_startup_remotion", False)
-        ))
+    def preflight(
+        self, capability_id: str | None = None, *, full_remotion: bool | None = None,
+    ) -> tuple[CapabilityRecord, ...]:
+        """Readiness validation, optionally deferring the Remotion toolchain check."""
+        if full_remotion is None:
+            full_remotion = not (
+                capability_id is None and getattr(self, "_defer_startup_remotion", False)
+            )
+        return self._preflight(capability_id, full_remotion=full_remotion)
 
     def _preflight(self, capability_id: str | None = None, *, full_remotion: bool) -> tuple[CapabilityRecord, ...]:
         from astrid.core.generation.gpu_environment import windows_gpu_status
@@ -7996,7 +7961,7 @@ class GenericPackHost:
                             "remotion" not in record.preflight
                             or record.preflight["remotion"].get("pending")
                         ) else {
-                            "ok": False,
+                            "ok": False, "pending": True,
                             "reason": "full Remotion validation required for current host context",
                         }
                     )
@@ -8054,7 +8019,11 @@ class GenericPackHost:
             ready = all(
                 value is True or (isinstance(value, dict) and value.get("ok") is True)
                 for name, value in checks.items()
-                if not (name == "remotion" and adapter.remotion == "selected")
+                if not (
+                    name == "remotion"
+                    and adapter.remotion == "selected"
+                    and (not full_remotion or checks[name].get("gates") == REMOTION_GATE_DESCRIPTION)
+                )
             )
             updated[record.id] = CapabilityRecord(**{**record.__dict__, "preflight": checks, "ready": ready})
         self.capabilities = updated
@@ -9788,7 +9757,7 @@ class GenericPackHost:
         allow_runtime_connection: bool = True,
         align: str | None = None,
         generation_entry: str | None = None,
-        managed_preparation: Mapping[str, Any] | None = None,
+        managed_preparation: Mapping[str, Any] | None = None, remotion_selected: bool | None = None, deferred_readiness: list | None = None,
     ) -> tuple[dict[str, str], dict[str, str]]:
         """Build a redacted, manifest-scoped child environment.
 
@@ -9796,7 +9765,10 @@ class GenericPackHost:
         callers clear it in their ``finally`` block.  No credential is placed
         in request JSON, evidence, or diagnostics.
         """
-        if _record_may_render(record):
+        defer = record.id == "rendering.timeline_visualize" and deferred_readiness is not None
+        if defer:
+            _defer_readiness(self, record, attempt, deferred_readiness, locals())
+        if _record_may_render(record) and remotion_selected is not False and not defer:
             from astrid.core.rendering.remotion_runtime import ensure_remotion_validation
 
             ensure_remotion_validation()
@@ -9813,12 +9785,7 @@ class GenericPackHost:
             )
         }
         explicit = dict(explicit_env or {})
-        if record.definition.metadata.get("action_invocation"):
-            explicit["ASTRID_ACTION_ID"] = record.id
-            explicit["ASTRID_ACTION_ENV_ALLOWLIST"] = json.dumps(
-                list(declared), separators=(",", ":")
-            )
-        explicit.pop("ASTRID_VIBECOMFY_EXECUTION_REQUEST_JSON", None)
+        _prepare_action_environment(record, declared, explicit)
         # A worker may deliberately execute a qualified, local VibeComfy
         # snapshot rather than the normal published dependency pin.  The
         # candidate is selected only by the digest-bound readiness profile; never
@@ -9848,13 +9815,13 @@ class GenericPackHost:
                 explicit[MODEL_ROOT_BINDING_ENV] = json.dumps(
                     model_root_binding.as_dict(), sort_keys=True, separators=(",", ":")
                 )
-                receipt_dir = os.environ.get(MODEL_ROOT_QUALIFICATION_RECEIPT_DIR_ENV)
+                receipt_dir = filesystem.environ.get(MODEL_ROOT_QUALIFICATION_RECEIPT_DIR_ENV)
                 if receipt_dir:
                     explicit[MODEL_ROOT_QUALIFICATION_RECEIPT_DIR_ENV] = receipt_dir
-            elif os.environ.get(LOCAL_ENGINE_HOST_ENV):
+            elif filesystem.environ.get(LOCAL_ENGINE_HOST_ENV):
                 # Local placement without a readiness profile: the binding is attested by
                 # the installed engine's own receipt, never by a profile or the ambient env.
-                explicit.update(self._local_engine_model_root_env(os.environ[LOCAL_ENGINE_HOST_ENV]))
+                explicit.update(self._local_engine_model_root_env(filesystem.environ[LOCAL_ENGINE_HOST_ENV]))
             candidate = profile.get("vibecomfy_candidate") if isinstance(profile, Mapping) else None
             if isinstance(candidate, Mapping) and candidate.get("kind") == "local_snapshot":
                 revision = candidate.get("revision")
@@ -9965,7 +9932,7 @@ class GenericPackHost:
                     env["ASTRID_NETWORK_POLICY"] = json.dumps(policy, sort_keys=True, separators=(",", ":"))
             else:
                 env["ASTRID_NETWORK_ADMISSION"] = json.dumps(dict(admission or {}), sort_keys=True, separators=(",", ":"))
-            env["PYTHONPATH"] = str(hook_root) + os.pathsep + env.get("PYTHONPATH", "")
+            env["PYTHONPATH"] = str(hook_root) + filesystem.pathsep + env.get("PYTHONPATH", "")
             proxy = policy.get("proxy")
             if isinstance(proxy, str) and proxy:
                 parsed_proxy = urlsplit(proxy)
@@ -10001,6 +9968,7 @@ class GenericPackHost:
                 env.pop(name, None)
         if ASTRID_REMOTION_VALIDATION_ROLE in env:
             env[ASTRID_REMOTION_VALIDATION_ROLE] = "worker"
+        if ASTRID_REMOTION_VALIDATION_ROLE in env and not defer:
             # Verify the launch-known import context without replacing the
             # actual command environment's host-installed network-policy hook.
             readiness_env = dict(env)
@@ -10009,7 +9977,7 @@ class GenericPackHost:
                 installed_hook = str(hook_root)
                 if readiness_path == installed_hook:
                     readiness_path = ''
-                elif readiness_path.startswith(installed_hook + os.pathsep):
+                elif readiness_path.startswith(installed_hook + filesystem.pathsep):
                     readiness_path = readiness_path[len(installed_hook) + 1:]
                 else:
                     raise HostError('host network hook context differs before readiness validation')
@@ -10019,7 +9987,7 @@ class GenericPackHost:
                 readiness_env['PYTHONPATH'] = readiness_path
             else:
                 readiness_env.pop('PYTHONPATH', None)
-            installed = os.environ.get('ASTRID_HOST_EXECUTION_PROFILE') == 'installed'
+            installed = filesystem.environ.get('ASTRID_HOST_EXECUTION_PROFILE') == 'installed'
             selected = (selected_command_map if readiness_worker_kind == 'command'
                         else (admission or {}).get('selected_pack_map') or None)
             relocations = (selected_command_relocations if readiness_worker_kind == 'command'
@@ -10443,15 +10411,16 @@ class GenericPackHost:
         package_parent = str(Path(__file__).resolve().parents[3])
         selected_map = ((admission or {}).get("selected_pack_map") or self._selected_pack_map(record)) if record.definition.metadata.get("action_invocation") else None
         selected_relocations = (admission or {}).get("verified_pack_relocations", {}) if selected_map is not None else None
+        deferred_readiness = []
         env, secrets = self._child_environment(
             record,
-            attempt,
+            attempt, **({"deferred_readiness": deferred_readiness} if record.id == "rendering.timeline_visualize" else {}),
             authority_context=authority_context,
             admission=admission,
             network_broker=network_broker,
             align=align,
             generation_entry=generation_entry,
-            managed_preparation=managed_preparation,
+            managed_preparation=managed_preparation, remotion_selected=_remotion_selected(record, inputs),
             readiness_worker_kind="command",
             selected_command_map=selected_map,
             selected_command_relocations=selected_relocations,
@@ -10461,8 +10430,8 @@ class GenericPackHost:
             ),
             allow_runtime_connection=allow_runtime_connection and child_bridge is None,
             explicit_env={
-                **({} if os.environ.get('ASTRID_HOST_EXECUTION_PROFILE') == 'installed' else {
-                    "PYTHONPATH": os.pathsep.join((package_parent, *_dependency_pythonpath())),
+                **({} if filesystem.environ.get('ASTRID_HOST_EXECUTION_PROFILE') == 'installed' else {
+                    "PYTHONPATH": filesystem.pathsep.join((package_parent, *_dependency_pythonpath())),
                 }),
                 ASTRID_INTERNAL_INVOCATION: "1",
                 **binding.env,
@@ -10493,11 +10462,11 @@ class GenericPackHost:
         if network_hook_roots:
             hook_prefix = network_hook_roots[0]
             inherited_path = env.get('PYTHONPATH', '')
-            if inherited_path != hook_prefix and not inherited_path.startswith(hook_prefix + os.pathsep):
+            if inherited_path != hook_prefix and not inherited_path.startswith(hook_prefix + filesystem.pathsep):
                 raise HostError('host network hook context differs before command dispatch')
         env = _worker_import_environment(record, env, kind='command', selected=selected_map, relocations=selected_relocations,
                                           network_hook_roots=network_hook_roots,
-                                          installed=os.environ.get('ASTRID_HOST_EXECUTION_PROFILE') == 'installed')
+                                          installed=filesystem.environ.get('ASTRID_HOST_EXECUTION_PROFILE') == 'installed')
         cwd = _confined_cwd(
             binding.cwd,
             attempt=attempt,
@@ -10551,8 +10520,8 @@ class GenericPackHost:
             worker_index = argv.index("astrid.core.execution.generic_host_worker") + 1
             argv[worker_index:worker_index] = ["--external-source-fd", str(source_channel.fileno())]
             # The descriptor proves Runtime selection/custody; execution reads raw source.
-            if os.environ.get('ASTRID_HOST_EXECUTION_PROFILE') != 'installed':
-                env["PYTHONPATH"] = os.pathsep.join((*network_hook_roots, package_parent, *_dependency_pythonpath()))
+            if filesystem.environ.get('ASTRID_HOST_EXECUTION_PROFILE') != 'installed':
+                env["PYTHONPATH"] = filesystem.pathsep.join((*network_hook_roots, package_parent, *_dependency_pythonpath()))
         if selected_command:
             control = {"pack_id": str(record.definition.metadata["source_pack"]), "root": str(pack_root),
                        "source_digest": (admission or {}).get("source_digest") or _source_digest_for_roots((pack_root,)),
@@ -10575,14 +10544,13 @@ class GenericPackHost:
                 argv[worker_index:worker_index] = ["--external-source-fd", str(source_channel.fileno())]
             # Keep the host-created network hook visible to strict startup, as
             # invoke_capability does; arbitrary child PYTHONPATH stays excluded.
-            if os.environ.get('ASTRID_HOST_EXECUTION_PROFILE') != 'installed':
-                env["PYTHONPATH"] = os.pathsep.join((*network_hook_roots, package_parent, *_dependency_pythonpath()))
+            if filesystem.environ.get('ASTRID_HOST_EXECUTION_PROFILE') != 'installed':
+                env["PYTHONPATH"] = filesystem.pathsep.join((*network_hook_roots, package_parent, *_dependency_pythonpath()))
         remotion_lease = None
         if record.id == "rendering.timeline_visualize":
             if not argv or Path(argv[0]).resolve() != Path(sys.executable).resolve():
                 raise HostError("renderer command requires the admitted Python interpreter")
-            remotion_lease = self._renderer_task_lease(
-                env, attempt, source=getattr(prepared_inputs, "timeline_source", None))
+            remotion_lease = _command_visualize_lease(self, env, attempt, prepared_inputs, deferred_readiness)
         import_receipt = None
         if record.id == "vibecomfy.validate":
             from ._child_import_receipt import ChildImportReceipt
@@ -10871,7 +10839,7 @@ class GenericPackHost:
         network_broker_required: bool = False,
         storage_estimate: Mapping[str, int] | None = None,
         child_bridge: Any | None = None,
-        captured_record: CapabilityRecord | None = None,
+        captured_record: CapabilityRecord | None = None, deferred_readiness: list | None = None,
     ) -> Any:
         """Run one pack capability in a dedicated child process.
 
@@ -10956,7 +10924,7 @@ class GenericPackHost:
             python_roots=tuple(import_roots), network_hook_roots=network_hook_roots,
             selected=(admission or {}).get('selected_pack_map') or None,
             relocations=(admission or {}).get('verified_pack_relocations'),
-            installed=os.environ.get('ASTRID_HOST_EXECUTION_PROFILE') == 'installed')
+            installed=filesystem.environ.get('ASTRID_HOST_EXECUTION_PROFILE') == 'installed')
         secret_values = {
             key: value for key, value in env.items()
             if key.upper().endswith(("_KEY", "_TOKEN", "_SECRET", "_PASSWORD", "_CREDENTIAL"))
@@ -10979,8 +10947,8 @@ class GenericPackHost:
                 argv[worker_index:worker_index] = ["--external-source-fd", str(source_channel.fileno())]
         try:
             if capability_kind == "executor" and capability_id == "rendering.timeline_visualize":
-                remotion_lease = self._renderer_task_lease(env, attempt_path)
-                inherited_fds = (remotion_lease.inherited_fd(),)
+                remotion_lease = _invoke_visualize_lease(self, env, attempt_path, deferred_readiness)
+                inherited_fds += (remotion_lease.inherited_fd(),)
                 payload["remotion_host_fd"] = remotion_lease.inherited_fd()
             request_path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
             if child_bridge is not None:
@@ -12513,7 +12481,7 @@ class GenericPackHost:
             if capability_id == "wan2gp.generate_video":
                 from astrid.core.generation.availability import require_action_available
                 require_action_available(capability_id)
-            self.preflight(capability_id)
+            _render_preflight(self, capability_id, record, task_data, _task_selector)
             live_record = self.capabilities[capability_id]
             record = (replace(captured_record, preflight=live_record.preflight, ready=live_record.ready)
                       if captured_record is not None else live_record)
@@ -12629,23 +12597,9 @@ class GenericPackHost:
         # Every network attempt gets a fresh host-issued nonce.  It is part of
         # the immutable admission presented to an observable broker, so a
         # handshake captured from another task cannot be replayed.
-        network_admission = {
-            "task_id": task_id,
-            "attempt_id": attempt_id,
-            "fence": fence,
-            "capability_digest": (_capability_digest(record.definition.to_dict())
-                                  if captured_record is not None else record.capability_digest),
-            "source_digest": execution_source_digest or run_source_digest,
-            "dependency_digest": record.dependency_digest,
-            "selected_pack_map": (captured_pack_map if captured_pack_map is not None
-                                  else self._selected_pack_map(record)),
-            "verified_pack_relocations": verified_pack_relocations,
-            "version": record.definition.version,
-            "source_root": str(record.source_root),
-            "source_roots": [str(root) for root in _admitted_source_roots(record.source_root, record.definition)],
-            "network_nonce": secrets_module.token_urlsafe(24),
-            "allowed_routes": list((_network_policy(record) or {}).get("allowed_routes", (_network_policy(record) or {}).get("allowed_destinations", ()))),
-        }
+        network_admission = _network_admission(self, task_id, attempt_id, fence, record, captured_record,
+                                               execution_source_digest, run_source_digest, captured_pack_map,
+                                               verified_pack_relocations)
         cancel_signal = _terminal["cancel_signal"]
         managed_adapter = _ManagedTaskAdapter(
             cancel_signal,
@@ -13033,7 +12987,7 @@ class GenericPackHost:
                 def input_nodes(paths):
                     nodes = {}
                     for path in paths:
-                        info = os.lstat(path)
+                        info = filesystem.lstat(path)
                         if not stat.S_ISREG(info.st_mode):
                             raise HostError("managed generation input was replaced")
                         nodes[path] = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink)
@@ -13208,6 +13162,11 @@ class GenericPackHost:
                     process_census=lambda: bool(self._active_processes),
                 )
             if renderer_selection is not None and not inputs.get("selector"):
+                if _route_omitted_selector(renderer_selection, inputs.get("timeline")):
+                    record = _refresh_render_record(self, capability_id)
+                    _terminal["record"] = record
+                    renderer_selection = _recompute_render_selection(record, task_data, _renderer_selection)
+                    _route_omitted_selector(renderer_selection, inputs.get("timeline"))
                 # The child never relies on its own default renderer.
                 inputs["selector"] = renderer_selection["selector"]
             _iteration_video_discovery(
@@ -13464,8 +13423,9 @@ class GenericPackHost:
                     if private_runtime_context:
                         worker_admission = {key: value for key, value in network_admission.items()
                                             if key not in {"task_id", "attempt_id", "fence", "network_nonce", "allowed_routes"}}
+                    deferred_readiness = []
                     worker_env, worker_secrets = self._child_environment(
-                        record, root, admission=network_admission, network_broker=network_broker,
+                        record, root, admission=network_admission, network_broker=network_broker, **({"deferred_readiness": deferred_readiness} if record.id == "rendering.timeline_visualize" else {}),
                         allow_runtime_connection=not private_runtime_context)
                     try:
                         result = self.invoke_capability(
@@ -13485,7 +13445,7 @@ class GenericPackHost:
                             cancelled=cancelled,
                             definition=record.definition.to_dict(),
                             admission=worker_admission,
-                            child_env=worker_env,
+                            child_env=worker_env, **({"deferred_readiness": deferred_readiness} if record.id == "rendering.timeline_visualize" else {}),
                             require_network_startup=private_runtime_context and _network_policy(record) is not None,
                             network_broker_required=network_broker is not None,
                             storage_estimate=storage_estimate,
@@ -14077,7 +14037,7 @@ class GenericPackHost:
                 write_evidence_status(
                     self.evidence_status_path,
                     {
-                        "pid": os.getpid(),
+                        "pid": filesystem.getpid(),
                         **self._evidence_observation_binding,
                         "observation_kind": "measured_live_evidence_budget",
                         **budget.live_observation(),
@@ -14466,7 +14426,7 @@ class GenericPackHost:
                 try:
                     metadata = legacy.lstat()
                     if (not stat.S_ISDIR(metadata.st_mode)
-                            or (sys.platform != "win32" and (metadata.st_uid != os.getuid()
+                            or (sys.platform != "win32" and (metadata.st_uid != filesystem.getuid()
                                 or metadata.st_mode & 0o022))):
                         raise ValueError("unsafe ownership, mode or type")
                 except (OSError, ValueError) as exc:
@@ -15103,7 +15063,7 @@ def _write_ready_marker(path: Path, payload: Mapping[str, Any]) -> None:
         return _json_safe(value)
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temporary = path.with_name(f".{path.name}.{filesystem.getpid()}.tmp")
     temporary.write_text(
         json.dumps(dict(payload), sort_keys=True, default=structured),
         encoding="utf-8",
@@ -15395,21 +15355,21 @@ def _handoff_read_protected_json(scope: Path, name: str, *, limit: int = 1_048_5
     if (not scope.is_dir() or not owned_by_current_user(scope, scope_info, forbidden=0o077)):
         raise HostError("handoff evidence scope is not owner-only")
     path = scope / name
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    descriptor = filesystem.open(path, filesystem.O_RDONLY | getattr(filesystem, "O_NOFOLLOW", 0))
     try:
-        info = os.fstat(descriptor)
+        info = filesystem.fstat(descriptor)
         if (not stat.S_ISREG(info.st_mode) or not owned_by_current_user(descriptor, info, forbidden=0o077) or info.st_size <= 0 or info.st_size > limit):
             raise HostError("handoff evidence file is not bounded owner-only state")
         chunks = bytearray()
         while len(chunks) <= limit:
-            part = os.read(descriptor, min(65536, limit + 1 - len(chunks)))
+            part = filesystem.read(descriptor, min(65536, limit + 1 - len(chunks)))
             if not part:
                 break
             chunks.extend(part)
         if len(chunks) > limit:
             raise HostError("handoff evidence file exceeds its bound")
     finally:
-        os.close(descriptor)
+        filesystem.close(descriptor)
     try:
         value = json.loads(
             bytes(chunks).decode("utf-8"),
@@ -15427,14 +15387,14 @@ def _handoff_read_protected_json(scope: Path, name: str, *, limit: int = 1_048_5
 def _handoff_read_private_bytes(path: Path, *, limit: int) -> bytes:
     if not path.is_absolute() or path.is_symlink() or any(parent.is_symlink() for parent in path.parents):
         raise HostError("handoff protected file path is unsafe")
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    descriptor = filesystem.open(path, filesystem.O_RDONLY | getattr(filesystem, "O_NOFOLLOW", 0))
     try:
-        info = os.fstat(descriptor)
+        info = filesystem.fstat(descriptor)
         if (not stat.S_ISREG(info.st_mode) or not owned_by_current_user(descriptor, info, forbidden=0o077) or info.st_size <= 0 or info.st_size > limit):
             raise HostError("handoff protected file is not bounded owner-only state")
         chunks = bytearray()
         while len(chunks) <= limit:
-            part = os.read(descriptor, min(65536, limit + 1 - len(chunks)))
+            part = filesystem.read(descriptor, min(65536, limit + 1 - len(chunks)))
             if not part:
                 break
             chunks.extend(part)
@@ -15442,7 +15402,7 @@ def _handoff_read_private_bytes(path: Path, *, limit: int) -> bytes:
             raise HostError("handoff protected file exceeds its bound")
         return bytes(chunks)
     finally:
-        os.close(descriptor)
+        filesystem.close(descriptor)
 
 
 def _handoff_journal_base(value: Any, binding: Mapping[str, Any], binding_digest: str) -> bool:
@@ -15638,10 +15598,10 @@ class LocalExecutionPreparation:
                 raise HostError("host handoff custody scope is not owner-only")
             journal = scope / "host-handoff-state.json"
             lock_path = scope / "host-handoff-state.lock"
-            lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            lock_fd = filesystem.open(lock_path, filesystem.O_CREAT | filesystem.O_RDWR | getattr(filesystem, "O_NOFOLLOW", 0), 0o600)
             if sys.platform == "win32":
                 platform.owner_only(lock_fd)
-            lock_stat = os.fstat(lock_fd)
+            lock_stat = filesystem.fstat(lock_fd)
             if (not stat.S_ISREG(lock_stat.st_mode) or lock_stat.st_nlink != 1
                     or not owned_by_current_user(lock_fd, lock_stat, forbidden=0o077)):
                 raise HostError("host handoff lock file is not owner-only")
@@ -15654,7 +15614,7 @@ class LocalExecutionPreparation:
             return True
         except (OSError, HostError, ImportError):
             if lock_fd is not None:
-                os.close(lock_fd)
+                filesystem.close(lock_fd)
             return False
 
     def attach_claim_host(self, host: "GenericPackHost") -> None:
@@ -15754,7 +15714,7 @@ class LocalExecutionPreparation:
         if (not isinstance(expected_processes, Mapping)
                 or observed.get("processes") != expected_processes
                 or observed.get("session_config_digest") != profile["session_config_digest"]
-                or expected_processes.get("host") != {"pid": os.getpid(), "birth_id": process_birth_identity()}
+                or expected_processes.get("host") != {"pid": filesystem.getpid(), "birth_id": process_birth_identity()}
 ):
             raise HostError("producer session incarnation changed")
         # First supported configuration: one default model directory, with
@@ -15906,7 +15866,7 @@ class LocalExecutionPreparation:
             and grant.get("channel_id") == self.channel_id
             and grant.get("executor_incarnation") == binding.get("executor_incarnation")
             and grant.get("evidence_digest") == binding.get("launch_evidence_digest")
-            and grant.get("host") == {"pid": os.getpid(), "birth_id": process_birth_identity()}
+            and grant.get("host") == {"pid": filesystem.getpid(), "birth_id": process_birth_identity()}
             and owner.get("runtime_instance_id") == binding.get("original_owner_epoch")
             and owner.get("coordinator_epoch") == binding.get("original_owner_epoch")
         )
@@ -16562,7 +16522,7 @@ class LocalExecutionPreparation:
         if not self._handoff_journal_ready or path is None:
             return False
         parent = path.parent
-        temporary = parent / f".host-handoff-state.{os.getpid()}.{secrets_module.token_hex(8)}.tmp"
+        temporary = parent / f".host-handoff-state.{filesystem.getpid()}.{secrets_module.token_hex(8)}.tmp"
         record = {
             "version": "runtime.local-execution-handoff-journal/v1",
             "writer_incarnation": f"{reply['host']['pid']}:{reply['host']['birth_id']}",
@@ -16575,29 +16535,29 @@ class LocalExecutionPreparation:
         encoded = _handoff_canonical(record)
         descriptor = None
         try:
-            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            descriptor = filesystem.open(temporary, filesystem.O_WRONLY | filesystem.O_CREAT | filesystem.O_EXCL | getattr(filesystem, "O_NOFOLLOW", 0), 0o600)
             if sys.platform == "win32":
                 platform.owner_only(descriptor)
             view = memoryview(encoded)
             while view:
-                written = os.write(descriptor, view)
+                written = filesystem.write(descriptor, view)
                 if written <= 0:
                     raise OSError("short host handoff journal write")
                 view = view[written:]
-            os.fsync(descriptor)
-            os.close(descriptor)
+            filesystem.fsync(descriptor)
+            filesystem.close(descriptor)
             descriptor = None
-            os.replace(temporary, path)
+            filesystem.replace(temporary, path)
             if _is_posix():
-                directory_fd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+                directory_fd = filesystem.open(parent, filesystem.O_RDONLY | getattr(filesystem, "O_DIRECTORY", 0))
                 try:
-                    os.fsync(directory_fd)
+                    filesystem.fsync(directory_fd)
                 finally:
-                    os.close(directory_fd)
+                    filesystem.close(directory_fd)
             return True
         except OSError:
             if descriptor is not None:
-                os.close(descriptor)
+                filesystem.close(descriptor)
             try:
                 temporary.unlink()
             except OSError:
@@ -16613,7 +16573,7 @@ class LocalExecutionPreparation:
         from astrid.core.execution.custody_broker import default_process_identity
 
         binding = request["binding"]
-        identity = default_process_identity(os.getpid())
+        identity = default_process_identity(filesystem.getpid())
         if identity is None:
             raise HostError("handoff host process identity is unavailable")
         host = {key: identity[key] for key in ("pid", "birth_id", "uid")}
@@ -16850,7 +16810,7 @@ class LocalExecutionPreparation:
             result = {"version": _LOCAL_PREPARATION_VERSION, "status": "prepared",
                 "execution_mode": "host_only_cpu", "operation_id": self.operation_id, "channel_id": self.channel_id,
                 "owner_epoch": request["owner_epoch"], "session_config_digest": profile["session_config_digest"],
-                "processes": {"host": {"pid": os.getpid(), "birth_id": process_birth_identity()}}}
+                "processes": {"host": {"pid": filesystem.getpid(), "birth_id": process_birth_identity()}}}
             self.result = result
             return json.loads(json.dumps(result))
 
@@ -16880,7 +16840,7 @@ class LocalExecutionPreparation:
         # Verification authenticates the original Runtime actor and exact host
         # token. The host never adopts authority over its own parent.
         reference_target = capabilities["host"]["target"]
-        if reference_target.get("pid") != os.getpid() or reference_target.get("birth_id") != process_birth_identity():
+        if reference_target.get("pid") != filesystem.getpid() or reference_target.get("birth_id") != process_birth_identity():
             raise HostError("host-only cleanup reference targets another incarnation")
         intent = _handoff_digest(dict(request))
         with self._lock:
@@ -17401,7 +17361,7 @@ class _NativeEngineGraph:
         root = Path(launch["session_root"])
         for role in ("engine", "engine_listener"):
             executable = Path(profile[role + "_executable"])
-            if (not executable.is_absolute() or not executable.is_file() or not os.access(executable, os.X_OK)
+            if (not executable.is_absolute() or not executable.is_file() or not filesystem.access(executable, filesystem.X_OK)
                     or "sha256:" + hashlib.sha256(executable.read_bytes()).hexdigest() != profile[role + "_artifact_digest"]):
                 raise HostError("selected engine executable artifact differs")
         adapter_path = Path(engine_adapter.__file__).absolute()
@@ -17450,7 +17410,7 @@ class _NativeEngineGraph:
                    "listener_wrapper_executable": profile["engine_executable"],
                    "listener_registration": self.listener.child_environment(launch["listener_argv"], start_new_session=False)}
         argv = [profile["engine_executable"], str(adapter_path), json.dumps(payload, sort_keys=True, separators=(",", ":"))]
-        env = {key: value for key, value in os.environ.items() if key in {"PATH", "LANG", "LC_ALL", "LC_CTYPE", "PYTHONPATH", "CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES", "COMFYUI_PATH"}}
+        env = {key: value for key, value in filesystem.environ.items() if key in {"PATH", "LANG", "LC_ALL", "LC_CTYPE", "PYTHONPATH", "CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES", "COMFYUI_PATH"}}
         env.update(self.engine.child_environment(argv, start_new_session=True))
         with (root / "daemon.log").open("xb") as log:
             self._engine_spawn_started = True
@@ -17497,7 +17457,7 @@ class _NativeEngineGraph:
                 except OSError as exc:
                     raise HostError("engine install receipt is unreadable") from exc
                 self.readiness_profile = {"engine_identity": identity}
-                return {"processes": {"host": {"pid": os.getpid(), "birth_id": process_birth_identity()},
+                return {"processes": {"host": {"pid": filesystem.getpid(), "birth_id": process_birth_identity()},
                                       "engine": {"pid": self.process.pid, "birth_id": self.process._astrid_process_birth},
                                       "engine_listener": {"pid": listener_pid, "birth_id": registration["identity"]["birth_id"]}},
                         "engine_binding": {"supervisor_pid": self.process.pid, "listener_pid": listener_pid,
@@ -17661,7 +17621,7 @@ class _NativeEngineGraph:
         measured = self._measure_registry(Path(self.profile["engine_launch"]["session_root"]), self._launch_nonce, listener_pid)
         if measured is None:
             raise HostError("prepared engine readiness registry is incomplete")
-        return {"processes": {"host": {"pid": os.getpid(), "birth_id": process_birth_identity()},
+        return {"processes": {"host": {"pid": filesystem.getpid(), "birth_id": process_birth_identity()},
                               "engine": {"pid": self.process.pid, "birth_id": self.process._astrid_process_birth},
                               "engine_listener": {"pid": listener_pid, "birth_id": self.listener.registration["identity"]["birth_id"]}},
                 "engine_binding": {"supervisor_pid": self.process.pid, "listener_pid": listener_pid, "listener_parent_pid": self.process.pid, "socket_owner_pid": listener_pid},
@@ -17903,7 +17863,7 @@ def _await_worker_activation(
         if (
             not isinstance(host, dict)
             or set(host) != {"pid", "birth_id"}
-            or host["pid"] != os.getpid()
+            or host["pid"] != filesystem.getpid()
             or host["birth_id"] != actual_birth
         ):
             raise HostError("parked activation host process identity is invalid")
@@ -17915,7 +17875,7 @@ def _await_worker_activation(
                 "grant": {key: grant[key] for key in (
                     "activation_id", "credential_file", "executor_incarnation", "evidence_digest",
                 )},
-                "host": {"pid": os.getpid(), "birth_id": actual_birth},
+                "host": {"pid": filesystem.getpid(), "birth_id": actual_birth},
             }
             _send_activation_frame(control, request)
             receipt = _read_activation_frame(control)
@@ -17966,12 +17926,12 @@ def _await_worker_activation_socket(
     existing SSH command boundary and sends the same bounded activation frame
     used by local parked hosts.
     """
-    if os.name == "nt":
+    if filesystem.name == "nt":
         raise HostError("parked activation socket is unavailable on Windows")
     path = Path(socket_path).expanduser()
     if not path.is_absolute() or str(path) != socket_path or path.is_symlink():
         raise HostError("parked activation socket path must be canonical and absolute")
-    if len(os.fsencode(path)) >= 108:
+    if len(filesystem.fsencode(path)) >= 108:
         raise HostError("parked activation socket path exceeds the Linux Unix-socket limit")
     parent = path.parent
     for ancestor in (parent, *parent.parents):
@@ -17980,7 +17940,7 @@ def _await_worker_activation_socket(
     if path.exists():
         raise HostError("parked activation socket path already exists")
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    created: os.stat_result | None = None
+    created: filesystem.stat_result | None = None
     try:
         parent.mkdir(mode=0o700)
         parent_info = parent.stat()
@@ -18242,10 +18202,10 @@ def _cli_impl(managed_shutdowns: list[Any]) -> int:
         ASTRID_REMOTION_VALIDATION_ROLE,
     )
 
-    declared_validation = os.environ.get(ASTRID_REMOTION_VALIDATION_LAUNCH)
+    declared_validation = filesystem.environ.get(ASTRID_REMOTION_VALIDATION_LAUNCH)
     if declared_validation != args.remotion_validation_launch_id:
         parser.error("Remotion readiness reference belongs to a foreign launch")
-    if declared_validation and os.environ.get(ASTRID_REMOTION_VALIDATION_ROLE) != "host":
+    if declared_validation and filesystem.environ.get(ASTRID_REMOTION_VALIDATION_ROLE) != "host":
         parser.error("Remotion readiness context is not the host launch context")
     if args.defer_remotion_validation and (
         declared_validation or not args.source_checkout or not args.support_root
@@ -18263,7 +18223,7 @@ def _cli_impl(managed_shutdowns: list[Any]) -> int:
         parser.error("parked activation arguments must be supplied together")
     target_requested = bool(
         args.execution_target_json is not None
-        or os.environ.get("ASTRID_EXECUTION_TARGET_JSON", "").strip()
+        or filesystem.environ.get("ASTRID_EXECUTION_TARGET_JSON", "").strip()
     )
     if target_requested and not has_activation_transport:
         parser.error("targeted execution requires Worker-supervised activation")
@@ -18287,7 +18247,7 @@ def _cli_impl(managed_shutdowns: list[Any]) -> int:
         if not args.credential_file:
             parser.error("parked activation requires --credential-file")
         try:
-            target_json = args.execution_target_json or os.environ.get("ASTRID_EXECUTION_TARGET_JSON")
+            target_json = args.execution_target_json or filesystem.environ.get("ASTRID_EXECUTION_TARGET_JSON")
             target = json.loads(target_json) if target_json else {}
             if not isinstance(target, Mapping):
                 raise HostError("parked activation target must be an object")
@@ -18348,8 +18308,8 @@ def _cli_impl(managed_shutdowns: list[Any]) -> int:
         except Exception:
             parser.error("--readiness-profile-hash does not match a safe readiness profile")
         actual_readiness_hash = args.readiness_profile_hash
-        os.environ["ASTRID_HOST_READINESS_PROFILE_PATH"] = str(readiness_path)
-        os.environ["ASTRID_HOST_READINESS_PROFILE_HASH"] = actual_readiness_hash
+        filesystem.environ["ASTRID_HOST_READINESS_PROFILE_PATH"] = str(readiness_path)
+        filesystem.environ["ASTRID_HOST_READINESS_PROFILE_HASH"] = actual_readiness_hash
         # Make an explicitly selected local VibeComfy candidate visible to
         # the host's approved dependency-path resolver as well as its child.
         # Without this, the host would reject the candidate while constructing
@@ -18364,8 +18324,8 @@ def _cli_impl(managed_shutdowns: list[Any]) -> int:
             revision = source.get("revision")
             content_digest = source.get("content_digest")
             if isinstance(revision, str) and isinstance(content_digest, str):
-                os.environ[VIBECOMFY_ATTESTED_REVISION_ENV] = revision
-                os.environ[VIBECOMFY_ATTESTED_CONTENT_DIGEST_ENV] = content_digest
+                filesystem.environ[VIBECOMFY_ATTESTED_REVISION_ENV] = revision
+                filesystem.environ[VIBECOMFY_ATTESTED_CONTENT_DIGEST_ENV] = content_digest
         try:
             qualification_receipt_dir = (
                 Path(args.support_root).expanduser() / "model-verification"
@@ -18380,25 +18340,25 @@ def _cli_impl(managed_shutdowns: list[Any]) -> int:
         except ModelRootBindingError as exc:
             parser.error(f"readiness profile model-root binding is invalid: {exc}")
         producer_profile = profile
-        os.environ[MODEL_ROOT_ENV] = str(verified_model_root.path)
-        os.environ[MODEL_ROOT_BINDING_ENV] = json.dumps(
+        filesystem.environ[MODEL_ROOT_ENV] = str(verified_model_root.path)
+        filesystem.environ[MODEL_ROOT_BINDING_ENV] = json.dumps(
             verified_model_root.as_dict(), sort_keys=True, separators=(",", ":")
         )
         if qualification_receipt_dir is not None:
-            os.environ[MODEL_ROOT_QUALIFICATION_RECEIPT_DIR_ENV] = str(
+            filesystem.environ[MODEL_ROOT_QUALIFICATION_RECEIPT_DIR_ENV] = str(
                 qualification_receipt_dir
             )
         if isinstance(candidate, Mapping) and candidate.get("kind") == "local_snapshot":
             revision = candidate.get("revision")
             content_digest = candidate.get("source_content_digest")
             if isinstance(revision, str) and isinstance(content_digest, str):
-                os.environ["ASTRID_VIBECOMFY_CANDIDATE_KIND"] = "local_snapshot"
-                os.environ["ASTRID_VIBECOMFY_CANDIDATE_REVISION"] = revision
-                os.environ["ASTRID_VIBECOMFY_CANDIDATE_CONTENT_DIGEST"] = content_digest
+                filesystem.environ["ASTRID_VIBECOMFY_CANDIDATE_KIND"] = "local_snapshot"
+                filesystem.environ["ASTRID_VIBECOMFY_CANDIDATE_REVISION"] = revision
+                filesystem.environ["ASTRID_VIBECOMFY_CANDIDATE_CONTENT_DIGEST"] = content_digest
     ready_path = Path(args.ready_file).expanduser() if args.ready_file else None
     if ready_path is not None and (not ready_path.is_absolute() or ready_path.is_symlink()):
         parser.error("--ready-file must be an absolute non-symlink path")
-    service_mode = os.environ.get("ASTRID_PACK_HOST_SERVICE_MODE") == "1"
+    service_mode = filesystem.environ.get("ASTRID_PACK_HOST_SERVICE_MODE") == "1"
     if service_mode and ready_path is not None:
         try:
             ready_path.unlink(missing_ok=True)
@@ -18458,7 +18418,7 @@ def _cli_impl(managed_shutdowns: list[Any]) -> int:
         start_stdio_rotator(support_root)
 
     if args.execution_target_json is not None:
-        os.environ["ASTRID_EXECUTION_TARGET_JSON"] = args.execution_target_json
+        filesystem.environ["ASTRID_EXECUTION_TARGET_JSON"] = args.execution_target_json
     _emit_startup_phase("startup_identity_begin")
     try:
         identity_attestation = _startup_identity_attestation(
@@ -18473,7 +18433,7 @@ def _cli_impl(managed_shutdowns: list[Any]) -> int:
         parser.error(str(exc))
 
     _emit_startup_phase("startup_identity_done")
-    output_root = os.environ.get("ASTRID_OUTPUT_ROOT")
+    output_root = filesystem.environ.get("ASTRID_OUTPUT_ROOT")
     # An owner-activated host (provider bootstrap or a machine's Runtime acceptance receipt) allocates its
     # attempts under the output root the owner independently observes (host_bootstrap observe_ready).
     if (preparation is None and activation is not None
@@ -18545,7 +18505,7 @@ def _cli_impl(managed_shutdowns: list[Any]) -> int:
         from astrid.core.rendering import remotion_runtime
         from astrid.sdk.host_bootstrap import _prepare_render_validation
 
-        validation_environment = dict(os.environ)
+        validation_environment = dict(filesystem.environ)
 
         def prepare_render_validation() -> None:
             try:
@@ -18561,7 +18521,7 @@ def _cli_impl(managed_shutdowns: list[Any]) -> int:
                 host._invalidate_ready_registration()
                 host._shutdown.set()
                 raise
-            os.environ.update({key: validation_environment[key]
+            filesystem.environ.update({key: validation_environment[key]
                                for key in remotion_runtime._REF_ENV_KEYS
                                if key in validation_environment})
 
@@ -18663,7 +18623,7 @@ def _cli_impl(managed_shutdowns: list[Any]) -> int:
             failure = {
                 "status": "failed",
                 "terminal": True,
-                "pid": os.getpid(),
+                "pid": filesystem.getpid(),
                 "process_birth_id": process_birth_identity(),
                 "error": {
                     "code": code,
@@ -18687,7 +18647,7 @@ def _cli_impl(managed_shutdowns: list[Any]) -> int:
         unready = {record.id: _preflight_unavailable_reason(record) or "unready"
                    for record in host.capabilities.values() if not record.ready}
         print(json.dumps({
-            "event": "registered", "executor_id": host.executor_id, "pid": os.getpid(),
+            "event": "registered", "executor_id": host.executor_id, "pid": filesystem.getpid(),
             "capabilities": len(host.capabilities), "ready": len(host.capabilities) - len(unready),
             "unready": unready, "withdrawn": registration.get("withdrawn_capabilities") or [],
             "recovery_blocked": list(host.recovery_blocked),
@@ -18701,19 +18661,19 @@ def _cli_impl(managed_shutdowns: list[Any]) -> int:
         ready_payload = {
             "status": "ready",
             "remotion_validation": {
-                key: value for key, value in os.environ.items()
+                key: value for key, value in filesystem.environ.items()
                 if key.startswith("ASTRID_REMOTION_VALIDATION_")
             } or None,
-            "python_executable": os.path.abspath(sys.executable),
-            "pid": os.getpid(),
+            "python_executable": filesystem.path.abspath(sys.executable),
+            "pid": filesystem.getpid(),
             "process_birth_id": process_birth_identity(),
             "endpoint": str(args.runtime_endpoint).rstrip("/") if args.runtime_endpoint else None,
             "executor_id": host.executor_id,
             "output_root": output_root,
             "attempt_base": str(host.attempt_base) if host.attempt_base else None,
-            "session_ref": os.environ.get("ASTRID_SESSION_REF"),
-            "session_config_digest": os.environ.get("ASTRID_SESSION_CONFIG_DIGEST"),
-            "data_root": os.environ.get("ASTRID_RUNTIME_DATA_ROOT"),
+            "session_ref": filesystem.environ.get("ASTRID_SESSION_REF"),
+            "session_config_digest": filesystem.environ.get("ASTRID_SESSION_CONFIG_DIGEST"),
+            "data_root": filesystem.environ.get("ASTRID_RUNTIME_DATA_ROOT"),
             "capability_count": len(host.capabilities),
             "ready_capabilities": sorted(record.id for record in host.capabilities.values() if record.ready),
             "unready_capabilities": sorted(record.id for record in host.capabilities.values() if not record.ready),
@@ -18791,7 +18751,7 @@ if sys.platform == "win32":
     # DllMain. Doing that under the Windows loader lock while the heartbeat thread
     # is running deadlocked the task host on a tester's machine (astrid-dev#651).
     # One thread means none are created at load. Children inherit the setting.
-    # `os` in this module is the Runtime filesystem adapter, so use the stdlib module.
+    # `filesystem` in this module is the Runtime filesystem adapter, so use the stdlib module.
     __import__("os").environ.setdefault("OPENBLAS_NUM_THREADS", "1")
     # The setting alone was not enough: a clean install still hung at the first
     # workflow load on the Windows CI machine. Load numpy here, on the main thread and

@@ -17,6 +17,7 @@ from astrid.packs.rendering.actions.timeline_visualize.composed_frame import (
     materialized_timeline_matches,
     visualized_duration_frames,
 )
+from astrid.packs.rendering.shared.rendering_backend import _serialize_admitted_timeline
 
 FPS = 24
 OUTPUT = {"file": "output.mp4", "fps": FPS, "resolution": "640x360", "background": None, "background_scale": None}
@@ -40,6 +41,25 @@ def test_materialized_video_timeline_matches_its_retained_capture_config(tmp_pat
 
     assert json.loads(path.read_text())["clips"][0]["from"] == 0
     assert materialized_timeline_matches(path, config)
+
+
+def test_materialized_match_uses_admitted_config_without_revalidating(monkeypatch, tmp_path: Path):
+    from astrid.core.timeline import banodoco_composer
+
+    config = _video_config()
+    path = tmp_path / "timeline.json"
+    Timeline.from_config(config).dump(path)
+
+    def unexpected_revalidation(_config):
+        raise AssertionError("admitted timeline was schema-validated again")
+
+    monkeypatch.setattr(banodoco_composer, "validate_timeline", unexpected_revalidation)
+    assert materialized_timeline_matches(path, config)
+
+
+def test_admitted_timeline_serializer_matches_render_view():
+    config = _video_config()
+    assert _serialize_admitted_timeline(config) == Timeline.from_config(config).for_render().to_json_data()
 
 
 def _occurrence_only_parent(count=20, seconds=2):
