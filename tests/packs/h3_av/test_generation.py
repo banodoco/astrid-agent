@@ -1258,7 +1258,12 @@ def test_character_swap_adapter_phase_sealed_graph(tmp_path, phase):
     assert set(asset_by_name) == {row["name"] for row in expected} == {
         row["name"] for row in workflow.requirements.models
     } == {row["name"] for row in workflow.metadata["model_assets"]}
-    assert compilation["effective_configuration"]["connected_model_assets"] == active
+    connected = compilation["effective_configuration"]["connected_model_assets"]
+    assert {row["name"]: row for row in connected} == asset_by_name
+    identity_fields = ("name", "subdir", "url", "sha256", "size_bytes", "hf_revision")
+    assert {tuple(row.get(key) for key in identity_fields) for row in active} == {
+        tuple(row.get(key) for key in identity_fields) for row in expected
+    }
     character = asset_by_name[generation.CHARACTER_SWAP_FILENAME]
     assert character["sha256"] == generation.CHARACTER_SWAP_SHA256
     assert character["size_bytes"] == generation.CHARACTER_SWAP_SIZE_BYTES
@@ -1312,7 +1317,7 @@ def test_character_swap_adapter_phase_sealed_graph(tmp_path, phase):
         assert key["class_type"] == "CreateHookKeyframe"
         fields = key["inputs"]
         keyframes.append((fields["start_percent"], fields["strength_mult"]))
-        if "prev_hook_kf" not in fields:
+        if fields.get("prev_hook_kf") is None:
             break
         key_id, port = fields["prev_hook_kf"]
     start, end = phase
