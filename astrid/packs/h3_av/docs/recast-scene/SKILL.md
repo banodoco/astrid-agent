@@ -31,7 +31,10 @@ already in project media with `astrid media import FILE --project P --json`;
 record its media ID with checklist item S0.7. Track setup with checklist
 items S0.1–S0.8. At creation, record the creator-provided brief and constraints
 once in the feedback log, including exact words, length, cast and visual
-requirements, and any open creative direction. Use pointers in S0.4, scene
+requirements, and any open creative direction. For S0.5, check and record
+permissions for the source footage and consent for each real person's face and
+voice, including any likeness or voice use planned for the recast. Use pointers
+in S0.4, scene
 questions, and progress rows; keep independent source facts such as media IDs
 and timeline inspection in Project-specific notes. Creating the checklist is
 the first project change. Before reporting it, attempt a visual inspection of
@@ -131,14 +134,16 @@ sheet, capture wardrobe, props, lighting, and eyeline as a shared reference.
 | Continuity across shots | Assemble a continuity sheet of agreed looks and details | Imported image media | Mark as shared scene material in the checklist; use as a reference where needed |
 | Silent reaction | Make a 24 fps source clip from the still with a silent audio track and a matching silent WAV | Source clip and silent WAV, imported as media | Record both as scene material in the checklist |
 
-For either image entry, use `astrid generate describe --entry ENTRY --json`
+For either image entry, copy the placement chosen under S0.6 exactly into
+`--placement` (including an attached target's URL); if none was chosen, use
+`local`. Use `astrid generate describe --entry ENTRY --json`
 to find its writable prompt input, put the chosen value in `INPUTS.json`, and
 run the following command. For the edit, include
 `--edit FILE` with the source image. Resolve any refusal, then run the same
 command without `--dry-run` and import the resulting image file as above.
 
 ```sh
-astrid generate image --entry ENTRY --inputs-json INPUTS.json --project P --placement local --out outputs/ --dry-run --json
+astrid generate image --entry ENTRY --inputs-json INPUTS.json --project P --placement PLACEMENT --out outputs/ --dry-run --json
 ```
 
 For the silent reaction, a prompt or ordinary audio reference does not force
