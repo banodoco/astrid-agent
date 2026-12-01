@@ -40,11 +40,17 @@ def read_dial_info(blob: bytes, expected_sha256: str) -> dict[str, Any]:
     ):
         raise ValueError("dial asset is not an H3 pre/post dial")
     tensor = header[next(iter(keys))]
+    if not isinstance(tensor, dict):
+        raise ValueError("dial tensor header must be an object")
     if (tensor.get("dtype") != "BF16" or tensor.get("shape") != [5376]
             or tensor.get("data_offsets") != [0, 10752]
             or len(blob) != 8 + size + 10752):
         raise ValueError("dial asset does not have the pinned H3 dial shape")
     metadata = header.get("__metadata__", {})
+    if not isinstance(metadata, dict) or any(not isinstance(value, str) for value in metadata.values()):
+        raise ValueError("dial asset metadata must contain strings")
+    if metadata.get("model_family", "MiniMax H3") != "MiniMax H3":
+        raise ValueError("dial asset belongs to another model family")
     info = json.loads(metadata["dial_info"]) if "dial_info" in metadata else {"version": 2}
     if not isinstance(info, dict) or type(info.get("version")) is not int or info["version"] != 2:
         raise ValueError("dial_info version 2 required")
@@ -131,6 +137,9 @@ def rack_rule_refusal(
         return "Hold rows and step envelopes cannot share a rack (nodes.py:135-138)"
     for row in active:
         dial = row["dial"]
+        clock_refusal = _clock_rule_refusal(row)
+        if clock_refusal:
+            return f"{dial}: {clock_refusal}"
         if row.get("time") and (row.get("envelope") is not None or row.get("blocks") is not None):
             return f"{dial}: a time curve cannot also use an envelope or block strengths (nodes.py:164-166)"
         if modes is not None and modes.get(dial) == "pre" and (
@@ -163,3 +172,104 @@ def admit_rack(facts: Mapping[str, Any]) -> str:
         "(dials/nodes.py:50-58); no admitted data-point-to-worker binding, effective "
         "provider ownership receipt or row-dependent footprint/cost proof in this base."
     )
+
+
+def dial_intent(blob: bytes, expected_sha256: str) -> dict[str, str]:
+    """Author a content point's intent from its exact pinned header.
+
+    The current H3 public intent index carries these three authored text fields,
+    not structured data_points. This utility is for content-pack authoring;
+    it is not a host admission, download, worker binding or inference receipt.
+    """
+    info = read_dial_info(blob, expected_sha256)
+
+    def shown(value: Any) -> str:
+        return "unknown" if value is None or value == "" else str(value)
+
+    def side(label: str, key: str) -> str:
+        values = info[key]
+        return (
+            f"{label} end: {shown(info[label])}; useful={shown(values['useful'])}; "
+            f"overcook={shown(values['overcook'])}"
+        )
+
+    return {
+        "line": "Browse pinned steering dials (beta).",
+        "choose_when": (
+            f"{shown(info['description'])}. {side('negative', 'neg')}. "
+            f"{side('positive', 'pos')}. Kind: {shown(info['kind'])}."
+        ),
+        "gives_up": (
+            f"Evidence: {shown(info['evidence'])}. "
+            "Strengths are header metadata, not a guarantee of generated output."
+        ),
+    }
+
+
+def _point_rule(points: Any, *, minimum: int, normalized: bool) -> bool:
+    """Check finite, ordered clock keys before handing a row to the pinned node."""
+    if not isinstance(points, (list, tuple)) or len(points) < minimum:
+        return False
+    last = None
+    for point in points:
+        if not isinstance(point, (list, tuple)) or len(point) != 2:
+            return False
+        time, value = point
+        if not _finite(time) or not _finite(value):
+            return False
+        if normalized and not 0 <= time <= 1:
+            return False
+        if last is not None and time <= last:
+            return False
+        last = time
+    return True
+
+
+def _clock_rule_refusal(row: Mapping[str, Any]) -> str | None:
+    """Reject the source's malformed envelope and time specs without execution."""
+    envelope = row.get("envelope")
+    if envelope is not None:
+        kind = envelope.get("type") if isinstance(envelope, Mapping) else envelope
+        if kind not in ("constant", "early", "late", "bell", "manual"):
+            return "unknown step envelope (envelopes.py:31-45)"
+        if kind == "manual" and (
+            not isinstance(envelope, Mapping)
+            or not _point_rule(envelope.get("points"), minimum=2, normalized=True)
+        ):
+            return "manual envelope requires two finite increasing progress keys in [0, 1] (envelopes.py:39-46)"
+        if isinstance(envelope, Mapping):
+            smooth = envelope.get("smooth", 0)
+            if not _finite(smooth) or not 0 <= smooth <= 1:
+                return "step envelope smoothing must be in [0, 1] (envelopes.py:80-85)"
+    time = row.get("time")
+    if time:
+        if not isinstance(time, Mapping):
+            return "time curve must be an object (timecurve.py:43-74)"
+        steps = time.get("steps", 2)
+        if type(steps) is not int or steps < 1:
+            return "time curve steps must be a positive integer (timecurve.py:46-48)"
+        if time.get("audio", "follow") not in ("follow", "protect"):
+            return "time curve audio must be follow or protect (timecurve.py:49-50)"
+        kind = time.get("type")
+        if kind == "keys":
+            if not _point_rule(time.get("points"), minimum=1, normalized=False):
+                return "time curve requires finite strictly increasing keys (timecurve.py:51-55)"
+            if time.get("unit", "normalized") not in ("seconds", "normalized"):
+                return "time curve keys require seconds or normalized units (timecurve.py:56-60)"
+            if time.get("interp", "linear") not in ("linear", "step"):
+                return "time curve interpolation must be linear or step (timecurve.py:56-60)"
+            smooth = time.get("smooth", 0)
+            if not _finite(smooth) or not 0 <= smooth <= 1:
+                return "time curve smoothing must be in [0, 1] (timecurve.py:61-62)"
+        elif kind == "audio":
+            if time.get("feature", "onset") not in ("rms", "onset", "low", "mid", "high"):
+                return "unknown audio curve feature (timecurve.py:64-67)"
+            for key, default in (("gain", 1), ("offset", 0), ("threshold", 0),
+                                 ("attack", 0.01), ("release", 0.15)):
+                value = time.get(key, default)
+                if (not _finite(value) or key == "threshold" and not 0 <= value < 1
+                        or key in ("attack", "release") and value < 0):
+                    return f"invalid audio curve {key} (timecurve.py:68-71)"
+        else:
+            return "unknown time curve type (timecurve.py:72-73)"
+    return None

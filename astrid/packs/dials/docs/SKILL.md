@@ -55,3 +55,31 @@ execution is claimed.
 
 The intent-named `templates/motion-rack.json` is an example of the proposed
 typed provider parameters, not a runnable request while the rack is unavailable.
+
+## Content pack authoring and the joined host boundary
+
+A content-only provider can use H3's current `data_points` declaration with
+an immutable asset hash and license, and author the existing intent text from
+that exact header using `dial_intent`. Unknown fields stay unknown. This is
+metadata authoring, not a second catalog or an asset installer.
+
+The current P1-B projection admits only current group-installed extensions
+and captures their detached manifest metadata. It does not activate a
+contribution, resolve its `admit` function, supply request parameters or bind
+its assets to a worker. The intent index projects authored text; it does not
+return structured `data_points` or read asset headers itself. The test-only
+content witness uses a distinct installed pack ID and deliberately synthetic
+dial bytes, not upstream calibration. A built-in `dials` directory reserves
+that namespace and conflicts with a separately installed pack of the same
+name; external distribution therefore requires a coordinated move. The
+content witness cannot qualify that move or the real Dials pack's installation.
+
+The Make Dial node's unnamed output can in principle be serialized via the
+pinned `dials/core.py::dial_bytes`, but no managed DIAL result binding is
+available on the joined base. Rack rows are nested, while the H3 data-only
+compiler accepts a top-level scalar or a compiler socket, with no row-dependent
+asset serialization. The model socket also has no audio compiler source.
+Admission cost and writes remain static; do not turn the source audit into a
+measured receipt. Keep both executable contributions unavailable until the
+corresponding contracts are accepted. No change to the installed all-pins
+guard, worker custody or optional-node selection is made here.
