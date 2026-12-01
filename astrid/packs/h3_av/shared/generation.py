@@ -1118,8 +1118,12 @@ def build_prefix_continuation_workflow(inputs: GenerationInputs):
         crop = guide_crop(guide["modality"], local, list(guide["source_range"]),
                           timing.context_frames + timing.requested_new_frames, label=label)
         guides.append({**guide, **crop, "resolved_frame": local})
+        # PackedLayout positions guide rows at frame * 5/3 on the audio axis;
+        # only their retained length is integral. Do not round the anchor.
+        audio_position = Fraction(local * 40, 24)
         clocks.append({"id": label, "delivered_frame": delivered, "sampled_frame": local,
-                       "audio_tick": round(Fraction(local * 40, 24))})
+                       "audio_position_ticks": {"numerator": audio_position.numerator,
+                                                "denominator": audio_position.denominator}})
     return build_generation_workflow(
         replace(inputs, canvas={**inputs.canvas, "frames": timing.raw_extension_frames}, guides=tuple(guides)),
         _source_context=_PrefixContext(prefix, timing, tuple(clocks)),

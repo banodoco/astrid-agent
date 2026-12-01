@@ -466,7 +466,8 @@ def _prefix_api(inputs):
     from astrid.packs.h3_av.shared.generation import build_prefix_continuation_workflow
 
     workflow = build_prefix_continuation_workflow(inputs)
-    bindings = {name: f"{name}.mkv" if port.media_semantics == "video" else f"{name}.png"
+    suffixes = {"video": ".mkv", "audio": ".wav", "image": ".png"}
+    bindings = {name: name + suffixes[port.media_semantics]
                 for name, port in workflow.inputs.items() if port.media_semantics}
     return workflow, workflow.compile("api", run_inputs=bindings)
 
@@ -590,16 +591,27 @@ def test_native_prefix_refusals_name_the_item_before_graph_build(monkeypatch, ca
         generation.build_prefix_continuation_workflow(inputs)
 
 
-def test_native_prefix_rebases_guide_to_sampled_segment_without_tail_padding():
+@pytest.mark.parametrize("modality", ["image", "audio"])
+def test_native_prefix_rebases_guide_to_sampled_segment_without_tail_padding(modality):
     from dataclasses import replace
 
-    inputs = replace(_native_prefix_inputs(), guides=({"id": "last-guide", "modality": "image",
-        "resolved_frame": 143, "source_range": [0, 1], "binding": "guide"},))
+    inputs = replace(_native_prefix_inputs(), guides=({"id": "last-guide", "modality": modality,
+        "resolved_frame": 143, "source_range": [0, 48000 if modality == "audio" else 1],
+        "binding": "guide"},))
     workflow, api = _prefix_api(inputs)
     assert api["timed_guide_0"]["inputs"]["frame_idx"] == 62
     assert api["timed_guide_0"]["inputs"]["latent"] == ["target", 1]
     assert workflow.metadata["prefix_context"]["guides"] == [
-        {"id": "last-guide", "delivered_frame": 143, "sampled_frame": 62, "audio_tick": 103}]
+        {"id": "last-guide", "delivered_frame": 143, "sampled_frame": 62,
+         "audio_position_ticks": {"numerator": 310, "denominator": 3}}]
+    if modality == "audio":
+        guide = api["timed_guide_0"]["inputs"]
+        trim = api[guide["audio"][0]]
+        assert trim["class_type"] == "TrimAudioDuration"
+        assert trim["inputs"]["audio"] == ["guide", 0]
+        assert trim["inputs"]["start_index"] == 0
+        assert trim["inputs"]["duration"] == 1 / 40
+        assert guide["audio_vae"] == api["prefix_context"]["inputs"]["audio_vae"]
 
 
 def test_native_prefix_emitted_bundle_retains_context_edges_and_requirements(tmp_path):
