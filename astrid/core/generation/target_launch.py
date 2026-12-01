@@ -180,7 +180,22 @@ class ProcLaunchObserver:
         if not inodes:
             self._check(deadline)
             return ()
+        def owned_sockets(folder):
+            owned = set()
+            for fd_index, fd in enumerate((folder / "fd").iterdir()):
+                self._check(deadline)
+                if fd_index > 65536:
+                    raise LaunchVerificationError("descriptor scan exceeds its bound")
+                try:
+                    link = os.readlink(fd)
+                except FileNotFoundError:
+                    continue
+                if link.startswith("socket:[") and link[8:-1] in inodes:
+                    owned.add(link[8:-1])
+            return owned
+
         found, owners = set(), []
+        # A process without a matching socket is not an owner candidate.
         # Unknown/inaccessible owners never become an empty-port observation.
         for index, folder in enumerate(Path("/proc").iterdir()):
             self._check(deadline)
@@ -189,24 +204,18 @@ class ProcLaunchObserver:
             if not folder.name.isdigit():
                 continue
             try:
+                if not owned_sockets(folder):
+                    continue
                 before = self.process(int(folder.name), deadline=deadline)
                 if before is None:
                     continue
-                owned = set()
-                for fd_index, fd in enumerate((folder / "fd").iterdir()):
-                    self._check(deadline)
-                    if fd_index > 65536:
-                        raise LaunchVerificationError("descriptor scan exceeds its bound")
-                    try:
-                        link = os.readlink(fd)
-                    except FileNotFoundError:
-                        continue
-                    if link.startswith("socket:[") and link[8:-1] in inodes:
-                        owned.add(link[8:-1])
+                # The first descriptor scan only selects candidates. Bind the
+                # actual ownership evidence between full incarnation reads.
+                owned = owned_sockets(folder)
+                after = self.process(before.pid, deadline=deadline)
+                if after != before:
+                    raise LaunchVerificationError("listener process changed during observation")
                 if owned:
-                    after = self.process(before.pid, deadline=deadline)
-                    if after != before:
-                        raise LaunchVerificationError("listener process changed during observation")
                     found.update(owned)
                     owners.append(before)
             except (FileNotFoundError, PermissionError):

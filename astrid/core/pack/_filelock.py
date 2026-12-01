@@ -6,19 +6,18 @@ import errno
 import os
 import sys
 import time
-from importlib import import_module
 from pathlib import Path
 from types import ModuleType
 
 _fcntl: ModuleType | None
 try:  # POSIX
-    _fcntl = import_module("fcntl")
+    import fcntl as _fcntl
 except ImportError:  # pragma: no cover - exercised via monkeypatch in tests
     _fcntl = None
 
 _msvcrt: ModuleType | None
 try:  # Windows
-    _msvcrt = import_module("msvcrt")
+    import msvcrt as _msvcrt
 except ImportError:
     _msvcrt = None
 

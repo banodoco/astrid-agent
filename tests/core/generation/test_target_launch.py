@@ -643,3 +643,52 @@ def test_native_listener_requires_socket_owner_not_http_or_pid_alone(fake_proc):
     assert observer.listeners("http://127.0.0.1:8200", deadline=1) == ()
     with pytest.raises(TimeoutError):
         observer.listeners("http://127.0.0.1:8200", deadline=0)
+
+
+@pytest.mark.parametrize("owns_socket", [False, True])
+def test_listener_scan_qualifies_identity_only_for_socket_candidates(fake_proc, owns_socket):
+    folder = write_process(fake_proc)
+    (folder / "fd").mkdir()
+    (folder / "fd/5").symlink_to("socket:[123]")
+    # Like hosted PID 1: readable descriptors but no usable PID-namespace identity.
+    unrelated = fake_proc / "1"
+    (unrelated / "fd").mkdir(parents=True)
+    (unrelated / "stat").write_text((folder / "stat").read_text().replace("4321", "1"))
+    (unrelated / "status").write_text("Uid:\t501\t501\t501\t501\n")
+    (unrelated / "fd/5").symlink_to("socket:[123]" if owns_socket else "socket:[999]")
+    (fake_proc / "net").mkdir()
+    (fake_proc / "net/tcp").write_text("header\n0: 0100007F:2007 00000000:0000 0A 0:0 0:0 0 1000 0 123\n")
+    observer = launch.ProcLaunchObserver()
+    if owns_socket:
+        with pytest.raises(OSError, match="scope unavailable"):
+            observer.listeners("http://127.0.0.1:8199", deadline=1)
+    else:
+        assert observer.listeners("http://127.0.0.1:8199", deadline=1) == (
+            observer.process(4321, deadline=1),)
+
+
+@pytest.mark.parametrize("change", ["birth", "socket"])
+def test_listener_candidate_rechecks_socket_after_binding_identity(fake_proc, monkeypatch, change):
+    folder = write_process(fake_proc)
+    (folder / "fd").mkdir()
+    link = folder / "fd/5"
+    link.symlink_to("socket:[123]")
+    (fake_proc / "net").mkdir()
+    (fake_proc / "net/tcp").write_text("header\n0: 0100007F:2007 00000000:0000 0A 0:0 0:0 0 1000 0 123\n")
+    observer = launch.ProcLaunchObserver()
+    original = observer.process
+    calls = []
+
+    def changed(pid, *, deadline):
+        value = original(pid, deadline=deadline)
+        calls.append(pid)
+        if len(calls) == 1:
+            if change == "birth":
+                write_process(fake_proc, ticks="9999")
+            else:
+                link.unlink()
+        return value
+
+    monkeypatch.setattr(observer, "process", changed)
+    with pytest.raises(launch.LaunchVerificationError, match="changed|ownership is unknown"):
+        observer.listeners("http://127.0.0.1:8199", deadline=1)
