@@ -5,8 +5,8 @@ existing metadata, and recovery of an observed, birth-anchored POSIX group.
 """
 from __future__ import annotations
 
-import errno
 import ctypes
+import errno
 import os
 import stat
 import sys
