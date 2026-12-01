@@ -183,13 +183,13 @@ def _resolve_v2_job_times(request: H3Request, assets: list[dict[str, Any]],
         for index, edit in enumerate(item.get("edit", [])):
             clock = FPS if edit["stream"] == "video" else Fraction(SAMPLE_RATE)
             end = int(Fraction(value["duration"]) * clock)
-            span = [resolve_time(t, clock=clock, end=end, path=f"{name}.edit[{index}].during[{i}]")
-                    for i, t in enumerate(edit["during"])]
-            if span[1] <= span[0]:
+            edit_span = [resolve_time(t, clock=clock, end=end, path=f"{name}.edit[{index}].during[{i}]")
+                         for i, t in enumerate(edit["during"])]
+            if edit_span[1] <= edit_span[0]:
                 raise PreparationError(f"{name}.edit[{index}].during must have end > start")
-            edit["resolved"] = {"unit": "frames" if edit["stream"] == "video" else "samples", "range": span}
+            edit["resolved"] = {"unit": "frames" if edit["stream"] == "video" else "samples", "range": edit_span}
             # Temporary adapter for the existing mask/compile entry points.
-            edit["during"] = [Fraction(t, clock) for t in span]
+            edit["during"] = [Fraction(t, clock) for t in edit_span]
         if item.get("resolved_range"):
             clock = SAMPLE_RATE if item.get("modality") == "audio" else FPS
             item["range"] = [Fraction(t, clock) for t in item["resolved_range"]]
@@ -657,8 +657,8 @@ def schedule_from_job(preparation: Mapping[str, Any]) -> dict[str, Any]:
         if grant is None:
             video_changes.append(change)
             continue
-        partial = not (grant.get("region") or {}).get("full_frame")
-        if partial:
+        is_partial = not (grant.get("region") or {}).get("full_frame")
+        if is_partial:
             spans = [[max(grant["interval"][0], span[0]), min(grant["interval"][1], span[1])]
                      for owner, span in owners
                      if owner["stream"] == "video" and owner["occurrence"] == grant["occurrence"]]
@@ -670,7 +670,7 @@ def schedule_from_job(preparation: Mapping[str, Any]) -> dict[str, Any]:
                     spans = _subtract_owned_interval(spans, span)
         for span in spans:
             video_changes.append({**change, "during": [float(Fraction(t, 24)) for t in span]})
-            if partial:
+            if is_partial:
                 spatial_intervals.append(span)
     schedule["video"]["changes"] = video_changes
     for stream in ("video", "audio"):
@@ -1640,11 +1640,11 @@ def prepare_request(
                 selected = timeline.get("resolved_range") if timeline else None
                 if isinstance(selected, list) and len(selected) == 2:
                     try:
-                        continuation = plan_continuation(source_end=Fraction(int(selected[1]) - int(selected[0]), 24), output_duration=request.value["duration"])
+                        continuation_timing = plan_continuation(source_end=Fraction(int(selected[1]) - int(selected[0]), 24), output_duration=request.value["duration"])
                     except ContinuationTimingError:
                         pass  # The continuation lowering reports its own unsupported timing.
                     else:
-                        target_timing["raw_frames"] = continuation.raw_extension_frames
+                        target_timing["raw_frames"] = continuation_timing.raw_extension_frames
         unresolved = [record["asset"] for record in assets if record["status"] != "resolved"]
         timeline_audio_presence: dict[str, bool] = {}
         adapter = request.value.get("settings", {}).get("adapter")

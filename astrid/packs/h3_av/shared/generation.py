@@ -894,8 +894,11 @@ def prepare_socket_assembly(snapshot: Any, job: Mapping[str, Any], *,
     from .timing import convert_clock_parameter, validate_loop_time_map
 
     document = snapshot.as_dict()
+    lowerings: list[dict[str, Any]] = []
+    mask_claims: list[dict[str, Any]] = []
+    parameters_by_owner: dict[str, Any] = {}
     assembly = {'arrangement': arrangement, 'frame_map': list(frame_map),
-                'lowerings': [], 'mask_claims': [], 'parameters': {},
+                'lowerings': lowerings, 'mask_claims': mask_claims, 'parameters': parameters_by_owner,
                 'receipt_labels': contribution_receipt_labels(snapshot)}
     branches = _branch_specs(job.get('branches', ()))
     branch_ids = {row.get('id', f'branch-{index}') for index, row in enumerate(branches)}
@@ -927,7 +930,7 @@ def prepare_socket_assembly(snapshot: Any, job: Mapping[str, Any], *,
                     canvas_frames=job['canvas']['frames'], frame_map=frame_map,
                     kept_frames=kept_frames, kept_audio_samples=kept_audio_samples,
                     path=f'{owner}.parameters.{name}')
-        assembly['parameters'][owner] = parameters
+        parameters_by_owner[owner] = parameters
         for record in fields.get('lowerings', ()):
             if record.get('branch') is not None and record['branch'] not in branch_ids:
                 raise ValueError(f"{owner}.{record['id']}: selected branch is absent")
@@ -949,7 +952,7 @@ def prepare_socket_assembly(snapshot: Any, job: Mapping[str, Any], *,
                     resolved[port] = {'value': value}
                 else:
                     resolved[port] = dict(binding)
-            assembly['lowerings'].append({**record, 'provider': owner,
+            lowerings.append({**record, 'provider': owner,
                 'node_id': f"socket_{owner.replace('_', '__').replace('.', '_')}_{record['id']}",
                 'inputs': resolved, 'ports': dict(fields['ports'])})
         for claim in fields.get('mask_claims', ()):
@@ -962,7 +965,7 @@ def prepare_socket_assembly(snapshot: Any, job: Mapping[str, Any], *,
                 strength = parameters[strength]
             if isinstance(strength, bool) or not isinstance(strength, (int, float)) or not 0 <= strength <= 1:
                 raise ValueError(f'{owner}: mask strength must be between zero and one')
-            assembly['mask_claims'].append({'provider': owner, 'stream': claim['stream'],
+            mask_claims.append({'provider': owner, 'stream': claim['stream'],
                 'interval': parameters[claim['during']], 'strength': strength})
     return assembly
 
