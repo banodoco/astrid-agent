@@ -165,7 +165,8 @@ def public_case(tmp_path, monkeypatch):
     monkeypatch.delenv("VIBECOMFY_COMFYUI_URL", raising=False)
     monkeypatch.chdir(root)
     managed, _receipt = _managed_metadata(root)
-    (managed / "models").mkdir()
+    # The installed receipt uses the recipe's ComfyUI layout, not root/models.
+    (managed / "runtime" / "ComfyUI" / "models").mkdir(parents=True)
     actual = asset_alignment.selected_target()
     python = Path(actual.python)
     python.parent.mkdir(parents=True)
