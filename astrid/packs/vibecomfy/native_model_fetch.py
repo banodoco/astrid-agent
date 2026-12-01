@@ -108,3 +108,27 @@ def native_selected_fetch_program():
     return (header + sources + "\nrun_selected_fetch(**json.loads(sys.argv[1]), transfer=_transfer_selected, "
             "target_type=SelectedTarget, action_type=ModelAction, safe_relative=_safe_relative, "
             "root_and_destination=_root_and_destination, check_deadline=_check_deadline)\n")
+
+
+def run_direct_fetch(workflow, actions, *, deadline):
+    """Run the same selected writer in the explicitly bound built-in interpreter."""
+    import hashlib
+    import json
+    import subprocess
+    import sys
+    import time
+    from dataclasses import asdict
+    from pathlib import Path
+
+    from astrid.core.generation.engine_contracts import IntegrityError
+
+    workflow = Path(workflow).absolute()
+    if workflow.suffix != ".py" or not workflow.is_file():
+        raise IntegrityError("Selected direct fetch requires a bound canonical workflow")
+    sidecar = workflow.with_suffix(".vibe.json")
+    capsule = {str(path): hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+               for path in (workflow, sidecar)}
+    request = {"workflow": str(workflow), "actions": [asdict(action) for action in actions],
+               "capsule": capsule, "deadline": deadline if deadline is not None else time.monotonic() + 3600,
+               "direct": True}
+    subprocess.run([sys.executable, "-c", native_selected_fetch_program(), json.dumps(request)], check=True)

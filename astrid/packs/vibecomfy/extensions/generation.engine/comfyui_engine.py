@@ -139,30 +139,6 @@ class VibeComfyCommands:
     def fetch(self, rows: Any) -> None:
         self._run("fetch")  # legacy VibeComfy argv-only command transport
 
-    def _fetch_bound(self, actions, *, deadline):
-        """Built-in transport only: the native process must agree with the explicit target."""
-        import hashlib
-        import json
-        import subprocess
-        import sys
-        import time
-        from dataclasses import asdict
-        from astrid.core.generation.engine_contracts import IntegrityError
-        from astrid.packs.vibecomfy.native_model_fetch import native_selected_fetch_program
-
-        if self.runner is not None:
-            raise IntegrityError("Selected model fetch has no bound target transport")
-        workflow = Path(self.workflow).absolute()
-        if workflow.suffix != ".py" or not workflow.is_file():
-            raise IntegrityError("Selected direct fetch requires a bound canonical workflow")
-        sidecar = workflow.with_suffix(".vibe.json")
-        capsule = {str(path): hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
-                   for path in (workflow, sidecar)}
-        request = {"workflow": str(workflow), "actions": [asdict(action) for action in actions],
-                   "capsule": capsule, "deadline": deadline if deadline is not None else time.monotonic() + 3600,
-                   "direct": True}
-        subprocess.run([sys.executable, "-c", native_selected_fetch_program(), json.dumps(request)], check=True)
-
 
 def _job_dir(job: Any) -> Any:
     """The one directory build and after_outputs share: the job's job_dir, else its out."""
@@ -282,8 +258,9 @@ class ComfyUIEngine:
             if selection is not None:
                 # The legacy argv/fetch(rows) interface is not a selected-write
                 # capability: it may fetch the entire workflow on another host.
-                transport = (lambda rows: commands._fetch_bound(rows, deadline=self.selected_asset_deadline)
-                             ) if direct else getattr(commands, "selected_fetch", None)
+                transport = (lambda rows: self.selected_asset_target.fetch_bound_models(
+                    commands.workflow, rows, deadline=self.selected_asset_deadline)
+                ) if direct else getattr(commands, "selected_fetch", None)
                 selection.fetch_missing(transport)
             else:
                 commands.fetch(missing)

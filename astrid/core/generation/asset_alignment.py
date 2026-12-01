@@ -63,6 +63,12 @@ class ManagedAssetTarget:
         return selected_actions.SelectedModels.inspect(target, manifest, mode, sources, deadline, observer,
                                                        allow_observed=allow_observed)
 
+    def fetch_bound_models(self, workflow, actions, *, deadline):
+        """Use the selected target adapter's native built-in transport."""
+        from astrid.packs.vibecomfy.native_model_fetch import run_direct_fetch
+
+        return run_direct_fetch(workflow, actions, deadline=deadline)
+
     def object_info(self) -> dict[str, Any]:
         from .backends.comfy_target import ComfyTarget, ComfyTargetClient
         return ComfyTargetClient(ComfyTarget(self.url, 'managed')).object_info()
