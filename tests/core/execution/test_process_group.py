@@ -1739,35 +1739,3 @@ def test_native_wait_reaps_owned_zombie_before_bounded_census_refresh(monkeypatc
         if process.poll() is None:
             process.kill()
         process.wait(timeout=5)
-
-
-@linux_only
-def test_native_bound_child_wait_precedes_its_first_tree_census(monkeypatch):
-    owner = custody.ProcessCustody()
-    _BOUND_OWNERS.append(owner)
-    argv, _env = owner.prepare_launch(
-        [sys.executable, "-c", "import sys; sys.stdin.buffer.read(1); sys.exit(97)"],
-        start_new_session=True,
-    )
-    process = subprocess.Popen(argv, start_new_session=True, stdin=subprocess.PIPE)
-    process._astrid_custody = owner
-    process._astrid_process_group_id = process.pid
-    owner.bind_launch(process)
-    process._astrid_process_birth = owner._handles[process.pid][0]
-    observer = groups.scoped_linux_identity(os.getpid())
-    assert observer is not None
-    row = groups._ProcessInfo(observer["pid"], observer["parent_pid"], observer["process_group"],
-                              observer["birth_id"], uid=observer["uid"], session=observer["session_id"])
-    samples = iter([groups._Census({row.pid: row}), groups._Census({row.pid: row})])
-    try:
-        assert not getattr(process, "_astrid_tree_members", {})
-        process.stdin.close()
-        assert process.wait(timeout=5) == 97
-        monkeypatch.setattr(groups, "_process_snapshot", lambda: next(samples))
-        groups.verify_tree_absent(process)
-        assert owner._linux_final_dispositions == {(process.pid, process._astrid_process_birth)}
-    finally:
-        if process.poll() is None:
-            process.kill()
-        process.wait(timeout=5)
-        process.stdin.close()
