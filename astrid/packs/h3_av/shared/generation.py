@@ -43,7 +43,7 @@ LIMITS = {
         "shared_fields": {"asset": {"required": True}, "at": {"required": True}, "range": {"default": None}},
         "params": {"modality": {"default": "inferred"}, "hard": {"default": False}},
         "conflicts": [{"pair_kind": "arrangement_limit", "features": ["continuation=true", "media[].edit"], "reason": "a video edit overlaps the continuation prefix", "fix": "Edit the prefix in one job, then continue the result in a second job.", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-2"}],
-        "node_requirements": [{'when': 'continuation', 'source': 'ComfyUI-H3-Motion-Context-MultiRef', 'repository': 'https://github.com/seitanism/ComfyUI-H3-Motion-Context-MultiRef.git', 'commit': '361624fb406b63eb6694442eac6c895fc1533a70', 'classes': ['MiniMaxH3AVExtensionController', 'MiniMaxH3AVSourceAudioModeParam', 'MiniMaxH3AVStartModeParam', 'MiniMaxH3AudioVAECompatibility', 'MiniMaxH3CropTo32', 'MiniMaxH3CustomKeyframes', 'MiniMaxH3FinalizeVHSOutput', 'MiniMaxH3GeneratedAVMaskedContext', 'MiniMaxH3LastActiveVHSPreviewBarrier', 'MiniMaxH3ReferenceToVideo', 'MiniMaxH3SigmaShift', 'MiniMaxH3SourceAudioPolicy', 'MiniMaxH3SourceAudioRegenLength', 'MiniMaxH3SourceAudioRegenMask', 'MiniMaxH3StartCanvasSelector', 'MiniMaxH3StartMaskedContext', 'MiniMaxH3StreamLiveExtensionAVToVHS', 'MiniMaxH3Validate24FPSVideo'], 'source_kind': 'astrid_rule', 'source_ref': 'Plan 66 CC-2'}, {'when': 'continuation', 'source': 'ComfyUI-VideoHelperSuite', 'repository': 'https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git', 'commit': '4ee72c065db22c9d96c2427954dc69e7b908444b', 'classes': ['VHS_LoadVideoFFmpeg', 'VHS_VideoCombine'], 'source_kind': 'astrid_rule', 'source_ref': 'Plan 66 CC-2'}],
+        "node_requirements": [{'when': 'continuation', 'source': 'ComfyUI-H3-Motion-Context-MultiRef', 'repository': 'https://github.com/seitanism/ComfyUI-H3-Motion-Context-MultiRef.git', 'commit': '361624fb406b63eb6694442eac6c895fc1533a70', 'classes': ['MiniMaxH3AudioVAECompatibility', 'MiniMaxH3ExistingVideoMaskedContext', 'MiniMaxH3AssembleExtension'], 'source_kind': 'astrid_rule', 'source_ref': 'Plan 66 CC-2'}, {'when': 'continuation', 'source': 'ComfyUI-VideoHelperSuite', 'repository': 'https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git', 'commit': '4ee72c065db22c9d96c2427954dc69e7b908444b', 'classes': ['VHS_LoadVideoFFmpeg', 'VHS_VideoCombine'], 'source_kind': 'astrid_rule', 'source_ref': 'Plan 66 CC-2'}],
         "source_kind": "astrid_rule",
         "source_ref": "Plan 66 CC-2",
         "status": "compiles",
@@ -140,7 +140,7 @@ LIMITS = {
         "family": "Process",
         "shared_fields": {"strength": {"default": 1.0}, "phase": {"status": "unavailable", "fix": "Remove settings.adapter.phase.", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-2"}},
         "params": {"id": {"required": True}},
-        "conflicts": [{"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "continuation=true"], "reason": "character_swap_v1 does not support continuation", "fix": "Remove settings.adapter or continue the result in a separate job.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "settings.model"], "reason": "settings.adapter requires its supported base model", "fix": "Select the supported settings.model or remove settings.adapter.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "media[].role=timeline with modality=audio"], "reason": "character_swap_v1 does not support an audio-only timeline", "fix": "Remove the adapter or use a supported video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "media[].role=timeline with modality other than video"], "reason": "character_swap_v1 supports at most one video timeline source; separate timeline audio or image anchors are unsupported", "fix": "Remove the adapter or use a single video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "multiple media[].role=timeline videos"], "reason": "character_swap_v1 supports at most one timeline video source", "fix": "Remove the adapter or use a single video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}],
+        "conflicts": [{"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "captured continuation=true"], "reason": "character_swap_v1 does not support continuation", "fix": "Remove settings.adapter or continue the result in a separate job.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "settings.model"], "reason": "settings.adapter requires its supported base model", "fix": "Select the supported settings.model or remove settings.adapter.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "media[].role=timeline with modality=audio"], "reason": "character_swap_v1 does not support an audio-only timeline", "fix": "Remove the adapter or use a supported video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "media[].role=timeline with modality other than video"], "reason": "character_swap_v1 supports at most one video timeline source; separate timeline audio or image anchors are unsupported", "fix": "Remove the adapter or use a single video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "multiple media[].role=timeline videos"], "reason": "character_swap_v1 supports at most one timeline video source", "fix": "Remove the adapter or use a single video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}],
         "node_requirements": [],
         "source_kind": "astrid_rule",
         "source_ref": "Plan 66 CC-2",
@@ -193,6 +193,20 @@ LIMITS = {
 }
 # These are compiler-owned operations, not provider patches. The footprint
 # describes managed ComfyUI patch surfaces only; H3 remains the sole mask writer.
+LIMITS["place"]["conflicts"].extend([
+    {"pair_kind": "arrangement_limit", "features": ["continuation=true", "exact end still"],
+     "reason": "the prefix context cannot also preserve an exact end still",
+     "fix": "Use two jobs for the prefix continuation and the exact still placement.",
+     "source_kind": "astrid_rule", "source_ref": "Plan 70 CC-7a"},
+    {"pair_kind": "arrangement_limit", "features": ["continuation=true", "prefix audio edit or replacement"],
+     "reason": "prefix continuation keeps both source streams unchanged",
+     "fix": "Edit the prefix in one job, then continue that result in a second job.",
+     "source_kind": "astrid_rule", "source_ref": "Plan 70 CC-7a"},
+    {"pair_kind": "arrangement_limit", "features": ["continuation=true", "guide outside sampled segment"],
+     "reason": "a guide outside the retained context and requested new span cannot map to this sample",
+     "fix": "Move the guide into the sampled span or use a separate job.",
+     "source_kind": "astrid_rule", "source_ref": "Plan 70 CC-7a"},
+])
 for _kind, _row in LIMITS.items():
     _row["footprint"] = {
         "writes": ([{"surface": "weights:*", "mode": "chain", "scope": "global"}]
@@ -1060,8 +1074,7 @@ def build_prefix_continuation_workflow(inputs: GenerationInputs):
     These are prepared occurrence bindings, not authored request flags. Public
     admission and compilation must still authenticate the job and its sources.
     The returned graph is model output; composition restores exact source pixels
-    and PCM after mux. Captured-workflow dispatch is deliberately separate until
-    its assertion and call-site migration is authorized (Plan 70 CC-7a).
+    and PCM after mux. Source context is chosen from measured timeline facts.
     """
     video = [row for row in inputs.placed if row.get("stream") == "video"]
     prefix = next((row for row in video if row.get("modality") == "video"
@@ -1092,7 +1105,8 @@ def build_prefix_continuation_workflow(inputs: GenerationInputs):
         first, last = grant["interval"]
         if (grant.get("action") == "generate" and grant.get("strength", 1) > 0
                 and max(first, 0) < min(last, end)):
-            raise ValueError(f"{grant['id']}: cannot modify continuation prefix {name}; use two jobs")
+            raise ValueError(f"{grant['id']}: cannot modify continuation prefix {name}; "
+                             "edit it first, then continue that result in a second job (two jobs)")
     sockets = inputs.socket_assembly or {}
     if sockets.get("mask_claims"):
         owners = ", ".join(dict.fromkeys(row["provider"] for row in sockets["mask_claims"]))
@@ -1179,6 +1193,12 @@ def build_generation_workflow(inputs: GenerationInputs, *, _source_context: _Pre
     managed run bindings, not graph defaults; ordered slots bind Picture 1..N
     without implicit keyframe constraints.
     """
+    if _source_context is None and any(
+        row.get("stream") == "video" and row.get("modality") == "video"
+        and row.get("interval", [None])[0] == 0
+        and row["interval"][1] < inputs.canvas["frames"] for row in inputs.placed
+    ):
+        return build_prefix_continuation_workflow(inputs)
     references = [row["input_binding"]["binding"] for row in inputs.conditioning if row["modality"] == "image"]
     video_references = [dict(row["input_binding"]) for row in inputs.conditioning if row["modality"] == "video"]
     audio_references = [dict(row["input_binding"]) for row in inputs.conditioning if row["modality"] == "audio"]
@@ -1218,9 +1238,11 @@ def build_generation_workflow(inputs: GenerationInputs, *, _source_context: _Pre
         BasicScheduler,
         CLIPLoader,
         ConditioningCombine,
+        ComfyMathExpression,
         CropMask,
         EmptyAudio,
         EmptyImage,
+        GetImageSize,
         ImageBatch,
         ImageFromBatch,
         KSamplerSelect,
@@ -1577,8 +1599,29 @@ def build_generation_workflow(inputs: GenerationInputs, *, _source_context: _Pre
             pictures, waveform = video.out("IMAGE"), sound.out("AUDIO")
             if _source_context is not None:
                 timing = _source_context.timing
+                decoded_size = GetImageSize(image=pictures, _id="prefix_decoded_size")
+                required_frames = ComfyMathExpression(
+                    expression=f"{timing.requested_new_frames} / (a == {timing.raw_extension_frames})",
+                    **{"values.a": decoded_size.out("batch_size")}, _id="prefix_picture_coverage")
                 pictures = ImageFromBatch(image=pictures, batch_index=timing.context_frames,
-                    length=timing.requested_new_frames, _id="prefix_generated_pictures").out("IMAGE")
+                    length=required_frames.out("INT"), _id="prefix_generated_pictures").out("IMAGE")
+                # The pinned H3 audio VAE returns 32 kHz stereo. The probe
+                # makes even an empty decode nonempty, so TrimAudioDuration
+                # rejects a missing last required sample instead of clamping.
+                # The second concat supplies the dependency; the delivery trim
+                # takes only original decoded samples, never probe samples.
+                audio_rate = 32000
+                needed_samples = round(Fraction((timing.context_frames + timing.requested_new_frames) * audio_rate, 24))
+                probe_buffer = EmptyAudio(duration=1.0, sample_rate=audio_rate, channels=2,
+                                          _id="prefix_audio_probe_buffer")
+                probe_source = AudioConcat(audio1=waveform, audio2=probe_buffer.out("AUDIO"),
+                    direction="after", _id="prefix_audio_probe_source")
+                probe = TrimAudioDuration(audio=probe_source.out("AUDIO"),
+                    start_index=(needed_samples + audio_rate - 1) / audio_rate, duration=1.0,
+                    _id="prefix_audio_coverage")
+                checked_audio = AudioConcat(audio1=waveform, audio2=probe.out("AUDIO"),
+                    direction="after", _id="prefix_checked_audio")
+                waveform = checked_audio.out("AUDIO")
                 waveform = TrimAudioDuration(audio=waveform, start_index=timing.context_frames / 24,
                     duration=timing.requested_new_frames / 24, _id="prefix_generated_audio").out("AUDIO")
                 assembled = node("MiniMaxH3AssembleExtension", _id="prefix_assemble", _outputs=("images", "audio"),

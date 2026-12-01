@@ -400,32 +400,39 @@ def effective_settings(request: H3Request) -> dict[str, Any]:
     if "adapter" in settings:
         if not isinstance(media, list):
             raise H3RequestError("character_swap_v1 requires normalized v2 media")
-        _validate_character_swap_media(settings, media, request.value.get("continuation", False))
+        _validate_character_swap_media(settings, media, request.value.get("continuation", False),
+                                       duration=request.value.get("duration"))
     return settings
 
 
-def _validate_character_swap_media(settings: Mapping[str, Any], media: list[dict[str, Any]], continuation: bool) -> None:
+def _validate_character_swap_media(settings: Mapping[str, Any], media: list[dict[str, Any]], continuation: bool,
+                                   *, duration: Any = None) -> None:
     if "adapter" not in settings:
         return
     if not isinstance(media, list) or any(not isinstance(item, Mapping) for item in media):
         raise H3RequestError("character_swap_v1 requires normalized v2 media")
     references = [item for item in media if item.get("role") == "reference"]
     modalities = [str(item.get("modality")) for item in references]
+    timeline = [item for item in media if item.get("role") == "timeline"]
+    videos = [item for item in timeline if item.get("modality") == "video"]
+    native_prefix = (len(timeline) == len(videos) == 1 and duration is not None
+                     and videos[0].get("resolved_at", {}).get("value") == 0
+                     and isinstance(videos[0].get("resolved_range"), list)
+                     and len(videos[0]["resolved_range"]) == 2
+                     and 0 < videos[0]["resolved_range"][1] - videos[0]["resolved_range"][0] < Fraction(duration) * FPS)
     from .generation import LIMITS
     minimum = LIMITS["LoRA"]["limits"]["character_swap_references"]["value"]
     if (
         modalities.count("image") < minimum["image"]
-        or modalities.count("video") < minimum["video"]
+        or (not native_prefix and modalities.count("video") < minimum["video"])
     ):
         raise H3RequestError("character_swap_v1 references: lowering requires at least one video (<Video 1>) and one image (<Picture 1>); further references are allowed but untested")
-    if continuation:
+    if continuation and not native_prefix:
         conflict = LIMITS["LoRA"]["conflicts"][0]
         raise H3RequestError(f"{conflict['features'][0]} and {conflict['features'][1]}: {conflict['reason']}; {conflict['fix']}")
-    timeline = [item for item in media if item.get("role") == "timeline"]
     if any(item.get("modality") == "audio" for item in timeline) and not any(item.get("modality") == "video" for item in timeline):
         conflict = LIMITS["LoRA"]["conflicts"][2]
         raise H3RequestError(f"{conflict['features'][0]} and {conflict['features'][1]}: {conflict['reason']}; {conflict['fix']}")
-    videos = [item for item in timeline if item.get("modality") == "video"]
     if any(item.get("modality") != "video" for item in timeline):
         conflict = LIMITS["LoRA"]["conflicts"][3]
         raise H3RequestError(f"{conflict['features'][0]} and {conflict['features'][1]}: {conflict['reason']}; {conflict['fix']}")
@@ -440,9 +447,9 @@ def _validate_character_swap_media(settings: Mapping[str, Any], media: list[dict
         if not isinstance(source.get("resolved_range"), list) or len(source["resolved_range"]) != 2:
             raise H3RequestError("character_swap_v1 requires a bounded timeline video range")
         edits = source.get("edit", [])
-        if not isinstance(edits, list) or not any(
+        if not native_prefix and (not isinstance(edits, list) or not any(
             isinstance(edit, Mapping) and edit.get("stream") == "video" for edit in edits
-        ):
+        )):
             raise H3RequestError("character_swap_v1 does not support the implicit continuation route; declare the timeline's video edit permissions")
 
 
@@ -532,10 +539,6 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
            or dimension % size_limits["multiple"] for dimension in (width, height)):
         raise H3RequestError(
             "output.size width and height must each be 32–16384 inclusive and divisible by 32"
-        )
-    if continuation and tuple(size) != tuple(LIMITS["place"]["limits"]["continuation_canvas"]["value"]):
-        raise H3RequestError(
-            f"output.size is limited by continuation_canvas: {LIMITS['place']['limits']['continuation_canvas']['value']}"
         )
     duration_fraction = (
         None if raw.get("duration") is None else _fraction(raw["duration"], "duration")
@@ -698,7 +701,7 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
             duration = _time_value(duration_fraction)
     if duration_fraction is not None:
         _ticks(duration_fraction, FPS, "duration")
-    _validate_character_swap_media(settings, occurrences, continuation)
+    _validate_character_swap_media(settings, occurrences, continuation, duration=duration)
     prefix_conflict = continuation_prefix_conflict(occurrences, continuation, duration)
     if prefix_conflict:
         raise H3RequestError(prefix_conflict)

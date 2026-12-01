@@ -287,8 +287,9 @@ def test_native_continuation_binds_zero_one_or_two_actual_reference_slots(tmp_pa
     compiled = compile_preparation(_prepared_v2(tmp_path, document), out_dir=tmp_path / f"compiled-{count}")
     inputs = compiled["workflow_inputs"]
     assert inputs["prompt"] == "Continue the action without a reset."
-    assert inputs["duration"] == 124 / 24
-    assert inputs["source_frames"] == 96
+    assert compiled["continuation_timing"]["workflow_duration"] == 124 / 24
+    assert compiled["continuation_timing"]["source_frames"] == 96
+    assert compiled["continuation_timing"]["expected_graph_output_frames"] == 168
     assert compiled["continuation_timing"]["requested_new_frames"] == 72
     assert compiled["continuation_timing"]["generated_capacity_frames"] == 85
     assert compiled["continuation_timing"]["trim_tail_frames"] == 13
@@ -299,8 +300,15 @@ def test_native_continuation_binds_zero_one_or_two_actual_reference_slots(tmp_pa
         assert Path(compiled["workflow"]["workflow.py"]["path"]).parent.name == "workflow-bundle"
     else:
         assert inputs["reference_0"].endswith("reference.png")
-        assert inputs["reference_1"].endswith("reference.png")
+        if count == 2:
+            assert inputs["reference_1"].endswith("reference.png")
         assert compiled["capabilities"]["references"] == count
+    assert {key for key in inputs if key.startswith("reference_")} == {f"reference_{i}" for i in range(count)}
+    from vibecomfy.cli_loader import load_workflow_any
+    graph = load_workflow_any(compiled["workflow"]["workflow.py"]["path"]).compile("api", run_inputs=inputs)
+    assert {key for key in graph["target"]["inputs"] if key.startswith("ref_images.")} == {
+        f"ref_images.ref_image_{i}" for i in range(count)}
+    assert sum(row["class_type"] == "LoadImage" for row in graph.values()) == count
 
 
 def test_unsupported_capabilities_fail_before_graph_submission(tmp_path: Path) -> None:
@@ -309,9 +317,16 @@ def test_unsupported_capabilities_fail_before_graph_submission(tmp_path: Path) -
                            "at": {"frame": 0}, "range": [0, 4]},
                           *[{"asset": "reference.png", "role": "reference", "modality": "image"}
                             for _ in range(3)]]}
-    with pytest.raises(PreparationError) as caught:
-        _prepared_v2(tmp_path, document)
-    assert str(caught.value) == "continuation references {'image': 2, 'video': 0, 'audio': 0}: supplied references exceed lowering slots"
+    document["media"].append({"id": "speaker", "asset": "source.mp4", "role": "reference",
+                              "modality": "video", "range": [0, 2], "audio": True})
+    compiled = compile_preparation(_prepared_v2(tmp_path, document), out_dir=tmp_path / "prefix-refs")
+    assert compiled["capabilities"]["reference_modality_counts"] == {"image": 3, "video": 1, "audio": 0}
+    assert compiled["capabilities"]["effective_audio_tags"] == ["<Audio 1>"]
+    assert compiled["size"] == {"width": 1024, "height": 576}
+    too_many = {**document, "media": [document["media"][0], *[
+        {"asset": "reference.png", "role": "reference", "modality": "image"} for _ in range(10)]]}
+    with pytest.raises(PreparationError, match="image has 10 references"):
+        _prepared_v2(tmp_path, too_many)
 
     document = _native_edit_document(during=[0, 4])
     document["media"][0]["edit"][0]["mask"] = {"full_frame": True}
@@ -490,10 +505,17 @@ def test_native_prefix_context_edges_trim_and_shared_canvas():
     assert sampled["latent_image"] == ["prefix_context", 0]
     picture = api["prefix_generated_pictures"]["inputs"]
     audio = api["prefix_generated_audio"]["inputs"]
-    assert (picture["batch_index"], picture["length"]) == (39, 24)
+    assert (picture["batch_index"], picture["length"]) == (39, ["prefix_picture_coverage", 1])
+    assert api["prefix_picture_coverage"]["inputs"] == {
+        "expression": "24 / (a == 73)", "values.a": ["prefix_decoded_size", 2]}
+    assert api["prefix_decoded_size"]["inputs"]["image"] == picture["image"]
     assert (audio["start_index"], audio["duration"]) == (39 / 24, 1)
     assert api[picture["image"][0]]["class_type"] == "VAEDecode"
-    assert api[audio["audio"][0]]["class_type"] == "VAEDecodeAudio"
+    assert audio["audio"] == ["prefix_checked_audio", 0]
+    raw_audio = api["prefix_checked_audio"]["inputs"]["audio1"]
+    assert api[raw_audio[0]]["class_type"] == "VAEDecodeAudio"
+    assert api["prefix_checked_audio"]["inputs"]["audio2"] == ["prefix_audio_coverage", 0]
+    assert api["prefix_audio_probe_source"]["inputs"]["audio1"] == raw_audio
     assembled = api["prefix_assemble"]["inputs"]
     assert api["prefix_assemble"]["class_type"] == "MiniMaxH3AssembleExtension"
     assert assembled["source_frames"] == context["source_frames"]
@@ -548,7 +570,8 @@ def test_native_prefix_character_swap_keeps_both_adapters_and_reference():
     assert shifted["inputs"]["model"] == ["turbo_lora", 0]
     sampled = next(row["inputs"] for row in api.values() if row["class_type"] == "SamplerCustomAdvanced")
     assert api[sampled["guider"][0]]["inputs"]["model"] == guider["model"]
-    assert api["prefix_generated_pictures"]["inputs"]["length"] == 24
+    assert api["prefix_generated_pictures"]["inputs"]["length"] == ["prefix_picture_coverage", 1]
+    assert api["prefix_picture_coverage"]["inputs"]["expression"] == "24 / (a == 73)"
     assert api["prefix_context"]["inputs"]["insert_frame"] == 0
 
 
@@ -630,3 +653,176 @@ def test_native_prefix_emitted_bundle_retains_context_edges_and_requirements(tmp
     assert motion["commit"] == "361624fb406b63eb6694442eac6c895fc1533a70"
     assert {"MiniMaxH3ExistingVideoMaskedContext", "MiniMaxH3AssembleExtension"} <= set(motion["classes"])
     assert len(loaded.outputs) == 1 and loaded.outputs[0].expected_cardinality == "one"
+
+
+def _pinned_audio_methods():
+    """Use pinned pure array methods without importing ComfyUI or torch.
+
+    Comfy-Org/ComfyUI@6bfaacc67c2103481e5f0c84d75257cd0581d86a,
+    comfy_extras/nodes_audio.py (GPL-3.0). The complete upstream source is
+    hash-pinned; NumPy supplies concat, zeros and slicing for these methods.
+    """
+    import ast
+    import hashlib
+    import logging
+    from types import SimpleNamespace
+    import numpy as np
+
+    source = (Path(__file__).parent / "fixtures/core_audio_6bfaacc.py.txt").read_bytes()
+    assert hashlib.sha256(source).hexdigest() == "f3b386680319b45115f42af565f1e6006c758f5a9efc8d0bf22a7fe4995d00b6"
+    tree = ast.parse(source)
+    functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                 and node.name == "match_audio_sample_rates"]
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name in {"EmptyAudio", "AudioConcat", "TrimAudioDuration"}:
+            method = next(item for item in node.body if isinstance(item, ast.FunctionDef) and item.name == "execute")
+            method.name = node.name
+            method.decorator_list = []
+            functions.append(method)
+    scope = {"IO": SimpleNamespace(NodeOutput=lambda *values: values), "logging": logging,
+             "torch": SimpleNamespace(zeros=np.zeros, float32=np.float32,
+                                      cat=lambda values, dim: np.concatenate(values, axis=dim))}
+    exec(compile(ast.Module(body=functions, type_ignores=[]), "pinned_core_audio_methods", "exec"), scope)
+    return scope
+
+
+@pytest.mark.parametrize("new_frames,samples", [(24, None), (24, 0), (24, 1), (24, 83999),
+                                               (24, 84000), (24, 97600), (1, 53332), (1, 53333),
+                                               (2, 54666), (2, 54667)])
+def test_native_prefix_decoded_audio_guard_refuses_shortfall_without_changing_samples(new_frames, samples):
+    import numpy as np
+    from fractions import Fraction
+
+    _, api = _prefix_api(_native_prefix_inputs(new_frames=new_frames))
+    methods = _pinned_audio_methods()
+    raw_id = api["prefix_checked_audio"]["inputs"]["audio1"][0]
+    waveform = None if samples is None else (np.arange(2 * samples, dtype=np.float32) + 1).reshape(1, 2, samples)
+    cache = {raw_id: None if waveform is None else {"waveform": waveform, "sample_rate": 32000}}
+
+    def evaluate(ident):
+        if ident not in cache:
+            node = api[ident]
+            arguments = {key: evaluate(value[0]) if isinstance(value, list) else value
+                         for key, value in node["inputs"].items()}
+            cache[ident] = methods[node["class_type"]](None, **arguments)[0]
+        return cache[ident]
+
+    required = round(Fraction((39 + new_frames) * 32000, 24))
+    if samples is None or samples < required:
+        with pytest.raises(ValueError, match="within the audio length"):
+            evaluate("prefix_generated_audio")
+    else:
+        selected = evaluate("prefix_generated_audio")
+        assert selected["sample_rate"] == 32000
+        np.testing.assert_array_equal(selected["waveform"], waveform[..., 52000:required])
+        assert selected["waveform"].shape[-1] == round(Fraction(new_frames * 32000, 24))
+
+
+@pytest.mark.parametrize("actual", [0, 62, 72, 73, 74])
+def test_native_prefix_decoded_picture_guard_checks_actual_raw_count(actual):
+    _, api = _prefix_api(_native_prefix_inputs())
+    guard = api["prefix_picture_coverage"]
+    assert guard["class_type"] == "ComfyMathExpression"
+    assert guard["inputs"]["values.a"] == ["prefix_decoded_size", 2]
+    expression = guard["inputs"]["expression"]
+    if actual == 73:
+        assert eval(expression, {"__builtins__": {}}, {"a": actual}) == 24
+    else:
+        with pytest.raises(ZeroDivisionError):
+            eval(expression, {"__builtins__": {}}, {"a": actual})
+
+
+@pytest.mark.parametrize("source_frames,images,speaker,adapter", [(120, 3, True, False), (39, 1, False, True)])
+def test_native_prefix_public_job_uses_shared_canvas_references_and_adapters(tmp_path, source_frames, images, speaker, adapter):
+    import subprocess
+    from fractions import Fraction
+    from PIL import Image
+    from vibecomfy.cli_loader import load_workflow_any
+
+    files = {}
+    for name, frames in [("prefix", source_frames), *([("speaker", 48)] if speaker else [])]:
+        path = tmp_path / f"{name}.mkv"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=blue:s=512x288:r=24",
+                        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-frames:v", str(frames),
+                        "-t", str(frames / 24), "-c:v", "ffv1", "-c:a", "pcm_s16le", str(path)],
+                       check=True, capture_output=True)
+        files[name] = str(path)
+    media = [{"id": "prefix", "asset": "prefix", "role": "timeline", "modality": "video",
+              "at": 0, "range": [0, str(Fraction(source_frames, 24))]}]
+    for index in range(images):
+        name = f"look-{index}"
+        path = tmp_path / f"{name}.png"
+        Image.new("RGB", (32, 32), (index * 50, 20, 200)).save(path)
+        files[name] = str(path)
+        media.append({"id": name, "asset": name, "role": "reference", "modality": "image"})
+    if speaker:
+        media.append({"id": "speaker", "asset": "speaker", "role": "reference", "modality": "video",
+                      "range": [0, 2], "audio": True})
+    raw = {"version": 2, "prompt": "Continue <Picture 1>.", "duration": str(Fraction(source_frames + 24, 24)),
+           "output": {"size": [512, 288]}, "media": media,
+           "settings": {"adapter": {"id": "character_swap_v1", "strength": 0.7}} if adapter else {}}
+    prepared = prepare_request(normalize_request(raw), asset_map=files)
+    assert "continuation" not in raw and "continuation" not in prepared["job"]
+    assert prepared["resource_estimate"]["target_rows"] == 73
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    api = load_workflow_any(compiled["workflow"]["workflow.py"]["path"]).compile("api", run_inputs=compiled["workflow_inputs"])
+    assert compiled["continuation_timing"]["expected_graph_output_frames"] == source_frames + 24
+    assert compiled["capabilities"]["reference_order"] == [f"look-{i}" for i in range(images)]
+    assert api["target"]["inputs"]["width"] == api["99"]["inputs"]["custom_width"] == 512
+    assert api["target"]["inputs"]["height"] == api["99"]["inputs"]["custom_height"] == 288
+    assert api["prefix_context"]["inputs"]["insert_frame"] == 0
+    assert api["prefix_context"]["inputs"]["latent"] == ["target", 1]
+    assert {key for key in compiled["workflow_inputs"] if key.startswith("reference_")} == {f"reference_{i}" for i in range(images)}
+    if speaker:
+        assert api["target"]["inputs"]["ref_videos.ref_video_0"] == ["video_reference_0", 0]
+        assert api["target"]["inputs"]["ref_video_audios.ref_video_audio_0"] == ["video_reference_0", 2]
+        assert compiled["capabilities"]["effective_audio_tags"] == ["<Audio 1>"]
+    if adapter:
+        assert api["character_swap"]["inputs"]["strength_model"] == 0.7
+        assert api["turbo_lora"]["inputs"]["model"] == ["character_swap", 0]
+        assert compiled["capabilities"]["conditioning"][0]["tag"] == "<Picture 1>"
+
+
+@pytest.mark.parametrize("case,message", [
+    ("short", "prefix.*at least 39"), ("silent", "prefix continuation requires source audio"),
+    ("trim", "prefix.*origin.*explicit timeline placement"),
+    ("region", r"prefix.edit\[0\].*two jobs"), ("regenerate", r"prefix.edit\[0\].*two jobs"),
+    ("audio", r"prefix.edit\[0\].*two jobs"), ("fixed", r"prefix.edit\[0\].*two jobs"),
+    ("end_still", "end-still.*prefix.*two jobs"),
+])
+def test_native_prefix_public_refusals_precede_workflow_artifacts(tmp_path, case, message):
+    import subprocess
+    from PIL import Image
+    from astrid.packs.h3_av.shared.request import H3RequestError
+
+    source = tmp_path / "source.mkv"
+    command = ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=blue:s=32x32:r=24"]
+    if case != "silent":
+        command += ["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"]
+    command += ["-frames:v", "60", "-t", "2.5", "-c:v", "ffv1", "-c:a", "pcm_s16le", str(source)]
+    subprocess.run(command, check=True, capture_output=True)
+    still = tmp_path / "still.png"
+    Image.new("RGB", (32, 32), "red").save(still)
+    prefix = {"id": "prefix", "asset": "source", "role": "timeline", "modality": "video", "at": 0, "range": [0, 2]}
+    media = [prefix]
+    if case == "short":
+        prefix["range"] = [0, "19/12"]
+    elif case == "trim":
+        prefix["range"] = ["1/24", "49/24"]
+    elif case in {"region", "regenerate"}:
+        prefix["edit"] = [{"stream": "video", "during": [0, 1],
+                           "mask": {"rectangle": [0, 0, 8, 8]} if case == "region" else {"full_frame": True}}]
+    elif case in {"audio", "fixed"}:
+        prefix["edit"] = [{"stream": "audio", "during": [0, 1]}]
+        if case == "fixed":
+            voice = tmp_path / "voice.wav"
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(source), "-vn", "-c:a", "pcm_s16le", str(voice)], check=True, capture_output=True)
+            media.append({"id": "replacement", "asset": "voice", "role": "reference", "modality": "audio"})
+            prefix["edit"][0]["guides"] = ["replacement"]
+    elif case == "end_still":
+        media.append({"id": "end-still", "asset": "still", "role": "timeline", "modality": "image", "at": {"frame": 71}})
+    raw = {"version": 2, "prompt": "Continue.", "duration": 3, "output": {"size": [32, 32]}, "media": media}
+    with pytest.raises((PreparationError, CompilationError, H3RequestError), match=message):
+        prepared = prepare_request(normalize_request(raw), asset_map={"source": str(source), "still": str(still), "voice": str(tmp_path / "voice.wav")})
+        compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    assert not list((tmp_path / "compiled").rglob("workflow.py"))

@@ -134,21 +134,24 @@ def test_compiler_exports_raw_h3_duration_not_requested_suffix_duration(tmp_path
 
     compilation = compile_preparation(preparation, out_dir=tmp_path / "compiled")
 
-    assert compilation["workflow_inputs"]["duration"] == 73 / 24
-    assert compilation["workflow_inputs"]["duration"] != 1.0
-    assert compilation["workflow_inputs"]["source_frames"] == 120
-    assert compilation["continuation_timing"]["expected_graph_output_frames"] == 154
+    assert compilation["continuation_timing"]["workflow_duration"] == 73 / 24
+    assert compilation["continuation_timing"]["workflow_duration"] != 1.0
+    assert compilation["continuation_timing"]["source_frames"] == 120
+    assert compilation["continuation_timing"]["raw_capacity_output_frames"] == 154
+    assert compilation["continuation_timing"]["expected_graph_output_frames"] == 144
     assert compilation["continuation_timing"]["requested_output_frames"] == 144
-    workflow_source = Path(compilation["workflow"]["workflow.py"]["path"]).read_text(
-        encoding="utf-8"
-    )
-    assert "max(5, round(a * 24)) + (5 - (max(5, round(a * 24)) % 17)) % 17" in workflow_source
     graph = load_bundle(compilation["workflow"]["workflow.py"]["path"], trust=Provenance.USER_CONFIRMED).workflow
     api = graph.compile("api", run_inputs=compilation["workflow_inputs"])
-    assert api["102"]["class_type"] == "ComfyMathExpression"
-    assert api["102"]["inputs"]["values.a"] == 73 / 24
-    changed = graph.compile("api", run_inputs={**compilation["workflow_inputs"], "duration": 1.0})
-    assert changed["102"]["inputs"]["values.a"] == 1.0
+    assert api["target"]["inputs"]["length"] == 73
+    assert api["prefix_context"]["inputs"]["context_length"] == 39
+    assert api["prefix_generated_pictures"]["inputs"]["batch_index"] == 39
+    assert api["prefix_generated_pictures"]["inputs"]["length"] == ["prefix_picture_coverage", 1]
+    assert api["prefix_picture_coverage"]["inputs"]["expression"] == "24 / (a == 73)"
+    assert api["prefix_generated_audio"]["inputs"]["start_index"] == 39 / 24
+    assert api["prefix_generated_audio"]["inputs"]["duration"] == 1
+    assert api["prefix_assemble"]["inputs"]["continuation_images"] == ["prefix_generated_pictures", 0]
+    assert api["prefix_assemble"]["inputs"]["continuation_audio"] == ["prefix_generated_audio", 0]
+    assert not {"duration", "source_frames"} & set(graph.inputs)
 
 
 @pytest.mark.ffmpeg

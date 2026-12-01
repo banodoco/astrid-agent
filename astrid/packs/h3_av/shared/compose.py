@@ -178,6 +178,12 @@ def _audio_coverage(path: Path) -> dict[str, Any]:
 
 
 def _has_continuation_video(preparation: Mapping[str, Any]) -> bool:
+    job = preparation.get("job")
+    if isinstance(job, Mapping):
+        video = [row for row in job.get("placed", ()) if row.get("stream") == "video"]
+        return (len(video) == 1 and video[0].get("modality") == "video"
+                and video[0]["interval"][0] == 0
+                and video[0]["interval"][1] < job["canvas"]["frames"])
     request = preparation.get("request", {})
     return (isinstance(request, Mapping) and request.get("version") == 2
             and bool(request.get("continuation"))
@@ -311,16 +317,20 @@ def _validate_generated_coverage(
             "H3 continuation produced no net new frames "
             f"({video['frames']} observed, {timing.source_frames} source)"
         )
-    if video["frames"] != timing.expected_graph_output_frames:
+    # Native assembly returns exactly the requested timeline. Retain the
+    # bounded captured-capacity stand-in until captured workflows retire in
+    # CC-7d; both contracts trim to the same requested delivery.
+    if video["frames"] not in {timing.requested_output_frames, timing.expected_graph_output_frames}:
         raise CompositionError(
             "H3 continuation frame coverage does not match the compiled raw/context plan: "
             f"observed {video['frames']}, expected {timing.expected_graph_output_frames}"
         )
     tolerance = 1.0 / timing.fps
-    if abs(audio["duration"] - timing.expected_graph_output_duration) > tolerance:
+    expected_audio_duration = video["frames"] / timing.fps
+    if abs(audio["duration"] - expected_audio_duration) > tolerance:
         raise CompositionError(
             "H3 continuation audio does not cover the compiled raw/context timeline: "
-            f"observed {audio['duration']:.6f}s, expected {timing.expected_graph_output_duration:.6f}s"
+            f"observed {audio['duration']:.6f}s, expected {expected_audio_duration:.6f}s"
         )
     return {"video": video, "audio": audio, "timing": timing.to_dict()}
 
@@ -1425,10 +1435,6 @@ def _exact_audio_for_request(preparation: Mapping[str, Any], *, source: Path, ge
     edits = [edit for item in media if item.get("role") == "timeline" for edit in item.get("edit", [])
              if edit.get("stream") == "audio" and edit.get("action") == "generate" and edit.get("strength", 1) > 0]
     mask_schedule = preparation.get("mask_schedule", {})
-    # Continuations already have an established suffix composition path; their
-    # source is intentionally shorter than the output timeline.
-    if _has_continuation_video(preparation):
-        return None
     schedule = mask_schedule.get("audio", {})
     scheduled_generated = schedule.get("generated_intervals") if isinstance(schedule, Mapping) else None
     if not edits and not scheduled_generated:
@@ -1551,6 +1557,10 @@ def _exact_audio_for_request(preparation: Mapping[str, Any], *, source: Path, ge
         source_start = 0
     else:
         source_start = round(source_offset * 48000)
+    if _has_continuation_video(preparation) and generated_spans and candidate_pcm is not None:
+        needed = max(last for _, last in generated_spans)
+        if len(candidate_pcm) < needed * channels * 2:
+            raise CompositionError("prefix continuation generated audio is short; no PCM padding is allowed")
     pcm = _splice_exact_pcm(source_pcm, channels=channels, total_samples=total,
                             source_start=source_start, generated=candidate_pcm,
                             generated_spans=generated_spans, fixed_spans=decoded_fixed,

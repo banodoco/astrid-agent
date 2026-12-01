@@ -215,25 +215,13 @@ def _native_model_pins(job: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Read existing host/native bundle data before the one snapshot is sealed."""
     from .generation import (_h3_locked_urls, select_native_model_pins,
         character_swap_asset_sha256, character_swap_asset_size_bytes)
-    from .contributions import job_snapshot_facts
     from copy import deepcopy
     selected = deepcopy(job)
     adapters = selected['model'].get('adapters', [])
     if adapters:
         digest = character_swap_asset_sha256()
         adapters[0].update(sha256=digest, size_bytes=character_swap_asset_size_bytes(digest))
-    _, _, conditions = job_snapshot_facts(job)
-    captured = {}
-    if 'continuation' in conditions:
-        from vibecomfy.workflow_bundle import load_bundle
-        from vibecomfy.security.provenance import Provenance
-        root = Path(__file__).resolve().parents[1]
-        folder = 'native_h3_continuation_refs' if job['conditioning'] else 'native_h3_continuation'
-        bundle = load_bundle(root / 'workflows' / folder / 'workflow.py', trust=Provenance.USER_CONFIRMED)
-        workflow = bundle.workflow
-        captured = {'captured_models': workflow.metadata['model_assets'],
-                    'captured_turbo_name': workflow.nodes['935'].inputs['lora_name']}
-    _, rows = select_native_model_pins(_h3_locked_urls(), selected, **captured)
+    _, rows = select_native_model_pins(_h3_locked_urls(), selected)
     return list(rows.values())
 
 
@@ -252,12 +240,8 @@ def _native_host_lock_identity(models: list[Mapping[str, Any]]) -> dict[str, Any
 
 def _native_workflow_sources(job: Mapping[str, Any]) -> dict[str, Any]:
     """Identity of the maintained native builder and selected captured sources."""
-    from .contributions import job_snapshot_facts
     root = Path(__file__).resolve().parents[1]
     names = ['shared/generation.py', 'shared/compile.py']
-    if 'continuation' in job_snapshot_facts(job)[2]:
-        folder = 'native_h3_continuation_refs' if job['conditioning'] else 'native_h3_continuation'
-        names.extend(f'workflows/{folder}/{name}' for name in ('workflow.py', 'workflow.vibe.json', 'source.json'))
     result = {}
     for name in names:
         try:
@@ -926,11 +910,6 @@ def _admit_conditioning(request: H3Request, assets: list[dict[str, Any]], warnin
             raise PreparationError(f"per modality total 15 seconds: {modality} selects {float(total):.3f}s")
         if total >= limit - uncertainty:
             warnings.append({"limit": "modality_seconds", "message": f"{modality} selects {float(total):.3f}s near the modality duration limit."})
-    continuation = request.value.get("continuation")
-    if continuation:
-        allowed = LIMITS["place"]["limits"]["continuation_references"]["value"]
-        if counts["image"] > allowed["image"] or counts["video"] > allowed["video"] or counts["audio"] > allowed["audio"]:
-            raise PreparationError(f"continuation references {allowed}: supplied references exceed lowering slots")
     return measurements
 
 
@@ -1604,6 +1583,15 @@ def prepare_request(
         assets = _resolve_assets(request, asset_map)
         still_error = timeline_image_limit_error(request.value)
         if still_error:
+            placed_media = [item for item in request.value["media"] if item.get("role") == "timeline"]
+            prefix = next((item for item in placed_media if item.get("modality") == "video"
+                           and item.get("resolved_at", {}).get("value") == 0
+                           and isinstance(item.get("resolved_range"), list)
+                           and item["resolved_range"][1] - item["resolved_range"][0] < Fraction(request.value["duration"]) * 24), None)
+            still = next((item for item in placed_media if item.get("modality") == "image"), None)
+            if prefix is not None and still is not None:
+                raise PreparationError(f"{still.get('id', still['occurrence_id'])} and prefix "
+                    f"{prefix.get('id', prefix['occurrence_id'])}: exact placements cannot share this context; use two jobs")
             raise PreparationError(still_error)
         token = _MEASURED_CONDITIONING_INPUTS.set(measurements)
         try:
@@ -1613,7 +1601,11 @@ def prepare_request(
         timelines = [item for item in request.value["media"] if item["role"] == "timeline"]
         has_video = any(item.get("modality") == "video" for item in timelines)
         audio_only = bool(timelines) and all(item.get("modality") == "audio" for item in timelines)
-        continuation = bool(request.value.get("continuation") and has_video and not audio_only)
+        prefix = timelines[0] if len(timelines) == 1 and has_video else None
+        selected = prefix.get("resolved_range") if prefix else None
+        continuation = bool(prefix and isinstance(selected, list) and len(selected) == 2
+            and prefix.get("resolved_at", {}).get("value") == 0
+            and selected[1] - selected[0] < Fraction(request.value["duration"]) * 24)
         if not request.value["media"]:
             warnings.append({"limit": "text_only_documented_use", "message": "Text-only generation is outside the documented use of the Ref2VA checkpoint."})
         if timelines and not audio_only and not continuation:
@@ -1671,7 +1663,7 @@ def prepare_request(
         # those prerequisites before runtime, but leave unowned model context
         # free to use the compositor's optional resampling path.
         audio_schedule = schedule.get("audio")
-        if timelines and not audio_only and not continuation and not (
+        if timelines and not audio_only and not (
             isinstance(audio_schedule, Mapping)
             and isinstance(audio_schedule.get("protected_intervals"), list)
             and isinstance(audio_schedule.get("generated_intervals"), list)
@@ -1693,7 +1685,7 @@ def prepare_request(
             for item in request.value["media"] if item.get("role") == "timeline"
             for edit in item.get("edit", [])
         )
-        if (not continuation and isinstance(audio_schedule, Mapping)
+        if (isinstance(audio_schedule, Mapping)
                 and audio_schedule.get("protected_intervals")
                 and (audio_schedule.get("generated_intervals") or active_audio_edits)):
             from .compose import CompositionError, _decode_exact_pcm, _probe

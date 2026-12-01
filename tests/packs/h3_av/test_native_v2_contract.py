@@ -468,10 +468,53 @@ def test_v2_full_timeline_audio_composes_with_independent_video_permissions(
     assert schedule["audio"]["protected_intervals"] == []
     assert schedule["audio"]["generated_intervals"] == [[0.0, 8 / 3]]
 
-    compilation = compile_preparation(preparation, out_dir=tmp_path / "compiled")
+    with pytest.raises(CompilationError, match=r"source.edit\[0\].*two jobs"):
+        compile_preparation(preparation, out_dir=tmp_path / "compiled")
+    assert not list((tmp_path / "compiled").rglob("*"))
+
+
+@pytest.mark.ffmpeg
+def test_legacy_full_timeline_audio_standin_composes_with_independent_video_permissions(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source.mkv"
+    generated = tmp_path / "generated.mkv"
+    _av(source, frames=40, color="blue", frequency=440)
+    request = normalize_request(
+        {
+            "version": 2,
+            "prompt": "Regenerate the soundtrack while extending the picture.",
+            "duration": "8/3",
+            "continuation": True,
+            "media": [
+                {
+                    "id": "source",
+                    "asset": "source.mkv",
+                    "role": "timeline",
+                    "modality": "video",
+                    "at": {"frame": 0},
+                    "range": [0, "5/3"],
+                    "edit": [
+                        {"stream": "audio", "during": [0, "8/3"]}
+                    ],
+                }
+            ],
+            "settings": {},
+        }
+    )
+    preparation = prepare_request(request, asset_map={"source.mkv": str(source)})
+    schedule = preparation["mask_schedule"]
+    assert schedule["video"]["protected_intervals"] == [[0.0, 5 / 3]]
+    assert schedule["video"]["generated_intervals"] == [[5 / 3, 8 / 3]]
+    assert schedule["audio"]["protected_intervals"] == []
+    assert schedule["audio"]["generated_intervals"] == [[0.0, 8 / 3]]
+
+    # Legacy compositor witness only; native public compilation refuses this grant.
+    from astrid.packs.h3_av.shared.timing import plan_continuation
+    legacy_timing = plan_continuation(source_end="5/3", output_duration="8/3")
     _av(
         generated,
-        frames=compilation["continuation_timing"]["expected_graph_output_frames"],
+        frames=legacy_timing.expected_graph_output_frames,
         color="red",
         frequency=880,
     )
@@ -1073,6 +1116,8 @@ def test_native_v2_timed_guides_refuse_collisions_and_edit_reference_alias(tmp_p
 
 
 def test_native_v2_captured_continuation_with_timed_guide_refuses(tmp_path):
+    """The native replacement maps valid guides and still refuses unmappable ones."""
+    from vibecomfy.cli_loader import load_workflow_any
     source = tmp_path / "source.mkv"
     still = tmp_path / "still.png"
     _av(source, frames=48, color="blue", frequency=440)
@@ -1080,23 +1125,28 @@ def test_native_v2_captured_continuation_with_timed_guide_refuses(tmp_path):
     request = normalize_request({"version": 2, "prompt": "Continue.", "duration": 5,
                                  "continuation": True, "media": [
         {"asset": "source", "role": "timeline", "modality": "video", "at": 0, "range": [0, 2]},
-        {"asset": "guide", "role": "guide", "modality": "image", "at": -1},
+        {"id": "last-guide", "asset": "guide", "role": "guide", "modality": "image", "at": -1},
     ]})
     prepared = prepare_request(request, asset_map={"source": str(source), "guide": str(still)})
-    with pytest.raises(CompilationError, match="timed guides with captured continuation are unavailable"):
-        compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    graph = load_workflow_any(compiled["workflow"]["workflow.py"]["path"]).compile("api", run_inputs=compiled["workflow_inputs"])
+    assert graph["timed_guide_0"]["inputs"]["frame_idx"] == 110
+    assert graph["timed_guide_0"]["inputs"]["latent"] == ["target", 1]
+    assert graph["prefix_context"]["class_type"] == "MiniMaxH3ExistingVideoMaskedContext"
+    invalid = {"version": 2, "prompt": "Continue.", "duration": 5, "media": [
+        {"asset": "source", "role": "timeline", "modality": "video", "at": 0, "range": [0, 2]},
+        {"id": "early-guide", "asset": "guide", "role": "guide", "modality": "image", "at": 0}]}
+    invalid_prepared = prepare_request(normalize_request(invalid), asset_map={"source": str(source), "guide": str(still)})
+    with pytest.raises(CompilationError, match="early-guide.*sampled segment"):
+        compile_preparation(invalid_prepared, out_dir=tmp_path / "invalid")
+    assert not list((tmp_path / "invalid").rglob("workflow.py"))
 
 
 def test_native_prefix_144_frame_standin_composes_exact_pixels_and_pcm(tmp_path):
-    """Exercise the compositor with native-sized output, without GPU inference.
-
-    The public continuation dispatch still has its captured-output assertion
-    migration pending. This tests the real composition operation, not that
-    dispatch, and deliberately uses a contrasting complete generated prefix.
-    """
+    """Prepare/compile a public native job, then compose a contrasting stand-in."""
     from array import array
     import wave
-    from astrid.packs.h3_av.shared.compose import _compose_media, _decode_exact_pcm, _decoded_rgb
+    from astrid.packs.h3_av.shared.compose import _decode_exact_pcm, _decoded_rgb
 
     def av(path, count, colour, amplitude):
         pcm = array("h", [0]) * (count * 2000 * 2)
@@ -1118,9 +1168,13 @@ def test_native_prefix_144_frame_standin_composes_exact_pixels_and_pcm(tmp_path)
     source, generated, candidate = [tmp_path / f"{name}.mkv" for name in ("source", "generated", "candidate")]
     original_pcm = av(source, 120, "blue", 17003)
     generated_pcm = av(generated, 144, "red", 8001)
-    _compose_media(source=source, generated=generated, destination=candidate, duration=6,
-                   generated_video=[[5, 6]], generated_audio=[[5, 6]], source_offset=0,
-                   video_fps=24, preserve_rgb=True)
+    prepared = prepare_request(normalize_request({"version": 2, "prompt": "Continue.", "duration": 6,
+        "output": {"size": [64, 32]}, "media": [{"id": "prefix", "asset": "source", "role": "timeline",
+            "modality": "video", "at": 0, "range": [0, 5]}]}), asset_map={"source": str(source)})
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    assert compiled["continuation_timing"]["expected_graph_output_frames"] == 144
+    composition = compose_candidate(preparation=prepared, source=source, generated=generated, out_dir=tmp_path / "composed")
+    candidate = Path(composition["candidate"]["path"])
     original_rgb = b"".join(_decoded_rgb(source, first=0, count=120, width=64, height=32))
     prefix_rgb = b"".join(_decoded_rgb(candidate, first=0, count=120, width=64, height=32))
     assert len(prefix_rgb) == len(original_rgb) == 120 * 64 * 32 * 3
@@ -1135,3 +1189,15 @@ def test_native_prefix_144_frame_standin_composes_exact_pixels_and_pcm(tmp_path)
     assert channels == 2 and len(delivered) == 144 * 2000 * 4
     assert delivered[:boundary] == original_pcm
     assert delivered[boundary:] == generated_pcm[boundary:]
+    short_audio = tmp_path / "short-audio.wav"
+    with wave.open(str(short_audio), "wb") as handle:
+        handle.setnchannels(2)
+        handle.setsampwidth(2)
+        handle.setframerate(48000)
+        handle.writeframes(generated_pcm[:-4])
+    short = tmp_path / "short.mkv"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(generated), "-i", str(short_audio),
+                    "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "pcm_s16le", str(short)],
+                   check=True, capture_output=True)
+    with pytest.raises(CompositionError, match="short; no PCM padding"):
+        compose_candidate(preparation=prepared, source=source, generated=short, out_dir=tmp_path / "short-composition")
