@@ -303,13 +303,35 @@ def test_gone_host_with_empty_group_is_dropped_and_relaunched(harness):
     assert harness.marker()["pid"] == FAKE_PID
 
 
-def test_dead_leader_with_surviving_member_is_killed_then_dropped(harness):
+def test_dead_leader_with_surviving_member_is_killed_then_dropped(harness, monkeypatch):
+    from astrid.core.execution import process_group
+
     proc, member = harness.host(child="child")
     harness.kill_leader(proc)
     assert not _gone(member, 0.2), "the orphan must be alive before recovery"
-    harness.ensure()
-    assert _gone(member), "orphan in the dead host's group must be killed"
-    assert len(harness.launches) == 1 and harness.marker()["pid"] == FAKE_PID
+    if not sys.platform.startswith("linux"):
+        harness.ensure()
+        assert _gone(member), "orphan in the dead host's group must be killed"
+        assert len(harness.launches) == 1 and harness.marker()["pid"] == FAKE_PID
+        return
+    state = harness.marker()
+    ready = harness.marker("generic-host.ready.json")
+    identity = process_group.scoped_linux_identity(member)
+    assert identity is not None
+    # Explicitly resolved coverage isolates the absent-leader authority rule.
+    resolved = process_group._Census({member: process_group._ProcessInfo(
+        member, identity["parent_pid"], identity["process_group"], identity["birth_id"],
+        uid=identity["uid"], session=identity["session_id"],
+    )})
+    monkeypatch.setattr(process_group, "_process_snapshot", lambda: resolved)
+    monkeypatch.setattr(host_bootstrap, "_process_snapshot", lambda: resolved)
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="cannot be signalled safely") as error:
+        harness.ensure()
+    assert "leader is absent or changed" in str(error.value.__cause__)
+    assert not _gone(member, 0.2), "a historical group alone cannot authorize signalling"
+    assert not harness.launches
+    assert harness.marker() == state
+    assert harness.marker("generic-host.ready.json") == ready
 
 
 def test_live_host_with_stale_source_is_retired_by_registration_when_idle(harness):
@@ -385,9 +407,16 @@ def test_spawn_env_excludes_job_lease(harness, monkeypatch):
     assert "OTTO_HEAVY_LEASE" not in env and env["KEEP_ME"] == "1"
 
 
+def _different_incarnation_birth(birth: str) -> str:
+    if birth.startswith("proc-start-ticks:"):
+        tick, scope = birth.split(";", 1)
+        return f"proc-start-ticks:{int(tick.split(':', 1)[1]) + 1};{scope}"
+    return birth + "x"
+
+
 def test_pid_reused_by_unrelated_process_is_never_signalled(harness):
     proc, child = harness.host(child="child")
-    harness.register(proc.pid, birth="not-its-start-time")
+    harness.register(proc.pid, birth=_different_incarnation_birth(host_bootstrap._host_birth_identity(proc.pid)))
     harness.ensure()
     assert proc.poll() is None and not _gone(child, 0.2)
     assert len(harness.launches) == 1 and harness.marker()["pid"] == FAKE_PID
@@ -442,7 +471,7 @@ def test_stop_group_signals_anchored_group_and_refuses_a_reused_leader(owned_pro
         birth = process_birth_identity(proc.pid)
         assert birth and len(host_bootstrap._group_survivors(proc.pid)) == 2
         with pytest.raises(host_bootstrap.PackHostBootstrapError, match="reused"):
-            host_bootstrap._stop_group(proc.pid, leader_birth=birth + "x")
+            host_bootstrap._stop_group(proc.pid, leader_birth=_different_incarnation_birth(birth))
         assert proc.poll() is None
         host_bootstrap._stop_group(proc.pid, grace=2.0, leader_birth=birth)
         proc.wait(timeout=10)

@@ -1302,6 +1302,13 @@ def test_native_reaped_root_between_census_reads_can_refresh(monkeypatch, during
     _exit_without_reaping(process)
     reads = []
     original = provider._census_pids
+    snapshots = []
+    original_snapshot = groups._linux_process_snapshot
+
+    def snapshot():
+        result = original_snapshot()
+        snapshots.append(result)
+        return result
 
     def read_pids(root):
         pids = original(root)
@@ -1315,11 +1322,14 @@ def test_native_reaped_root_between_census_reads_can_refresh(monkeypatch, during
         if not during:
             assert process.wait(timeout=5) == -signal.SIGKILL
         monkeypatch.setattr(provider, "_census_pids", read_pids)
+        monkeypatch.setattr(groups, "_linux_process_snapshot", snapshot)
         assert groups.observe_tree(process) == {}
         assert process.returncode == -signal.SIGKILL
         assert process.pid not in reads[-1]
         if during:
-            assert len(reads) >= 4  # The incomplete sample cannot certify absence.
+            assert len(reads) >= 2
+            assert process.pid in snapshots[0].vanished
+            assert process.pid not in snapshots[0].unknown
         assert owner._uncertain is None
         assert not getattr(process, "_astrid_tree_uncertain", None)
         groups.verify_tree_absent(process)
