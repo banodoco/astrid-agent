@@ -125,12 +125,14 @@ def test_in_memory_source_is_explicitly_unsupported():
     assert exc.value.to_envelope()["issues"][0]["code"] == "public_plan_unsupported_mode"
 
 
-def test_invalid_cli_arguments_do_not_echo_unadmitted_value(tmp_path, capsys):
+@pytest.mark.parametrize("flag", ["--apply", "--job"])
+def test_invalid_cli_arguments_do_not_echo_unadmitted_value(tmp_path, capsys, monkeypatch, flag):
+    monkeypatch.setattr(cli, "_job_command", lambda *args, **kwargs: pytest.fail("preview admitted job file"))
     source = tmp_path / "workflow.json"
     source.write_text("{}")
     sentinel = "fixture-only-not-a-real-password"
     payload, capture = _invoke(tmp_path, capsys, [
-        str(source), "--apply", "https://name:" + sentinel + "@example.test/path"])
+        str(source), flag, "https://name:" + sentinel + "@example.test/path"])
     assert payload["status"] == "blocked" and "plan" not in payload
     assert sentinel not in capture.out + capture.err
 
@@ -239,6 +241,10 @@ def _command(case, capsys, *args):
     assert value["digest"] == case.producer.plan_digest(value) == _digest(value)
     assert payload["target"] == value["target"]
     assert redact_credential_data(payload) == payload
+    from astrid import mcp_server
+    result = mcp_server._cli_result(subprocess.CompletedProcess([], 2 if payload["status"] == "blocked" else 0,
+                                                                capture.out, capture.err))
+    assert result["structuredContent"] == payload and result["isError"] == (payload["status"] == "blocked")
     if payload["status"] == "blocked":
         assert generation_error(payload).to_envelope() == payload
         assert all(fix["who"] in ("human", "agent") for fix in payload["fixes"])
@@ -487,3 +493,22 @@ def test_legacy_auto_placement_read_does_not_migrate(public_case, monkeypatch):
     assert requirements.selected_target("auto")["root"] == str(case.managed)
     assert case.store.reads == ["generation"]
     assert snapshot(case.root) == before
+
+
+def test_public_plan_transport_does_not_change_single_next_action(public_case):
+    from astrid.core.generation.preflight import new_ladder, with_rung
+
+    case = public_case
+    source = case.root / "public-fields.json"
+    source.write_bytes((case.files / "public-fields.workflow.api.json").read_bytes())
+    value = case.producer.public_plan(source, target=requirements.selected_target("managed"))
+    ladder = with_rung(new_ladder("compatible"), "installed", "observed", observation={"installed": True})
+    ladder = with_rung(ladder, "reachable", "failed", reason="not_answering", message="Not answering")
+    legacy = readiness_envelope(target={"endpoint": "http://127.0.0.1:8188"}, ladder=ladder)
+    joined = readiness_envelope(target=legacy["target"], ladder=ladder, plan=value)
+    assert joined["plan"] == value
+    assert {k: v for k, v in joined.items() if k != "plan"} == legacy
+    assert len(joined["fixes"]) == 1 and joined["next_action"] == legacy["next_action"]
+    assert GenerationReadinessError(joined).to_envelope()["plan"] == value
+    with pytest.raises(ValueError, match="ladder cannot opt into the strict setup contract"):
+        readiness_envelope(target=legacy["target"], ladder=ladder, plan=value, attempt_count=0)
