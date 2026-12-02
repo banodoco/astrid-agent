@@ -786,6 +786,52 @@ def _can_refresh_bound_launch_transition(process, snapshot) -> bool:
     return custody.retained_incarnation_exited(pid, birth)
 
 
+def _refresh_retained_reparenting(process, snapshot, deadline):
+    """Reobserve a retained child crossing its original leader's exit."""
+    custody, births = _linux_coverage_births(process)
+    root = process.pid
+    changed = set(snapshot.unknown)
+    if (not isinstance(custody, ProcessCustody) or custody.process is not process
+            or custody._uncertain is not None or process.returncode is not None
+            or not getattr(process, "_astrid_live_root_observed", False)
+            or snapshot.status != "partial" or len(changed) != 2 or root not in changed
+            or set(custody._handles) != changed or snapshot.unverified_parents
+            or getattr(custody, "_linux_unadmitted_terminal", {}) or len(births) != len(changed)
+            or set(process._astrid_tree_members.items()) != births
+            or any(snapshot.unknown[pid] != "Linux process incarnation or topology changed across census"
+                   or pid in snapshot or pid in snapshot.topology or pid in snapshot.exited
+                   or pid in snapshot.identity_unavailable or pid in snapshot.outside_scope
+                   or type(custody._handles[pid][1]) is not int for pid in changed)):
+        return snapshot
+    groups, sessions = _linux_private_selectors(process)
+    if (root not in groups or root not in sessions
+            or any(row.ppid in changed or row.pgid in groups or row.session in sessions
+                   for row in snapshot.values())
+            or any(row["parent_pid"] in changed or row["process_group"] in groups
+                   or row["session_id"] in sessions for row in snapshot.topology.values())
+            or not _scoped_linux_rows_excludable(snapshot, births, custody._linux_birth_clocks, (),
+                                                 groups=groups, sessions=sessions)
+            or not custody.retained_incarnation_exited(root, process._astrid_process_birth)
+            or (deadline is not None and time.monotonic() >= deadline)):
+        return snapshot
+    custody._check_linux_terminal_census(_census_evidence(snapshot))
+    if custody._linux_unadmitted_terminal:
+        return snapshot
+    fresh = _process_snapshot()
+    child, = changed - {root}
+    row = fresh.get(child)
+    if (not isinstance(fresh, _Census) or fresh.status not in {"complete", "partial"}
+            or fresh.topology_clock != snapshot.topology_clock
+            or fresh.topology_scope != snapshot.topology_scope
+            or fresh.exited.get(root) != process._astrid_process_birth or root in fresh
+            or row is None or row.birth != custody._handles[child][0]
+            or row.pgid != root or row.session != root or row.ppid in changed
+            or not _tree_census_complete(process, fresh)
+            or (deadline is not None and time.monotonic() >= deadline)):
+        raise CleanupUncertainError("retained child reparenting lacks a fresh exact census")
+    return fresh
+
+
 def _can_refresh_reaped_root(process, snapshot) -> bool:
     """Permit one fresh observation, not an absence finding on this sample."""
     custody, births = _linux_coverage_births(process)
@@ -1346,6 +1392,9 @@ def _observe_tree(process: subprocess.Popen, *, deadline: float | None = None,
     if not snapshot or getattr(snapshot, "status", "complete") == "unavailable":
         raise CleanupUncertainError(_census_message("owned process census unavailable", snapshot))
     _resolve_tree_appeared_rows(process, snapshot)
+    if (sys.platform.startswith("linux") and isinstance(snapshot, _Census)
+            and process.pid in snapshot.unknown and len(snapshot.unknown) == 2):
+        snapshot = _refresh_retained_reparenting(process, snapshot, deadline)
     # A Linux launch can exit between the producer's two identity reads.
     # Before any tree bookkeeping, permit one ordinary fresh census only
     # for the exact retained transition, with no first-sample child evidence.
