@@ -166,7 +166,7 @@ Guide: Retake skill S8 — Sound.
 
 | ID | Task | Done when | Progress |
 | --- | --- | --- | --- |
-| S8.1 | Finish audio with the sound person; check dialogue, effects, and music | Sound fits the picture and the intended scene | [ ] |
+| S8.1 | Finish audio (SAM Audio clean-up and mix); check dialogue, effects, and music | Sound fits the picture and the intended scene | [ ] |
 | S8.2 | Optional default — plan music and SFX | Needed music is identified for the generation pack's Generate Audio action; source SFX from a separate pack if one is installed or from creator-provided material | [ ] |
 | S8.3 | Add your own |  | [ ] |
 

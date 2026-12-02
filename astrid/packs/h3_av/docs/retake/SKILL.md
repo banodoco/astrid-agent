@@ -44,7 +44,7 @@ and anchors; voice supplies the approved words and their source ranges.
 
 Takes records coverage and explicit approval for each changed shot. Finish
 assembles those approvals with the main words, locks picture, then works with
-the sound person on the mix and delivers the approved result. Record each
+SAM Audio clean-up and the mix and delivers the approved result. Record each
 handoff in the existing checklist or the relevant shot plan so another session
 can resume it without reconstructing decisions.
 
