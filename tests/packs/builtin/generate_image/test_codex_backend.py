@@ -92,7 +92,9 @@ def test_managed_codex_writes_redacted_temporary_session_diagnostics(tmp_path, m
             "model": "actual-codex-model", "reasoning_effort": "xhigh",
         }}),
         json.dumps({"timestamp": "2026-12-02T10:00:04Z", "type": "response_item", "payload": {
-            "type": "function_call", "name": "image_gen.imagegen", "arguments": {"prompt": "secret=private"},
+            "type": "function_call", "name": "image_gen.imagegen", "arguments": {
+                "prompt": "secret=private", "size": "1536x1024", "quality": "high",
+            },
         }}),
         json.dumps({"timestamp": "2026-12-02T10:00:06Z", "type": "response_item", "payload": {
             "type": "function_call", "name": "image_generation", "arguments": {},
@@ -112,6 +114,7 @@ def test_managed_codex_writes_redacted_temporary_session_diagnostics(tmp_path, m
     with managed_attempt_home(attempt_home):
         result = backend.generate(entry, "t2i", {
             "prompt": "a red bicycle", "model": "requested-model", "reasoning": "high",
+            "prompt_mode": "verbatim",
             "diagnostics_retention_seconds": 300,
         }, out)
 
@@ -120,9 +123,15 @@ def test_managed_codex_writes_redacted_temporary_session_diagnostics(tmp_path, m
     assert result.backend_metadata["wall_time_ms"] == 6000
     assert result.backend_metadata["time_to_first_image_ms"] == 4000
     assert result.backend_metadata["image_generation_count"] == 2
+    assert result.backend_metadata["image_tool_calls"] == [
+        {"prompt": "secret=private", "size": "1536x1024", "quality": "high"},
+        {"prompt": None},
+    ]
+    assert result.backend_metadata["prompt_rewritten"] is True
     assert result.diagnostics_path is not None and result.diagnostics_path.name == "codex-session.json"
     payload = json.loads(result.diagnostics_path.read_text(encoding="utf-8"))
     assert payload["retention_seconds"] == 300
+    assert payload["image_tool_calls"] == result.backend_metadata["image_tool_calls"]
     assert payload["stderr"] == "provider notice\n"
     assert "never-copy-this" not in result.diagnostics_path.read_text(encoding="utf-8")
     assert "<redacted>" in result.diagnostics_path.read_text(encoding="utf-8")
@@ -174,10 +183,11 @@ def test_codex_backend_fails_loud_when_session_has_no_png(tmp_path: Path) -> Non
 
 def test_codex_attaches_all_reference_roles_in_order(tmp_path: Path) -> None:
     from astrid.core.generation.backends.codex import _build_codex_prompt
-    paths = [tmp_path / name for name in ("source.png", "style.png", "brand.png")]
+    paths = [tmp_path / name for name in ("source.png", "style.png", "brand.png", "extra.png")]
     for path in paths:
         path.write_bytes(PNG_BYTES)
     params = dict(zip(("image_ref", "style_ref", "brand_ref"), map(str, paths)))
+    params["extra_refs"] = [{"path": str(paths[3]), "role": "prop reference"}]
     params["prompt"] = "Restyle source using both guides"
     seen = []
 
@@ -189,6 +199,34 @@ def test_codex_attaches_all_reference_roles_in_order(tmp_path: Path) -> None:
     assert [arg for arg in seen if arg.startswith("--image=")] == [f"--image={p}" for p in paths]
     assert "brand guide" in _build_codex_prompt(params)
     assert seen[seen.index("--enable") + 1] == "image_generation"
+
+
+@pytest.mark.parametrize("mode", ["agent", "verbatim"])
+def test_codex_prompt_building_by_mode(mode):
+    from astrid.core.generation.backends.codex import _build_codex_prompt
+
+    exact = "  keep these words\nexactly as written  "
+    prompt = _build_codex_prompt({"prompt": exact, "prompt_mode": mode})
+    if mode == "agent":
+        assert "Image: keep these words\nexactly as written" in prompt
+    else:
+        assert "Call the built-in image_generation tool exactly once" in prompt
+        assert "Make no other tool calls" in prompt
+        assert f"Exact image tool prompt:\n{exact}" in prompt
+
+
+def test_verbatim_prompt_preamble_and_rewrite_detection(tmp_path):
+    from astrid.core.generation.backends.codex import _build_codex_prompt
+
+    reference = tmp_path / "reference.png"
+    reference.write_bytes(PNG_BYTES)
+    caller_prompt = "Do not alter this sentence."
+    params = {
+        "prompt": caller_prompt, "prompt_mode": "verbatim",
+        "extra_refs": [{"path": str(reference), "role": "keep the silhouette"}],
+    }
+    built = _build_codex_prompt(params)
+    assert built.index("Reference 1: keep the silhouette") < built.index(caller_prompt)
 
 
 def test_codex_missing_reference_fails_before_launch(tmp_path: Path) -> None:

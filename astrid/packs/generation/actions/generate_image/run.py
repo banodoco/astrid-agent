@@ -89,6 +89,8 @@ _IMAGE_CLI_FEATURES: tuple[str, ...] = (
     "upscale_factor",
     "target_resolution",
     "noise_scale",
+    "prompt_mode",
+    "extra_refs",
 )
 
 _IMAGE_ARGV_FLAG_NAMES: tuple[str, ...] = (
@@ -103,6 +105,8 @@ _IMAGE_ARGV_FLAG_NAMES: tuple[str, ...] = (
     "execution",
     "style_ref",
     "brand_ref",
+    "prompt_mode",
+    "extra_refs",
     "count",
     "seed",
     "negative_prompt",
@@ -145,6 +149,7 @@ def _build_requested_params(
         prompt_text=prompt_text,
         prompt_entry=prompt_entry,
         cli_features=_IMAGE_CLI_FEATURES,
+        feature_transforms={"extra_refs": json.loads},
     )
 
 
@@ -271,6 +276,8 @@ def build_parser() -> argparse.ArgumentParser:
     for index in range(16):
         p.add_argument(f"--image-ref-{index:02d}", dest=f"image_ref_{index:02d}", default=None)
     p.add_argument("--brand-ref", help="Additional Codex brand reference image.")
+    p.add_argument("--prompt-mode", choices=("agent", "verbatim"), default="agent")
+    p.add_argument("--extra-refs", default=None, help=argparse.SUPPRESS)
     p.add_argument(
         "--mask-ref",
         dest="mask_ref",
@@ -683,6 +690,10 @@ def generate_core(
                 entry.id,
                 requested_params,
             )
+            if args.execution == CODEX_BACKEND_ID:
+                for control in ("prompt_mode", "extra_refs"):
+                    if control in requested_params:
+                        params[control] = requested_params[control]
             warnings.extend(extra_warns)
             dropped_features.extend(extra_drops)
             requested_seed = params.get("seed", args.seed)
@@ -699,6 +710,10 @@ def generate_core(
                 entry.id,
                 requested_params,
             )
+            if args.execution == CODEX_BACKEND_ID:
+                for control in ("prompt_mode", "extra_refs"):
+                    if control in requested_params:
+                        params[control] = requested_params[control]
             warnings.extend(extra_warns)
             dropped_features.extend(extra_drops)
             requested_seed = args.seed

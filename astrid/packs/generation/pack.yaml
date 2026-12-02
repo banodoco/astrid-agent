@@ -726,6 +726,10 @@ actions:
       type: string
       required: true
       artifact_type: prompt
+    - name: prompt_mode
+      type: string
+      default: agent
+      required: false
     - name: image_ref
       type: file
       required: false
@@ -738,6 +742,9 @@ actions:
       type: file
       required: false
       artifact_type: image
+    - name: extra_refs
+      type: json
+      required: false
     - name: count
       type: integer
       default: 1
@@ -776,6 +783,7 @@ actions:
       - ASTRID_CODEX_DIAGNOSTICS_RETENTION_SECONDS
       input_choices:
         reasoning: [low, medium, high, xhigh]
+        prompt_mode: [agent, verbatim]
       secrets_required: []
       storage_estimate_required: true
       storage_estimate_exact: true
@@ -785,6 +793,7 @@ actions:
         image_ref: 16777216
         style_ref: 16777216
         brand_ref: 16777216
+        extra_refs: 16777216
       estimated_scratch_bytes: 536870912
       estimated_output_bytes: 269484032
       hc04_param_ports:
@@ -797,6 +806,8 @@ actions:
       - image_ref
       - style_ref
       - brand_ref
+      - prompt_mode
+      - extra_refs
       - count
       - size
       - quality
@@ -808,10 +819,12 @@ actions:
       - image_ref
       - style_ref
       - brand_ref
+      - extra_refs
       hc04_optional_cas_param_ports:
       - image_ref
       - style_ref
       - brand_ref
+      - extra_refs
       network_policy:
         allowed_protocols:
         - dns
@@ -893,6 +906,12 @@ actions:
           optional: true
         - input: brand_ref
           flag: --brand-ref
+          optional: true
+        - input: prompt_mode
+          flag: --prompt-mode
+          optional: true
+        - input: extra_refs
+          flag: --extra-refs
           optional: true
         - input: diagnostics_retention_seconds
           flag: --diagnostics-retention-seconds

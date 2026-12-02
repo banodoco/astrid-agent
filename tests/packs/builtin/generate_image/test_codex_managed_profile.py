@@ -22,10 +22,12 @@ def test_canonical_codex_admission_materializes_all_roles_and_binds_command(tmp_
             return SimpleNamespace(ok=False, error={"message": "captured"}, data=None)
 
     payloads = {hashlib.sha256(name.encode()).hexdigest(): name.encode()
-                for name in ("source", "style", "brand")}
+                for name in ("source", "style", "brand", "extra")}
     refs = [{"digest": digest, "filename": "guide.png", "media_type": "image/png", "size_bytes": len(data)}
             for digest, data in payloads.items()]
     inputs = dict(zip(("image_ref", "style_ref", "brand_ref"), refs))
+    inputs["extra_refs"] = [{**refs[3], "role": "composition guide"}]
+    inputs["prompt_mode"] = "verbatim"
     inputs.update(model="qwen-image-edit", mode="edit", execution="codex", prompt="edit with guides", count=1, codex_model="selected", reasoning="xhigh")
     cap = sdk.get_capability("generation.generate_image_codex", kind="executor")
     _kernel_invoke(cap, kind="executor", project="project-id", inputs=inputs, outputs={},
@@ -49,8 +51,10 @@ def test_canonical_codex_admission_materializes_all_roles_and_binds_command(tmp_
         storage_estimate=captured["storage_estimate"],
         file_input_names=frozenset(("image_ref", "style_ref", "brand_ref")),
     )
-    for role, data in zip(("image_ref", "style_ref", "brand_ref"), payloads.values()):
+    for role, data in zip(("image_ref", "style_ref", "brand_ref"), list(payloads.values())[:3]):
         assert Path(values[role]).read_bytes() == data
+    assert Path(values["extra_refs"][0]["materialized_path"]).read_bytes() == list(payloads.values())[3]
+    assert values["extra_refs"][0]["role"] == "composition guide"
     values.update(out=str(tmp_path / "outputs"), python_exec="python")
     for port in record.definition.inputs:
         if port.name not in values and port.default is not None:
@@ -58,6 +62,7 @@ def test_canonical_codex_admission_materializes_all_roles_and_binds_command(tmp_
     binding = expand_command(record.definition.command, record.definition.inputs, values, meta)
     assert_provided_inputs_bound(binding, record.definition.inputs, values, meta)
     assert "--style-ref" in binding.argv and "--brand-ref" in binding.argv
+    assert "--prompt-mode" in binding.argv and "--extra-refs" in binding.argv
     assert binding.argv[binding.argv.index("--codex-model") + 1] == "selected"
     assert binding.argv[binding.argv.index("--reasoning") + 1] == "xhigh"
 
@@ -116,7 +121,11 @@ def test_codex_cli_forwards_provider_model(monkeypatch):
             return {}
     monkeypatch.setattr(cli, "_generate_facade", lambda: Facade())
     cli.main(["image", "test", "--model", "flux-dev", "--execution", "codex",
-              "--input", "model=chosen", "--input", "reasoning=high", "--dry-run", "--json"])
+              "--input", "model=chosen", "--input", "reasoning=high",
+              "--input", "prompt_mode=verbatim", "--ref", "sha256:" + "a" * 64 + " role=shape guide",
+              "--dry-run", "--json"])
     assert captured["model"] == "flux-dev"
     assert captured["codex_model"] == "chosen"
     assert captured["reasoning"] == "high"
+    assert captured["prompt_mode"] == "verbatim"
+    assert captured["extra_refs"] == [{"digest": "sha256:" + "a" * 64, "role": "shape guide"}]
