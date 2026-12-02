@@ -1482,9 +1482,14 @@ def test_invalid_utf8_output_obeys_returned_byte_limit(session, limit):
 def test_failed_launch_is_drained_and_same_supervisor_can_rerun(session, mode_name):
     client, payload, recipe, root, mode, started = session
     mode.write_text(mode_name)
-    with pytest.raises((DeadlineExceeded, custody.EndpointHealthError)):
+    with pytest.raises((DeadlineExceeded, custody.EndpointHealthError)) as caught:
         _call(client, payload, seconds=1.5)
-    assert started.exists()
+    assert started.exists(), (
+        f"mode={mode_name}; before startup marker; "
+        f"type={type(caught.value).__name__}; "
+        f"reason={getattr(caught.value, 'reason', None)!r}; "
+        f"message={str(caught.value)!r}"
+    )
     assert all(not _alive(int(pid)) for pid in started.read_text().splitlines())
     mode.write_text("healthy")
     result = _call(client, payload)
@@ -2585,7 +2590,8 @@ def test_failed_launch_deadline_reports_caught_start_failure(session):
     with pytest.raises((DeadlineExceeded, custody.EndpointHealthError)) as caught:
         _call(client, payload, seconds=1.5)
     assert started.exists(), (
-        f"failed before native startup marker: {type(caught.value).__name__}: {caught.value}"
+        f"failed before native startup marker: {type(caught.value).__name__}: {caught.value}; "
+        f"reason={getattr(caught.value, 'reason', None)!r}"
     )
     assert all(not _alive(int(pid)) for pid in started.read_text().splitlines())
     mode.write_text("healthy")
