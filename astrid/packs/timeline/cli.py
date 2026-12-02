@@ -119,11 +119,24 @@ def _cmd_create(parsed: argparse.Namespace) -> int:
         config=config,
         idempotency_key=parsed.idempotency_key,
     )
+    if result.ok:
+        from astrid.sdk.contracts import DomainResult
+
+        data = dict(result.data) if isinstance(result.data, Mapping) else {}
+        timeline_id = data.get("timeline_id") or parsed.slug or parsed.timeline_id
+        timeline_name = data.get("name") or parsed.name or "Main"
+        if timeline_id is not None:
+            data["timeline_id"] = timeline_id
+        data["name"] = timeline_name
+        result = DomainResult.success(
+            data, receipt=result.receipt, idempotency_key=result.idempotency_key
+        )
     if result.ok and not parsed.json:
         data = result.data if isinstance(result.data, Mapping) else {}
-        print(f"Created timeline {data.get('timeline_id') or parsed.slug or parsed.timeline_id}")
+        timeline_id = data.get('timeline_id') or parsed.slug or parsed.timeline_id
+        print(f"Created timeline {timeline_id} ({data.get('name')})")
         print(f"project: {parsed.project}")
-        print(f"next: astrid timelines show {data.get('timeline_id') or parsed.slug or parsed.timeline_id} --project {parsed.project}")
+        print(f"next: astrid timelines show {timeline_id} --project {parsed.project}")
         return 0
     return print_result(result, as_json=parsed.json)
 
@@ -147,6 +160,21 @@ def _cmd_export(parsed: argparse.Namespace) -> int:
     except _TRANSFER_ERRORS as exc:
         return print_result(DomainResult.failure(ErrorObject(
             _transfer_error_code(exc), str(exc), {"timeline": parsed.ref, "out": str(parsed.out)}
+        )), as_json=parsed.json)
+
+
+def _cmd_import_scene(parsed: argparse.Namespace) -> int:
+    from astrid.sdk.contracts import DomainResult, ErrorObject
+    from astrid.sdk.timeline import import_prepared_scene
+    from astrid.sdk.timeline._common import TimelineEditError
+
+    try:
+        data = import_prepared_scene(parsed.project, parsed.timeline, parsed.path, at=parsed.at,
+                                     track=parsed.track, client=parsed.client)
+        return print_result(DomainResult.success(data), as_json=parsed.json)
+    except (ValueError, OSError, WorkspaceClientError, TimelineEditError) as exc:
+        return print_result(DomainResult.failure(ErrorObject(
+            _transfer_error_code(exc), str(exc), {"path": str(parsed.path), "project": parsed.project}
         )), as_json=parsed.json)
 
 
@@ -3490,6 +3518,7 @@ _core_timelines.provide_handlers({
     '_cmd_export': _cmd_export,
     '_cmd_history': _cmd_history,
     '_cmd_import': _cmd_import,
+    '_cmd_import_scene': _cmd_import_scene,
     '_cmd_inspect': _cmd_inspect,
     '_cmd_list': _cmd_list,
     '_cmd_place_element': _cmd_place_element,
