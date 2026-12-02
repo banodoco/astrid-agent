@@ -521,7 +521,8 @@ def job_snapshot_facts(job: Mapping[str, Any]) -> tuple[dict[str, Any], list[str
         kinds.append('edit')
     if job['conditioning']:
         kinds.append('reference')
-    if job.get('guides') or any(grant['references'] for grant in job['grants']):
+    if (job.get('guides') or any(grant['references'] for grant in job['grants'])
+            or any(row.get('still', {}).get('hold') == 'frame' for row in job['placed'])):
         kinds.append('guide')
     if job['model'].get('adapters') or job['sampling'].get('turbo', {}).get('enabled', False):
         kinds.append('LoRA')

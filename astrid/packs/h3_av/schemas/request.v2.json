@@ -61,6 +61,7 @@
     },
     "edit": {"type": "object", "additionalProperties": false, "required": ["stream"], "properties": {"stream": {"enum": ["video", "audio"]}, "during": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"$ref": "#/$defs/time"}}, "mask": {"$ref": "#/$defs/mask"}, "guides": {}, "channels": {}, "action": {"enum": ["generate", "preserve"]}, "keep": {"type": "boolean"}, "strength": {"type": "number", "minimum": 0, "maximum": 1}, "seed": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}}},
     "media": {"type": "object", "additionalProperties": false, "required": ["asset", "role"], "properties": {"id": {"type": "string", "minLength": 1}, "asset": {"$ref": "#/$defs/asset"}, "role": {"enum": ["timeline", "reference", "control", "guide"]}, "modality": {"enum": ["image", "video", "audio"]}, "at": {"$ref": "#/$defs/at"}, "range": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"$ref": "#/$defs/time"}}, "edit": {"type": "array", "items": {"$ref": "#/$defs/edit"}}, "audio": {"type": "boolean"}, "hard": {"type": "boolean"}, "for": {"type": "string", "minLength": 1},
+        "hold": {"enum": ["chunk", "frame"]},
         "strength": {"type": "number", "minimum": 0, "maximum": 10},
         "phase": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number", "minimum": 0, "maximum": 1}},
         "mask": {"$ref": "#/$defs/mask"},
@@ -68,7 +69,9 @@
           "type": {"type": "string", "minLength": 1}, "source": {"$ref": "#/$defs/asset"}}}},
       "if": {"properties": {"role": {"const": "reference"}}}, "else": {"not": {"required": ["for"]}},
       "allOf": [{"if": {"properties": {"role": {"const": "control"}}},
-        "else": {"not": {"anyOf": [{"required": ["strength"]}, {"required": ["phase"]}, {"required": ["mask"]}, {"required": ["params"]}]}}}]},
+        "else": {"not": {"anyOf": [{"required": ["strength"]}, {"required": ["phase"]}, {"required": ["mask"]}, {"required": ["params"]}]}}},
+        {"if": {"required": ["hold"]},
+         "then": {"properties": {"role": {"const": "timeline"}, "modality": {"const": "image"}}}}]},
     "settings": {
       "type": "object",
       "additionalProperties": false,
