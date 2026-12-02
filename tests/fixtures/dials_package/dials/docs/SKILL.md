@@ -69,10 +69,11 @@ contribution, resolve its `admit` function, supply request parameters or bind
 its assets to a worker. The intent index projects authored text; it does not
 return structured `data_points` or read asset headers itself. The test-only
 content witness uses a distinct installed pack ID and deliberately synthetic
-dial bytes, not upstream calibration. A built-in `dials` directory reserves
-that namespace and conflicts with a separately installed pack of the same
-name; external distribution therefore requires a coordinated move. The
-content witness cannot qualify that move or the real Dials pack's installation.
+dial bytes, not upstream calibration. Dials is authored as an independent external `dials` pack, not a built-in
+Agent pack. Install only through ordinary group consent; do not copy this
+pack into the Agent core namespace or opt into automatic node installation.
+The synthetic content witness does not establish worker installation or
+real-node execution.
 
 The Make Dial node's unnamed output can in principle be serialized via the
 pinned `dials/core.py::dial_bytes`, but no managed DIAL result binding is

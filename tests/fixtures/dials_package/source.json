@@ -1,0 +1,19 @@
+{
+  "repository": "banodoco/poms_packs",
+  "commit": "b1e485f55e47db6f83ca950d83836eec8ec53170",
+  "tree": "db01d1ebc7607e15032d3b6a707308069d17a7ca",
+  "base": "601ae1a2ea19079191c410085f6b4fa1af403a9e",
+  "subpath": "dials",
+  "blobs": {
+    "__init__.py": "f5d4cc3a899ee0f6d515e98b43c66bafbaae35f9",
+    "admission.py": "4b6aa49897162b04bfd44ead6258300d92e396aa",
+    "data/library.json": "8488e3ca2c556a5cfb710f7331cb48a34a2ab71c",
+    "data/source-contract.json": "423becc4f4210410592b73d9bdbe2301ff5c0258",
+    "docs/SKILL.md": "daa1a9d7047f82398d5327fbd3433be028b6ebed",
+    "extensions/h3_av.provider/library.yaml": "52d1854b57912efe6fdb2dd6a84996d2b66f1e66",
+    "extensions/h3_av.provider/make_dial.yaml": "9d4c26bd4efe004696a417047543f1247e7b940a",
+    "extensions/h3_av.provider/rack.yaml": "902be71399e23a108aecdd11084e6b314c759605",
+    "pack.yaml": "1c4e5cc494d600e543ec67498bf8b1fc66104db0",
+    "templates/motion-rack.json": "aa43e2552a10ffc59b83a2d70dcc33b93776fdfc"
+  }
+}
