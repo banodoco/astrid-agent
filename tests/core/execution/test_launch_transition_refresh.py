@@ -232,3 +232,41 @@ def test_reaped_root_cleanup_keeps_both_final_observations(transition, monkeypat
             groups._terminate_tree(process, grace_seconds=0, cleanup_deadline=time.monotonic() + 5)
         assert len(calls) == (2 if fault == "second-unknown" else 3)
         assert not owner._linux_final_dispositions
+
+
+@pytest.mark.parametrize("fault", [None, "unretained", "first-child-edge", "fresh-child-birth",
+                                   "fresh-root-birth", "fresh-child-session", "fresh-clock"])
+def test_retained_child_reparenting_needs_both_incarnations(transition, fault):
+    owner, process, first, fresh, calls = transition
+    root = process.pid
+    birth = process._astrid_process_birth
+    child = max(root, os.getpid()) + 10000
+    child_birth = birth.replace("ticks:", "ticks:1")
+    child_fd = os.dup(owner._handles[root][1])
+    owner._handles[child] = (child_birth, child_fd)
+    owner._linux_birth_clocks[(child, child_birth)] = first.topology_clock
+    process._astrid_tree_members = {root: birth, child: child_birth}
+    process._astrid_live_root_observed = True
+    first.unknown[child] = first.unknown[root]
+    fresh[child] = groups._ProcessInfo(child, 1, root, child_birth if fault != "fresh-child-birth" else birth,
+                                       uid=os.getuid(), session=1 if fault == "fresh-child-session" else root)
+    if fault == "unretained":
+        del owner._handles[child]
+        os.close(child_fd)
+    if fault == "first-child-edge":
+        first[child + 1] = groups._ProcessInfo(child + 1, child, root, child_birth, uid=os.getuid(), session=root)
+    if fault == "fresh-root-birth":
+        fresh.exited[root] = child_birth
+    if fault == "fresh-clock":
+        fresh.topology_clock["time_ns_inode"] += 1
+    # Consume the first census via the same call sequence as the observer.
+    assert groups._process_snapshot() is first
+    if fault is None:
+        assert groups._refresh_retained_reparenting(process, first, None) is fresh
+    elif fault.startswith("fresh-"):
+        with pytest.raises(custody.CustodyError, match="fresh exact census"):
+            groups._refresh_retained_reparenting(process, first, None)
+    else:
+        assert groups._refresh_retained_reparenting(process, first, None) is first
+    assert len(calls) == (1 if fault in ("unretained", "first-child-edge") else 2)
+    assert process.returncode is None

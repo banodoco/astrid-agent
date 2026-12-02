@@ -3901,7 +3901,6 @@ class ProcessCustody:
             _validate_linux_zombies,
         )
         from astrid.core.execution.process_group import (
-            _census_message,
             _signal_valid_tree_members,
             _tree_census_complete,
         )
@@ -3920,7 +3919,7 @@ class ProcessCustody:
                 original = getattr(census, "snapshot", None)
                 if original is None or self.process is None or not _tree_census_complete(
                         self.process, original, phase="terminal-initial"):
-                    raise CustodyError(_census_message("initial terminal candidate descendant coverage is unresolved", original))
+                    raise CustodyError("initial terminal candidate descendant coverage is unresolved")
                 _validate_linux_zombies(self.process, original, self, observed_members=members,
                                         exited=getattr(census, "exited", None))
                 discovered = {}

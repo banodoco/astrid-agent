@@ -29,7 +29,7 @@ import time
 import uuid
 from typing import Callable
 
-from runtime_protocol import platform as native
+from runtime_protocol import platform as native, process_binding
 
 from astrid.core.execution.process_group import (
     process_birth_identity, held_child_birth_identity, _zombie_birth_identity,
@@ -480,11 +480,12 @@ class LinuxEngineServiceClient:
                     return None
                 with channel:
                     if cancelled is not None or expected_peer is not None or operation in {"probe", "start", "health"}:
-                        peer = struct.unpack("3i", channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-                        incarnation = (*peer, _vibe_birth(peer[0]))
-                        if expected_peer is not None and incarnation != expected_peer:
-                            raise CustodyUnresolved("supervisor incarnation changed")
-                        if peer[1] != os.getuid():
+                        try:
+                            with process_binding.retain_peer(channel, expected=expected_peer) as peer:
+                                incarnation = peer.identity
+                        except process_binding.ProcessBindingError:
+                            raise CustodyUnresolved("supervisor incarnation could not be verified") from None
+                        if incarnation["uid"] != os.getuid():
                             raise CustodyUnresolved("supervisor peer has a different user")
                     if cancelled is not None and cancelled():
                         raise CancelledError("engine operation cancelled before request")
