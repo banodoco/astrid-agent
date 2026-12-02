@@ -1,0 +1,189 @@
+"""A late enumeration-only row needs independent absence in the original coordinates."""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+
+import pytest
+
+from astrid.core.execution import platform_helpers as helpers
+from astrid.core.execution import process_group as groups
+
+pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux census")
+CLOCK = {"boot_id": "late-row", "pidns_inode": 42, "time_ns_inode": 7,
+         "boottime_offset_ns": 0, "clock_ticks_per_second": 100}
+BIRTH = "proc-start-ticks:100;boot:late-row;pidns:42"
+OWNED_BIRTH = BIRTH.replace("ticks:100", "ticks:150")
+REASON = "process appeared during census"
+
+
+@pytest.fixture
+def late(monkeypatch):
+    observer = os.getpid()
+    # Synthetic PIDs are distinct from the actual observer.
+    owned, appeared, child = (observer + n for n in (100, 200, 300))
+    census = groups._Census({observer: groups._ProcessInfo(
+        observer, 1, observer, BIRTH, uid=os.getuid(), session=observer)})
+    census.topology_clock = dict(CLOCK)
+    census.topology_scope = {"boot_id": "late-row", "pidns_inode": 42}
+    census.observer = {"pid": observer, "birth": BIRTH, "clock": dict(CLOCK),
+                       "pgid": observer, "session": observer}
+    census.status, census.failure = "partial", "post-epoch row"
+    census.unknown[appeared] = REASON
+    native = {"pid": observer, "birth_id": BIRTH, "process_group": observer,
+              "session_id": observer, "parent_pid": 1, "uid": os.getuid()}
+    monkeypatch.setattr(helpers, "_read_linux_clock", lambda: dict(CLOCK))
+    monkeypatch.setattr(groups, "scoped_linux_identity", lambda pid: dict(native) if pid == observer else None)
+    calls = []
+    def absent(pid, clock):
+        calls.append((pid, clock))
+        return pid == appeared and clock == CLOCK
+    monkeypatch.setattr(helpers, "_linux_kernel_pid_absent", absent)
+    return census, observer, owned, appeared, child, native, calls
+
+
+def decide(census, owned, *, clocks=None, groups_=(), sessions=()):
+    births = {(owned, OWNED_BIRTH)}
+    return helpers._scoped_linux_census_complete(
+        census, births, {(owned, OWNED_BIRTH): CLOCK} if clocks is None else clocks,
+        groups=groups_, sessions=sessions, late_absence=True)
+
+
+def test_late_row_absence_qualifies_only_this_scoped_decision(late):
+    census, observer, owned, appeared, child, native, calls = late
+    assert not groups._census_complete(census)
+    assert not groups._observer_census_complete(census)
+    assert decide(census, owned)
+    assert calls == [(appeared, CLOCK)]
+    assert census.unknown == {appeared: REASON}
+    assert not census.vanished and not census.exited
+    assert census.status == "partial"
+    assert not groups._census_complete(census)
+
+
+@pytest.mark.parametrize("fault", ["owned", "group", "session", "edge", "topology", "live", "zombie",
+                                   "child", "child-topology", "other-unknown", "identity-unavailable",
+                                   "wrong-reason", "observer-missing", "observer-foreign", "observer-replaced",
+                                   "native-visible", "native-error", "kernel-visible", "clock", "clock-after",
+                                   "scope", "original-clock", "observer-changed-after"])
+def test_late_row_absence_preserves_refusals(late, monkeypatch, fault):
+    census, observer, owned, appeared, child, native, calls = late
+    options = {}
+    if fault == "owned":
+        owned = appeared
+    elif fault == "group":
+        options["groups_"] = {appeared}
+    elif fault == "session":
+        options["sessions"] = {appeared}
+    elif fault == "edge":
+        census.unverified_parents = frozenset({appeared})
+    elif fault == "topology":
+        census.topology[appeared] = {"pid": appeared}
+    elif fault == "live":
+        census[appeared] = groups._ProcessInfo(appeared, 1, appeared, OWNED_BIRTH)
+    elif fault == "zombie":
+        census.exited[appeared] = OWNED_BIRTH
+    elif fault == "child":
+        census[child] = groups._ProcessInfo(child, appeared, child, OWNED_BIRTH)
+    elif fault == "child-topology":
+        census.topology[child] = {"pid": child, "parent_pid": appeared, "kind": "exited"}
+    elif fault == "other-unknown":
+        census.unknown[child] = "truly unclassified"
+    elif fault == "identity-unavailable":
+        census.identity_unavailable[child] = "Linux PID namespace observation unavailable"
+    elif fault == "wrong-reason":
+        census.unknown[appeared] = "truly unclassified"
+    elif fault == "observer-missing":
+        census.observer = None
+    elif fault == "observer-foreign":
+        census.observer["pid"] = child
+    elif fault == "observer-replaced":
+        native["birth_id"] += "0"
+    elif fault == "native-visible":
+        monkeypatch.setattr(groups, "scoped_linux_identity", lambda pid: dict(native) if pid == observer else {
+            "pid": appeared, "birth_id": OWNED_BIRTH, "parent_pid": 1,
+            "process_group": appeared, "session_id": appeared})
+    elif fault == "native-error":
+        def identity(pid):
+            if pid == observer:
+                return dict(native)
+            raise OSError("identity unavailable")
+        monkeypatch.setattr(groups, "scoped_linux_identity", identity)
+    elif fault == "kernel-visible":
+        monkeypatch.setattr(helpers, "_linux_kernel_pid_absent", lambda *_: False)
+    elif fault == "clock":
+        monkeypatch.setattr(helpers, "_read_linux_clock", lambda: None)
+    elif fault == "clock-after":
+        monkeypatch.setattr(helpers, "_linux_kernel_pid_absent",
+                            lambda *_: (monkeypatch.setattr(helpers, "_read_linux_clock", lambda: None) or True))
+    elif fault == "scope":
+        census.topology_scope = None
+    elif fault == "original-clock":
+        options["clocks"] = {}
+    elif fault == "observer-changed-after":
+        def absence(*_):
+            native["birth_id"] += "0"
+            return True
+        monkeypatch.setattr(helpers, "_linux_kernel_pid_absent", absence)
+    assert not decide(census, owned, **options)
+    assert appeared in census.unknown
+    assert not census.vanished
+
+
+def test_native_late_row_requires_child_to_be_reaped():
+    child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
+    try:
+        pid = os.getpid()
+        native = groups.scoped_linux_identity(pid)
+        clock = helpers._read_linux_clock()
+        assert native is not None and clock is not None
+        census = groups._Census({pid: groups._ProcessInfo(
+            pid, native["parent_pid"], native["process_group"], native["birth_id"],
+            uid=native["uid"], session=native["session_id"])})
+        census.observer = {"pid": pid, "birth": native["birth_id"], "clock": clock,
+                           "pgid": native["process_group"], "session": native["session_id"]}
+        census.topology_clock = clock
+        census.topology_scope = {"boot_id": clock["boot_id"], "pidns_inode": clock["pidns_inode"]}
+        census.status, census.failure = "partial", "post-epoch row"
+        census.unknown[child.pid] = REASON
+        assert not helpers._late_appeared_linux_row_absent(census, child.pid, {pid})
+        child.stdin.close()
+        os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+        assert not helpers._late_appeared_linux_row_absent(census, child.pid, {pid})
+        assert child.wait(timeout=5) == 0
+        assert helpers._late_appeared_linux_row_absent(census, child.pid, {pid})
+        assert census.unknown == {child.pid: REASON}
+        assert not census.exited and not census.vanished
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait()
+        child.stdin.close()
+
+
+def test_default_scope_never_uses_late_absence(late):
+    census, observer, owned, appeared, child, native, calls = late
+    assert not helpers._scoped_linux_census_complete(
+        census, {(owned, OWNED_BIRTH)}, {(owned, OWNED_BIRTH): CLOCK})
+    assert not calls
+
+
+def test_late_row_reappearance_after_native_absence_is_refused(late, monkeypatch):
+    census, observer, owned, appeared, child, native, calls = late
+    def absent(*_):
+        monkeypatch.setattr(groups, "scoped_linux_identity", lambda pid: (
+            dict(native) if pid == observer else {
+                "pid": appeared, "birth_id": OWNED_BIRTH, "parent_pid": 1,
+                "process_group": appeared, "session_id": appeared}))
+        return True
+    monkeypatch.setattr(helpers, "_linux_kernel_pid_absent", absent)
+    assert not decide(census, owned)
+    assert appeared in census.unknown
+
+
+def test_other_unresolved_row_refuses_before_late_absence(late):
+    census, observer, owned, appeared, child, native, calls = late
+    census.unknown[child] = "unclassified"
+    assert not decide(census, owned)
+    assert not calls

@@ -551,6 +551,10 @@ def _tree_census_complete(process, snapshot) -> bool:
     return _scoped_linux_census_complete(
         snapshot, births, getattr(custody, "_linux_birth_clocks", {}),
         groups=groups, sessions=sessions,
+        # Only a retained tree with recorded terminal obligations may use
+        # the late enumeration-only absence check. Registered/group-only
+        # callers remain strict and no census row is removed.
+        late_absence=bool(custody._linux_unadmitted_terminal),
     )
 
 

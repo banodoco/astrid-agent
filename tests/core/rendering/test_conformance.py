@@ -434,3 +434,26 @@ def test_fixture_pack_static_surface(tmp_path: Path) -> None:
     assert caps["supports_windows"] is True
     assert caps["output_profiles"] == ["video/mp4"]
     assert set(caps["audio_ownership"]) == {"rendered", "passthrough", "none"}
+
+
+def test_sdk_custody_refusal_keeps_selected_backend(tmp_path, monkeypatch):
+    from astrid.core.execution.custody_broker import CustodyError
+    from astrid.sdk import rendering
+
+    request_path = _write_request(tmp_path, "support-supported.json")
+    result_path = tmp_path / "result.json"
+    monkeypatch.setenv("ASTRID_RENDER_BACKEND", BACKEND_ID)
+
+    def refuse(*args, **kwargs):
+        raise CustodyError("terminal candidate descendant coverage is unresolved")
+
+    monkeypatch.setattr(rendering, "_support_report", refuse)
+    assert rendering.renderer_main([
+        "support", "--request", str(request_path), "--result", str(result_path)
+    ]) == 0
+    payload = json.loads(result_path.read_text(encoding="utf-8"))
+    assert payload["kind"] == "internal"
+    assert payload["backend"] == BACKEND_ID
+    assert "terminal candidate descendant coverage is unresolved" in payload["message"]
+    assert payload["details"]["error_type"] == "CustodyError"
+    assert "supported" not in payload
