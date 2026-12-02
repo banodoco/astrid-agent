@@ -171,11 +171,15 @@ def test_default_scope_never_uses_late_absence(late):
 
 def test_late_row_reappearance_after_native_absence_is_refused(late, monkeypatch):
     census, observer, owned, appeared, child, native, calls = late
+    # The helper imports the callable once; mutate the simulated native state,
+    # rather than rebinding the module attribute after that import.
+    identities = {observer: native}
+    monkeypatch.setattr(groups, "scoped_linux_identity", lambda pid: (
+        dict(identities[pid]) if pid in identities else None))
     def absent(*_):
-        monkeypatch.setattr(groups, "scoped_linux_identity", lambda pid: (
-            dict(native) if pid == observer else {
-                "pid": appeared, "birth_id": OWNED_BIRTH, "parent_pid": 1,
-                "process_group": appeared, "session_id": appeared}))
+        identities[appeared] = {
+            "pid": appeared, "birth_id": OWNED_BIRTH, "parent_pid": 1,
+            "process_group": appeared, "session_id": appeared}
         return True
     monkeypatch.setattr(helpers, "_linux_kernel_pid_absent", absent)
     assert not decide(census, owned)

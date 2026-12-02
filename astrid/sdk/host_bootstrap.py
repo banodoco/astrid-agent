@@ -1178,6 +1178,93 @@ def _stop_registered_host(state: Mapping[str, Any]) -> None:
         raise PackHostBootstrapError("prior host registration lock is unavailable; retirement blocked") from exc
 
 
+def retire_idle_pack_host_for_realm_replacement(value: Mapping[str, Any], support: Path) -> None:
+    """Drain the SDK-owned idle host before a pod rotates Runtime authority.
+
+    The caller holds the pod's exclusive reset lock. Match the exact ready
+    receipt and live old Runtime while its credentials and endpoint still
+    work. Supervised hosts remain entirely under Runtime's lifecycle.
+    Refusal leaves the registration intact and prevents realm replacement.
+    """
+    from astrid.core.execution.generic_host import RuntimeProtocolClient
+    from astrid.sdk.workspace_client import _safe_local_path
+
+    try:
+        support = _safe_local_path(support, field="runtime support")
+        state_path = _safe_local_path(support / "generic-host.json", field="host registration")
+        ready_path = _safe_local_path(support / "generic-host.ready.json", field="host readiness")
+        # A direct Runtime connection (no SDK host) has nothing to retire.
+        if not value.get("worker_credential_file") and "host_status" not in value:
+            if state_path.exists() or ready_path.exists():
+                raise PackHostBootstrapError("realm replacement has no matching host receipt")
+            return
+        worker = _safe_local_path(str(value["worker_credential_file"]), field="worker credential")
+        instance = value.get("runtime_instance_id")
+        epoch = value.get("host_runtime_epoch")
+        endpoint = value.get("endpoint")
+        pid = value.get("host_pid")
+        if (value.get("host_status") != "ready" or type(pid) is not int or pid <= 1
+                or not isinstance(instance, str) or not instance
+                or value.get("host_runtime_instance_id") != instance
+                or type(epoch) is not int or epoch < 1
+                or not isinstance(endpoint, str) or not endpoint
+                or value.get("host_executor_id") != PACK_HOST_ACTOR
+                or value.get("host_ready_file") != str(ready_path)
+                or worker.parent.parent != support or not worker.is_file()
+                or not platform.is_owner_only(worker)
+                or value.get("worker_actor") != PACK_HOST_ACTOR
+                or tuple(value.get("worker_scopes") or ()) != PACK_HOST_SCOPES):
+            raise PackHostBootstrapError("realm replacement host handoff is not bound to the selected Runtime")
+        lock_path = _safe_local_path(support / "generic-host.lock", field="host lifecycle lock")
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "a+") as lock:
+            platform.owner_only(lock.fileno())
+            acquire_file_lock(lock.fileno(), "pack host lifecycle lock")
+            state, ready = _read_object(state_path), _read_object(ready_path)
+            expected = {
+                "pid": pid, "endpoint": endpoint.rstrip("/"),
+                "runtime_instance_id": instance, "runtime_epoch": epoch,
+                "executor_id": PACK_HOST_ACTOR, "support_root": str(support),
+                "credential_file": str(worker), "ready_file": str(ready_path),
+            }
+            if (not state or not ready or ready.get("status") != "ready"
+                    or not state.get("process_birth_id")
+                    or ready.get("process_birth_id") != state.get("process_birth_id")
+                    or any(state.get(key) != want or ready.get(key) != want
+                           for key, want in expected.items())):
+                raise PackHostBootstrapError("realm replacement host registration no longer matches the ready receipt")
+            _check_locked_host_registration(state, support)
+            # Verify the original owner again while the old registration is
+            # locked. Never treat a changed owner or a failed health read as
+            # permission to remove markers or signal a process.
+            token = worker.read_text(encoding="utf-8").strip()
+            try:
+                if not token:
+                    raise PackHostBootstrapError("realm replacement worker credential is empty")
+                health = RuntimeProtocolClient(endpoint.rstrip("/"), token).health()
+            finally:
+                token = ""
+            def field(name):
+                return health.get(name) if isinstance(health, Mapping) else getattr(health, name, None)
+            if (field("status") != "ok" or field("runtime_instance_id") != instance
+                    or field("runtime_epoch") != epoch):
+                raise PackHostBootstrapError("realm replacement Runtime owner changed before host retirement")
+            if (state.get("runtime_service_launch_id") is not None
+                    or _PACK_HOST_SERVICE in _supervised_service_rows(health)):
+                return  # Runtime owns supervised service retirement.
+            status = _registered_host_status(state)
+            if status not in {"ours", "gone"}:
+                raise PackHostBootstrapError("realm replacement host identity is not proved")
+            if status == "ours" and not _host_idle(pid, support):
+                raise PackHostBootstrapError("realm replacement host is busy or its idleness is unproved")
+            _retire_host_locked(state, support)
+    except PackHostBootstrapError:
+        raise
+    except Exception as exc:
+        # The reset protocol must not expose credentials or raw transport errors.
+        raise PackHostBootstrapError("realm replacement host retirement could not be verified") from exc
+
+
 def host_occupancy(pid: int, support_root: Path) -> int | None:
     """Read the registered process's published active count without changing it."""
     path = support_root / "generic-host.busy.json"
