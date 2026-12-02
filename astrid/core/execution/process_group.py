@@ -115,6 +115,50 @@ def _census_message(message: str, census: Mapping[int, _ProcessInfo]) -> str:
         details.append("unverified_parents=" + repr(list(edges)[:8]))
     refusals = getattr(census, "_astrid_coverage_refusals", {})
     if refusals:
+        # Keep the decisive closed-vocabulary summary ahead of the engine's
+        # existing 600-character sanitization cap. No raw row strings, paths,
+        # birth tokens or exception messages enter this compact record.
+        record = next(iter(refusals.values()))
+        row = record.get("row", {})
+        appeared = record.get("appeared")
+        probe = record.get("root_probe", {})
+        phases = {"tree-coverage", "terminal-entry", "terminal-initial",
+                  *(f"terminal-fresh-{n}" for n in range(4))}
+        phase = record.get("phase")
+        if message == "owned group absence census unavailable" and phase == "tree-coverage":
+            phase = "second-final"
+        elif phase not in phases:
+            phase = "other"
+        reasons = {
+            "invalid-census": "invalid-census", "unexplained-partial": "unexplained-partial",
+            "retained-owner-mismatch": "owner-mismatch", "retained-root-mismatch": "root-mismatch",
+            "missing-clock-births-or-scope": "clock-birth-scope",
+            "original-clock-missing-or-different": "original-clock",
+            "owned-row": "owned-row", "missing-topology": "missing-topology",
+            "invalid-topology": "invalid-topology", "age-or-owned-private-relation": "age-private-relation",
+            "live-topology-mismatch": "live-topology-mismatch", "exit-topology-mismatch": "exit-topology-mismatch",
+        }
+        appeared_reasons = {
+            "ineligible-row", "clock-mismatch", "invalid-observer", "native-absent",
+            "native-malformed", "owned-private-parent", "parent-unavailable", "parent-mismatch",
+            "subreaper-unproved", "closing-child-changed", "closing-parent-changed",
+            "closing-subreaper", "native-probe-error", "closing-clock-changed",
+        }
+        appeared_reason = appeared.get("reason") if isinstance(appeared, Mapping) else "uncalled"
+        def integer(value):
+            return value if type(value) is int else None
+        summary = {
+            "phase": phase, "reason": reasons.get(record.get("reason"), "other"),
+            "root": integer(record.get("root_pid")), "rc": integer(record.get("returncode")),
+            "row": integer(row.get("pid")), "late": record.get("late_enabled") is True,
+            "appeared": appeared_reason if appeared_reason in appeared_reasons | {"uncalled"} else "other",
+        }
+        if probe:
+            summary["exit"] = probe.get("exit") if probe.get("exit") in {
+                "proved", "unproved", "unavailable", "uncalled", "error"} else "other"
+            summary["identity"] = probe.get("identity") if probe.get("identity") in {
+                "same", "different", "absent", "uncalled", "error"} else "other"
+        details.insert(0, "first_refusal_summary=" + json.dumps(summary, separators=(",", ":")))
         details.append("first_refusal=" + json.dumps(list(refusals.values())[:4], sort_keys=True))
     return f"{message}: {'; '.join(details)}" if details else message
 
@@ -572,6 +616,7 @@ def _tree_census_complete(process, snapshot, *, phase="tree-coverage") -> bool:
             or root_entry[0] != root_birth or root_entry[1] is None):
         return refuse("retained-root-mismatch")
     groups, sessions = _linux_private_selectors(process)
+    diagnostic["late_enabled"] = bool(custody._linux_unadmitted_terminal)
     complete = _scoped_linux_census_complete(
         snapshot, births, getattr(custody, "_linux_birth_clocks", {}),
         groups=groups, sessions=sessions,

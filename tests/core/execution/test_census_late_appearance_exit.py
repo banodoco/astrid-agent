@@ -272,3 +272,85 @@ def test_first_refusal_record_survives_census_message_without_new_probes(late, t
     assert not calls
     assert groups._census_message("terminal coverage unresolved", census) == first
     assert census.unknown == {appeared: REASON}
+
+
+@pytest.mark.parametrize("fault,reason", [
+    ("none", None), ("native-absent", "native-absent"),
+    ("owned-parent", "owned-private-parent"), ("parent-missing", "parent-unavailable"),
+    ("subreaper", "subreaper-unproved"), ("child-change", "closing-child-changed"),
+    ("parent-change", "closing-parent-changed"), ("clock-change", "closing-clock-changed"),
+    ("native-error", "native-probe-error"),
+])
+def test_appeared_trace_preserves_decision_and_existing_probe_order(late, monkeypatch, fault, reason):
+    census, observer, owned, appeared, child, native, calls = late
+    row = {"pid": appeared, "birth_id": OWNED_BIRTH, "parent_pid": observer,
+           "process_group": appeared, "session_id": appeared, "uid": native["uid"]}
+    probes = []
+    def identity(pid):
+        probes.append(("identity", pid))
+        if pid == appeared:
+            if fault == "native-error":
+                raise OSError("secret sentinel must not be copied")
+            if fault == "native-absent":
+                return None
+            if fault == "owned-parent":
+                return {**row, "parent_pid": owned}
+            if fault == "child-change" and probes.count(("identity", pid)) > 1:
+                return {**row, "parent_pid": 1}
+            return dict(row)
+        if pid == observer:
+            if fault == "parent-missing":
+                return None
+            if fault == "parent-change" and probes.count(("identity", pid)) > 1:
+                return {**native, "birth_id": OWNED_BIRTH}
+            return dict(native)
+        return None
+    def clock():
+        probes.append(("clock",))
+        if fault == "clock-change" and probes.count(("clock",)) > 1:
+            return None
+        return dict(CLOCK)
+    def subreaper(pid):
+        probes.append(("subreaper", pid))
+        return None if fault == "subreaper" else False
+    monkeypatch.setattr(groups, "scoped_linux_identity", identity)
+    monkeypatch.setattr(helpers, "_read_linux_clock", clock)
+    monkeypatch.setattr(helpers, "_linux_parent_subreaper", subreaper)
+    expected = helpers._linux_appeared_row_excludable(census, appeared, {owned})
+    expected_probes = list(probes)
+    probes.clear()
+    record = {}
+    assert helpers._linux_appeared_row_excludable(census, appeared, {owned}, diagnostic=record) is expected
+    assert probes == expected_probes
+    assert expected is (fault == "none")
+    assert record.get("reason") == reason
+    assert "secret sentinel" not in repr(record)
+    assert census.unknown == {appeared: REASON} and not census.exited and not census.vanished
+
+
+def test_compact_first_refusal_survives_actual_engine_sanitizer(late, tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from astrid.core.execution import custody_broker
+    from astrid.core.generation.engine_custody import _cleanup_failure
+
+    census, observer, owned, appeared, child, native, calls = late
+    owner = custody_broker.ProcessCustody(scope_root=tmp_path)
+    process = SimpleNamespace(pid=owned, returncode=0, _astrid_process_birth=OWNED_BIRTH,
+                              _astrid_custody=owner)
+    owner.process = process
+    owner._handles[owned] = (OWNED_BIRTH, object())
+    owner._linux_birth_clocks[(owned, OWNED_BIRTH)] = dict(CLOCK)
+    secret = "secret-sentinel-that-must-not-cross-boundary"
+    census.failure = "untrusted diagnostic " + secret + (" unrelated detail" * 100)
+    assert not groups._tree_census_complete(process, census)
+    assert not calls  # terminal-only absence path is off
+    message = groups._census_message("owned group absence census unavailable", census)
+    result = _cleanup_failure("terminate", custody_broker.CustodyError(message), secrets=(secret,))
+    assert len(result["message"]) <= 600
+    assert secret not in result["message"]
+    summary = json.loads(result["message"].split("first_refusal_summary=", 1)[1].split("; ", 1)[0])
+    assert summary == {"phase": "second-final", "reason": "missing-topology", "root": owned,
+                       "rc": 0, "row": appeared, "late": False, "appeared": "native-absent"}
+    assert census.unknown == {appeared: REASON}
+    assert not census.exited and not census.vanished

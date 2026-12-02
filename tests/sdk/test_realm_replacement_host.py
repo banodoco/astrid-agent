@@ -209,3 +209,96 @@ def test_supervised_host_does_not_authenticate_for_sdk_retirement(old_host):
     x.faults["revoked"] = True
     host.retire_idle_pack_host_for_realm_replacement(x.value, x.support)
     assert x.events == ["health"] and not x.calls
+
+
+@pytest.mark.parametrize("fault,phase,reason,events", [
+    ("handoff", "handoff_contract", "predicate_failed", []),
+    ("registration", "registration", "predicate_failed", []),
+    ("empty", "worker_credential", "empty", []),
+    ("pre_health", "pre_health", "owner_mismatch", ["health"]),
+    ("realm", "selected_realm", "predicate_failed", ["health"]),
+    ("auth", "worker_authentication", "call_raised", ["health", "handshake"]),
+    ("wrong_realm", "worker_authentication", "realm_mismatch", ["health", "handshake"]),
+    ("post_health", "post_health", "owner_mismatch", ["health", "handshake", "health"]),
+    ("census", "registered_host_status", "call_raised", ["health", "handshake", "health", "status"]),
+    ("foreign", "registered_host_status", "identity_unproved", ["health", "handshake", "health", "status"]),
+    ("idle", "idle", "busy_or_unproved", ["health", "handshake", "health", "status", "idle"]),
+    ("retire", "checked_retirement", "call_raised", ["health", "handshake", "health", "status", "idle", "checked_retire"]),
+])
+def test_retirement_first_refusal_is_closed_vocabulary_and_keeps_call_order(
+        old_host, monkeypatch, capsys, fault, phase, reason, events):
+    x = old_host
+    secret = "diagnostic-secret-sentinel-must-not-be-printed"
+    if fault == "handoff":
+        x.value["worker_scopes"] = ()
+    elif fault == "registration":
+        x.ready["process_birth_id"] = "wrong"
+    elif fault == "empty":
+        x.worker.write_text("")
+    elif fault == "pre_health":
+        x.health["runtime_instance_id"] = "wrong"
+    elif fault == "realm":
+        x.value["realm_id"] = ""
+    elif fault == "auth":
+        x.faults["revoked"] = True
+    elif fault == "wrong_realm":
+        x.handshake["realm_id"] = "wrong"
+    elif fault == "post_health":
+        x.faults["rotation"] = True
+    x.write()
+    def status(_):
+        x.events.append("status")
+        if fault == "census":
+            raise host.PackHostBootstrapError(secret)
+        return "foreign" if fault == "foreign" else "ours"
+    def idle(*_):
+        x.events.append("idle")
+        return fault != "idle"
+    def checked(*_):
+        x.events.append("checked_retire")
+        raise host.PackHostBootstrapError(secret)
+    monkeypatch.setattr(host, "_registered_host_status", status)
+    monkeypatch.setattr(host, "_host_idle", idle)
+    monkeypatch.setattr(host, "_retire_host_locked", checked)
+    with pytest.raises(host.PackHostBootstrapError):
+        host.retire_idle_pack_host_for_realm_replacement(x.value, x.support)
+    output = capsys.readouterr().err
+    rows = [json.loads(line) for line in output.splitlines()
+            if "astrid.realm_replacement_host_refusal" in line]
+    assert rows == [{"diagnostic": "astrid.realm_replacement_host_refusal", "phase": phase, "reason": reason}]
+    assert secret not in output and "test-only" not in output and str(x.support) not in output
+    assert x.value["endpoint"] not in output
+    assert x.events == events and not x.calls
+    assert (x.support / "generic-host.json").is_file()
+    assert (x.support / "generic-host.ready.json").is_file()
+
+
+def test_refusal_diagnostic_output_failure_preserves_original_exception(old_host, monkeypatch):
+    x = old_host
+    error = host.PackHostBootstrapError("original refusal")
+    writes = []
+    def status(_):
+        raise error
+    def broken(*args, **kwargs):
+        writes.append(True)
+        raise OSError("stderr unavailable")
+    monkeypatch.setattr(host, "_registered_host_status", status)
+    monkeypatch.setattr(host, "print", broken, raising=False)
+    with pytest.raises(host.PackHostBootstrapError) as caught:
+        host.retire_idle_pack_host_for_realm_replacement(x.value, x.support)
+    assert caught.value is error and writes == [True]
+    assert x.events == ["health", "handshake", "health"] and not x.calls
+
+
+@pytest.mark.parametrize("kind", ["direct", "supervised", "sdk"])
+def test_retirement_success_does_not_emit_refusal(old_host, tmp_path, capsys, kind):
+    x = old_host
+    if kind == "direct":
+        host.retire_idle_pack_host_for_realm_replacement({}, tmp_path / "direct")
+        assert not x.events
+    else:
+        if kind == "supervised":
+            x.health["services"] = [{"name": "pack-host", "state": "running"}]
+        host.retire_idle_pack_host_for_realm_replacement(x.value, x.support)
+        assert x.events == (["health"] if kind == "supervised" else ["health", "handshake", "health", "retire"])
+    assert "astrid.realm_replacement_host_refusal" not in capsys.readouterr().err
