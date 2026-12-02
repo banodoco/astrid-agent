@@ -725,9 +725,21 @@ def _registered_host_status(state: Mapping[str, Any]) -> str:
     support_root = str(state.get("support_root") or "")
     if info.pgid != pid or not support_root:
         return "foreign"
+    if sys.platform.startswith("linux"):
+        # Inspect the registered task directly. Spawning ps for each check
+        # introduces another task immediately before the group census.
+        argv = _linux_host_argv(pid)
+        if _host_birth_identity(pid) != birth:
+            raise PackHostBootstrapError("host birth changed during command observation")
+        modules = [argv[i + 1] for i in range(len(argv) - 1) if argv[i] == "-m"]
+        roots = [argv[i + 1] for i in range(len(argv) - 1) if argv[i] == "--support-root"]
+        if modules == [_HOST_MODULE] and roots == [support_root]:
+            return "ours"
+        command = " ".join(argv)
+        if f" -m {_HOST_MODULE} " in f" {command} " and support_root in command:
+            raise PackHostBootstrapError("registered host command arguments are ambiguous")
+        return "foreign"
     command = _ps_command(pid)
-    if sys.platform.startswith("linux") and _host_birth_identity(pid) != birth:
-        raise PackHostBootstrapError("host birth changed during command observation")
     return "ours" if f" -m {_HOST_MODULE} " in f"{command} " and support_root in command else "foreign"
 
 
@@ -843,6 +855,16 @@ def _split_windows_command_line(command: str) -> list[str]:
         kernel32.LocalFree(values)
 
 
+def _linux_host_argv(pid: int) -> list[str]:
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError as exc:
+        raise PackHostBootstrapError("registered host command is unavailable") from exc
+    if not raw or not raw.endswith(b"\0"):
+        raise PackHostBootstrapError("registered host command is incomplete")
+    return [os.fsdecode(arg) for arg in raw[:-1].split(b"\0")]
+
+
 def _ps_command(pid: int) -> str:
     try:
         probe = subprocess.run(["ps", "-ww", "-p", str(pid), "-o", "command="], stdin=subprocess.DEVNULL,
@@ -872,16 +894,16 @@ def _group_survivors(pgid: int, *, leader_birth: str | None = None, leader_clock
         )
         if leader_birth is not None and linux_birth_scope(leader_birth) is None:
             raise PackHostBootstrapError("legacy or unscoped host journal is diagnostic only")
-        root = census.get(pgid)
-        birth = leader_birth or (root.birth if root is not None else None)
-        if not _registered_group_census_complete(census, pgid, birth, clocks=leader_clocks, caller="members"):
-            raise PackHostBootstrapError(_census_message("process group census incomplete", census))
     leader = census.get(pgid)
     observed_leader_birth = (str(leader.birth) if leader is not None else
                              getattr(census, "exited", {}).get(pgid))
-    if (leader_birth and observed_leader_birth is not None
-            and (str(observed_leader_birth) != leader_birth
-                 or (leader is not None and leader.pgid != pgid))):
+    if leader_birth and observed_leader_birth is not None and str(observed_leader_birth) != leader_birth:
+        raise PackHostBootstrapError("registered host pid was reused; group not signalled")
+    if sys.platform.startswith("linux"):
+        birth = leader_birth or (leader.birth if leader is not None else None)
+        if not _registered_group_census_complete(census, pgid, birth, clocks=leader_clocks, caller="members"):
+            raise PackHostBootstrapError(_census_message("process group census incomplete", census))
+    if leader_birth and leader is not None and leader.pgid != pgid:
         raise PackHostBootstrapError("registered host pid was reused; group not signalled")
     members = []
     for info in census.values():
@@ -896,7 +918,7 @@ def _group_survivors(pgid: int, *, leader_birth: str | None = None, leader_clock
 
 
 def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | None = None,
-                leader_clocks=None) -> bool:
+                leader_clocks=None, checked_retirement: bool = False) -> bool:
     """TERM, wait, KILL the anchored group; return whether SIGKILL was sent.
 
     The leader started its own session, so the group id equals the registered pid.
@@ -917,8 +939,9 @@ def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | No
             return forced
         if not leader_birth:
             raise PackHostBootstrapError("registered host group lacks a leader birth anchor")
+        leader_signalled = False
         try:
-            signal_observed_group(pgid, sig, leader_birth=leader_birth, **clock_options)
+            leader_signalled = signal_observed_group(pgid, sig, leader_birth=leader_birth, **clock_options)
             if sig == platform.KILL:
                 forced = True
         except ProcessLookupError:
@@ -926,6 +949,19 @@ def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | No
         except OSError as exc:
             raise PackHostBootstrapError("prior host group cannot be signalled safely") from exc
         deadline = time.monotonic() + wait
+        if checked_retirement and leader_signalled and sys.platform.startswith("linux"):
+            # A matching leader remains a survivor. Let it handle its signal
+            # before sampling topology across its exit. Only the full census
+            # below can authorize escalation or prove the group drained.
+            while time.monotonic() < deadline:
+                try:
+                    identity = platform.process_identity(pgid)
+                except OSError:
+                    break
+                if (not identity or identity.get("pid") != pgid or identity.get("birth_id") != leader_birth
+                        or identity.get("process_group") != pgid or identity.get("session_id") != pgid):
+                    break
+                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
         while time.monotonic() < deadline and _group_survivors(pgid, leader_birth=leader_birth, **clock_options):
             time.sleep(0.05)
     if _group_survivors(pgid, leader_birth=leader_birth, **clock_options):
@@ -1032,7 +1068,7 @@ def _consume_runtime_cleanup_receipt(state: Mapping[str, Any]) -> None:
 def _terminate_old_host(state: Mapping[str, Any], *, foreground: bool = False,
                         status: str | None = None,
                         current_runtime_instance_id: str | None = None,
-                        attach_reason: str | None = None) -> bool:
+                        attach_reason: str | None = None, checked_retirement: bool = False) -> bool:
     """Stop the registered host group and return whether shutdown sent SIGKILL."""
     if sys.platform.startswith("linux"):
         from astrid.core.execution.process_group import linux_birth_scope
@@ -1091,6 +1127,8 @@ def _terminate_old_host(state: Mapping[str, Any], *, foreground: bool = False,
         pid, birth = int(state["pid"]), str(state.get("process_birth_id") or "") or None
         clock_options: dict[str, Any] = ({"leader_clocks": {(pid, birth): state["process_birth_clock"]}}
                          if "process_birth_clock" in state else {})
+        if checked_retirement and status == "ours":
+            clock_options["checked_retirement"] = True
         return _stop_group(pid, leader_birth=birth, **clock_options)
     return False
 
@@ -1127,7 +1165,7 @@ def _check_locked_host_registration(state: Mapping[str, Any], support: Path) -> 
 
 def _retire_host_locked(state: Mapping[str, Any], support: Path, *, foreground: bool = False,
                         current_runtime_instance_id: str | None = None,
-                        attach_reason: str | None = None) -> None:
+                        attach_reason: str | None = None, checked_retirement: bool = False) -> None:
     """Caller holds support's host lock. Stop its registered host and drop its markers.
 
     ``attach_reason`` is the attach rejection that led here; it is carried into the
@@ -1145,6 +1183,8 @@ def _retire_host_locked(state: Mapping[str, Any], support: Path, *, foreground: 
         if foreground:
             _terminate_old_host(state, foreground=True, status=status,
                                 current_runtime_instance_id=current_runtime_instance_id)
+        elif checked_retirement:
+            _terminate_old_host(state, checked_retirement=True)
         elif attach_reason is None:
             _terminate_old_host(state)
         else:
@@ -1296,7 +1336,7 @@ def retire_idle_pack_host_for_realm_replacement(value: Mapping[str, Any], suppor
                 reason = "busy_or_unproved"
                 raise PackHostBootstrapError("realm replacement host is busy or its idleness is unproved")
             phase, reason = "checked_retirement", "call_raised"
-            _retire_host_locked(state, support)
+            _retire_host_locked(state, support, checked_retirement=True)
     except PackHostBootstrapError:
         report_refusal()
         raise
