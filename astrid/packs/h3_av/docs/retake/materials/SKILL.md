@@ -1,0 +1,67 @@
+---
+name: retake-materials
+description: Retake materials workstream.
+---
+
+# Retake materials
+
+
+Create one approved **look plate**: a hero still of the location in its final
+style. Make character sheets with the views and expressions the shots require,
+at the scale used in previs. Generate anchor frames in scene order using these
+four references, in order:
+
+1. The previs frame: authority for camera, composition, scale and positions.
+2. The approved look plate: set, lighting, grade and grain.
+3. The character sheet: approved design and needed views and expressions.
+4. The previous approved anchor, when one exists: continuity of hands, props and light.
+
+Write the prompt naming each reference’s role and only the characters present
+in this frame, their action and facing. Use verbatim prompt mode and the exact
+project frame size. Approve each anchor before making the next. Give characters
+contact shadows, bounce light and matching focus; sprites are placeholders.
+Review each anchor beside its previs and the full set as a scene-order strip.
+Keep aligned previs and anchor/take tracks on the timeline; record all references,
+including character sheets and previous anchor, in shot-plan `inputs.references`.
+Own the materials gate: obtain approval of the look plate, sheets and anchors.
+
+## S4 — Source material
+
+Decide what each shot needs and where its result belongs. Import output files
+with `astrid media import FILE --project P --json` and use the resulting project
+media ID. Attach shot-specific material with `timelines shots plan set`; mark
+material used across the scene as shared in the checklist. For a continuity
+sheet, capture wardrobe, props, lighting, and eyeline as a shared reference.
+
+| Need | Tool | Output | Destination |
+| --- | --- | --- | --- |
+| Reference still | `astrid generate image --entry image/qwen_image_2512` with a prompt | Generated image file, imported as media | Shot plan `inputs.references`, or shared scene material in the checklist |
+| Edited or composited still | `astrid generate image --entry edit/qwen_image_edit` with a prompt and the source image via `--edit FILE` | Edited image file, imported as media | Shot plan `inputs.references`, or shared scene material in the checklist |
+| Region to change | `astrid media mask` | Mask media | Shot plan `inputs.masks` |
+| Remove baked-in letterbox bars | `astrid media crop --remove-bars` on the source media | Cropped project media | Use as the shot source or attach as `inputs.references` |
+| Voice reference | Choose and listen to a clean reference clip | Imported audio media | Record the reference as shared scene material, or in the shot plan `inputs.references` |
+| Continuity across shots | Assemble a continuity sheet of agreed looks and details | Imported image media | Mark as shared scene material in the checklist; use as a reference where needed |
+| Silent reaction | Make a 24 fps source clip from the still with a silent audio track and a matching silent WAV | Source clip and silent WAV, imported as media | Record both as scene material in the checklist |
+
+For either image entry, resolve the creator's placement first. If S0.6 has no
+placement, ask the creator to choose one and record it there. Copy the resolved
+placement exactly into `--placement` (including an attached target's URL). Use
+`astrid generate describe --entry ENTRY --json`
+to find its writable prompt input, put the chosen value in `INPUTS.json`, and
+run the following command. For the edit, include
+`--edit FILE` with the source image. Resolve any refusal, then run the same
+command without `--dry-run` and import the resulting image file as above.
+
+```sh
+astrid generate image --entry ENTRY --inputs-json INPUTS.json --project P --placement PLACEMENT --out outputs/ --dry-run --json
+```
+
+For the silent reaction, a prompt or ordinary audio reference does not force
+silence. Until an admitted recipe covers it, author a v2 source-backed video
+edit that preserves the first four frames and uses the silent WAV as fixed
+audio replacement over the remaining matching span; dry-run it. Check the
+delivered audio level and picture. A lossy source clip does not preserve the
+original still bit for bit. Review the source-material choices with the creator
+and ask for the S4 gate decision.
+
+**Checklist:** S4.1–S4.4; gate S4. Then [Look, report, get feedback](../SKILL.md#look-report-get-feedback).
