@@ -66,6 +66,7 @@ def test_one_root_lock_covers_all_known_runtime_paths() -> None:
         "astrid_runtime_client/generated.py",
         "astrid_runtime_client/timeline_commit_types.py",
         "astrid/core/timeline/schema/timeline-config.schema.json",
+        "astrid/core/execution/host-source-closure-v1.json",
         "tests/fixtures/visual-boundary-v1.json",
         *[f"tests/fixtures/runtime-responses/{name}.json" for name in (
             "events_page_1_200", "events_page_2_200", "invalid_cursor_400", "managed_outputs_200",
@@ -73,14 +74,14 @@ def test_one_root_lock_covers_all_known_runtime_paths() -> None:
         )],
     }
     bundle = json.loads(LOCK.read_text())
-    assert bundle["source_commit"] == "1c90c7436363725af57eb9434d6e681e4b6fd3e7"
+    assert bundle["source_commit"] == "f3c87aff8c3950d44e08375c7078da31c2c811d2"
     assert set(bundle["files"]) == expected
     # Timeline commit types are now part of the exact published producer.
     assert (ROOT / "astrid_runtime_client/timeline_commit_types.py").is_file()
     assert "tests/fixtures/runtime-responses/publish_conflict_409.json" not in bundle["files"]
     # Preserve the historical publication fixture for legacy conformance assertions.
     assert (ROOT / "tests/fixtures/runtime-responses/publish_conflict_409.json").is_file()
-    assert len(bundle["files"]) == 16
+    assert len(bundle["files"]) == 17
     assert re.fullmatch(r"[0-9a-f]{40}", bundle["source_commit"])
     assert not any((ROOT / path).exists() for path in (
         "astrid_runtime_client/vendor.lock.json", "astrid/core/timeline/schema/vendor.lock.json",
