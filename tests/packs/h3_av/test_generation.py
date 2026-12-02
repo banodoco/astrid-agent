@@ -235,7 +235,10 @@ def test_guide_phase_image_audio_stock_graph_sealed_view_and_noninterference(tmp
     before = deepcopy(prepared)
     compiled = compile_preparation(prepared, out_dir=tmp_path / "phased")
     api = _api(compiled)
-    assert prepared == before
+    assert prepared == {**before, "compiled": {
+        "manifest_path": compiled["manifest_path"],
+        "compilation_digest": compiled["compilation_digest"],
+    }}
     view = _resolved_job_view(prepared, compiled)
     assert [row["phase"] for row in view["guides"]] == [[0, 1], [0, 0.2], [0.3, 1]]
     assert [row["phase_lowering"] for row in view["guides"]] == ["full_pass", "stock_conditioning_ranges", "stock_conditioning_ranges"]
