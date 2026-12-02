@@ -12,7 +12,6 @@ import sys
 import time
 from collections.abc import Mapping
 from contextlib import nullcontext
-from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -107,7 +106,7 @@ def _failed_census(reason: str) -> _Census:
 def _census_message(message: str, census: Mapping[int, _ProcessInfo]) -> str:
     reason = getattr(census, "failure", None)
     details = [str(reason)] if reason else []
-    for label in ("unknown", "identity_unavailable", "outside_scope"):
+    for label in ("unknown", "identity_unavailable"):
         rows = getattr(census, label, {})
         if isinstance(rows, Mapping) and rows:
             details.append(f"{label}=" + repr(list(rows.items())[:8]))
@@ -333,71 +332,6 @@ def _registered_census_complete(snapshot, pid, birth, *, clocks=None, groups=(),
     return _scoped_linux_census_complete(
         snapshot, {(pid, birth)}, original, groups=groups, sessions=sessions,
     )
-
-
-def _registered_group_census_complete(snapshot, pid, birth, *, clocks=None) -> bool:
-    """Qualify the inbound edge of a known live private group leader only.
-
-    The general retained/observer/registered census policy is unchanged.
-    Group members and signal callers have an independent exact registration,
-    and still see and revalidate the leader itself before any action.
-    """
-    original = _linux_observed_birth_clocks if clocks is None else clocks
-    # A classified edge of this exact root is not an observer-only
-    # obligation. It needs the root's original provenance, not a later clock.
-    if (getattr(snapshot, "outside_scope", {}).get(pid) == "unverified parent edge"
-            and _clock_for_birth(birth, original.get((pid, birth))) is None):
-        return False
-    if _registered_census_complete(snapshot, pid, birth, clocks=clocks, groups={pid}, sessions={pid}):
-        return True
-    if (not sys.platform.startswith("linux") or not isinstance(snapshot, _Census)
-            or type(pid) is not int or pid <= 1 or pid == os.getpid()
-            or snapshot.outside_scope.get(pid) != "unverified parent edge"
-            or pid in snapshot.unknown or pid in snapshot.unverified_parents
-            or pid in snapshot.identity_unavailable or pid in snapshot.exited):
-        return False
-    root = snapshot.get(pid)
-    topology = snapshot.topology.get(pid)
-    scope = linux_birth_scope(birth)
-    if (root is None or root.birth != birth or scope is None
-            or root.pgid != pid or root.session != pid
-            or type(root.uid) is not int or root.uid < 0
-            or root.ppid == pid or root.ppid not in snapshot.outside_scope
-            or not isinstance(topology, Mapping) or topology.get("pid") != pid
-            or topology.get("kind") != "live" or topology.get("start_ticks") != scope[0]
-            or (topology.get("parent_pid"), topology.get("process_group"), topology.get("session_id"))
-               != (root.ppid, pid, pid)):
-        return False
-    clock = _clock_for_birth(birth, original.get((pid, birth)))
-    observer = snapshot.observer
-    if (clock is None or clock != snapshot.topology_clock or _read_linux_clock() != clock
-            or not isinstance(observer, Mapping) or observer.get("pid") != os.getpid()
-            or observer.get("pid") == pid or _clock_for_birth(observer.get("birth"), observer.get("clock")) != clock):
-        return False
-    reader = snapshot.get(os.getpid())
-    if (reader is None or reader.birth != observer["birth"]
-            or reader.pgid != observer.get("pgid") or reader.session != observer.get("session")):
-        return False
-
-    def matches_native_root(row):
-        return (row is not None and row.get("pid") == pid and row.get("birth_id") == birth
-                and row.get("parent_pid") == root.ppid and row.get("uid") == root.uid
-                and row.get("process_group") == pid and row.get("session_id") == pid)
-
-    try:
-        native = scoped_linux_identity(pid)
-        if not matches_native_root(native):
-            return False
-        # Do not mutate the producer's evidence or remove the leader row. The
-        # old outside parent and every other unresolved row must still pass.
-        scoped = copy(snapshot)
-        scoped.outside_scope = {p: reason for p, reason in snapshot.outside_scope.items() if p != pid}
-        if not _scoped_linux_census_complete(scoped, {(pid, birth)}, original,
-                                             groups={pid}, sessions={pid}):
-            return False
-        return scoped_linux_identity(pid) == native and _read_linux_clock() == clock
-    except (OSError, KeyError, TypeError, ValueError):
-        return False
 
 
 def _resolve_appeared_linux_descendants(snapshot, roots) -> None:

@@ -195,65 +195,11 @@ def _scoped_linux_census_complete(snapshot, births, clocks, *, groups=(), sessio
                   | set(getattr(snapshot, "identity_unavailable", {})))
     if not unresolved:
         return False  # An unexplained partial result cannot be excluded.
-    # Qualify the original clocks and non-churn obligations first. A late
-    # row can disappear during those checks; its independent native absence
-    # is tested at the coverage decision, never during observer classification.
     return _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved,
-                                         groups=groups, sessions=sessions, late_absence=True)
+                                         groups=groups, sessions=sessions)
 
 
-def _late_appeared_linux_row_absent(snapshot, pid, owned, *, groups=(), sessions=()) -> bool:
-    """Recheck only a post-epoch row with no captured identity or child edge.
-
-    This qualifies an enumeration-churn obligation for one scoped decision;
-    it never mutates the census, invents a birth/exit witness or admits a PID.
-    """
-    from .process_group import _clock_for_birth, scoped_linux_identity
-
-    if (not sys.platform.startswith("linux") or type(pid) is not int or pid <= 0
-            or getattr(snapshot, "status", None) != "partial"
-            or getattr(snapshot, "unknown", {}).get(pid) != "process appeared during census"
-            or pid in owned or pid in groups or pid in sessions or pid == os.getpid()
-            or pid in snapshot or pid in getattr(snapshot, "topology", {})
-            or pid in getattr(snapshot, "exited", {})
-            or pid in getattr(snapshot, "unverified_parents", ())
-            or pid in getattr(snapshot, "outside_scope", {})
-            or pid in getattr(snapshot, "identity_unavailable", {})):
-        return False
-    if (any(row.ppid == pid for row in snapshot.values())
-            or any(not isinstance(row, Mapping) or row.get("parent_pid") == pid
-                   for row in getattr(snapshot, "topology", {}).values())):
-        return False
-    clock = _eligible_linux_clock(getattr(snapshot, "topology_clock", None))
-    observer = getattr(snapshot, "observer", None)
-    if (clock is None or _read_linux_clock() != clock
-            or getattr(snapshot, "topology_scope", None) != {
-                "boot_id": clock["boot_id"], "pidns_inode": clock["pidns_inode"]}
-            or not isinstance(observer, Mapping) or observer.get("pid") != os.getpid()
-            or _clock_for_birth(observer.get("birth"), observer.get("clock")) != clock):
-        return False
-    observed = snapshot.get(os.getpid())
-    if (observed is None or observed.birth != observer["birth"]
-            or observed.pgid != observer.get("pgid") or observed.session != observer.get("session")):
-        return False
-    try:
-        native = scoped_linux_identity(os.getpid())
-        if (native is None or native.get("birth_id") != observed.birth
-                or native.get("process_group") != observed.pgid
-                or native.get("session_id") != observed.session
-                or scoped_linux_identity(pid) is not None):
-            return False
-        # Independently require ESRCH from both Runtime kernel queries;
-        # identity unavailability or an unreaped zombie alone proves nothing.
-        if not _linux_kernel_pid_absent(pid, clock):
-            return False
-        return scoped_linux_identity(os.getpid()) == native and _read_linux_clock() == clock
-    except (OSError, ValueError, KeyError, TypeError):
-        return False
-
-
-def _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved, *, groups=(), sessions=(),
-                                  late_absence=False) -> bool:
+def _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved, *, groups=(), sessions=()) -> bool:
     """Check specified unresolved rows; this alone never certifies a census."""
     from .process_group import _clock_for_birth, linux_birth_scope
 
@@ -271,18 +217,8 @@ def _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved, *, group
     oldest = min(int(linux_birth_scope(birth)[0]) for _, birth in births)
     owned = {pid for pid, _ in births}
     topology = getattr(snapshot, "topology", {})
-    rows = (set(unresolved) | set(getattr(snapshot, "outside_scope", {}))
-            | set(getattr(snapshot, "identity_unavailable", {})))
-    if late_absence:
-        late = {pid for pid in rows
-                if getattr(snapshot, "unknown", {}).get(pid) == "process appeared during census"}
-        ordered = [*(rows - late), *late]
-    else:
-        ordered = list(rows)
-    for pid in ordered:
-        if (late_absence and pid in late
-                and _late_appeared_linux_row_absent(snapshot, pid, owned, groups=groups, sessions=sessions)):
-            continue
+    for pid in (set(unresolved) | set(getattr(snapshot, "outside_scope", {}))
+                | set(getattr(snapshot, "identity_unavailable", {}))):
         if _linux_appeared_row_excludable(snapshot, pid, owned, groups=groups, sessions=sessions):
             continue
         row = topology.get(pid)
@@ -528,7 +464,7 @@ def _signal_linux_observed_group(pgid: int, signum: int, leader_birth: str, *, c
     from .process_group import (
         _census_message,
         _process_snapshot,
-        _registered_group_census_complete,
+        _registered_census_complete,
         linux_birth_scope,
         scoped_linux_identity,
     )
@@ -536,7 +472,8 @@ def _signal_linux_observed_group(pgid: int, signum: int, leader_birth: str, *, c
     if linux_birth_scope(leader_birth) is None:
         raise OSError("legacy or unscoped process group journal cannot authorize signalling")
     snapshot = _process_snapshot()
-    if not _registered_group_census_complete(snapshot, pgid, leader_birth, clocks=clocks):
+    if not _registered_census_complete(
+            snapshot, pgid, leader_birth, clocks=clocks, groups={pgid}, sessions={pgid}):
         raise OSError(_census_message("process group census incomplete", snapshot))
     members = {pid: row for pid, row in snapshot.items() if row.pgid == pgid}
     if not members:

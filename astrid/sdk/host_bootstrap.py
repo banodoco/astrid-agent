@@ -878,14 +878,14 @@ def _group_survivors(pgid: int, *, leader_birth: str | None = None, leader_clock
     if sys.platform.startswith("linux"):
         from astrid.core.execution.process_group import (
             _census_message,
-            _registered_group_census_complete,
+            _registered_census_complete,
             linux_birth_scope,
         )
         if leader_birth is not None and linux_birth_scope(leader_birth) is None:
             raise PackHostBootstrapError("legacy or unscoped host journal is diagnostic only")
         root = census.get(pgid)
         birth = leader_birth or (root.birth if root is not None else None)
-        if not _registered_group_census_complete(census, pgid, birth, clocks=leader_clocks):
+        if not _registered_census_complete(census, pgid, birth, clocks=leader_clocks, groups={pgid}, sessions={pgid}):
             raise PackHostBootstrapError(_census_message("process group census incomplete", census))
     leader = census.get(pgid)
     observed_leader_birth = (str(leader.birth) if leader is not None else
