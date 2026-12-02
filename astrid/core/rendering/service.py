@@ -362,7 +362,9 @@ class RenderService:
                 raise ValueError("verified source authority is unavailable or replaced")
             if parsed.verified_source is not None:
                 parsed.verified_source.validate(parsed.timeline_path, parsed.assets_registry_path)
-            self._validate_output_name(parsed)
+            normalized_name = self._validate_output_name(parsed)
+            if normalized_name != parsed.output_name:
+                parsed = replace(parsed, output_name=normalized_name)
             localized = self._absolute_input_paths(parsed)
             # Keep the caller's absolute-but-unresolved spellings for the
             # publication layer's symlink guard.  The private workspace uses
@@ -468,10 +470,10 @@ class RenderService:
             )
 
     @staticmethod
-    def _validate_output_name(request: RenderRequest) -> None:
+    def _validate_output_name(request: RenderRequest) -> str:
         """Apply the shared output/alpha policy before creating a workspace."""
         try:
-            validate_render_output_policy(
+            return validate_render_output_policy(
                 request.output_name,
                 timeline=request.timeline_path,
                 profile=request.profile,

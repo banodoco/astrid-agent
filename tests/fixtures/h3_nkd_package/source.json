@@ -1,0 +1,12 @@
+{
+  "repository": "banodoco/poms_packs",
+  "commit": "601ae1a2ea19079191c410085f6b4fa1af403a9e",
+  "subpath": "h3_nkd_steering",
+  "blobs": {
+    "pack.yaml": "0a8af1ea01635cd244e5e27885bb9527ff9fb5db",
+    "node-source.json": "d195f52ba112419ed1f5506b893b471929857909",
+    "extensions/h3_av.provider/nkd.yaml": "1ba798f51b2fe78e47ff3835c2cf63a072b1cde0",
+    "docs/SKILL.md": "1bfb4619dd617c0db43696b573d7118b9387c603",
+    "docs/templates/nkd-availability.md": "5fda5496a3815d79a0c3aef87f6786194fd5d2ed"
+  }
+}

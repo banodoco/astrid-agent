@@ -1,0 +1,42 @@
+{
+  "api": 1,
+  "summary": "Pinned NKD node provider metadata for H3; no executable action or lowering is shipped.",
+  "example": "Inspect the NKD source and availability before choosing a future steering tool.",
+  "version": "0.1.0",
+  "effects": "none",
+  "sockets": [],
+  "nodes": [
+    {
+      "repository": "https://github.com/Nekodificador/ComfyUI-NKD-Basic-Tools.git",
+      "commit": "c157722a2b484d80dee6b6d3f166c90d9ec197b8",
+      "classes": [
+        "NKDEventCurveAudio",
+        "NKDMiniMaxGuides"
+      ]
+    }
+  ],
+  "ports": {},
+  "parameters_schema": {
+    "type": "object",
+    "additionalProperties": false
+  },
+  "clocks": {},
+  "footprint": {
+    "writes": [],
+    "requirements": [],
+    "refuses": [],
+    "cost": 0
+  },
+  "dependencies": [],
+  "capabilities": {},
+  "actions": [],
+  "intent": {
+    "line": "Identify the optional pinned NKD steering node provider.",
+    "choose_when": "Checking which source would supply event-curve and MiniMax guide tools.",
+    "gives_up": "No runnable action, guide lowering, node installation, or quality guarantee in this release."
+  },
+  "templates": [
+    "docs/templates/nkd-availability.md"
+  ],
+  "skill_section": "docs/SKILL.md#availability"
+}

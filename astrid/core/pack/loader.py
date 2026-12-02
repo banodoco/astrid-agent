@@ -547,6 +547,7 @@ def load_pack_manifest(path: str | Path, *, expected_pack_id: str | None = None)
         documentation=dict(data.get("documentation", {})),
         pack_api=data.get("pack_api"),
         dependencies=dict(data.get("dependencies", {})),
+        default_addons=definition.default_addons,
         cli=dict(data.get("cli", {})),
         **taxonomy,
     )

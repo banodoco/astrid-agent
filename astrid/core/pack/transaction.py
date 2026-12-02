@@ -21,7 +21,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 from astrid import pack_api, sdk
@@ -48,6 +48,9 @@ from astrid.installer._pack_cleanup import remove_pack_tree
 from astrid.pack_build import build_pack_assets
 from astrid.pack_imports import ImportContract, check_pack_imports
 from astrid.pack_validation import PackFacts, PinFacts, validate_pack
+
+if TYPE_CHECKING:
+    from astrid.core.pack.defaults import DefaultAddonSelection
 
 _STATE = ".group.json"
 _BUNDLED_CORE_ROOT = Path(__file__).resolve().parents[2] / "packs"
@@ -78,6 +81,7 @@ class GroupResult:
     # update): nothing was retired, and the live rollback source is not this
     # call's to dispose of (LB-TXN r1 finding 3).
     retired_root: Path | None
+    default_addons: DefaultAddonSelection | None = None
 
 
 class GroupCommitError(RuntimeError):
@@ -728,6 +732,99 @@ def _verify_external_root_digests(facts: Mapping[str, Mapping[str, Any]],
                                    f"Selected dependency {pack_id} changed during this transaction; retry.")
 
 
+def _verify_extension_admission(sources: Mapping[Path, str]) -> None:
+    """Keep parsed metadata bound to the source bytes checked before consent."""
+    for path, digest in sources.items():
+        if pack_digest(path) != digest:
+            raise PackInstallError("pin_mismatch",
+                                   f"Extension admission source {path.name} changed; retry the transaction.")
+
+
+def _extension_admission_inventory(facts: Mapping[str, Mapping[str, Any]],
+                                   paths: Mapping[str, Path], *, core_root: Path
+                                   ) -> tuple[dict[str, tuple[Path, dict[str, Any]]], dict[str, Path], dict[Path, str]]:
+    """Read explicit roots and seal even packs that have no sidecars yet."""
+    roots = {pack_id: Path(item["canonical_root"]) for pack_id, item in facts.items()
+             if pack_id in paths or Path(item["canonical_root"]).resolve().parent != core_root}
+    roots.update(paths)
+    packs = {}
+    # Personal bytes are carried unchanged, but their metadata is quarantined
+    # at use rather than becoming a gate on unrelated collection transactions.
+    sources = {path: pack_digest(path) for path in paths.values()}
+    for pack_id, path in sorted(roots.items()):
+        if pack_id == "personal":
+            continue
+        manifest, item = _facts(path)
+        packs[pack_id] = (path, manifest)
+        sources[path] = item["observed_digest"]
+    # Point ownership is not public-Python-API ownership: generation has
+    # points but no api.py. Only points enter from canonical bundled roots;
+    # the registry distinguishes core exemptions from ordinary bundled owners.
+    core_points = {}
+    for pack_id, path in _paths(core_root).items():
+        if pack_id != "personal" and (path / "extensions" / "points").is_dir():
+            _manifest, item = _facts(path)
+            core_points[pack_id] = path
+            sources[path] = item["observed_digest"]
+    return packs, core_points, sources
+
+
+def _extension_problem_signature(problem: Any, roots: Mapping[str, Path]
+                                 ) -> tuple[str, str | None, str, str, str]:
+    """Give a metadata result a stable pack-relative identity and diagnostic."""
+    labels = {str(path): pack_id for pack_id, path in roots.items()}
+    # SDK sidecars use the same fixed-depth points/contributions layout.
+    labels.setdefault(str(problem.path.parent.parent.parent), problem.id.split(".", 1)[0])
+
+    def relative(text: str) -> str:
+        for path in sorted(labels, key=len, reverse=True):
+            text = text.replace(path, labels[path])
+        return text
+
+    error = relative(problem.error)
+    if error.startswith("unknown point "):
+        # Adding an unrelated point changes the suggestion list, not this result.
+        error = error.partition("; known points:")[0]
+    path = Path(relative(str(problem.path))).as_posix()
+    return problem.id, problem.point, path, error, relative(problem.fix)
+
+
+def _validate_staged_extensions(facts: Mapping[str, Mapping[str, Any]],
+                                paths: Mapping[str, Path], *, core_root: Path,
+                                before_paths: Mapping[str, Path], changed_ids: frozenset[str]
+                                ) -> dict[Path, str]:
+    """Refuse new/worsened results, retaining unchanged legacy quarantines."""
+    from astrid.pack_validation import parse_staged_candidate
+
+    packs, core_points, sources = _extension_admission_inventory(facts, paths, core_root=core_root)
+    roots = {**core_points, **{pack_id: value[0] for pack_id, value in packs.items()}}
+    problems = [_extension_problem_signature(problem, roots)
+                for problem in parse_staged_candidate(packs, core_points=core_points)]
+    if problems:
+        # Use the held pre-transaction collection and the same admitted external
+        # roots, never discovery. Candidate-only packs must not enter this view.
+        external = {pack_id: item for pack_id, item in facts.items() if pack_id not in paths}
+        previous, previous_core, previous_sources = _extension_admission_inventory(
+            external, before_paths, core_root=core_root)
+        previous_roots = {**previous_core, **{pack_id: value[0] for pack_id, value in previous.items()}}
+        previous_problems = {_extension_problem_signature(problem, previous_roots)
+                             for problem in parse_staged_candidate(previous, core_points=previous_core)}
+        unchanged = {pack_id for pack_id in (paths.keys() & before_paths.keys()) - changed_ids
+                     if sources[paths[pack_id]] == previous_sources[before_paths[pack_id]]}
+        problems = [problem for problem in problems
+                    if problem[2].split("/", 1)[0] not in unchanged or problem not in previous_problems]
+        # The prior result is part of admission evidence too: do not exempt a
+        # problem using old bytes that change while consent/build is in flight.
+        _verify_extension_admission(sources)
+        sources.update(previous_sources)
+    if problems:
+        detail = "\n".join(f"{identity} ({path}): {error}; {fix}"
+                           for identity, _point, path, error, fix in problems)
+        raise PackInstallError("invalid_extension", detail)
+    _verify_extension_admission(sources)
+    return sources
+
+
 def _retained_collection_bytes(root: Path, changed: frozenset[str]) -> dict[str, tuple[str, str]]:
     """Digest every live collection entry a transaction carries over unchanged.
 
@@ -1196,10 +1293,102 @@ def _same_tree_bytes(left: Path, right: Path) -> bool:
     return entries(left) == entries(right)
 
 
+def _plan_group_companions(*, hosts, paths, core_root, selected, selected_roots,
+                           approved_pins, source, source_text, commit, origin,
+                           removed, include_bundled, stage_source):
+    """Prepare a bounded approved-pin snapshot for the pure soft selector.
+
+    Only the explicitly approved same-source ID list is staged, never a
+    directory search for installable packs. The caller holds group custody.
+    """
+    from astrid.core.pack.defaults import _exact_pin, select_default_addons
+
+    requested = tuple(hosts)
+    hosts = dict(hosts)
+    installed_origins = {}
+    seals = {}
+    for pack_id, path in paths.items():
+        pin = read_pin(path / "PIN") if (path / "PIN").is_file() else {}
+        installed_origin = pin.get("origin", "folder")
+        # A soft selection must not replace a default from another source.
+        installed_origins[pack_id] = (
+            "other_source" if installed_origin == "default"
+            and pin.get("source", "").split("#", 1)[0] != source_text
+            else installed_origin
+        )
+        if (include_bundled and pack_id not in hosts and pack_id not in removed
+                and pack_id != "personal" and installed_origin != "default"):
+            manifest, item = _facts(path)
+            if manifest.get("default_addons"):
+                hosts[pack_id] = manifest
+                seals[path] = item["observed_digest"]
+
+    for pack_id, path in _paths(core_root).items():
+        if pack_id == "personal" or pack_id in removed:
+            continue
+        installed_origins.setdefault(pack_id, "core")
+        if not include_bundled or pack_id in hosts:
+            continue
+        try:
+            manifest = validate_canonical_pack(path, expected_pack_id=pack_id).definition.to_dict()
+        except (OSError, ValueError):
+            continue  # Not an admitted canonical bundled host.
+        if manifest.get("default_addons"):
+            hosts[pack_id] = manifest
+            seals[path] = pack_digest(path)
+
+    # Explicitly selected external host facts are checked again by the
+    # existing composition/admission path, including the root identity.
+    for pack_id, item in selected.items():
+        if pack_id in paths or pack_id in hosts or pack_id in removed:
+            continue
+        raw = item.get("canonical_root")
+        if not isinstance(raw, str):
+            continue
+        path = Path(raw)
+        if path.name != pack_id or path.parent not in (*selected_roots, core_root):
+            continue
+        manifest, actual = _facts(path)
+        if actual["observed_digest"] != item.get("observed_digest"):
+            raise PackInstallError("selected_snapshot_changed", f"Selected host {pack_id} changed; retry.")
+        installed_origins.setdefault(pack_id, "external")
+        if manifest.get("default_addons"):
+            hosts[pack_id] = manifest
+            seals[path] = actual["observed_digest"]
+
+    pins = {}
+    for pack_id, pin in approved_pins.items():
+        if source_text and _exact_pin(pin) and pin["repo"].strip() in {str(source), source_text}:
+            pins[pack_id] = {**pin, "repo": source_text}
+        else:
+            pins[pack_id] = pin
+    staged = {}
+    if source_text and commit and any(manifest.get("default_addons") for manifest in hosts.values()):
+        for pack_id, pin in sorted(pins.items()):
+            if (pack_id in hosts or pack_id in removed or not _exact_pin(pin)
+                    or pin["repo"] != source_text or pin["commit"] != commit
+                    or (pack_id in installed_origins and not (
+                        origin == "default" and installed_origins[pack_id] == "default"))):
+                continue
+            manifest, facts, _ = stage_source(pack_id, pack_id)
+            staged[pack_id] = (manifest, {
+                "repo": source_text, "commit": facts["commit"],
+                "digest_rule": "pack-tree-v1", "digest": facts["observed_digest"],
+            })
+    selection = select_default_addons(
+        requested=requested, hosts=hosts, approved_pins=pins, staged=staged,
+        source=source_text, revision=commit, origin=origin,
+        installed_origins=installed_origins, removed=frozenset(removed),
+    )
+    return selection, seals
+
+
 def install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: str | Path,
                   python_packages: Mapping[str, str], revision: str | None = None,
                   origin: Literal["user", "default", "folder"] | None = None,
                   expected_digests: Mapping[str, str] | None = None,
+                  approved_pins: Mapping[str, Mapping[str, Any]] | None = None,
+                  plan_companion_builds: Callable[[Mapping[str, Path]], tuple[Mapping[str, Any], Mapping[str, Any] | None]] | None = None,
                   selected: Mapping[str, PackFacts] | None = None,
                   selected_roots: tuple[str | Path, ...] = (),
                   core_root: str | Path | None = None,
@@ -1215,7 +1404,8 @@ def install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: s
                   boundary: Callable[[str], None] | None = None) -> GroupResult:
     """Validate -> build -> publish a same-source, same-commit dependency group.
 
-    Only explicitly named ids are updated. Defaults, updates, and rollbacks
+    Explicitly named ids are roots; only approved exact soft companions may
+    join an explicit/default install. Defaults, updates, and rollbacks
     honor durable removal tombstones; defaults also cannot take over
     user/folder packs. Only an explicit install clears a removal. Dependencies
     are facts from this candidate collection plus explicitly selected host/core facts;
@@ -1239,6 +1429,13 @@ def install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: s
     builds = json.loads(_json(dict(builds or {})))
     toolchain = json.loads(_json(dict(toolchain or {})))
     expected_digests = dict(expected_digests or {})
+    if approved_pins is not None:
+        if (not isinstance(approved_pins, Mapping)
+                or any(not isinstance(i, str) or not _ID.fullmatch(i)
+                       or i in {"personal", "core", "astrid"} or not isinstance(pin, Mapping)
+                       for i, pin in approved_pins.items())):
+            raise PackInstallError("invalid_pin", "Approved companion pins must use canonical pack IDs and pin records.")
+        approved_pins = {i: dict(pin) for i, pin in approved_pins.items()}
     # A default group needs a full commit SHA (ca370d21), even when empty; only a
     # release-manifest reconciliation to an empty default list has no commit (68ccd90e).
     if origin == "default" and (packs or not reconcile_defaults) and (
@@ -1278,6 +1475,79 @@ def install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: s
             # The primitive only writes unpublished candidates; a live group
             # commit record forbids standalone mutations that bypass admissions.
             (candidate / _STATE).unlink(missing_ok=True)
+            commit = revision
+            provenance: dict[str, dict[str, Any]] = {}
+            source_text = None
+            staged_sources = {}
+            companion_selection = None
+            companion_host_seals = {}
+
+            def stage_source(pack_id, subpath):
+                nonlocal commit
+                if pack_id in staged_sources:
+                    return staged_sources[pack_id]
+                index = len(staged_sources)
+                prepared = work / str(index)
+                prepared.mkdir()
+                payload = prepared / pack_id
+                payload.mkdir()
+                if revision is None:
+                    folder = _directory(Path(source) / subpath)
+                    if candidate.is_relative_to(folder) or root.is_relative_to(folder):
+                        raise PackInstallError("unsafe_path", "Source folder cannot contain the collection or staging directory.")
+                    _copy_folder(folder, payload)
+                else:
+                    tree_info: dict[str, str] = {}
+                    observed = _fetch_tree(prepared, source_text, commit, subpath, payload, tree_info)
+                    provenance[pack_id] = {"repository": source_text, "revision": observed,
+                                           "tree": tree_info.get("tree"), "subpath": subpath}
+                    if index and observed != commit:
+                        raise PackInstallError("pin_mismatch", "Dependency group must use one source commit.")
+                    commit = observed
+                manifest, item = _facts(payload, destination=candidate / pack_id)
+                # install_pack independently verifies these proposed immutable facts.
+                item.update(origin=origin, commit=commit, installed_digest=item["observed_digest"] if revision else None)
+                staged_sources[pack_id] = (manifest, item, payload)
+                return staged_sources[pack_id]
+
+            if approved_pins is not None and intent in {"explicit", "defaults"}:
+                source_text = _git_source(str(source)) if revision is not None and (packs or approved_pins) else None
+                hosts = {}
+                for pack_id, subpath in sorted(packs.items()):
+                    manifest, item, _ = stage_source(pack_id, subpath)
+                    if pack_id in expected_digests and item["observed_digest"] != expected_digests[pack_id]:
+                        raise PackInstallError("pin_mismatch", "Observed pack digest does not match the expected digest.")
+                    hosts[pack_id] = manifest
+                companion_selection, companion_host_seals = _plan_group_companions(
+                    hosts=hosts, paths=_paths(candidate),
+                    core_root=Path(core_root or _BUNDLED_CORE_ROOT).expanduser().resolve(),
+                    selected=host_selected,
+                    selected_roots=tuple(Path(p).expanduser().resolve() for p in selected_roots),
+                    approved_pins=approved_pins, source=source, source_text=source_text,
+                    commit=commit, origin=origin, removed=tombstones | set(remove),
+                    include_bundled=intent == "defaults", stage_source=stage_source)
+                extra_ids = set(companion_selection.pack_ids) - set(packs)
+                for pack_id in sorted(extra_ids):
+                    pin = approved_pins[pack_id]
+                    if (expected_digests.get(pack_id, pin["digest"]) != pin["digest"]
+                            or (pack_id in release_pins and (
+                                release_pins[pack_id].get("commit") != pin["commit"]
+                                or release_pins[pack_id].get("digest") != pin["digest"]))):
+                        raise PackInstallError("pin_mismatch", f"Conflicting approved pins for companion {pack_id}.")
+                    packs[pack_id] = pack_id
+                    expected_digests[pack_id] = pin["digest"]
+                    release_pins[pack_id] = {"commit": pin["commit"], "digest": pin["digest"]}
+                if extra_ids and plan_companion_builds is not None:
+                    planned_builds, planned_toolchain = plan_companion_builds(
+                        {pack_id: staged_sources[pack_id][2] for pack_id in sorted(extra_ids)})
+                    planned_builds = json.loads(_json(dict(planned_builds)))
+                    planned_toolchain = json.loads(_json(dict(planned_toolchain or {})))
+                    if (set(planned_builds) - extra_ids
+                            or any(i in builds and builds[i] != spec for i, spec in planned_builds.items())
+                            or (toolchain and planned_toolchain and toolchain != planned_toolchain)):
+                        raise PackInstallError("invalid_request", "Companion build planning cannot replace frozen build inputs.")
+                    builds.update(planned_builds)
+                    toolchain = toolchain or planned_toolchain
             if reconcile_defaults:
                 if origin != "default":
                     raise PackInstallError("invalid_request", "Only release defaults may reconcile the default list.")
@@ -1301,16 +1571,14 @@ def install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: s
             carried = _retained_collection_bytes(candidate, carried_ids)
             admissions = {i: a for i, a in old["admissions"].items() if i not in remove and i not in packs}
             pin_bindings = {i: p for i, p in old.get("pins", {}).items() if i not in remove and i not in packs}
-            _verify_admitted_pins(candidate, pin_bindings, admissions)
             build_records = _retained_build_records(candidate, admissions, old["revision"])
             facts: dict[str, dict[str, Any]] = dict(host_selected)
             for pack_id, path in _paths(candidate).items():
                 if pack_id not in packs:
                     manifest, item = _facts(path)
                     facts[pack_id] = item
-            commit = revision
-            provenance: dict[str, dict[str, Any]] = {}
-            source_text = _git_source(str(source)) if revision is not None and packs else None
+            if companion_selection is None:
+                source_text = _git_source(str(source)) if revision is not None and packs else None
             if intent == "update":
                 for pack_id, subpath in packs.items():
                     installed_pin_path = root / pack_id / "PIN"
@@ -1327,28 +1595,8 @@ def install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: s
                     if (installed_pin.get("origin") != origin
                             or installed_source != requested_source):
                         raise PackInstallError("pin_mismatch", f"Pack {pack_id} has a conflicting source PIN; update from its installed source.")
-            for index, (pack_id, subpath) in enumerate(sorted(packs.items())):
-                prepared = work / str(index)
-                prepared.mkdir()
-                payload = prepared / pack_id
-                payload.mkdir()
-                if revision is None:
-                    folder = _directory(Path(source) / subpath)
-                    if candidate.is_relative_to(folder) or root.is_relative_to(folder):
-                        raise PackInstallError("unsafe_path", "Source folder cannot contain the collection or staging directory.")
-                    _copy_folder(folder, payload)
-                else:
-                    tree_info: dict[str, str] = {}
-                    observed = _fetch_tree(prepared, source_text, commit, subpath, payload, tree_info)
-                    provenance[pack_id] = {"repository": source_text, "revision": observed,
-                                           "tree": tree_info.get("tree"), "subpath": subpath}
-                    if index and observed != commit:
-                        raise PackInstallError("pin_mismatch", "Dependency group must use one source commit.")
-                    commit = observed
-                manifest, item = _facts(payload, destination=candidate / pack_id)
-                # These are proposed immutable facts. install_pack proves them
-                # against source/PIN/release pins before any build or publication.
-                item.update(origin=origin, commit=commit, installed_digest=item["observed_digest"] if revision else None)
+            for pack_id, subpath in sorted(packs.items()):
+                _manifest, item, _payload = stage_source(pack_id, subpath)
                 facts[pack_id] = item
             # Candidate manifests are now verified/staged, and all retained
             # candidates are present. Compose the single policy snapshot while
@@ -1391,6 +1639,14 @@ def install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: s
                                         import_violations=check_pack_imports(path, contract=contract, manifest=manifest))
                 if not checked["ok"]:
                     raise PackInstallError(checked["code"], checked["reason"], compatibility=checked)
+            extension_sources = _validate_staged_extensions(
+                facts, _paths(candidate), core_root=core_root,
+                before_paths=_paths(root), changed_ids=carried_ids)
+            # Report staged extension/baseline failures before a retained PIN
+            # mismatch, but still verify every canonical binding before consent
+            # or builds. Publication independently rechecks the same bindings.
+            _verify_admitted_pins(candidate, pin_bindings, admissions)
+            _verify_extension_admission(companion_host_seals)
             mark("validated")
             identities = {i: (pack_digest(candidate / i), read_pin(candidate / i / "PIN")) for i in packs}
             # Consent covers the exact staged source and declarations before
@@ -1416,6 +1672,15 @@ def install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: s
                     # omitted defaults found by reconciliation (LB-TXN r1 finding 4).
                     "removed": sorted(remove),
                 }
+                if companion_selection is not None:
+                    changes["default_addons"] = {
+                        "pack_ids": list(companion_selection.pack_ids),
+                        "skipped": list(companion_selection.skipped),
+                        "soft_cycles": list(companion_selection.soft_cycles),
+                    }
+                    for pack_id, change in changes["packs"].items():
+                        change["permissions"] = validate_canonical_pack(
+                            candidate / pack_id, expected_pack_id=pack_id).definition.to_dict()["permissions"]
                 if not custody.consent(consent, changes, roots=(root, candidate)):
                     raise PackInstallError("user_cancelled", "The pack update was not committed because consent was not given.")
                 if revision is None:
@@ -1530,6 +1795,8 @@ def install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: s
                 python_packages=packages, release_pins=release_pins)
             if verified_facts != facts or verified_apis != core_apis:
                 raise PackInstallError("selected_snapshot_changed", "A selected dependency changed during this transaction; retry.")
+            _verify_extension_admission(extension_sources)
+            _verify_extension_admission(companion_host_seals)
             _verify_retained_collection(root, carried_ids, carried)
             _publish_and_verify_external_roots(
                 candidate, root, facts, _paths(candidate), retired, tx, state["revision"],
@@ -1566,7 +1833,7 @@ def install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: s
     mark("before_refresh")
     pending = _refresh(root, state["refresh"], refresh)
     mark("refreshed")
-    return GroupResult(tx, state["revision"], changed_ids, committed_paths, pending, candidate)
+    return GroupResult(tx, state["revision"], changed_ids, committed_paths, pending, candidate, companion_selection)
 
 
 def rollback_group(*, packs_root: str | Path, pack_ids: tuple[str, ...] | list[str] | None = None,
@@ -1673,8 +1940,6 @@ def rollback_group(*, packs_root: str | Path, pack_ids: tuple[str, ...] | list[s
                                "current_digest": pack_digest(current_paths[pack_id]) if pack_id in current_paths else None,
                                "restore_digest": pack_digest(prior_paths[pack_id]) if pack_id in prior_paths else None}
         preview = {"intent": "rollback", "packs": before, "removals": sorted(tombstones)}
-        if consent is not None and not custody.consent(consent, preview, roots=(root, prior)):
-            raise PackInstallError("user_cancelled", "The pack rollback was not committed because consent was not given.")
 
         retired = _directory(root.parent / ".astrid-retired", create=True)
         tx = uuid4().hex
@@ -1761,6 +2026,11 @@ def rollback_group(*, packs_root: str | Path, pack_ids: tuple[str, ...] | list[s
                                         import_violations=check_pack_imports(path, contract=contract, manifest=manifest))
                 if not checked["ok"]:
                     raise PackInstallError(checked["code"], checked["reason"], compatibility=checked)
+            extension_sources = _validate_staged_extensions(
+                facts, _paths(candidate), core_root=core_root,
+                before_paths=current_paths, changed_ids=carried_ids)
+            if consent is not None and not custody.consent(consent, preview, roots=(root, prior, candidate)):
+                raise PackInstallError("user_cancelled", "The pack rollback was not committed because consent was not given.")
             # Capture and verify the complete candidate source/PIN snapshot,
             # then verify every retained admission against exact bytes before
             # writing state or exposing the directory.
@@ -1812,6 +2082,7 @@ def rollback_group(*, packs_root: str | Path, pack_ids: tuple[str, ...] | list[s
                 python_packages=packages, release_pins=pins)
             if verified_facts != facts or verified_apis != core_apis:
                 raise PackInstallError("selected_snapshot_changed", "A selected dependency changed during rollback; retry.")
+            _verify_extension_admission(extension_sources)
             _verify_retained_collection(root, carried_ids, carried)
             _publish_and_verify_external_roots(
                 candidate, root, facts, _paths(candidate), retired, tx, new_state["revision"],

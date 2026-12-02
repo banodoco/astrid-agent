@@ -1,16 +1,37 @@
-"""Pure compatibility checks for already-parsed pack metadata snapshots."""
+"""Metadata-only compatibility checks for pack and extension snapshots."""
 
 from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
-from typing import Literal, TypedDict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal, TypedDict
 
-from packaging.markers import UndefinedComparison, UndefinedEnvironmentName, Variable, _evaluate_markers
+from packaging.markers import (
+    UndefinedComparison,
+    UndefinedEnvironmentName,
+    Variable,
+    _evaluate_markers,
+)
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
+from astrid.core.extensions.model import (
+    Contribution,
+    ExtensionPoint,
+    ManifestError,
+    Quarantined,
+    parse_contribution,
+    parse_point,
+)
+from astrid.core.extensions.refs import one_line
+from astrid.core.extensions.sidecar import (
+    ManifestFile,
+    iter_extension_manifests,
+    iter_sdk_manifests,
+)
 from astrid.pack_imports import ImportViolation
 
 
@@ -78,6 +99,17 @@ def _dep_ids(manifest: Mapping[str, object]) -> list[str] | None:
     if not isinstance(raw, (list, tuple)) or any(not isinstance(item, str) or not item for item in raw):
         return None
     return sorted(set(raw))
+
+
+def default_addon_ids(manifest: Mapping[str, object]) -> tuple[str, ...]:
+    """Read soft companion IDs, without treating them as hard dependencies."""
+    raw = manifest.get("default_addons", [])
+    if (not isinstance(raw, (list, tuple))
+            or any(not isinstance(item, str) or not re.fullmatch(r"[a-z][a-z0-9_]*", item)
+                   or item in {"core", "astrid", "personal"} for item in raw)
+            or len(raw) != len(set(raw))):
+        raise ValueError("default_addons must be a list of unique, non-reserved pack IDs.")
+    return tuple(sorted(raw))
 
 
 _MARKER_FIELDS = frozenset({
@@ -256,6 +288,12 @@ def validate_pack(*, mode: Literal["install", "inventory", "execute"],
         elif api[1] > core_api[1]:
             fail("api_minor")
     if code == "compatible":
+        try:
+            default_addon_ids(manifest)
+        except ValueError as exc:
+            fail("invalid_manifest")
+            detail = str(exc)
+    if code == "compatible":
         parsed = _dep_ids(manifest)
         if parsed is None:
             fail("invalid_manifest")
@@ -292,3 +330,237 @@ def validate_pack(*, mode: Literal["install", "inventory", "execute"],
         "version": 1, "pack_id": pack_id, "ok": code == "compatible", "code": code,
         "reason": reason, "fix": fix, "dependencies": deps, "warnings": sorted(set(warnings)),
     }
+
+
+SCOPE_RANK = {"built-in": 0, "installed": 1, "user": 2, "project": 3}
+RESERVED_OWNERS = ("timeline", "astrid")
+SDK_OWNER = "timeline"
+_DEFAULT_SDK_ROOT = Path(__file__).resolve().parent / "sdk" / "timeline" / "extensions"
+
+
+@dataclass(frozen=True)
+class _Pack:
+    id: str
+    root: Path
+    version: str
+    scope: str
+    sdk: bool = False
+
+
+@dataclass(frozen=True)
+class _Entry:
+    """One contribution manifest after parsing: either a Contribution or a Quarantined (never neither)."""
+
+    point: str
+    key: str
+    id: str
+    scope: str
+    path: Path
+    contribution: Contribution | None
+    quarantine: Quarantined | None
+    reason: str  # for quarantine: "incompatible" (api/compatibility) or "quarantined"
+
+
+@dataclass(frozen=True)
+class _Snapshot:
+    points: Mapping[str, ExtensionPoint]
+    point_problems: tuple[Quarantined, ...]
+    entries: tuple[_Entry, ...]  # best first (scope, then pack id, then path)
+
+
+def _split(exc: Exception) -> tuple[str, str]:
+    """A ManifestError is ``<path>: <field>: <what>; <fix>``; split off the one-line fix."""
+    text = one_line(exc)
+    head, sep, fix = text.rpartition("; ")
+    if not sep:
+        return text, "fix the manifest at the path shown"
+    return head, fix
+
+
+def _quarantine(exc: Exception, cid: str, point: str | None, path: Path) -> Quarantined:
+    error, fix = _split(exc)
+    return Quarantined(id=cid, point=point, path=path, error=error, fix=fix)
+
+
+_FIELD_RE = re.compile(r"^.*?: ([A-Za-z_][\w.-]*): ")
+
+
+def _reason(q: Quarantined | None) -> str:
+    """ "incompatible" when the failing field is api or compatibility (the field follows the path)."""
+    if q is None:
+        return ""
+    match = _FIELD_RE.match(q.error)
+    if match and match.group(1) in ("api", "compatibility"):
+        return "incompatible"
+    return "quarantined"
+
+
+def _parse(items: Sequence[tuple[ManifestFile, _Pack]]) -> _Snapshot:
+    """Parse points first, then contributions. Only manifests are read; no contribution code runs."""
+    ordered = sorted(items, key=lambda it: (-SCOPE_RANK[it[1].scope], it[1].id, str(it[0].path)))
+    points: dict[str, ExtensionPoint] = {}
+    point_problems: list[Quarantined] = []
+    failed: set[str] = set()
+    for m, pack in ordered:
+        if m.kind != "point":
+            continue
+        guess = f"{pack.id}.{m.key}"
+        if pack.id in RESERVED_OWNERS and not pack.sdk:
+            point_problems.append(
+                Quarantined(
+                    id=guess,
+                    point=None,
+                    path=m.path,
+                    error=f"{pack.id!r} is a reserved namespace; only the SDK declares its points",
+                    fix="move the point into the pack under its own id, or declare it in the SDK",
+                )
+            )
+            failed.add(guess)
+            continue
+        try:
+            point = parse_point(m.path, owner=pack.id)
+        except ManifestError as exc:
+            point_problems.append(_quarantine(exc, guess, None, m.path))
+            failed.add(guess)
+            continue
+        except Exception as exc:  # noqa: BLE001 - any other failure is still a loud quarantine
+            point_problems.append(
+                Quarantined(
+                    id=guess,
+                    point=None,
+                    path=m.path,
+                    error=one_line(f"{m.path}: {type(exc).__name__}: {exc}"),
+                    fix="fix the point manifest at the path shown",
+                )
+            )
+            failed.add(guess)
+            continue
+        if point.id in points:
+            point_problems.append(
+                Quarantined(
+                    id=point.id,
+                    point=point.id,
+                    path=m.path,
+                    error=f"point {point.id} is already declared at {points[point.id].path}",
+                    fix="remove one of the two declarations, or rename one point",
+                )
+            )
+            continue
+        points[point.id] = point
+
+    entries: list[_Entry] = []
+    known = ", ".join(sorted(points)) or "none"
+    for m, pack in ordered:
+        if m.kind != "contribution":
+            continue
+        cid = f"{pack.id}.{m.key}"
+        point_id = m.point or ""
+        contribution_point = points.get(point_id)
+        contribution: Contribution | None = None
+        quarantine: Quarantined | None = None
+        if point_id in failed:
+            quarantine = Quarantined(
+                id=cid,
+                point=point_id,
+                path=m.path,
+                error=f"point {point_id} is quarantined, so this contribution cannot be checked",
+                fix=f"fix the point {point_id} first (see its quarantine)",
+            )
+        elif contribution_point is None:
+            quarantine = Quarantined(
+                id=cid,
+                point=point_id,
+                path=m.path,
+                error=f"unknown point {point_id!r}; known points: {known}",
+                fix="move the file into the folder of a known point, or declare that point",
+            )
+        else:
+            try:
+                contribution = parse_contribution(
+                    m.path,
+                    pack=pack.id,
+                    pack_root=pack.root,
+                    scope=pack.scope,
+                    pack_version=pack.version,
+                    point=contribution_point,
+                )
+            except ManifestError as exc:
+                quarantine = _quarantine(exc, cid, point_id, m.path)
+            except Exception as exc:  # noqa: BLE001 - a loud quarantine, never a silent skip
+                quarantine = Quarantined(
+                    id=cid,
+                    point=point_id,
+                    path=m.path,
+                    error=one_line(f"{m.path}: {type(exc).__name__}: {exc}"),
+                    fix="fix the manifest at the path shown",
+                )
+        entries.append(
+            _Entry(
+                point=point_id,
+                key=m.key,
+                id=cid,
+                scope=pack.scope,
+                path=m.path,
+                contribution=contribution,
+                quarantine=quarantine,
+                reason=_reason(quarantine),
+            )
+        )
+    return _Snapshot(points, tuple(point_problems), tuple(entries))
+
+
+def parse_staged_candidate(
+    packs: Mapping[str, tuple[Path, Mapping[str, Any]]],
+    *,
+    core_points: Mapping[str, Path] | None = None,
+    sdk_root: Path | None = None,
+) -> tuple[Quarantined, ...]:
+    """Report admission problems in an explicit, unpublished pack inventory.
+
+    The transaction supplies exact roots and already-validated manifests for
+    its resulting collection and admitted dependencies. Supporting core roots
+    supply points only; their identity is verified by the caller. Only the
+    generation/vibecomfy owners receive the core exemption, and only at those
+    supplied roots, never from an origin label or pack name alone. No discovery,
+    live config, cache, resolution or activation participates in this metadata-only check.
+    """
+    items: list[tuple[ManifestFile, _Pack]] = []
+    for pack_id, (root, manifest) in sorted(packs.items()):
+        pack = _Pack(pack_id, Path(root), str(manifest.get("version", "0.0.0")), "installed")
+        items.extend((m, pack) for m in iter_extension_manifests(pack.root) if m.kind != "legacy")
+    core_paths: set[Path] = set()
+    for pack_id, root in sorted((core_points or {}).items()):
+        pack = _Pack(pack_id, Path(root), "0.0.0", "built-in")
+        for m in iter_extension_manifests(pack.root):
+            if m.kind == "point":
+                if pack_id in ("generation", "vibecomfy"):
+                    core_paths.add(m.path.resolve())
+                # A selected core dependency may already supply this same file.
+                if pack_id not in packs or packs[pack_id][0].resolve() != pack.root.resolve():
+                    items.append((m, pack))
+    sdk_path = Path(sdk_root) if sdk_root is not None else _DEFAULT_SDK_ROOT
+    sdk_pack = _Pack(SDK_OWNER, sdk_path.parent, "0.0.0", "built-in", sdk=True)
+    items.extend((m, sdk_pack) for m in iter_sdk_manifests(sdk_path))
+    snapshot = _parse(items)
+    problems = list(snapshot.point_problems)
+    for entry in snapshot.entries:
+        if entry.quarantine is not None:
+            problems.append(entry.quarantine)
+            continue
+        contribution = entry.contribution
+        if contribution is None or contribution.pack not in packs:
+            continue
+        point = snapshot.points[entry.point]
+        if (point.owner in (contribution.pack, SDK_OWNER)
+                or (point.path is not None and point.path.resolve() in core_paths)):
+            continue
+        manifest = packs[contribution.pack][1]
+        dependencies = manifest.get("dependencies", {})
+        owners = dependencies.get("packs", ()) if isinstance(dependencies, Mapping) else ()
+        if not isinstance(owners, (list, tuple)) or point.owner not in owners:
+            problems.append(Quarantined(
+                id=entry.id, point=entry.point, path=entry.path,
+                error=f"{entry.id} contributes to {point.id} without a direct dependency on {point.owner}",
+                fix=f"add {point.owner!r} to dependencies.packs in {contribution.pack}/pack.yaml",
+            ))
+    return tuple(problems)

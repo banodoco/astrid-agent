@@ -166,6 +166,16 @@
         "type": "object"
       }
     },
+    "default_addons": {
+      "description": "Soft default companion pack IDs; never hard dependencies or source pins.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9_]*(?![\\s\\S])",
+        "not": {"enum": ["core", "astrid", "personal"]}
+      }
+    },
     "dependencies": {
       "type": "object",
       "additionalProperties": {

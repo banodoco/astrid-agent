@@ -1592,13 +1592,14 @@ def _prepare_managed_render_inputs(
     if output_name is None:
         output_name = DEFAULT_RENDER_OUTPUT_NAME
     try:
-        validate_render_output_policy(
+        output_name = validate_render_output_policy(
             output_name,
             timeline=snapshot.config,
             profile=values.get("profile"),
         )
     except RenderOutputPolicyError as exc:
         raise CapabilityValidationError(str(exc), details=exc.details) from exc
+    values["output_name"] = output_name
     # Never trust caller-authored review labels: pin registered names alongside the render.
     values.pop("review_context", None)
     # ``review`` still controls only burned-in visual labels.  The occurrence

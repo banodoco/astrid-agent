@@ -244,3 +244,32 @@ def test_schema_and_runtime_both_accept_current_first_party_manifests() -> None:
         assert yaml.safe_load(body)["schema_version"] == 3, manifest
         assert _schema_errors(body, PACK_SCHEMA_V3) == [], manifest
         assert load_pack_manifest(manifest).id == manifest.parent.name
+
+
+@pytest.mark.parametrize("addons", [
+    None, "toolkit", [1], ["toolkit", "toolkit"], ["../toolkit"],
+    ["personal"], ["core"], ["astrid"], ["toolkit\n"],
+])
+def test_v3_default_addons_reject_noncanonical_values(tmp_path, addons):
+    manifest = {
+        "schema_version": 3, "id": "demo", "name": "Demo", "version": "1.0.0",
+        "documents": {}, "default_addons": addons,
+    }
+    body = yaml.safe_dump(manifest)
+    assert _schema_errors(body, PACK_SCHEMA_V3)
+    with pytest.raises(PackValidationError):
+        load_pack_manifest(_write(tmp_path, body))
+
+
+def test_v3_default_addons_round_trip_without_hard_dependencies(tmp_path):
+    manifest = {
+        "schema_version": 3, "id": "demo", "name": "Demo", "version": "1.0.0",
+        "documents": {}, "default_addons": ["toolkit", "other"],
+        "dependencies": {"packs": []},
+    }
+    body = yaml.safe_dump(manifest)
+    assert not _schema_errors(body, PACK_SCHEMA_V3)
+    pack = load_pack_manifest(_write(tmp_path, body))
+    assert pack.default_addons == ("other", "toolkit")
+    assert pack.to_dict()["default_addons"] == ["other", "toolkit"]
+    assert pack.to_dict()["dependencies"]["packs"] == []
