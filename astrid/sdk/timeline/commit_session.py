@@ -415,6 +415,9 @@ class Timeline(Checkout):
             pin, verified = _verified(transport, self.session.project_id, pin)
         else:
             pin, verified = _selection(self.session, self.bundle, local_path)
+        from .media_add import _with_local_dimensions
+
+        verified = _with_local_dimensions(verified, local_path)
         object_id = pin["object_id"]
         if not isinstance(object_id, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", object_id):
             raise TimelineEditError("invalid local media object digest")
@@ -426,20 +429,9 @@ class Timeline(Checkout):
                        "generationId": pin["generation_id"], "variantId": pin["variant_id"]}
         if verified.get("duration_seconds") is not None:
             media_entry["duration"] = verified["duration_seconds"]
-        if verified.get("width") and verified.get("height"):
+        if (type(verified.get("width")) is int and verified["width"] > 0
+                and type(verified.get("height")) is int and verified["height"] > 0):
             media_entry["resolution"] = f'{verified["width"]}x{verified["height"]}'
-        else:
-            # The Runtime's verified row omits dimensions for still images; fall
-            # back to the local probe so stills can be visualized and rendered.
-            from astrid.core.media import MediaProbeError
-            from astrid.sdk.authoring_media import _metadata as _probe
-
-            try:
-                probed = _probe(local_path)
-            except (MediaProbeError, OSError, ValueError):
-                probed = {}
-            if probed.get("width") and probed.get("height"):
-                media_entry["resolution"] = f'{probed["width"]}x{probed["height"]}'
         key = super()._register_asset(shot_id, media_entry, replace=replace)
 
         cache = self._media_cache.setdefault(object_id, {
