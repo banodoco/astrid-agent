@@ -181,7 +181,7 @@ def _read_linux_clock() -> dict[str, Any] | None:
 
 
 def _scoped_linux_census_complete(snapshot, births, clocks, *, groups=(), sessions=(),
-                                  late_absence=False, diagnostic=None) -> bool:
+                                  late_absence=False, diagnostic=None, checked_root=None) -> bool:
     """Qualify all unresolved and observer-excluded rows for this launch."""
     from .process_group import _census_complete
 
@@ -204,7 +204,7 @@ def _scoped_linux_census_complete(snapshot, births, clocks, *, groups=(), sessio
     # row can disappear during those checks; its independent native absence
     # is tested at the coverage decision, never during observer classification.
     return _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved,
-                                         groups=groups, sessions=sessions, late_absence=late_absence,
+                                         groups=groups, sessions=sessions, late_absence=late_absence, checked_root=checked_root,
                                          **({"diagnostic": diagnostic} if diagnostic is not None else {}))
 
 
@@ -297,7 +297,7 @@ def _late_appeared_linux_row_absent(snapshot, pid, owned, *, groups=(), sessions
 
 
 def _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved, *, groups=(), sessions=(),
-                                  late_absence=False, diagnostic=None) -> bool:
+                                  late_absence=False, diagnostic=None, checked_root=None) -> bool:
     """Check specified unresolved rows; this alone never certifies a census."""
     from .process_group import _clock_for_birth, linux_birth_scope
 
@@ -406,9 +406,26 @@ def _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved, *, group
             return row_refuse("invalid-topology")
         tick = row.get("start_ticks")
         if (not isinstance(tick, str) or not tick.isascii() or not tick.isdigit()
-                or int(tick) >= oldest or row["parent_pid"] in owned
+                or row["parent_pid"] in owned
                 or row["process_group"] in groups or row["session_id"] in sessions):
             return row_refuse("age-or-owned-private-relation")
+        if int(tick) >= oldest:
+            if (not checked_root or births != {checked_root} or int(tick) == oldest
+                    or pid in snapshot or pid in getattr(snapshot, "exited", {})):
+                return row_refuse("age-or-owned-private-relation")
+            try:
+                native = snapshot.native_snapshot
+                if (native.topology.get(pid) != row or native.unknown.get(pid) !=
+                        "Linux PID namespace observation unavailable"):
+                    return row_refuse("age-or-owned-private-relation")
+                proved = process_binding.prove_namespace_denied_disjoint(
+                    native, denied_pid=pid, custody_root_pid=checked_root[0],
+                    custody_root_birth_id=checked_root[1], custody_process_group=checked_root[0],
+                    custody_session_id=checked_root[0], custody_observation_clock=clock)
+            except Exception:
+                proved = False
+            if proved is not True:
+                return row_refuse("age-or-owned-private-relation")
         live = snapshot.get(pid)
         if live is not None:
             scope = linux_birth_scope(live.birth)

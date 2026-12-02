@@ -913,3 +913,35 @@ def test_owner_reaped_root_transition_allows_only_one_verified_refresh(tmp_path,
     assert not groups._tree_census_complete(process, initial)
     if fault == "owner-reaps":
         assert process.returncode == 7 and polls
+
+
+@pytest.mark.parametrize("caller,opt_in,provider,expected_calls,complete", [
+    ("members", True, True, 1, True),
+    ("members", True, False, 1, False),
+    ("signal", True, True, 0, False),
+    ("members", False, True, 0, False),
+])
+def test_checked_members_alone_can_classify_denied_row(monkeypatch, caller, opt_in, provider,
+                                                      expected_calls, complete):
+    from types import SimpleNamespace
+
+    snapshot = _scoped_snapshot()
+    snapshot[100] = groups._ProcessInfo(100, 1, 100, _BOUND, uid=123, session=100)
+    snapshot.topology[20]["start_ticks"] = "101"
+    snapshot.unknown[20] = "Linux PID namespace observation unavailable"
+    snapshot.native_snapshot = SimpleNamespace(topology=snapshot.topology, unknown=dict(snapshot.unknown))
+    observed = []
+    def prove(native, **fields):
+        assert native is snapshot.native_snapshot
+        assert fields == dict(denied_pid=20, custody_root_pid=100, custody_root_birth_id=_BOUND,
+                              custody_process_group=100, custody_session_id=100,
+                              custody_observation_clock=_SCOPE_CLOCK)
+        observed.append(native)
+        return provider
+    monkeypatch.setattr(groups.process_binding, "prove_namespace_denied_disjoint", prove)
+    assert groups._registered_group_census_complete(
+        snapshot, 100, _BOUND, clocks={(100, _BOUND): _SCOPE_CLOCK}, caller=caller,
+        checked_members=opt_in) is complete
+    assert len(observed) == expected_calls
+    assert snapshot.unknown == {20: "Linux PID namespace observation unavailable"}
+    assert 20 not in snapshot
