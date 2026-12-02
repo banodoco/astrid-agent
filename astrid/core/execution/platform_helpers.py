@@ -117,21 +117,21 @@ def _configure_from_environment() -> None:
 
 
 def signal_observed_group(pgid: int, signum: int, *, leader_birth: str | None,
-                          leader_clocks=None) -> None:
+                          leader_clocks=None) -> bool | None:
     """Recover a journalled group without granting signal authority to a PGID.
 
     Each member is revalidated by Runtime while binding its kernel signal
     handle. A reused leader invalidates the entire observation. On Linux the
     observation is the Runtime census; each signal uses Runtime's checked
-    native operation. A legacy or unscoped journal is not a birth anchor.
+    native operation. Linux returns whether the registered leader was signalled.
+    A legacy or unscoped journal is not a birth anchor.
     """
     from .process_group import _process_snapshot
 
     if pgid <= 1 or pgid == platform.process_group(os.getpid()) or not leader_birth:
         raise ValueError("process group lacks a safe birth anchor")
     if sys.platform.startswith("linux"):
-        _signal_linux_observed_group(pgid, signum, leader_birth, clocks=leader_clocks)
-        return
+        return _signal_linux_observed_group(pgid, signum, leader_birth, clocks=leader_clocks)
     census = _process_snapshot()
     if not census:
         raise OSError("process census unavailable")
@@ -685,7 +685,7 @@ def _validate_linux_zombies(process, snapshot, custody, *, observed_members=(), 
                 f"; pid={pid}; birth={birth}; topology={row!r}")
 
 
-def _signal_linux_observed_group(pgid: int, signum: int, leader_birth: str, *, clocks=None) -> None:
+def _signal_linux_observed_group(pgid: int, signum: int, leader_birth: str, *, clocks=None) -> bool:
     from .process_group import (
         _census_message,
         _process_snapshot,
@@ -701,7 +701,7 @@ def _signal_linux_observed_group(pgid: int, signum: int, leader_birth: str, *, c
         raise OSError(_census_message("process group census incomplete", snapshot))
     members = {pid: row for pid, row in snapshot.items() if row.pgid == pgid}
     if not members:
-        return
+        return False
 
     def verify_leader():
         leader = scoped_linux_identity(pgid)
@@ -720,6 +720,7 @@ def _signal_linux_observed_group(pgid: int, signum: int, leader_birth: str, *, c
             raise OSError("process group member changed")
         verify_leader()
         platform.signal_process(identity, signum)
+    return pgid in members
 
 
 _configure_from_environment()

@@ -123,6 +123,36 @@ def test_launch_transition_refresh_keeps_refusal_obligations(transition, monkeyp
         groups.observe_tree(process, deadline=time.monotonic() - 1 if fault == 'expired' else None)
     assert len(calls) == (2 if fault in {'repeat', 'fresh-unknown', 'fresh-private', 'fresh-absent', 'fresh-wrong-birth'} else 1)
 
+@pytest.mark.parametrize("prior_live", [False, True])
+@pytest.mark.parametrize("fault", [None, "missing-watch", "wrong-fresh-birth", "child-edge", "clock"])
+def test_changed_provider_record_requires_retained_exit_and_fresh_zombie(transition, prior_live, fault):
+    owner, process, first, fresh, calls = transition
+    birth = owner._handles[process.pid][0]
+    reason = "Linux process incarnation, effective UID or topology changed during observation"
+    first.unknown[process.pid] = reason
+    if prior_live:
+        process._astrid_tree_members = {process.pid: birth}
+        process._astrid_live_root_observed = True
+    if fault == "missing-watch":
+        owner._pidfd_exit_proofs[process.pid].close()
+    if fault == "wrong-fresh-birth":
+        fresh.exited[process.pid] += "0"
+    if fault == "child-edge":
+        first.topology[300] = {"pid": 300, "parent_pid": process.pid, "process_group": 300,
+                               "session_id": 300, "start_ticks": "300", "kind": "live"}
+    if fault == "clock":
+        first.topology_clock["time_ns_inode"] += 1
+    if fault:
+        with pytest.raises(custody.CustodyError):
+            groups.observe_tree(process)
+        assert len(calls) == (2 if fault == "wrong-fresh-birth" else 1)
+    else:
+        assert groups.observe_tree(process) == {}
+        assert groups.launch_exit_witnessed(process, birth)
+        assert process.returncode is None and len(calls) == 2
+    assert first.unknown[process.pid] == reason
+
+
 def test_refresh_does_not_accept_missing_zombie_after_prior_observation(transition):
     owner, process, first, fresh, calls = transition
     process._astrid_tree_members = {process.pid: owner._handles[process.pid][0]}
