@@ -68,7 +68,9 @@
           "type": {"type": "string", "minLength": 1}, "source": {"$ref": "#/$defs/asset"}}}},
       "if": {"properties": {"role": {"const": "reference"}}}, "else": {"not": {"required": ["for"]}},
       "allOf": [{"if": {"properties": {"role": {"const": "control"}}},
-        "else": {"not": {"anyOf": [{"required": ["strength"]}, {"required": ["phase"]}, {"required": ["mask"]}, {"required": ["params"]}]}}}]},
+        "else": {"not": {"anyOf": [{"required": ["strength"]}, {"required": ["mask"]}, {"required": ["params"]}]}}},
+        {"if": {"properties": {"role": {"enum": ["control", "guide"]}}},
+         "else": {"not": {"required": ["phase"]}}}]},
     "settings": {
       "type": "object",
       "additionalProperties": false,
