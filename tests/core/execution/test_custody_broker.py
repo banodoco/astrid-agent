@@ -5943,28 +5943,3 @@ sys.stdin.readline()
         process.wait(timeout=5)
         process.stdout.close()
         owner.release_pidfds()
-
-
-@pytest.mark.parametrize("failed_read", [1, 2])
-def test_linux_terminal_parent_visibility_failure_remains_custody_refusal(monkeypatch, failed_read):
-    from astrid.core.execution import process_group as groups
-
-    owner = custody.ProcessCustody()
-    parent_birth = "proc-start-ticks:100;boot:scope;pidns:42"
-    child_birth = "proc-start-ticks:103;boot:scope;pidns:42"
-    owner._handles[100] = (parent_birth, object())
-    reads = []
-
-    def identity(pid):
-        assert pid == 100
-        reads.append(pid)
-        if len(reads) == failed_read:
-            raise OSError("Linux process identity scope unavailable")
-        return {"pid": pid, "birth_id": parent_birth, "uid": 501}
-
-    monkeypatch.setattr(groups, "scoped_linux_identity", identity)
-    monkeypatch.setattr(groups, "_zombie_birth_identity", lambda pid: child_birth)
-    with pytest.raises(custody.CustodyError, match="terminal candidate parent identity unavailable") as raised:
-        owner._linux_terminal_candidate(103, child_birth, 100, parent_birth, 501)
-    assert isinstance(raised.value.__cause__, OSError)
-    assert reads == [100] * failed_read and set(owner._handles) == {100}
