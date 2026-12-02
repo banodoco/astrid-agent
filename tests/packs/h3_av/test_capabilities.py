@@ -166,14 +166,14 @@ def test_builtin_description_matches_generated_graph_requirements(with_video):
 
 @pytest.mark.parametrize("workflow", ["native_h3_continuation", "native_h3_continuation_refs"])
 def test_builtin_description_matches_continuation_requirements(workflow):
-    import ast
-    from astrid.packs.h3_av.shared.generation import describe_capabilities
+    from astrid.packs.h3_av.shared.generation import build_prefix_continuation_workflow, describe_capabilities
+    from tests.packs.h3_av.test_compile_generalized import _native_prefix_inputs
 
-    path = Path(__file__).resolve().parents[3] / "astrid/packs/h3_av/workflows" / workflow / "workflow.py"
-    tree = ast.parse(path.read_text())
-    keyword = next(node for node in ast.walk(tree)
-                   if isinstance(node, ast.keyword) and node.arg == "custom_node_packs")
-    actual = ast.literal_eval(keyword.value)
+    # CC-7a uses native prefix requirements; retain the no-reference/two-reference cases.
+    inputs = _native_prefix_inputs(images=0 if workflow == "native_h3_continuation" else 2)
+    graph = build_prefix_continuation_workflow(inputs)
+    actual = {row["slug"]: {"classes_used": row["classes"], "url": row["url"], "commit": row["commit"]}
+              for row in graph.requirements.custom_node_refs}
     expected = {row["source"]: row for row in describe_capabilities()["place"]["node_requirements"]
                 if row["when"] == "continuation"}
     assert set(actual) == set(expected)
