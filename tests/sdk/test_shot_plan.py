@@ -107,6 +107,29 @@ def test_set_assignments_parse_by_field():
         apply_assignments(["inputs.voice.range=a,b"])
 
 
+def test_plan_set_cli_accepts_json_keyed_by_shot_without_positional_shot(tmp_path, capsys, monkeypatch):
+    from astrid.core.cli.domain_shots import build_parser
+
+    path = tmp_path / "plans.json"
+    plans = {"film": {"method": ["K"]}, "another-shot": {"method": ["V"]}}
+    path.write_text(json.dumps(plans), encoding="utf-8")
+    observed = {}
+
+    def batch(client, project, timeline, values, **kwargs):
+        observed.update(client=client, project=project, timeline=timeline, values=values, kwargs=kwargs)
+        return DomainResult.success({"plans": values})
+
+    from astrid.sdk import shot_plan
+    monkeypatch.setattr(shot_plan, "set_plans", batch)
+    parser = build_parser(object())
+    parsed = parser.parse_args(["plan", "set", "--project", "project", "--timeline", "t",
+                                "--json-file", str(path), "--json"])
+    assert parsed.handler(parsed) == 0
+    assert observed["values"] == plans
+    assert observed["project"] == "project" and observed["timeline"] == "t"
+    assert json.loads(capsys.readouterr().out)["data"]["plans"] == plans
+
+
 def test_rows_resolve_and_label_read_the_shot_payload_only():
     bundle = {"placements": [
         {"occurrence_id": "o2", "shot_id": "s2", "placement": {"start_ms": 5000}, "duration_ms": 3000},
@@ -464,6 +487,7 @@ def test_shot_first_sdk_builds_plannable_media_timeline(tmp_path, realm, separat
     from PIL import Image
     from astrid.sdk.timeline import Timeline
     from astrid.sdk import shot_plan
+    from astrid.sdk.shot_plan import ShotPlanError
     from astrid.sdk.timeline._common import TimelineEditError
     from tests.timeline.test_audio_import_runtime import session_for
 
@@ -471,20 +495,25 @@ def test_shot_first_sdk_builds_plannable_media_timeline(tmp_path, realm, separat
     project, timeline = candidate['project_id'], candidate['timeline_id']
     session = session_for(service, writer, candidate, tmp_path / 'outbox.json')
     client = session.client
-    video, still = tmp_path / 'video.mp4', tmp_path / 'still.png'
+    video, range_video, still = tmp_path / 'video.mp4', tmp_path / 'range-video.mp4', tmp_path / 'still.png'
     subprocess.run(['ffmpeg', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=red:s=32x32:r=30:d=4',
                     '-pix_fmt', 'yuv420p', str(video)], check=True)
+    subprocess.run(['ffmpeg', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=blue:s=32x32:r=30:d=4',
+                    '-pix_fmt', 'yuv420p', str(range_video)], check=True)
     Image.new('RGB', (32, 32), 'blue').save(still)
     outbox = tmp_path / 'outbox.json'
     tl = Timeline.open(project, timeline, client=client, outbox_path=outbox)
 
     def build(t):
-        first = t.add_shot('Opening', at=0, duration=3, id='opening')
+        first = t.add_shot('Opening', at=0, duration=3, id='opening', plan={'method': ['V']})
         assert first is t.add_shot('Opening', at=0, duration=3, id='opening')
         first.add(video, at=0, id='video').trim(1, 3)
+        first.add(range_video, at=2, range=(1, 2), id='range-video')
 
     def closing(t):
-        t.add_shot('Closing', at=3, duration=2, id='closing').add(still, at=0, hold=2, id='still')
+        shot = t.add_shot('Closing', at=3, duration=2, id='closing')
+        shot.plan({'method': ['K'], 'status': 'approved'})
+        shot.add(still, at=0, hold=2, id='still')
 
     if separate:
         assert tl.commit(build, label='Build opening')['status'] == 'accepted'
@@ -497,9 +526,21 @@ def test_shot_first_sdk_builds_plannable_media_timeline(tmp_path, realm, separat
     assert result['status'] == 'accepted'
     bundle = Timeline.open(project, timeline, client=client, outbox_path=outbox).bundle
     first = bundle['shots']['opening']['internal_timeline']['clips'][0]
+    ranged = bundle['shots']['opening']['internal_timeline']['clips'][1]
     second = bundle['shots']['closing']['internal_timeline']['clips'][0]
     assert (first['at'], first['from'], first['to'], first['hold']) == (0, 1, 3, 2)
+    assert (ranged['at'], ranged['from'], ranged['to'], ranged['hold']) == (2, 1, 2, 1)
     assert (second['at'], second['hold']) == (0, 2)
+    assert shot_plan.read_plan(bundle['shots']['opening'])['method'] == ['V']
+    assert shot_plan.read_plan(bundle['shots']['closing']) == {'version': 1, 'method': ['K'], 'status': 'approved'}
+    batch = shot_plan.set_plans(client, project, timeline, {
+        'Opening': {'line': 'A voice calls from the doorway.'},
+        'closing': {'line': 'Hold on the empty room.'},
+    }, outbox_path=outbox)
+    assert batch.ok, batch.as_dict()
+    updated = Timeline.open(project, timeline, client=client, outbox_path=outbox).bundle
+    assert shot_plan.read_plan(updated['shots']['opening'])['line'] == 'A voice calls from the doorway.'
+    assert shot_plan.read_plan(updated['shots']['closing'])['line'] == 'Hold on the empty room.'
     written = shot_plan.set_plan(client, project, timeline, 'Opening', patch={'method': ['V']}, outbox_path=outbox)
     assert written.ok, written.as_dict()
     listed = shot_plan.list_plans(client, project, timeline)
@@ -508,6 +549,15 @@ def test_shot_first_sdk_builds_plannable_media_timeline(tmp_path, realm, separat
     tl = Timeline.open(project, timeline, client=client, outbox_path=outbox)
     with pytest.raises(TimelineEditError, match='overlaps existing occurrence'):
         tl.commit(lambda t: t.add_shot('Overlap', at=1, duration=1), label='Overlap')
+    with pytest.raises(TimelineEditError, match='child interval exceeds occurrence'):
+        tl.commit(lambda t: t.add_shot('Range overflow', at=5, duration=1).add(
+            range_video, at=0, range=(0, 2), id='too-long'), label='Range overflow')
+    with pytest.raises(ShotPlanError, match=r'unknown code\(s\) LX'):
+        tl.commit(lambda t: t.add_shot('Invalid add plan', at=5, duration=1, plan={'method': ['LX']}),
+                  label='Invalid plan')
+    with pytest.raises(ShotPlanError, match=r'unknown code\(s\) LX'):
+        tl.commit(lambda t: t.add_shot('Invalid method plan', at=5, duration=1).plan({'method': ['LX']}),
+                  label='Invalid plan')
 
 
 def test_shot_first_single_still_commit(tmp_path, realm):

@@ -396,8 +396,19 @@ class _AddedShot:
     def __init__(self, timeline, shot_id, occurrence_id, track):
         self._timeline, self.shot_id, self.occurrence_id, self.track = timeline, shot_id, occurrence_id, track
 
-    def add(self, source, *, at, track=None, hold=None, id=None):
-        return self._timeline.add(source, at=at, track=track, hold=hold, id=id, _shot=self)
+    def add(self, source, *, at, track=None, hold=None, range=None, id=None):
+        return self._timeline.add(source, at=at, track=track, hold=hold, range=range, id=id, _shot=self)
+
+    def plan(self, value):
+        from astrid.sdk.shot_plan import validate_plan
+
+        plan = validate_plan(value)
+        payload = self._timeline.bundle["shots"][self.shot_id].setdefault("payload", {})
+        metadata = payload.get("metadata")
+        if not isinstance(metadata, dict):
+            metadata = payload["metadata"] = {}
+        metadata["plan"] = plan
+        return self
 
 
 class Timeline(Checkout):
@@ -504,7 +515,7 @@ class Timeline(Checkout):
         self._journal.clear()
         self._refresh()
 
-    def add_shot(self, name, *, at, duration, track="V1", id=None):
+    def add_shot(self, name, *, at, duration, track="V1", id=None, plan=None):
         """Create a shot occurrence in a commit function; times are seconds."""
         from .capture import number
         from .native_occurrence_create import capture_occurrence_create, frame_snapped_start_ms
@@ -525,6 +536,8 @@ class Timeline(Checkout):
             previous, shot = self._added_shots[name]
             if previous != spec:
                 raise TimelineEditError(f"shot {name!r} was already added with different settings")
+            if plan is not None:
+                shot.plan(plan)
             return shot
         self._capture_free_edits()
         fps = rate(self.bundle.get('parent', {}).get('config', {}).get('output', {}).get('fps'))
@@ -552,11 +565,14 @@ class Timeline(Checkout):
         self._append([command], label="Create shot")
         shot = _AddedShot(self, shot_id, occurrence_id, track)
         self._added_shots[name] = (spec, shot)
+        if plan is not None:
+            shot.plan(plan)
         return shot
 
     def add(self, source, *, at, hold=None, duration=None, track=None, id=None, clip_id=None, **options):
         """Stage media, retaining its exact content selection across reruns."""
         shot = options.pop("_shot", None)
+        source_range = options.pop("range", None)
         identity_ordinal = self._identity_ordinal
         if self._evaluating:
             self._identity_ordinal += 1
@@ -582,7 +598,7 @@ class Timeline(Checkout):
                 options["clip_id"] = clip_id
             return super().add(source, at=at, hold=hold, track=track, **options)
         if options:
-            raise TimelineEditError("flat media add accepts only at, hold, track and id options")
+            raise TimelineEditError("flat media add accepts only at, hold, range, track and id options")
 
         from astrid.sdk.timeline_media_replacement import _verified
 
@@ -605,8 +621,22 @@ class Timeline(Checkout):
             raise TimelineEditError("media track must be a nonempty track ID")
         if duration is not None and hold is not None:
             raise TimelineEditError("use only one of hold or duration")
-        requested_duration = duration if duration is not None else hold
-        if requested_duration is not None:
+        if source_range is not None:
+            if shot is None:
+                raise TimelineEditError("range is supported only for media added inside a shot")
+            if hold is not None or duration is not None:
+                raise TimelineEditError("use only one of range, hold or duration")
+            if not isinstance(source_range, (tuple, list)) or len(source_range) != 2:
+                raise TimelineEditError("range must be a (start, end) pair in source seconds")
+            source_in = number(source_range[0], "range start")
+            source_out = number(source_range[1], "range end")
+            if source_in < 0 or source_out <= source_in:
+                raise TimelineEditError("range must have a nonnegative start before its end")
+            requested_duration = source_out - source_in
+        else:
+            source_in = 0
+            requested_duration = duration if duration is not None else hold
+        if source_range is None and requested_duration is not None:
             requested_duration = number(requested_duration, "hold", positive=True)
         cache_key = cached["pin"]["object_id"] if cached is not None else None
         if cached is None and local_path is not None and local_path.is_file():
@@ -648,6 +678,8 @@ class Timeline(Checkout):
         kind = verified.get("media_type", "").split("/", 1)[0]
         if kind not in {"image", "video", "audio"}:
             raise TimelineEditError("verified media must be an image, video, or audio file")
+        if source_range is not None and kind == "image":
+            raise TimelineEditError("source range is not supported for still images")
         asset_alias = None
         if self._evaluating:
             identity = "\0".join(pin[key] for key in ("object_id", "generation_id", "variant_id"))
@@ -686,7 +718,7 @@ class Timeline(Checkout):
             else:
                 row = {'id': clip_id, 'clipType': 'audio' if kind == 'audio' else 'media',
                        'asset': pin['asset'], 'track': lane, 'at': on, 'hold': length,
-                       'from': 0, 'to': length, 'speed': 1}
+                       'from': source_in, 'to': source_in + length, 'speed': 1}
                 command = capture_occurrence_add_media(self.bundle, owner, row, pin, verified_media=media_inputs)
             commands = [command]
         verified = {**copy.deepcopy(verified), "object_id": pin["object_id"],

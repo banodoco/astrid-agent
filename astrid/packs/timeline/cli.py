@@ -117,6 +117,7 @@ def _cmd_create(parsed: argparse.Namespace) -> int:
         timeline_id=parsed.slug or parsed.timeline_id,
         **({"name": parsed.name} if parsed.name is not None else {}),
         config=config,
+        fps=parsed.fps,
         idempotency_key=parsed.idempotency_key,
     )
     if result.ok:
