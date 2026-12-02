@@ -11,6 +11,7 @@ import copy
 import json
 import os
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -230,6 +231,23 @@ def ws4(public_case, monkeypatch, capsys):
             patch.setattr(builtins, "open", open_file)
             patch.setattr(Path, "open", open_path)
             patch.setattr(os, "open", os_open)
+            for name in ("mkdir", "unlink", "remove", "rmdir", "chmod", "utime"):
+                original = getattr(os, name)
+
+                def guarded_os(path, *a, _original=original, **kw):
+                    protect(path, kw.get("dir_fd"))
+                    return _original(path, *a, **kw)
+
+                patch.setattr(os, name, guarded_os)
+            for name in ("rename", "replace"):
+                original = getattr(os, name)
+
+                def guarded_move(source, destination, *a, _original=original, **kw):
+                    protect(source, kw.get("src_dir_fd"))
+                    protect(destination, kw.get("dst_dir_fd"))
+                    return _original(source, destination, *a, **kw)
+
+                patch.setattr(os, name, guarded_move)
             for name in ("mkdir", "unlink", "rmdir", "rename", "replace"):
                 original = getattr(Path, name)
 
@@ -296,12 +314,17 @@ def _assert_advisory(payload):
         assert "--apply" not in argv and "--consent" not in argv
 
 
-def test_sam_name_only_candidates_never_install(ws4):
+def test_sam_name_only_candidates_never_install(ws4, monkeypatch):
+    from vibecomfy import node_approvals
+
     path = _sam(ws4, repeat=True)
     options = [_pack("sam-audio", f"https://github.com/{owner}/sam-audio", commit)
                for owner, commit in (("one", "a" * 40), ("two", "b" * 40))]
     ws4.replay.search["SAM Audio"] = (200, {"nodes": options})
-    payload = ws4.invoke(str(path), "--placement", "managed", "--json")
+    with monkeypatch.context() as patch:
+        patch.setattr(node_approvals, "approval_record", forbidden)
+        patch.setattr(node_approvals, "consent_token", forbidden)
+        payload = ws4.invoke(str(path), "--placement", "managed", "--json")
     _assert_advisory(payload)
     assert _gap_classes(payload) == set(SAM_CLASSES)
     result = _registry(payload)
@@ -322,9 +345,18 @@ def test_sam_name_only_candidates_never_install(ws4):
     assert ws4.selected_reads == [(ws4.case.actual.url, "/object_info")]
     assert len(ws4.replay.invocations) == 1
     assert {row["class_type"] for row in ws4.replay.invocations[0]} == set(SAM_CLASSES)
+    # Untrusted evidence must not broaden the public credential boundary.
+    sentinel = "fixture-only-registry-secret"
+    ws4.replay.search["SAM Audio"] = (200, {"nodes": [
+        _pack("sam-audio", f"https://fixture:{sentinel}@github.com/example/unsafe", "a" * 40)]})
+    refused_evidence = ws4.invoke(str(path), "--placement", "managed")
+    _assert_advisory(refused_evidence)
+    assert sentinel not in json.dumps(refused_evidence)
+    assert not [item for item in refused_evidence["plan"]["requirements"] if item["kind"] == "node"]
+    assert ws4.inspections == [] and ws4.case.git_calls == []
 
 
-def test_grouped_queries_and_unavailable_are_bounded(ws4):
+def test_grouped_queries_and_unavailable_are_bounded(ws4, monkeypatch):
     path = _sam(ws4, repeat=True)
     args = [str(path), "--placement", "managed", "--json"]
     empty = ws4.invoke(*args)
@@ -336,6 +368,21 @@ def test_grouped_queries_and_unavailable_are_bounded(ws4):
         f"/comfy-nodes/{name}/node" for name in SAM_CLASSES] + ["/nodes/search"]
     assert all(row["source_tier_status"]["github"] == "skipped" for row in group["lookups"])
     assert empty == ws4.invoke(*args)  # fresh scratch, stable recorded result and digest
+    # A default tempfile probe inside the selected installation is a write,
+    # even if it is deleted immediately. Reject that parent before creation.
+    with monkeypatch.context() as patch:
+        for name in ("TMPDIR", "TEMP", "TMP"):
+            patch.setenv(name, str(ws4.case.actual.root))
+        patch.setattr(tempfile, "tempdir", None)
+        assert _registry(ws4.invoke(*args)) == result
+
+    options = [_pack(f"candidate-{i}", f"https://github.com/example/candidate-{i}", "a" * 40)
+               for i in range(6)]
+    ws4.replay.search["SAM Audio"] = (200, {"nodes": options})
+    capped = _registry(ws4.invoke(*args))["groups"][0]
+    assert capped["candidate_limit_reached"] and len(capped["candidates"]) == 3
+    assert capped["state"] == "partial"
+    ws4.replay.search.clear()
 
     # A real selected endpoint that advertises both classes does not authorize
     # their source; it also must not cause another external pack search.

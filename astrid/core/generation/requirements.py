@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import sys
@@ -404,6 +405,33 @@ def _public_advisory(evidence):
         return False
 
 
+def _reconciliation_scratch_parent(target, source):
+    """Choose a scratch parent by read-only checks, never tempfile's probe."""
+    protected = [source.parent.resolve()]
+    if target.get("location") == "local":
+        protected.extend(Path(target[field]).resolve() for field in
+                         ("root", "comfyui_root", "models_root", "custom_nodes_root")
+                         if target.get(field))
+    # gettempdir() may test writability by creating a file in an unchecked
+    # environment-selected directory. Inspect each finite candidate first.
+    candidates = [Path(value) for name in ("TMPDIR", "TEMP", "TMP")
+                  if (value := os.environ.get(name))]
+    if os.name == "nt":
+        candidates.append(Path.home() / "AppData" / "Local" / "Temp")
+    else:
+        candidates.extend((Path("/tmp"), Path("/var/tmp")))
+    for path in candidates:
+        if not path.is_absolute():
+            continue
+        try:
+            resolved = path.resolve(strict=True)
+            if resolved.is_dir() and not any(resolved.is_relative_to(root) for root in protected):
+                return resolved
+        except (OSError, RuntimeError):
+            continue
+    return None
+
+
 def _node_reconciliation(value, source):
     from vibecomfy.porting.provenance import extract_provenance
     from vibecomfy.registry.pack_resolver import resolve_missing_nodes
@@ -426,6 +454,10 @@ def _node_reconciliation(value, source):
     conflicts = {name for conflict in provenance.conflicts for name in conflict.class_types}
     manual = []
     records = []
+    by_class = {}
+    for record in provenance.records:
+        if record.class_type in remaining and record.execution_looking:
+            by_class.setdefault(record.class_type, []).append(record)
     # Only bounded class identifiers and explicit registry/provenance IDs may
     # leave the process. URLs, paths and free-form input values are not queries.
     class_name = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_ .()+:-]{0,127}")
@@ -436,9 +468,7 @@ def _node_reconciliation(value, source):
             continue
         hints = []
         invalid = False
-        for record in provenance.records:
-            if record.class_type != name or not record.execution_looking:
-                continue
+        for record in by_class.get(name, ()):
             hint = {"class_type": name}
             for field in ("cnr_id", "aux_id"):
                 val = getattr(record, field)
@@ -458,11 +488,8 @@ def _node_reconciliation(value, source):
     if records:
         # A fresh, owned scratch cache cannot turn a previous target's result
         # into current evidence. Never put it under a selected target root.
-        scratch = Path(tempfile.gettempdir()).resolve()
-        roots = [Path(target[field]).resolve() for field in
-                 ("root", "comfyui_root", "models_root", "custom_nodes_root")
-                 if target.get(field)]
-        if any(scratch.is_relative_to(root) for root in roots):
+        scratch = _reconciliation_scratch_parent(target, source)
+        if scratch is None:
             registry = {"state": "unavailable", "reason": "no_safe_scratch_cache"}
         else:
             try:
@@ -473,7 +500,7 @@ def _node_reconciliation(value, source):
                 else:
                     registry = {"state": "unavailable", "reason": "nonpublic_or_oversized_evidence"}
             except OSError:
-                registry = {"state": "unavailable", "reason": "scratch_unavailable"}
+                registry = {"state": "unavailable", "reason": "registry_or_scratch_unavailable"}
     _bound_source(source, value)
     return {"kind": "node_packs", "inventory": inventory, "registry": registry,
             "manual_classes": manual, "runnable": False, "selection_required": True}
@@ -532,6 +559,7 @@ def _model_reconciliation(value):
         if (any(item["id"] in conflicts for item in bound)
                 or any(item["destination"] != row["destination"] for item in bound)):
             row["candidate"] = None
+            row["plan_conflict"] = True
             row["next_step"] = "Resolve the exact destination or source conflict, then replan."
     report = {"kind": "models", "rows": rows, "locked_source_state": locked_state,
               "runnable": False, "selection_required": True}
