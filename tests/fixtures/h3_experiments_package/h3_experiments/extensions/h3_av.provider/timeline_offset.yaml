@@ -38,7 +38,7 @@
   "footprint": {
     "writes": [
       {
-        "surface": "wrapper:DIFFUSION_MODEL/h3_experiments_generated_timeline_offset",
+        "surface": "wrapper:diffusion_model/h3_experiments_generated_timeline_offset",
         "mode": "single",
         "scope": "global"
       }
