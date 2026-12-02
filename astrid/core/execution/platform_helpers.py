@@ -222,13 +222,34 @@ def _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved, *, group
         if _linux_appeared_row_excludable(snapshot, pid, owned, groups=groups, sessions=sessions):
             continue
         row = topology.get(pid)
-        if not isinstance(row, Mapping) or pid in owned:
+        if not isinstance(row, Mapping):
             return False
         if (type(pid) is not int or pid <= 0 or type(row.get("pid")) is not int or row["pid"] != pid
                 or any(type(row.get(key)) is not int or row[key] < 0
                        for key in ("parent_pid", "process_group", "session_id"))
                 or row.get("kind") not in {"live", "exited"}):
             return False
+        if pid in owned:
+            # The live launch itself remains an obligation. Only its already
+            # classified inbound edge can be resolved here; its outside parent
+            # is still checked against every launch by this same loop.
+            live = snapshot.get(pid)
+            expected = {birth for root, birth in births if root == pid}
+            scope = linux_birth_scope(live.birth) if live is not None else None
+            if (getattr(snapshot, "outside_scope", {}).get(pid) != "unverified parent edge"
+                    or pid in getattr(snapshot, "unknown", {})
+                    or pid in getattr(snapshot, "identity_unavailable", {})
+                    or pid in getattr(snapshot, "unverified_parents", ())
+                    or pid in getattr(snapshot, "exited", {})
+                    or live is None or expected != {live.birth} or scope is None
+                    or type(live.uid) is not int or live.uid < 0
+                    or row["kind"] != "live" or row.get("start_ticks") != scope[0]
+                    or (live.ppid, live.pgid, live.session) !=
+                    (row["parent_pid"], row["process_group"], row["session_id"])
+                    or live.ppid in owned
+                    or live.ppid not in getattr(snapshot, "outside_scope", {})):
+                return False
+            continue
         tick = row.get("start_ticks")
         if (not isinstance(tick, str) or not tick.isascii() or not tick.isdigit()
                 or int(tick) >= oldest or row["parent_pid"] in owned
