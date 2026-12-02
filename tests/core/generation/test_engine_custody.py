@@ -1478,17 +1478,112 @@ def test_invalid_utf8_output_obeys_returned_byte_limit(session, limit):
     assert len(result.stdout.encode()) <= limit and len(result.stderr.encode()) <= limit
 
 
+def _install_failed_launch_stage_trace(client, root, monkeypatch):
+    """Fixture-only timing for the real, unwarmed missing-mode invocation."""
+    path = root / "failed-launch-stage-timing.json"
+    serve = "_serve(json.loads(sys.argv[1]),recipe,int(sys.argv[2]),sys.argv[4])"
+    original_argv = custody._supervisor_argv
+    instrument = r'''
+import time
+events, owned_labels = [], {}
+def mark(stage, reason=None):
+    events.append({"stage": stage, "elapsed_ms": round((time.monotonic()-trace_origin)*1000, 3),
+                   "reason": custody.engine_reason(reason)})
+def traced(stage, function, *args, **kwargs):
+    mark(stage+".enter")
+    try:
+        result = function(*args, **kwargs)
+    except BaseException as exc:
+        mark(stage+".error", getattr(exc, "reason", None))
+        raise
+    mark(stage+".return")
+    return result
+def command_label(argv):
+    if list(argv[:2]) == ["git", "rev-parse"]:
+        return "git.rev-parse"
+    if list(argv[:2]) == ["git", "ls-files"]:
+        return "git.ls-files"
+    if tuple(argv) == tuple(recipe.start.argv):
+        return "engine"
+    return "other"
+def wrap_method(name):
+    original = getattr(custody._Supervisor, name)
+    def wrapped(owner, *args, **kwargs):
+        return traced(name, original, owner, *args, **kwargs)
+    setattr(custody._Supervisor, name, wrapped)
+for method in ("service", "source_identity", "health"):
+    wrap_method(method)
+original_run = custody._Supervisor.run
+def run(owner, value, deadline, channel):
+    stage = command_label(value["argv"])+".run"
+    result = traced(stage, original_run, owner, value, deadline, channel)
+    if result["timed_out"]:
+        mark(stage+".timed_out")
+    return result
+custody._Supervisor.run = run
+original_spawn = custody._Supervisor.spawn
+def spawn(owner, request, **kwargs):
+    label = command_label(request.argv)
+    owned = traced(label+".spawn", original_spawn, owner, request, **kwargs)
+    owned_labels[id(owned)] = label
+    return owned
+custody._Supervisor.spawn = spawn
+original_drain = custody._Supervisor.drain
+def drain(owner, owned, deadline):
+    label = owned_labels.get(id(owned), "other")
+    try:
+        return traced(label+".drain", original_drain, owner, owned, deadline)
+    finally:
+        owned_labels.pop(id(owned), None)
+custody._Supervisor.drain = drain
+original_send = custody._send
+def send(channel, value, deadline):
+    if isinstance(value, dict) and "error" in value:
+        mark("error_response", value.get("reason"))
+        # Flush only after the outcome is determined, before sending it.
+        # Preserve the first failure through the healthy rerun and teardown.
+        try:
+            with trace_path.open("x") as stream:
+                json.dump(events, stream)
+        except OSError:
+            pass
+    return original_send(channel, value, deadline)
+custody._send = send
+mark("supervisor.program-ready")
+'''
+
+    def traced_argv(identity, lock_fd, token):
+        argv = original_argv(identity, lock_fd, token)
+        assert argv[:2] == [sys.executable, "-c"] and argv[2] == client._fixture_program
+        assert argv[2].count(serve) == 1
+        setup = f"trace_path=Path({str(path)!r})\ntrace_origin={origin!r}\n"
+        program = argv[2].replace(serve, setup + instrument + "\n" + serve)
+        return [*argv[:2], program, *argv[3:]]
+
+    monkeypatch.setattr(custody, "_supervisor_argv", traced_argv)
+    origin = time.monotonic()
+    return path
+
+
 @pytest.mark.parametrize("mode_name", ["missing", "redirect", "nan", "oversize", "slow", "exit"])
-def test_failed_launch_is_drained_and_same_supervisor_can_rerun(session, mode_name):
+def test_failed_launch_is_drained_and_same_supervisor_can_rerun(session, mode_name, monkeypatch):
     client, payload, recipe, root, mode, started = session
     mode.write_text(mode_name)
+    trace_path = _install_failed_launch_stage_trace(client, root, monkeypatch) if mode_name == "missing" else None
     with pytest.raises((DeadlineExceeded, custody.EndpointHealthError)) as caught:
         _call(client, payload, seconds=1.5)
+    stages = "not collected"
+    if trace_path is not None:
+        try:
+            stages = trace_path.read_text()
+        except OSError:
+            stages = "unavailable"
+        print(f"failed-launch stage timings: {stages}")
     assert started.exists(), (
         f"mode={mode_name}; before startup marker; "
         f"type={type(caught.value).__name__}; "
         f"reason={getattr(caught.value, 'reason', None)!r}; "
-        f"message={str(caught.value)!r}"
+        f"message={str(caught.value)!r}; stages={stages}"
     )
     assert all(not _alive(int(pid)) for pid in started.read_text().splitlines())
     mode.write_text("healthy")
