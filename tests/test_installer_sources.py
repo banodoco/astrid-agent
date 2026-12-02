@@ -1158,8 +1158,6 @@ def test_installed_manifest_accepts_complete_requested_pins(pack_ids, requested)
 
 
 @pytest.mark.parametrize("requested", [
-    pytest.param(["alpha"], id="strict-subset"),
-    pytest.param([], id="empty-selection"),
     pytest.param(["alpha", "alpha"], id="duplicate"),
     pytest.param(["alpha", "other"], id="unknown"),
     pytest.param(["alpha", "toolkit", "other"], id="extra"),
@@ -1177,8 +1175,28 @@ def test_installed_manifest_refuses_incomplete_requested_pins(requested):
     }
     value["requested_packs"] = requested
     before = json.dumps(value, sort_keys=True)
-    with pytest.raises(ValueError, match="requested_packs to name every approved pin exactly once"):
+    with pytest.raises(ValueError, match="requested_packs to name unique approved pins"):
         tools.validate_manifest(value)
+    assert json.dumps(value, sort_keys=True) == before
+
+
+@pytest.mark.parametrize("requested", [
+    pytest.param(["alpha"], id="strict-subset"),
+    pytest.param([], id="empty-selection"),
+])
+def test_installed_manifest_accepts_selected_requested_pins(requested):
+    # Lead #7328802427: these formerly refused selections are now roots for
+    # the closure proved by test_installer_installed_subset.py's real entry.
+    value = manifest()
+    value["release"] = 16
+    value["packs"] = {
+        pack_id: {"repo": "https://github.com/example/packs.git", "commit": "a" * 40,
+                  "digest_rule": "pack-tree-v1", "digest": "b" * 64}
+        for pack_id in ("alpha", "toolkit")
+    }
+    value["requested_packs"] = requested
+    before = json.dumps(value, sort_keys=True)
+    assert tools.validate_manifest(value) is value
     assert json.dumps(value, sort_keys=True) == before
 
 
