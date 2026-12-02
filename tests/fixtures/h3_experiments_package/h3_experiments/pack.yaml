@@ -51,7 +51,7 @@
       "description": "Refuses before execution until the pinned two-mask node and managed output binding are admitted. Produces no output in this candidate.",
       "invocation": {
         "kind": "python",
-        "path": "admit.py",
+        "path": "actions/mask_profile.py",
         "function": "run_mask_profile"
       },
       "inputs": [],
@@ -67,6 +67,10 @@
         {
           "kind": "implementation",
           "path": "admit.py"
+        },
+        {
+          "kind": "implementation",
+          "path": "actions/mask_profile.py"
         }
       ]
     }

@@ -61,7 +61,7 @@ def _snapshot(providers=(), **kwargs):
 def test_exact_source_bytes_and_four_beta_classes():
     receipt = json.loads((FIXTURE / 'source.json').read_text())
     assert receipt['repository'] == 'banodoco/poms_packs'
-    assert receipt['commit'] == '6f2ac0fa8049d622570df560f96a6bd69c5a8420'
+    assert receipt['commit'] == '9cd012022cd3381010a991761d47b152dd55e3a5'
     assert receipt['subpath'] == PACK.name
     assert set(receipt['blobs']) == {p.relative_to(PACK).as_posix()
                                     for p in PACK.rglob('*') if p.is_file()}
@@ -73,6 +73,13 @@ def test_exact_source_bytes_and_four_beta_classes():
     assert pack['permissions'] == []
     assert pack['agent']['normal_entrypoints'] == []
     assert set(pack['actions']) == {'mask_profile'}
+    from astrid.core.pack.canonical import validate_canonical_pack
+    canonical = validate_canonical_pack(PACK).definition
+    invocation = canonical.actions['mask_profile']['invocation']
+    assert invocation['kind'] == 'python'
+    assert invocation['path'] == 'actions/mask_profile.py'
+    assert invocation['function'] == 'run_mask_profile'
+    assert (PACK / invocation['path']).is_file()
     node_source = json.loads((PACK / 'node-source.json').read_text())
     assert node_source['commit'] == PIN and node_source['repository'] == REPO
     assert node_source['license'] == 'MIT'
