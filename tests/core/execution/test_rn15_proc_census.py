@@ -222,6 +222,20 @@ def test_observer_scope_classification_keeps_launch_coverage_obligations():
         snapshot, {(100, _BOUND)}, {(100, _BOUND): _SCOPE_CLOCK}, sessions={1})
 
 
+@pytest.mark.parametrize("second_tick", ["98", "101"])
+def test_batched_namespace_rows_keep_individual_age_obligations(second_tick):
+    snapshot = _scoped_snapshot()
+    reason = "Linux PID namespace observation unavailable"
+    snapshot.unknown = {20: reason, 21: reason}
+    snapshot.topology[21] = dict(snapshot.topology[20], pid=21, start_ticks=second_tick)
+    groups._classify_linux_census_scope(snapshot, 100, _BOUND, _SCOPE_CLOCK)
+    assert set(snapshot.outside_scope) == ({20, 21} if second_tick == "98" else {20})
+    assert set(snapshot.identity_unavailable) == (set() if second_tick == "98" else {21})
+    assert not groups._census_complete(snapshot)
+    assert groups._scoped_linux_census_complete(
+        snapshot, {(100, _BOUND)}, {(100, _BOUND): _SCOPE_CLOCK}) == (second_tick == "98")
+
+
 def test_observer_inbound_edge_is_classified_but_never_proves_its_own_cleanup():
     snapshot = _scoped_snapshot()
     snapshot[100] = groups._ProcessInfo(100, 20, 100, _BOUND, uid=123, session=100)
