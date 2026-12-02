@@ -435,18 +435,22 @@ def _registered_group_census_complete(snapshot, pid, birth, *, clocks=None, call
             missing_topology = nonolder = private = 0
             denied_rows = []
             denied_count = 0
+            denied_age_unknown = 0
             for row_pid in sorted(obligations):
                 row = topology.get(row_pid)
+                namespace_unavailable = "Linux PID namespace observation unavailable" in (
+                    outside.get(row_pid), unknown.get(row_pid), unavailable.get(row_pid))
                 if not isinstance(row, Mapping):
+                    denied_age_unknown += int(namespace_unavailable)
                     missing_topology += 1
                     continue
                 ticks = row.get("start_ticks")
-                if (scope is not None and isinstance(ticks, str)
-                        and ticks.isascii() and ticks.isdigit()
-                        and int(ticks) >= int(scope[0])):
+                age_known = scope is not None and isinstance(ticks, str) and ticks.isascii() and ticks.isdigit()
+                if namespace_unavailable and not age_known:
+                    denied_age_unknown += 1
+                if age_known and int(ticks) >= int(scope[0]):
                     nonolder += 1
-                    if "Linux PID namespace observation unavailable" in (
-                            outside.get(row_pid), unknown.get(row_pid), unavailable.get(row_pid)):
+                    if namespace_unavailable:
                         denied_count += 1
                         if len(denied_rows) < 16:
                             denied_rows.append(_denied_stat_diagnostic(row_pid, row))
@@ -468,6 +472,7 @@ def _registered_group_census_complete(snapshot, pid, birth, *, clocks=None, call
                 "outside": len(outside), "unknown": len(unknown),
                 "edges": len(edges), "unavailable": len(unavailable),
                 "denied_count": denied_count, "denied_rows": denied_rows,
+                "denied_age_unknown": denied_age_unknown,
                 "missing_topology": missing_topology,
                 "nonolder": nonolder, "private_or_child": private,
             }
