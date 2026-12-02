@@ -3589,45 +3589,10 @@ class ProcessCustody:
                 transaction.active = False
             self._lock.release()
 
-    def _linux_closing_parent_exited(self, parent, birth, entry, watch, clock, deadline):
-        """Corroborate exit of the exact parent that opened this child's bracket."""
-        from runtime_protocol import process_binding
-        from astrid.core.execution.platform_helpers import _linux_kernel_pid_absent
-        from astrid.core.execution.process_group import _read_linux_clock, scoped_linux_identity
-
-        def retained():
-            return (self._handles.get(parent) is entry
-                    and self._pidfd_exit_proofs.get(parent) is watch
-                    and self._linux_birth_clocks.get((parent, birth)) == clock)
-
-        def in_time():
-            return deadline is None or time.monotonic() < deadline
-
-        if clock is None or watch is None or type(entry[1]) is not int or not in_time():
-            return False
-        try:
-            if not retained() or _read_linux_clock() != clock or not in_time():
-                return False
-            if not self._retained_pidfd_exit_proven(parent, birth, entry[1]) or not in_time():
-                return False
-            # Keep a failed observation distinct from a successful no-zombie
-            # result. Only the latter can take the independent ESRCH path.
-            zombie = process_binding.zombie_birth(parent)
-            if zombie is None:
-                if not in_time() or not _linux_kernel_pid_absent(parent, clock):
-                    return False
-            elif zombie != birth:
-                return False
-            return (in_time() and scoped_linux_identity(parent) is None and in_time()
-                    and _read_linux_clock() == clock and retained() and in_time())
-        except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
-            return False
-
-    def _linux_terminal_candidate(self, pid, birth, parent, parent_birth, parent_uid, caller="direct", *, deadline=None):
+    def _linux_terminal_candidate(self, pid, birth, parent, parent_birth, parent_uid, caller="direct"):
         """Observe a declined incarnation independently, not its subtree."""
         from astrid.core.execution.process_group import (
             _capture_linux_birth,
-            _clock_for_birth,
             _linux_later_birth,
             _linux_stat_absence_clock,
             _zombie_birth_identity,
@@ -3638,10 +3603,6 @@ class ProcessCustody:
         def verify_parent(phase):
             entry = self._handles.get(parent)
             identity = scoped_linux_identity(parent)
-            if (phase == "closing" and caller == "declined-admission" and parent_uid is not None
-                    and identity is None and self._linux_closing_parent_exited(
-                        parent, parent_birth, opening_entry, opening_watch, opening_clock, deadline)):
-                return
             if (entry is None or entry[0] != parent_birth or entry[1] is _PIDFD_RELEASED
                     or identity is None or identity["birth_id"] != parent_birth
                     or (parent_uid is not None and identity["uid"] != parent_uid)):
@@ -3662,12 +3623,7 @@ class ProcessCustody:
                 raise CustodyError("terminal candidate parent identity changed; first_refusal="
                                    + json.dumps(record, sort_keys=True))
 
-            return entry
-
-        opening_entry = verify_parent("opening")
-        opening_watch = getattr(self, "_pidfd_exit_proofs", {}).get(parent)
-        opening_clock = _clock_for_birth(
-            parent_birth, getattr(self, "_linux_birth_clocks", {}).get((parent, parent_birth)))
+        verify_parent("opening")
         if linux_birth_scope(birth) is None:
             raise CustodyError("terminal candidate birth scope unavailable")
         replacement, clock, absence_clock = None, None, None
@@ -3879,7 +3835,7 @@ class ProcessCustody:
                 raise CustodyError("owned zombie reap is unproved")
         return True
 
-    def _admit_linux_census_members(self, members, census, *, deadline=None):
+    def _admit_linux_census_members(self, members, census):
         """Bind new live candidates through the existing retained-parent checks."""
         from astrid.core.execution.process_group import _remember_linux_birth
 
@@ -3923,7 +3879,6 @@ class ProcessCustody:
                     else:
                         record = self._linux_terminal_candidate(
                             pid, birth, parent, parent_entry[0], parent_row.get("uid"), "declined-admission",
-                            deadline=deadline,
                         )
                         terminal[pid] = record
                         declined = True
@@ -3954,7 +3909,7 @@ class ProcessCustody:
                 raise CustodyError("custody registration or observation is unresolved") from self._uncertain
             try:
                 self._check_linux_terminal_census(census, observed_members=members)
-                admitted, declined = self._admit_linux_census_members(members, census, deadline=deadline)
+                admitted, declined = self._admit_linux_census_members(members, census)
                 terminal = getattr(self, "_linux_unadmitted_terminal", {})
                 zombie_pending = any(getattr(census, "exited", {}).get(pid) == record["birth_id"]
                                      for pid, record in terminal.items())
@@ -4015,7 +3970,7 @@ class ProcessCustody:
                     if any(row.get("pgid") in groups or row.get("session") in sessions
                            for row in pending.values()):
                         raise CustodyError("new private session member lacks verified retained parent")
-                    newly_admitted, declined = self._admit_linux_census_members(new_members, fresh, deadline=deadline)
+                    newly_admitted, declined = self._admit_linux_census_members(new_members, fresh)
                     discovered.update(newly_admitted)
                     admitted.update(newly_admitted)
                     live = {pid: birth for pid, birth in discovered.items()
