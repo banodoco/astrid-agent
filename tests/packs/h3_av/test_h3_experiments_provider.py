@@ -61,7 +61,7 @@ def _snapshot(providers=(), **kwargs):
 def test_exact_source_bytes_and_four_beta_classes():
     receipt = json.loads((FIXTURE / 'source.json').read_text())
     assert receipt['repository'] == 'banodoco/poms_packs'
-    assert receipt['commit'] == '9cd012022cd3381010a991761d47b152dd55e3a5'
+    assert receipt['commit'] == '02303523416e045b58c82600776fe4f0195e79d2'
     assert receipt['subpath'] == PACK.name
     assert set(receipt['blobs']) == {p.relative_to(PACK).as_posix()
                                     for p in PACK.rglob('*') if p.is_file()}
@@ -146,7 +146,7 @@ def test_mask_action_refuses_without_outputs(tmp_path, monkeypatch):
 
 def test_offset_parameter_and_single_wrapper_admission():
     provider = _provider('timeline_offset')
-    surface = 'wrapper:DIFFUSION_MODEL/h3_experiments_generated_timeline_offset'
+    surface = 'wrapper:diffusion_model/h3_experiments_generated_timeline_offset'
     snapshot = _snapshot([provider], selected=[provider.id], job_facts={
         'steps': 2, 'parameters': {provider.id: {'forward_seconds': 2}}})
     footprint = snapshot.as_dict()['footprints'][provider.id]
