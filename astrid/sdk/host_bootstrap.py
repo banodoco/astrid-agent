@@ -725,9 +725,21 @@ def _registered_host_status(state: Mapping[str, Any]) -> str:
     support_root = str(state.get("support_root") or "")
     if info.pgid != pid or not support_root:
         return "foreign"
+    if sys.platform.startswith("linux"):
+        # Inspect the registered task directly. Spawning ps for each check
+        # introduces another task immediately before the group census.
+        argv = _linux_host_argv(pid)
+        if _host_birth_identity(pid) != birth:
+            raise PackHostBootstrapError("host birth changed during command observation")
+        modules = [argv[i + 1] for i in range(len(argv) - 1) if argv[i] == "-m"]
+        roots = [argv[i + 1] for i in range(len(argv) - 1) if argv[i] == "--support-root"]
+        if modules == [_HOST_MODULE] and roots == [support_root]:
+            return "ours"
+        command = " ".join(argv)
+        if f" -m {_HOST_MODULE} " in f" {command} " and support_root in command:
+            raise PackHostBootstrapError("registered host command arguments are ambiguous")
+        return "foreign"
     command = _ps_command(pid)
-    if sys.platform.startswith("linux") and _host_birth_identity(pid) != birth:
-        raise PackHostBootstrapError("host birth changed during command observation")
     return "ours" if f" -m {_HOST_MODULE} " in f"{command} " and support_root in command else "foreign"
 
 
@@ -841,6 +853,16 @@ def _split_windows_command_line(command: str) -> list[str]:
         return [values[index] for index in range(count.value)]
     finally:
         kernel32.LocalFree(values)
+
+
+def _linux_host_argv(pid: int) -> list[str]:
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError as exc:
+        raise PackHostBootstrapError("registered host command is unavailable") from exc
+    if not raw or not raw.endswith(b"\0"):
+        raise PackHostBootstrapError("registered host command is incomplete")
+    return [os.fsdecode(arg) for arg in raw[:-1].split(b"\0")]
 
 
 def _ps_command(pid: int) -> str:
