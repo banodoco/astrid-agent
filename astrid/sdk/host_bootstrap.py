@@ -872,10 +872,6 @@ def _group_survivors(pgid: int, *, leader_birth: str | None = None, leader_clock
         )
         if leader_birth is not None and linux_birth_scope(leader_birth) is None:
             raise PackHostBootstrapError("legacy or unscoped host journal is diagnostic only")
-        root = census.get(pgid)
-        birth = leader_birth or (root.birth if root is not None else None)
-        if not _registered_group_census_complete(census, pgid, birth, clocks=leader_clocks, caller="members"):
-            raise PackHostBootstrapError(_census_message("process group census incomplete", census))
     leader = census.get(pgid)
     observed_leader_birth = (str(leader.birth) if leader is not None else
                              getattr(census, "exited", {}).get(pgid))
@@ -883,6 +879,10 @@ def _group_survivors(pgid: int, *, leader_birth: str | None = None, leader_clock
             and (str(observed_leader_birth) != leader_birth
                  or (leader is not None and leader.pgid != pgid))):
         raise PackHostBootstrapError("registered host pid was reused; group not signalled")
+    if sys.platform.startswith("linux"):
+        birth = leader_birth or (leader.birth if leader is not None else None)
+        if not _registered_group_census_complete(census, pgid, birth, clocks=leader_clocks, caller="members"):
+            raise PackHostBootstrapError(_census_message("process group census incomplete", census))
     members = []
     for info in census.values():
         if info.pgid != pgid or info.pid == os.getpid():
@@ -926,6 +926,20 @@ def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | No
         except OSError as exc:
             raise PackHostBootstrapError("prior host group cannot be signalled safely") from exc
         deadline = time.monotonic() + wait
+        # The exact live leader is itself a survivor. Give it its existing
+        # signal grace before starting a census across its exit transition.
+        # The next escalation or return still requires full group coverage.
+        if sys.platform.startswith("linux"):
+            while time.monotonic() < deadline:
+                try:
+                    leader = platform.process_identity(pgid)
+                except OSError:
+                    break
+                if (leader is None or leader.get("pid") != pgid
+                        or leader.get("birth_id") != leader_birth
+                        or leader.get("process_group") != pgid):
+                    break
+                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
         while time.monotonic() < deadline and _group_survivors(pgid, leader_birth=leader_birth, **clock_options):
             time.sleep(0.05)
     if _group_survivors(pgid, leader_birth=leader_birth, **clock_options):
