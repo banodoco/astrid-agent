@@ -325,12 +325,105 @@ def _observer_census_complete(snapshot) -> bool:
 
 def _registered_census_complete(snapshot, pid, birth, *, clocks=None, groups=(), sessions=()) -> bool:
     """Keep original launch evidence when held; otherwise use observer scope."""
+    _resolve_appeared_linux_descendants(snapshot, {(pid, birth)})
     original = _linux_observed_birth_clocks if clocks is None else clocks
     if original.get((pid, birth)) is None:
         return _observer_census_complete(snapshot)
     return _scoped_linux_census_complete(
         snapshot, {(pid, birth)}, original, groups=groups, sessions=sessions,
     )
+
+
+def _resolve_appeared_linux_descendants(snapshot, roots) -> None:
+    """Observe newly enumerated owned children before deciding coverage.
+
+    The producer cannot read a row first enumerated at the end of its sweep.
+    Complete that observation only along a currently verified ancestry path
+    to an exact supplied root. This adds live obligations; it never excludes
+    a row or supplies a capability. Admission still binds each native child.
+    """
+    if (not sys.platform.startswith("linux") or not isinstance(snapshot, _Census)
+            or snapshot.status != "partial" or not roots):
+        return
+    clock = _eligible_linux_clock(snapshot.topology_clock)
+    if (clock is None or _read_linux_clock() != clock
+            or snapshot.topology_scope != {"boot_id": clock["boot_id"],
+                                           "pidns_inode": clock["pidns_inode"]}):
+        return
+    roots = {pid: birth for pid, birth in roots
+             if _clock_for_birth(birth, clock) == clock}
+
+    def ancestry(parent):
+        path, visited = [], set()
+        while parent not in visited:
+            visited.add(parent)
+            info = snapshot.get(parent)
+            if (info is None or parent in snapshot.unknown
+                    or parent in snapshot.identity_unavailable
+                    or parent in snapshot.unverified_parents
+                    or _clock_for_birth(info.birth, clock) != clock or info.uid is None):
+                return False
+            if parent in roots:
+                native = scoped_linux_identity(parent)
+                if (info.birth != roots[parent] or native is None
+                        or native["birth_id"] != info.birth or native["uid"] != info.uid):
+                    return False
+                for child in reversed(path):
+                    _linux_parent_edge(info.pid, info.birth, child.pid, child.birth,
+                                       parent_uid=info.uid, child_uid=child.uid)
+                    info = child
+                return True
+            path.append(info)
+            parent = info.ppid
+        return False
+
+    pending = {pid for pid, reason in snapshot.unknown.items()
+               if reason == "process appeared during census"
+               and pid not in snapshot and pid not in snapshot.topology
+               and pid not in snapshot.unverified_parents and pid not in roots}
+    changed = False
+    while pending:
+        progressed = False
+        for pid in tuple(pending):
+            try:
+                row = scoped_linux_identity(pid)
+                scope = linux_birth_scope(row["birth_id"]) if row is not None else None
+                if (row is None or scope is None or _clock_for_birth(row["birth_id"], clock) != clock
+                        or any(type(row.get(key)) is not int or row[key] < 0
+                               for key in ("parent_pid", "process_group", "session_id", "uid"))
+                        or row["parent_pid"] <= 1 or not ancestry(row["parent_pid"])):
+                    continue
+                parent = snapshot[row["parent_pid"]]
+                _linux_parent_edge(parent.pid, parent.birth, pid, row["birth_id"],
+                                   parent_uid=parent.uid, child_uid=row["uid"])
+                if scoped_linux_identity(pid) != row or _read_linux_clock() != clock:
+                    continue
+            except (OSError, CleanupUncertainError):
+                continue  # Keep the exact original obligation unresolved.
+            snapshot[pid] = _ProcessInfo(pid, row["parent_pid"], row["process_group"],
+                                        row["birth_id"], uid=row["uid"], session=row["session_id"])
+            snapshot.topology[pid] = {
+                "pid": pid, "parent_pid": row["parent_pid"], "process_group": row["process_group"],
+                "session_id": row["session_id"], "start_ticks": scope[0],
+                "kind": "live",
+            }
+            del snapshot.unknown[pid]
+            pending.remove(pid)
+            changed = progressed = True
+        if not progressed:
+            break
+    if changed and not snapshot.unknown and not snapshot.unverified_parents:
+        snapshot.status = "complete"
+        snapshot.failure = None
+
+
+def _resolve_tree_appeared_rows(process, snapshot) -> None:
+    custody = getattr(process, "_astrid_custody", None)
+    if isinstance(custody, ProcessCustody) and custody.process is process:
+        _resolve_appeared_linux_descendants(
+            snapshot, {(pid, birth) for pid, (birth, handle) in custody._handles.items()
+                       if handle is not None},
+        )
 
 
 def _classify_linux_census_scope(snapshot, observer_pid, observer_birth, observer_clock) -> None:
@@ -1016,6 +1109,7 @@ def _observe_tree(process: subprocess.Popen, *, deadline: float | None = None,
     snapshot = _process_snapshot()
     if not snapshot or getattr(snapshot, "status", "complete") == "unavailable":
         raise CleanupUncertainError(_census_message("owned process census unavailable", snapshot))
+    _resolve_tree_appeared_rows(process, snapshot)
     known = getattr(process, "_astrid_tree_members", None)
     root_previously_observed = bool(known and known.get(process.pid) == getattr(process, "_astrid_process_birth", None))
     if known is None:
@@ -1103,7 +1197,7 @@ def _observe_tree(process: subprocess.Popen, *, deadline: float | None = None,
     if isinstance(custody, ProcessCustody):
         live = custody.observe_census(
             live, census=_census_evidence(snapshot),
-            fresh_census=lambda: _census_evidence(_process_snapshot()),
+            fresh_census=lambda: _tree_census_evidence(process, _process_snapshot()),
             **({"deadline": deadline} if deadline is not None else {}),
             **({"_transaction": _transaction} if _transaction is not None else {}),
         )
@@ -1153,6 +1247,11 @@ class _CensusEvidence(dict):
 
 def _census_evidence(snapshot):
     return _CensusEvidence(snapshot)
+
+
+def _tree_census_evidence(process, snapshot):
+    _resolve_tree_appeared_rows(process, snapshot)
+    return _census_evidence(snapshot)
 
 
 def _validate_linux_private_live(process, snapshot):
