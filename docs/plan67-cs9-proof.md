@@ -3,7 +3,10 @@
 Author: `h3-p67-u13-author`, to `h3-p67-manager`, board
 [astrid-dev #2090](https://github.com/banodoco/astrid-dev/issues/2090).
 
-**Disposition: installed-provider projection proved; final CS-9 is blocked.**
+**Disposition: scoped installed-provider projection proved; final CS-9 is blocked.**
+The current setup-repair continuation and expanded proof inventory are recorded
+in [Accepted setup-only repair continuation](#accepted-setup-only-repair-continuation).
+Earlier runs and findings below retain their original scope.
 The original independent candidate adds two ordinary toolkit fixtures and
 focused tests. The manager-authorized resume integrates exact accepted P1-B
 merge `99117975b72835f4454691011cb3d5d06ed311cb` into this task branch and adds
@@ -417,7 +420,7 @@ selected external lowering/custody and real curve/preset consumption. Do not
 replace P1/RS1 production functions from this task. Plan 67 R remains the one
 final review round; this work commissions no review.
 
-## Focused proof
+## Historical 16-selector focused proof
 
 The two existing baseline controls passed on the pinned base (2 passed):
 
@@ -426,7 +429,7 @@ tests/core/generation/test_build_commitment_worker.py::test_machine_job_binds_re
 tests/packs/h3_av/test_provider_snapshot_integration.py::test_provider_absence_leaves_native_graph_and_requirements_unchanged
 ```
 
-Resumed candidate selectors, also the final commit's contiguous `Proof:` trailer:
+First P1-B integration selectors (the historical 16-selector `Proof:` trailer):
 
 ```text
 tests/packs/h3_av/test_composed_toolkits.py
@@ -481,3 +484,146 @@ new diagnostic JSON, and the authorized task-local worker fixture/control.
 All other incoming changes are the exact accepted merge input. Adjacent
 authored production edits: none. Existing CS-11 receipts, source files,
 original CS-9 test assertions and fixture pack bytes: unchanged.
+
+
+## Accepted setup-only repair continuation
+
+[Manager #7337141287](https://github.com/banodoco/astrid-dev/issues/2090#issuecomment-7337141287)
+authorizes the exact accepted repair source
+`53e0200440192682f8447da0f526d1621b0cdc38`. The
+[merged gate #7335302505](https://github.com/banodoco/astrid-dev/issues/2090#issuecomment-7335302505)
+authenticates Plan 116 merge `88be003aef460859bbfc75f5309f0060ae92f6d1`
+and [run 46802597060](https://github.com/banodoco/astrid-agent/actions/runs/46802597060):
+674 passed and two failed distinct IDs, 684 executed occurrences, with no new
+failure against its accepted source and frozen current baselines. Its two
+unwaived failures are the recipe-lock inventory and P1-C worker selection;
+36 integration IDs remain excluded. This gate is scoped and is not full CS-9.
+
+The retained U13 input is `1d0aa9fe0cc6a6880ca42a67cafb02ab97de7cfd`, tree
+`0139c3d5aac08608be52895148809c03bdb3b5e4`. A reporting-only checkpoint,
+`1ebe32ccdd46697c181cd04d94dcb43c3a064ba4`, has that exact unchanged tree
+and sole parent `1d0aa9fe`. Its expanded baseline run is
+[46826414885](https://github.com/banodoco/astrid-agent/actions/runs/46826414885).
+No test, source, fixture, pin or workflow changes in that checkpoint. The
+repair successor is a single-parent child of this checkpoint, with exact SHA,
+tree, run and results in the signed board handoff.
+
+### Exact transfer boundary and invariants
+
+The accepted source has ancestry `53e02004 -> 2a1eb81d -> 154c9cc2`.
+The parent `154c9cc2` additionally imports selected-default-closure work, while
+merge `88be003a` includes still later Plan 116 history. This continuation
+therefore transfers only the complete approved delta
+`154c9cc236a24c019cb03ed5c489de4371579008..53e0200440192682f8447da0f526d1621b0cdc38`:
+**four test files, nine setup lines replaced**. It does not merge either
+Plan 116 ancestry into U13. All four original file blobs matched the repair's
+predecessor exactly before application, and all four resulting file blobs
+match the accepted repair source exactly.
+
+| File under `tests/packs/h3_av/` | Exact changed functions | Setup-only change |
+| --- | --- | --- |
+| `test_capabilities.py` | `test_generic_host_accepts_only_a_mapping_from_the_optional_hook` | Private replacement accepts optional `registry` |
+| `test_provider_snapshot_integration.py` | `_engine`; `test_injected_provider_refusals_precede_public_graph_compilation` | Override the existing dictionary key before namespace construction; factory accepts optional `registry` |
+| `test_remote_prepared_source_handoff.py` | `test_remote_provider_snapshot_roundtrip_never_reassembles_or_imports_provider`; `test_restored_controller_snapshot_refuses_different_worker_node_identity` | Three factory replacements accept optional `registry` |
+| `test_socket_intents.py` | `test_describe_intent_cli_groups_native_and_fixture_without_changing_normal_description`; `test_generic_capability_hook_without_intent_keeps_its_mapping` | Same namespace override and optional factory/private-helper argument |
+
+All **289 assertion ASTs**, **62 raises/fail call ASTs**, and **68 test
+definitions/decorator lists** in these four files are unchanged. Existing
+fixture files, test IDs, marks, expected values and production code are
+unchanged. No additional setup repair is inferred from this authorization.
+The only U13-authored documentation change is this proof record. The CS-11
+receipts, exact NKD/toolkit fixture bytes, both previous diagnostic receipts,
+the task-local worker fixture and original worker assertions remain exact.
+
+### Expanded proof scope and baseline attribution
+
+The current contiguous `Proof:` trailer is the exact accepted **41-selector**
+inventory plus the existing three CS-9 modules and two additional CS-11
+controls: **46 selectors**. It includes `test_socket_review_repairs.py` and
+retains the source's six repeated installed-provider controls so both the
+full-file and prior focused evidence remain visible. Distinct test IDs and
+executed occurrences must be reported separately; parameter IDs containing
+spaces must be retained in full.
+
+```text
+tests/core/extensions/test_installed_provider_host.py
+tests/core/generation/test_extension_facts.py
+tests/core/generation/test_h3_build_after_outputs.py
+tests/core/generation/test_h3_execution_selection.py
+tests/core/generation/test_h3_local_job.py
+tests/core/generation/test_h3_prepared_source_worker.py
+tests/core/generation/test_local_job_h3_evidence.py
+tests/packs/h3_av/test_automatic_conform.py
+tests/packs/h3_av/test_build_custody_context.py
+tests/packs/h3_av/test_capabilities.py
+tests/packs/h3_av/test_conform_display_aspect.py
+tests/packs/h3_av/test_conform_timing_repair.py
+tests/packs/h3_av/test_continuation_minimum_source_context.py
+tests/packs/h3_av/test_generation.py
+tests/packs/h3_av/test_h3_plain_inputs_video_frames_judge.py
+tests/packs/h3_av/test_lead_in.py
+tests/packs/h3_av/test_native_masked_edit.py
+tests/packs/h3_av/test_non16x9_masked_edit_cpu.py
+tests/packs/h3_av/test_plain_video_ref_conform.py
+tests/packs/h3_av/test_provider_identity_drift.py
+tests/packs/h3_av/test_provider_snapshot_integration.py
+tests/packs/h3_av/test_remote_prepared_source_handoff.py
+tests/packs/h3_av/test_runtime_declaration_sync.py
+tests/packs/h3_av/test_skill_examples_admitted.py
+tests/packs/h3_av/test_socket_assembly.py
+tests/packs/h3_av/test_socket_intents.py
+tests/packs/h3_av/test_source_rate_prepare.py
+tests/packs/h3_av/test_static_regions.py
+tests/core/generation/test_h3_middle_range_conform_cpu.py
+tests/integrations/test_runpod_slot_path_cpu.py
+tests/packs/h3_av/test_speedup_lora.py
+tests/core/extensions/test_installed_provider_host.py::test_group_install_remains_metadata_only_and_discoverable
+tests/core/extensions/test_installed_provider_host.py::test_group_installed_provider_reaches_public_capability_projection
+tests/core/extensions/test_installed_provider_host.py::test_group_extension_facts_are_exact_immutable_and_metadata_only
+tests/core/extensions/test_installed_provider_host.py::test_group_extension_facts_refuse_unadmitted_bytes
+tests/core/extensions/test_installed_provider_host.py::test_group_extension_facts_follow_current_disable
+tests/core/extensions/test_installed_provider_host.py::test_group_extension_facts_reach_both_factories
+tests/core/test_core_sdk_pack_neutral.py
+tests/packs/h3_av/test_host_provider_inputs.py
+tests/packs/h3_av/test_provider_contributions.py
+tests/packs/h3_av/test_socket_review_repairs.py
+tests/packs/h3_av/test_composed_toolkits.py
+tests/packs/h3_av/test_composed_toolkit_workers.py
+tests/packs/h3_av/test_composed_toolkit_projection.py
+tests/core/pack/test_defaults.py::test_h3_nkd_default_selection_and_opt_out
+tests/core/pack/test_release_manifest.py::test_h3_nkd_frozen_release_pin_group
+```
+
+All normal lane marker exclusions remain unchanged. The two entirely
+integration-marked selectors (`test_h3_middle_range_conform_cpu.py` and
+`test_runpod_slot_path_cpu.py`) execute no tests in this workflow; they are
+**NO-RESULT**, not passing proof. Together with the generation integration
+case, the accepted inventory discloses 36 gated IDs, including two GPU-marked
+cases. No opt-in integration, custom-node/model installation or GPU/paid
+execution is authorized or claimed.
+
+Source baselines: accepted source `53e02004`, run
+[46787356761](https://github.com/banodoco/astrid-agent/actions/runs/46787356761);
+frozen current `154c9cc2`, run
+[46778591489](https://github.com/banodoco/astrid-agent/actions/runs/46778591489);
+and pre-B `f11402bf5950f2bf0c8f4bebde6dd3f8ed027595`, run
+[46778585954](https://github.com/banodoco/astrid-agent/actions/runs/46778585954).
+These source runs use VibeComfy `55c3948212d23cf037fae8a4c6faad77d33e7279`;
+U13 retains `3ec908513a6c953c57d3e068c05248bc74f3e56f`. Runtime and lifecycle
+pins remain those above. The same-tree U13 baseline is consequently the
+primary comparison; the accepted source and merged gate add attributed
+history, not a substitute for the U13 environment. Use the canonical
+`env/baseline-diff.py` from astrid-dev
+`eb3b334b5d40d53447b0e4fee27da10b41f25f0d` on lossless per-selector logs and
+record strict exit codes, every failed ID, missing IDs and gated lanes.
+
+The local pinned environment was restored successfully with the exact four
+identities recorded above. The focused local command covers the four repaired
+files through `scripts/worker-env/agent-pytest.sh`, with `-q -rA` and JUnit
+reporting. Its actual outcome and the expanded exact-head hosted proof, run
+IDs and remaining claims belong in the signed board handoff; no pending run
+is claimed green.
+P1-C ordinary worker shipping/custody, selected external lowering, the actual
+NKD curve action/preset, CS-3 and later recipe inputs remain explicit blockers.
+Plan 67 R remains the single final round. No plan merge, PR, force, extra
+review, unrelated Plan 116 metadata/subset change, or source pin update occurs.
