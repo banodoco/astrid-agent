@@ -399,10 +399,15 @@ def test_continuation_canvas_and_timeline_image_frame_limits():
 
     row = LIMITS["place"]["limits"]["timeline_image_frame"]
     request = _request()
-    request["media"] = [{"asset": "still.png", "role": "timeline", "modality": "image", "at": {"frame": row["value"]}}]
-    assert timeline_image_limit_error(normalize_request(request).value) is None, row["source_ref"]
-    request["media"][0]["at"]["frame"] += 1
-    assert timeline_image_limit_error(normalize_request(request).value), row["source_ref"]
+    assert row["value"] == {"min": 0, "max_exclusive": "delivered_frame_count"}
+    frames = int(request["duration"] * 24)
+    request["media"] = [{"asset": "still.png", "role": "timeline", "modality": "image", "at": {"frame": 0}}]
+    for frame in (0, 1, frames // 2, frames - 1):
+        request["media"][0]["at"]["frame"] = frame
+        assert timeline_image_limit_error(normalize_request(request).value) is None, row["source_ref"]
+    for frame in (frames, frames + 1, -frames - 1):
+        request["media"][0]["at"]["frame"] = frame
+        assert timeline_image_limit_error(normalize_request(request).value), row["source_ref"]
 
 
 def test_advisory_job_duration_edges_and_one_frame_past():

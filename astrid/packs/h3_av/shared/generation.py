@@ -41,7 +41,10 @@ LIMITS = {
     "place": {
         "family": "Output",
         "shared_fields": {"asset": {"required": True}, "at": {"required": True}, "range": {"default": None}},
-        "params": {"modality": {"default": "inferred"}, "hard": {"default": False}},
+        "params": {"modality": {"default": "inferred"}, "hard": {"default": False},
+                   "hold": {"default": "chunk", "values": ["chunk", "frame"], "when": "timeline image",
+                            "source_kind": "astrid_rule", "source_ref": "Plan 68 CC-8",
+                            "frame_warning": "A single exact frame uses soft guidance; a small jump is possible."}},
         "conflicts": [{"pair_kind": "arrangement_limit", "features": ["continuation=true", "media[].edit"], "reason": "a video edit overlaps the continuation prefix", "fix": "Edit the prefix in one job, then continue the result in a second job.", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-2"}],
         "node_requirements": [{'when': 'continuation', 'source': 'ComfyUI-H3-Motion-Context-MultiRef', 'repository': 'https://github.com/seitanism/ComfyUI-H3-Motion-Context-MultiRef.git', 'commit': '361624fb406b63eb6694442eac6c895fc1533a70', 'classes': ['MiniMaxH3AudioVAECompatibility', 'MiniMaxH3ExistingVideoMaskedContext', 'MiniMaxH3AssembleExtension'], 'source_kind': 'astrid_rule', 'source_ref': 'Plan 66 CC-2'}, {'when': 'continuation', 'source': 'ComfyUI-VideoHelperSuite', 'repository': 'https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git', 'commit': '4ee72c065db22c9d96c2427954dc69e7b908444b', 'classes': ['VHS_LoadVideoFFmpeg', 'VHS_VideoCombine'], 'source_kind': 'astrid_rule', 'source_ref': 'Plan 66 CC-2'}],
         "source_kind": "astrid_rule",
@@ -54,7 +57,8 @@ LIMITS = {
         "limits": {
             "continuation_references": {"value": {"image": 2, "video": 0, "audio": 0}, "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"},
             "continuation_canvas": {"value": list(DEFAULT_SIZE), "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"},
-            "timeline_image_frame": {"value": 0, "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"},
+            "timeline_image_frame": {"value": {"min": 0, "max_exclusive": "delivered_frame_count"},
+                                     "source_kind": "astrid_rule", "source_ref": "Plan 68 CC-8"},
         },
     },
     "edit": {
@@ -691,6 +695,47 @@ def generation_timing(duration: Fraction | int | float) -> dict[str, Any]:
         raise ValueError("job length frames 5..3600: requested duration exceeds the node grid")
     return {"fps": 24, "requested_frames": frames, "raw_frames": raw,
             "trim_tail_frames": raw - frames, "duration": frames / 24}
+
+
+def still_chunk(frame: int) -> list[int]:
+    """Return the complete H3 1,4,4,4,4 time chunk containing a frame."""
+    if type(frame) is not int or frame < 0:
+        raise ValueError("a still frame must be a non-negative integer")
+    cycle, offset = divmod(frame, 17)
+    first = cycle * 17 if offset == 0 else cycle * 17 + 1 + (offset - 1) // 4 * 4
+    return [first, first + (1 if offset == 0 else 4)]
+
+
+def still_frame_mask(stills: list[Mapping[str, Any]], *, raw_frames: int) -> list[float]:
+    """Keep whole chunk holds, including padding, without freezing frame holds."""
+    if type(raw_frames) is not int or raw_frames < 1:
+        raise ValueError("still mask requires a positive sampled frame count")
+    values = [1.0] * raw_frames
+    for row in stills:
+        frame = row["requested_frame"]
+        chunk = still_chunk(frame)
+        if row.get("snapped_chunk") != chunk or chunk[1] > raw_frames:
+            raise ValueError(f"{row['id']}: still chunk differs from the sampled canvas")
+        if row["hold"] == "chunk":
+            values[chunk[0]:chunk[1]] = [0.0] * (chunk[1] - chunk[0])
+        elif row["hold"] != "frame":
+            raise ValueError(f"{row['id']}: hold must be chunk or frame")
+    return values
+
+
+def bind_still_guides(stills: list[Mapping[str, Any]], bindings: Mapping[str, str]
+                      ) -> tuple[Mapping[str, Any], ...]:
+    """Give frame holds soft context through CC-4's existing ordered guide chain.
+
+    These are builder inputs derived from exact occurrences. They are never
+    additional authored guide occurrences or additional reference slots.
+    """
+    return tuple({"occurrence": row["occurrence"], "id": row["id"],
+                  "modality": "image", "status": "soft", "binding": bindings[row["occurrence"]],
+                  "requested_at": row["requested_at"], "resolved_frame": row["requested_frame"],
+                  "source_range": [row["source_offset"], row["source_offset"] + 1],
+                  "retained_image_frames": 1, "audio_crop": None}
+                 for row in stills if row["hold"] == "frame")
 
 
 def serialize_prompt(prompt: str | list[Mapping[str, Any]]) -> str:

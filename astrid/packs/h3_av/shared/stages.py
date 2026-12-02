@@ -309,6 +309,9 @@ def _resolved_job_view(preparation: Mapping[str, Any], compilation: Mapping[str,
                                  "description": "Shot starts are prompt text; end frames do not impose hard isolation."}
     if job.get("guides"):
         view["guides"] = deepcopy(job["guides"])
+    stills = [deepcopy(row["still"]) for row in job["placed"] if "still" in row]
+    if stills:
+        view["stills"] = stills
     if isinstance(preparation.get("resource_estimate"), Mapping):
         view["resource_estimate"] = deepcopy(preparation["resource_estimate"])
     # Project the compiler's data-only labels, not a receipt or a new trust
