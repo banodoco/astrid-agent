@@ -7,6 +7,8 @@ packs and the real project config are never read (``disabled_ids`` is patched to
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -130,6 +132,67 @@ def _pack(root: Path, pack_id: str) -> Path:
     folder = root / pack_id
     folder.mkdir(parents=True, exist_ok=True)
     return folder
+
+
+def test_staged_admission_preserves_import_cycle_baseline():
+    checkout = Path(__file__).resolve().parents[3]
+    result = subprocess.run(
+        [sys.executable, "-m", "scripts.reshape.import_cycles", "--baseline",
+         "scripts/reshape/baselines/import_cycles.json"],
+        cwd=checkout, capture_output=True, text=True, check=False,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(
+            [str(checkout), os.environ.get("PYTHONPATH", "")])},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "cross-package 2-cycles: 8" in result.stdout
+
+
+@pytest.mark.parametrize("first_import", ["astrid.core.extensions.model", "astrid.pack_validation"])
+def test_staged_parser_imports_metadata_without_registry(tmp_path, first_import):
+    # A fresh interpreter catches package-facade back edges as well as direct
+    # parser imports, independently of this module's already-loaded registry.
+    result = subprocess.run(
+        [sys.executable, "-c", """
+import importlib
+import sys
+from pathlib import Path
+
+class NoRegistry:
+    def find_spec(self, fullname, path=None, target=None):
+        if (fullname in {"astrid.core.extensions.registry", "astrid.core.extensions.scopes"}
+                or fullname == "astrid.core.pack" or fullname.startswith("astrid.core.pack.")):
+            raise AssertionError(f"metadata parsing imported {fullname}")
+
+guard = NoRegistry()
+sys.meta_path.insert(0, guard)
+importlib.import_module(sys.argv[2])
+from astrid.core.extensions.model import Quarantined
+from astrid import pack_validation
+
+assert pack_validation.parse_staged_candidate({}, sdk_root=Path(sys.argv[1])) == ()
+assert "astrid.core.extensions.registry" not in sys.modules
+sys.meta_path.remove(guard)
+
+from astrid.core import extensions
+from astrid.core.extensions import registry
+
+assert registry.parse_staged_candidate is pack_validation.parse_staged_candidate
+assert pack_validation._DEFAULT_SDK_ROOT == (
+    Path(extensions.__file__).resolve().parents[2] / "sdk" / "timeline" / "extensions"
+)
+for name in ("Disabled", "ExtensionRegistry", "ExtensionUnavailable", "Shadowed"):
+    assert name in extensions.__all__ and name in dir(extensions)
+    assert getattr(extensions, name) is getattr(registry, name)
+try:
+    extensions.missing_extension_export
+except AttributeError:
+    pass
+else:
+    raise AssertionError("unknown extension exports must raise AttributeError")
+""", str(tmp_path / "no-sdk"), first_import],
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_staged_candidate_parse_reports_problems_without_activation(tmp_path, monkeypatch):
@@ -463,6 +526,8 @@ def test_duplicate_qualified_id_across_scopes_keeps_the_highest_scope(roots, tmp
 
 
 def test_mtime_cache_skips_reparse_until_a_manifest_changes(roots, tmp_path, monkeypatch):
+    from astrid import pack_validation
+
     alpha = _pack(roots["installed"].path, "alpha")
     _write(alpha / "extensions" / "points" / "widget.yaml", POINT_DATA)
     one = _write(alpha / "extensions" / "alpha.widget" / "one.yaml", _contribution())
@@ -478,8 +543,8 @@ def test_mtime_cache_skips_reparse_until_a_manifest_changes(roots, tmp_path, mon
         counts["contribution"] += 1
         return real_contribution(*args, **kwargs)
 
-    monkeypatch.setattr(reg, "parse_point", counting_point)
-    monkeypatch.setattr(reg, "parse_contribution", counting_contribution)
+    monkeypatch.setattr(pack_validation, "parse_point", counting_point)
+    monkeypatch.setattr(pack_validation, "parse_contribution", counting_contribution)
     reg_ = _registry(roots, tmp_path, _fake_discover(_Record("alpha", alpha)))
 
     reg_.load()
