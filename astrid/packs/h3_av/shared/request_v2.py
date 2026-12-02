@@ -789,6 +789,36 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
                         for i, t in enumerate(segment["during"])]
                 if span[1] <= span[0]:
                     raise H3RequestError(f"{path} must have end > start")
+    if continuation and tuple(size) != tuple(LIMITS["place"]["limits"]["continuation_canvas"]["value"]):
+        native_prefix = False
+        for item in occurrences:
+            if (item["role"] != "timeline" or item.get("modality") not in (None, "video")
+                    or duration_fraction is None):
+                continue
+            try:
+                first = resolve_time(item["at"], clock=FPS, end=end_frame, point=True,
+                                     path=f"{item.get('id', item['occurrence_id'])}.at")
+            except H3RequestError:
+                continue
+            if first != 0:
+                continue
+            selected = item.get("resolved_range")
+            if selected is None and "range" in item:
+                try:
+                    selected = [resolve_time(point, clock=FPS, end=None, source=True,
+                        path=f"{item.get('id', item['occurrence_id'])}.range[{index}]")
+                        for index, point in enumerate(item["range"])]
+                except H3RequestError:
+                    pass  # End-relative source bounds still require measurement.
+            # Refuse only geometry that rules out a prefix. Preparation owns
+            # the measured range and all native context admission checks.
+            if selected is None or 0 < selected[1] - selected[0] < end_frame:
+                native_prefix = True
+                break
+        if not native_prefix:
+            raise H3RequestError(
+                f"output.size is limited by continuation_canvas: {LIMITS['place']['limits']['continuation_canvas']['value']}"
+            )
     _validate_character_swap_media(settings, occurrences, continuation, duration=duration)
     prefix_conflict = continuation_prefix_conflict(occurrences, continuation, duration)
     if prefix_conflict:

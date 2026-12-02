@@ -1652,6 +1652,76 @@ def test_cc8_public_still_outside_delivery_refuses_before_artifacts(tmp_path, fr
     assert not destination.exists()
 
 
+@pytest.mark.parametrize("flag", [None, True])
+@pytest.mark.parametrize("source_range", ["seconds", "frames", "end", "omitted"])
+def test_cc8_join_continuation_canvas_keeps_native_prefix(tmp_path, flag, source_range):
+    """The legacy flag cannot narrow a real prefix's requested canvas."""
+    from copy import deepcopy
+
+    from vibecomfy.cli_loader import load_workflow_any
+
+    source = tmp_path / "prefix.mkv"
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=blue:s=64x32:r=24",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-frames:v", "39",
+        "-t", "1.625", "-c:v", "ffv1", "-c:a", "pcm_s16le", str(source),
+    ], check=True, capture_output=True)
+    placed = {"id": "prefix", "asset": "prefix", "role": "timeline",
+              "modality": "video", "at": {"frame": 0}}
+    ranges = {"seconds": [0, "39/24"], "frames": [{"frame": 0}, {"frame": 39}],
+              "end": [0, "end"]}
+    if source_range in ranges:
+        placed["range"] = ranges[source_range]
+    raw = {"version": 2, "prompt": "Continue the measured prefix.", "duration": "63/24",
+           "output": {"size": [64, 32]}, "media": [placed]}
+    if flag is not None:
+        raw["continuation"] = flag
+    before = deepcopy(raw)
+    prepared = prepare_request(normalize_request(raw), asset_map={"prefix": str(source)})
+    frozen = deepcopy({key: prepared[key] for key in ("job", "job_digest", "occurrence_bindings")})
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    api = load_workflow_any(compiled["workflow"]["workflow.py"]["path"]).compile(
+        "api", run_inputs=compiled["workflow_inputs"])
+    assert raw == before
+    assert {key: prepared[key] for key in frozen} == frozen
+    assert prepared["job"]["canvas"]["frames"] == 63
+    assert "continuation" not in prepared["job"]
+    assert compiled["continuation_timing"]["expected_graph_output_frames"] == 63
+    assert api["target"]["inputs"]["width"] == api["99"]["inputs"]["custom_width"] == 64
+    assert api["target"]["inputs"]["height"] == api["99"]["inputs"]["custom_height"] == 32
+    assert api["prefix_context"]["inputs"]["insert_frame"] == 0
+    assert api["prefix_context"]["inputs"]["latent"] == ["target", 1]
+    assert compiled["contribution_snapshot_digest"] == prepared["job"]["contribution_snapshot"]["digest"]
+
+
+@pytest.mark.parametrize("case", ["empty", "references", "whole-video", "offset-video"])
+def test_cc8_join_continuation_flag_requires_legacy_canvas_without_prefix(case):
+    """The legacy source-free flag retains its existing fixed-canvas refusal."""
+    from copy import deepcopy
+
+    from astrid.packs.h3_av.shared.request import H3RequestError
+
+    media = []
+    if case == "references":
+        media = [{"asset": "look.png", "role": "reference", "modality": "image"}]
+    elif case in {"whole-video", "offset-video"}:
+        media = [{"asset": "clip", "role": "timeline", "modality": "video",
+                  "at": {"frame": 0 if case == "whole-video" else 51},
+                  "range": [0, 5 if case == "whole-video" else 1]}]
+    raw = {"version": 2, "prompt": "Keep the legacy flag contract.", "duration": 5,
+           "media": media, "continuation": True, "output": {"size": [1056, 576]}}
+    before = deepcopy(raw)
+    with pytest.raises(H3RequestError) as error:
+        normalize_request(raw)
+    assert str(error.value) == "output.size is limited by continuation_canvas: [1024, 576]"
+    assert raw == before
+    raw["output"]["size"] = [1024, 576]
+    assert normalize_request(raw).value["canvas"] == {"width": 1024, "height": 576}
+    raw["continuation"] = False
+    raw["output"]["size"] = [1056, 576]
+    assert normalize_request(raw).value["canvas"] == {"width": 1056, "height": 576}
+
+
 @pytest.mark.parametrize("mode,positions", [("chunk", [61, 62]), ("frame", [61, 62]), ("frame", [61, 61])])
 def test_cc8_public_same_asset_collision_names_both_occurrences(tmp_path, mode, positions):
     from astrid.packs.h3_av.shared.prepare import PreparationError
