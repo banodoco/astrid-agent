@@ -23,12 +23,13 @@ from astrid.core.generation.backends.base import (
     GenerationResult,
     split_feature_support,
 )
-from astrid.core.model_catalog.schema import BackendSpec, ModelEntry
+from astrid.core.model_catalog.schema import ModelEntry
 
 logger = logging.getLogger(__name__)
 
 CODEX_IMAGE_DIR = Path.home() / ".codex" / "generated_images"
 CODEX_AUTH_FILE = Path.home() / ".codex" / "auth.json"
+MODEL_RE = re.compile(r"^model:\s*(\S+)", re.MULTILINE)
 SESSION_RE = re.compile(r"session id:\s*([0-9a-fA-F-]{36})")
 
 SIZE_HINTS = {
@@ -58,12 +59,25 @@ def codex_unavailable_reason(
     auth_file: Path = CODEX_AUTH_FILE,
 ) -> str | None:
     """Return a cheap unavailable reason, or ``None`` when Codex is usable."""
+    try:
+        codex_bin = _codex_binary(codex_bin)
+    except ValueError as exc:
+        return str(exc)
     if shutil.which(codex_bin) is None:
         return "`codex` binary not found on PATH"
     if not auth_file.expanduser().is_file():
         return f"Codex auth file missing: {auth_file.expanduser()}"
     return None
 
+
+
+def _codex_binary(fallback: str) -> str:
+    override = os.environ.get("ASTRID_CODEX_BIN")
+    if override:
+        if not Path(override).is_absolute():
+            raise ValueError("ASTRID_CODEX_BIN must be an absolute path")
+        return override
+    return fallback
 
 
 _ATTEMPT_HOME_ENV = "ASTRID_CODEX_ATTEMPT_HOME"
@@ -113,8 +127,6 @@ class CodexBackend(BackendAdapter):
         out_dir: Path,
     ) -> GenerationResult:
         mode_spec = entry.modes[mode]
-        backend_spec: BackendSpec = mode_spec.backends["codex"]
-        endpoint = backend_spec.endpoint or "codex/gpt-image"
         out_dir = out_dir.resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -126,6 +138,8 @@ class CodexBackend(BackendAdapter):
         if managed_home:
             self._generated_images_dir = Path(managed_home) / "generated_images"
         session_id, _raw_output = self._run_codex_once(params)
+        model_match = MODEL_RE.search(_raw_output)
+        model_actual = str(params.get("model") or (model_match.group(1) if model_match else ""))
         source_paths = self._collect_new_images(session_id, started_at)
         if not source_paths:
             raise RuntimeError(
@@ -144,7 +158,7 @@ class CodexBackend(BackendAdapter):
         return GenerationResult(
             image_paths=image_paths,
             seed_used=int(params.get("seed") or 0),
-            model_actual=endpoint,
+            model_actual=model_actual,
             duration_ms=duration_ms,
             applied_features=applied,
             request_id=session_id,
@@ -155,7 +169,9 @@ class CodexBackend(BackendAdapter):
     def _run_codex_once(self, params: dict[str, Any]) -> tuple[str, str]:
         prompt = _build_codex_prompt(params)
         timeout = int(params.get("timeout") or 300)
-        reasoning = str(params.get("reasoning") or "low")
+        reasoning = str(params.get("reasoning") or "high")
+        if reasoning not in {"low", "medium", "high", "xhigh"}:
+            raise ValueError("Codex reasoning must be low, medium, high, or xhigh")
         # macOS refuses a second seatbelt application inside the host's
         # enforced sandbox. Keep that outer FS/network boundary as the sole
         # owner for managed tasks; standalone CLI use retains read-only.
@@ -169,7 +185,7 @@ class CodexBackend(BackendAdapter):
             and broker_policy.get("enforced")
         )
         cmd = [
-            self._codex_bin,
+            _codex_binary(self._codex_bin),
             "exec",
             prompt,
             "--skip-git-repo-check",
@@ -178,6 +194,8 @@ class CodexBackend(BackendAdapter):
             "-c",
             f"model_reasoning_effort={reasoning}",
         ]
+        if params.get("model"):
+            cmd.extend(["-m", str(params["model"])])
         # shell_snapshot runs a login shell at start that exits while its children
         # (sed, wc, tr, a nested zsh) still run; the host's process-custody census
         # cannot prove those orphans' ancestry and fails the attempt ("census child

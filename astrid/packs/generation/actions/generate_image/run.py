@@ -96,6 +96,8 @@ _IMAGE_ARGV_FLAG_NAMES: tuple[str, ...] = (
     "prompt",
     "prompts_file",
     "model",
+    "codex_model",
+    "reasoning",
     "image_ref",
     "mask_ref",
     "execution",
@@ -253,6 +255,8 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         help="Model ID from the registry (e.g. 'z-image', 'flux-dev').",
     )
+    p.add_argument("--codex-model", default=None)
+    p.add_argument("--reasoning", choices=("low", "medium", "high", "xhigh"), default="high")
     p.add_argument(
         "--image-ref",
         dest="image_ref",
@@ -713,6 +717,9 @@ def generate_core(
             params["loras"] = loras_parsed
         if args.execution == CODEX_BACKEND_ID:
             params["timeout"] = args.timeout
+            params["reasoning"] = args.reasoning
+            if args.codex_model:
+                params["model"] = args.codex_model
             for reference_key in ("style_ref", "brand_ref"):
                 if getattr(args, reference_key, None):
                     params[reference_key] = getattr(args, reference_key)
@@ -942,6 +949,10 @@ def _build_inputs_request(
         val = getattr(args, key, None)
         if val is not None:
             inputs[key] = val
+    if args.execution == CODEX_BACKEND_ID:
+        request["reasoning"] = inputs["reasoning"] = args.reasoning
+        if args.codex_model:
+            request["codex_model"] = inputs["codex_model"] = args.codex_model
     if image_ref_resolved is not None:
         inputs["image_ref_resolved"] = image_ref_resolved
     recipe = getattr(args, "shot_generation_recipe", None)

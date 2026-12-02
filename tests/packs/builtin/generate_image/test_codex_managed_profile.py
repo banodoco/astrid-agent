@@ -26,7 +26,7 @@ def test_canonical_codex_admission_materializes_all_roles_and_binds_command(tmp_
     refs = [{"digest": digest, "filename": "guide.png", "media_type": "image/png", "size_bytes": len(data)}
             for digest, data in payloads.items()]
     inputs = dict(zip(("image_ref", "style_ref", "brand_ref"), refs))
-    inputs.update(model="qwen-image-edit", mode="edit", execution="codex", prompt="edit with guides", count=1)
+    inputs.update(model="qwen-image-edit", mode="edit", execution="codex", prompt="edit with guides", count=1, codex_model="selected", reasoning="xhigh")
     cap = sdk.get_capability("generation.generate_image_codex", kind="executor")
     _kernel_invoke(cap, kind="executor", project="project-id", inputs=inputs, outputs={},
                    _client=SimpleNamespace(tasks=Tasks()),
@@ -58,6 +58,8 @@ def test_canonical_codex_admission_materializes_all_roles_and_binds_command(tmp_
     binding = expand_command(record.definition.command, record.definition.inputs, values, meta)
     assert_provided_inputs_bound(binding, record.definition.inputs, values, meta)
     assert "--style-ref" in binding.argv and "--brand-ref" in binding.argv
+    assert binding.argv[binding.argv.index("--codex-model") + 1] == "selected"
+    assert binding.argv[binding.argv.index("--reasoning") + 1] == "xhigh"
 
 
 def test_generation_publication_resolves_project_slug_once():
@@ -94,3 +96,27 @@ def test_codex_native_binary_starts_in_host_sandbox(tmp_path):
     result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stderr
     assert "codex-cli" in result.stdout
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_codex_invalid_reasoning_rejected_before_admission(dry_run):
+    from astrid.sdk.exceptions import CapabilityValidationError
+    with pytest.raises(CapabilityValidationError, match="reasoning"):
+        sdk.invoke("generation.generate_image_codex", kind="executor", project="project-id",
+                   inputs={"model": "flux-dev", "mode": "t2i", "execution": "codex",
+                           "prompt": "test", "reasoning": "extreme"}, dry_run=dry_run)
+
+
+def test_codex_cli_forwards_provider_model(monkeypatch):
+    from astrid.core.generation import cli
+    captured = {}
+    class Facade:
+        def image(self, **kwargs):
+            captured.update(kwargs)
+            return {}
+    monkeypatch.setattr(cli, "_generate_facade", lambda: Facade())
+    cli.main(["image", "test", "--model", "flux-dev", "--execution", "codex",
+              "--input", "model=chosen", "--input", "reasoning=high", "--dry-run", "--json"])
+    assert captured["model"] == "flux-dev"
+    assert captured["codex_model"] == "chosen"
+    assert captured["reasoning"] == "high"

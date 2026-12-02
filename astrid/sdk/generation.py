@@ -2584,10 +2584,14 @@ class GenerationFacade:
         if entry is not None:
             if registry is None:
                 registry = command_registry()
+            codex_inputs = {}
+            if modality == "image" and execution == "codex":
+                codex_inputs = {name: inputs.pop(name) for name in ("codex_model", "reasoning") if name in inputs}
             description, inputs = timed_call("entry lookup", self._resolve_public_entry,
                 entry=entry, model=model, mode=mode, modality=modality,
                 inputs=inputs, registry=registry, discovery=discovery,
             )
+            inputs.update(codex_inputs)
             entry_source = description["source"]
             model, mode = entry, description["mode"]
         if entry_source == "workflow" and placement is None:
