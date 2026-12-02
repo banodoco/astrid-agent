@@ -1241,17 +1241,34 @@ def retire_idle_pack_host_for_realm_replacement(value: Mapping[str, Any], suppor
             try:
                 if not token:
                     raise PackHostBootstrapError("realm replacement worker credential is empty")
-                health = RuntimeProtocolClient(endpoint.rstrip("/"), token).health()
+                client = RuntimeProtocolClient(endpoint.rstrip("/"), token)
+                health = client.health()
+
+                def field(name):
+                    return health.get(name) if isinstance(health, Mapping) else getattr(health, name, None)
+
+                if (field("status") != "ok" or field("runtime_instance_id") != instance
+                        or field("runtime_epoch") != epoch):
+                    raise PackHostBootstrapError("realm replacement Runtime owner changed before host retirement")
+                if (state.get("runtime_service_launch_id") is not None
+                        or _PACK_HOST_SERVICE in _supervised_service_rows(health)):
+                    return  # Runtime owns supervised service retirement.
+                # /v1/health is public; sending a bearer to health does not
+                # establish authenticated admission. The worker handshake
+                # checks actor, exact scope, schema and protocol.
+                realm = value.get("realm_id")
+                if not isinstance(realm, str) or not realm.strip():
+                    raise PackHostBootstrapError("realm replacement selected realm is unavailable")
+                if client._authenticate_worker(PACK_HOST_ACTOR) != realm:
+                    raise PackHostBootstrapError("realm replacement worker authenticated a different realm")
+                health = client.health()
+                if (field("status") != "ok" or field("runtime_instance_id") != instance
+                        or field("runtime_epoch") != epoch):
+                    raise PackHostBootstrapError("realm replacement Runtime owner changed during worker authentication")
+                if _PACK_HOST_SERVICE in _supervised_service_rows(health):
+                    raise PackHostBootstrapError("realm replacement Runtime supervision changed during authentication")
             finally:
                 token = ""
-            def field(name):
-                return health.get(name) if isinstance(health, Mapping) else getattr(health, name, None)
-            if (field("status") != "ok" or field("runtime_instance_id") != instance
-                    or field("runtime_epoch") != epoch):
-                raise PackHostBootstrapError("realm replacement Runtime owner changed before host retirement")
-            if (state.get("runtime_service_launch_id") is not None
-                    or _PACK_HOST_SERVICE in _supervised_service_rows(health)):
-                return  # Runtime owns supervised service retirement.
             status = _registered_host_status(state)
             if status not in {"ours", "gone"}:
                 raise PackHostBootstrapError("realm replacement host identity is not proved")

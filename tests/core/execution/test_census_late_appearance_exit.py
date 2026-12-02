@@ -191,3 +191,84 @@ def test_other_unresolved_row_refuses_before_late_absence(late):
     census.unknown[child] = "unclassified"
     assert not decide(census, owned)
     assert not calls
+
+
+@pytest.mark.parametrize("fault", ["none", "native-visible", "kernel-unproved", "clock", "earlier-row"])
+def test_first_refusal_diagnostic_preserves_decision_and_probe_order(late, monkeypatch, fault):
+    census, observer, owned, appeared, child, native, calls = late
+    probes = []
+    def identity(pid):
+        probes.append(("identity", pid))
+        if pid == observer:
+            return dict(native)
+        if fault == "native-visible" and pid == appeared:
+            return {"pid": appeared, "birth_id": OWNED_BIRTH, "parent_pid": 1,
+                    "process_group": appeared, "session_id": appeared}
+        return None
+    def clock():
+        probes.append(("clock",))
+        return None if fault == "clock" else dict(CLOCK)
+    def kernel(pid, value):
+        probes.append(("kernel", pid))
+        return fault != "kernel-unproved"
+    monkeypatch.setattr(groups, "scoped_linux_identity", identity)
+    monkeypatch.setattr(helpers, "_read_linux_clock", clock)
+    monkeypatch.setattr(helpers, "_linux_kernel_pid_absent", kernel)
+    if fault == "earlier-row":
+        census.identity_unavailable[child] = "Linux PID namespace observation unavailable"
+        census.topology[child] = {"pid": child, "parent_pid": 1, "process_group": child,
+                                  "session_id": child, "start_ticks": "300", "kind": "live"}
+
+    def decide_with(**kwargs):
+        return helpers._scoped_linux_census_complete(
+            census, {(owned, OWNED_BIRTH)}, {(owned, OWNED_BIRTH): CLOCK},
+            late_absence=True, **kwargs)
+    expected = decide_with()
+    expected_probes = list(probes)
+    probes.clear()
+    record = {}
+    assert decide_with(diagnostic=record) is expected
+    assert probes == expected_probes
+    assert census.unknown == {appeared: REASON}
+    assert not census.vanished and not census.exited
+    if fault == "none":
+        assert expected and "reason" not in record
+    elif fault == "earlier-row":
+        assert not expected and record["row"]["pid"] == child
+        assert record["row"]["topology"]["start_ticks"] == "300"
+        assert record["late"] == "uncalled" and not probes
+    else:
+        assert not expected and record["row"]["pid"] == appeared
+        assert record["late"]["reason"] == {
+            "native-visible": "native-visible", "kernel-unproved": "kernel-absence-unproved",
+            "clock": "missing-or-different-current-clock",
+        }[fault]
+        if fault in {"native-visible", "clock"}:
+            assert record["late"]["kernel_absence"] == "uncalled"
+
+
+def test_first_refusal_record_survives_census_message_without_new_probes(late, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from astrid.core.execution import custody_broker
+
+    census, observer, owned, appeared, child, native, calls = late
+    owner = custody_broker.ProcessCustody(scope_root=tmp_path)
+    process = SimpleNamespace(pid=owned, returncode=None, _astrid_process_birth=OWNED_BIRTH,
+                              _astrid_custody=owner)
+    owner.process = process
+    owner._handles[owned] = (OWNED_BIRTH, object())
+    owner._linux_birth_clocks[(owned, OWNED_BIRTH)] = dict(CLOCK)
+    owner._linux_unadmitted_terminal[child] = {"birth_id": BIRTH}
+    # Missing original clock for a retained terminal birth refuses before any
+    # late probes. A second failed call must not overwrite this first record.
+    assert not groups._tree_census_complete(process, census, phase="terminal-fresh-0")
+    assert not calls
+    first = groups._census_message("terminal coverage unresolved", census)
+    assert '"reason": "original-clock-missing-or-different"' in first
+    assert '"phase": "terminal-fresh-0"' in first
+    assert '"returncode": null' in first
+    process.returncode = -15
+    assert not groups._tree_census_complete(process, census, phase="later")
+    assert not calls
+    assert groups._census_message("terminal coverage unresolved", census) == first
+    assert census.unknown == {appeared: REASON}

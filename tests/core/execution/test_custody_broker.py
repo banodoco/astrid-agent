@@ -5943,3 +5943,42 @@ sys.stdin.readline()
         process.wait(timeout=5)
         process.stdout.close()
         owner.release_pidfds()
+
+
+@pytest.mark.parametrize("phase", ["opening", "closing", "closing-clock-change"])
+def test_linux_terminal_first_parent_refusal_keeps_original_authority(observed_descendant, monkeypatch, phase):
+    owner, groups, initial, fresh, native, zombies, birth, replacement, clock = _linux_terminal_fixture(
+        observed_descendant, monkeypatch)
+    parent_birth = owner._handles[100][0]
+    native.pop(103)
+    reads = []
+    def identity(pid):
+        reads.append(pid)
+        return native.get(pid)
+    monkeypatch.setattr(groups.platform, "process_identity", identity)
+    if phase == "opening":
+        native.pop(100)
+    def zombie(pid):
+        if pid == 103:
+            native.pop(100, None)
+            if phase == "closing-clock-change":
+                # Patch the actual producer reader, not the function already
+                # captured by a local import. No closing-parent alternative
+                # is authorized until an actual opening-live transition is proved.
+                monkeypatch.setattr(groups.process_binding, "observation_clock", lambda: None)
+            return birth
+        return None
+    monkeypatch.setattr(groups.process_binding, "zombie_birth", zombie)
+    monkeypatch.setattr(custody.platform, "pidfd_open", lambda *_: pytest.fail("new authority"))
+    with pytest.raises(custody.CustodyError, match="terminal candidate parent identity changed") as caught:
+        owner._linux_terminal_candidate(103, birth, 100, parent_birth, 501, "declined-admission")
+    record = json.loads(str(caught.value).split("first_refusal=", 1)[1])
+    assert record["phase"] == ("opening" if phase == "opening" else "closing")
+    assert record["caller"] == "declined-admission"
+    assert record["parent_pid"] == 100 and record["child_pid"] == 103
+    assert record["handle_kind"] == "pidfd" and record["entry_birth_matches"]
+    assert record["original_clock_present"] and not record["native_present"]
+    assert reads == ([100] if phase == "opening" else [100, 100])
+    if phase == "closing-clock-change":
+        assert groups._read_linux_clock() is None
+    assert 103 not in owner._handles

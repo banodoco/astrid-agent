@@ -3589,7 +3589,7 @@ class ProcessCustody:
                 transaction.active = False
             self._lock.release()
 
-    def _linux_terminal_candidate(self, pid, birth, parent, parent_birth, parent_uid):
+    def _linux_terminal_candidate(self, pid, birth, parent, parent_birth, parent_uid, caller="direct"):
         """Observe a declined incarnation independently, not its subtree."""
         from astrid.core.execution.process_group import (
             _capture_linux_birth,
@@ -3600,15 +3600,30 @@ class ProcessCustody:
             scoped_linux_identity,
         )
 
-        def verify_parent():
+        def verify_parent(phase):
             entry = self._handles.get(parent)
             identity = scoped_linux_identity(parent)
             if (entry is None or entry[0] != parent_birth or entry[1] is _PIDFD_RELEASED
                     or identity is None or identity["birth_id"] != parent_birth
                     or (parent_uid is not None and identity["uid"] != parent_uid)):
-                raise CustodyError("terminal candidate parent identity changed")
+                handle = entry[1] if entry is not None else None
+                record = {
+                    "phase": phase, "caller": caller, "parent_pid": parent, "child_pid": pid,
+                    "entry_present": entry is not None,
+                    "entry_birth_matches": entry is not None and entry[0] == parent_birth,
+                    "handle_kind": "released" if handle is _PIDFD_RELEASED else
+                    "pidfd" if type(handle) is int else "none" if handle is None else "other",
+                    "native_present": identity is not None,
+                    "native_birth_matches": identity.get("birth_id") == parent_birth if identity is not None else None,
+                    "native_uid_matches": identity.get("uid") == parent_uid
+                    if identity is not None and parent_uid is not None else None,
+                    "original_clock_present": getattr(self, "_linux_birth_clocks", {}).get(
+                        (parent, parent_birth)) is not None,
+                }
+                raise CustodyError("terminal candidate parent identity changed; first_refusal="
+                                   + json.dumps(record, sort_keys=True))
 
-        verify_parent()
+        verify_parent("opening")
         if linux_birth_scope(birth) is None:
             raise CustodyError("terminal candidate birth scope unavailable")
         replacement, clock, absence_clock = None, None, None
@@ -3634,7 +3649,7 @@ class ProcessCustody:
                 raise CustodyError(
                     "census candidate exited before retained admission; terminal evidence unproved"
                     f"; pid={pid}; parent={parent}; birth={birth}; current={current!r}")
-        verify_parent()
+        verify_parent("closing")
         return {
             "pid": pid, "birth_id": birth, "parent_pid": parent,
             "parent_birth": parent_birth, "witness": witness,
@@ -3643,7 +3658,7 @@ class ProcessCustody:
             "capability": "NONE", "subtree": "UNPROVED",
         }
 
-    def _check_linux_terminal_census(self, census, *, observed_members=()):
+    def _check_linux_terminal_census(self, census, *, observed_members=(), phase="terminal-entry"):
         """Keep terminal observations distinct from admitted capabilities."""
         from astrid.core.execution.platform_helpers import (
             _validate_linux_terminal_replacement,
@@ -3673,7 +3688,7 @@ class ProcessCustody:
         if terminal:
             from astrid.core.execution.process_group import _census_message, _tree_census_complete
             snapshot = getattr(census, "snapshot", None)
-            if snapshot is None or self.process is None or not _tree_census_complete(self.process, snapshot):
+            if snapshot is None or self.process is None or not _tree_census_complete(self.process, snapshot, phase=phase):
                 raise CustodyError(_census_message("terminal candidate descendant coverage is unresolved", snapshot))
 
     def _record_linux_owned_zombie(self, snapshot, pid, birth, row, *, private):
@@ -3703,7 +3718,7 @@ class ProcessCustody:
             return False
         _remember_linux_birth(self, pid, birth, clock)
         if entry is not None:
-            record = self._linux_terminal_candidate(pid, birth, parent, entry[0], None)
+            record = self._linux_terminal_candidate(pid, birth, parent, entry[0], None, "owned-zombie")
         else:
             if _zombie_birth_identity(pid) != birth or _read_linux_clock() != clock:
                 return False
@@ -3765,7 +3780,7 @@ class ProcessCustody:
                         admitted[pid] = birth
                     else:
                         record = self._linux_terminal_candidate(
-                            pid, birth, parent, parent_entry[0], parent_row.get("uid"),
+                            pid, birth, parent, parent_entry[0], parent_row.get("uid"), "declined-admission",
                         )
                         terminal[pid] = record
                         declined = True
@@ -3788,6 +3803,7 @@ class ProcessCustody:
             _validate_linux_zombies,
         )
         from astrid.core.execution.process_group import (
+            _census_message,
             _signal_valid_tree_members,
             _tree_census_complete,
         )
@@ -3804,8 +3820,9 @@ class ProcessCustody:
                                          and getattr(self.process, "returncode", None) is not None):
                     return admitted
                 original = getattr(census, "snapshot", None)
-                if original is None or self.process is None or not _tree_census_complete(self.process, original):
-                    raise CustodyError("initial terminal candidate descendant coverage is unresolved")
+                if original is None or self.process is None or not _tree_census_complete(
+                        self.process, original, phase="terminal-initial"):
+                    raise CustodyError(_census_message("initial terminal candidate descendant coverage is unresolved", original))
                 _validate_linux_zombies(self.process, original, self, observed_members=members,
                                         exited=getattr(census, "exited", None))
                 discovered = {}
@@ -3817,7 +3834,7 @@ class ProcessCustody:
                     fresh = fresh_census()
                     if not fresh:
                         raise CustodyError("terminal candidate descendant census unavailable")
-                    self._check_linux_terminal_census(fresh)
+                    self._check_linux_terminal_census(fresh, phase=f"terminal-fresh-{sweep}")
                     for pid, (birth, _) in self._handles.items():
                         row = fresh.get(pid)
                         if (row is not None and row.get("birth_id") != birth
