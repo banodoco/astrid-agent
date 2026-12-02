@@ -10,7 +10,7 @@ from PIL import Image
 
 from astrid.sdk.authoring_media import _metadata
 from astrid.sdk.timeline.commit_session import Timeline
-from astrid.sdk.timeline.sync import CommitOutcomeUnknown, CommitRefused
+from astrid.sdk.timeline.sync import CommitOutcomeUnknown
 from tests.timeline.test_audio_import_runtime import realm, session_for, wav  # noqa: F401
 
 
@@ -275,11 +275,13 @@ def test_restart_at_conflict_reuses_saved_content_import(realm, tmp_path, monkey
     assert replay['receipt'] == result['receipt']
 
 
-@pytest.mark.parametrize("free_edit", [False, True])
-def test_function_preimported_video_and_audio(realm, tmp_path, monkeypatch, free_edit):  # noqa: F811
+@pytest.mark.parametrize("free_edit", [False, True, "trim"])
+def test_function_preimported_video_and_audio(realm, tmp_path, free_edit):  # noqa: F811
     service, writer, candidate = realm
-    session = session_for(service, writer, candidate, tmp_path / "outbox.json")
-    timeline = opened(session)
+    project, timeline_id = candidate["project_id"], "fresh-media"
+    service.create_timeline(project, timeline_id, idempotency_key="create-fresh-media")
+    session = session_for(service, writer, {**candidate, "timeline_id": timeline_id}, tmp_path / "outbox.json")
+    opened(session)
     video = tmp_path / "picture.mp4"
     subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i",
                     "color=red:s=16x16:d=1", "-c:v", "libx264", str(video)], check=True)
@@ -297,40 +299,58 @@ def test_function_preimported_video_and_audio(realm, tmp_path, monkeypatch, free
     def place(t):
         evaluations.append(t.head)
         t.add(video, at=0, track="V1", id="video")
-        if free_edit:
+        if free_edit is True:
             t.bundle["parent"]["config"]["authoring_note"] = "Between adds"
+        if free_edit == "trim":
+            t.add(video, at=2, track="V1", id="video-again").trim(0, 0.5)
         t.add(audio, at=0, track="A1", id="audio")
-        t.add(video, at=2, track="V1", id="video-again")
+        if free_edit != "trim":
+            t.add(video, at=2, track="V1", id="video-again")
 
-    if free_edit:
-        from runtime_protocol.errors import RuntimeErrorBase
-
-        send = writer.commit_timeline
-        refusals = []
-
-        def observe(*args, **kwargs):
-            try:
-                return send(*args, **kwargs)
-            except RuntimeErrorBase as exc:
-                refusals.append(exc)
-                raise
-
-        monkeypatch.setattr(writer, "commit_timeline", observe)
-        with pytest.raises(CommitRefused) as caught:
-            timeline.commit(place)
-        assert caught.value.details["code"] == "dependency_changed"
-        refusal, = refusals
-        assert refusal.details["status"] == "conflict"
-        assert refusal.details["base"] == refusal.details["current"] == evaluations[0]
-        assert refusal.details["conflicts"][0]["kind"] == "dependency_changed"
-        admissions = [item for call in writer.requests[-1]["commands"] if call["op"] == "media.admit"
-                      for item in call["args"]["inputs"]]
-        assert {item["pin"]["media_id"] for item in admissions} == {_metadata(video)["digest"]}
-        assert not session.outbox.read().get("pending_changes")
+    timeline = opened(session)
+    result = timeline.commit(place, key="place-preimported")
+    assert result["data"]["status"] == "accepted"
+    parent = result["data"]["canonical_document"]["parent_revision"]["payload"]
+    clips = {row["id"]: row for row in parent["clips"]}
+    if free_edit == "trim":
+        assert list(clips) == ["video", "video-again", "audio"]
+        assert clips["video-again"]["to"] == clips["video-again"]["hold"] == 0.5
     else:
-        result = timeline.commit(place)
-        assert result["data"]["status"] == "accepted"
-        parent = result["data"]["canonical_document"]["parent_revision"]["payload"]
-        assert [row["id"] for row in parent["clips"]] == ["video", "audio", "video-again"]
-        assert not result.get("imports")
+        assert list(clips) == ["video", "audio", "video-again"]
+    assert clips["video"]["asset"] == clips["video-again"]["asset"]
+    if free_edit is True:
+        assert parent["config"]["authoring_note"] == "Between adds"
+    assert not result.get("imports")
+    assert not session.outbox.read().get("pending_changes")
     assert len(evaluations) == 1
+
+    admissions = [item for call in writer.requests[-1]["commands"] if call["op"] == "media.admit"
+                  for item in call["args"]["inputs"]]
+    assets = parent["registry"]["assets"]
+    expected = []
+    for clip_id, source in (("video", video), ("audio", audio)):
+        clip = clips[clip_id]
+        asset = assets[clip["asset"]]
+        selection = writer.get_project_media_selection(project, {
+            "asset": clip["asset"], "generation_id": asset["generationId"],
+            "variant_id": asset["variantId"],
+        })
+        digest = _metadata(source)["digest"]
+        assert selection["object_id"] == digest
+        expected.append({"pin": {"media_id": digest, "content_digest": digest}, "selection": selection})
+    if free_edit:
+        assert admissions == expected
+    else:
+        assert not admissions
+        selections = [call["args"]["media"] for call in writer.requests[-1]["commands"]
+                      if call["op"] == "clip.add-media"]
+        assert len(selections) == 3 and selections[0] == selections[2]
+        for selected, admitted in zip(selections[:2], expected):
+            assert {key: selected[key] for key in ("generation_id", "variant_id", "object_id")} == {
+                key: admitted["selection"][key] for key in ("generation_id", "variant_id", "object_id")}
+    replay = opened(session).commit(place, key="place-preimported")
+    assert replay["receipt"] == result["receipt"]
+    assert len(evaluations) == 1
+    if free_edit != "trim":
+        timeline.undo(publications=[result["receipt"]["receipt_id"]])
+        assert not opened(session).bundle["parent"]["clips"]
