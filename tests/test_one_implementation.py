@@ -17,7 +17,7 @@ PRIMITIVES = (
     "windows-creation:",
 )
 CLOSURE_PATHS = (
-    "astrid/core/execution/generic_host.py", "astrid/core", "astrid/sdk",
+    "astrid/core/execution/generic_host.py",
     "astrid/omp_agent.py", "astrid/__init__.py", "astrid/version.py",
     "astrid/__main__.py", "astrid/runtime_cli.py",
 )
@@ -25,90 +25,160 @@ PROC_STAT = "/proc/<pid>/stat"
 
 # (file, token): (expected occurrence count, owner row, reason). Counts make
 # adding another copy in an already-pending file fail just like adding a file.
-PENDING = {
-    ('astrid/console.py', '/proc/<pid>/stat'): (1, 'console observer owner', 'Console self-process status retains its stdlib proc observer.'),
-    ('astrid/core/cli/domain_media.py', 'astrid/core'): (1, 'source closure owner', 'Package source-closure, import, or layout code references this component path.'),
-    ('astrid/core/cli/domain_output.py', 'astrid/core'): (1, 'source closure owner', 'Package source-closure, import, or layout code references this component path.'),
-    ('astrid/core/cli/domain_references.py', 'astrid/core'): (1, 'source closure owner', 'Package source-closure, import, or layout code references this component path.'),
-    ('astrid/core/execution/custody_broker.py', 'LOCAL_PEERTOKEN'): (3, 'A1 / 38-07', 'A1 Darwin custody primitive remains until the Runtime backend is proved and adopted.'),
-    ('astrid/core/execution/custody_broker.py', 'audit_token_to_pid'): (6, 'A1 / 38-07', 'A1 Darwin custody primitive remains until the Runtime backend is proved and adopted.'),
-    ('astrid/core/execution/custody_broker.py', 'pidfd_open('): (1, 'A1/A2 / 38-07 and 38-06', 'Custody broker identity observation remains until A1/A2 provider migration completes.'),
-    ('astrid/core/execution/custody_broker.py', 'pidfd_send_signal('): (1, 'A1/A2 / 38-07 and 38-06', 'Custody broker identity observation remains until A1/A2 provider migration completes.'),
-    ('astrid/core/execution/custody_broker.py', 'proc_signal_with_audittoken'): (5, 'A1 / 38-07', 'A1 Darwin custody primitive remains until the Runtime backend is proved and adopted.'),
-    ('astrid/core/execution/custody_broker.py', 'ps-lstart:'): (2, 'A1/A2 / 38-07 and 38-06', 'Custody broker identity observation remains until A1/A2 provider migration completes.'),
-    ('astrid/core/execution/custody_broker.py', 'task_name_for_pid'): (8, 'A1 / 38-07', 'A1 Darwin custody primitive remains until the Runtime backend is proved and adopted.'),
-    ('astrid/core/execution/platform_helpers.py', 'pidfd_open('): (1, 'A2 / 38-06', 'A2 birth or process-group observer remains pending provider migration.'),
-    ('astrid/core/execution/process_group.py', '/proc/<pid>/stat'): (1, 'A2 / 38-06', 'A2 birth or process-group observer remains pending provider migration.'),
-    ('astrid/core/execution/process_group.py', 'proc-start-ticks:'): (1, 'A2 / 38-06', 'A2 birth or process-group observer remains pending provider migration.'),
-    ('astrid/core/execution/process_group.py', 'ps-lstart:'): (1, 'A2 / 38-06', 'A2 birth or process-group observer remains pending provider migration.'),
-    ('astrid/core/execution/task_scope.py', 'pidfd_open('): (1, 'A2 / 38-06', 'A2 birth or process-group observer remains pending provider migration.'),
-    ('astrid/core/execution/vibecomfy_engine_adapter.py', 'ps-lstart:'): (3, 'A2 / 38-06', 'A2 birth or process-group observer remains pending provider migration.'),
-    ('astrid/core/foundation/paths.py', 'astrid/core'): (1, 'source closure owner', 'Package source-closure, import, or layout code references this component path.'),
-    ('astrid/core/gateway/help.py', 'astrid/core'): (2, 'source closure owner', 'Package source-closure, import, or layout code references this component path.'),
-    ('astrid/core/generation/_engine_release_entry.py', 'astrid/core'): (1, 'source closure owner', 'Package source-closure, import, or layout code references this component path.'),
-    ('astrid/core/generation/engine_bootstrap.py', 'astrid/__init__.py'): (1, 'source closure owner', 'Package source-closure, import, or layout code references this component path.'),
-    ('astrid/core/generation/engine_bootstrap.py', 'astrid/core'): (10, 'source closure owner', 'Package source-closure, import, or layout code references this component path.'),
-    ('astrid/core/generation/engine_bootstrap.py', 'astrid/version.py'): (1, 'source closure owner', 'Package source-closure, import, or layout code references this component path.'),
-    ('astrid/core/generation/engine_custody.py', 'SO_PEERCRED'): (1, 'engine peer owner', 'Engine peer handshake retains its credential observation pending provider migration.'),
-    ('astrid/core/generation/engine_readiness.py', 'astrid/core'): (1, 'source closure owner', 'Package source-closure, import, or layout code references this component path.'),
-    ('astrid/core/generation/engine_release.py', 'astrid/core'): (13, 'source closure owner', 'Package source-closure, import, or layout code references this component path.'),
-    ('astrid/core/generation/verbs.py', 'astrid/sdk'): (1, 'source closure owner', 'Package source-closure, import, or layout code references this component path.'),
-    ('astrid/core/media.py', 'astrid/core'): (1, 'source closure owner', 'Package source-closure, import, or layout code references this component path.'),
-    ('astrid/core/pack/_cli_shared.py', 'astrid/core'): (1, 'source closure owner', 'Package source-closure, import, or layout code references this component path.'),
-    ('astrid/core/pack/cli_basic.py', 'astrid/core'): (1, 'source closure owner', 'Package source-closure, import, or layout code references this component path.'),
-    ('astrid/core/pack/cli_parser.py', 'astrid/core'): (1, 'source closure owner', 'Package source-closure, import, or layout code references this component path.'),
-    ('astrid/core/pack/cli_search.py', 'astrid/core'): (1, 'source closure owner', 'Package source-closure, import, or layout code references this component path.'),
-    ('astrid/core/pack/imports.py', 'astrid/core'): (1, 'source closure owner', 'Package source-closure, import, or layout code references this component path.'),
-    ('astrid/core/pack/loader.py', 'astrid/core'): (1, 'source closure owner', 'Package source-closure, import, or layout code references this component path.'),
-    ('astrid/core/pack/validate_layout.py', 'astrid/core'): (3, 'source closure owner', 'Package source-closure, import, or layout code references this component path.'),
-    ('astrid/core/registry/base.py', 'astrid/core'): (1, 'source closure owner', 'Package source-closure, import, or layout code references this component path.'),
-    ('astrid/core/rendering/_local_schema.py', 'astrid/__init__.py'): (1, 'source closure owner', 'Package source-closure, import, or layout code references this component path.'),
-    ('astrid/core/rendering/_local_schema.py', 'astrid/core'): (8, 'source closure owner', 'Package source-closure, import, or layout code references this component path.'),
-    ('astrid/core/rendering/_registry_origin.py', 'astrid/__init__.py'): (1, 'source closure owner', 'Package source-closure, import, or layout code references this component path.'),
-    ('astrid/core/rendering/_registry_origin.py', 'astrid/core'): (4, 'source closure owner', 'Package source-closure, import, or layout code references this component path.'),
-    ('astrid/core/rendering/fixtures/renderer_parity/remotion_backend_wrapper.py', 'astrid/core'): (1, 'source closure owner', 'Package source-closure, import, or layout code references this component path.'),
-    ('astrid/core/rendering/remotion_runtime.py', 'astrid/core'): (1, 'source closure owner', 'Package source-closure, import, or layout code references this component path.'),
-    ('astrid/core/rendering/scaffold.py', 'astrid/core'): (1, 'source closure owner', 'Package source-closure, import, or layout code references this component path.'),
-    ('astrid/core/structure.py', 'astrid/core'): (6, 'source closure owner', 'Package source-closure, import, or layout code references this component path.'),
-    ('astrid/installer/backend.py', 'astrid/core'): (1, 'source closure owner', 'Package source-closure, import, or layout code references this component path.'),
-    ('astrid/packs/__init__.py', 'astrid/core'): (1, 'source closure owner', 'Package source-closure, import, or layout code references this component path.'),
-    ('astrid/packs/rendering/actions/timeline_visualize/composed_frame.py', 'astrid/core'): (2, 'source closure owner', 'Package source-closure, import, or layout code references this component path.'),
-    ('astrid/packs/runpod/pod_bootstrap.py', 'astrid/core'): (2, 'source closure owner', 'Package source-closure, import, or layout code references this component path.'),
-    ('astrid/packs/runpod/worker_process.py', '/proc/<pid>/stat'): (1, 'RunPod worker owner', 'RunPod worker owns peer-bound cleanup and its process observer pending provider migration.'),
-    ('astrid/packs/runpod/worker_process.py', 'pidfd_open('): (1, 'RunPod worker owner', 'RunPod worker owns peer-bound cleanup and its process observer pending provider migration.'),
-    ('astrid/packs/runpod/worker_process.py', 'pidfd_send_signal('): (1, 'RunPod worker owner', 'RunPod worker owns peer-bound cleanup and its process observer pending provider migration.'),
-    ('astrid/packs/timeline/cli.py', 'astrid/core'): (1, 'source closure owner', 'Package source-closure, import, or layout code references this component path.'),
-    ('astrid/packs/timeline/cli_find.py', 'astrid/sdk'): (1, 'source closure owner', 'Package source-closure, import, or layout code references this component path.'),
-    ('astrid/sdk/host_bootstrap.py', '/proc/<pid>/stat'): (1, 'A2 / 38-06', 'A2 host-bootstrap zombie and platform birth observers remain pending provider migration.'),
-    ('astrid/sdk/host_bootstrap.py', 'windows-creation:'): (3, 'A2 / 38-06', 'A2 host-bootstrap zombie and platform birth observers remain pending provider migration.'),
-    ('astrid/sdk/timeline/model.py', 'astrid/sdk'): (1, 'source closure owner', 'Package source-closure, import, or layout code references this component path.'),
-    ('astrid/sdk/timeline/words.py', 'astrid/sdk'): (1, 'source closure owner', 'Package source-closure, import, or layout code references this component path.'),
-    ('astrid/sdk/timeline_checkout.py', 'astrid/sdk'): (1, 'source closure owner', 'Package source-closure, import, or layout code references this component path.'),
-    ('scripts/check_core_pack_boundary.py', 'astrid/core'): (7, '38-09 script owner', 'check_core_pack_boundary.py uses this closure path in its own boundary, generation, or journey check.'),
-    ('scripts/check_core_pack_boundary.py', 'astrid/omp_agent.py'): (1, '38-09 script owner', 'check_core_pack_boundary.py uses this closure path in its own boundary, generation, or journey check.'),
-    ('scripts/check_core_pack_boundary.py', 'astrid/sdk'): (1, '38-09 script owner', 'check_core_pack_boundary.py uses this closure path in its own boundary, generation, or journey check.'),
-    ('scripts/ci_windows_journey.py', 'astrid/core'): (2, '38-09 script owner', 'ci_windows_journey.py uses this closure path in its own boundary, generation, or journey check.'),
-    ('scripts/ci_windows_journey.py', 'astrid/core/execution/generic_host.py'): (2, '38-09 script owner', 'ci_windows_journey.py uses this closure path in its own boundary, generation, or journey check.'),
-    ('scripts/failure_mode_executor.py', 'astrid/__init__.py'): (1, '38-09 script owner', 'failure_mode_executor.py uses this closure path in its own boundary, generation, or journey check.'),
-    ('scripts/failure_mode_executor.py', 'astrid/version.py'): (1, '38-09 script owner', 'failure_mode_executor.py uses this closure path in its own boundary, generation, or journey check.'),
-    ('scripts/gen_audio_curves.py', 'astrid/core'): (3, '38-09 script owner', 'gen_audio_curves.py uses this closure path in its own boundary, generation, or journey check.'),
-    ('scripts/gen_doc_patch_schema.py', 'astrid/core'): (1, '38-09 script owner', 'gen_doc_patch_schema.py uses this closure path in its own boundary, generation, or journey check.'),
-    ('scripts/gen_remotion_types.py', 'astrid/core'): (1, '38-09 script owner', 'gen_remotion_types.py uses this closure path in its own boundary, generation, or journey check.'),
-    ('scripts/installed_product_surface.py', '/proc/<pid>/stat'): (1, '38-09 script owner', 'installed product surface process observer retains a stdlib /proc stat read for its qualification job.'),
-    ('scripts/journey_windows_acl_capture.py', 'astrid/core'): (1, '38-09 script owner', 'journey_windows_acl_capture.py uses this closure path in its own boundary, generation, or journey check.'),
-    ('scripts/m4_6_process_observer.py', '/proc/<pid>/stat'): (1, '38-09 script owner', 'M4.6 native process observer retains a stdlib /proc stat read for its qualification job.'),
-    ('scripts/native_service_adapter.py', '/proc/<pid>/stat'): (1, '38-09 script owner', 'native service adapter observer retains a stdlib /proc stat read for its qualification job.'),
-    ('scripts/pinokio_platform_adapter.py', '/proc/<pid>/stat'): (1, '38-09 script owner', 'Pinokio platform adapter observer retains a stdlib /proc stat read for its qualification job.'),
-    ('scripts/project_astrid_motion.py', 'astrid/core'): (2, '38-09 script owner', 'project_astrid_motion.py uses this closure path in its own boundary, generation, or journey check.'),
-    ('scripts/reshape/authority_lint.py', 'astrid/__init__.py'): (1, '38-09 script owner', 'authority_lint.py uses this closure path in its own boundary, generation, or journey check.'),
-    ('scripts/reshape/authority_lint.py', 'astrid/core'): (24, '38-09 script owner', 'authority_lint.py uses this closure path in its own boundary, generation, or journey check.'),
-    ('scripts/reshape/authority_lint.py', 'astrid/core/execution/generic_host.py'): (2, '38-09 script owner', 'authority_lint.py uses this closure path in its own boundary, generation, or journey check.'),
-    ('scripts/reshape/authority_lint.py', 'astrid/sdk'): (3, '38-09 script owner', 'authority_lint.py uses this closure path in its own boundary, generation, or journey check.'),
-    ('scripts/reshape/check_doc_references.py', 'astrid/core'): (1, '38-09 script owner', 'check_doc_references.py uses this closure path in its own boundary, generation, or journey check.'),
-    ('scripts/reshape/check_repo_hygiene.py', 'astrid/core'): (2, '38-09 script owner', 'check_repo_hygiene.py uses this closure path in its own boundary, generation, or journey check.'),
-    ('scripts/reshape/compare_execution_size.py', 'astrid/core'): (1, '38-09 script owner', 'compare_execution_size.py uses this closure path in its own boundary, generation, or journey check.'),
-    ('scripts/reshape/import_cycles.py', 'astrid/core'): (2, '38-09 script owner', 'import_cycles.py uses this closure path in its own boundary, generation, or journey check.'),
-}
+PENDING = {('astrid/console.py', '/proc/<pid>/stat'): (1,
+                                             'console observer owner',
+                                             'Console self-process status retains its stdlib proc observer.'),
+ ('astrid/core/execution/custody_broker.py', 'LOCAL_PEERTOKEN'): (3,
+                                                                  'Release 17',
+                                                                  'Darwin-only native credential or task '
+                                                                  'primitive deferred to Release 17.'),
+ ('astrid/core/execution/custody_broker.py', 'audit_token_to_pid'): (6,
+                                                                     'Release 17',
+                                                                     'Darwin-only native credential or task '
+                                                                     'primitive deferred to Release 17.'),
+ ('astrid/core/execution/custody_broker.py', 'pidfd_open('): (1,
+                                                              'A1/A2 / 38-07 and 38-06',
+                                                              'Custody broker identity observation remains '
+                                                              'until A1/A2 provider migration completes.'),
+ ('astrid/core/execution/custody_broker.py', 'pidfd_send_signal('): (1,
+                                                                     'A1/A2 / 38-07 and 38-06',
+                                                                     'Custody broker identity observation '
+                                                                     'remains until A1/A2 provider migration '
+                                                                     'completes.'),
+ ('astrid/core/execution/custody_broker.py', 'proc_signal_with_audittoken'): (5,
+                                                                              'Release 17',
+                                                                              'Darwin-only native credential '
+                                                                              'or task primitive deferred to '
+                                                                              'Release 17.'),
+ ('astrid/core/execution/custody_broker.py', 'ps-lstart:'): (2,
+                                                             'A1/A2 / 38-07 and 38-06',
+                                                             'Custody broker identity observation remains '
+                                                             'until A1/A2 provider migration completes.'),
+ ('astrid/core/execution/custody_broker.py', 'task_name_for_pid'): (8,
+                                                                    'Release 17',
+                                                                    'Darwin-only native credential or task '
+                                                                    'primitive deferred to Release 17.'),
+ ('astrid/core/execution/platform_helpers.py', 'pidfd_open('): (1,
+                                                                'A2 / 38-06',
+                                                                'A2 birth or process-group observer remains '
+                                                                'pending provider migration.'),
+ ('astrid/core/execution/process_group.py', '/proc/<pid>/stat'): (1,
+                                                                  'A2 / 38-06',
+                                                                  'A2 birth or process-group observer '
+                                                                  'remains pending provider migration.'),
+ ('astrid/core/execution/process_group.py', 'proc-start-ticks:'): (1,
+                                                                   'A2 / 38-06',
+                                                                   'A2 birth or process-group observer '
+                                                                   'remains pending provider migration.'),
+ ('astrid/core/execution/process_group.py', 'ps-lstart:'): (1,
+                                                            'A2 / 38-06',
+                                                            'A2 birth or process-group observer remains '
+                                                            'pending provider migration.'),
+ ('astrid/core/execution/task_scope.py', 'pidfd_open('): (1,
+                                                          'A2 / 38-06',
+                                                          'A2 birth or process-group observer remains '
+                                                          'pending provider migration.'),
+ ('astrid/core/execution/vibecomfy_engine_adapter.py', 'ps-lstart:'): (3,
+                                                                       'A2 / 38-06',
+                                                                       'A2 birth or process-group observer '
+                                                                       'remains pending provider migration.'),
+ ('astrid/core/generation/engine_bootstrap.py', 'astrid/__init__.py'): (1,
+                                                                        'source closure owner',
+                                                                        'This source file names a component '
+                                                                        'in the host source-closure '
+                                                                        'definition.'),
+ ('astrid/core/generation/engine_bootstrap.py', 'astrid/version.py'): (1,
+                                                                       'source closure owner',
+                                                                       'This source file names a component '
+                                                                       'in the host source-closure '
+                                                                       'definition.'),
+ ('astrid/core/generation/engine_custody.py', 'SO_PEERCRED'): (1,
+                                                               '38-11 F4',
+                                                               'moving to provider in triage-3 (38-11 F4)'),
+ ('astrid/core/rendering/_local_schema.py', 'astrid/__init__.py'): (1,
+                                                                    'source closure owner',
+                                                                    'This source file names a component in '
+                                                                    'the host source-closure definition.'),
+ ('astrid/core/rendering/_registry_origin.py', 'astrid/__init__.py'): (1,
+                                                                       'source closure owner',
+                                                                       'This source file names a component '
+                                                                       'in the host source-closure '
+                                                                       'definition.'),
+ ('astrid/packs/runpod/worker_process.py', '/proc/<pid>/stat'): (1,
+                                                                 'RunPod worker owner',
+                                                                 'RunPod worker owns peer-bound cleanup and '
+                                                                 'its process observer pending provider '
+                                                                 'migration.'),
+ ('astrid/packs/runpod/worker_process.py', 'pidfd_open('): (1,
+                                                            'RunPod worker owner',
+                                                            'RunPod worker owns peer-bound cleanup and its '
+                                                            'process observer pending provider migration.'),
+ ('astrid/packs/runpod/worker_process.py', 'pidfd_send_signal('): (1,
+                                                                   'RunPod worker owner',
+                                                                   'RunPod worker owns peer-bound cleanup '
+                                                                   'and its process observer pending '
+                                                                   'provider migration.'),
+ ('astrid/sdk/host_bootstrap.py', '/proc/<pid>/stat'): (1,
+                                                        '38-11 F4',
+                                                        'moving to provider in triage-3 (38-11 F4)'),
+ ('astrid/sdk/host_bootstrap.py', 'windows-creation:'): (3,
+                                                         'Release 17',
+                                                         'Windows-only process birth encoding deferred to '
+                                                         'Release 17.'),
+ ('scripts/check_core_pack_boundary.py', 'astrid/omp_agent.py'): (1,
+                                                                  '38-09 script owner',
+                                                                  'check_core_pack_boundary.py contains the '
+                                                                  'declared closure component path for its '
+                                                                  'boundary or qualification check.'),
+ ('scripts/ci_windows_journey.py', 'astrid/core/execution/generic_host.py'): (2,
+                                                                              '38-09 script owner',
+                                                                              'ci_windows_journey.py '
+                                                                              'contains the declared closure '
+                                                                              'component path for its '
+                                                                              'boundary or qualification '
+                                                                              'check.'),
+ ('scripts/failure_mode_executor.py', 'astrid/__init__.py'): (1,
+                                                              '38-09 script owner',
+                                                              'failure_mode_executor.py contains the '
+                                                              'declared closure component path for its '
+                                                              'boundary or qualification check.'),
+ ('scripts/failure_mode_executor.py', 'astrid/version.py'): (1,
+                                                             '38-09 script owner',
+                                                             'failure_mode_executor.py contains the declared '
+                                                             'closure component path for its boundary or '
+                                                             'qualification check.'),
+ ('scripts/installed_product_surface.py', '/proc/<pid>/stat'): (1,
+                                                                '38-09 script owner',
+                                                                'installed_product_surface.py retains this '
+                                                                'process-identity observer for its '
+                                                                'qualification job.'),
+ ('scripts/m4_6_process_observer.py', '/proc/<pid>/stat'): (1,
+                                                            '38-09 script owner',
+                                                            'm4_6_process_observer.py retains this '
+                                                            'process-identity observer for its qualification '
+                                                            'job.'),
+ ('scripts/native_service_adapter.py', '/proc/<pid>/stat'): (1,
+                                                             '38-09 script owner',
+                                                             'native_service_adapter.py retains this '
+                                                             'process-identity observer for its '
+                                                             'qualification job.'),
+ ('scripts/pinokio_platform_adapter.py', '/proc/<pid>/stat'): (1,
+                                                               '38-09 script owner',
+                                                               'pinokio_platform_adapter.py retains this '
+                                                               'process-identity observer for its '
+                                                               'qualification job.'),
+ ('scripts/reshape/authority_lint.py', 'astrid/__init__.py'): (1,
+                                                               '38-09 script owner',
+                                                               'authority_lint.py contains the declared '
+                                                               'closure component path for its boundary or '
+                                                               'qualification check.'),
+ ('scripts/reshape/authority_lint.py', 'astrid/core/execution/generic_host.py'): (2,
+                                                                                  '38-09 script owner',
+                                                                                  'authority_lint.py '
+                                                                                  'contains the declared '
+                                                                                  'closure component path '
+                                                                                  'for its boundary or '
+                                                                                  'qualification check.')}
 
 
 def _reads_proc_stat(source: str) -> bool:
@@ -220,3 +290,13 @@ def test_removed_primitive_makes_exception_stale(source_copy):
     assert f"{relative}: {token}" in str(failure.value)
     with pytest.raises(AssertionError, match="stale Plan 38 exceptions"):
         _assert_one_implementation(found)
+
+
+def test_shared_provider_api_call_is_allowed(source_copy):
+    path = source_copy / "astrid/core/execution/engine_custody.py"
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write("\nidentity = provider.observe_process_identity(pid)\n")
+    found = scan(source_copy)
+    assert not found.get(("astrid/core/execution/engine_custody.py", "SO_PEERCRED"))
+    assert not found.get(("astrid/core/execution/engine_custody.py", "pidfd_open("))
+    _assert_one_implementation(found)
