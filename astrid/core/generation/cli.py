@@ -112,8 +112,15 @@ class _Once(argparse.Action):
 
 class _GenerationParser(argparse.ArgumentParser):
     json_errors = False
+    requirements_errors = False
 
     def error(self, message):
+        if self.requirements_errors:
+            # Parser errors can include raw argument values. The public preview
+            # boundary must never echo an unadmitted credential or path.
+            from astrid.core.generation.preflight import generation_error
+            raise generation_error(ValueError('Invalid requirements preview arguments; use a JSON FILE and read-only options.'),
+                                   code='input_rejected') from None
         from astrid.sdk.generation import _CLAIM_CONTROLS
         flags = {'--' + name.replace('_', '-') for name in _CLAIM_CONTROLS}
         flags.update({'--capacity-timeout', '--no-wait-for-capacity'})
@@ -357,6 +364,14 @@ def _parser(contextual: dict[str, Any] | None = None) -> _GenerationParser:
     from .consent import consent_scope
     command.add_argument('--consent', action='append', type=consent_scope, metavar='{user_env,code}', default=[])
     command.add_argument('--json', action='store_true')
+    command = sub.add_parser('requirements', help='Preview the exact requirements of a JSON workflow file; never install or run it.')
+    command.add_argument('source', metavar='FILE', help='JSON workflow file (ENTRY and Python are not supported).')
+    command.add_argument('--placement', action=_Once, default='auto')
+    command.add_argument('--add', action='append', default=[], metavar='URL[@REF]')
+    command.add_argument('--add-model', action='append', default=[], metavar='DEST=URL#sha256')
+    command.add_argument('--consent', action='append', type=consent_scope, metavar='{user_env,code}', default=[])
+    command.add_argument('--dry-run', action='store_true', help='Preview only (also the default).')
+    command.add_argument('--json', action='store_true', help='Print the exact plan as JSON (also the default).')
     command = sub.add_parser('fetch-models', help='Show, then download on confirmation, the models an entry lacks on your own ComfyUI.')
     command.add_argument('entry')
     command.add_argument('mode')
@@ -737,7 +752,7 @@ def _media_ref_file(parsed, ref: str, stack) -> tuple[str, str]:
 
 def _main_request(argv: list[str], stack, *, output=None) -> int:
     output = sys.stdout if output is None else output
-    if '--job' in argv:
+    if '--job' in argv and argv[:1] != ['requirements']:
         if output is sys.stdout:
             return _job_command(argv)
         return _job_command(argv, output=output)
@@ -745,7 +760,8 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
     with stage("argument parsing"):
         parser = _parser(_context_description(argv))
         def configure(parser):
-            parser.json_errors = '--json' in argv
+            parser.json_errors = '--json' in argv or argv[:1] == ['requirements']
+            parser.requirements_errors = argv[:1] == ['requirements']
             for action in parser._actions:
                 if isinstance(action, argparse._SubParsersAction):
                     for child in action.choices.values():
@@ -768,6 +784,9 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
     if parsed.modality == 'align':
         from astrid.core.generation.asset_alignment import main as align_main
         return align_main(parsed)
+    if parsed.modality == 'requirements':
+        from astrid.core.generation.requirements import main as requirements_main
+        return requirements_main(parsed, output=output)
     if parsed.modality == 'fetch-models':
         from astrid.core.generation.asset_gaps import main as fetch_models_main
         return fetch_models_main(parsed)
@@ -1200,7 +1219,8 @@ def _main_with_errors(argv: list[str] | None = None) -> int:
     from astrid.core.generation.placement import is_runpod_placement
     selected = argv[argv.index('--placement') + 1:][:1] if '--placement' in argv else []
     kind = selected[0] if selected else ''
-    runpod = is_runpod_placement(kind)
+    preview = argv[:1] == ['requirements']
+    runpod = not preview and is_runpod_placement(kind)
     if runpod:
         try:
             from astrid.core.generation.placement import _runpod_leases
@@ -1210,7 +1230,7 @@ def _main_with_errors(argv: list[str] | None = None) -> int:
             _logger.debug("Could not snapshot leases before the command", exc_info=True)
     try:
         scope = nullcontext()
-        if '--dry-run' in argv:
+        if preview or '--dry-run' in argv:
             from astrid.core.pack.discovery import pack_discovery_scope
             scope = pack_discovery_scope()
         token = _generation_output.set(output)
@@ -1223,6 +1243,14 @@ def _main_with_errors(argv: list[str] | None = None) -> int:
         finally:
             _generation_output.reset(token)
     except (RuntimeError, ValueError, OSError, ImportError) as exc:
+        if preview:
+            from astrid.core.generation.preflight import GenerationReadinessError
+            # Only the already-sanitized preview/producer refusal crosses this
+            # public boundary. Do not print parser/source/target tracebacks.
+            error = exc if isinstance(exc, GenerationReadinessError) else generation_error(
+                ValueError('Requirements preview could not plan the supplied data.'), code='public_plan_invalid_data')
+            print(json.dumps(error.to_envelope(), indent=2, sort_keys=True), file=output)
+            return 2
         if str(exc) == _NO_MACHINE:
             print(str(exc), file=sys.stderr)
             return 2
