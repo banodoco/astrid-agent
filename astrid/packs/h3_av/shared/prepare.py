@@ -1313,6 +1313,14 @@ def _admit_conditioning(request: H3Request, assets: list[dict[str, Any]], warnin
             raise PreparationError(f"per modality total 15 seconds: {modality} selects {float(total):.3f}s")
         if total >= limit - uncertainty:
             warnings.append({"limit": "modality_seconds", "message": f"{modality} selects {float(total):.3f}s near the modality duration limit."})
+    # Only the reference-only legacy request uses the captured continuation slots.
+    # A native prefix has a timeline item and retains the shared builder capacity.
+    if request.value.get("continuation") is True and all(
+        item.get("role") == "reference" for item in request.value["media"]
+    ):
+        allowed = LIMITS["place"]["limits"]["continuation_references"]["value"]
+        if any(counts[modality] > allowed[modality] for modality in counts):
+            raise PreparationError(f"continuation references {allowed}: supplied references exceed lowering slots")
     return measurements
 
 

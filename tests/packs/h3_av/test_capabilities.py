@@ -341,6 +341,79 @@ def test_continuation_reference_limits_and_one_past():
         assert str(exc.value), row["source_ref"]
 
 
+@pytest.mark.parametrize("modality", ["image", "video", "audio"])
+def test_cc8_join_reference_only_legacy_one_past_by_modality(modality):
+    from astrid.packs.h3_av.shared.prepare import PreparationError, _admit_conditioning
+
+    limit = LIMITS["place"]["limits"]["continuation_references"]["value"][modality]
+    raw = _request()
+    raw["continuation"] = True
+    raw["media"] = [{"asset": f"ref-{index}", "role": "reference", "modality": modality}
+                    for index in range(limit + 1)]
+    with pytest.raises(PreparationError, match="continuation references"):
+        _admit_conditioning(normalize_request(raw), [])
+
+
+@pytest.mark.parametrize("flag", [None, True])
+@pytest.mark.parametrize("modality", ["image", "video", "audio"])
+def test_cc8_join_native_prefix_keeps_reference_capacity(tmp_path, flag, modality):
+    """Real native prefixes keep capacity above each captured-route limit."""
+    import subprocess
+    import wave
+
+    from PIL import Image
+    from vibecomfy.cli_loader import load_workflow_any
+
+    from astrid.packs.h3_av.shared.compile import compile_preparation
+    from astrid.packs.h3_av.shared.prepare import prepare_request
+
+    source = tmp_path / "prefix.mkv"
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=blue:s=64x32:r=24",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-frames:v", "48",
+        "-t", "2", "-c:v", "ffv1", "-c:a", "pcm_s16le", str(source),
+    ], check=True, capture_output=True)
+    count = LIMITS["place"]["limits"]["continuation_references"]["value"][modality] + 1
+    files = {"prefix": str(source)}
+    media = [{"id": "prefix", "asset": "prefix", "role": "timeline", "modality": "video",
+              "at": {"frame": 0}, "range": [0, "39/24"]}]
+    for index in range(count):
+        name = f"ref-{index}"
+        reference = {"id": name, "asset": name, "role": "reference", "modality": modality}
+        if modality == "image":
+            path = tmp_path / f"{name}.png"
+            Image.new("RGB", (64, 32), (32 + index * 64, 64, 128)).save(path)
+        elif modality == "video":
+            path = source
+            reference.update(range=[0, 2], audio=False)
+        else:
+            path = tmp_path / f"{name}.wav"
+            with wave.open(str(path), "wb") as audio:
+                audio.setparams((1, 2, 48000, 0, "NONE", "not compressed"))
+                audio.writeframes(b"\0\0" * 96000)
+        files[name] = str(path)
+        media.append(reference)
+    raw = {"version": 2, "prompt": "Continue with every declared reference.",
+           "duration": "63/24", "output": {"size": [64, 32]}, "media": media}
+    if flag is not None:
+        raw["continuation"] = flag
+    prepared = prepare_request(normalize_request(raw), asset_map=files)
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    api = load_workflow_any(compiled["workflow"]["workflow.py"]["path"]).compile(
+        "api", run_inputs=compiled["workflow_inputs"])
+    assert [row["modality"] for row in prepared["conditioning_measurements"]] == [modality] * count
+    plural = {"image": "images", "video": "videos", "audio": "audios"}[modality]
+    slots = {key: value for key, value in api["target"]["inputs"].items()
+             if key.startswith(f"ref_{plural}.ref_{modality}_")}
+    assert set(slots) == {f"ref_{plural}.ref_{modality}_{index}" for index in range(count)}
+    assert len({tuple(value) for value in slots.values()}) == count
+    assert api["prefix_context"]["inputs"]["insert_frame"] == 0
+    assert api["prefix_context"]["inputs"]["latent"] == ["target", 1]
+    assert compiled["continuation_timing"]["expected_graph_output_frames"] == 63
+    assert "continuation" not in prepared["job"]
+    assert compiled["contribution_snapshot_digest"] == prepared["job"]["contribution_snapshot"]["digest"]
+
+
 def test_conditioning_file_limit_and_one_past():
     from astrid.packs.h3_av.shared.prepare import PreparationError, _admit_conditioning
 
