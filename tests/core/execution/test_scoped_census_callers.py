@@ -160,7 +160,10 @@ def test_declined_candidate_initial_census_uses_original_clocks(tmp_path, monkey
                                            refresh) == {100: BIRTH}
         assert calls == [True]
     else:
-        with pytest.raises(groups.CleanupUncertainError, match="initial terminal candidate"):
+        sample.failure = "/private/path/to/census"
+        monkeypatch.setattr(groups, "_census_message", lambda *_: pytest.fail("raw diagnostic formatter called"))
+        with pytest.raises(groups.CleanupUncertainError,
+                           match="^initial terminal candidate descendant coverage is unresolved$"):
             owner._observe_linux_census({100: BIRTH, 101: child}, groups._census_evidence(sample), refresh)
         assert calls == []
     assert set(owner._handles) == {100}

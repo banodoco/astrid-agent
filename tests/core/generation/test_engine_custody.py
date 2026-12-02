@@ -9,7 +9,6 @@ import os
 import shutil
 from pathlib import Path
 import socket
-import struct
 import subprocess
 import sys
 import threading
