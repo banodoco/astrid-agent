@@ -79,7 +79,9 @@ def prepare_pack_host_shutdown(*, support_root: Path, source_checkout: Path,
                     # service owns consumption of the existing drain receipt.
                     verify_exit()
                 else:
-                    hosts._terminate_old_host(state)
+                    # Final down checks process lineage on an observer procfs
+                    # whose mounts the workload cannot change.
+                    hosts._terminate_old_host(state, checked_members=True, checked_signal=True)
                     verify_exit()
                     # Keep registration custody until exit is positively
                     # observed, then let its existing owner remove markers.
