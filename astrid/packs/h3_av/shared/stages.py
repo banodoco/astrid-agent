@@ -239,12 +239,36 @@ def _resolved_job_view(preparation: Mapping[str, Any], compilation: Mapping[str,
     compiled_references = compilation.get("capabilities", {}).get("conditioning", [])
     conditioning = {row["occurrence"]: row for row in job.get("conditioning", [])}
     references = []
+    tag_bindings = []
     for reference in compiled_references:
         row = deepcopy(reference)
         declared = conditioning.get(row.get("occurrence"), {})
         row["purpose"] = declared.get("use", "conditioning")
         row["mechanism"] = "reference_slot"
+        if "for" in declared:
+            row["for"] = declared["for"]
         references.append(row)
+        binding = row.get("input_binding")
+        if not isinstance(binding, Mapping) or "tag" not in row:
+            continue  # a compiled row without a bound input reports no tag binding
+        tag_bindings.append({"tag": row["tag"], "occurrence": row["occurrence"],
+                             "modality": row["modality"], "soundtrack": False,
+                             "port": binding["port"], "for": declared.get("for")})
+        if "soundtrack" in binding:
+            soundtrack = binding["soundtrack"]
+            tag_bindings.append({"tag": soundtrack["tag"], "occurrence": row["occurrence"],
+                                 "modality": "audio", "soundtrack": True,
+                                 "port": soundtrack["port"], "for": declared.get("for")})
+    # The captured continuation reference workflow has two image slots.
+    # Its compiler binds both, duplicating the first when only one is supplied.
+    # Unlike the native builder it does not emit a conditioning row list.
+    workflow_inputs = compilation.get("workflow_inputs", {})
+    if isinstance(continuation, Mapping) and "reference_0" in workflow_inputs and "reference_1" in workflow_inputs:
+        images = [row for row in job["conditioning"] if row["modality"] == "image"]
+        for index, declared in enumerate((images[0], images[-1])):
+            tag_bindings.append({"tag": f"<Picture {index + 1}>", "occurrence": declared["occurrence"],
+                                 "modality": "image", "soundtrack": False,
+                                 "port": f"ref_images.ref_image_{index}", "for": declared.get("for")})
     from .contributions import selected_provider_metadata, snapshot_from_job
     snapshot = snapshot_from_job(job)
     requested_grants = []
@@ -268,6 +292,8 @@ def _resolved_job_view(preparation: Mapping[str, Any], compilation: Mapping[str,
         "delivered_frame_count": frames,
         "references": deepcopy(references),
         "prompt": compilation.get("workflow_inputs", {}).get("prompt", job["prompt"]),
+        "tag_bindings": tag_bindings,
+        "character_binding": {"status": "soft", "description": "Intended labels are reported from occurrence metadata; use prompt text, not routing."},
         "request_digest": preparation["intent_digest"],
         "job_digest": preparation["job_digest"],
         "compilation_digest": compilation["compilation_digest"],
@@ -276,6 +302,11 @@ def _resolved_job_view(preparation: Mapping[str, Any], compilation: Mapping[str,
         "provider_requirements": snapshot.as_dict()["node_requirements"],
         "provider_model_requirements": snapshot.as_dict()["model_requirements"],
     }
+    if isinstance(job["prompt"], list):
+        view["prompt_timing"] = {"status": "soft", "interval_units": "frames",
+                                 "interval_semantics": "half_open", "fps": job["canvas"]["fps"],
+                                 "segments": deepcopy(job["prompt"]),
+                                 "description": "Shot starts are prompt text; end frames do not impose hard isolation."}
     if isinstance(preparation.get("resource_estimate"), Mapping):
         view["resource_estimate"] = deepcopy(preparation["resource_estimate"])
     # Project the compiler's data-only labels, not a receipt or a new trust

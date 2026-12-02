@@ -1753,7 +1753,11 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
     continuation = placed_prefix and not video_grants
     adapters = job["model"].get("adapters", [])
     source_latent = bool(video_owners and (not adapters or regional or audio_grants))
-    request, assets, preparation = _job_lowering_inputs(job, bindings, continuation=continuation)
+    from .generation import serialize_prompt
+    # Keep the admitted job and intent untouched. All existing native publishers
+    # consume the same private dispatch string, including continuation and masks.
+    lowering_job = {**job, "prompt": serialize_prompt(job["prompt"])}
+    request, assets, preparation = _job_lowering_inputs(lowering_job, bindings, continuation=continuation)
     try:
         validate_snapshot_job(snapshot, job)
         _validate_snapshot_host(snapshot, job)
@@ -1799,7 +1803,7 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
             if grant["stream"] == "audio" and grant.get("channels", "all") != "all":
                 raise CompilationError(f"character_swap_v1 grant {grant['id']} requests channel-specific audio; "
                                        "the current composer supports whole-stream audio intervals only")
-    state = {"job": job, "request": request, "assets": assets, "preparation": preparation,
+    state = {"job": lowering_job, "request": request, "assets": assets, "preparation": preparation,
              "destination": destination, "source_latent": source_latent, 'socket_assembly': sockets}
     _lower_job_model(state)
     _lower_job_references(state)
