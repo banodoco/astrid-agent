@@ -5,10 +5,13 @@ checks P56 confirmation, and transports the exact plan; it never applies it.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
 import sys
+import tempfile
+import time
 from pathlib import Path
 from typing import Any, cast
 
@@ -339,7 +342,206 @@ def _retry_argv(args, source, value, *, consent_valid):
     return retry
 
 
-def _readiness(value, args, source, *, consent_valid=True):
+def _bound_source(source, value):
+    """Provenance is a hint from the very bytes already admitted by WS-9."""
+    payload = source.read_bytes()
+    member, = value["workflow"]["members"]
+    if len(payload) != member["size_bytes"] or hashlib.sha256(payload).hexdigest() != member["sha256"]:
+        raise _refuse("requirements_preview_changed", "Source changed during reconciliation; recheck the plan.")
+    return payload
+
+
+def _selected_class_inventory(target, names, deadline):
+    """Observe only the selected endpoint; an absent/unavailable reply is not a census."""
+    from .backends.comfy_target import ComfyTarget, ComfyTargetClient, MAX_JSON_BYTES
+    from .engine_contracts import TransportError
+
+    state = "unknown"
+    observed = {}
+    kind = {"local": "managed", "attached": "attached"}.get(target["placement_class"])
+    endpoint = target.get("endpoint")
+    if target.get("selection_state") == "timeout":
+        state = "timeout"
+    elif kind and target.get("location") == "local" and endpoint:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            state = "timeout"
+        else:
+            try:
+                client = ComfyTargetClient(ComfyTarget(endpoint, kind))
+                info = client.request_json("/object_info", timeout=min(2.0, remaining),
+                                           response_limit=MAX_JSON_BYTES)
+                if (isinstance(info, dict) and info
+                        and all(isinstance(name, str) and isinstance(row, dict)
+                                for name, row in info.items())):
+                    state, observed = "observed", info
+                else:
+                    state = "unavailable"
+            except (OSError, ValueError, TransportError) as exc:
+                state = "unavailable"
+                current, seen = exc, set()
+                while current is not None and id(current) not in seen:
+                    seen.add(id(current))
+                    if isinstance(current, TimeoutError):
+                        state = "timeout"
+                        break
+                    current = getattr(current, "reason", None) or getattr(current, "__cause__", None)
+    return {"state": state, "classes": [
+        {"class_type": name, "state": ("advertised" if name in observed else "missing")
+         if state == "observed" else state} for name in names]}
+
+
+def _public_advisory(evidence):
+    """Do not publish opaque registry carriers, credentials, or oversized evidence."""
+    from vibecomfy.requirements._public import reject_public_credentials
+
+    try:
+        reject_public_credentials(evidence)
+        if redact_credential_data(evidence) != evidence:
+            return False
+        return len(json.dumps(evidence, allow_nan=False).encode("utf-8")) <= 512 * 1024
+    except (ValueError, TypeError, RecursionError):
+        return False
+
+
+def _node_reconciliation(value, source):
+    from vibecomfy.porting.provenance import extract_provenance
+    from vibecomfy.registry.pack_resolver import resolve_missing_nodes
+
+    names = sorted({gap["requirement"] for gap in value["gaps"]
+                    if gap["code"] == "node_class_unresolved" and isinstance(gap["requirement"], str)})
+    if not names:
+        return None
+    deadline = time.monotonic() + 30.0
+    target = value["target"]
+    inventory = _selected_class_inventory(target, names, deadline)
+    remaining = {row["class_type"] for row in inventory["classes"] if row["state"] != "advertised"}
+    raw = json.loads(_bound_source(source, value))
+    # The provenance reader consumes UI node records. For API JSON, expose the
+    # already admitted nodes as records, never their inputs as search terms.
+    if "nodes" not in raw and all(isinstance(row, dict) and "class_type" in row
+                                  for row in raw.values()):
+        raw = {"nodes": [{"id": node_id, **row} for node_id, row in raw.items()]}
+    provenance = extract_provenance(raw)
+    conflicts = {name for conflict in provenance.conflicts for name in conflict.class_types}
+    manual = []
+    records = []
+    # Only bounded class identifiers and explicit registry/provenance IDs may
+    # leave the process. URLs, paths and free-form input values are not queries.
+    class_name = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_ .()+:-]{0,127}")
+    locator = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}(?:/[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?")
+    for name in sorted(remaining):
+        if name in conflicts or not class_name.fullmatch(name) or name != name.strip():
+            manual.append({"class_type": name, "reason": "conflicting_or_unsafe_query_hint"})
+            continue
+        hints = []
+        invalid = False
+        for record in provenance.records:
+            if record.class_type != name or not record.execution_looking:
+                continue
+            hint = {"class_type": name}
+            for field in ("cnr_id", "aux_id"):
+                val = getattr(record, field)
+                if val is not None:
+                    if not locator.fullmatch(val):
+                        invalid = True
+                    else:
+                        hint[field] = val
+            if hint not in hints:
+                hints.append(hint)
+        if invalid:
+            manual.append({"class_type": name, "reason": "conflicting_or_unsafe_query_hint"})
+        else:
+            records.extend(hints or [{"class_type": name}])
+
+    registry = {"state": "not_searched", "reason": "no_remaining_safe_queries"}
+    if records:
+        # A fresh, owned scratch cache cannot turn a previous target's result
+        # into current evidence. Never put it under a selected target root.
+        scratch = Path(tempfile.gettempdir()).resolve()
+        roots = [Path(target[field]).resolve() for field in
+                 ("root", "comfyui_root", "models_root", "custom_nodes_root")
+                 if target.get(field)]
+        if any(scratch.is_relative_to(root) for root in roots):
+            registry = {"state": "unavailable", "reason": "no_safe_scratch_cache"}
+        else:
+            try:
+                with tempfile.TemporaryDirectory(prefix="astrid-ws4-", dir=scratch) as cache:
+                    result = resolve_missing_nodes(records, cache_root=Path(cache), deadline=deadline)
+                if _public_advisory(result):
+                    registry = {"state": "searched", "result": result}
+                else:
+                    registry = {"state": "unavailable", "reason": "nonpublic_or_oversized_evidence"}
+            except OSError:
+                registry = {"state": "unavailable", "reason": "scratch_unavailable"}
+    _bound_source(source, value)
+    return {"kind": "node_packs", "inventory": inventory, "registry": registry,
+            "manual_classes": manual, "runnable": False, "selection_required": True}
+
+
+def _model_reconciliation(value):
+    """Reuse only exact requirements, packaged declarations and bound observations."""
+    from vibecomfy.fetch import _relative_asset_path
+    from vibecomfy.model_assets import reconcile_model_requirements
+    from .asset_alignment import _locked_models
+    from .engine_contracts import EngineError
+
+    items = [item for item in value["requirements"] if item["kind"] == "model"]
+    ids = {item["id"] for item in items}
+    if not any(gap["requirement"] in ids for gap in value["gaps"]):
+        return None
+    models = [item["model"] for item in items]
+    target = value["target"]
+    declarations = list(models)
+    locked_state = "not_needed"
+    # The reviewed packaged lock is a bounded source, not a discovery search.
+    # Match the entire relative destination; never fill a partial identity
+    # by combining unrelated URL/hash/size fields.
+    unbound = [model for model in models if not any(model.get(field) is not None
+               for field in ("url", "sha256", "size_bytes")) and "target_path" not in model]
+    if unbound:
+        try:
+            locked = _locked_models()
+            locked_state = "observed"
+            for model in unbound:
+                try:
+                    relative = (_relative_asset_path(model.get("subdir"), field="subdir") /
+                                _relative_asset_path(model.get("name"), field="name")).as_posix()
+                except (ValueError, KeyError, TypeError):
+                    continue
+                spec = locked.get(relative)
+                if spec is not None and spec.url:
+                    declarations.append({"subdir": model["subdir"], "name": model["name"],
+                                         "url": spec.url, "sha256": spec.sha256,
+                                         "size_bytes": spec.bytes, "revision": spec.revision})
+        except (EngineError, OSError, ValueError, KeyError):
+            locked_state = "unavailable"
+    receipts = [{"target": target, "destination": item["destination"], "observed": item["observed"]}
+                for item in items if item["destination"] is not None]
+    rows = reconcile_model_requirements(declarations, models, evidence_only=True,
+                                        target=target, observations=receipts)
+    conflicts = set()
+    for gap in value["gaps"]:
+        if gap["code"].startswith("conflicting_") or gap["code"].endswith("_conflict"):
+            conflicts.add(gap["requirement"])
+            if isinstance(gap.get("detail"), dict):
+                conflicts.add(gap["detail"].get("other"))
+    for row in rows:
+        bound = [item for item in items if item["model"] in row["requirements"]]
+        row["plan_requirement_ids"] = [item["id"] for item in bound]
+        if (any(item["id"] in conflicts for item in bound)
+                or any(item["destination"] != row["destination"] for item in bound)):
+            row["candidate"] = None
+            row["next_step"] = "Resolve the exact destination or source conflict, then replan."
+    report = {"kind": "models", "rows": rows, "locked_source_state": locked_state,
+              "runnable": False, "selection_required": True}
+    if not _public_advisory(report):
+        return {"kind": "models", "state": "unavailable", "reason": "nonpublic_or_oversized_evidence",
+                "runnable": False, "selection_required": True}
+    return report
+
+
+def _readiness(value, args, source, *, consent_valid=True, node_evidence=None, model_evidence=None):
     issues, fixes = [], []
     rows = {item["id"]: item for item in value["requirements"]}
     gaps = list(value["gaps"])
@@ -349,6 +551,7 @@ def _readiness(value, args, source, *, consent_valid=True):
     if value["target"].get("selection_state") == "timeout":
         gaps.append({"code": "selected_target_timeout", "state": "timeout",
                      "who": "human", "requirement": None})
+    evidence_fixes = {}
     for index, gap in enumerate(gaps):
         code, state, who = gap["code"], gap["state"], gap["who"]
         fix_id = f"requirements-{index + 1}"
@@ -379,11 +582,39 @@ def _readiness(value, args, source, *, consent_valid=True):
                           "pin_conflict" if code.startswith("conflicting_") or code.endswith("_conflict") else
                           "source_unreachable" if code in ("source_ref_unresolved", "source_tree_unavailable") else
                           "unknown_input")
+        details = {"gap": gap, "state": state}
+        fix_details = {}
+        evidence = (node_evidence if code == "node_class_unresolved" else
+                    model_evidence if item is not None and item["kind"] == "model" else None)
+        if evidence is not None:
+            # One evidence report for the grouped pack/model requirements.
+            # Keep each original gap and fix link for WS-9 transport consumers.
+            kind = evidence["kind"]
+            previous = evidence_fixes.get(kind)
+            if previous is None:
+                details["reconciliation"] = evidence
+                evidence_fixes[kind] = fix_id
+            else:
+                details["reconciliation_ref"] = previous
+            who = "human"
+            fix_details = {"selection_required": True, "runnable": False,
+                           "reconciliation_ref": evidence_fixes[kind]}
+            retry = _retry_argv(args, source, value, consent_valid=False)
+            if kind == "node_packs":
+                step = ("Choose the explicit pack repository and full commit for each remaining class. "
+                        "A name or registry/schema match is advisory, not a verified source or approval. "
+                        "Replan with explicit --add URL@COMMIT choices; remove any unwanted --add from "
+                        "the retry and do not carry consent across a changed declaration.")
+            else:
+                step = ("Identify or explicitly choose the exact model destination and source, then "
+                        "replan with --add-model DEST=URL#sha256 or place the exact file manually. "
+                        "Unknown, conflicting and unavailable observations are not proof of presence. "
+                        "Do not carry consent across a changed declaration.")
         issues.append({"code": issue_code, "severity": "error",
-                       "message": f"{code}: {state}", "details": {"gap": gap, "state": state},
+                       "message": f"{code}: {state}", "details": details,
                        "fix_ids": [fix_id]})
         fixes.append({"id": fix_id, "who": who, "scope": "read_only",
-                      "instruction": {"step": step, "then_argv": retry}, "details": {}})
+                      "instruction": {"step": step, "then_argv": retry}, "details": fix_details})
     return issues, fixes
 
 
@@ -406,7 +637,12 @@ def build_preview(args) -> ReadinessEnvelope:
             if not _same_retry_evidence(value, updated, records):
                 raise _refuse("requirements_preview_changed", "Source, selected target or requirement evidence changed during confirmation; recheck the plan.")
             value = updated
-        issues, fixes = _readiness(value, args, source, consent_valid=valid)
+        # Reconciliation is advisory envelope evidence, never part of the
+        # producer plan/digest or the consent retry identity.
+        node_evidence = _node_reconciliation(value, source)
+        model_evidence = _model_reconciliation(value)
+        issues, fixes = _readiness(value, args, source, consent_valid=valid,
+                                   node_evidence=node_evidence, model_evidence=model_evidence)
         return preview_envelope(value, entry=None, target=value["target"], issues=issues, fixes=fixes)
     except refused_type as exc:
         code = exc.code if exc.code in _PUBLIC_REFUSALS else "public_plan_invalid_data"
