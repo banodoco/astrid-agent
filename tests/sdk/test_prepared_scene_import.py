@@ -58,6 +58,12 @@ def test_import_round_trip(monkeypatch, tmp_path):
     class Timeline:
         session = SimpleNamespace(client=client, project_id='project', timeline_id='film')
         bundle = {'parent': {'config': {'tracks': []}, 'clips': []}}
+        def command(self, command, *, label):
+            row = command['args']['row']
+            if command['op'] == 'track.create':
+                self.bundle['parent']['config']['tracks'].append(row)
+            else:
+                self.bundle['parent']['clips'].append(row)
         def commit(self, fn, *, label):
             fn(self)
             return {'label': label}
@@ -68,9 +74,9 @@ def test_import_round_trip(monkeypatch, tmp_path):
     result = import_prepared_scene('project', 'film', path, at=1.25, client=client)
     clip = timeline.bundle['parent']['clips'][0]
     assert clip['id'] == result['clip_id']
-    assert timeline.bundle['parent']['config']['tracks'] == [{'id': 'V1', 'kind': 'visual', 'label': 'V1'}]
-    assert {k: clip[k] for k in ('track', 'at', 'clipType', 'from', 'to', 'speed')} == {
-        'track': 'V1', 'at': 1.25, 'clipType': 'haus.astrid.liveScene', 'from': 0, 'to': 2, 'speed': 1}
+    assert timeline.bundle['parent']['config']['tracks'][0]['id'] == 'V1'
+    assert {k: clip[k] for k in ('track', 'at', 'clipType', 'hold')} == {
+        'track': 'V1', 'at': 1.25, 'clipType': 'haus.astrid.liveScene', 'hold': 2}
     scene = clip['app']['liveScene']
     validate_package(scene)
     assert client.media.read_bytes(scene['source']['objectId']) == scene['packageBody'].encode()
@@ -110,3 +116,96 @@ def test_import_uses_timeline_commit_engine(connected, monkeypatch, tmp_path):
 
 
 from tests.sdk.test_timeline_sync import connected
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize('with_media', [False, True])
+def test_import_on_runtime_created_timeline(real_runtime, monkeypatch, tmp_path, with_media):
+    from PIL import Image
+    from astrid.sdk import AstridClient
+    from astrid.sdk.timeline import Timeline, commit_session
+    from tests.helpers.runtime import use_runtime
+
+    use_runtime()
+    daemon = real_runtime(authoring_profile='astrid')
+    project = daemon.service.create_project({'slug': 'scene-import', 'name': 'Scene import'})['id']
+    with AstridClient.open(endpoint=daemon.endpoint, credential=daemon.credential_path,
+                           realm_id=daemon.service.realm['id'], actor_id='owner',
+                           client_name='scene-import-test', client_version='1',
+                           protocol_version='workspace.v1') as client:
+        created = client.timelines.create_empty(project=project, timeline_id='film',
+                                                idempotency_key='create-film')
+        assert created.ok, created.as_dict()
+        if with_media:
+            image = tmp_path / 'image.png'
+            Image.new('RGB', (4, 4), 'red').save(image)
+            timeline = Timeline.open(project, 'film', client=client, outbox_path=tmp_path / 'media-outbox.json')
+            timeline.commit(lambda t: t.add(image, at=0, duration=2, id='existing'), label='Add media')
+        real_open = commit_session.open
+        monkeypatch.setattr(commit_session, 'open', lambda project, timeline, client: real_open(
+            project, timeline, client=client, outbox_path=tmp_path / 'scene-outbox.json'))
+        path = tmp_path / 'scene.json'
+        path.write_bytes(encode(prepared()))
+        result = import_prepared_scene(project, 'film', path, at=29.625, client=client)
+        reopened = real_open(project, 'film', client=client, outbox_path=tmp_path / 'read-outbox.json')
+        parent = reopened.bundle['parent']
+        assert parent['clips'] == parent['config']['clips']
+        rows = parent['clips']
+        assert [row['id'] for row in rows] == (['existing'] if with_media else []) + [result['clip_id']]
+        clip = rows[-1]
+        assert clip['at'] == 29.625
+        validate_package(clip['app']['liveScene'])
+
+
+from tests.v10.test_timelines_create import runtime_create_case
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize('with_media', [False, True])
+def test_import_preserves_created_parent_mirrors(runtime_create_case, connected, monkeypatch, tmp_path, with_media):
+    import copy
+    from astrid.sdk.timeline import commit_session
+    from astrid.sdk.timeline.commit import bundle_from_document, _digest
+    from astrid.sdk.contracts import DomainResult
+
+    case = runtime_create_case
+    created = case.timelines.create_empty(project=case.project, timeline_id='film', idempotency_key='create')
+    assert created.ok, created.as_dict()
+    document = copy.deepcopy(created.data['canonical_document'])
+    document['project_id'], document['timeline_id'] = 'p', 't'
+    document['parent_revision']['revision_id'] = 'r0'
+    payload = document['parent_revision']['payload']
+    if with_media:
+        clip = {'id': 'existing', 'clipType': 'media', 'track': 'V1', 'asset': 'image',
+                'at': 0, 'hold': 2}
+        payload['clips'].append(clip)
+        payload['config']['clips'] = copy.deepcopy(payload['clips'])
+        registry = {'assets': {'image': {'type': 'image', 'path': 'existing.png'}}}
+        payload['registry'] = copy.deepcopy(registry)
+        payload['config']['registry'] = copy.deepcopy(registry)
+    assert payload['clips'] == payload['config']['clips']
+    document['parent_revision']['content_digest'] = _digest(payload)
+    client, generated, outbox = connected
+    generated.bundles['r0'] = bundle_from_document(document)
+    objects = {}
+    class Media:
+        def import_bytes(self, *, data, filename, media_type, project):
+            digest = 'sha256:' + hashlib.sha256(data).hexdigest()
+            objects[digest] = data
+            return DomainResult.success({'object_id': digest, 'digest': digest,
+                                         'size': len(data), 'media_type': media_type})
+        def read_bytes(self, object_id):
+            return objects[object_id]
+    client.media = Media()
+    real_open = commit_session.open
+    monkeypatch.setattr(commit_session, 'open', lambda project, timeline, client: real_open(
+        project, timeline, client=client, outbox_path=outbox))
+    path = tmp_path / 'scene.json'
+    path.write_bytes(encode(prepared()))
+    result = import_prepared_scene('project-slug', 'timeline-slug', path, at=29.625, client=client)
+    body, response = next(iter(generated.accepted.values()))
+    assert [cmd['op'] for cmd in json.loads(body)['commands']] == ['clip.add']
+    updated = response['data']['canonical_document']['parent_revision']['payload']
+    assert updated['clips'] == updated['config']['clips']
+    assert [row['id'] for row in updated['clips']] == (['existing'] if with_media else []) + [result['clip_id']]
+    validate_package(updated['clips'][-1]['app']['liveScene'])

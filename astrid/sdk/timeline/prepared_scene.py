@@ -97,20 +97,19 @@ def import_prepared_scene(project, timeline, path, *, at=0, track='V1', clip_id=
     validate_package(scene)
     selected = {}
     def place(t):
-        parent = t.bundle['parent']
-        config = parent.setdefault('config', {})
-        tracks = config.setdefault('tracks', [])
+        from astrid.core.timeline.track_appearance import stamp_new_track_appearance
+        from ._command_state import State
+
+        state = State(t.bundle)
+        tracks = state.collection('parent', 'track')
         match = next((item for item in tracks if item.get('id') == track), None)
         if match is None:
-            tracks.append({'id': track, 'kind': 'visual', 'label': track})
+            t.command({'schema_version': 1, 'op': 'track.create', 'version': '1',
+                       'select': 'parent', 'args': {'row': stamp_new_track_appearance(
+                           {'id': track, 'kind': 'visual', 'label': track})}}, label='Create track')
         elif match.get('kind') != 'visual':
             raise ValueError(f'Prepared scene placement track {track} is not visual')
-        clips = parent.get('clips')
-        if not isinstance(clips, list):
-            clips = config.get('clips')
-            if not isinstance(clips, list):
-                clips = config['clips'] = []
-        ids = {row.get('id') for row in clips}
+        ids = {row.get('id') for row in State(t.bundle).collection('parent', 'clip')}
         chosen = clip_id or 'live-scene-import'
         if clip_id is None:
             suffix = 2
@@ -119,8 +118,10 @@ def import_prepared_scene(project, timeline, path, *, at=0, track='V1', clip_id=
                 suffix += 1
         elif chosen in ids:
             raise ValueError(f'Prepared scene placement ID collision: {chosen}')
-        clips.append({'id': chosen, 'track': track, 'at': at, 'clipType': 'haus.astrid.liveScene',
-                      'from': 0, 'to': prepared['manifest']['duration'], 'speed': 1, 'app': {'liveScene': scene}})
+        row = {'id': chosen, 'track': track, 'at': at, 'clipType': 'haus.astrid.liveScene',
+               'hold': prepared['manifest']['duration'], 'app': {'liveScene': scene}}
+        t.command({'schema_version': 1, 'op': 'clip.add', 'version': '1',
+                   'select': 'parent', 'args': {'row': row}}, label='Add prepared scene')
         selected['clip_id'] = chosen
     receipt = session.commit(place, label='Import prepared scene')
     return {'project_id': project_id, 'timeline_id': session.session.timeline_id, 'clip_id': selected['clip_id'],
