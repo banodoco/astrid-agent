@@ -134,6 +134,7 @@ def test_group_extension_facts_are_exact_immutable_and_metadata_only(installed_p
         "group_identity": {key: admission[key] for key in (
             "sourceDigest", "definitionsDigest", "committedRevision")},
         "action_ids": ("fixture.make_palette",),
+        "status": "stable",
     }
     assert comfyui_facts(installed_provider.registry).extension_facts == facts
     with pytest.raises(TypeError):
@@ -216,3 +217,85 @@ def test_group_extension_facts_reach_both_factories(installed_provider, monkeypa
     # Scope is reset even when a hook raises.
     from astrid.core.generation.engine_facts import _BUILD_REGISTRY
     assert _BUILD_REGISTRY.get() is None
+
+
+@pytest.fixture
+def installed_metadata_statuses(tmp_path, monkeypatch):
+    """One real admitted pack has independent stable, beta and deprecated rows."""
+    from astrid.core.pack.install import PackInstallError
+
+    source = Path(__file__).resolve().parents[3] / "tests/fixtures/h3_provider/fixture"
+    repository = Repository(tmp_path / "metadata-status-repository")
+    candidate = repository.work / "packs/fixture"
+    shutil.copytree(source, candidate)
+    manifest_path = candidate / "pack.yaml"
+    manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+    manifest["dependencies"] = {"packs": ["h3_av"]}
+    original = candidate / "extensions/h3_av.provider/palette.yaml"
+    for key, status in (("palette_beta", "experimental"), ("palette_retired", "deprecated")):
+        value = yaml.safe_load(original.read_text(encoding="utf-8"))
+        value["status"] = status
+        value["admit"] = "metadata_probe.py:admit"
+        if status == "deprecated":
+            value["deprecated"] = {"since": "2026-01-01", "use": "fixture.palette"}
+        relative = f"extensions/h3_av.provider/{key}.yaml"
+        (candidate / relative).write_text(yaml.safe_dump(value, sort_keys=False), encoding="utf-8")
+        manifest["resources"].append({"kind": "extension", "path": relative})
+    # Importing or calling this declared provider code is never metadata discovery.
+    (candidate / "metadata_probe.py").write_text(
+        "raise AssertionError('metadata projection imported provider code')\n"
+        "def admit(*args, **kwargs):\n"
+        "    raise AssertionError('metadata projection called admit')\n", encoding="utf-8")
+    manifest["resources"].append({"kind": "implementation", "path": "metadata_probe.py"})
+    manifest_path.write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
+    repository.publish()
+    digest = pack_digest(candidate)
+    collection = Path.home() / "Astrid/packs"
+    monkeypatch.delenv("ASTRID_PACKS_PATH", raising=False)
+    options = dict(packs={"fixture": "packs/fixture"},
+                   expected_digests={"fixture": digest}, refresh=accepted_refresh)
+    consent = []
+    with pytest.raises(PackInstallError) as refused:
+        install(repository, collection, **options,
+                consent=lambda preview: consent.append(preview) or False)
+    assert refused.value.code == "user_cancelled"
+    assert "fixture" not in read_group(collection).paths
+    result = install(repository, collection, **options,
+                     consent=lambda preview: consent.append(preview) or True)
+    assert len(consent) == 2
+    root = result.paths["fixture"]
+    pin = read_pin(root / "PIN")
+    assert pin["commit"] == repository.commit
+    assert pin["digest"] == digest == pack_digest(root)
+    registry = ExtensionRegistry().load()
+    expected = {"fixture.palette": "stable", "fixture.palette_beta": "experimental",
+                "fixture.palette_retired": "deprecated"}
+    contributions = {key: registry.resolve("h3_av.provider", key) for key in expected}
+    return SimpleNamespace(root=root, collection=collection, registry=registry,
+                           contributions=contributions, expected=expected)
+
+
+def test_mixed_status_metadata_projects_without_selection_or_admit(
+        installed_metadata_statuses, monkeypatch):
+    from astrid.core.extensions import registry as registry_module
+    from astrid.core.generation.engine_facts import comfyui_facts
+    from astrid.packs.h3_av.shared.contributions import host_provider_inputs
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("metadata discovery imported provider code")
+
+    monkeypatch.setattr(registry_module, "_import_ref", forbidden)
+    installed = installed_metadata_statuses
+    # The ordinary registry continues to hide beta contributions by default.
+    assert {row.id for row in installed.registry.contributions("h3_av.provider")} == {
+        "fixture.palette", "fixture.palette_retired"}
+    engine = comfyui_facts(installed.registry)
+    assert {key: row["status"] for key, row in engine.extension_facts.items()} == installed.expected
+    assert {key for key, row in engine.extension_facts.items() if row["status"] == "stable"} == {
+        "fixture.palette"}
+    projected = host_provider_inputs(engine)
+    assert {row.id for row in projected.contributions} == set(installed.expected)
+    assert all(row.admit is None for row in projected.contributions)
+    assert projected.selected == projected.used_kinds == ()
+    assert projected.parameters == {}
+    assert projected.admitted_actions == ("fixture.make_palette",)
