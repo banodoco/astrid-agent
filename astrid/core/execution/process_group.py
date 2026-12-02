@@ -1505,10 +1505,16 @@ def _observe_tree(process: subprocess.Popen, *, deadline: float | None = None,
     custody = getattr(process, "_astrid_custody", None)
     if custody is None:
         raise CleanupUncertainError("owned tree lacks retained cleanup custody")
+    reconciled = None
     if isinstance(custody, ProcessCustody):
+        def fresh_evidence():
+            nonlocal reconciled
+            reconciled = _process_snapshot()
+            return _tree_census_evidence(process, reconciled)
+
         live = custody.observe_census(
             live, census=_census_evidence(snapshot),
-            fresh_census=lambda: _tree_census_evidence(process, _process_snapshot()),
+            fresh_census=fresh_evidence,
             **({"deadline": deadline} if deadline is not None else {}),
             **({"_transaction": _transaction} if _transaction is not None else {}),
         )
@@ -1537,7 +1543,10 @@ def _observe_tree(process: subprocess.Popen, *, deadline: float | None = None,
                                      _refresh_reaped_root=False)
             raise CleanupUncertainError(_census_message("owned tree absence is unproved by incomplete census", snapshot))
         if sys.platform.startswith("linux") and isinstance(custody, ProcessCustody):
-            _validate_linux_private_live(process, snapshot)
+            if reconciled is None:
+                _validate_linux_private_live(process, snapshot)
+            else:
+                _validate_reconciled_linux_private_rows(process, custody, snapshot, reconciled)
     if sys.platform.startswith("linux") and live.get(process.pid) == bound and bound is not None:
         # Only a successfully returned live observation, not an inserted known
         # row or an attempted census, can select the prior-observed route.
@@ -1573,6 +1582,26 @@ def _validate_linux_private_live(process, snapshot):
     groups, sessions = _linux_private_selectors(process)
     if any(info.pgid in groups or info.session in sessions for info in snapshot.values()):
         raise CleanupUncertainError("owned group or session members remain")
+
+
+def _validate_reconciled_linux_private_rows(process, custody, original, fresh):
+    """Account for each initial private row before using the broker's later census."""
+    groups, sessions = _linux_private_selectors(process)
+    terminal = getattr(custody, "_linux_unadmitted_terminal", {})
+    for pid, info in original.items():
+        if info.pgid not in groups and info.session not in sessions:
+            continue
+        if custody._linux_final_exit_proven(pid, info.birth):
+            continue
+        record = terminal.get(pid)
+        if (not record or record["birth_id"] != info.birth or record.get("capability") != "NONE"
+                or record.get("witness") not in {"exact-zombie", "verified-later-birth", "same-clock-stat-enoent"}):
+            raise CleanupUncertainError("owned group or session members remain")
+    if not _tree_census_complete(process, fresh):
+        raise CleanupUncertainError(_census_message("reconciled private group census incomplete", fresh))
+    # The broker has already checked terminal replacements and children in
+    # this exact sample. Its current private groups must also be empty.
+    _validate_linux_private_live(process, fresh)
 
 
 def _validate_linux_final_snapshot(process, snapshot):
