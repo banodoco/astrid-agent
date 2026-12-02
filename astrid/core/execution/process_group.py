@@ -163,7 +163,7 @@ def _census_message(message: str, census: Mapping[int, _ProcessInfo]) -> str:
     return f"{message}: {'; '.join(details)}" if details else message
 
 
-def _process_snapshot() -> dict[int, _ProcessInfo]:
+def _process_snapshot(*, checked_members=False) -> dict[int, _ProcessInfo]:
     """Read a process census without invoking a shell."""
     if sys.platform == "win32":
         raise CleanupUncertainError("Windows process trees require retained Job custody, not a POSIX census")
@@ -175,7 +175,7 @@ def _process_snapshot() -> dict[int, _ProcessInfo]:
             for row in _darwin_process_records()
         }
     if sys.platform.startswith("linux"):
-        return _linux_process_snapshot()
+        return _linux_process_snapshot(checked_members=True) if checked_members else _linux_process_snapshot()
     ps = next(
         (candidate for candidate in ("/bin/ps", "/usr/bin/ps") if os.path.isfile(candidate)),
         "ps",
@@ -232,7 +232,7 @@ def scoped_linux_identity(pid: int) -> Mapping[str, Any] | None:
     return identity
 
 
-def _linux_process_snapshot() -> _Census:
+def _linux_process_snapshot(*, checked_members=False) -> _Census:
     """Adapt the producer's non-atomic, explicitly qualified observations."""
     try:
         observer_clock = _read_linux_clock()
@@ -240,10 +240,15 @@ def _linux_process_snapshot() -> _Census:
         if _read_linux_clock() != observer_clock:
             observer_clock = None
         # An older diagnostic pin cannot supply age evidence.
-        observed = (process_binding.census(include_topology=True)
-                    if callable(getattr(process_binding, "observation_clock", None))
-                    else process_binding.census())
+        if checked_members:
+            observed = process_binding.census(include_topology=True, capture_denials=True)
+        elif callable(getattr(process_binding, "observation_clock", None)):
+            observed = process_binding.census(include_topology=True)
+        else:
+            observed = process_binding.census()
         entries = _Census()
+        if checked_members:
+            entries.native_snapshot = observed
         entries.topology = {pid: dict(row) for pid, row in getattr(observed, "topology", {}).items()}
         scope = getattr(observed, "topology_scope", None)
         entries.topology_scope = dict(scope) if isinstance(scope, Mapping) else None
@@ -370,18 +375,18 @@ def _observer_census_complete(snapshot) -> bool:
     return True
 
 
-def _registered_census_complete(snapshot, pid, birth, *, clocks=None, groups=(), sessions=()) -> bool:
+def _registered_census_complete(snapshot, pid, birth, *, clocks=None, groups=(), sessions=(), checked_root=None) -> bool:
     """Keep original launch evidence when held; otherwise use observer scope."""
     _resolve_appeared_linux_descendants(snapshot, {(pid, birth)})
     original = _linux_observed_birth_clocks if clocks is None else clocks
     if original.get((pid, birth)) is None:
         return _observer_census_complete(snapshot)
     return _scoped_linux_census_complete(
-        snapshot, {(pid, birth)}, original, groups=groups, sessions=sessions,
+        snapshot, {(pid, birth)}, original, groups=groups, sessions=sessions, checked_root=checked_root,
     )
 
 
-def _registered_group_census_complete(snapshot, pid, birth, *, clocks=None, caller=None) -> bool:
+def _registered_group_census_complete(snapshot, pid, birth, *, clocks=None, caller=None, checked_members=False) -> bool:
     """Qualify the inbound edge of a known live private group leader only.
 
     The general retained/observer/registered census policy is unchanged.
@@ -444,12 +449,15 @@ def _registered_group_census_complete(snapshot, pid, birth, *, clocks=None, call
             pass  # Refusal remains authoritative if diagnostic output fails.
         return False
 
+    checked_root = (pid, birth) if checked_members and caller in ("members", "signal") else None
+
     # A classified edge of this exact root is not an observer-only
     # obligation. It needs the root's original provenance, not a later clock.
     if (getattr(snapshot, "outside_scope", {}).get(pid) == "unverified parent edge"
             and _clock_for_birth(birth, original.get((pid, birth))) is None):
         return refused("original_clock_missing")
-    if _registered_census_complete(snapshot, pid, birth, clocks=clocks, groups={pid}, sessions={pid}):
+    if _registered_census_complete(snapshot, pid, birth, clocks=clocks, groups={pid}, sessions={pid},
+                                   checked_root=checked_root):
         return True
     if (not sys.platform.startswith("linux") or not isinstance(snapshot, _Census)
             or type(pid) is not int or pid <= 1 or pid == os.getpid()
@@ -494,7 +502,7 @@ def _registered_group_census_complete(snapshot, pid, birth, *, clocks=None, call
         scoped = copy(snapshot)
         scoped.outside_scope = {p: reason for p, reason in snapshot.outside_scope.items() if p != pid}
         if not _scoped_linux_census_complete(scoped, {(pid, birth)}, original,
-                                             groups={pid}, sessions={pid}):
+                                             groups={pid}, sessions={pid}, checked_root=checked_root):
             return refused("remaining_coverage")
         if scoped_linux_identity(pid) == native and _read_linux_clock() == clock:
             return True

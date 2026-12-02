@@ -117,7 +117,7 @@ def _configure_from_environment() -> None:
 
 
 def signal_observed_group(pgid: int, signum: int, *, leader_birth: str | None,
-                          leader_clocks=None) -> None:
+                          leader_clocks=None, checked_signal=False) -> None:
     """Recover a journalled group without granting signal authority to a PGID.
 
     Each member is revalidated by Runtime while binding its kernel signal
@@ -130,7 +130,7 @@ def signal_observed_group(pgid: int, signum: int, *, leader_birth: str | None,
     if pgid <= 1 or pgid == platform.process_group(os.getpid()) or not leader_birth:
         raise ValueError("process group lacks a safe birth anchor")
     if sys.platform.startswith("linux"):
-        _signal_linux_observed_group(pgid, signum, leader_birth, clocks=leader_clocks)
+        _signal_linux_observed_group(pgid, signum, leader_birth, clocks=leader_clocks, checked_signal=checked_signal)
         return
     census = _process_snapshot()
     if not census:
@@ -181,7 +181,7 @@ def _read_linux_clock() -> dict[str, Any] | None:
 
 
 def _scoped_linux_census_complete(snapshot, births, clocks, *, groups=(), sessions=(),
-                                  late_absence=False, diagnostic=None) -> bool:
+                                  late_absence=False, diagnostic=None, checked_root=None) -> bool:
     """Qualify all unresolved and observer-excluded rows for this launch."""
     from .process_group import _census_complete
 
@@ -204,7 +204,7 @@ def _scoped_linux_census_complete(snapshot, births, clocks, *, groups=(), sessio
     # row can disappear during those checks; its independent native absence
     # is tested at the coverage decision, never during observer classification.
     return _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved,
-                                         groups=groups, sessions=sessions, late_absence=late_absence,
+                                         groups=groups, sessions=sessions, late_absence=late_absence, checked_root=checked_root,
                                          **({"diagnostic": diagnostic} if diagnostic is not None else {}))
 
 
@@ -297,7 +297,7 @@ def _late_appeared_linux_row_absent(snapshot, pid, owned, *, groups=(), sessions
 
 
 def _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved, *, groups=(), sessions=(),
-                                  late_absence=False, diagnostic=None) -> bool:
+                                  late_absence=False, diagnostic=None, checked_root=None) -> bool:
     """Check specified unresolved rows; this alone never certifies a census."""
     from .process_group import _clock_for_birth, linux_birth_scope
 
@@ -406,9 +406,27 @@ def _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved, *, group
             return row_refuse("invalid-topology")
         tick = row.get("start_ticks")
         if (not isinstance(tick, str) or not tick.isascii() or not tick.isdigit()
-                or int(tick) >= oldest or row["parent_pid"] in owned
+                or row["parent_pid"] in owned
                 or row["process_group"] in groups or row["session_id"] in sessions):
             return row_refuse("age-or-owned-private-relation")
+        if int(tick) >= oldest:
+            if (not checked_root or births != {checked_root} or int(tick) == oldest
+                    or pid in snapshot or pid in getattr(snapshot, "exited", {})
+                    or pid in getattr(snapshot, "unverified_parents", ())):
+                return row_refuse("age-or-owned-private-relation")
+            try:
+                native = snapshot.native_snapshot
+                if (native.topology.get(pid) != row or native.unknown.get(pid) !=
+                        "Linux PID namespace observation unavailable"):
+                    return row_refuse("age-or-owned-private-relation")
+                proved = process_binding.prove_namespace_denied_disjoint(
+                    native, denied_pid=pid, custody_root_pid=checked_root[0],
+                    custody_root_birth_id=checked_root[1], custody_process_group=checked_root[0],
+                    custody_session_id=checked_root[0], custody_observation_clock=clock)
+            except Exception:
+                proved = False
+            if proved is not True:
+                return row_refuse("age-or-owned-private-relation")
         live = snapshot.get(pid)
         if live is not None:
             scope = linux_birth_scope(live.birth)
@@ -685,7 +703,8 @@ def _validate_linux_zombies(process, snapshot, custody, *, observed_members=(), 
                 f"; pid={pid}; birth={birth}; topology={row!r}")
 
 
-def _signal_linux_observed_group(pgid: int, signum: int, leader_birth: str, *, clocks=None) -> None:
+def _signal_linux_observed_group(pgid: int, signum: int, leader_birth: str, *, clocks=None,
+                                 checked_signal=False) -> None:
     from .process_group import (
         _census_message,
         _process_snapshot,
@@ -696,8 +715,9 @@ def _signal_linux_observed_group(pgid: int, signum: int, leader_birth: str, *, c
 
     if linux_birth_scope(leader_birth) is None:
         raise OSError("legacy or unscoped process group journal cannot authorize signalling")
-    snapshot = _process_snapshot()
-    if not _registered_group_census_complete(snapshot, pgid, leader_birth, clocks=clocks, caller="signal"):
+    snapshot = _process_snapshot(checked_members=True) if checked_signal else _process_snapshot()
+    if not _registered_group_census_complete(snapshot, pgid, leader_birth, clocks=clocks,
+                                             caller="signal", checked_members=checked_signal):
         raise OSError(_census_message("process group census incomplete", snapshot))
     members = {pid: row for pid, row in snapshot.items() if row.pgid == pgid}
     if not members:
