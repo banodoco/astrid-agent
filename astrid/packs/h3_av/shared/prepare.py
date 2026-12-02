@@ -280,7 +280,7 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
                   provider_inputs: Any = None, admitted_snapshot: Any = None) -> dict[str, Any]:
     """Freeze path-free job semantics separately from prepared file bindings."""
     from .compile import _reference_port_order
-    from .generation import LIMITS, GenerationInputs, guide_crop
+    from .generation import LIMITS, GenerationInputs, guide_crop, _guide_phase, _guide_phase_ranges
     from .request_v2 import (
         FPS,
         continuation_prefix_conflict,
@@ -343,6 +343,7 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
             frame = item["resolved_at"]["value"]
             try:
                 crop = guide_crop(modality, frame, selected, int(Fraction(value["duration"]) * 24), label=name)
+                phase = _guide_phase(item.get("phase", [0, 1]), label=f"{name}.phase")
             except ValueError as exc:
                 raise PreparationError(str(exc)) from exc
             position = (stream, frame)
@@ -351,7 +352,9 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
             guide_positions[position] = name
             timed_guides.append({"occurrence": occurrence, "id": name, "asset": item["asset"],
                            "modality": modality, "status": "soft", "requested_at": json_times(item["at"]),
-                           "resolved_frame": frame, "source_range": list(selected), **crop})
+                           "resolved_frame": frame, "source_range": list(selected), **crop,
+                           "phase": list(phase),
+                           "phase_lowering": "full_pass" if phase == (0, 1) else "stock_conditioning_ranges"})
             continue
         if item["role"] == "reference":
             conditioning.append({"occurrence": occurrence, "id": name, "asset": item["asset"],
@@ -449,6 +452,10 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
     # Keep historical no-guide jobs byte-compatible.
     job.pop("guides", None)
     if timed_guides:
+        try:
+            _guide_phase_ranges(timed_guides, settings["video_shift"])
+        except ValueError as exc:
+            raise PreparationError(str(exc)) from exc
         job["guides"] = timed_guides
     job = json.loads(json.dumps(json_times(job)))
     from .contributions import snapshot_for_job, snapshot_from_job

@@ -1317,7 +1317,7 @@ def _job_lowering_inputs(job: Mapping[str, Any], bindings: Mapping[str, Any], *,
     conditioning = {row["occurrence"]: row for row in job["conditioning"]}
     if len(conditioning) != len(job["conditioning"]):
         raise CompilationError("resolved job has duplicate conditioning occurrences")
-    from .generation import guide_crop
+    from .generation import guide_crop, _guide_phase, _guide_phase_ranges
     guide_rows = job.get("guides", [])
     if (not isinstance(guide_rows, (list, tuple))
             or any(not isinstance(row, Mapping) or not isinstance(row.get("occurrence"), str)
@@ -1328,6 +1328,10 @@ def _job_lowering_inputs(job: Mapping[str, Any], bindings: Mapping[str, Any], *,
         raise CompilationError("guide occurrences must be distinct from owners and references")
     if guides and continuation:
         raise CompilationError("timed guides with captured continuation are unavailable; use a separate generated shot")
+    try:
+        _guide_phase_ranges(guide_rows, job["sampling"].get("video_shift", 12.0))
+    except ValueError as exc:
+        raise CompilationError(str(exc)) from exc
     guide_positions = set()
     guide_order = []
     seen: set[str] = set()
@@ -1361,8 +1365,12 @@ def _job_lowering_inputs(job: Mapping[str, Any], bindings: Mapping[str, Any], *,
             frame = guide.get("resolved_frame")
             try:
                 crop = guide_crop(modality, frame, selected, job["canvas"]["frames"], label=row.get("id", occurrence))
+                phase = _guide_phase(guide.get("phase", [0, 1]), label=f"{row.get('id', occurrence)}.phase")
             except ValueError as exc:
                 raise CompilationError(str(exc)) from exc
+            phase_lowering = "full_pass" if phase == (0, 1) else "stock_conditioning_ranges"
+            if ("phase_lowering" in guide and guide["phase_lowering"] != phase_lowering):
+                raise CompilationError(f"{occurrence}.phase_lowering differs from its H3 phase schedule")
             if (guide.get("status") != "soft" or guide.get("asset") != binding["asset"]
                     or guide.get("source_range") != selected or frame != binding.get("destination_frame")
                     or any(guide.get(key) != val for key, val in crop.items())):
@@ -1373,6 +1381,8 @@ def _job_lowering_inputs(job: Mapping[str, Any], bindings: Mapping[str, Any], *,
             guide_positions.add(position)
             guide_order.append(occurrence)
             item.update(at=guide["requested_at"], resolved_at={"unit": "frames", "value": frame})
+            if "phase" in guide:
+                item["phase"] = list(phase)
         elif reference is not None:
             item["use"] = reference.get("use", "conditioning")
             if modality == "video":

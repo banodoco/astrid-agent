@@ -5,8 +5,10 @@ comfy_extras/nodes_minimax_h3.py, MiniMaxH3ReferenceToVideo.
 """
 import hashlib
 import json
+import math
 import os
 import re
+import struct
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -76,7 +78,12 @@ LIMITS = {
     },
     "guide": {
         "family": "Context",
-        "shared_fields": {"asset": {"required": True}, "at": {"required": True}, "range": {"default": None}},
+        "shared_fields": {"asset": {"required": True}, "at": {"required": True}, "range": {"default": None},
+                          "phase": {"default": [0, 1], "clock": "denoising_progress",
+                                    "interval": "[start, end); end=1 includes the final boundary",
+                                    "status": "compiles", "writer": "h3_av",
+                                    "lowering": "stock_conditioning_ranges", "precision": "float32",
+                                    "source_kind": "astrid_rule", "source_ref": "Plan 67 CS-3"}},
         "params": {"guides": {"default": "all conditioning references for generated video; otherwise none"},
                    "role": {"value": "guide", "status": "unavailable",
                             "fix": "Timed guides are awaiting their compiled proof and recipes."},
@@ -1085,16 +1092,128 @@ def guide_crop(modality: str, frame: int, source_range: list[int], delivered_fra
     return {"retained_image_frames": retained, "audio_crop": None}
 
 
-def chain_guides(wf, guides, positive, latent, video_vae, audio_vae):
-    """Lower ordered timed soft guides, sharing the same target latent."""
+def _guide_phase(phase, *, label):
+    """Validate denoising progress separately from a guide's clip-time position."""
+    if (not isinstance(phase, (list, tuple)) or len(phase) != 2
+            or any(type(value) not in (int, float) or (type(value) is float and not math.isfinite(value)) for value in phase)
+            or not 0 <= phase[0] < phase[1] <= 1):
+        raise ValueError(f"{label} must be finite numeric [start, end] with 0 <= start < end <= 1")
+    return tuple(phase)
+
+
+def _guide_phase_ranges(guides, video_shift):
+    """Partition H3's float32 denoising clock into disjoint stock ranges.
+
+    ComfyUI@6bfaacc's get_area_and_mult includes BOTH range endpoints. Merely
+    taking nextafter(percent, 0) in Python is lost when its sigma is rounded to
+    float32. Encode the predecessor's end at the next float32 sigma ABOVE the
+    next stretch's start, using ModelSamplingDiscreteFlow's inverse. No sampled
+    float32 value can then activate two stretches or fall between them.
+    """
+    phases = [_guide_phase(guide.get("phase", [0, 1]),
+                           label=f"{guide.get('id', f'guide[{index}]')}.phase")
+              for index, guide in enumerate(guides)]
+    if all(phase == (0, 1) for phase in phases):
+        return []  # Preserve the existing unrestricted chain, including its clock.
+    labels = ", ".join(f"{guide.get('id', f'guide[{index}]')}.phase"
+                       for index, (guide, phase) in enumerate(zip(guides, phases)) if phase != (0, 1))
+
+    def f32(value):
+        return struct.unpack("!f", struct.pack("!f", value))[0]
+
+    def sigma(percent):
+        if percent <= 0:
+            return 1.0
+        if percent >= 1:
+            return 0.0
+        return video_shift * (1 - percent) / (1 + (video_shift - 1) * (1 - percent))
+
+    precision_error = (f"{labels}: phase boundaries are not distinct/representable on the pinned "
+                       "float32 denoising clock. Widen the phase interval or remove phase.")
+    try:
+        if type(video_shift) not in (int, float) or not math.isfinite(video_shift) or video_shift <= 0:
+            raise ValueError
+        # This is the exact float32 expression for ModelSamplingAV.sigmas[-1].
+        # Some legal shifts round above 1; stock start_percent=0 clips them.
+        initial_sigma = f32(f32(video_shift) / f32(1 + f32(video_shift - 1)))
+        if not math.isfinite(initial_sigma) or initial_sigma > 1:
+            raise ValueError
+    except (ValueError, OverflowError, ZeroDivisionError, struct.error):
+        raise ValueError(f"{labels}: settings.video_shift={video_shift!r} cannot preserve the initial "
+                         "sigma with stock conditioning ranges. Remove guide phase or use video_shift=12.") from None
+
+    boundaries = sorted({0, 1, *(value for phase in phases for value in phase)})
+    parts = []
+    for start, end in zip(boundaries, boundaries[1:]):
+        ranged_end = end
+        if end < 1:
+            boundary_sigma = f32(sigma(end))
+            bits = struct.unpack("!I", struct.pack("!f", boundary_sigma))[0]
+            threshold = struct.unpack("!f", struct.pack("!I", bits + 1))[0]
+            ranged_end = video_shift * (1 - threshold) / (video_shift + (1 - video_shift) * threshold)
+            if (not 0 <= start <= ranged_end < end or threshold > 1
+                    or f32(sigma(ranged_end)) != threshold or f32(sigma(start)) < threshold):
+                raise ValueError(precision_error)
+        parts.append({"phase": [start, end], "range": [start, ranged_end],
+                      "guides": tuple(index for index, (a, b) in enumerate(phases) if a <= start < b)})
+    return parts
+
+
+def _guide_phase_provider_clock(snapshot, sockets):
+    """Keep the H3 schedule owner when selected providers change the clock."""
+    footprints = (snapshot or {}).get("document", {}).get("footprints", {})
+    for row in (sockets or {}).get("lowerings", ()):
+        owner = row["provider"]
+        footprint = footprints.get(owner, {})
+        if (row["socket"] in {"sampler_wrap", "loop"} or footprint.get("self_clocking", False)
+                or any(write["surface"] == "object_patch:model_sampling" for write in footprint.get("writes", ()))):
+            raise ValueError(f"guides.phase: selected provider {owner!r} changes or owns the sampler clock; "
+                             "its float32 phase boundary contract is unavailable. Remove guide phase or deselect this provider.")
+
+
+def chain_guides(wf, guides, positive, latent, video_vae, audio_vae, *, video_shift=12.0,
+                 contribution_snapshot=None, sockets=None):
+    """H3 alone schedules active guide sets; the unphased chain stays direct."""
+    parts = _guide_phase_ranges(guides, video_shift)
+    media_cache, chain_cache = {}, {}
+    if not parts:
+        return _chain_guide_rows(wf, guides, tuple(range(len(guides))), positive, latent,
+                                 video_vae, audio_vae, media_cache, chain_cache)
+    _guide_phase_provider_clock(contribution_snapshot, sockets)
+    from vibecomfy.nodes.core import ConditioningCombine, ConditioningSetTimestepRange
+
+    combined = None
+    for index, part in enumerate(parts):
+        # AddGuide copies the first incoming row's guide list onto every row.
+        # Build each active set from the SAME unscheduled positive, then range
+        # and combine. Adding guides after combining would leak across phases.
+        active = _chain_guide_rows(wf, guides, part["guides"], positive, latent,
+                                   video_vae, audio_vae, media_cache, chain_cache)
+        ranged = ConditioningSetTimestepRange(conditioning=active,
+                    start=part["range"][0], end=part["range"][1], _id=f"guide_phase_{index}").out("CONDITIONING")
+        combined = ranged if combined is None else ConditioningCombine(
+            conditioning_1=combined, conditioning_2=ranged, _id=f"guide_phase_join_{index}").out("CONDITIONING")
+    return combined
+
+
+def _chain_guide_rows(wf, guides, indices, positive, latent, video_vae, audio_vae, media_cache, chain_cache):
+    """Share loaders and unchanged guide prefixes across active sets."""
     from vibecomfy.nodes.core import LoadAudio, LoadImage, TrimAudioDuration
     from vibecomfy.nodes.videohelpersuite import VHS_LoadVideoFFmpeg
     from vibecomfy.templates import node
 
-    for index, guide in enumerate(guides):
+    prefix = ()
+    for index in indices:
+        guide = guides[index]
+        prefix += (index,)
+        if prefix in chain_cache:
+            positive = chain_cache[prefix]
+            continue
         binding = guide["binding"]
         modality = guide["modality"]
-        if modality == "image":
+        if binding in media_cache:
+            media = media_cache[binding]
+        elif modality == "image":
             loader = LoadImage(image="", _id=binding)
             field = "image"
             media = loader.out("IMAGE")
@@ -1115,19 +1234,23 @@ def chain_guides(wf, guides, positive, latent, video_vae, audio_vae):
                                       duration=guide["audio_crop"]["retained_samples"] / 48000).out("AUDIO")
         else:
             raise ValueError(f"unsupported timed guide modality {modality!r}")
-        wf.register_input(binding, binding, field, "", type="CHOICE", default="", required=True, media_semantics=modality)
+        if binding not in media_cache:
+            wf.register_input(binding, binding, field, "", type="CHOICE", default="", required=True, media_semantics=modality)
+            media_cache[binding] = media
         if modality == "audio":
             guide_inputs = {"audio": media, "audio_vae": audio_vae}
             names, types = ["audio", "audio_vae"], ["AUDIO", "VAE"]
         else:
             guide_inputs = {"image": media, "vae": video_vae}
             names, types = ["image", "vae"], ["IMAGE", "VAE"]
-        positive = node("MiniMaxH3AddGuide", _id=f"timed_guide_{index}", _outputs=("positive",),
+        node_id = f"timed_guide_{index}" if prefix == tuple(range(index + 1)) else "timed_guide_set_" + "_".join(map(str, prefix))
+        positive = node("MiniMaxH3AddGuide", _id=node_id, _outputs=("positive",),
                         _native_ports={"native_input_names": ["positive", "latent", "frame_idx", *names],
                                        "native_input_types": ["CONDITIONING", "LATENT", "INT", *types],
                                        "native_output_names": ["positive"], "native_output_types": ["CONDITIONING"]},
                         positive=positive, latent=latent, frame_idx=guide["resolved_frame"],
                         **guide_inputs).out("positive")
+        chain_cache[prefix] = positive
     return positive
 
 
@@ -1528,7 +1651,9 @@ def build_generation_workflow(inputs: GenerationInputs):
             selected = KSamplerSelect(sampler_name=sampler, _id="sampler")
             noise = RandomNoise(noise_seed=seed, _id="noise")
             positive = chain_guides(wf, inputs.guides, state["positive"], state["target"].out("LATENT"),
-                                    state["video_vae"].out("VAE"), state["audio"].out("audio_vae"))
+                                    state["video_vae"].out("VAE"), state["audio"].out("audio_vae"),
+                                    video_shift=video_shift, contribution_snapshot=inputs.contribution_snapshot,
+                                    sockets=sockets)
             if adapter_phase is not None:
                 start, end = adapter_phase
                 hook = CreateHookLoraModelOnly(

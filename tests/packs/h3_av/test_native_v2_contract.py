@@ -27,6 +27,137 @@ from astrid.packs.h3_av.shared.verify import VerificationError, verify_candidate
 PACK = Path(__file__).resolve().parents[3] / "astrid/packs/h3_av"
 
 
+@pytest.mark.parametrize("phase", [[0, 0.2], [0.3, 1], [0, 1]])
+def test_native_v2_guide_phase_schema_and_normalization(phase):
+    raw = {"version": 2, "prompt": "A scene.", "duration": 3, "settings": {}, "media": [
+        {"id": "guide", "asset": "guide.png", "role": "guide", "modality": "image",
+         "at": {"frame": 40}, "phase": phase}]}
+    jsonschema.validate(raw, json.loads((PACK / "schemas/request.v2.json").read_text()))
+    request = normalize_request(raw)
+    assert request.value["media"][0]["phase"] == phase
+    assert request.value["media"][0]["resolved_at"] == {"unit": "frames", "value": 40}
+    assert request.value["media"][0]["role"] == "guide"
+
+
+@pytest.mark.parametrize("phase", [None, "0,1", [], [0], [0, 0], [1, 0], [-0.1, 1],
+                                        [0, 1.1], [False, 1], [0, True], [0, "1"],
+                                        [float("nan"), 1], [0, float("inf")], [0, 10 ** 400]])
+def test_native_v2_guide_phase_invalid_request_names_field(phase):
+    from astrid.packs.h3_av.shared.request import H3RequestError
+
+    raw = {"version": 2, "prompt": "A scene.", "duration": 1, "settings": {}, "media": [
+        {"asset": "guide.png", "role": "guide", "modality": "image", "at": 0, "phase": phase}]}
+    with pytest.raises(H3RequestError, match=r"media\[0\].phase.*finite.*0 <= start < end <= 1"):
+        normalize_request(raw)
+
+
+@pytest.mark.parametrize("field,value", [("strength", 0.5), ("mask", {"full_frame": True}),
+                                          ("params", {"type": "pose"})])
+def test_native_v2_guide_phase_does_not_admit_control_fields(field, value):
+    from astrid.packs.h3_av.shared.request import H3RequestError
+
+    raw = {"version": 2, "prompt": "A scene.", "duration": 1, "settings": {}, "media": [
+        {"asset": "guide.png", "role": "guide", "modality": "image", "at": 0,
+         "phase": [0, 0.2], field: value}]}
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(raw, json.loads((PACK / "schemas/request.v2.json").read_text()))
+    with pytest.raises(H3RequestError, match="unsupported field"):
+        normalize_request(raw)
+
+
+@pytest.mark.parametrize("change,match", [
+    ({"phase": [0.4, 0.3]}, r"picture.phase.*0 <= start"),
+    ({"phase": [0, float("nan")]}, r"picture.phase.*finite"),
+    ({"phase": [0, 1e-12]}, r"picture.phase.*float32"),
+    ({"phase_lowering": "NKDMiniMaxGuides"}, r"phase_lowering.*H3 phase"),
+    ({"resolved_frame": 39}, "sealed measured binding"),
+])
+def test_native_v2_guide_phase_sealed_job_revalidates_schedule(tmp_path, change, match):
+    from copy import deepcopy
+    from astrid.packs.h3_av.shared.compile import compile_job
+    from tests.packs.h3_av.test_generation import _phase_guide_sealed_fixture
+
+    prepared = _phase_guide_sealed_fixture(tmp_path)
+    job = deepcopy(prepared["job"])
+    job["guides"][1].update(change)
+    bindings = {key: prepared[key] for key in ("assets", "occurrence_bindings", "request_digest")}
+    with pytest.raises(CompilationError, match=match):
+        compile_job(job, bindings, tmp_path / "refused")
+    assert not list((tmp_path / "refused").rglob("workflow.py"))
+
+
+def test_native_v2_guide_phase_legacy_sealed_rows_keep_unphased_graph(tmp_path):
+    from copy import deepcopy
+    from astrid.packs.h3_av.shared.compile import compile_job
+    from tests.packs.h3_av.test_socket_assembly import _api
+
+    image = tmp_path / "guide.png"
+    Image.new("RGB", (64, 64)).save(image)
+    prepared = prepare_request(normalize_request({"version": 2, "prompt": "A scene.", "duration": 1,
+        "media": [{"asset": "guide", "role": "guide", "modality": "image", "at": 0}]}),
+        asset_map={"guide": str(image)})
+    job = deepcopy(prepared["job"])
+    job["guides"][0].pop("phase")
+    job["guides"][0].pop("phase_lowering")
+    bindings = {key: prepared[key] for key in ("assets", "occurrence_bindings", "request_digest")}
+    historical = _api(compile_job(job, bindings, tmp_path / "historical"))
+    explicit = _api(compile_job(prepared["job"], bindings, tmp_path / "explicit"))
+    assert historical == explicit
+    assert not any(row["class_type"] == "ConditioningSetTimestepRange" for row in historical.values())
+
+
+def test_native_v2_guide_phase_public_sdk_and_cli_dry_run(tmp_path, monkeypatch, capsys):
+    """The real catalog and invocation preflight must admit the stock graph."""
+    from astrid.core.generation import cli, entries
+    from astrid.packs.vibecomfy import invocation_preflight
+    from astrid.sdk.generation import GenerationFacade
+    from tests.packs.h3_av.test_generation import _phase_guide_request, _phase_chain
+
+    raw, assets = _phase_guide_request(tmp_path)
+    request_path = tmp_path / "request.json"
+    request_path.write_text(json.dumps(raw))
+    observed, receipts = [], []
+    real_build = entries.build_entry
+    real_preflight = invocation_preflight.preflight_invocation
+
+    def capture_build(*args, **kwargs):
+        built = real_build(*args, **kwargs)
+        observed.append(built["workflow"].compile("api", run_inputs=built["bindings"]))
+        return built
+
+    def capture_preflight(*args, **kwargs):
+        receipt = real_preflight(*args, **kwargs)
+        receipts.append(receipt)
+        return receipt
+
+    monkeypatch.setattr(entries, "build_entry", capture_build)
+    monkeypatch.setattr(invocation_preflight, "preflight_invocation", capture_preflight)
+    result = GenerationFacade().video(entry="h3", placement="runpod", dry_run=True,
+                                      request=str(request_path), asset_map=assets)
+    assert result["status"] == "ready", result
+    assert result["issues"] == result["fixes"] == []
+    view = result["entry"]["build_plan"]["resolved_job_view"]
+    assert [row["phase"] for row in view["guides"]] == [[0, 1], [0, 0.2], [0.3, 1]]
+    assert [row["phase_lowering"] for row in view["guides"]] == ["full_pass", "stock_conditioning_ranges", "stock_conditioning_ranges"]
+    assert view["delivered_frame_count"] == 72
+    graph = observed[0]
+    assert [_phase_chain(graph, graph[f"guide_phase_{i}"]["inputs"]["conditioning"])[0] for i in range(3)] == [
+        [(4, "image"), (40, "image")], [(4, "image")], [(4, "image"), (0, "audio")]]
+    assert [row["phase"] for row in receipts] == ["dry-run"]
+    assert receipts[0]["api_digest"]
+    assert not any(row["class_type"] == "NKDMiniMaxGuides" for row in graph.values())
+
+    inputs_path = tmp_path / "inputs.json"
+    inputs_path.write_text(json.dumps({"request": str(request_path), "asset_map": assets}))
+    capsys.readouterr()
+    assert cli.main(["video", "--entry", "h3", "--placement", "runpod",
+                     "--inputs-json", str(inputs_path), "--dry-run", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "ready", payload
+    assert payload["entry"]["build_plan"]["resolved_job_view"]["guides"] == view["guides"]
+    assert [row["phase"] for row in receipts] == ["dry-run", "dry-run"]
+
+
 def _case(branch: str) -> dict[str, object]:
     if branch == "source_free":
         media = [{"id": "look", "asset": "look.png", "role": "reference", "modality": "image"}]

@@ -19,6 +19,413 @@ from astrid.packs.h3_av.shared.generation import generation_timing
 from astrid.packs.h3_av.shared.stages import _generation_intent
 
 
+def test_guide_phase_partitions_active_sets_without_changing_rows():
+    from copy import deepcopy
+    from astrid.packs.h3_av.shared.generation import _guide_phase_ranges
+
+    guides = [
+        {"id": "constant", "resolved_frame": 0},
+        {"id": "picture", "resolved_frame": 40, "phase": [0, 0.2]},
+        {"id": "sound", "resolved_frame": 0, "phase": [0.3, 1]},
+    ]
+    before = deepcopy(guides)
+    parts = _guide_phase_ranges(guides, 12.0)
+    assert [row["phase"] for row in parts] == [[0, 0.2], [0.2, 0.3], [0.3, 1]]
+    assert [row["guides"] for row in parts] == [(0, 1), (0,), (0, 2)]
+    assert parts[0]["range"] == [0, 0.1999994450804115]
+    assert parts[1]["range"] == [0.2, 0.29999974071971025]
+    assert parts[2]["range"] == [0.3, 1]
+    assert guides == before
+    assert _guide_phase_ranges([], 12.0) == []
+    assert _guide_phase_ranges([{}, {"phase": [0, 1]}], 0.01) == []
+
+
+def test_guide_phase_describe_reports_h3_stock_schedule():
+    from astrid.packs.h3_av.shared.generation import describe_capabilities
+
+    guide = describe_capabilities()["guide"]
+    assert guide["shared_fields"]["phase"] == {
+        "default": [0, 1], "clock": "denoising_progress",
+        "interval": "[start, end); end=1 includes the final boundary",
+        "status": "compiles", "writer": "h3_av", "lowering": "stock_conditioning_ranges",
+        "precision": "float32", "source_kind": "astrid_rule", "source_ref": "Plan 67 CS-3"}
+    assert guide["family"] == "Context"
+    assert not any("NKD" in name for row in guide["node_requirements"] for name in row["classes"])
+
+
+@pytest.mark.parametrize("phase", [None, [], [0], [0, 0], [1, 0], [-0.1, 1],
+                                        [0, 1.1], [False, 1], [0, "1"],
+                                        [float("nan"), 1], [0, float("inf")], [0, 10 ** 400]])
+def test_guide_phase_validation_names_the_field(phase):
+    from astrid.packs.h3_av.shared.generation import _guide_phase
+
+    with pytest.raises(ValueError, match=r"picture.phase.*0 <= start < end <= 1"):
+        _guide_phase(phase, label="picture.phase")
+
+
+@pytest.mark.parametrize("phase", [[0, 1e-12], [1 - 1e-12, 1], [0.2, 0.200000000001]])
+def test_guide_phase_refuses_unrepresentable_float32_intervals(phase):
+    from astrid.packs.h3_av.shared.generation import _guide_phase_ranges
+
+    with pytest.raises(ValueError, match=r"picture.phase.*float32.*[Ww]iden"):
+        _guide_phase_ranges([{"id": "picture", "phase": phase}], 12.0)
+
+
+@pytest.mark.parametrize("shift", [0.01, 0.2, 1.32, 16.03, 64.01])
+def test_guide_phase_refuses_stock_range_initial_sigma_overshoot(shift):
+    from astrid.packs.h3_av.shared.generation import _guide_phase_ranges
+
+    with pytest.raises(ValueError, match=r"picture.phase.*video_shift.*Remove.*phase"):
+        _guide_phase_ranges([{"id": "picture", "phase": [0, 0.2]}], shift)
+    assert _guide_phase_ranges([{"id": "picture"}], shift) == []
+
+
+@pytest.mark.engine_deps
+def test_guide_phase_actual_pinned_float32_sampler_boundaries(tmp_path):
+    """Real CPU res_multistep/predicate; no weights, GPU or fabricated sampler."""
+    import os
+    import subprocess
+    import sys
+    from astrid.packs.h3_av.shared.generation import _guide_phase_ranges
+
+    engine = Path(os.environ["ASTRID_H3_TESTKIT_ENGINE"])
+    manifest = json.loads((Path(__file__).resolve().parents[3] / "astrid/packs/h3_av/testkit/engine.json").read_text())
+    assert subprocess.check_output(["git", "-C", str(engine), "rev-parse", "HEAD"], text=True).strip() == manifest["comfyui"]["revision"]
+    assert not subprocess.check_output(["git", "-C", str(engine), "status", "--porcelain", "--untracked-files=no"], text=True).strip()
+    guides = [{"id": "constant"}, {"id": "picture", "phase": [0, 0.2]},
+              {"id": "sound", "phase": [0.3, 0.8]}]
+    payload = {str(shift): _guide_phase_ranges(guides, shift) for shift in (0.1, 1, 3, 12, 100)}
+    program = r'''
+import ast, json, struct, sys
+from pathlib import Path
+from types import SimpleNamespace
+engine, payload = Path(sys.argv[1]), json.loads(sys.argv[2])
+sys.path.insert(0, str(engine))
+import comfy.options
+comfy.options.enable_args_parsing(False)
+from comfy.cli_args import args
+args.cpu = True
+import torch
+import node_helpers
+from comfy import model_sampling, samplers
+from comfy.k_diffusion.sampling import sample_res_multistep
+assert torch.__version__ == '2.10.0+cpu'
+# nodes.py also imports unrelated audio-model dependencies. Load only these
+# exact pinned stock class ASTs with real node_helpers; sampler modules above
+# are actual imports, including the denoising loop and its temporal predicate.
+source = ast.parse((engine / 'nodes.py').read_text())
+classes = [row for row in source.body if isinstance(row, ast.ClassDef)
+           and row.name in {'ConditioningSetTimestepRange', 'ConditioningCombine'}]
+assert len(classes) == 2
+namespace = {'node_helpers': node_helpers}
+exec(compile(ast.Module(body=classes, type_ignores=[]), str(engine / 'nodes.py'), 'exec'), namespace)
+Range, Combine = namespace['ConditioningSetTimestepRange'], namespace['ConditioningCombine']
+def stock_rows(native, parts):
+    combined = []
+    for index, part in enumerate(parts):
+        value = [[torch.zeros((1, 1, 1)), {'tag': index, 'guides': part['guides']}]]
+        ranged = Range().set_range(value, *part['range'])[0]
+        combined = Combine().combine(combined, ranged)[0]
+    rows = [dict(values, model_conds={}, uuid=str(values['tag'])) for _, values in combined]
+    samplers.calculate_start_end_timesteps(SimpleNamespace(model_sampling=native), rows)
+    return rows
+latent = torch.zeros((1, 1, 1, 1), dtype=torch.float32)
+def active(rows, sigma):
+    return [row['tag'] for row in rows
+            if samplers.get_area_and_mult(row, latent, torch.tensor([sigma], dtype=torch.float32)) is not None]
+calls, boundaries = [], []
+for shift, parts in payload.items():
+    native = model_sampling.ModelSamplingAV()
+    native.set_parameters(shift=float(shift), audio_shift=3.)
+    rows = stock_rows(native, parts)
+    assert [row['guides'] for row in rows] == [[0, 1], [0], [0, 2], [0]]
+    class DiagnosticDenoiser:
+        inner_model = SimpleNamespace(model_patcher=SimpleNamespace(get_model_object=lambda _: native))
+        def __call__(self, x, timestep, **kwargs):
+            assert x.device.type == timestep.device.type == 'cpu'
+            assert x.dtype == timestep.dtype == torch.float32
+            chosen = [row['tag'] for row in rows if samplers.get_area_and_mult(row, x, timestep) is not None]
+            assert len(chosen) == 1, (shift, float(timestep[0]), chosen)
+            calls.append([shift, float(timestep[0]), chosen[0]])
+            return torch.zeros_like(x)
+    def sample(sigmas):
+        before = len(calls)
+        result = sample_res_multistep(DiagnosticDenoiser(), latent.clone(), sigmas,
+                                     disable=True, noise_sampler=lambda *a: torch.zeros_like(latent))
+        assert result.dtype == torch.float32 and torch.isfinite(result).all()
+        return [call[2] for call in calls[before:]]
+    for steps in (5, 8, 10, 20):
+        chosen = sample(samplers.simple_scheduler(native, steps))
+        assert len(chosen) == steps
+        if shift == '12' and steps == 10:
+            assert chosen == [0, 0, 1, 2, 2, 2, 2, 2, 3, 3]
+    assert active(rows, 1.) == [0] and active(rows, 0.) == [3]
+    for index, percent in enumerate((.2, .3, .8)):
+        sigma = torch.tensor(native.percent_to_sigma(percent), dtype=torch.float32)
+        points = [torch.nextafter(sigma, torch.tensor(float('inf'))).item(), sigma.item(),
+                  torch.nextafter(sigma, torch.tensor(float('-inf'))).item()]
+        expected = [index, index + 1, index + 1]
+        observed = [sample(torch.tensor([point, 0.], dtype=torch.float32))[0] for point in points]
+        assert observed == expected, (shift, percent, observed)
+        naive = stock_rows(native, [{'range': [0, percent], 'guides': []}, {'range': [percent, 1], 'guides': []}])
+        assert active(naive, sigma.item()) == [0, 1]  # negative control
+        boundaries.append([shift, percent, points, observed])
+# Demonstrate why the product refuses these selected shifts only when phased.
+for shift in (.01, .2, 1.32, 16.03, 64.01):
+    native = model_sampling.ModelSamplingAV()
+    native.set_parameters(shift=shift, audio_shift=3.)
+    assert native.sigmas[-1].item() > 1.
+    plain = {'model_conds': {}, 'uuid': 'plain', 'tag': 0}
+    bounded = stock_rows(native, [{'range': [0, 1], 'guides': []}])
+    assert active([plain], native.sigmas[-1].item()) == [0]
+    assert active(bounded, native.sigmas[-1].item()) == []
+print(json.dumps({'model_calls': len(calls), 'dtype': 'float32', 'device': 'cpu',
+                  'boundaries': boundaries, 'negative_controls': 15, 'overshoot_controls': 5}))
+'''
+    completed = subprocess.run([sys.executable, "-c", program, str(engine), json.dumps(payload)],
+                               text=True, capture_output=True, env={**os.environ, "CUDA_VISIBLE_DEVICES": ""})
+    (tmp_path / "actual-sampler.log").write_text(completed.stdout + completed.stderr)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    report = json.loads(completed.stdout.splitlines()[-1])
+    assert report["model_calls"] == 260
+    assert (report["dtype"], report["device"], report["negative_controls"], report["overshoot_controls"]) == ("float32", "cpu", 15, 5)
+
+
+def _phase_guide_request(tmp_path):
+    image, sound = tmp_path / "guide.png", tmp_path / "guide.wav"
+    Image.new("RGB", (64, 64), "blue").save(image)
+    _reference_media(sound, "audio")
+    return {"version": 2, "prompt": "A scene.", "duration": 3,
+            "output": {"size": [64, 64]}, "settings": {"turbo": {"enabled": False}},
+            "media": [
+                {"id": "constant", "asset": "picture", "role": "guide", "modality": "image", "at": 4},
+                {"id": "picture", "asset": "picture", "role": "guide", "modality": "image", "at": 40, "phase": [0, 0.2]},
+                {"id": "sound", "asset": "sound", "role": "guide", "modality": "audio", "at": 0, "phase": [0.3, 1]},
+            ]}, {"picture": str(image), "sound": str(sound)}
+
+
+def _phase_guide_sealed_fixture(tmp_path):
+    """Author compiler-input rows independently of public request admission."""
+    raw, assets = _phase_guide_request(tmp_path)
+    phases = [item.pop("phase", [0, 1]) for item in raw["media"]]
+    prepared = prepare_request(normalize_request(raw), asset_map=assets)
+    for row, phase in zip(prepared["job"]["guides"], phases):
+        row["phase"] = phase
+        row["phase_lowering"] = "full_pass" if phase == [0, 1] else "stock_conditioning_ranges"
+    return prepared
+
+
+def _phase_chain(api, wire):
+    """Follow actual emitted AddGuide edges back to unscheduled conditioning."""
+    rows = []
+    while api[wire[0]]["class_type"] == "MiniMaxH3AddGuide":
+        values = api[wire[0]]["inputs"]
+        rows.append((values["frame_idx"], "audio" if "audio" in values else "image"))
+        wire = values["positive"]
+    return list(reversed(rows)), wire
+
+
+def test_guide_phase_image_audio_stock_graph_sealed_view_and_noninterference(tmp_path):
+    from copy import deepcopy
+    from astrid.packs.h3_av.shared.stages import _resolved_job_view
+    from tests.packs.h3_av.test_socket_assembly import _api
+
+    raw, assets = _phase_guide_request(tmp_path)
+    prepared = prepare_request(normalize_request(raw), asset_map=assets)
+    before = deepcopy(prepared)
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "phased")
+    api = _api(compiled)
+    assert prepared == before
+    view = _resolved_job_view(prepared, compiled)
+    assert [row["phase"] for row in view["guides"]] == [[0, 1], [0, 0.2], [0.3, 1]]
+    assert [row["phase_lowering"] for row in view["guides"]] == ["full_pass", "stock_conditioning_ranges", "stock_conditioning_ranges"]
+    assert [row["resolved_frame"] for row in view["guides"]] == [4, 40, 0]
+    assert prepared["job"]["placed"] == prepared["job"]["conditioning"] == []
+    assert view["delivered_frame_count"] == 72
+    ranges = [api[f"guide_phase_{index}"]["inputs"] for index in range(3)]
+    assert [(row["start"], row["end"]) for row in ranges] == [
+        (0, 0.1999994450804115), (0.2, 0.29999974071971025), (0.3, 1)]
+    assert [_phase_chain(api, row["conditioning"])[0] for row in ranges] == [
+        [(4, "image"), (40, "image")], [(4, "image")], [(4, "image"), (0, "audio")]]
+    assert all(_phase_chain(api, row["conditioning"])[1] == ["target", 0] for row in ranges)
+    guide_nodes = [row["inputs"] for row in api.values() if row["class_type"] == "MiniMaxH3AddGuide"]
+    assert all(row["latent"] == ["target", 1] for row in guide_nodes)
+    assert all(("audio_vae" in row) != ("vae" in row) for row in guide_nodes)
+    audio = next(row for row in guide_nodes if "audio" in row)
+    assert api[audio["audio"][0]]["class_type"] == "TrimAudioDuration"
+    assert api["guide_2"]["class_type"] == "LoadAudio"
+    assert len([row for row in api.values() if row["class_type"] == "LoadAudio"]) == 1
+    guider = next(row for row in api.values() if row["class_type"] == "BasicGuider")
+    assert guider["inputs"]["conditioning"] == ["guide_phase_join_2", 0]
+    assert not any(row["class_type"] == "NKDMiniMaxGuides" for row in api.values())
+    assert not any("NKD" in name for name in compiled["workflow_inputs"])
+
+    # Change only one guide's phase. Other sealed guide rows, loaders, shared
+    # guide prefixes, target, model and sampler selection remain identical.
+    raw["media"][1]["phase"] = [0.1, 0.2]
+    changed = prepare_request(normalize_request(raw), asset_map=assets)
+    changed_api = _api(compile_preparation(changed, out_dir=tmp_path / "changed"))
+    assert [changed["job"]["guides"][i] for i in (0, 2)] == [prepared["job"]["guides"][i] for i in (0, 2)]
+    for key in ("placed", "conditioning", "grants", "canvas", "prompt", "sampling", "model", "branches"):
+        assert changed["job"][key] == prepared["job"][key]
+    for node_id in ("guide_0", "guide_1", "guide_2", "timed_guide_0", "target", "model", "schedule", "sampler", "noise"):
+        assert changed_api[node_id] == api[node_id]
+
+
+def test_guide_phase_unphased_fast_path_is_identical_for_explicit_default():
+    from copy import deepcopy
+    from astrid.packs.h3_av.shared.generation import build_generation_workflow, guide_crop
+
+    inputs = generation_inputs_from_bindings(references=[], prompt="A scene.", frames=72,
+        model="minimax_h3_ref2va_pruned_int8_convrot.safetensors", steps=8, seed=1)
+    guides = tuple({"id": name, "binding": f"guide_{index}", "modality": modality,
+                    "resolved_frame": frame, "source_range": source,
+                    **guide_crop(modality, frame, source, 72, label=name)}
+                   for index, (name, modality, frame, source) in enumerate([
+                       ("picture", "image", 40, [0, 1]), ("sound", "audio", 0, [0, 48000])]))
+    before = deepcopy(guides)
+    values = {"guide_0": "guide.png", "guide_1": "guide.wav"}
+    implicit = build_generation_workflow(replace(inputs, guides=guides)).compile("api", run_inputs=values)
+    explicit = build_generation_workflow(replace(inputs, guides=tuple({**row, "phase": [0, 1]} for row in guides))).compile("api", run_inputs=values)
+    assert explicit == implicit
+    assert guides == before
+    assert not any(row["class_type"] == "ConditioningSetTimestepRange" for row in implicit.values())
+    assert implicit["timed_guide_1"]["inputs"]["positive"] == ["timed_guide_0", 0]
+    guider = next(row for row in implicit.values() if row["class_type"] == "BasicGuider")
+    assert guider["inputs"]["conditioning"] == ["timed_guide_1", 0]
+
+
+def test_guide_phase_stock_assembler_active_sets_and_adapter_hooks():
+    from astrid.packs.h3_av.shared.generation import build_generation_workflow, guide_crop, CHARACTER_SWAP_ID
+
+    inputs = generation_inputs_from_bindings(references=[], prompt="A scene.", frames=72,
+        model="minimax_h3_ref2va_pruned_int8_convrot.safetensors", steps=8, seed=1)
+    guides = tuple({"id": name, "binding": f"guide_{index}", "modality": modality,
+                    "resolved_frame": frame, "source_range": source, "phase": phase,
+                    **guide_crop(modality, frame, source, 72, label=name)}
+                   for index, (name, modality, frame, source, phase) in enumerate([
+                       ("constant", "image", 4, [0, 1], [0, 1]),
+                       ("picture", "image", 40, [0, 1], [0, 0.2]),
+                       ("sound", "audio", 0, [0, 48000], [0.3, 1])]))
+    inputs = replace(inputs, guides=guides,
+        model={**inputs.model, "adapter": {"id": CHARACTER_SWAP_ID, "strength": 0.7, "phase": [0.1, 0.8]}})
+    api = build_generation_workflow(inputs).compile("api", run_inputs={
+        "guide_0": "constant.png", "guide_1": "picture.png", "guide_2": "sound.wav"})
+    assert [_phase_chain(api, api[f"guide_phase_{i}"]["inputs"]["conditioning"])[0] for i in range(3)] == [
+        [(4, "image"), (40, "image")], [(4, "image")], [(4, "image"), (0, "audio")]]
+    assert api["character_swap_phase_conditioning"]["inputs"]["cond_NEW"] == ["guide_phase_join_2", 0]
+    assert api["character_swap_phase_start"]["inputs"]["start_percent"] == 0.1
+    assert api["character_swap_phase_end"]["inputs"]["start_percent"] == 0.8
+    assert not any(row["class_type"] == "NKDMiniMaxGuides" for row in api.values())
+    assert len([row for row in api.values() if row["class_type"] == "LoadAudio"]) == 1
+
+
+def test_guide_phase_empty_active_stretch_keeps_original_conditioning():
+    from astrid.packs.h3_av.shared.generation import build_generation_workflow, guide_crop
+
+    inputs = generation_inputs_from_bindings(references=[], prompt="A scene.", frames=72,
+        model="minimax_h3_ref2va_pruned_int8_convrot.safetensors", steps=8, seed=1)
+    guide = {"id": "picture", "binding": "guide_0", "modality": "image", "resolved_frame": 40,
+             "source_range": [0, 1], "phase": [0, 0.2],
+             **guide_crop("image", 40, [0, 1], 72, label="picture")}
+    api = build_generation_workflow(replace(inputs, guides=(guide,))).compile(
+        "api", run_inputs={"guide_0": "guide.png"})
+    assert _phase_chain(api, api["guide_phase_0"]["inputs"]["conditioning"]) == ([(40, "image")], ["target", 0])
+    assert api["guide_phase_1"]["inputs"]["conditioning"] == ["target", 0]
+    assert api["guide_phase_1"]["inputs"]["end"] == 1
+
+
+def test_guide_phase_sealed_noninterference_preserves_other_emitted_rows(tmp_path):
+    from copy import deepcopy
+    from astrid.packs.h3_av.shared.compile import compile_job
+    from tests.packs.h3_av.test_socket_assembly import _api
+
+    prepared = _phase_guide_sealed_fixture(tmp_path)
+    job = prepared["job"]
+    bindings = {key: prepared[key] for key in ("assets", "occurrence_bindings", "request_digest")}
+    api = _api(compile_job(job, bindings, tmp_path / "original"))
+    changed = deepcopy(job)
+    changed["guides"][1]["phase"] = [0.1, 0.2]
+    changed_api = _api(compile_job(changed, bindings, tmp_path / "changed"))
+    assert [changed["guides"][i] for i in (0, 2)] == [job["guides"][i] for i in (0, 2)]
+    for node_id in ("guide_0", "guide_2", "timed_guide_0", "timed_guide_set_0_2"):
+        assert changed_api[node_id] == api[node_id]
+    assert api["timed_guide_set_0_2"]["inputs"]["audio_vae"] == changed_api["timed_guide_set_0_2"]["inputs"]["audio_vae"]
+    # Adding a phase to picture changes which cumulative chain contains sound,
+    # but not sound's authored row or any emitted media/latent/VAE/frame value.
+    without_phase = deepcopy(job)
+    without_phase["guides"][1].pop("phase")
+    without_phase["guides"][1]["phase_lowering"] = "full_pass"
+    plain_api = _api(compile_job(without_phase, bindings, tmp_path / "without-phase"))
+    assert [without_phase["guides"][i] for i in (0, 2)] == [job["guides"][i] for i in (0, 2)]
+    sound = api["timed_guide_set_0_2"]["inputs"]
+    plain_sound = plain_api["timed_guide_2"]["inputs"]
+    assert {key: value for key, value in sound.items() if key != "positive"} == {
+        key: value for key, value in plain_sound.items() if key != "positive"}
+
+
+@pytest.mark.parametrize("socket", ["model", "conditioning", "guider"])
+def test_guide_phase_preserves_admitted_provider_and_branch_paths(tmp_path, monkeypatch, socket):
+    from astrid.packs.h3_av.shared.compile import compile_job
+    from tests.packs.h3_av.test_socket_assembly import _admit_fixture, _api, _socket_inputs, _socket_provider
+
+    prepared = _phase_guide_sealed_fixture(tmp_path)
+    prepared["job"]["branches"] = [{"id": "left", "encoder": "Omni"}, {"id": "right", "encoder": "Omni"}]
+    job, bindings = _admit_fixture(prepared, _socket_inputs(monkeypatch, _socket_provider(socket)))
+    compiled = compile_job(job, bindings, tmp_path / "compiled")
+    api = _api(compiled)
+    socket_id = f"socket_fixture_{socket}_apply"
+    root = [socket_id, 0] if socket == "conditioning" else ["branch_join_1", 0]
+    assert all(_phase_chain(api, api[f"guide_phase_{i}"]["inputs"]["conditioning"])[1] == root for i in range(3))
+    if socket == "model":
+        assert api["schedule"]["inputs"]["model"] == [socket_id, 0]
+    if socket == "guider":
+        assert api[socket_id]["inputs"]["conditioning_in"] == ["guide_phase_join_2", 0]
+        sampler = next(row for row in api.values() if row["class_type"] == "SamplerCustomAdvanced")
+        assert sampler["inputs"]["guider"] == [socket_id, 0]
+    assert compiled["contribution_snapshot_digest"] == job["contribution_snapshot"]["digest"]
+    assert compiled["socket_assembly"]["receipt_labels"]["combination_status"] == "untested"
+    assert not any(row["class_type"] == "NKDMiniMaxGuides" for row in api.values())
+
+
+@pytest.mark.parametrize("socket,footprint", [
+    ("sampler_wrap", {}), ("loop", {}),
+    ("model", {"self_clocking": True}),
+    ("model", {"writes": [{"surface": "object_patch:model_sampling"}]}),
+])
+def test_guide_phase_refuses_competing_clock_only_for_phased_requests(socket, footprint):
+    from astrid.packs.h3_av.shared.generation import _guide_phase_provider_clock
+
+    with pytest.raises(ValueError, match=r"guides.phase.*fixture.*Remove guide phase"):
+        _guide_phase_provider_clock({"document": {"footprints": {"fixture": footprint}}},
+                                    {"lowerings": [{"provider": "fixture", "socket": socket}]})
+    _guide_phase_provider_clock({"document": {"footprints": {"fixture": {"writes": []}}}},
+                                {"lowerings": [{"provider": "fixture", "socket": "model"}]})
+
+
+@pytest.mark.parametrize("socket", ["sampler_wrap", "loop"])
+def test_guide_phase_clock_provider_refusal_preserves_unphased_sealed_compile(tmp_path, monkeypatch, socket):
+    from astrid.packs.h3_av.shared.compile import compile_job
+    from tests.packs.h3_av.test_socket_assembly import _admit_fixture, _api, _socket_inputs, _socket_provider
+
+    image = tmp_path / "guide.png"
+    Image.new("RGB", (64, 64)).save(image)
+    raw = {"version": 2, "duration": 1, "prompt": "A scene.", "output": {"size": [64, 64]},
+           "settings": {"turbo": {"enabled": False}}, "media": [
+               {"id": "picture", "asset": "guide", "role": "guide", "modality": "image", "at": -1}]}
+    provider = _socket_inputs(monkeypatch, _socket_provider(socket))
+    prepared = prepare_request(normalize_request(raw), asset_map={"guide": str(image)})
+    job, bindings = _admit_fixture(prepared, provider)
+    plain = _api(compile_job(job, bindings, tmp_path / "plain"))
+    assert not any(row["class_type"] == "ConditioningSetTimestepRange" for row in plain.values())
+    prepared = prepare_request(normalize_request(raw), asset_map={"guide": str(image)})
+    prepared["job"]["guides"][0].update(phase=[0.3, 1], phase_lowering="stock_conditioning_ranges")
+    job, bindings = _admit_fixture(prepared, provider)
+    with pytest.raises(CompilationError, match=rf"guides.phase.*fixture.{socket}.*Remove guide phase"):
+        compile_job(job, bindings, tmp_path / "refused")
+    assert not list((tmp_path / "refused").rglob("workflow.py"))
+
+
 def _compile_admitted_request(request, files: dict[str, Path], destination: Path) -> dict:
     prepared = prepare_request(request, asset_map={name: str(path) for name, path in files.items()})
     return compile_preparation(prepared, out_dir=destination)
