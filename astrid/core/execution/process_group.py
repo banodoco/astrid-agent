@@ -753,9 +753,6 @@ def _tree_census_complete(process, snapshot, *, phase="tree-coverage") -> bool:
     return True if complete else refuse()
 
 
-_LINUX_CHANGED_DURING_RECORD = "Linux process incarnation, effective UID or topology changed during observation"
-
-
 def _can_refresh_bound_launch_transition(process, snapshot) -> bool:
     """Permit one new observation of a retained, unreaped launch transition.
 
@@ -769,8 +766,7 @@ def _can_refresh_bound_launch_transition(process, snapshot) -> bool:
             or custody.process is not process or custody._uncertain is not None
             or process.returncode is not None or linux_birth_scope(birth) is None
             or not isinstance(snapshot, _Census) or snapshot.status != "partial"
-            or snapshot.unknown.get(pid) not in {
-                "Linux process incarnation or topology changed across census", _LINUX_CHANGED_DURING_RECORD}
+            or snapshot.unknown.get(pid) != "Linux process incarnation or topology changed across census"
             or pid in snapshot or pid in snapshot.topology or pid in snapshot.unverified_parents
             or pid in snapshot.exited or pid in snapshot.outside_scope
             or pid in snapshot.identity_unavailable
@@ -1407,10 +1403,9 @@ def _observe_tree(process: subprocess.Popen, *, deadline: float | None = None,
     # for the exact retained transition, with no first-sample child evidence.
     bound = getattr(process, "_astrid_process_birth", None)
     if (sys.platform.startswith("linux") and process.pid not in snapshot
-            # A previously live root uses the retained-child wait below unless
-            # the provider observed a transition within its own row read.
-            and (not getattr(process, "_astrid_live_root_observed", False)
-                 or getattr(snapshot, "unknown", {}).get(process.pid) == _LINUX_CHANGED_DURING_RECORD)
+            # A successfully observed live root has the original, independent
+            # retained-child wait route below. Do not intercept or reap it here.
+            and not getattr(process, "_astrid_live_root_observed", False)
             and getattr(snapshot, "exited", {}).get(process.pid) != bound
             and (deadline is None or time.monotonic() < deadline)
             and _can_refresh_bound_launch_transition(process, snapshot)):
