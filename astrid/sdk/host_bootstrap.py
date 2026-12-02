@@ -865,6 +865,12 @@ def _ps_command(pid: int) -> str:
 
 def _group_survivors(pgid: int, *, leader_birth: str | None = None, leader_clocks=None) -> list[int]:
     """Live members of *pgid* (this process excluded)."""
+    if sys.platform.startswith("linux") and leader_birth is None:
+        from astrid.core.execution.process_group import process_birth_identity
+
+        # This query's first selected native observation supplies its original
+        # clock. A historical journal birth must never acquire a later clock.
+        leader_birth = process_birth_identity(pgid) or None
     try:
         census = _process_snapshot()
     except CleanupUncertainError as exc:

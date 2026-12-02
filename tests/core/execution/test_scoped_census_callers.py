@@ -318,3 +318,51 @@ def test_retained_launch_cannot_borrow_the_later_observer_scope(tmp_path):
     assert not groups._tree_census_complete(process, sample)
     owner._linux_birth_clocks.clear()
     assert not groups._tree_census_complete(process, sample)
+@pytest.mark.parametrize("fault", ["none", "younger", "private", "unknown", "missing-original-clock",
+                                    "historical-birth", "clock-changed"])
+def test_host_group_query_captures_its_first_selected_birth_before_census(monkeypatch, fault):
+    sample = groups._Census({100: groups._ProcessInfo(100, 50, 100, BIRTH, uid=501, session=100)})
+    sample.topology_scope = {"boot_id": "scope-boot", "pidns_inode": 42}
+    sample.topology_clock = dict(CLOCK)
+    sample.observer = {"pid": 50, "birth": BIRTH.replace("ticks:100", "ticks:50"),
+                       "clock": dict(CLOCK), "pgid": 50, "session": 50}
+    sample.identity_unavailable[80] = "Linux PID namespace observation unavailable"
+    sample.topology[80] = {"pid": 80, "parent_pid": 1, "process_group": 80, "session_id": 80,
+                           "start_ticks": "80", "kind": "live"}
+    if fault == "younger":
+        sample.topology[80]["start_ticks"] = "101"
+    elif fault == "private":
+        sample.topology[80]["session_id"] = 100
+    elif fault == "unknown":
+        sample.status = "partial"
+        sample.unknown[200] = "truly unclassified"
+    cache = {(100, BIRTH): None} if fault == "missing-original-clock" else {}
+    monkeypatch.setattr(groups, "_linux_observed_birth_clocks", cache)
+    reads = []
+    def identity(pid):
+        assert pid == 100
+        reads.append("identity")
+        return {"pid": 100, "parent_pid": 50, "process_group": 100, "session_id": 100,
+                "birth_id": BIRTH, "uid": 501}
+    monkeypatch.setattr(groups, "scoped_linux_identity", identity)
+    if fault == "clock-changed":
+        clocks = iter([dict(CLOCK), {**CLOCK, "time_ns_inode": 8}])
+        monkeypatch.setattr(groups, "_read_linux_clock", lambda: next(clocks))
+    else:
+        monkeypatch.setattr(groups, "_read_linux_clock", lambda: dict(CLOCK))
+    def census():
+        reads.append("census")
+        return sample
+    monkeypatch.setattr(host_bootstrap, "_process_snapshot", census)
+    options = {"leader_birth": BIRTH} if fault == "historical-birth" else {}
+    if fault == "none":
+        assert host_bootstrap._group_survivors(100, **options) == [100]
+        assert reads[:2] == ["identity", "census"]
+        assert cache[(100, BIRTH)] == CLOCK
+    else:
+        with pytest.raises(host_bootstrap.PackHostBootstrapError, match="census incomplete"):
+            host_bootstrap._group_survivors(100, **options)
+        if fault == "historical-birth":
+            assert reads == ["census"] and not cache
+        elif fault in {"missing-original-clock", "clock-changed"}:
+            assert cache[(100, BIRTH)] is None
