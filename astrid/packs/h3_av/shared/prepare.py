@@ -2023,6 +2023,8 @@ def prepare_request(
         selected = prefix.get("resolved_range") if prefix else None
         continuation = bool(prefix and isinstance(selected, list) and len(selected) == 2
             and prefix.get("resolved_at", {}).get("value") == 0
+            and not any(edit.get("stream") == "video" and edit.get("action") == "generate"
+                        for edit in prefix.get("edit", ()))
             and selected[1] - selected[0] < Fraction(request.value["duration"]) * 24)
         if not request.value["media"]:
             warnings.append({"limit": "text_only_documented_use", "message": "Text-only generation is outside the documented use of the Ref2VA checkpoint."})
