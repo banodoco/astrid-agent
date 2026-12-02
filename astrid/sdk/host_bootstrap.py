@@ -885,7 +885,7 @@ def _group_survivors(pgid: int, *, leader_birth: str | None = None, leader_clock
             raise PackHostBootstrapError("legacy or unscoped host journal is diagnostic only")
         root = census.get(pgid)
         birth = leader_birth or (root.birth if root is not None else None)
-        if not _registered_group_census_complete(census, pgid, birth, clocks=leader_clocks):
+        if not _registered_group_census_complete(census, pgid, birth, clocks=leader_clocks, caller="members"):
             raise PackHostBootstrapError(_census_message("process group census incomplete", census))
     leader = census.get(pgid)
     observed_leader_birth = (str(leader.birth) if leader is not None else

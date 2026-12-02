@@ -472,7 +472,7 @@ def _signal_linux_observed_group(pgid: int, signum: int, leader_birth: str, *, c
     if linux_birth_scope(leader_birth) is None:
         raise OSError("legacy or unscoped process group journal cannot authorize signalling")
     snapshot = _process_snapshot()
-    if not _registered_group_census_complete(snapshot, pgid, leader_birth, clocks=clocks):
+    if not _registered_group_census_complete(snapshot, pgid, leader_birth, clocks=clocks, caller="signal"):
         raise OSError(_census_message("process group census incomplete", snapshot))
     members = {pid: row for pid, row in snapshot.items() if row.pgid == pgid}
     if not members:

@@ -124,3 +124,70 @@ def test_registered_group_inbound_edge_keeps_refusals(registered, monkeypatch, f
         monkeypatch.setattr(groups, "scoped_linux_identity", identity)
     assert not groups._registered_group_census_complete(sample, pid, BIRTH, clocks=clocks)
     assert sample.outside_scope[pid] == "unverified parent edge"
+
+
+@pytest.mark.parametrize("caller", ["members", "signal"])
+@pytest.mark.parametrize("fault,stage", [
+    ("missing-clock", "original_clock_missing"),
+    ("root-unknown", "registered_coverage_or_root_classification"),
+    ("wrong-group", "root_topology"),
+    ("other-unknown", "remaining_coverage"),
+    ("native-missing", "native_root"),
+])
+def test_registered_group_reports_refusal_without_granting_authority(
+        registered, monkeypatch, capsys, caller, fault, stage):
+    import json
+
+    sample, pid, native = registered
+    clocks = {(pid, BIRTH): dict(CLOCK)}
+    secret = "secret-sentinel-must-not-be-printed"
+    signals = []
+    monkeypatch.setattr(helpers.platform, "signal_process", lambda *args: signals.append(args))
+    if fault == "missing-clock":
+        clocks.clear()
+    elif fault == "root-unknown":
+        sample.unknown[pid] = secret
+    elif fault == "wrong-group":
+        sample[pid] = groups._ProcessInfo(pid, 1, 1, BIRTH, uid=501, session=pid)
+    elif fault == "other-unknown":
+        sample.unknown[pid + 1] = secret
+    elif fault == "native-missing":
+        monkeypatch.setattr(groups, "scoped_linux_identity", lambda _: None)
+    if caller == "members":
+        with pytest.raises(host_bootstrap.PackHostBootstrapError, match="process group census incomplete"):
+            host_bootstrap._group_survivors(pid, leader_birth=BIRTH, leader_clocks=clocks)
+    else:
+        with pytest.raises(OSError, match="process group census incomplete"):
+            helpers._signal_linux_observed_group(pid, helpers.platform.TERM, BIRTH, clocks=clocks)
+    raw = capsys.readouterr().err
+    record = json.loads(raw)
+    assert record["diagnostic"] == "astrid.registered_group_census_refusal"
+    assert record["caller"] == caller and record["stage"] == stage
+    assert record["root_outside_edge"] is True
+    assert record["original_clock"] is (fault != "missing-clock")
+    assert record["clock_equal"] is (fault != "missing-clock")
+    assert secret not in raw and BIRTH not in raw
+    assert "pid" not in record and "birth" not in record
+    assert not signals and sample.outside_scope[pid] == "unverified parent edge"
+
+
+def test_registered_group_refusal_diagnostic_output_failure_keeps_refusal(registered, monkeypatch):
+    sample, pid, native = registered
+    def failed_print(*args, **kwargs):
+        raise OSError("closed stderr")
+    monkeypatch.setattr(groups, "print", failed_print, raising=False)
+    assert not groups._registered_group_census_complete(sample, pid, BIRTH, clocks={}, caller="members")
+    assert sample.outside_scope[pid] == "unverified parent edge"
+
+
+def test_registered_group_success_no_diagnostic_or_extra_native_reads(registered, monkeypatch, capsys):
+    sample, pid, native = registered
+    reads = []
+    def identity(p):
+        reads.append(p)
+        return dict(native) if p == pid else None
+    monkeypatch.setattr(groups, "scoped_linux_identity", identity)
+    assert groups._registered_group_census_complete(
+        sample, pid, BIRTH, clocks={(pid, BIRTH): dict(CLOCK)}, caller="members")
+    assert reads == [pid, pid]
+    assert capsys.readouterr().err == ""
