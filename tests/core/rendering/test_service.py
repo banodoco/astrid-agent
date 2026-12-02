@@ -844,6 +844,26 @@ def test_hype_mp4_default_output_name_is_preserved(tmp_path: Path) -> None:
     assert payload["sha256"] == hashlib.sha256(output.read_bytes()).hexdigest()
 
 
+def test_service_adds_profile_suffix_to_bare_output_name(tmp_path: Path) -> None:
+    transport = FakeTransport()
+    service = _service(tmp_path, transport)
+    output = tmp_path / "published" / "recast-cut-r16.mp4"
+
+    service.render_request(
+        replace(_request(tmp_path), output_name="recast-cut-r16"),
+        selector="rendering.ffmpeg",
+        out_path=output,
+    )
+
+    render_payloads = [
+        payload
+        for verb, backend, payload in transport.payloads
+        if verb == "render" and backend == "rendering.ffmpeg"
+    ]
+    assert len(render_payloads) == 1
+    assert render_payloads[0]["output_name"] == "recast-cut-r16.mp4"
+
+
 @pytest.mark.parametrize(
     (
         "selector",
