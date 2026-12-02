@@ -38,7 +38,11 @@ from typing import Any
 from astrid.core.cli.domain_product import family_parsers
 
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
-EXCLUDED = {("preferences", "checkin"), ("preferences", "edit")}
+EXCLUDED = {
+    ("preferences", "checkin"),
+    ("preferences", "edit"),
+    ("generate", "requirements"),  # The Release 16 preview is CLI-only.
+}
 TIMEOUT = float(os.environ.get("ASTRID_MCP_TIMEOUT", "900"))
 
 
@@ -49,6 +53,8 @@ def log(message: str) -> None:
 # --- tools from the CLI parsers ---------------------------------------------
 
 def _leaves(parser: argparse.ArgumentParser, path: tuple[str, ...], summary: str):
+    if path[:2] in EXCLUDED:
+        return
     subs = [a for a in parser._actions if isinstance(a, argparse._SubParsersAction)]
     if not subs:
         yield path, parser, summary
@@ -113,8 +119,6 @@ def _tools_for_parsers(parsers) -> dict[str, dict[str, Any]]:
     tools: dict[str, dict[str, Any]] = {}
     for family, parser in parsers.items():
         for path, leaf, summary in _leaves(parser, (family,), ""):
-            if path[:2] in EXCLUDED:
-                continue
             properties: dict[str, Any] = {}
             required: list[str] = []
             args: list[dict[str, Any]] = []
