@@ -38,7 +38,8 @@ tool calls. Reference role lines precede the caller's prompt as a short
 preamble in the tool prompt.
 
 Count is 1–4; default timeout is 600 seconds per image. `size`, `quality` and
-`background` are prompt hints, not guaranteed pixel or alpha controls.
+`background` are prompt hints. Explicit `WxH` sizes are also center-cropped
+and resized to the requested dimensions; alpha remains a hint.
 The task uses the host broker with declared OpenAI/ChatGPT routes and an
 enforced 512 MiB scratch / 257 MiB output envelope. Codex auth is copied with
 private permissions into attempt scratch and removed at completion; generated

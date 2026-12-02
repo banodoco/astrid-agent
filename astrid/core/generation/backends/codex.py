@@ -22,6 +22,7 @@ from typing import Any
 from astrid.core.generation.backends.base import (
     BackendAdapter,
     GenerationResult,
+    parse_dimension_pair,
     split_feature_support,
 )
 from astrid.core.model_catalog.schema import ModelEntry
@@ -169,10 +170,13 @@ class CodexBackend(BackendAdapter):
                 + _diagnostic_tail(_stdout + "\n" + _stderr)
             )
 
-        image_paths = [
-            self._copy_output(src, out_dir)
-            for src in source_paths
-        ]
+        size = _requested_size(params)
+        image_paths = []
+        output_metadata = []
+        for src in source_paths:
+            dst = self._copy_output(src, out_dir)
+            image_paths.append(dst)
+            output_metadata.append(_conform_image(dst, size) if size else {})
         duration_ms = int((time.monotonic() - t0) * 1000)
         applied, dropped = split_feature_support(params, mode_spec.supports)
         return GenerationResult(
@@ -183,6 +187,7 @@ class CodexBackend(BackendAdapter):
             applied_features=applied,
             request_id=session_id,
             source_urls=[str(path) for path in source_paths],
+            output_metadata=output_metadata,
             error=None,
             backend_metadata={
                 **backend_metadata,
@@ -405,6 +410,28 @@ class CodexBackend(BackendAdapter):
         return dst
 
 
+def _requested_size(params: dict[str, Any]) -> tuple[int, int] | None:
+    size = parse_dimension_pair(params.get("size"))
+    if size and (size[0] <= 0 or size[1] <= 0):
+        raise ValueError("Codex image dimensions must be positive")
+    return size
+
+
+def _conform_image(path: Path, size: tuple[int, int]) -> dict[str, Any]:
+    from PIL import Image, ImageOps
+
+    with Image.open(path) as image:
+        source_size = image.size
+        conformed = ImageOps.fit(image, size, method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
+        conformed.save(path, format="PNG")
+    return {
+        "requested_size": list(size),
+        "delivered_size": list(size),
+        "source_size": list(source_size),
+        "conform": "center_crop+resize",
+    }
+
+
 def _build_codex_prompt(params: dict[str, Any]) -> str:
     caller_prompt = str(params.get("prompt") or "")
     prompt = caller_prompt if params.get("prompt_mode", "agent") == "verbatim" else caller_prompt.strip()
@@ -463,8 +490,13 @@ def _build_codex_prompt(params: dict[str, Any]) -> str:
             "do not reopen the attachment files through referenced_image_paths."
         )
 
+    size = _requested_size(params)
+    size_hint = SIZE_HINTS.get(str(params.get("size") or "auto"), "")
+    if size and not size_hint:
+        orientation = "widescreen" if size[0] > size[1] else "portrait" if size[0] < size[1] else "square"
+        size_hint = f"Use a {size[0] / size[1]:.2f}:1 {orientation} aspect ratio."
     hints = [
-        SIZE_HINTS.get(str(params.get("size") or "auto"), ""),
+        size_hint,
         QUALITY_HINTS.get(str(params.get("quality") or "auto"), ""),
         BACKGROUND_HINTS.get(str(params.get("background") or "auto"), ""),
     ]

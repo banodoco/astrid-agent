@@ -168,6 +168,9 @@ class GenerationResult:
     #: Optional managed diagnostic artifact staged by a backend.
     diagnostics_path: Path | None = None
 
+    #: Per-output backend metadata, aligned with image_paths.
+    output_metadata: list[dict[str, Any]] = field(default_factory=list)
+
     @property
     def ok(self) -> bool:
         """A generation succeeded exactly when it carries no :class:`ExecError`."""
@@ -199,6 +202,7 @@ class GenerationResult:
             "source_urls": (
                 list(self.source_urls) if self.source_urls is not None else None
             ),
+            "output_metadata": self.output_metadata,
             "error": _exec_error_to_json_safe(self.error),
             "manifest": self.manifest,
             "run_dir": str(self.run_dir) if self.run_dir is not None else None,
@@ -250,6 +254,7 @@ class GenerationResult:
                 if data.get("source_urls") is not None
                 else None
             ),
+            output_metadata=list(data.get("output_metadata", [])),
             error=error,
             manifest=data.get("manifest"),
             run_dir=run_dir,
