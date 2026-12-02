@@ -63,6 +63,31 @@ def test_first_tool_archive_creates_its_missing_parent(tmp_path, monkeypatch):
     assert not destination.with_name("bun.download").exists()
 
 
+def test_download_error_names_sanitized_url_and_chains_http_error(tmp_path, monkeypatch):
+    url = "https://secret-user:secret-pass@example.invalid/releases/tool.tar.gz?token=secret"
+    original = tools.urllib.error.HTTPError(url, 403, "Forbidden", {}, None)
+
+    def blocked(_request, *, timeout):
+        assert timeout == 120
+        raise original
+
+    # download imports its opener locally, so patch the source helper module.
+    from astrid.installer import tls_fallback
+
+    monkeypatch.setattr(tls_fallback, "urlopen_with_tls_fallback", blocked)
+    with pytest.raises(tools.urllib.error.URLError) as failure:
+        tools.download(url, tmp_path / "tool.tar.gz")
+
+    message = str(failure.value)
+    assert "example.invalid" in message
+    assert "/releases/tool.tar.gz" in message
+    assert "403" in message
+    assert "secret-user" not in message
+    assert "secret-pass" not in message
+    assert "token=secret" not in message
+    assert failure.value.__cause__ is original
+
+
 def manifest():
     value = {
         "schema_version": 1,
