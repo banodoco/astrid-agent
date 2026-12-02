@@ -9,8 +9,8 @@ only by census (e.g. one that left the group with ``setsid``) is reported, not
 signalled.
 
 Runtime retains a Windows Job Object for the whole scope. POSIX cleanup uses
-the unreaped group where available; after a caller reaps its leader, recovery
-binds individual native identities after reconciling the original birth.
+the unreaped group where available. Linux scope wait/poll report the leader's
+exit without retiring that group anchor; stop reaps it after the last signal.
 """
 
 from __future__ import annotations
@@ -67,6 +67,115 @@ class ScopeReport:
 _journal: Path | None = None
 _journal_lock = threading.Lock()
 _owners: weakref.WeakValueDictionary[int, subprocess.Popen] = weakref.WeakValueDictionary()
+
+
+class _LinuxScopeAnchor:
+    """Own the kernel wait separately from the caller's exit-status query."""
+
+    def __init__(self, process):
+        from .process_group import held_child_birth_identity
+
+        self.pid = process.pid
+        self.returncode = None
+        self.fd = None
+        # The child has not been published to a caller yet. Both the scope
+        # and Runtime use this one guard, including nested group signalling.
+        original_guard = platform.validate_child_reaper(process)
+        with original_guard:
+            self._waitpid_lock = threading.RLock()
+            birth = held_child_birth_identity(self.pid)
+            descriptor = platform.pidfd_open(self.pid)
+            try:
+                if not birth or held_child_birth_identity(self.pid) != birth:
+                    raise OSError("task scope original child identity changed")
+                os.waitid(os.P_PIDFD, descriptor, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            except BaseException:
+                os.close(descriptor)
+                raise
+            self.fd = descriptor
+            setattr(process, "_waitpid_lock", self._waitpid_lock)
+
+    @staticmethod
+    def _exit_status(result):
+        return result.si_status if result.si_code == os.CLD_EXITED else -result.si_status
+
+    def poll(self, process):
+        with self._waitpid_lock:
+            if process.returncode is not None:
+                return process.returncode
+            if self.fd is None:
+                raise OSError("task scope original wait authority unavailable")
+            result = os.waitid(os.P_PIDFD, self.fd, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            if result is not None:
+                process.returncode = self._exit_status(result)
+            return process.returncode
+
+    def wait(self, process, timeout=None):
+        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
+        while True:
+            result = self.poll(process)
+            if result is not None:
+                return result
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                raise subprocess.TimeoutExpired(process.args, timeout)
+            time.sleep(0.01 if remaining is None else min(0.01, remaining))
+
+    def signal(self, signum):
+        with self._waitpid_lock:
+            if self.returncode is not None:
+                raise ProcessLookupError("task scope anchor already retired")
+            if self.fd is None:
+                raise OSError("task scope original wait authority unavailable")
+            # An external reaper cannot make a replacement child with this
+            # numeric PID into the scope's original waitable group anchor.
+            os.waitid(os.P_PIDFD, self.fd, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            platform.signal_tree(self, signum)
+
+    def reap(self):
+        with self._waitpid_lock:
+            if self.returncode is not None:
+                return True
+            if self.fd is None:
+                raise OSError("task scope original wait authority unavailable")
+            result = os.waitid(os.P_PIDFD, self.fd, os.WEXITED | os.WNOHANG)
+            if result is None:
+                return False
+            self.returncode = self._exit_status(result)
+            os.close(self.fd)
+            self.fd = None
+            return True
+
+    def __del__(self):
+        # Popen keeps a live abandoned child in subprocess._active. Once
+        # that child exits, releasing its scope also retires the kernel wait.
+        descriptor = getattr(self, "fd", None)
+        if descriptor is not None:
+            try:
+                os.waitid(os.P_PIDFD, descriptor, os.WEXITED | os.WNOHANG)
+            except OSError:
+                pass
+            finally:
+                os.close(descriptor)
+                self.fd = None
+
+
+class _LinuxScopeProcess(subprocess.Popen):
+    """Popen's streams and exit status with scope-owned Linux reaping."""
+
+    _astrid_scope_anchor: _LinuxScopeAnchor
+
+    def _internal_poll(self, _deadstate=None):
+        try:
+            return self._astrid_scope_anchor.poll(self)
+        except OSError:
+            if _deadstate is None:
+                raise
+            self.returncode = _deadstate  # Popen finalization only, never cleanup evidence.
+            return _deadstate
+
+    def _wait(self, timeout=None):
+        return self._astrid_scope_anchor.wait(self, timeout)
 
 
 def set_orphan_journal(path: Path | str | None) -> None:
@@ -190,9 +299,21 @@ def reap_orphans(path: Path | str) -> list[str]:
     return notes
 
 
+def _retain_linux_scope_wait(process):
+    process._astrid_scope_anchor = _LinuxScopeAnchor(process)
+    process.__class__ = _LinuxScopeProcess
+
+
 def spawn(argv: Sequence[str], **popen_kwargs: Any) -> subprocess.Popen:
     """Start ``argv`` as the leader of a new session and group."""
     process = platform.spawn_tree(list(argv), **{**popen_kwargs, "start_new_session": True})
+    if sys.platform.startswith("linux"):
+        try:
+            _retain_linux_scope_wait(process)
+        except BaseException:
+            platform.signal_tree(process, platform.KILL)
+            process.wait(timeout=5)
+            raise
     setattr(process, "_astrid_task_scope", True)
     birth = _birth(process.pid)
     setattr(process, "_astrid_scope_birth", birth)
@@ -251,6 +372,10 @@ def _killpg(pgid: int, sig: int) -> str:
         process = _owners.get(pgid)
         if process is None:
             return "process scope lacks its retained owner"
+        anchor = getattr(process, "_astrid_scope_anchor", None)
+        if isinstance(anchor, _LinuxScopeAnchor):
+            anchor.signal(sig)
+            return ""
         try:
             platform.signal_tree(process, sig)
         except ProcessLookupError:
@@ -280,6 +405,14 @@ def _signal_denied_cause() -> str:
 def stop(process: subprocess.Popen, grace: float = 2.0, kill_wait: float = 3.0) -> ScopeReport:
     """TERM the group, wait ``grace``, KILL it, reap the leader, confirm absence."""
     report = _stop(process, grace, kill_wait)
+    anchor = getattr(process, "_astrid_scope_anchor", None)
+    if isinstance(anchor, _LinuxScopeAnchor):
+        try:
+            if not anchor.reap():
+                raise OSError("task scope leader has not exited after the final signal")
+        except OSError as exc:
+            detail = "; ".join(part for part in (report.detail, str(exc)) if part)
+            report = ScopeReport("unresolved", report.pgid, report.survivors, detail)
     if _journal is not None and report.status == "settled":
         _journal_edit(_journal, lambda entries: [e for e in entries if e.get("pgid") != report.pgid])
     return report

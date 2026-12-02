@@ -213,6 +213,7 @@ def test_task_journal_carries_original_clock_to_recovery(tmp_path, monkeypatch, 
     monkeypatch.setattr(task_scope, "_owners", {})
     monkeypatch.setattr(task_scope, "_birth", groups.process_birth_identity)
     monkeypatch.setattr(task_scope.platform, "spawn_tree", lambda *_a, **_k: SimpleNamespace(pid=100))
+    monkeypatch.setattr(task_scope, "_retain_linux_scope_wait", lambda _process: None)
     task_scope.spawn(["example"])
     entry = json.loads(path.read_text())[0]
     assert entry["start_clock"] == CLOCK
