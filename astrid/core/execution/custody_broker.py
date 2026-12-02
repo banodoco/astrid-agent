@@ -3602,7 +3602,10 @@ class ProcessCustody:
 
         def verify_parent():
             entry = self._handles.get(parent)
-            identity = scoped_linux_identity(parent)
+            try:
+                identity = scoped_linux_identity(parent)
+            except OSError as exc:
+                raise CustodyError("terminal candidate parent identity unavailable") from exc
             if (entry is None or entry[0] != parent_birth or entry[1] is _PIDFD_RELEASED
                     or identity is None or identity["birth_id"] != parent_birth
                     or (parent_uid is not None and identity["uid"] != parent_uid)):
