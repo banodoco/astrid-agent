@@ -163,6 +163,21 @@ def _cmd_export(parsed: argparse.Namespace) -> int:
         )), as_json=parsed.json)
 
 
+def _cmd_import_scene(parsed: argparse.Namespace) -> int:
+    from astrid.sdk.contracts import DomainResult, ErrorObject
+    from astrid.sdk.timeline import import_prepared_scene
+    from astrid.sdk.timeline._common import TimelineEditError
+
+    try:
+        data = import_prepared_scene(parsed.project, parsed.timeline, parsed.path, at=parsed.at,
+                                     track=parsed.track, client=parsed.client)
+        return print_result(DomainResult.success(data), as_json=parsed.json)
+    except (ValueError, OSError, WorkspaceClientError, TimelineEditError) as exc:
+        return print_result(DomainResult.failure(ErrorObject(
+            _transfer_error_code(exc), str(exc), {"path": str(parsed.path), "project": parsed.project}
+        )), as_json=parsed.json)
+
+
 def _cmd_import(parsed: argparse.Namespace) -> int:
     from astrid.sdk.contracts import DomainResult, ErrorObject
     from astrid.sdk.timeline_transfer import import_timeline
@@ -3503,6 +3518,7 @@ _core_timelines.provide_handlers({
     '_cmd_export': _cmd_export,
     '_cmd_history': _cmd_history,
     '_cmd_import': _cmd_import,
+    '_cmd_import_scene': _cmd_import_scene,
     '_cmd_inspect': _cmd_inspect,
     '_cmd_list': _cmd_list,
     '_cmd_place_element': _cmd_place_element,
