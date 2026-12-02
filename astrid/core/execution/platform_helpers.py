@@ -195,8 +195,66 @@ def _scoped_linux_census_complete(snapshot, births, clocks, *, groups=(), sessio
                   | set(getattr(snapshot, "identity_unavailable", {})))
     if not unresolved:
         return False  # An unexplained partial result cannot be excluded.
+    owned = {pid for pid, _ in births}
+    unresolved -= {
+        pid for pid, reason in getattr(snapshot, "unknown", {}).items()
+        if reason == "process appeared during census"
+        and _late_appeared_linux_row_absent(snapshot, pid, owned, groups=groups, sessions=sessions)
+    }
+    # Even if the only unknown row vanished, validate all original launch
+    # clocks and every outside-scope/identity-unavailable obligation below.
     return _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved,
                                          groups=groups, sessions=sessions)
+
+
+def _late_appeared_linux_row_absent(snapshot, pid, owned, *, groups=(), sessions=()) -> bool:
+    """Recheck only a post-epoch row with no captured identity or child edge.
+
+    This qualifies an enumeration-churn obligation for one scoped decision;
+    it never mutates the census, invents a birth/exit witness or admits a PID.
+    """
+    from .process_group import _clock_for_birth, scoped_linux_identity
+
+    if (not sys.platform.startswith("linux") or type(pid) is not int or pid <= 0
+            or getattr(snapshot, "status", None) != "partial"
+            or getattr(snapshot, "unknown", {}).get(pid) != "process appeared during census"
+            or pid in owned or pid in groups or pid in sessions or pid == os.getpid()
+            or pid in snapshot or pid in getattr(snapshot, "topology", {})
+            or pid in getattr(snapshot, "exited", {})
+            or pid in getattr(snapshot, "unverified_parents", ())
+            or pid in getattr(snapshot, "outside_scope", {})
+            or pid in getattr(snapshot, "identity_unavailable", {})):
+        return False
+    if (any(row.ppid == pid for row in snapshot.values())
+            or any(not isinstance(row, Mapping) or row.get("parent_pid") == pid
+                   for row in getattr(snapshot, "topology", {}).values())):
+        return False
+    clock = _eligible_linux_clock(getattr(snapshot, "topology_clock", None))
+    observer = getattr(snapshot, "observer", None)
+    if (clock is None or _read_linux_clock() != clock
+            or getattr(snapshot, "topology_scope", None) != {
+                "boot_id": clock["boot_id"], "pidns_inode": clock["pidns_inode"]}
+            or not isinstance(observer, Mapping) or observer.get("pid") != os.getpid()
+            or _clock_for_birth(observer.get("birth"), observer.get("clock")) != clock):
+        return False
+    observed = snapshot.get(os.getpid())
+    if (observed is None or observed.birth != observer["birth"]
+            or observed.pgid != observer.get("pgid") or observed.session != observer.get("session")):
+        return False
+    try:
+        native = scoped_linux_identity(os.getpid())
+        if (native is None or native.get("birth_id") != observed.birth
+                or native.get("process_group") != observed.pgid
+                or native.get("session_id") != observed.session
+                or scoped_linux_identity(pid) is not None):
+            return False
+        # Independently require ESRCH from both Runtime kernel queries;
+        # identity unavailability or an unreaped zombie alone proves nothing.
+        if not _linux_kernel_pid_absent(pid, clock):
+            return False
+        return scoped_linux_identity(os.getpid()) == native and _read_linux_clock() == clock
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
 
 
 def _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved, *, groups=(), sessions=()) -> bool:
