@@ -314,6 +314,7 @@ def _native_model_pins(job: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Read existing host/native bundle data before the one snapshot is sealed."""
     from copy import deepcopy
 
+    from .contributions import job_snapshot_facts
     from .generation import (
         _h3_locked_urls,
         character_swap_asset_sha256,
@@ -326,7 +327,9 @@ def _native_model_pins(job: Mapping[str, Any]) -> list[dict[str, Any]]:
     if adapters:
         digest = character_swap_asset_sha256()
         adapters[0].update(sha256=digest, size_bytes=character_swap_asset_size_bytes(digest))
-    _, rows = select_native_model_pins(_h3_locked_urls(), selected)
+    _, _, conditions = job_snapshot_facts(job)
+    _, rows = select_native_model_pins(_h3_locked_urls(), selected,
+                                       continuation='continuation' in conditions)
     return list(rows.values())
 
 

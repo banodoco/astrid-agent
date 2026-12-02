@@ -664,12 +664,15 @@ def _h3_locked_urls() -> dict[str, Any]:
     return dict(facts().locked_models())
 
 
-def _locked_asset(models: Mapping[str, Any], destination: str, **kwargs: Any) -> Any:
+def _locked_asset(models: Mapping[str, Any], destination: str, *,
+                  preserve_revision: bool = False, **kwargs: Any) -> Any:
     """A ModelAsset carrying the lock's own url, digest and size."""
     from vibecomfy.templates import ModelAsset
     model = models[destination] if destination in models else None
     url = _required_locked_url(models, destination)
     digest = model.sha256.removeprefix("sha256:")
+    if preserve_revision and model.revision is not None:
+        kwargs['hf_revision'] = model.revision
     return ModelAsset(url=url, sha256=digest, size_bytes=model.bytes, **kwargs)
 
 
@@ -879,7 +882,8 @@ def _model_asset_record(asset: Any) -> dict[str, Any]:
 
 def select_native_model_pins(locked_models: Mapping[str, Any], job: Mapping[str, Any], *,
                              captured_models: list[Mapping[str, Any]] | None = None,
-                             captured_turbo_name: str | None = None) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+                             captured_turbo_name: str | None = None,
+                             continuation: bool = False) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Pure single native selection authority for admission and graph building.
 
     Host lock values and the selected job are explicit inputs. Captured bundle
@@ -912,7 +916,8 @@ def select_native_model_pins(locked_models: Mapping[str, Any], job: Mapping[str,
     }
     if turbo_enabled:
         model_assets["turbo_lora"] = _locked_asset(
-            locked_models, f"loras/{turbo_filename}", filename=turbo_filename, subdir="loras")
+            locked_models, f"loras/{turbo_filename}", filename=turbo_filename, subdir="loras",
+            preserve_revision=continuation)
     if adapter_strength is not None:
         model_assets["character_swap_lora"] = ModelAsset(
             filename=CHARACTER_SWAP_FILENAME,
@@ -1873,7 +1878,13 @@ def build_generation_workflow(inputs: GenerationInputs, *, _source_context: _Pre
         raise ValueError("this adapter requires at most three video references")
     if len(audio_references) > _BUILDER_SLOT_VALUES["audio"]:
         raise ValueError("this adapter supports at most three standalone audio references")
-    names, model_pins = select_native_model_pins(_h3_locked_urls(), {'model': inputs.model, 'sampling': inputs.sampling})
+    # Match the admitted continuation condition; other arrangements keep their
+    # existing inventory representation, including source-free Turbo jobs.
+    continuation = _source_context is not None and not any(
+        grant['stream'] == 'video' and grant['action'] == 'generate' for grant in inputs.grants)
+    names, model_pins = select_native_model_pins(
+        _h3_locked_urls(), {'model': inputs.model, 'sampling': inputs.sampling},
+        continuation=continuation)
     model_assets = {key: ModelAsset(filename=row['name'], **{name: value for name, value in row.items() if name != 'name'})
                     for key, row in model_pins.items()}
     if inputs.contribution_snapshot is not None:
