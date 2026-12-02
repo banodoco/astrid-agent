@@ -408,6 +408,7 @@ def _registered_group_census_complete(snapshot, pid, birth, *, clocks=None, call
             journal_clock = _clock_for_birth(birth, original.get((pid, birth)))
             scope_clock = getattr(snapshot, "topology_clock", None)
             obligations = set(outside) | set(unknown) | set(edges) | set(unavailable)
+            nonolder_rows = []
             missing_topology = nonolder = private = 0
             for row_pid in obligations:
                 row = topology.get(row_pid)
@@ -419,6 +420,16 @@ def _registered_group_census_complete(snapshot, pid, birth, *, clocks=None, call
                         and ticks.isascii() and ticks.isdigit()
                         and int(ticks) >= int(scope[0])):
                     nonolder += 1
+                    if len(nonolder_rows) < 4:
+                        nonolder_rows.append({
+                            "observer": row_pid == os.getpid(), "live": row_pid in snapshot,
+                            "outside_edge": outside.get(row_pid) == "unverified parent edge",
+                            "namespace_denied": outside.get(row_pid) == "Linux PID namespace observation unavailable",
+                            "parent_two": row.get("parent_pid") == 2,
+                            "zero_session": row.get("session_id") == 0,
+                            "live_session_leader": row.get("session_id") in snapshot,
+                            "child_topology": any(t.get("parent_pid") == row_pid for t in topology.values()),
+                        })
                 if pid in (row.get("parent_pid"), row.get("process_group"), row.get("session_id")):
                     private += 1
             record = {
@@ -437,7 +448,7 @@ def _registered_group_census_complete(snapshot, pid, birth, *, clocks=None, call
                 "outside": len(outside), "unknown": len(unknown),
                 "edges": len(edges), "unavailable": len(unavailable),
                 "missing_topology": missing_topology,
-                "nonolder": nonolder, "private_or_child": private,
+                "nonolder_rows": nonolder_rows, "nonolder": nonolder, "private_or_child": private,
             }
             print(json.dumps(record, sort_keys=True), file=sys.stderr, flush=True)
         except BaseException:

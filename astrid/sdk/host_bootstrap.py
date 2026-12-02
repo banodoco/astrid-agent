@@ -934,8 +934,15 @@ def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | No
     grace = _GROUP_GRACE_SECONDS if grace is None else grace
     forced = False
     clock_options = {"leader_clocks": leader_clocks} if leader_clocks is not None else {}
+    def survivors(phase):
+        try:
+            return _group_survivors(pgid, leader_birth=leader_birth, **clock_options)
+        except PackHostBootstrapError:
+            print(json.dumps({"diagnostic": "registered_stop_stage", "phase": phase,
+                              "checked": checked_retirement, "forced": forced}), file=sys.stderr)
+            raise
     for sig, wait in ((platform.TERM, grace), (platform.KILL, 3.0)):
-        if not _group_survivors(pgid, leader_birth=leader_birth, **clock_options):
+        if not survivors("before_signal"):
             return forced
         if not leader_birth:
             raise PackHostBootstrapError("registered host group lacks a leader birth anchor")
@@ -962,9 +969,9 @@ def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | No
                         or identity.get("process_group") != pgid or identity.get("session_id") != pgid):
                     break
                 time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
-        while time.monotonic() < deadline and _group_survivors(pgid, leader_birth=leader_birth, **clock_options):
+        while time.monotonic() < deadline and survivors("grace"):
             time.sleep(0.05)
-    if _group_survivors(pgid, leader_birth=leader_birth, **clock_options):
+    if survivors("closing"):
         raise PackHostBootstrapError("prior host group survived SIGKILL; replacement blocked")
     return forced
 
