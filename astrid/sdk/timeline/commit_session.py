@@ -536,8 +536,9 @@ class Timeline(Checkout):
             other_duration = row.get('duration_ms')
             if (placement.get('track', row.get('track')) == track and
                     isinstance(other_start, (int, float)) and isinstance(other_duration, (int, float)) and
-                    start < other_start + other_duration and other_start < end):
-                raise TimelineEditError(f"shot {name!r} overlaps existing occurrence {row.get('occurrence_id')!r} on track {track!r}")
+                    start + 1 < other_start + other_duration and other_start + 1 < end):  # 1 ms: frame-snapped ms boundaries round differently
+                raise TimelineEditError(f"shot {name!r} [{start}-{end} ms] overlaps existing occurrence [{other_start} ms, {other_duration} ms long]"
+                                        f" {row.get('occurrence_id')!r} on track {track!r}")
         ordinal = self._identity_ordinal
         self._identity_ordinal += 1
         shot_id = id or self._identity_cache.setdefault(f"shot:{ordinal}", "shot-" + uuid.uuid4().hex)
