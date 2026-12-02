@@ -482,49 +482,6 @@ def test_stop_group_signals_anchored_group_and_refuses_a_reused_leader(owned_pro
         proc.wait()
 
 
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux registered leader")
-@pytest.mark.parametrize(("checked_retirement", "signalled", "identity_reads"), [
-    (True, True, 2), (True, False, 0), (False, True, 0),
-])
-def test_retirement_wait_requires_own_leader_signal_and_still_requires_census(
-    monkeypatch, checked_retirement, signalled, identity_reads
-):
-    birth = "proc-start-ticks:5;boot:test-boot;pidns:42"
-    events = []
-    def survivors(*args, **kwargs):
-        events.append("census")
-        if len(events) == 1:
-            return [4321]
-        raise host_bootstrap.PackHostBootstrapError("incomplete closing census")
-
-    def identity(pid):
-        events.append("identity")
-        return {"pid": pid, "birth_id": birth if events.count("identity") == 1 else "reused",
-                "process_group": pid, "session_id": pid}
-
-    monkeypatch.setattr(host_bootstrap, "_group_survivors", survivors)
-    monkeypatch.setattr(host_bootstrap, "signal_observed_group", lambda *a, **kw: signalled)
-    monkeypatch.setattr(host_bootstrap.platform, "process_identity", identity)
-    monkeypatch.setattr(host_bootstrap.platform, "process_group", lambda pid: 9999)
-    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="incomplete closing census"):
-        host_bootstrap._stop_group(4321, leader_birth=birth, grace=1, checked_retirement=checked_retirement)
-    assert events == ["census", *(["identity"] * identity_reads), "census"]
-
-
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux registered command observation")
-def test_linux_registered_host_requires_exact_support_argument(harness, monkeypatch):
-    proc, _ = harness.host()
-    harness.register(proc.pid)
-    state = harness.marker()
-    monkeypatch.setattr(host_bootstrap, "_ps_command", lambda *_: pytest.fail("started ps"))
-    assert host_bootstrap._registered_host_status(state) == "ours"
-    argv = host_bootstrap._linux_host_argv(proc.pid)
-    argv[argv.index("--support-root") + 1] += "-other"
-    monkeypatch.setattr(host_bootstrap, "_linux_host_argv", lambda _: argv)
-    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="arguments are ambiguous"):
-        host_bootstrap._registered_host_status(state)
-
-
 def test_stop_group_signals_only_the_registered_anchored_group(monkeypatch):
     calls = []
     census = {

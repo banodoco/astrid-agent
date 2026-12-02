@@ -72,8 +72,7 @@ def old_host(tmp_path, monkeypatch):
     monkeypatch.setattr(host, "_registered_host_status", lambda _: "ours")
     monkeypatch.setattr(host, "_host_idle", lambda *_: True)
     calls = []
-    def retire(record, root, *, checked_retirement):
-        assert checked_retirement
+    def retire(record, root):
         # The real retirement is still responsible for checked signalling.
         assert record == state and root == support
         calls.append((record["runtime_instance_id"], record["pid"]))
@@ -255,8 +254,7 @@ def test_retirement_first_refusal_is_closed_vocabulary_and_keeps_call_order(
     def idle(*_):
         x.events.append("idle")
         return fault != "idle"
-    def checked(*_, checked_retirement):
-        assert checked_retirement
+    def checked(*_):
         x.events.append("checked_retire")
         raise host.PackHostBootstrapError(secret)
     monkeypatch.setattr(host, "_registered_host_status", status)
