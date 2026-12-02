@@ -228,17 +228,49 @@ def capture_schemas(engine, node_root, output):
     write_json(output / "node-functions.json", functions)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--scratch", type=Path, required=True)
-    parser.add_argument("--script-commit", required=True)
-    opt = parser.parse_args()
-    root = opt.scratch.resolve()
+def error_record(exc):
+    """Record actual failures; never synthesize a measurement from an exception."""
+    import base64
+    import traceback
+
+    row = {"type": type(exc).__name__, "message": str(exc),
+           "traceback": "".join(traceback.format_exception(exc))}
+    if isinstance(exc, (subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+        row["child_returncode"] = getattr(exc, "returncode", None)
+        if isinstance(exc, subprocess.TimeoutExpired):
+            row["timeout_seconds"] = exc.timeout
+        for key in ("stdout", "stderr"):
+            value = getattr(exc, key, None)
+            if isinstance(value, bytes):
+                row[key] = {"encoding": "base64", "data": base64.b64encode(value).decode("ascii")}
+            elif value is not None:
+                row[key] = value
+    return row
+
+
+def run_stage(stages, name, action):
+    stages[name] = {"status": "running"}
+    try:
+        result = action()
+    except Exception as exc:
+        stages[name] = {"status": "error", "error": error_record(exc)}
+        print(f"{name}: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return None
+    stages[name] = {"status": "success"}
+    return result
+
+
+def check_checkout(root, name, revision, verified):
+    # Only a successfully checked clean checkout is listed as verified.
+    verify_checkout(root, revision)
+    verified[name] = revision
+
+
+def preflight(root, script_commit, identity):
     agent, engine = root / "agent", root / "ComfyUI"
-    runtime = root / "runtime"
     node_root = root / "provider" / SLUG
     adapter = root / "provider" / "cpu_capture.py"
-    output = root / "out"
+    identity["script_sha256"] = sha256(adapter)
     require(os.environ.get("CUDA_VISIBLE_DEVICES") == ""
             and os.environ.get("PYTHONDONTWRITEBYTECODE") == "1",
             "CPU-only and no-bytecode environment required")
@@ -248,33 +280,25 @@ def main():
     require(Path.home().resolve().is_relative_to(root), "HOME must be inside scratch")
     require(disk_bytes(root) <= PRE_CAPTURE_BYTES, "scratch budget has insufficient headroom")
     require(Path(__file__).resolve() == adapter, "wrong adapter location")
-    require(len(opt.script_commit) == 40 and all(c in "0123456789abcdef" for c in opt.script_commit),
+    require(len(script_commit) == 40 and all(c in "0123456789abcdef" for c in script_commit),
             "script must name its full reviewed commit")
-    verify_checkout(agent, AGENT)
-    verify_checkout(engine, COMFY)
-    verify_checkout(node_root, NODE)
-    verify_checkout(runtime, RUNTIME)
-    require(json.loads((agent / "runtime.lock.json").read_text())["source_commit"] == RUNTIME,
-            "Agent Runtime lock mismatch")
-    require(git(agent, "show", f"{opt.script_commit}:{SCRIPT.as_posix()}")
+    verified = identity["verified_checkouts"]
+    check_checkout(agent, "agent", AGENT, verified)
+    check_checkout(engine, "comfyui", COMFY, verified)
+    check_checkout(node_root, "node", NODE, verified)
+    require(git(agent, "show", f"{script_commit}:{SCRIPT.as_posix()}")
             == adapter.read_bytes(), "script bytes do not match reviewed commit")
+    identity["script_verified"] = True
     require(set(p.name for p in adapter.parent.iterdir()) == {adapter.name, SLUG},
             "adapter source-hash root contains unrelated files")
-    pack, receipt = verify_pack(agent)
     pins = json.loads((agent / "astrid/packs/h3_av/testkit/engine.json").read_text())
     require(pins["comfyui"]["revision"] == COMFY, "engine pin mismatch")
     versions = {**pins["packages"], "torchaudio": "2.10.0+cpu"}
     for name, version in versions.items():
         require(importlib.metadata.version(name) == version, f"dependency mismatch: {name}")
-    sys.path.insert(0, str(runtime))
-    sys.path.insert(0, str(agent))
-    import astrid
-    import runtime_protocol
-    require(Path(runtime_protocol.__file__).resolve().is_relative_to(runtime),
-            "wrong Runtime import origin")
-    require(Path(astrid.__file__).resolve().is_relative_to(agent), "wrong Agent import origin")
-    output.mkdir(exist_ok=False)
-    snapshot = admit_measurement(agent, pack, output)
+
+
+def guarded_schema_capture(root, output):
     # No listener, external connection, DNS lookup or subprocess during the
     # schema import/calls. Disable this narrow guard before the kit starts its
     # own child (CC-14 installs its own observation/guard there).
@@ -290,32 +314,370 @@ def main():
 
     sys.addaudithook(schema_audit)
     try:
-        capture_schemas(engine, node_root, output)
+        capture_schemas(root / "ComfyUI", root / "provider" / SLUG, output)
     finally:
         schema_active = False
+
+
+def prepare_admission(root, output, identity):
+    # Admission-specific prerequisites must not suppress the independent schema
+    # capture. They are still required before selecting a footprint adapter.
+    agent, runtime = root / "agent", root / "runtime"
+    check_checkout(runtime, "runtime", RUNTIME, identity["verified_checkouts"])
+    require(json.loads((agent / "runtime.lock.json").read_text())["source_commit"] == RUNTIME,
+            "Agent Runtime lock mismatch")
+    pack, receipt = verify_pack(agent)
+    identity["poms_receipt"] = receipt
+    sys.path.insert(0, str(runtime))
+    sys.path.insert(0, str(agent))
+    import astrid
+    import runtime_protocol
+    require(Path(runtime_protocol.__file__).resolve().is_relative_to(runtime),
+            "wrong Runtime import origin")
+    require(Path(astrid.__file__).resolve().is_relative_to(agent), "wrong Agent import origin")
+    snapshot = admit_measurement(agent, pack, output)
+    identity["snapshot_digest"] = snapshot.digest
+    return snapshot
+
+
+def measure_footprint(root, output, snapshot):
     require(disk_bytes(root) <= PRE_CAPTURE_BYTES, "scratch budget exceeded before CC-14")
     # measure spawns a fresh interpreter, so the schema-stage import cannot
     # hide optional-node import effects in the observed child.
     from astrid.packs.h3_av.shared.pack_testkit import measure
-    result = measure(snapshot, {OWNER: f"{adapter}:build"}, engine=engine,
-                     scratch=output / "kit-scratch", receipt=output / "verified-receipt.json",
-                     timeout=90)
+    adapter = root / "provider" / "cpu_capture.py"
+    return measure(snapshot, {OWNER: f"{adapter}:build"}, engine=root / "ComfyUI",
+                   scratch=output / "kit-scratch", receipt=output / "verified-receipt.json",
+                   timeout=90)
+
+
+def record_measurement(root, output, snapshot):
+    result = measure_footprint(root, output, snapshot)
+    # The raw result exists only if the real kit returned one. An exception is
+    # recorded in the stage ledger, not turned into a footprint-result.json.
     write_json(output / "footprint-result.json", result)
-    for directory, revision in ((agent, AGENT), (engine, COMFY), (node_root, NODE), (runtime, RUNTIME)):
-        verify_checkout(directory, revision)
-    require(disk_bytes(root) <= TOTAL_SCRATCH_BYTES, "scratch budget exceeded")
-    write_json(output / "capture-identity.json", {
+    require(result["status"] in {"verified compiles", "refused"},
+            "unexpected CC-14 result status")
+    return result
+
+
+def postflight(root, identity):
+    verified = identity["postflight_checkouts"]
+    for directory, name, revision in ((root / "agent", "agent", AGENT),
+            (root / "ComfyUI", "comfyui", COMFY),
+            (root / "provider" / SLUG, "node", NODE),
+            (root / "runtime", "runtime", RUNTIME)):
+        check_checkout(directory, name, revision, verified)
+    identity["scratch_bytes"] = disk_bytes(root)
+    require(identity["scratch_bytes"] <= TOTAL_SCRATCH_BYTES, "scratch budget exceeded")
+
+
+def inventory_artifacts(output, identity):
+    """Hash every surviving regular output, including nested raw kit files."""
+    import stat
+
+    require(not output.is_symlink() and output.is_dir(), "output root changed")
+    artifacts = identity["artifacts"]
+    errors = []
+
+    def failed(path, exc):
+        label = str(path.relative_to(output)) if path.is_relative_to(output) else str(path)
+        errors.append(label)
+        artifacts[label] = {"error": error_record(exc)}
+
+    def walk_error(exc):
+        failed(Path(exc.filename or output), exc)
+
+    for directory, dirs, files in os.walk(output, onerror=walk_error, followlinks=False):
+        base = Path(directory)
+        for name in sorted(dirs):
+            path = base / name
+            if path.is_symlink():
+                dirs.remove(name)
+                failed(path, ValueError("will not follow output symlink"))
+        for name in sorted(files):
+            path = base / name
+            relative = path.relative_to(output).as_posix()
+            if relative == "capture-identity.json":
+                continue
+            try:
+                info = path.lstat()
+                require(stat.S_ISREG(info.st_mode), "will not hash a nonregular output")
+                digest = hashlib.sha256()
+                size = 0
+                with path.open("rb") as stream:
+                    while chunk := stream.read(1024 * 1024):
+                        digest.update(chunk)
+                        size += len(chunk)
+                require(size == info.st_size, "output changed while hashing")
+                artifacts[relative] = {"sha256": digest.hexdigest(), "bytes": size}
+            except (OSError, ValueError) as exc:
+                failed(path, exc)
+    require(not errors, f"could not inventory outputs: {', '.join(errors)}")
+
+
+def package_inventory(identity):
+    identity["packages"] = {d.metadata["Name"]: d.version
+                            for d in importlib.metadata.distributions()}
+
+
+def run_capture(root, script_commit):
+    """Own one fresh output directory and retain a receipt on every ordinary failure."""
+    output = root / "out"
+    # Do not overwrite another attempt, even if its previous run failed.
+    output.mkdir(exist_ok=False)
+    initial_output = output.stat()
+    stages = {name: {"status": "not_run", "reason": "prerequisites not yet satisfied"}
+              for name in ("preflight", "schema", "admission", "footprint", "postflight",
+                           "packages", "artifacts")}
+    identity = {
         "agent": AGENT, "runtime": RUNTIME, "comfyui": COMFY, "node_repository": REPO,
-        "node_commit": NODE, "poms_receipt": receipt, "script_commit": opt.script_commit,
-        "script_sha256": sha256(adapter), "snapshot_digest": snapshot.digest,
+        "node_commit": NODE, "poms_commit": POMS, "poms_receipt": None,
+        "script_commit": script_commit, "script_sha256": None, "script_verified": False,
+        "verified_checkouts": {}, "postflight_checkouts": {}, "snapshot_digest": None,
         "admission_scope": "isolated CC-14 test selection, not production host/worker admission",
-        "packages": {d.metadata["Name"]: d.version for d in importlib.metadata.distributions()},
-        "artifacts": {p.name: {"sha256": sha256(p), "bytes": p.stat().st_size}
-                      for p in output.iterdir() if p.is_file()},
-    })
-    # A refused comparison remains a refusal. The raw schema and raw observed
-    # result, if present, remain available without a success receipt.
-    return 0 if result["status"] == "verified compiles" else 2
+        "packages": {}, "artifacts": {}, "stages": stages, "scratch_bytes": None,
+        "inner_exit": 1,
+    }
+    try:
+        run_stage(stages, "preflight", lambda: preflight(root, script_commit, identity))
+        if stages["preflight"]["status"] == "success":
+            # Schema and admission setup are independent. In particular, a
+            # Runtime/import/manifest failure cannot suppress schema evidence.
+            run_stage(stages, "schema", lambda: guarded_schema_capture(root, output))
+            snapshot = run_stage(stages, "admission", lambda: prepare_admission(root, output, identity))
+            if all(stages[name]["status"] == "success" for name in ("schema", "admission")):
+                result = run_stage(stages, "footprint", lambda: record_measurement(root, output, snapshot))
+                if stages["footprint"]["status"] == "success":
+                    stages["footprint"]["measurement_status"] = result["status"]
+                    if result["status"] == "refused":
+                        stages["footprint"]["status"] = "refused"
+            else:
+                stages["footprint"]["reason"] = "requires successful guarded schema and isolated admission"
+            run_stage(stages, "postflight", lambda: postflight(root, identity))
+    except (Exception, KeyboardInterrupt, SystemExit) as exc:
+        # Ordinary exceptions are captured by run_stage. An interruption must
+        # stop dependent work but still leave a non-success receipt.
+        identity["driver_error"] = error_record(exc)
+        for row in stages.values():
+            if row["status"] == "running":
+                row.update(status="error", error=identity["driver_error"])
+        print(f"driver: {type(exc).__name__}: {exc}", file=sys.stderr)
+    finally:
+        run_stage(stages, "packages", lambda: package_inventory(identity))
+        run_stage(stages, "artifacts", lambda: inventory_artifacts(output, identity))
+        required = ("preflight", "schema", "admission", "postflight", "packages", "artifacts")
+        if "driver_error" not in identity and all(stages[name]["status"] == "success" for name in required):
+            if stages["footprint"]["status"] == "success":
+                identity["inner_exit"] = 0
+            elif stages["footprint"]["status"] == "refused":
+                identity["inner_exit"] = 2
+        try:
+            require(not output.is_symlink() and output.is_dir(), "output root changed")
+            current_output = output.stat()
+            require((current_output.st_dev, current_output.st_ino) ==
+                    (initial_output.st_dev, initial_output.st_ino), "output directory replaced")
+            write_json(output / "capture-identity.json", identity)
+        except (OSError, ValueError, TypeError) as exc:
+            # A full/unwritable filesystem cannot guarantee a durable receipt.
+            # Never report success in this case; keep existing raw outputs.
+            print(f"capture identity could not be written: {type(exc).__name__}: {exc}", file=sys.stderr)
+            identity["inner_exit"] = 1
+    return identity["inner_exit"]
+
+
+def self_checks():
+    """Stdlib-only orchestration tests. All capture/admission/engine calls are mocked."""
+    from contextlib import ExitStack, redirect_stderr
+    from io import StringIO
+    from tempfile import TemporaryDirectory
+    from types import SimpleNamespace
+    import unittest
+    from unittest.mock import patch
+
+    class CaptureEvidenceChecks(unittest.TestCase):
+        def exercise(self, *, failure=None, exception=None, outcome="verified compiles"):
+            calls = []
+
+            def event(name):
+                calls.append(name)
+                if failure == name:
+                    raise exception or RuntimeError(f"synthetic {name} failure")
+
+            def fake_preflight(root, script_commit, identity):
+                identity["script_sha256"] = "synthetic-script-hash"
+                event("preflight")
+                identity["script_verified"] = True
+
+            def fake_schema(root, output):
+                (output / "schema-raw.json").write_text("synthetic schema only\n")
+                event("schema")
+
+            def fake_admission(root, output, identity):
+                (output / "admission-raw.json").write_text("synthetic admission only\n")
+                event("admission")
+                identity["snapshot_digest"] = "synthetic-snapshot"
+                return SimpleNamespace(digest="synthetic-snapshot")
+
+            def fake_measure(root, output, snapshot):
+                self.assertEqual(snapshot.digest, "synthetic-snapshot")
+                raw = output / "kit-scratch"
+                raw.mkdir()
+                (raw / "request.json").write_text("synthetic raw kit request\n")
+                event("footprint")
+                return {"status": outcome, "synthetic_self_check_only": True}
+
+            def fake_postflight(root, identity):
+                event("postflight")
+
+            with TemporaryDirectory() as tmp, ExitStack() as stack:
+                root = Path(tmp)
+                for name, callback in (("preflight", fake_preflight),
+                        ("guarded_schema_capture", fake_schema), ("prepare_admission", fake_admission),
+                        ("measure_footprint", fake_measure), ("postflight", fake_postflight),
+                        ("package_inventory", lambda identity: identity.update(packages={"synthetic": "0"}))):
+                    stack.enter_context(patch.object(sys.modules[__name__], name, callback))
+                stack.enter_context(redirect_stderr(StringIO()))
+                code = run_capture(root, "synthetic-self-check")
+                output = root / "out"
+                report = json.loads((output / "capture-identity.json").read_text())
+                self.assertEqual(report["inner_exit"], code)
+                self.assertEqual(report["agent"], AGENT)
+                self.assertEqual(report["node_commit"], NODE)
+                self.assertEqual(report["script_commit"], "synthetic-self-check")
+                self.assertEqual(report["script_sha256"], "synthetic-script-hash")
+                files = {path.relative_to(output).as_posix() for path in output.rglob("*") if path.is_file()}
+                self.assertEqual(set(report["artifacts"]), files - {"capture-identity.json"})
+                for name, row in report["artifacts"].items():
+                    data = (output / name).read_bytes()
+                    self.assertEqual(row, {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)})
+                return report, calls, files
+
+        def test_preflight_error(self):
+            report, calls, files = self.exercise(failure="preflight")
+            self.assertEqual(calls, ["preflight"])
+            self.assertEqual(report["inner_exit"], 1)
+            self.assertEqual(report["stages"]["preflight"]["status"], "error")
+            for name in ("schema", "admission", "footprint"):
+                self.assertEqual(report["stages"][name]["status"], "not_run")
+
+        def test_admission_error_preserves_schema(self):
+            report, calls, files = self.exercise(failure="admission")
+            self.assertEqual(calls, ["preflight", "schema", "admission", "postflight"])
+            self.assertEqual(report["stages"]["schema"]["status"], "success")
+            self.assertEqual(report["stages"]["admission"]["status"], "error")
+            self.assertEqual(report["stages"]["footprint"]["status"], "not_run")
+            self.assertEqual(report["inner_exit"], 1)
+            self.assertIn("schema-raw.json", files)
+            self.assertNotIn("footprint-result.json", files)
+
+        def test_schema_error_preserves_admission_but_blocks_measure(self):
+            report, calls, files = self.exercise(failure="schema")
+            self.assertEqual(calls, ["preflight", "schema", "admission", "postflight"])
+            self.assertEqual(report["stages"]["schema"]["status"], "error")
+            self.assertEqual(report["stages"]["admission"]["status"], "success")
+            self.assertEqual(report["stages"]["footprint"]["status"], "not_run")
+            self.assertEqual(report["inner_exit"], 1)
+            self.assertIn("schema-raw.json", files)
+
+        def test_kit_exceptions_are_not_measurements(self):
+            for exc in (RuntimeError("synthetic kit child failed"),
+                        subprocess.TimeoutExpired(["synthetic-child"], 90, output=b"partial\x00", stderr=b"err"),
+                        KeyboardInterrupt()):
+                with self.subTest(exception=type(exc).__name__):
+                    report, calls, files = self.exercise(failure="footprint", exception=exc)
+                    stage = report["stages"]["footprint"]
+                    self.assertEqual(stage["status"], "error")
+                    self.assertEqual(stage["error"]["type"], type(exc).__name__)
+                    self.assertNotIn("measurement_status", stage)
+                    self.assertEqual(report["inner_exit"], 1)
+                    self.assertIn("kit-scratch/request.json", files)
+                    self.assertNotIn("footprint-result.json", files)
+                    self.assertNotIn("verified-receipt.json", files)
+                    if isinstance(exc, subprocess.TimeoutExpired):
+                        self.assertEqual(stage["error"]["timeout_seconds"], 90)
+                        self.assertIsNone(stage["error"]["child_returncode"])
+                        self.assertEqual(stage["error"]["stdout"], {"encoding": "base64", "data": "cGFydGlhbAA="})
+
+        def test_returned_refusal_retains_actual_result(self):
+            report, calls, files = self.exercise(outcome="refused")
+            self.assertEqual(report["inner_exit"], 2)
+            self.assertEqual(report["stages"]["footprint"], {"status": "refused", "measurement_status": "refused"})
+            self.assertIn("footprint-result.json", files)
+            self.assertNotIn("verified-receipt.json", files)
+
+        def test_success_and_postflight_error(self):
+            report, calls, files = self.exercise()
+            self.assertEqual(report["inner_exit"], 0)
+            self.assertEqual(report["stages"]["footprint"]["measurement_status"], "verified compiles")
+            report, calls, files = self.exercise(failure="postflight")
+            self.assertEqual(report["inner_exit"], 1)
+            self.assertEqual(report["stages"]["postflight"]["status"], "error")
+            self.assertIn("footprint-result.json", files)
+
+        def test_no_overwrite_existing_attempt(self):
+            with TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                output = root / "out"
+                output.mkdir()
+                receipt = output / "capture-identity.json"
+                receipt.write_bytes(b"old evidence")
+                with self.assertRaises(FileExistsError):
+                    run_capture(root, "synthetic-self-check")
+                self.assertEqual(receipt.read_bytes(), b"old evidence")
+
+        def test_schema_guard_blocks_synthetic_audit_event(self):
+            with TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                with patch.object(sys.modules[__name__], "capture_schemas",
+                                  lambda *args: sys.audit("socket.connect", None, None)):
+                    with self.assertRaisesRegex(PermissionError, "external effect in schema capture"):
+                        guarded_schema_capture(root, root)
+                # The actual audit hook must be inactive after a failed schema
+                # stage, so the trusted kit can later own its child boundary.
+                sys.audit("socket.connect", None, None)
+
+        def test_inventory_does_not_follow_links(self):
+            with TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                output = root / "out"
+                output.mkdir()
+                (root / "outside").write_bytes(b"do not read")
+                (output / "link").symlink_to(root / "outside")
+                (output / "dir-link").symlink_to(root, target_is_directory=True)
+                (output / "inside").write_bytes(b"retain")
+                identity = {"artifacts": {}}
+                with self.assertRaisesRegex(ValueError, "could not inventory outputs"):
+                    inventory_artifacts(output, identity)
+                self.assertEqual(set(identity["artifacts"]), {"link", "dir-link", "inside"})
+                for name in ("link", "dir-link"):
+                    self.assertIn("error", identity["artifacts"][name])
+                    self.assertNotIn("sha256", identity["artifacts"][name])
+                self.assertEqual(identity["artifacts"]["inside"]["sha256"], hashlib.sha256(b"retain").hexdigest())
+
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(CaptureEvidenceChecks)
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    return 0 if result.wasSuccessful() else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--scratch", type=Path)
+    parser.add_argument("--script-commit")
+    parser.add_argument("--self-test", action="store_true", help="stdlib-only mocked receipt checks; no capture")
+    opt = parser.parse_args()
+    if opt.self_test:
+        if opt.scratch is not None or opt.script_commit is not None:
+            parser.error("--self-test cannot be combined with capture arguments")
+        return self_checks()
+    if opt.scratch is None or opt.script_commit is None:
+        parser.error("capture requires --scratch and --script-commit")
+    root = opt.scratch.resolve()
+    # Only establish a receipt directory at the actual agreed driver location.
+    # If this check or the exclusive mkdir fails, no safe new receipt exists.
+    require(root.is_dir() and Path(__file__).resolve() == root / "provider" / "cpu_capture.py",
+            "wrong scratch or adapter location")
+    return run_capture(root, opt.script_commit)
 
 
 if __name__ == "__main__":
