@@ -236,8 +236,7 @@ def _resolve_vanished_linux_rows(snapshot) -> None:
         return
     vanished = set()
     for pid, reason in snapshot.unknown.items():
-        if (reason not in {"process disappeared during census", "enumerated process disappeared",
-                           "process appeared during census"}
+        if (reason not in {"process disappeared during census", "enumerated process disappeared"}
                 or pid in snapshot.topology or pid in snapshot
                 or pid in snapshot.unverified_parents):
             continue
@@ -249,7 +248,7 @@ def _resolve_vanished_linux_rows(snapshot) -> None:
             pass  # Permission and I/O failures are still unclassified.
     if not vanished or _read_linux_clock() != clock:
         return
-    snapshot.vanished |= frozenset(vanished)
+    snapshot.vanished = frozenset(vanished)
     for pid in vanished:
         del snapshot.unknown[pid]
     if snapshot and not snapshot.unknown and not snapshot.unverified_parents:
@@ -538,11 +537,6 @@ def _linux_coverage_births(process):
 
 
 def _tree_census_complete(process, snapshot) -> bool:
-    if sys.platform.startswith("linux") and isinstance(snapshot, _Census):
-        # An end-of-sweep appearance can itself exit before coverage is
-        # decided. Recheck stat ENOENT in the original coordinates; keep
-        # every surviving, opaque or topologically observed row unresolved.
-        _resolve_vanished_linux_rows(snapshot)
     if _census_complete(snapshot):
         return True
     custody, births = _linux_coverage_births(process)
