@@ -12,6 +12,7 @@ from collections import Counter
 from itertools import islice
 from pathlib import Path
 from textwrap import dedent
+from typing import Any, cast
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = "astrid/core/execution/"
@@ -214,7 +215,7 @@ def _without_approved_host_growth(base: str, head: str) -> str:
     replacements = []
     for allowance in allowances:
         scope, before, after = allowance["function"], allowance["before"], allowance["after"]
-        if len(after.splitlines()) - len(before.splitlines()) != allowance["lines"]:
+        if len(cast(str, after).splitlines()) - len(cast(str, before).splitlines()) != allowance["lines"]:
             raise ValueError(f"incorrect line allowance: {allowance['name']}")
         if (_call_site_span(base, old_nodes, scope, before) is None
                 or _call_site_span(base, old_nodes, scope, after) is not None):

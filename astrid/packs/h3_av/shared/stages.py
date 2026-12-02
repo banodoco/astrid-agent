@@ -278,6 +278,15 @@ def _resolved_job_view(preparation: Mapping[str, Any], compilation: Mapping[str,
     }
     if isinstance(preparation.get("resource_estimate"), Mapping):
         view["resource_estimate"] = deepcopy(preparation["resource_estimate"])
+    # Project the compiler's data-only labels, not a receipt or a new trust
+    # decision. Older compilations without socket assembly retain their view.
+    assembly = compilation.get("socket_assembly")
+    if isinstance(assembly, Mapping):
+        labels = assembly.get("receipt_labels")
+        if labels is None:
+            from .generation import contribution_receipt_labels
+            labels = contribution_receipt_labels(snapshot)
+        view["contribution_receipt_labels"] = deepcopy(labels)
     return view
 
 
@@ -508,7 +517,7 @@ def load_build_state(directory: Path, *, execution_context: Mapping[str, Any] | 
                 or plan.get("workflow_inputs_sha256") != stable_digest(compilation["workflow_inputs"])):
             raise ValueError("H3 saved plan differs from its compilation manifest")
     if plan.get('compilation_digest'):
-        from .contributions import snapshot_from_job, selected_provider_metadata
+        from .contributions import selected_provider_metadata, snapshot_from_job
         snapshot = snapshot_from_job(preparation['job'])
         if (plan.get('contribution_snapshot_digest') != snapshot.digest
                 or plan.get('providers') != selected_provider_metadata(snapshot)

@@ -8,11 +8,11 @@ import json
 import math
 import shutil
 import subprocess
-from dataclasses import asdict
 from contextvars import ContextVar
+from dataclasses import asdict
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, cast
 
 from .errors import CompilationError, PreparationError
 from .generation import _BUILDER_SLOT_VALUES, DEFAULT_SIZE, LIMITS
@@ -24,7 +24,6 @@ from .masks import (
 )
 from .request import H3Request, H3RequestError, _asset_ids
 from .request_v2 import timeline_image_limit_error
-
 
 _MEASURED_SOURCE_PROBES: ContextVar[Mapping[str, Mapping[str, Any]]] = ContextVar(
     "h3_measured_source_probes", default={},
@@ -189,7 +188,7 @@ def _resolve_v2_job_times(request: H3Request, assets: list[dict[str, Any]],
                 raise PreparationError(f"{name}.edit[{index}].during must have end > start")
             edit["resolved"] = {"unit": "frames" if edit["stream"] == "video" else "samples", "range": span}
             # Temporary adapter for the existing mask/compile entry points.
-            edit["during"] = [Fraction(t, clock) for t in span]
+            edit["during"] = [Fraction(t, clock) for t in cast(Any, span)]
         if item.get("resolved_range"):
             clock = SAMPLE_RATE if item.get("modality") == "audio" else FPS
             item["range"] = [Fraction(t, clock) for t in item["resolved_range"]]
@@ -209,10 +208,15 @@ def _conform_identity(conform: Mapping[str, Any] | None) -> dict[str, Any] | Non
 
 def _native_model_pins(job: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Read existing host/native bundle data before the one snapshot is sealed."""
-    from .generation import (_h3_locked_urls, select_native_model_pins,
-        character_swap_asset_sha256, character_swap_asset_size_bytes)
-    from .contributions import job_snapshot_facts
     from copy import deepcopy
+
+    from .contributions import job_snapshot_facts
+    from .generation import (
+        _h3_locked_urls,
+        character_swap_asset_sha256,
+        character_swap_asset_size_bytes,
+        select_native_model_pins,
+    )
     selected = deepcopy(job)
     adapters = selected['model'].get('adapters', [])
     if adapters:
@@ -221,8 +225,8 @@ def _native_model_pins(job: Mapping[str, Any]) -> list[dict[str, Any]]:
     _, _, conditions = job_snapshot_facts(job)
     captured = {}
     if 'continuation' in conditions:
-        from vibecomfy.workflow_bundle import load_bundle
         from vibecomfy.security.provenance import Provenance
+        from vibecomfy.workflow_bundle import load_bundle
         root = Path(__file__).resolve().parents[1]
         folder = 'native_h3_continuation_refs' if job['conditioning'] else 'native_h3_continuation'
         bundle = load_bundle(root / 'workflows' / folder / 'workflow.py', trust=Provenance.USER_CONFIRMED)
@@ -269,8 +273,8 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
                   original_bindings: Mapping[str, str] | None = None,
                   provider_inputs: Any = None, admitted_snapshot: Any = None) -> dict[str, Any]:
     """Freeze path-free job semantics separately from prepared file bindings."""
-    from .generation import GenerationInputs, LIMITS
     from .compile import _reference_port_order
+    from .generation import LIMITS, GenerationInputs
     from .request_v2 import continuation_prefix_conflict, effective_settings, json_times
     from .stages import stable_digest
     value = resolved.value
@@ -555,8 +559,8 @@ def validate_resolved_job(preparation: Mapping[str, Any]) -> None:
     """Validate the frozen job independently of its legacy compile adapter."""
     if not has_resolved_job_envelope(preparation):
         return  # Legacy inputs without a resolved-job envelope use their adapter.
-    from .stages import stable_digest
     from .request_v2 import read_prepared_request
+    from .stages import stable_digest
     keys = ("job", "occurrence_bindings", "measurements", "intent", "intent_digest")
     for key in keys:
         if key not in preparation:
@@ -650,7 +654,7 @@ def schedule_from_job(preparation: Mapping[str, Any]) -> dict[str, Any]:
         for start, end in zip(boundaries, boundaries[1:]):
             if start >= count or end <= start:
                 continue
-            keep = any(a <= start and end <= b for a, b in kept) and not any(a <= start and end <= b for a, b in partial)
+            keep = any(a <= start and end <= b for a, b in cast(Any, kept)) and not any(a <= start and end <= b for a, b in cast(Any, partial))
             target = protected if keep else generated
             interval = [float(Fraction(start, clock)), float(Fraction(end, clock))]
             if target and target[-1][1] == interval[0]:
@@ -1611,7 +1615,7 @@ def prepare_request(
                     except ContinuationTimingError:
                         pass  # The continuation lowering reports its own unsupported timing.
                     else:
-                        target_timing["raw_frames"] = continuation.raw_extension_frames
+                        target_timing["raw_frames"] = cast(Any, continuation).raw_extension_frames
         unresolved = [record["asset"] for record in assets if record["status"] != "resolved"]
         timeline_audio_presence: dict[str, bool] = {}
         adapter = request.value.get("settings", {}).get("adapter")
@@ -1757,7 +1761,7 @@ def prepare_request(
                                           (frozen_source or {}).get("contribution_snapshot")))
         except CompilationError as exc:
             manifest.update(status="blocked_until_compilation", runtime_submission="blocked_until_compilation")
-            exc.preparation = manifest
+            cast(Any, exc).preparation = manifest
             raise
         if manifest["status"] == "prepared":
             from .compose import CompositionError, _exact_delivery_audio_clock

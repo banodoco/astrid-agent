@@ -9,15 +9,15 @@ import hashlib
 import json
 import math
 import re
-from datetime import date
 from dataclasses import dataclass
-from types import MappingProxyType
+from datetime import date
 from pathlib import Path
+from types import MappingProxyType
+from typing import Any, Callable, Mapping, Sequence
 
 import jsonschema
 from referencing import Registry
 from referencing.exceptions import NoSuchResource, Unresolvable
-from typing import Any, Callable, Mapping, Sequence
 
 API_VERSION = 1
 SOCKETS = ('actions', 'conditioning', 'model', 'guider', 'sampler_wrap', 'loop', 'media')
@@ -154,6 +154,121 @@ def validate_pair_provenance(rows: Mapping[str, Any]) -> None:
                     raise ValueError(f'{kind}: model_failure pair requires observed evidence with run_reference and date') from None
 
 
+SOCKET_OUTPUTS = {'model': 'MODEL', 'conditioning': 'CONDITIONING', 'guider': 'GUIDER',
+                  'sampler_wrap': 'SAMPLER', 'loop': 'LATENT'}
+SOCKET_INPUTS = {'model': {'model'}, 'conditioning': {'conditioning'},
+                 'guider': {'model', 'conditioning'}, 'sampler_wrap': {'sampler'},
+                 'loop': {'guider', 'sampler', 'latent', 'sigmas', 'noise'}}
+COMPILER_PORTS = {'model': 'MODEL', 'conditioning': 'CONDITIONING', 'guider': 'GUIDER',
+                  'sampler': 'SAMPLER', 'latent': 'LATENT', 'sigmas': 'SIGMAS', 'noise': 'NOISE', 'length': 'INT'}
+
+
+def validate_socket_data(value: Any, label: str) -> None:
+    """Socket declarations and converted values never carry local locators."""
+    if isinstance(value, Mapping):
+        for key, child in value.items():
+            if key in {'path', 'local_path', 'bundle', 'manifest_path', 'workflow_path', 'scratch_dir'}:
+                raise ValueError(f'{label}: socket data cannot contain local locator key {key}')
+            validate_socket_data(child, f'{label}.{key}')
+    elif isinstance(value, (list, tuple)):
+        for index, child in enumerate(value):
+            validate_socket_data(child, f'{label}[{index}]')
+
+
+def validate_socket_value(value: Any, wire: str, label: str) -> None:
+    """Literal inputs have scalar wire types; graph handles come from H3."""
+    valid = ((wire == 'INT' and type(value) is int)
+             or (wire == 'FLOAT' and type(value) in (int, float) and math.isfinite(value))
+             or (wire == 'STRING' and isinstance(value, str))
+             or (wire == 'BOOLEAN' and type(value) is bool))
+    if not valid:
+        raise ValueError(f'{label}: literal value does not match {wire}; graph handles require a compiler source')
+
+
+def validate_lowering_records(owner: str, fields: Mapping[str, Any]) -> None:
+    """Reconcile data-only node calls with the provider's pinned typed surface."""
+    validate_socket_data(fields.get('lowerings', ()), owner)
+    validate_socket_data(fields.get('mask_claims', ()), owner)
+    ports = fields.get('ports', {})
+    parameters = fields.get('parameters_schema', {}).get('properties', {})
+    identities = {(row['repository'], row['commit'], name)
+                  for row in fields.get('nodes', ()) for name in row['classes']}
+    ids, exclusive = set(), set()
+    for row in fields.get('lowerings', ()):
+        name, socket, identity = row['id'], row['socket'], row['node']
+        label = f'{owner}.{name}'
+        if name in ids:
+            raise ValueError(f'{label}: duplicate lowering id')
+        ids.add(name)
+        if socket not in fields['sockets']:
+            raise ValueError(f'{label}: lowering uses an undeclared socket {socket}')
+        if socket in EXCLUSIVE_SOCKETS:
+            if socket in exclusive:
+                raise ValueError(f'{label}: two {socket} lowerings in one pass')
+            exclusive.add(socket)
+        if (identity['repository'], identity['commit'], identity['class']) not in identities:
+            raise ValueError(f'{label}: lowering node is absent from the pinned node inventory')
+        if (identity['class'] in {'MiniMaxH3SetAVNoiseMask', 'SetLatentNoiseMask', 'H3V2VGranularFractionalDenoise'}
+                or 'noise_mask' in row['inputs'] or 'noise_mask' in row['outputs']):
+            raise ValueError(f'{label}: undeclared noise_mask write; use H3 mask_claims')
+        if any(port not in ports for port in (*row['inputs'], *row['outputs'])):
+            raise ValueError(f'{label}: every input and output needs a declared port type')
+        if any(port.startswith('_') or port == 'pass_raw' for port in row['inputs']):
+            raise ValueError(f'{label}: lowering inputs cannot set graph construction controls')
+        if row['output'] not in row['outputs'] or ports[row['output']] != SOCKET_OUTPUTS[socket]:
+            raise ValueError(f'{label}: selected output does not match the {socket} socket')
+        supplied = set()
+        for port, binding in row['inputs'].items():
+            if 'source' in binding:
+                source = binding['source']
+                supplied.add(source)
+                if ports[port] != COMPILER_PORTS[source]:
+                    raise ValueError(f'{label}.{port}: compiler source {source} has a different wire type')
+            elif 'parameter' in binding and binding['parameter'] not in parameters:
+                raise ValueError(f'{label}.{port}: parameter is not declared in parameters_schema.properties')
+            elif 'value' in binding:
+                validate_socket_value(binding['value'], ports[port], f'{label}.{port}')
+        if (not SOCKET_INPUTS[socket].issubset(supplied)
+                or supplied - SOCKET_INPUTS[socket] - ({'length'} if socket == 'loop' else set())):
+            raise ValueError(f'{label}: {socket} requires exactly compiler inputs {sorted(SOCKET_INPUTS[socket])}')
+        if socket == 'model':
+            if row.get('anchor') not in ('loaded', 'after_adapters', 'after_shift', 'before_sample'):
+                raise ValueError(f'{label}: model lowering requires a published anchor')
+        elif 'anchor' in row:
+            raise ValueError(f'{label}: only model lowerings select an anchor')
+        if socket == 'conditioning':
+            if row.get('stage') not in ('per_branch', 'post_join'):
+                raise ValueError(f'{label}: conditioning lowering requires a branch stage')
+            if 'branch' in row and row['stage'] != 'per_branch':
+                raise ValueError(f'{label}: a branch selector requires per_branch conditioning')
+        elif 'stage' in row or 'branch' in row:
+            raise ValueError(f'{label}: only conditioning lowerings select a branch stage')
+    for claim in fields.get('mask_claims', ()):
+        clock = fields.get('clocks', {}).get(claim['during'], {})
+        if (claim['during'] not in parameters or clock.get('clock') != 'mask_time'
+                or clock.get('space', 'frames') != 'frames'):
+            raise ValueError(f'{owner}: mask claim requires a declared mask_time parameter in frames')
+        if isinstance(claim['strength'], str) and claim['strength'] not in parameters:
+            raise ValueError(f'{owner}: mask strength parameter is not declared')
+
+
+def resolve_provider_parameters(owner: str, fields: Mapping[str, Any], supplied: Any) -> Any:
+    """Resolve top-level defaults and validate the effective, detached object."""
+    parameters = thaw(freeze(supplied))
+    schema = thaw(fields.get('parameters_schema', {}))
+    if isinstance(parameters, dict):
+        for name, property_schema in schema.get('properties', {}).items():
+            if name not in parameters and isinstance(property_schema, Mapping) and 'default' in property_schema:
+                parameters[name] = thaw(freeze(property_schema['default']))
+    try:
+        jsonschema.Draft202012Validator(schema, registry=_LOCAL_SCHEMA_REGISTRY).validate(parameters)
+    except jsonschema.ValidationError as exc:
+        _refuse(owner, 'job parameters', exc.message)
+    except Unresolvable as exc:
+        _refuse(owner, 'job parameters', f'parameter schema reference cannot be resolved inside the manifest: {exc}')
+    return parameters
+
+
 def assemble_snapshot(
     limits: Mapping[str, Any], providers: Sequence[ProviderContribution] = (), *,
     selected: Sequence[str] = (), used_kinds: Sequence[str] = (),
@@ -213,6 +328,7 @@ def assemble_snapshot(
         sockets = p.fields.get('sockets', ())
         if len(set(sockets)) != len(sockets) or any(s not in SOCKETS for s in sockets):
             raise ValueError(f'{p.id}: invalid sockets')
+        validate_lowering_records(p.id, p.fields)
         for action in p.fields.get('actions', ()):
             if action.split('.', 1)[0] != p.provenance['pack']:
                 _refuse(p.id, action, 'preprocessing action must belong to its provider pack')
@@ -318,14 +434,7 @@ def assemble_snapshot(
         for origin, ceiling in aggregate_limits:
             if any(a > b for a, b in zip(provider_cost, ceiling)):
                 _refuse(p.id, f'{origin}.footprint.aggregate_cost_limit', 'evaluations per step exceed aggregate cost limit')
-        parameters = facts.get('parameters', {}).get(p.id, {})
-        try:
-            jsonschema.Draft202012Validator(thaw(f.get('parameters_schema', {})),
-                registry=_LOCAL_SCHEMA_REGISTRY).validate(thaw(parameters))
-        except jsonschema.ValidationError as exc:
-            _refuse(p.id, 'job parameters', exc.message)
-        except Unresolvable as exc:
-            _refuse(p.id, 'job parameters', f'parameter schema reference cannot be resolved inside the manifest: {exc}')
+        resolve_provider_parameters(p.id, f, facts.get('parameters', {}).get(p.id, {}))
         if f.get('admit') and p.admit is None:
             _refuse(p.id, f['admit'], 'host has not resolved declared admit function')
         if p.admit is not None:
@@ -341,6 +450,11 @@ def assemble_snapshot(
     # Native node rows retain pins and conditions, rather than conflating discovery
     # with requirements of an actual emitted graph.
     nodes = [thaw(node) for p in active for node in p.fields.get('nodes', ())]
+    if any(p.fields.get('mask_claims') for p in active) and 'masked_edit' not in requirement_conditions:
+        # Source-free claims need H3's paired writer; a masked-edit request
+        # restricts its existing pre-writer wires and keeps their native pins.
+        nodes.extend(thaw(row) for row in limits['edit']['node_requirements']
+                     if row.get('when') == 'masked_edit_audio_mask')
     for kind in sorted(set(used_kinds) | set(limits)):
         for requirement in rows[kind].get('node_requirements', ()):
             condition = requirement.get('when')

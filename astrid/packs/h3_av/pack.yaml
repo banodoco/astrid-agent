@@ -59,7 +59,7 @@ resources:
 - kind: documentation
   path: docs/reference.md
 - kind: documentation
-  path: docs/recast-scene/brief.md
+  path: docs/recast-scene/checklist.md
 - kind: documentation
   path: README.md
 - kind: implementation

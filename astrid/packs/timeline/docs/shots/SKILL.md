@@ -77,7 +77,7 @@ The shape (`version` 1; every other key is optional; any other key is refused):
 }
 ```
 
-- `method`: one or more of the recast method codes `V LC LM R M E K` (see the [recast skill](../../../h3_av/docs/recast-scene/SKILL.md#stage-3---shot-list-pick-a-method-for-each-shot)); `K` (keep) stands alone.
+- `method`: one or more of the recast method codes `V LC LM R M E K` (see the [recast skill](../../../h3_av/docs/recast-scene/SKILL.md#s3--choose-a-method)); `K` (keep) stands alone.
 - `status`: `planned`, `in_progress`, `take_ready` or `approved`. `take_ready` and `approved` require one take covering every planned method. A `K` shot can be approved without a take.
   After checking a take in visualize, record the verified method codes in its `covers` list.
 - `line` is a label for planning. The narration itself is the shot's `voiceover_script` text
