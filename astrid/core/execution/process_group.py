@@ -616,22 +616,10 @@ def _classify_linux_census_scope(snapshot, observer_pid, observer_birth, observe
     births = {(observer_pid, observer_birth)}
     clocks = {(observer_pid, observer_birth): observer_clock}
     unresolved = set(snapshot.unknown) | set(snapshot.unverified_parents)
-    # Namespace-denied rows with sampled topology use only retained data in
-    # the age check. Qualify those rows together to avoid rebuilding the same
-    # observer-clock evidence for every row on every sweep. A failed batch
-    # falls back to the original per-row decision.
-    sampled = {
+    excluded = {
         pid for pid in unresolved
-        if snapshot.unknown.get(pid) == "Linux PID namespace observation unavailable"
-        and pid in snapshot.topology
-    }
-    excluded = set()
-    if sampled and _scoped_linux_rows_excludable(snapshot, births, clocks, sampled):
-        excluded.update(sampled)
-    excluded.update(
-        pid for pid in unresolved - excluded
         if _scoped_linux_rows_excludable(snapshot, births, clocks, {pid})
-    )
+    }
     # A denied namespace on the caller's parent leaves the caller's inbound
     # edge unverified. The exactly observed caller is not its own descendant;
     # retain this edge for the same per-launch recheck as the older rows.
