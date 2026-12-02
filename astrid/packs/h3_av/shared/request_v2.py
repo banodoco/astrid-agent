@@ -573,6 +573,8 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
         fields = {"id", "asset", "role", "modality", "at", "range", "edit", "audio", "hard", "for"}
         if role == "control":
             fields.update({"strength", "phase", "mask", "params"})
+        elif role == "guide":
+            fields.add("phase")
         _unknown(item, fields, path)
         if role not in _ROLES: raise H3RequestError(f"{path}.role must be timeline or reference")
         if "for" in item and role != "reference":
@@ -624,6 +626,13 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
         elif role == "guide":
             if any(key in item for key in ("edit", "hard", "audio")):
                 raise H3RequestError(f"{path} guide entries cannot contain edit, hard or audio fields")
+            if "phase" in item:
+                from .generation import _guide_phase
+                try:
+                    occurrence["phase"] = list(_guide_phase(item["phase"], label=f"{path}.phase"))
+                except ValueError as exc:
+                    raise H3RequestError(str(exc), field=f"{path}.phase",
+                                         fix="Use a finite [start, end] with 0 <= start < end <= 1") from exc
             if "at" not in item:
                 raise H3RequestError(f"{path}.at is required for guide media")
             at = _time_expression(item["at"], f"{path}.at")
