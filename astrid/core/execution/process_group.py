@@ -676,6 +676,42 @@ def _tree_census_complete(process, snapshot) -> bool:
     )
 
 
+def _can_refresh_bound_launch_transition(process, snapshot) -> bool:
+    """Permit one new observation of a retained, unreaped launch transition.
+
+    Do not discard any first-sample descendant obligation, borrow a later
+    birth clock, reap the child or treat pidfd exit as a census witness.
+    """
+    custody, births = _linux_coverage_births(process)
+    pid = process.pid
+    birth = getattr(process, "_astrid_process_birth", None)
+    if (not sys.platform.startswith("linux") or not isinstance(custody, ProcessCustody)
+            or custody.process is not process or custody._uncertain is not None
+            or process.returncode is not None or linux_birth_scope(birth) is None
+            or not isinstance(snapshot, _Census) or snapshot.status != "partial"
+            or snapshot.unknown.get(pid) != "Linux process incarnation or topology changed across census"
+            or pid in snapshot or pid in snapshot.topology or pid in snapshot.unverified_parents
+            or pid in snapshot.exited or pid in snapshot.outside_scope
+            or pid in snapshot.identity_unavailable
+            or births - {(pid, birth)}):
+        return False
+    entry = custody._handles.get(pid)
+    if entry is None or entry[0] != birth or type(entry[1]) is not int:
+        return False
+    groups, sessions = _linux_private_selectors(process)
+    if (any(row.ppid == pid or row.pgid in groups or row.session in sessions
+            for row in snapshot.values())
+            or any(row.get("parent_pid") == pid or row.get("process_group") in groups
+                   or row.get("session_id") in sessions for row in snapshot.topology.values())):
+        return False
+    unresolved = (set(snapshot.unknown) | set(snapshot.unverified_parents)) - {pid}
+    if not _scoped_linux_rows_excludable(
+        snapshot, births, custody._linux_birth_clocks, unresolved, groups=groups, sessions=sessions,
+    ):
+        return False
+    return custody.retained_incarnation_exited(pid, birth)
+
+
 def _can_refresh_reaped_root(process, snapshot) -> bool:
     """Permit one fresh observation, not an absence finding on this sample."""
     custody, births = _linux_coverage_births(process)
@@ -938,7 +974,11 @@ def popen_owned_process(argv: list[str], **kwargs: Any) -> subprocess.Popen:
         process._astrid_process_birth = custody._handles[process.pid][0]
         if sys.platform == "win32":
             return process
-        observe_tree(process)
+        if not sys.platform.startswith("linux"):
+            observe_tree(process)
+        # Linux's observer already performs and validates the mandatory initial
+        # census before returning. Do not make a short-deadline native launch
+        # pay for a second full proc sweep before that same readiness gate.
         custody.start_observer()
         custody.start_inventory_owner()
         custody.release_launch()
@@ -1232,6 +1272,29 @@ def _observe_tree(process: subprocess.Popen, *, deadline: float | None = None,
     if not snapshot or getattr(snapshot, "status", "complete") == "unavailable":
         raise CleanupUncertainError(_census_message("owned process census unavailable", snapshot))
     _resolve_tree_appeared_rows(process, snapshot)
+    # A Linux launch can exit between the producer's two identity reads.
+    # Before any tree bookkeeping, permit one ordinary fresh census only
+    # for the exact retained transition, with no first-sample child evidence.
+    bound = getattr(process, "_astrid_process_birth", None)
+    if (sys.platform.startswith("linux") and process.pid not in snapshot
+            # A successfully observed live root has the original, independent
+            # retained-child wait route below. Do not intercept or reap it here.
+            and not getattr(process, "_astrid_live_root_observed", False)
+            and getattr(snapshot, "exited", {}).get(process.pid) != bound
+            and (deadline is None or time.monotonic() < deadline)
+            and _can_refresh_bound_launch_transition(process, snapshot)):
+        fresh = _process_snapshot()
+        if (deadline is not None and time.monotonic() >= deadline
+                or not fresh or getattr(fresh, "status", None) == "unavailable"
+                or getattr(fresh, "exited", {}).get(process.pid) != bound
+                or process.pid in fresh
+                or process.pid in getattr(fresh, "unknown", {})
+                or process.pid in getattr(fresh, "unverified_parents", ())
+                or process.pid in getattr(fresh, "outside_scope", {})
+                or process.pid in getattr(fresh, "identity_unavailable", {})):
+            raise CleanupUncertainError("bound launch transition lacks a fresh exact zombie witness")
+        snapshot = fresh
+        _resolve_tree_appeared_rows(process, snapshot)
     known = getattr(process, "_astrid_tree_members", None)
     root_previously_observed = bool(known and known.get(process.pid) == getattr(process, "_astrid_process_birth", None))
     if known is None:
@@ -1349,6 +1412,10 @@ def _observe_tree(process: subprocess.Popen, *, deadline: float | None = None,
             raise CleanupUncertainError(_census_message("owned tree absence is unproved by incomplete census", snapshot))
         if sys.platform.startswith("linux") and isinstance(custody, ProcessCustody):
             _validate_linux_private_live(process, snapshot)
+    if sys.platform.startswith("linux") and live.get(process.pid) == bound and bound is not None:
+        # Only a successfully returned live observation, not an inserted known
+        # row or an attempted census, can select the prior-observed route.
+        process._astrid_live_root_observed = True
     return live
 
 
@@ -1565,6 +1632,17 @@ def _terminate_tree(process: subprocess.Popen, *, grace_seconds: float,
     known = process._astrid_tree_members
     descendants = {pid: birth for pid, birth in live.items() if pid != process.pid}
     linux_cleanup = sys.platform.startswith("linux") and isinstance(custody, ProcessCustody)
+    if (linux_cleanup and not live
+            and custody.retained_incarnation_exited(process.pid, known[process.pid])
+            and process.poll() is not None):
+        # The retained original child has independently exited and the first
+        # observation proved no live members. No escalation is necessary.
+        # Still perform both ordinary final absence observations, validating
+        # every retained exit and private/terminal obligation before release.
+        if time.monotonic() >= cleanup_deadline:
+            raise CleanupUncertainError("owned cleanup deadline expired")
+        verify_tree_absent(process, **observation_options)
+        return
     # No descendant signal means no separate signal census or grace wait.
     # Keep the fresh pre-escalation observation and every actual signal check.
     if descendants or not linux_cleanup:
