@@ -50,7 +50,7 @@ def test_extension_metadata_is_exact_detached_and_captured_once(installed_provid
     metadata = facts.extension_metadata["fixture.palette"]
     assert _plain(metadata) == expected
     assert set(facts.extension_facts["fixture.palette"]) == {
-        "pack_id", "group_identity", "action_ids"}
+        "pack_id", "group_identity", "action_ids", "status"}
     with pytest.raises(TypeError):
         facts.extension_metadata["fixture.palette"] = {}
     with pytest.raises(TypeError):

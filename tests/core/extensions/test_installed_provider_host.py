@@ -134,6 +134,7 @@ def test_group_extension_facts_are_exact_immutable_and_metadata_only(installed_p
         "group_identity": {key: admission[key] for key in (
             "sourceDigest", "definitionsDigest", "committedRevision")},
         "action_ids": ("fixture.make_palette",),
+        "status": "stable",
     }
     assert comfyui_facts(installed_provider.registry).extension_facts == facts
     with pytest.raises(TypeError):
