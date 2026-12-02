@@ -2,6 +2,7 @@
 
 import json
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 from astrid.installer.outcome import Outcome, Request, receipt_warnings, settle
@@ -63,6 +64,46 @@ def test_receipt_warnings_reads_only_the_skill_sync_result():
 
 def _state(kind, release):
     return SimpleNamespace(kind=kind, live_release=release, selected_release=release, live_runtimes=())
+
+
+def _versioned_state(release, version_id, root=None):
+    return SimpleNamespace(kind="runtime", live_release=release, selected_release=release,
+                           selected_version=SimpleNamespace(root=Path(root or version_id)),
+                           live_runtimes=())
+
+
+def _write_source_pins(root, agent="a" * 40, runtime="b" * 40):
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "manifest.json").write_text(json.dumps({
+        "agent": {"sha": agent}, "runtime": {"sha": runtime},
+    }))
+
+
+def test_same_release_with_different_source_pins_is_an_update(tmp_path):
+    old, new = tmp_path / "old", tmp_path / "new"
+    _write_source_pins(old)
+    _write_source_pins(new, agent="c" * 40)
+    out = settle(Request("update", 12), _versioned_state(12, "old", old),
+                 lambda: _versioned_state(12, "new", new))
+    assert out.kind == "updated"
+
+
+def test_same_release_and_source_pins_in_different_folders_is_already_current(tmp_path):
+    old, new = tmp_path / "old", tmp_path / "new"
+    _write_source_pins(old)
+    _write_source_pins(new)
+    out = settle(Request("update", 12), _versioned_state(12, "old", old),
+                 lambda: _versioned_state(12, "new", new))
+    assert out.kind == "already-current"
+
+
+def test_unreadable_source_identity_preserves_release_only_classification(tmp_path):
+    out = settle(Request("update", 12), _versioned_state(12, "missing-old", tmp_path / "old"),
+                 lambda: _versioned_state(12, "missing-new", tmp_path / "new"))
+    assert out.kind == "already-current"
+    advanced = settle(Request("update", 12), _versioned_state(11, "missing-old", tmp_path / "old"),
+                      lambda: _versioned_state(12, "missing-new", tmp_path / "new"))
+    assert advanced.kind == "updated"
 
 
 def test_settle_passes_warnings_through_only_on_success():
