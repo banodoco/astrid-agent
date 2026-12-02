@@ -2575,3 +2575,20 @@ def test_release_preserves_last_good_stats_when_poll_fails(tmp_path, monkeypatch
     assert result["status"] == "completed" and result["models_unloaded"] is True
     assert result["vram_free_after_bytes"] == 100
     assert result["ram_free_after_bytes"] == 50
+
+
+def test_failed_launch_deadline_reports_caught_start_failure(session):
+    # Keep the original six cases and their assertions unchanged. If this
+    # focused repeat stops before startup, expose the caught stage/reason.
+    client, payload, recipe, root, mode, started = session
+    mode.write_text("exit")
+    with pytest.raises((DeadlineExceeded, custody.EndpointHealthError)) as caught:
+        _call(client, payload, seconds=1.5)
+    assert started.exists(), (
+        f"failed before native startup marker: {type(caught.value).__name__}: {caught.value}"
+    )
+    assert all(not _alive(int(pid)) for pid in started.read_text().splitlines())
+    mode.write_text("healthy")
+    result = _call(client, payload)
+    assert result["healthy"] is True
+    assert len(started.read_text().splitlines()) == 2

@@ -195,16 +195,11 @@ def _scoped_linux_census_complete(snapshot, births, clocks, *, groups=(), sessio
                   | set(getattr(snapshot, "identity_unavailable", {})))
     if not unresolved:
         return False  # An unexplained partial result cannot be excluded.
-    owned = {pid for pid, _ in births}
-    unresolved -= {
-        pid for pid, reason in getattr(snapshot, "unknown", {}).items()
-        if reason == "process appeared during census"
-        and _late_appeared_linux_row_absent(snapshot, pid, owned, groups=groups, sessions=sessions)
-    }
-    # Even if the only unknown row vanished, validate all original launch
-    # clocks and every outside-scope/identity-unavailable obligation below.
+    # Qualify the original clocks and non-churn obligations first. A late
+    # row can disappear during those checks; its independent native absence
+    # is tested at the coverage decision, never during observer classification.
     return _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved,
-                                         groups=groups, sessions=sessions)
+                                         groups=groups, sessions=sessions, late_absence=True)
 
 
 def _late_appeared_linux_row_absent(snapshot, pid, owned, *, groups=(), sessions=()) -> bool:
@@ -257,7 +252,8 @@ def _late_appeared_linux_row_absent(snapshot, pid, owned, *, groups=(), sessions
         return False
 
 
-def _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved, *, groups=(), sessions=()) -> bool:
+def _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved, *, groups=(), sessions=(),
+                                  late_absence=False) -> bool:
     """Check specified unresolved rows; this alone never certifies a census."""
     from .process_group import _clock_for_birth, linux_birth_scope
 
@@ -275,8 +271,18 @@ def _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved, *, group
     oldest = min(int(linux_birth_scope(birth)[0]) for _, birth in births)
     owned = {pid for pid, _ in births}
     topology = getattr(snapshot, "topology", {})
-    for pid in (set(unresolved) | set(getattr(snapshot, "outside_scope", {}))
-                | set(getattr(snapshot, "identity_unavailable", {}))):
+    rows = (set(unresolved) | set(getattr(snapshot, "outside_scope", {}))
+            | set(getattr(snapshot, "identity_unavailable", {})))
+    if late_absence:
+        late = {pid for pid in rows
+                if getattr(snapshot, "unknown", {}).get(pid) == "process appeared during census"}
+        ordered = [*(rows - late), *late]
+    else:
+        ordered = list(rows)
+    for pid in ordered:
+        if (late_absence and pid in late
+                and _late_appeared_linux_row_absent(snapshot, pid, owned, groups=groups, sessions=sessions)):
+            continue
         if _linux_appeared_row_excludable(snapshot, pid, owned, groups=groups, sessions=sessions):
             continue
         row = topology.get(pid)
@@ -522,7 +528,7 @@ def _signal_linux_observed_group(pgid: int, signum: int, leader_birth: str, *, c
     from .process_group import (
         _census_message,
         _process_snapshot,
-        _registered_census_complete,
+        _registered_group_census_complete,
         linux_birth_scope,
         scoped_linux_identity,
     )
@@ -530,8 +536,7 @@ def _signal_linux_observed_group(pgid: int, signum: int, leader_birth: str, *, c
     if linux_birth_scope(leader_birth) is None:
         raise OSError("legacy or unscoped process group journal cannot authorize signalling")
     snapshot = _process_snapshot()
-    if not _registered_census_complete(
-            snapshot, pgid, leader_birth, clocks=clocks, groups={pgid}, sessions={pgid}):
+    if not _registered_group_census_complete(snapshot, pgid, leader_birth, clocks=clocks):
         raise OSError(_census_message("process group census incomplete", snapshot))
     members = {pid: row for pid, row in snapshot.items() if row.pgid == pgid}
     if not members:

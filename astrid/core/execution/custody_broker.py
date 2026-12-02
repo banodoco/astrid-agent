@@ -3593,22 +3593,42 @@ class ProcessCustody:
         """Observe a declined incarnation independently, not its subtree."""
         from astrid.core.execution.process_group import (
             _capture_linux_birth,
+            _clock_for_birth,
             _linux_later_birth,
             _linux_stat_absence_clock,
+            _read_linux_clock,
             _zombie_birth_identity,
             linux_birth_scope,
             scoped_linux_identity,
         )
 
-        def verify_parent():
+        def verify_parent(original_entry=None):
             entry = self._handles.get(parent)
             identity = scoped_linux_identity(parent)
             if (entry is None or entry[0] != parent_birth or entry[1] is _PIDFD_RELEASED
-                    or identity is None or identity["birth_id"] != parent_birth
-                    or (parent_uid is not None and identity["uid"] != parent_uid)):
+                    or (original_entry is not None and entry != original_entry)):
                 raise CustodyError("terminal candidate parent identity changed")
+            if identity is not None:
+                if (identity["birth_id"] != parent_birth
+                        or (parent_uid is not None and identity["uid"] != parent_uid)):
+                    raise CustodyError("terminal candidate parent identity changed")
+                return entry
+            # Only the closing bracket may observe an exact retained parent
+            # exiting after the opening live check. No new parent, birth,
+            # signal authority or descendant absence is inferred from this.
+            from astrid.core.execution.platform_helpers import _linux_kernel_pid_absent
 
-        verify_parent()
+            clock = _clock_for_birth(parent_birth, getattr(self, "_linux_birth_clocks", {}).get((parent, parent_birth)))
+            if (original_entry is not None and type(entry[1]) is int and clock is not None
+                    and _read_linux_clock() == clock
+                    and self._retained_pidfd_exit_proven(parent, parent_birth, entry[1])):
+                zombie = _zombie_birth_identity(parent)
+                if ((zombie == parent_birth or (not zombie and _linux_kernel_pid_absent(parent, clock)))
+                        and scoped_linux_identity(parent) is None and _read_linux_clock() == clock):
+                    return entry
+            raise CustodyError("terminal candidate parent identity changed")
+
+        original_parent = verify_parent()
         if linux_birth_scope(birth) is None:
             raise CustodyError("terminal candidate birth scope unavailable")
         replacement, clock, absence_clock = None, None, None
@@ -3634,7 +3654,7 @@ class ProcessCustody:
                 raise CustodyError(
                     "census candidate exited before retained admission; terminal evidence unproved"
                     f"; pid={pid}; parent={parent}; birth={birth}; current={current!r}")
-        verify_parent()
+        verify_parent(original_parent)
         return {
             "pid": pid, "birth_id": birth, "parent_pid": parent,
             "parent_birth": parent_birth, "witness": witness,

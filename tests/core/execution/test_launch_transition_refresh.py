@@ -150,3 +150,85 @@ def test_refresh_honors_deadline_consumed_by_fresh_census(transition, monkeypatc
         groups.observe_tree(process, deadline=1.0)
     assert len(calls) == 2
     assert process.returncode is None
+
+
+def test_linux_launch_uses_observer_initial_census_without_duplicate_scan(monkeypatch):
+    # The observer's initial readiness is still mandatory. Count calls on
+    # their actual threads; a caller-side extra scan is the old latency cost.
+    import threading
+    original = groups.observe_tree
+    caller = threading.current_thread()
+    reads, launched = [], []
+    original_bind = custody.ProcessCustody.bind_launch
+
+    def bind(owner, process, **kwargs):
+        result = original_bind(owner, process, **kwargs)
+        launched.append(process)
+        return result
+
+    def census():
+        # Use real native identities for the exact no-fork fixture, as in the
+        # existing instantly-exiting launch control. Isolate census count
+        # from unrelated hosted PID churn, not from ownership or wait checks.
+        result = groups._Census()
+        for pid in (os.getpid(), *(p.pid for p in launched)):
+            row = groups.scoped_linux_identity(pid)
+            if row is not None:
+                result[pid] = groups._ProcessInfo(pid, row["parent_pid"], row["process_group"],
+                                                  row["birth_id"], uid=row["uid"], session=row["session_id"])
+            elif birth := groups._zombie_birth_identity(pid):
+                result.exited[pid] = birth
+        return result
+
+    def observe(process, **kwargs):
+        reads.append(threading.current_thread())
+        return original(process, **kwargs)
+
+    monkeypatch.setattr(custody.ProcessCustody, "bind_launch", bind)
+    monkeypatch.setattr(groups, "_process_snapshot", census)
+    monkeypatch.setattr(groups, "observe_tree", observe)
+    process = groups.popen_owned_group(
+        [sys.executable, "-c", "import sys; sys.stdin.read()"],
+        stdin=subprocess.PIPE, _delegate_inventory=False)
+    try:
+        assert reads and caller not in reads
+        assert process._astrid_live_root_observed
+        assert process._astrid_custody._uncertain is None
+        assert process.poll() is None
+    finally:
+        process.stdin.close()
+        process.wait(timeout=5)
+        groups.terminate_tree(process)
+
+
+@pytest.mark.parametrize("fault", ["none", "second-unknown", "final-unknown", "final-private"])
+def test_reaped_root_cleanup_keeps_both_final_observations(transition, monkeypatch, fault):
+    owner, process, first, fresh, calls = transition
+    birth = owner._handles[process.pid][0]
+    process._astrid_tree_members = {process.pid: birth}
+    process.wait(timeout=5)
+    assert owner.retained_incarnation_exited(process.pid, birth)
+    fresh.exited.clear()
+    fresh.topology.clear()
+    samples = [deepcopy(fresh) for _ in range(3)]
+    if fault.endswith("unknown"):
+        sample = samples[1 if fault == "second-unknown" else 2]
+        sample.status = "partial"
+        sample.unknown[300] = "truly unclassified"
+    elif fault == "final-private":
+        samples[2][300] = groups._ProcessInfo(300, 1, process.pid, BIRTH_FOR_TEST,
+                                              uid=os.getuid(), session=process.pid)
+    def sample():
+        calls.append(None)
+        return samples[len(calls) - 1]
+    monkeypatch.setattr(groups, "_process_snapshot", sample)
+    monkeypatch.setattr(groups, "_signal_valid_tree_members", lambda *_a, **_kw: pytest.fail("unnecessary escalation"))
+    if fault == "none":
+        groups._terminate_tree(process, grace_seconds=0, cleanup_deadline=time.monotonic() + 5)
+        assert len(calls) == 3
+        assert (process.pid, birth) in owner._linux_final_dispositions
+    else:
+        with pytest.raises(custody.CustodyError):
+            groups._terminate_tree(process, grace_seconds=0, cleanup_deadline=time.monotonic() + 5)
+        assert len(calls) == (2 if fault == "second-unknown" else 3)
+        assert not owner._linux_final_dispositions
