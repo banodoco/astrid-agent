@@ -381,6 +381,30 @@ def _registered_census_complete(snapshot, pid, birth, *, clocks=None, groups=(),
     )
 
 
+def _denied_stat_diagnostic(pid, row):
+    result = {"pid": pid, "stat": "unavailable"}
+    try:
+        with Path(f"/proc/{pid}/stat").open("rb") as source:
+            data = source.read(8192)
+        head, sep, tail = data.rpartition(b") ")
+        number, opening, comm = head.partition(b" (")
+        fields = tail.split()
+        if (not sep or not opening or int(number) != pid
+                or fields[19].decode("ascii") != row["start_ticks"]):
+            return result
+        ppid, pgrp, session = map(int, fields[1:4])
+        if (ppid, pgrp, session) != (row["parent_pid"], row["process_group"], row["session_id"]):
+            return result
+        flags = int(fields[6])
+        # A userspace task name is arbitrary. Only expose familiar public names.
+        safe = re.fullmatch(rb"kworker/[0-9u:+.-]+(?:-[a-zA-Z0-9_-]+)?|kthreadd|python3?|bash|git|node|sudo|sh", comm)
+        return {"pid": pid, "comm": comm.decode("ascii") if safe else "[redacted]",
+                "ppid": ppid, "pgrp": pgrp, "session": session,
+                "flags": hex(flags), "pf_kthread": bool(flags & 0x00200000)}
+    except (OSError, ValueError, IndexError, KeyError):
+        return result
+
+
 def _registered_group_census_complete(snapshot, pid, birth, *, clocks=None, caller=None) -> bool:
     """Qualify the inbound edge of a known live private group leader only.
 
@@ -409,7 +433,9 @@ def _registered_group_census_complete(snapshot, pid, birth, *, clocks=None, call
             scope_clock = getattr(snapshot, "topology_clock", None)
             obligations = set(outside) | set(unknown) | set(edges) | set(unavailable)
             missing_topology = nonolder = private = 0
-            for row_pid in obligations:
+            denied_rows = []
+            denied_count = 0
+            for row_pid in sorted(obligations):
                 row = topology.get(row_pid)
                 if not isinstance(row, Mapping):
                     missing_topology += 1
@@ -419,6 +445,11 @@ def _registered_group_census_complete(snapshot, pid, birth, *, clocks=None, call
                         and ticks.isascii() and ticks.isdigit()
                         and int(ticks) >= int(scope[0])):
                     nonolder += 1
+                    if "Linux PID namespace observation unavailable" in (
+                            outside.get(row_pid), unknown.get(row_pid), unavailable.get(row_pid)):
+                        denied_count += 1
+                        if len(denied_rows) < 16:
+                            denied_rows.append(_denied_stat_diagnostic(row_pid, row))
                 if pid in (row.get("parent_pid"), row.get("process_group"), row.get("session_id")):
                     private += 1
             record = {
@@ -436,6 +467,7 @@ def _registered_group_census_complete(snapshot, pid, birth, *, clocks=None, call
                 "root_exited": pid in getattr(snapshot, "exited", {}),
                 "outside": len(outside), "unknown": len(unknown),
                 "edges": len(edges), "unavailable": len(unavailable),
+                "denied_count": denied_count, "denied_rows": denied_rows,
                 "missing_topology": missing_topology,
                 "nonolder": nonolder, "private_or_child": private,
             }
