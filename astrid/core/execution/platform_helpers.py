@@ -180,7 +180,8 @@ def _read_linux_clock() -> dict[str, Any] | None:
         return None
 
 
-def _scoped_linux_census_complete(snapshot, births, clocks, *, groups=(), sessions=()) -> bool:
+def _scoped_linux_census_complete(snapshot, births, clocks, *, groups=(), sessions=(),
+                                  late_absence=False, diagnostic=None) -> bool:
     """Qualify all unresolved and observer-excluded rows for this launch."""
     from .process_group import _census_complete
 
@@ -188,64 +189,238 @@ def _scoped_linux_census_complete(snapshot, births, clocks, *, groups=(), sessio
         return True
     if (not sys.platform.startswith("linux") or not snapshot
             or getattr(snapshot, "status", None) not in {"partial", "complete"}):
+        if diagnostic is not None:
+            diagnostic["reason"] = "invalid-census"
         return False
     unresolved = (set(getattr(snapshot, "unknown", {}))
                   | set(getattr(snapshot, "unverified_parents", ()))
                   | set(getattr(snapshot, "outside_scope", {}))
                   | set(getattr(snapshot, "identity_unavailable", {})))
     if not unresolved:
+        if diagnostic is not None:
+            diagnostic["reason"] = "unexplained-partial"
         return False  # An unexplained partial result cannot be excluded.
+    # Qualify the original clocks and non-churn obligations first. A late
+    # row can disappear during those checks; its independent native absence
+    # is tested at the coverage decision, never during observer classification.
     return _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved,
-                                         groups=groups, sessions=sessions)
+                                         groups=groups, sessions=sessions, late_absence=late_absence,
+                                         **({"diagnostic": diagnostic} if diagnostic is not None else {}))
 
 
-def _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved, *, groups=(), sessions=()) -> bool:
+def _late_appeared_linux_row_absent(snapshot, pid, owned, *, groups=(), sessions=(), diagnostic=None) -> bool:
+    """Recheck only a post-epoch row with no captured identity or child edge.
+
+    This qualifies an enumeration-churn obligation for one scoped decision;
+    it never mutates the census, invents a birth/exit witness or admits a PID.
+    The optional record describes only the original decision's probes.
+    """
+    from .process_group import _clock_for_birth, scoped_linux_identity
+
+    if diagnostic is not None:
+        diagnostic.update(native="uncalled", kernel_absence="uncalled",
+                          closing_identity="uncalled", closing_observer="uncalled",
+                          closing_clock="uncalled")
+
+    def refuse(reason):
+        if diagnostic is not None:
+            diagnostic["reason"] = reason
+        return False
+
+    if (not sys.platform.startswith("linux") or type(pid) is not int or pid <= 0
+            or getattr(snapshot, "status", None) != "partial"
+            or getattr(snapshot, "unknown", {}).get(pid) != "process appeared during census"):
+        return refuse("late-ineligible")
+    if pid in owned or pid in groups or pid in sessions or pid == os.getpid():
+        return refuse("owned-private-or-observer-pid")
+    if (pid in snapshot or pid in getattr(snapshot, "topology", {})
+            or pid in getattr(snapshot, "exited", {})
+            or pid in getattr(snapshot, "unverified_parents", ())
+            or pid in getattr(snapshot, "outside_scope", {})
+            or pid in getattr(snapshot, "identity_unavailable", {})):
+        return refuse("not-enumeration-only")
+    if (any(row.ppid == pid for row in snapshot.values())
+            or any(not isinstance(row, Mapping) or row.get("parent_pid") == pid
+                   for row in getattr(snapshot, "topology", {}).values())):
+        return refuse("child-relation")
+    clock = _eligible_linux_clock(getattr(snapshot, "topology_clock", None))
+    observer = getattr(snapshot, "observer", None)
+    if clock is None or _read_linux_clock() != clock:
+        return refuse("missing-or-different-current-clock")
+    if (getattr(snapshot, "topology_scope", None) != {
+                "boot_id": clock["boot_id"], "pidns_inode": clock["pidns_inode"]}
+            or not isinstance(observer, Mapping) or observer.get("pid") != os.getpid()
+            or _clock_for_birth(observer.get("birth"), observer.get("clock")) != clock):
+        return refuse("invalid-scope-or-observer")
+    observed = snapshot.get(os.getpid())
+    if (observed is None or observed.birth != observer["birth"]
+            or observed.pgid != observer.get("pgid") or observed.session != observer.get("session")):
+        return refuse("observer-sample-mismatch")
+    try:
+        native = scoped_linux_identity(os.getpid())
+        if (native is None or native.get("birth_id") != observed.birth
+                or native.get("process_group") != observed.pgid
+                or native.get("session_id") != observed.session):
+            return refuse("observer-native-mismatch")
+        visible = scoped_linux_identity(pid) is not None
+        if diagnostic is not None:
+            diagnostic["native"] = "visible" if visible else "absent"
+        if visible:
+            return refuse("native-visible")
+        # Independently require ESRCH from both Runtime kernel queries;
+        # identity unavailability or an unreaped zombie alone proves nothing.
+        absent = _linux_kernel_pid_absent(pid, clock)
+        if diagnostic is not None:
+            diagnostic["kernel_absence"] = "proved" if absent else "unproved"
+        if not absent:
+            return refuse("kernel-absence-unproved")
+        absent = scoped_linux_identity(pid) is None
+        if diagnostic is not None:
+            diagnostic["closing_identity"] = "absent" if absent else "visible"
+        if not absent:
+            return refuse("closing-identity-changed")
+        same_observer = scoped_linux_identity(os.getpid()) == native
+        if diagnostic is not None:
+            diagnostic["closing_observer"] = "same" if same_observer else "changed"
+        if not same_observer:
+            return refuse("closing-observer-changed")
+        same_clock = _read_linux_clock() == clock
+        if diagnostic is not None:
+            diagnostic["closing_clock"] = "same" if same_clock else "changed"
+        if not same_clock:
+            return refuse("closing-clock-changed")
+        return True
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        if diagnostic is not None:
+            diagnostic["probe_error_type"] = type(exc).__name__
+        return refuse("native-probe-error")
+
+
+def _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved, *, groups=(), sessions=(),
+                                  late_absence=False, diagnostic=None) -> bool:
     """Check specified unresolved rows; this alone never certifies a census."""
     from .process_group import _clock_for_birth, linux_birth_scope
 
+    def refuse(reason):
+        if diagnostic is not None:
+            diagnostic["reason"] = reason
+        return False
+
     if (not sys.platform.startswith("linux") or not snapshot
             or getattr(snapshot, "status", None) not in {"partial", "complete"}):
-        return False
+        return refuse("invalid-census")
     clock = _eligible_linux_clock(getattr(snapshot, "topology_clock", None))
     if clock is None or not births or getattr(snapshot, "topology_scope", None) != {
         "boot_id": clock["boot_id"], "pidns_inode": clock["pidns_inode"],
     }:
-        return False
-    if any(_clock_for_birth(birth, clocks.get((pid, birth))) != clock
-           for pid, birth in births):
-        return False
+        return refuse("missing-clock-births-or-scope")
+
+    def original_clock_matches(pid, birth):
+        original = clocks.get((pid, birth))
+        equal = _clock_for_birth(birth, original) == clock
+        if diagnostic is not None:
+            checks = diagnostic.setdefault("birth_clock_checks", [])
+            if len(checks) < 16:
+                checks.append({"pid": pid, "original_present": original is not None, "equal": equal})
+            if not equal:
+                diagnostic["refused_birth"] = {"pid": pid, "birth": str(birth)[:160],
+                                               "original_present": original is not None}
+        return equal
+
+    if diagnostic is not None:
+        diagnostic["birth_count"] = len(births)
+    if any(not original_clock_matches(pid, birth) for pid, birth in births):
+        return refuse("original-clock-missing-or-different")
     oldest = min(int(linux_birth_scope(birth)[0]) for _, birth in births)
     owned = {pid for pid, _ in births}
     topology = getattr(snapshot, "topology", {})
-    for pid in (set(unresolved) | set(getattr(snapshot, "outside_scope", {}))
-                | set(getattr(snapshot, "identity_unavailable", {}))):
-        if _linux_appeared_row_excludable(snapshot, pid, owned, groups=groups, sessions=sessions):
+    rows = (set(unresolved) | set(getattr(snapshot, "outside_scope", {}))
+            | set(getattr(snapshot, "identity_unavailable", {})))
+    if diagnostic is not None:
+        diagnostic["earliest_birth_tick"] = oldest
+        diagnostic["unresolved_count"] = len(rows)
+    if late_absence:
+        late = {pid for pid in rows
+                if getattr(snapshot, "unknown", {}).get(pid) == "process appeared during census"}
+        ordered = [*(rows - late), *late]
+    else:
+        ordered = list(rows)
+    def row_refuse(reason):
+        if diagnostic is not None:
+            # Read only retained sample metadata, never repeat a native probe.
+            categories = [name for name in ("unknown", "outside_scope", "identity_unavailable")
+                          if pid in getattr(snapshot, name, {})]
+            original_reason = next((getattr(snapshot, name, {}).get(pid) for name in categories), None)
+            known_reasons = {
+                "process appeared during census", "process disappeared during census",
+                "enumerated process disappeared", "Linux PID namespace observation unavailable",
+                "Linux process incarnation or topology changed across census",
+                "unverified parent edge", "dying process is not a zombie witness",
+            }
+            data = {"pid": pid, "categories": categories,
+                    "original_reason": original_reason if isinstance(original_reason, str)
+                    and original_reason in known_reasons else "other-or-unavailable",
+                    "owned": pid in owned, "private_group": pid in groups,
+                    "private_session": pid in sessions,
+                    "unverified_parent": pid in getattr(snapshot, "unverified_parents", ())}
+            if isinstance(row, Mapping):
+                data["topology"] = {
+                    key: row.get(key) if type(row.get(key)) is int else
+                    row.get(key) if key == "kind" and row.get(key) in ("live", "exited") else
+                    row.get(key)[:24] if key == "start_ticks" and isinstance(row.get(key), str)
+                    and row.get(key).isascii() and row.get(key).isdigit() else None
+                    for key in ("parent_pid", "process_group", "session_id", "start_ticks", "kind")
+                }
+                data.update(parent_owned=type(row.get("parent_pid")) is int and row["parent_pid"] in owned,
+                            group_private=type(row.get("process_group")) is int and row["process_group"] in groups,
+                            session_private=type(row.get("session_id")) is int and row["session_id"] in sessions)
+            diagnostic["row"] = data
+            diagnostic["late"] = late_record if attempted_late else "uncalled"
+            diagnostic["appeared_exclusion"] = "refused"
+            diagnostic["appeared"] = appeared_record if appeared_record is not None else "uncalled"
+            diagnostic["row_order"] = "late" if attempted_late else "ordinary-before-late"
+        return refuse(reason)
+
+    for pid in ordered:
+        attempted_late = late_absence and pid in late
+        late_record = {} if diagnostic is not None and attempted_late else None
+        if (attempted_late
+                and _late_appeared_linux_row_absent(snapshot, pid, owned, groups=groups, sessions=sessions,
+                                                  **({"diagnostic": late_record} if late_record is not None else {}))):
+            continue
+        appeared_record = {} if diagnostic is not None and (
+            getattr(snapshot, "unknown", {}).get(pid) == "process appeared during census") else None
+        if _linux_appeared_row_excludable(
+                snapshot, pid, owned, groups=groups, sessions=sessions,
+                **({"diagnostic": appeared_record} if appeared_record is not None else {})):
             continue
         row = topology.get(pid)
+
+
         if not isinstance(row, Mapping) or pid in owned:
-            return False
+            return row_refuse("owned-row" if pid in owned else "missing-topology")
         if (type(pid) is not int or pid <= 0 or type(row.get("pid")) is not int or row["pid"] != pid
                 or any(type(row.get(key)) is not int or row[key] < 0
                        for key in ("parent_pid", "process_group", "session_id"))
                 or row.get("kind") not in {"live", "exited"}):
-            return False
+            return row_refuse("invalid-topology")
         tick = row.get("start_ticks")
         if (not isinstance(tick, str) or not tick.isascii() or not tick.isdigit()
                 or int(tick) >= oldest or row["parent_pid"] in owned
                 or row["process_group"] in groups or row["session_id"] in sessions):
-            return False
+            return row_refuse("age-or-owned-private-relation")
         live = snapshot.get(pid)
         if live is not None:
             scope = linux_birth_scope(live.birth)
             if (scope is None or scope[0] != tick or row["kind"] != "live"
                     or (live.ppid, live.pgid, live.session) !=
                     (row["parent_pid"], row["process_group"], row["session_id"])):
-                return False
+                return row_refuse("live-topology-mismatch")
         witness = getattr(snapshot, "exited", {}).get(pid)
         if witness is not None:
             scope = linux_birth_scope(witness)
             if scope is None or scope[0] != tick or row["kind"] != "exited":
-                return False
+                return row_refuse("exit-topology-mismatch")
     return True
 
 
@@ -269,48 +444,98 @@ def _linux_parent_subreaper(pid: int) -> bool | None:
     return None
 
 
-def _linux_appeared_row_excludable(snapshot, pid, owned, *, groups=(), sessions=()) -> bool:
+def _linux_appeared_row_excludable(snapshot, pid, owned, *, groups=(), sessions=(), diagnostic=None) -> bool:
     """Qualify a post-epoch row without granting it ancestry or signal authority."""
     from .process_group import _clock_for_birth, scoped_linux_identity
+
+    if diagnostic is not None:
+        diagnostic.update(native="uncalled", parent_native="uncalled", subreaper="uncalled",
+                          closing_identity="uncalled", closing_parent="uncalled",
+                          closing_subreaper="uncalled", closing_clock="uncalled")
+
+    def refuse(reason):
+        if diagnostic is not None:
+            diagnostic["reason"] = reason
+        return False
 
     if (getattr(snapshot, "unknown", {}).get(pid) != "process appeared during census"
             or pid in owned or pid in snapshot or pid in getattr(snapshot, "topology", {})
             or pid in getattr(snapshot, "unverified_parents", ())):
-        return False
+        return refuse("ineligible-row")
     clock = _eligible_linux_clock(getattr(snapshot, "topology_clock", None))
     observer = getattr(snapshot, "observer", None)
-    if (clock is None or _read_linux_clock() != clock or not isinstance(observer, Mapping)
-            or observer.get("clock") != clock
+    if clock is None or _read_linux_clock() != clock:
+        return refuse("clock-mismatch")
+    if (not isinstance(observer, Mapping) or observer.get("clock") != clock
             or any(type(observer.get(key)) is not int for key in ("pgid", "session"))):
-        return False
+        return refuse("invalid-observer")
     try:
         row = scoped_linux_identity(pid)
-        if (row is None or _clock_for_birth(row["birth_id"], clock) != clock
+        if diagnostic is not None:
+            diagnostic["native"] = "absent" if row is None else "visible"
+        if row is None:
+            return refuse("native-absent")
+        if (_clock_for_birth(row["birth_id"], clock) != clock
                 or any(type(row.get(key)) is not int or row[key] < 0
                                for key in ("parent_pid", "process_group", "session_id"))):
-            return False
+            return refuse("native-malformed")
         parent = row["parent_pid"]
         retained = [snapshot[member] for member in owned if member in snapshot]
         retained_groups = set(groups) | {member.pgid for member in retained}
         retained_sessions = set(sessions) | {member.session for member in retained}
+        if diagnostic is not None:
+            diagnostic["native_topology"] = {
+                "parent": parent, "group": row["process_group"], "session": row["session_id"],
+                "parent_owned": parent in owned,
+                "group_private": row["process_group"] in retained_groups,
+                "session_private": row["session_id"] in retained_sessions,
+            }
         if (parent <= 1 or parent in owned or parent == pid
                 or row["process_group"] in {*retained_groups, observer["pgid"]}
                 or row["session_id"] in {*retained_sessions, observer["session"]}):
-            return False
+            return refuse("owned-private-parent")
         original_parent = snapshot.get(parent)
         before = scoped_linux_identity(parent)
-        if (original_parent is None or before is None
-                or before["birth_id"] != original_parent.birth
-                or _linux_parent_subreaper(parent) is not False):
-            return False
+        if diagnostic is not None:
+            diagnostic["parent_native"] = "absent" if before is None else "visible"
+        if original_parent is None or before is None:
+            return refuse("parent-unavailable")
+        if before["birth_id"] != original_parent.birth:
+            return refuse("parent-mismatch")
+        subreaper = _linux_parent_subreaper(parent)
+        if diagnostic is not None:
+            diagnostic["subreaper"] = "no" if subreaper is False else "yes" if subreaper is True else "unproved"
+        if subreaper is not False:
+            return refuse("subreaper-unproved")
         # Reparenting, reuse and a changing subreaper flag cannot make an
         # orphan look like a new independent process in this observation.
-        if (scoped_linux_identity(pid) != row or scoped_linux_identity(parent) != before
-                or _linux_parent_subreaper(parent) is not False):
-            return False
-    except OSError:
-        return False
-    return _read_linux_clock() == clock
+        same = scoped_linux_identity(pid) == row
+        if diagnostic is not None:
+            diagnostic["closing_identity"] = "same" if same else "changed"
+        if not same:
+            return refuse("closing-child-changed")
+        same = scoped_linux_identity(parent) == before
+        if diagnostic is not None:
+            diagnostic["closing_parent"] = "same" if same else "changed"
+        if not same:
+            return refuse("closing-parent-changed")
+        subreaper = _linux_parent_subreaper(parent)
+        if diagnostic is not None:
+            diagnostic["closing_subreaper"] = "no" if subreaper is False else "yes" if subreaper is True else "unproved"
+        if subreaper is not False:
+            return refuse("closing-subreaper")
+    except OSError as exc:
+        if diagnostic is not None:
+            diagnostic["error_type"] = type(exc).__name__ if type(exc).__name__ in {
+                "OSError", "PermissionError", "ProcessLookupError", "FileNotFoundError",
+            } else "OSError"
+        return refuse("native-probe-error")
+    same = _read_linux_clock() == clock
+    if diagnostic is not None:
+        diagnostic["closing_clock"] = "same" if same else "changed"
+    if not same:
+        return refuse("closing-clock-changed")
+    return True
 
 
 def _linux_kernel_pid_absent(pid: int, original_clock) -> bool:

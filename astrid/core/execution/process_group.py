@@ -113,6 +113,53 @@ def _census_message(message: str, census: Mapping[int, _ProcessInfo]) -> str:
     edges = getattr(census, "unverified_parents", ())
     if edges:
         details.append("unverified_parents=" + repr(list(edges)[:8]))
+    refusals = getattr(census, "_astrid_coverage_refusals", {})
+    if refusals:
+        # Keep the decisive closed-vocabulary summary ahead of the engine's
+        # existing 600-character sanitization cap. No raw row strings, paths,
+        # birth tokens or exception messages enter this compact record.
+        record = next(iter(refusals.values()))
+        row = record.get("row", {})
+        appeared = record.get("appeared")
+        probe = record.get("root_probe", {})
+        phases = {"tree-coverage", "terminal-entry", "terminal-initial",
+                  *(f"terminal-fresh-{n}" for n in range(4))}
+        phase = record.get("phase")
+        if message == "owned group absence census unavailable" and phase == "tree-coverage":
+            phase = "second-final"
+        elif phase not in phases:
+            phase = "other"
+        reasons = {
+            "invalid-census": "invalid-census", "unexplained-partial": "unexplained-partial",
+            "retained-owner-mismatch": "owner-mismatch", "retained-root-mismatch": "root-mismatch",
+            "missing-clock-births-or-scope": "clock-birth-scope",
+            "original-clock-missing-or-different": "original-clock",
+            "owned-row": "owned-row", "missing-topology": "missing-topology",
+            "invalid-topology": "invalid-topology", "age-or-owned-private-relation": "age-private-relation",
+            "live-topology-mismatch": "live-topology-mismatch", "exit-topology-mismatch": "exit-topology-mismatch",
+        }
+        appeared_reasons = {
+            "ineligible-row", "clock-mismatch", "invalid-observer", "native-absent",
+            "native-malformed", "owned-private-parent", "parent-unavailable", "parent-mismatch",
+            "subreaper-unproved", "closing-child-changed", "closing-parent-changed",
+            "closing-subreaper", "native-probe-error", "closing-clock-changed",
+        }
+        appeared_reason = appeared.get("reason") if isinstance(appeared, Mapping) else "uncalled"
+        def integer(value):
+            return value if type(value) is int else None
+        summary = {
+            "phase": phase, "reason": reasons.get(record.get("reason"), "other"),
+            "root": integer(record.get("root_pid")), "rc": integer(record.get("returncode")),
+            "row": integer(row.get("pid")), "late": record.get("late_enabled") is True,
+            "appeared": appeared_reason if appeared_reason in appeared_reasons | {"uncalled"} else "other",
+        }
+        if probe:
+            summary["exit"] = probe.get("exit") if probe.get("exit") in {
+                "proved", "unproved", "unavailable", "uncalled", "error"} else "other"
+            summary["identity"] = probe.get("identity") if probe.get("identity") in {
+                "same", "different", "absent", "uncalled", "error"} else "other"
+        details.insert(0, "first_refusal_summary=" + json.dumps(summary, separators=(",", ":")))
+        details.append("first_refusal=" + json.dumps(list(refusals.values())[:4], sort_keys=True))
     return f"{message}: {'; '.join(details)}" if details else message
 
 
@@ -658,22 +705,49 @@ def _linux_coverage_births(process):
     return custody, births
 
 
-def _tree_census_complete(process, snapshot) -> bool:
+def _tree_census_complete(process, snapshot, *, phase="tree-coverage") -> bool:
     if _census_complete(snapshot):
         return True
     custody, births = _linux_coverage_births(process)
     root_birth = getattr(process, "_astrid_process_birth", None)
-    if not isinstance(custody, ProcessCustody) or custody.process is not process:
+    # Diagnostic data is stored once per owner/sample, not in census evidence.
+    # The existing refusal message carries it before sticky uncertainty is set.
+    diagnostic = {
+        "phase": phase, "root_pid": getattr(process, "pid", None),
+        "root_birth": root_birth[:160] if isinstance(root_birth, str) and linux_birth_scope(root_birth) else None,
+        "returncode": getattr(process, "returncode", None),
+        "uncertainty_present": bool(getattr(process, "_astrid_tree_uncertain", None)
+                                    or getattr(custody, "_uncertain", None)),
+    }
+
+    def refuse(reason=None):
+        if reason is not None:
+            diagnostic["reason"] = reason
+        if isinstance(snapshot, _Census) and sys.platform.startswith("linux"):
+            if not hasattr(snapshot, "_astrid_coverage_refusals"):
+                snapshot._astrid_coverage_refusals = {}
+            records = snapshot._astrid_coverage_refusals
+            if len(records) < 4:
+                records.setdefault((diagnostic["root_pid"], diagnostic["root_birth"]), diagnostic)
         return False
+
+    if not isinstance(custody, ProcessCustody) or custody.process is not process:
+        return refuse("retained-owner-mismatch")
     root_entry = custody._handles.get(process.pid)
     if (linux_birth_scope(root_birth) is None or root_entry is None
             or root_entry[0] != root_birth or root_entry[1] is None):
-        return False
+        return refuse("retained-root-mismatch")
     groups, sessions = _linux_private_selectors(process)
-    return _scoped_linux_census_complete(
+    diagnostic["late_enabled"] = bool(custody._linux_unadmitted_terminal)
+    complete = _scoped_linux_census_complete(
         snapshot, births, getattr(custody, "_linux_birth_clocks", {}),
         groups=groups, sessions=sessions,
+        # Only a retained tree with recorded terminal obligations may use
+        # the late enumeration-only absence check. Registered/group-only
+        # callers remain strict and no census row is removed.
+        late_absence=bool(custody._linux_unadmitted_terminal), diagnostic=diagnostic,
     )
+    return True if complete else refuse()
 
 
 def _can_refresh_bound_launch_transition(process, snapshot) -> bool:

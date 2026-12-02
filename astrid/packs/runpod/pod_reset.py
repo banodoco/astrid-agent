@@ -314,7 +314,14 @@ def reset(*, run_dir: Path | None = None, job_dir: Path | None = None,
             steps: dict[str, Any] = {}
             if template.exists():
                 reason = "template_restore"
-                steps["replace"] = replace_realm(current["endpoint"], _owner_token(data_root), template=template,
+                # The replacement rotates the Runtime endpoint/instance/epoch.
+                # Retire an SDK-owned idle host while the old owner can still
+                # authenticate its exact registration; a refusal leaves the
+                # old realm selected and the pod not ready.
+                from astrid.sdk.host_bootstrap import retire_idle_pack_host_for_realm_replacement
+                owner_token = _owner_token(data_root)
+                retire_idle_pack_host_for_realm_replacement(current, data_root / "runtime")
+                steps["replace"] = replace_realm(current["endpoint"], owner_token, template=template,
                                                  realm_root=root)
             else:
                 reason = "template_create"

@@ -215,7 +215,18 @@ def renderer_main(
     except BaseException as exc:
         if isinstance(exc, (KeyboardInterrupt, SystemExit)):
             raise
-        _write_failure(result_path, exc, kind="internal")
+        # A nested command custody refusal is still a failure of the
+        # selected backend, not an unrelated core backend result. Keep the
+        # original error and never turn incomplete coverage into support.
+        from astrid.core.execution.custody_broker import CustodyError
+
+        backend = _CORE_BACKEND_ID
+        if isinstance(exc, CustodyError):
+            try:
+                backend = _resolve_backend(request)
+            except ValueError:
+                pass  # No validated backend selection; preserve core attribution.
+        _write_failure(result_path, exc, kind="internal", backend=backend)
     return 0
 
 
@@ -234,7 +245,8 @@ def _write_result(result_path: Path, response: SupportReport | RenderResult) -> 
     write_json_atomic(result_path, response.to_dict())
 
 
-def _write_failure(result_path: Path, exc: BaseException, *, kind: str) -> None:
+def _write_failure(result_path: Path, exc: BaseException, *, kind: str,
+                   backend: str = _CORE_BACKEND_ID) -> None:
     """Write the frozen :class:`RendererError` JSON shape for *exc*."""
     from astrid.core.foundation.atomic_io import write_json_atomic
     from astrid.core.rendering.errors import RendererException, make_renderer_error
@@ -260,7 +272,6 @@ def _write_failure(result_path: Path, exc: BaseException, *, kind: str) -> None:
         message = str(exc) or type(exc).__name__
         recovery = None
         details = {"error_type": type(exc).__name__}
-        backend = _CORE_BACKEND_ID
     error = make_renderer_error(
         error_kind,
         backend=backend,

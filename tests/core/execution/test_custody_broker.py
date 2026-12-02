@@ -5943,3 +5943,129 @@ sys.stdin.readline()
         process.wait(timeout=5)
         process.stdout.close()
         owner.release_pidfds()
+
+
+@pytest.mark.parametrize("phase", ["opening", "closing", "closing-clock-change"])
+def test_linux_terminal_first_parent_refusal_keeps_original_authority(observed_descendant, monkeypatch, phase):
+    owner, groups, initial, fresh, native, zombies, birth, replacement, clock = _linux_terminal_fixture(
+        observed_descendant, monkeypatch)
+    parent_birth = owner._handles[100][0]
+    native.pop(103)
+    reads = []
+    def identity(pid):
+        reads.append(pid)
+        return native.get(pid)
+    monkeypatch.setattr(groups.platform, "process_identity", identity)
+    if phase == "opening":
+        native.pop(100)
+    def zombie(pid):
+        if pid == 103:
+            native.pop(100, None)
+            if phase == "closing-clock-change":
+                # Patch the actual producer reader, not the function already
+                # captured by a local import. No closing-parent alternative
+                # is authorized until an actual opening-live transition is proved.
+                monkeypatch.setattr(groups.process_binding, "observation_clock", lambda: None)
+            return birth
+        return None
+    monkeypatch.setattr(groups.process_binding, "zombie_birth", zombie)
+    monkeypatch.setattr(custody.platform, "pidfd_open", lambda *_: pytest.fail("new authority"))
+    with pytest.raises(custody.CustodyError, match="terminal candidate parent identity changed") as caught:
+        owner._linux_terminal_candidate(103, birth, 100, parent_birth, 501, "declined-admission")
+    record = json.loads(str(caught.value).split("first_refusal=", 1)[1])
+    assert record["phase"] == ("opening" if phase == "opening" else "closing")
+    assert record["caller"] == "declined-admission"
+    assert record["parent_pid"] == 100 and record["child_pid"] == 103
+    assert record["handle_kind"] == "pidfd" and record["entry_birth_matches"]
+    assert record["original_clock_present"] and not record["native_present"]
+    assert reads == ([100] if phase == "opening" else [100, 100])
+    if phase == "closing-clock-change":
+        assert groups._read_linux_clock() is None
+    assert 103 not in owner._handles
+
+
+@pytest.mark.parametrize("fault", ["proved", "unproved", "different", "watch-error", "identity-error",
+                                   "missing-watch", "deadline"])
+def test_linux_terminal_fresh_root_discriminator_preserves_refusal(observed_descendant, monkeypatch, fault):
+    owner, groups, initial, fresh, native, zombies, birth, replacement, clock = _linux_terminal_fixture(
+        observed_descendant, monkeypatch)
+    root_birth = owner._handles[100][0]
+    owner.process._astrid_process_birth = root_birth
+    owner.process._astrid_process_group_id = 100
+    owner.process.returncode = None
+    owner.process.poll = lambda: pytest.fail("diagnostic polled original Popen")
+    # Keep a third retained birth in the coverage set even if it is not live
+    # in the failed sample.
+    other_birth = birth.replace("ticks:103", "ticks:104")
+    owner._handles[104] = (other_birth, 77)
+    groups._remember_linux_birth(owner, 104, other_birth, clock)
+    initial[104] = groups._ProcessInfo(104, 100, 100, other_birth, uid=501, session=100)
+    native[104] = groups._census_evidence(initial)[104]
+    owner.process._astrid_tree_members[104] = other_birth
+    native.pop(103)
+    zombies[103] = birth
+    fresh.pop(100)
+    fresh[999] = groups._ProcessInfo(999, 1, 999, root_birth, uid=501, session=999)
+    fresh.unknown[100] = "Linux process incarnation or topology changed across census"
+    fresh.status, fresh.failure = "partial", "owned root transition"
+    probes, sweeps = [], []
+    def exit_watch(handle):
+        probes.append(("watch", handle))
+        if fault == "watch-error":
+            raise OSError("diagnostic watch failure")
+        return fault != "unproved"
+    owner._pidfd_exit_proofs = {} if fault == "missing-watch" else {
+        100: SimpleNamespace(exited=exit_watch)}
+    original_entry = owner._handles[100]
+    real_clock = time.monotonic
+    deadline = real_clock() + 10 if fault == "deadline" else None
+    def sample():
+        sweeps.append(True)
+        def identity(pid):
+            probes.append(("identity", pid))
+            if fault == "identity-error":
+                raise OSError("diagnostic identity failure")
+            if fault == "unproved":
+                return dict(native[100])
+            if fault == "different":
+                return {**native[100], "birth_id": replacement}
+            return None
+        monkeypatch.setattr(groups.platform, "process_identity", identity)
+        if fault == "deadline":
+            monkeypatch.setattr(custody.time, "monotonic", lambda: deadline)
+        return groups._census_evidence(fresh)
+    monkeypatch.setattr(custody.platform, "pidfd_open", lambda *_: pytest.fail("diagnostic opened pidfd"))
+    monkeypatch.setattr(owner, "signal", lambda *_: pytest.fail("diagnostic signalled process"))
+    with pytest.raises(custody.CustodyError, match="terminal candidate descendant coverage is unresolved") as caught:
+        owner.observe_census({100: root_birth, 103: birth, 104: other_birth},
+                             census=groups._census_evidence(initial), fresh_census=sample, deadline=deadline)
+    assert len(sweeps) == 1
+    assert owner._uncertain is caught.value and owner._handles[100] is original_entry
+    assert set(owner._handles) == {100, 104}
+    assert owner._linux_unadmitted_terminal[103]["capability"] == "NONE"
+    assert owner._linux_unadmitted_terminal[103]["subtree"] == "UNPROVED"
+    assert fresh.unknown == {100: "Linux process incarnation or topology changed across census"}
+    assert fresh.status == "partial" and not fresh.exited
+    record = json.loads(str(caught.value).split("first_refusal=", 1)[1])[0]
+    assert record["phase"] == "terminal-fresh-0" and record["reason"] == "owned-row"
+    assert record["returncode"] is None and not record["uncertainty_present"]
+    probe = record["root_probe"]
+    assert probe["original_root_live"] and probe["original_root_uid_present"]
+    assert probe["entry_unchanged"] and probe["watch_unchanged"]
+    assert probe["obligations"]["birth_count"] == 3
+    assert probe["obligations"]["live_retained"]["count"] == 0
+    assert probe["obligations"]["private_live"]["count"] == 0
+    expected = {
+        "proved": ("proved", "absent"), "unproved": ("unproved", "same"),
+        "different": ("proved", "different"), "watch-error": ("error", "absent"),
+        "identity-error": ("proved", "error"), "missing-watch": ("unavailable", "absent"),
+        "deadline": ("uncalled", "uncalled"),
+    }[fault]
+    assert (probe["exit"], probe["identity"]) == expected
+    assert probes == ([] if fault == "deadline" else
+                      [("identity", 100)] if fault == "missing-watch" else
+                      [("watch", 76), ("identity", 100)])
+    # Sticky refusal must not run a second diagnostic or refresh.
+    with pytest.raises(custody.CustodyError, match="registration or observation is unresolved"):
+        owner.observe_census({100: root_birth}, census=groups._census_evidence(initial), fresh_census=sample)
+    assert len(sweeps) == 1
