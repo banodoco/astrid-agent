@@ -250,7 +250,9 @@ def _json_inputs(path: str) -> dict[str, Any]:
     return values
 
 
-def _parser(contextual: dict[str, Any] | None = None) -> _GenerationParser:
+def _parser(
+    contextual: dict[str, Any] | None = None, *, include_requirements: bool = False
+) -> _GenerationParser:
     parser = _GenerationParser(
         prog="astrid generate",
         description="Generate media through the selected Comfy target and the Astrid runtime.",
@@ -364,14 +366,15 @@ def _parser(contextual: dict[str, Any] | None = None) -> _GenerationParser:
     from .consent import consent_scope
     command.add_argument('--consent', action='append', type=consent_scope, metavar='{user_env,code}', default=[])
     command.add_argument('--json', action='store_true')
-    command = sub.add_parser('requirements', help='Preview the exact requirements of a JSON workflow file; never install or run it.')
-    command.add_argument('source', metavar='FILE', help='JSON workflow file (ENTRY and Python are not supported).')
-    command.add_argument('--placement', action=_Once, default='auto')
-    command.add_argument('--add', action='append', default=[], metavar='URL[@REF]')
-    command.add_argument('--add-model', action='append', default=[], metavar='DEST=URL#sha256')
-    command.add_argument('--consent', action='append', type=consent_scope, metavar='{user_env,code}', default=[])
-    command.add_argument('--dry-run', action='store_true', help='Preview only (also the default).')
-    command.add_argument('--json', action='store_true', help='Print the exact plan as JSON (also the default).')
+    if include_requirements:
+        command = sub.add_parser('requirements', help='Preview the exact requirements of a JSON workflow file; never install or run it.')
+        command.add_argument('source', metavar='FILE', help='JSON workflow file (ENTRY and Python are not supported).')
+        command.add_argument('--placement', action=_Once, default='auto')
+        command.add_argument('--add', action='append', default=[], metavar='URL[@REF]')
+        command.add_argument('--add-model', action='append', default=[], metavar='DEST=URL#sha256')
+        command.add_argument('--consent', action='append', type=consent_scope, metavar='{user_env,code}', default=[])
+        command.add_argument('--dry-run', action='store_true', help='Preview only (also the default).')
+        command.add_argument('--json', action='store_true', help='Print the exact plan as JSON (also the default).')
     command = sub.add_parser('fetch-models', help='Show, then download on confirmation, the models an entry lacks on your own ComfyUI.')
     command.add_argument('entry')
     command.add_argument('mode')
@@ -758,7 +761,7 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
         return _job_command(argv, output=output)
     from astrid.sdk.command_timing import stage
     with stage("argument parsing"):
-        parser = _parser(_context_description(argv))
+        parser = _parser(_context_description(argv), include_requirements=True)
         def configure(parser):
             parser.json_errors = '--json' in argv or argv[:1] == ['requirements']
             parser.requirements_errors = argv[:1] == ['requirements']
@@ -1164,7 +1167,7 @@ def _kept_failure(before: set[tuple[str | None, int | None]], *, kind: str = 'ru
 
 def subcommand_names() -> tuple[str, ...]:
     """Every subcommand this CLI defines, read from its own parser."""
-    for action in _parser()._actions:
+    for action in _parser(include_requirements=True)._actions:
         if isinstance(action, argparse._SubParsersAction):
             return tuple(action.choices)
     return ()

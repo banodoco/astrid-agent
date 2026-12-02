@@ -60,7 +60,7 @@ def _digest(value):
 
 
 def test_preview_parser_repeated_inputs_and_no_apply(capsys):
-    args = cli._parser().parse_args(["requirements", "workflow.json", "--placement", "managed",
+    args = cli._parser(include_requirements=True).parse_args(["requirements", "workflow.json", "--placement", "managed",
         "--add", SAM_REPO + "@main", "--add", SAM_REPO + "@" + SAM_COMMIT,
         "--add-model", "checkpoints/m.safetensors=https://example.test/m#" + "a" * 64,
         "--consent", "code=0123456789ab", "--dry-run", "--json"])
