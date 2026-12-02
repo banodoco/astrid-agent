@@ -184,6 +184,35 @@ mirrored, fitted to each lens or mirror shape (both lenses, slightly offset),
 toned down and curved like the surface, with a sheen on top. Review that frame
 before the take.
 
+**Anchor frames: one reference recipe for every new shot.** Generate each new
+shot's anchor frame (the still a motion take starts from) from the same ordered
+references, in verbatim prompt mode so the image tool receives your prompt
+unchanged:
+
+1. The shot's previs frame from the blocking world: camera, lens, layout,
+   positions, scale and facing. It is the authority on geometry.
+2. The approved look plate: one hero still of the location in its final style
+   (set dressing, lighting, grade, grain), the same image for every shot.
+3. The character sheet: each character's approved design, including the views
+   the shot needs (front, side, the right expression), at the scale used in
+   the previs.
+4. The previous approved anchor frame in scene order, for continuity of hands,
+   props and light.
+
+Write the prompt yourself: state the role of each reference, then describe
+only what is in this frame (characters present, their action and facing),
+never characters from neighbouring shots. Generate in scene order; approve
+each anchor before generating the next, since it becomes reference 4. Request
+the project's exact frame size so anchors drop into the cut without bars.
+
+**Review anchors with their previs.** Present each anchor beside its previs
+frame, and the whole set as a strip in scene order, so drift in camera, scale,
+facing or set is visible at once. Keep both on the scene timeline: the previs
+render on one track and the anchors (as stills, then takes) on the track
+above, aligned shot for shot, and use `timelines visualize` to compare them.
+Record the previs frame, the look plate and the anchor in the shot plan's
+`inputs.references`.
+
 **Keep real people as real footage.** New shots show hands, props, new
 characters and places, not new images or speech of the source's actors;
 reuse their existing coverage (or approved recast takes) for reactions and
