@@ -12,6 +12,14 @@ identifies the Codex model, not necessarily the underlying image tool model.
 Set `ASTRID_CODEX_BIN` to an absolute executable path when Codex is outside
 the Runtime worker's PATH.
 
+Managed attempts also publish `codex-session.json` as a temporary managed log.
+It includes bounded stdout/stderr and available rollout JSONL events, with
+credential fields and URL query strings redacted. The diagnostics retention
+request defaults to 900 seconds and can be set with the optional
+`diagnostics_retention_seconds` input or `ASTRID_CODEX_DIAGNOSTICS_RETENTION_SECONDS`.
+The artifact remains optional when no managed attempt home is present, and a
+missing rollout does not fail generation.
+
 `image_ref`, `style_ref`, and `brand_ref` are optional, ordered managed CAS
 image descriptors, each with digest, safe filename, media_type and size_bytes.
 Each reference is limited to 16 MiB. `edit` requires `image_ref`. Attach the

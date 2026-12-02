@@ -80,6 +80,80 @@ def test_codex_backend_copies_fresh_png_and_attaches_reference(
     assert "-m" not in cmd
 
 
+def test_managed_codex_writes_redacted_temporary_session_diagnostics(tmp_path, monkeypatch):
+    from astrid.core.generation.backends.codex import managed_attempt_home
+
+    entry, _mode_spec = _image_entry()
+    attempt_home = tmp_path / "codex-home"
+    rollout = attempt_home / "sessions" / SESSION_ID / "rollout-000.jsonl"
+    rollout.parent.mkdir(parents=True)
+    rollout.write_text("\n".join([
+        json.dumps({"timestamp": "2026-12-02T10:00:00Z", "type": "session_meta", "payload": {
+            "model": "actual-codex-model", "reasoning_effort": "xhigh",
+        }}),
+        json.dumps({"timestamp": "2026-12-02T10:00:04Z", "type": "response_item", "payload": {
+            "type": "function_call", "name": "image_gen.imagegen", "arguments": {"prompt": "secret=private"},
+        }}),
+        json.dumps({"timestamp": "2026-12-02T10:00:06Z", "type": "response_item", "payload": {
+            "type": "function_call", "name": "image_generation", "arguments": {},
+        }}),
+    ]), encoding="utf-8")
+    (attempt_home / "auth.json").write_text('{"access_token":"never-copy-this"}', encoding="utf-8")
+    generated = attempt_home / "generated_images" / SESSION_ID
+    generated.mkdir(parents=True)
+
+    def runner(cmd, **kwargs):
+        (generated / "ig_result.png").write_bytes(PNG_BYTES)
+        assert kwargs["stdout"] is subprocess.PIPE and kwargs["stderr"] is subprocess.PIPE
+        return subprocess.CompletedProcess(cmd, 0, stdout=f"session id: {SESSION_ID}\n", stderr="provider notice\n")
+
+    backend = CodexBackend(runner=runner, generated_images_dir=attempt_home / "generated_images")
+    out = tmp_path / "out" / "images"
+    with managed_attempt_home(attempt_home):
+        result = backend.generate(entry, "t2i", {
+            "prompt": "a red bicycle", "model": "requested-model", "reasoning": "high",
+            "diagnostics_retention_seconds": 300,
+        }, out)
+
+    assert result.model_actual == "actual-codex-model"
+    assert result.backend_metadata["reasoning_effort"] == "xhigh"
+    assert result.backend_metadata["wall_time_ms"] == 6000
+    assert result.backend_metadata["time_to_first_image_ms"] == 4000
+    assert result.backend_metadata["image_generation_count"] == 2
+    assert result.diagnostics_path is not None and result.diagnostics_path.name == "codex-session.json"
+    payload = json.loads(result.diagnostics_path.read_text(encoding="utf-8"))
+    assert payload["retention_seconds"] == 300
+    assert payload["stderr"] == "provider notice\n"
+    assert "never-copy-this" not in result.diagnostics_path.read_text(encoding="utf-8")
+    assert "<redacted>" in result.diagnostics_path.read_text(encoding="utf-8")
+    from astrid.core._shared import run_logs
+    declarations = run_logs.read_declared(tmp_path / "out")
+    assert declarations[0][0].name == "codex-session"
+    assert declarations[0][0].durability == "temporary"
+
+
+def test_managed_codex_succeeds_without_a_rollout(tmp_path):
+    from astrid.core.generation.backends.codex import managed_attempt_home
+
+    entry, _mode_spec = _image_entry()
+    attempt_home = tmp_path / "codex-home"
+    generated = attempt_home / "generated_images" / SESSION_ID
+    generated.mkdir(parents=True)
+
+    def runner(cmd, **kwargs):
+        (generated / "ig_result.png").write_bytes(PNG_BYTES)
+        return subprocess.CompletedProcess(cmd, 0, stdout=f"model: reported-model\nsession id: {SESSION_ID}\n")
+
+    backend = CodexBackend(runner=runner, generated_images_dir=attempt_home / "generated_images")
+    with managed_attempt_home(attempt_home):
+        result = backend.generate(entry, "t2i", {"prompt": "no rollout"}, tmp_path / "out")
+
+    assert result.ok
+    assert result.model_actual == "reported-model"
+    assert result.backend_metadata["rollout_count"] == 0
+    assert result.diagnostics_path is not None
+
+
 def test_codex_backend_fails_loud_when_session_has_no_png(tmp_path: Path) -> None:
     entry, _mode_spec = _image_entry()
     generated_root = tmp_path / "generated_images"

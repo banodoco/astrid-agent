@@ -758,6 +758,9 @@ actions:
       type: integer
       default: 600
       required: false
+    - name: diagnostics_retention_seconds
+      type: integer
+      required: false
     - name: seed
       type: integer
       default: 0
@@ -770,6 +773,7 @@ actions:
       api_provider: codex
       env:
       - ASTRID_CODEX_BIN
+      - ASTRID_CODEX_DIAGNOSTICS_RETENTION_SECONDS
       input_choices:
         reasoning: [low, medium, high, xhigh]
       secrets_required: []
@@ -798,6 +802,7 @@ actions:
       - quality
       - background
       - timeout
+      - diagnostics_retention_seconds
       - seed
       hc04_cas_param_ports:
       - image_ref
@@ -888,6 +893,9 @@ actions:
           optional: true
         - input: brand_ref
           flag: --brand-ref
+          optional: true
+        - input: diagnostics_retention_seconds
+          flag: --diagnostics-retention-seconds
           optional: true
     resources:
     - kind: documentation
