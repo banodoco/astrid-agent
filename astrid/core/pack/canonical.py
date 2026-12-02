@@ -224,6 +224,7 @@ class CanonicalPackDefinition:
     ui: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
     rendering: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
     documents: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+    default_addons: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -270,6 +271,8 @@ class CanonicalPackDefinition:
             result["astrid_version"] = self.astrid_version
         if self.pack_api is not None:
             result["pack_api"] = self.pack_api
+        if self.default_addons:
+            result["default_addons"] = list(self.default_addons)
         if self.schema_version == 3:
             result.pop("content")
             result.update({
@@ -668,6 +671,7 @@ def _normalize_definition(data: dict[str, Any]) -> CanonicalPackDefinition:
         data.get("pack_api"),
         **declarations,
         cli=_normalize_manifest_paths(data.get("cli", {}), "cli", ("arguments",)),
+        default_addons=_strings(data.get("default_addons", []), "default_addons", _IDENT),
     )
 
 

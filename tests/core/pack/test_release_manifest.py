@@ -266,3 +266,246 @@ def test_reconciled_default_removals_are_in_the_consent_preview(tmp_path: Path) 
     assert seen and seen[0]["removed"] == ["alpha"]
     assert seen[0]["removals"] == []
     assert read_group(root).transaction_id == before.transaction_id
+
+
+def _companion_release_fixture(tmp_path):
+    from tests.core.pack.test_transaction import manifest, _provider_point, _provider_contribution
+
+    repo = Repository(tmp_path / "source")
+    core = tmp_path / "bundled"
+    builtin = core / "builtin_host"
+    builtin.mkdir(parents=True)
+    (builtin / "pack.yaml").write_text(
+        manifest("builtin_host") + "default_addons: [companion_a, companion_b]\n", encoding="utf-8")
+    _provider_point(builtin)
+    external = tmp_path / "external" / "packs"
+    install_group(source=repo.bare, revision=repo.commit, packs={"shared": "packs/shared"},
+                  packs_root=external, python_packages={}, core_root=core)
+    external_bytes = {p.relative_to(external): p.read_bytes() for p in external.rglob("*") if p.is_file()}
+    rows = {
+        "ordinary_host": ((), ("companion_b", "companion_c", "missing")),
+        "companion_a": (("builtin_host",), ("shared_child",)),
+        "companion_b": (("ordinary_host",), ("shared_child",)),
+        "companion_c": (("shared",), ()),
+        "shared_child": (("companion_a",), ("companion_a",)),
+        "unused": ((), ()),
+    }
+    for pack_id, (deps, addons) in rows.items():
+        folder = repo.work / pack_id
+        folder.mkdir()
+        text = manifest(pack_id, deps)
+        if addons:
+            text += "default_addons: [" + ", ".join(addons) + "]\n"
+        if pack_id == "companion_b":
+            text += "permissions: [{id: network, reason: Fixture network declaration.}]\n"
+        (folder / "pack.yaml").write_text(text, encoding="utf-8")
+        (folder / "payload.txt").write_text(pack_id, encoding="utf-8")
+    _provider_contribution(repo.work / "companion_a", "builtin_host")
+    _provider_point(repo.work / "companion_a")
+    _provider_contribution(repo.work / "shared_child", "companion_a")
+    repo.publish()
+    data = {
+        "packs": {
+            pack_id: {"repo": str(repo.bare), "commit": repo.commit, "digest_rule": "pack-tree-v1",
+                      "digest": pack_digest(repo.work / pack_id)}
+            for pack_id in rows
+        },
+        "requested_packs": ["ordinary_host"],
+    }
+    return repo, core, external, external_bytes, data
+
+
+def test_release_companions_two_real_hosts_fanout_shared_child_and_admission(tmp_path, monkeypatch):
+    from astrid.core.extensions import registry
+
+    repo, core, external, external_bytes, data = _companion_release_fixture(tmp_path)
+    root = tmp_path / "Astrid" / "packs"
+    previews = []
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("companion selection must not activate extension code")
+
+    monkeypatch.setattr(registry.ExtensionRegistry, "load", forbidden)
+    monkeypatch.setattr(registry, "_import_ref", forbidden)
+    expected = {"ordinary_host", "companion_a", "companion_b", "companion_c", "shared_child"}
+    first = install_release_manifest(
+        manifest=data, packs_root=root, core_root=core, selected_roots=(external,),
+        consent=lambda preview: previews.append(preview) or True, refresh=accepted_refresh)
+    assert first.revision == 1
+    assert set(first.paths) == expected
+    assert set(first.default_addons.pack_ids) == expected
+    assert first.default_addons.skipped == (("ordinary_host", "missing", "missing_approved_pin"),)
+    assert ("shared_child", "companion_a") in first.default_addons.soft_cycles
+    assert set(read_group(root).admissions) == expected
+    assert len(previews) == 1
+    assert set(previews[0]["packs"]) == expected
+    assert previews[0]["packs"]["companion_b"]["permissions"] == [
+        {"id": "network", "reason": "Fixture network declaration."}]
+    for pack_id in expected:
+        change = previews[0]["packs"][pack_id]
+        pin = read_pin(first.paths[pack_id] / "PIN")
+        assert pin["commit"] == repo.commit
+        assert pin["digest"] == data["packs"][pack_id]["digest"] == change["after_digest"]
+        assert pin["origin"] == "default"
+        assert change["after"] == pin
+    assert {p.relative_to(external): p.read_bytes() for p in external.rglob("*") if p.is_file()} == external_bytes
+    second = install_release_manifest(
+        manifest=data, packs_root=root, core_root=core, selected_roots=(external,), refresh=accepted_refresh)
+    assert second.default_addons == first.default_addons
+    assert set(second.paths) == expected
+    assert second.revision == 2
+
+
+def test_release_companion_disable_tombstone_survives_reconcile_rollback_and_explicit_readd(tmp_path):
+    repo, core, external, _, data = _companion_release_fixture(tmp_path)
+    root = tmp_path / "Astrid" / "packs"
+    context = {"core_root": core, "selected_roots": (external,)}
+    install_release_manifest(manifest=data, packs_root=root, **context)
+    install_group(source=repo.bare, packs={}, packs_root=root, python_packages={},
+                  remove=("companion_b",), **context)
+    assert read_group(root).removals == ("companion_b",)
+    assert "companion_b" not in read_group(root).paths
+    rollback_group(packs_root=root, **context)
+    assert read_group(root).removals == ("companion_b",)
+    assert "companion_b" not in read_group(root).paths
+    result = install_release_manifest(manifest=data, packs_root=root, **context)
+    assert "companion_b" not in result.paths
+    assert ("builtin_host", "companion_b", "removed") in result.default_addons.skipped
+    assert ("ordinary_host", "companion_b", "removed") in result.default_addons.skipped
+    assert read_group(root).removals == ("companion_b",)
+    # A deliberate explicit add, not an automatic companion, clears the opt-out.
+    install_group(source=repo.bare, revision=repo.commit, packs={"companion_b": "companion_b"},
+                  packs_root=root, python_packages={}, origin="user", **context)
+    assert read_group(root).removals == ()
+    before = {p.relative_to(root / "companion_b"): p.read_bytes()
+              for p in (root / "companion_b").rglob("*") if p.is_file()}
+    result = install_release_manifest(manifest=data, packs_root=root, **context)
+    assert "companion_b" in result.paths
+    assert "companion_b" not in result.default_addons.pack_ids
+    assert read_pin(result.paths["companion_b"] / "PIN")["origin"] == "user"
+    assert {p.relative_to(result.paths["companion_b"]): p.read_bytes()
+            for p in result.paths["companion_b"].rglob("*") if p.is_file()} == before
+
+
+@pytest.mark.parametrize("failure", ["bad_pin", "declined", "before_swap"])
+def test_release_companion_refusal_preserves_entire_collection(tmp_path, failure):
+    from tests.core.pack.test_transaction import tree_snapshot
+
+    repo, core, external, _, data = _companion_release_fixture(tmp_path)
+    root = tmp_path / "Astrid" / "packs"
+    context = {"core_root": core, "selected_roots": (external,)}
+    install_release_manifest(manifest=data, packs_root=root, **context)
+    before = tree_snapshot(root)
+    previews = []
+
+    def consent(preview):
+        previews.append(preview)
+        return failure != "declined"
+
+    def boundary(phase):
+        if failure == "before_swap" and phase == "before_swap":
+            raise RuntimeError("fixture interrupted before swap")
+
+    if failure == "bad_pin":
+        data["packs"]["shared_child"]["digest"] = "0" * 64
+    with pytest.raises(RuntimeError if failure == "before_swap" else PackInstallError) as caught:
+        install_release_manifest(manifest=data, packs_root=root, consent=consent,
+                                 boundary=boundary, **context)
+    if failure == "bad_pin":
+        assert caught.value.code == "pin_mismatch"
+        assert previews == []
+    elif failure == "declined":
+        assert caught.value.code == "user_cancelled"
+        assert len(previews) == 1
+    else:
+        assert len(previews) == 1
+    assert tree_snapshot(root) == before
+
+
+@pytest.mark.parametrize("roots", [["unknown"], ["alpha", "alpha"], "alpha", [1]])
+def test_release_requested_packs_requires_unique_approved_ids(tmp_path, roots):
+    repo = Repository(tmp_path / "repository")
+    data = release(repo, "alpha", "shared")
+    data["requested_packs"] = roots
+    root = tmp_path / "Astrid" / "packs"
+    with pytest.raises(PackInstallError) as caught:
+        install_release_manifest(manifest=data, packs_root=root)
+    assert caught.value.code == "invalid_release_manifest"
+    assert not root.exists()
+
+
+def test_release_companions_can_select_from_builtin_host_without_external_roots(tmp_path):
+    from tests.core.pack.test_transaction import manifest
+
+    repo = Repository(tmp_path / "source")
+    core = tmp_path / "bundled"
+    builtin = core / "builtin_host"
+    builtin.mkdir(parents=True)
+    (builtin / "pack.yaml").write_text(
+        manifest("builtin_host") + "default_addons: [toolkit]\n", encoding="utf-8")
+    toolkit = repo.work / "toolkit"
+    toolkit.mkdir()
+    (toolkit / "pack.yaml").write_text(manifest("toolkit", ("builtin_host",)), encoding="utf-8")
+    repo.publish()
+    data = {
+        "requested_packs": [],
+        "packs": {"toolkit": {"repo": str(repo.bare), "commit": repo.commit,
+                             "digest_rule": "pack-tree-v1", "digest": pack_digest(toolkit)}},
+    }
+    result = install_release_manifest(manifest=data, packs_root=tmp_path / "Astrid" / "packs", core_root=core)
+    assert set(result.paths) == {"toolkit"}
+    assert result.default_addons.pack_ids == ("toolkit",)
+    assert result.default_addons.skipped == ()
+    assert read_pin(result.paths["toolkit"] / "PIN")["digest"] == data["packs"]["toolkit"]["digest"]
+
+def test_h3_nkd_frozen_release_pin_group(tmp_path):
+    """Real group transaction, local Git fixture (not the published source or installed venue)."""
+    from astrid.core.pack.release_manifest import verify_release_default
+    from tests.core.pack.test_defaults import Repository as DefaultRepository
+    from tests.core.pack.test_transaction import tree_snapshot
+
+    checkout = Path(__file__).resolve().parents[3]
+    repo = DefaultRepository(tmp_path / "source")
+    repo.write_pack("astrid_motion", "synthetic motion control, not the released motion pack\n")
+    shutil.copytree(checkout / "tests/fixtures/h3_nkd_package/h3_nkd_steering",
+                    repo.work / "h3_nkd_steering")
+    repo.publish()
+    data = repo.defaults_manifest(("astrid_motion", "h3_nkd_steering"))
+    root = tmp_path / "Astrid/packs"
+    previews, receipts = [], []
+    result = install_release_manifest(
+        manifest=data, packs_root=root,
+        consent=lambda preview: previews.append(preview) or True,
+        on_prepared=receipts.append)
+    assert result.revision == 1
+    assert set(result.paths) == set(data["packs"])
+    assert len(previews) == len(receipts) == 1
+    assert set(previews[0]["packs"]) == set(data["packs"])
+    assert receipts[0]["transaction_id"] == result.transaction_id
+    assert receipts[0]["pack_ids"] == sorted(data["packs"])
+    for pack_id, pin in data["packs"].items():
+        installed = verify_release_default(root / pack_id, pin)
+        assert receipts[0]["pins"][pack_id] == installed == previews[0]["packs"][pack_id]["after"]
+    assert previews[0]["packs"]["h3_nkd_steering"]["permissions"] == []
+    before = tree_snapshot(root)
+    bad = {**data, "packs": {**data["packs"], "h3_nkd_steering": {
+        **data["packs"]["h3_nkd_steering"], "digest": "0" * 64}}}
+    with pytest.raises(PackInstallError) as failure:
+        install_release_manifest(manifest=bad, packs_root=root)
+    assert failure.value.code == "pin_mismatch"
+    assert tree_snapshot(root) == before
+
+    # Separate requested roots from approved candidates: H3's actual bundled
+    # declaration is the only route by which the omitted root can join.
+    soft_root = tmp_path / "soft/packs"
+    soft = install_release_manifest(
+        manifest={**data, "requested_packs": ["astrid_motion"]}, packs_root=soft_root)
+    assert soft.default_addons.pack_ids == ("astrid_motion", "h3_nkd_steering")
+    assert set(soft.paths) == set(data["packs"])
+    install_group(source="", packs={}, packs_root=soft_root, python_packages={},
+                  remove=("h3_nkd_steering",))
+    opt_out = install_release_manifest(
+        manifest={**data, "requested_packs": ["astrid_motion"]}, packs_root=soft_root)
+    assert set(opt_out.paths) == {"astrid_motion"}
+    assert ("h3_av", "h3_nkd_steering", "removed") in opt_out.default_addons.skipped
+    assert read_group(soft_root).removals == ("h3_nkd_steering",)

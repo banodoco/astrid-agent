@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
+from astrid.core.pack.defaults import _requested_pack_ids
 from astrid.core.pack.install import PackInstallError
 from astrid.core.pack.manifest import load_manifest_mapping
 from astrid.core.pack.transaction import GroupResult, install_group
@@ -232,16 +233,18 @@ def install_release_manifest(*, manifest: str | Path | Mapping[str, Any], packs_
     """
     if origin not in {"default", "user"}:
         raise PackInstallError("invalid_origin", "Release manifests support default or user provenance.")
-    if set(group_options) - {"selected", "import_contract", "builds", "toolchain", "consent", "boundary", "on_prepared"}:
+    if set(group_options) - {"selected", "selected_roots", "core_root", "import_contract", "builds", "toolchain", "consent", "boundary", "on_prepared"}:
         raise PackInstallError("invalid_request", "Release manifests accept only frozen group validation/build options.")
     data = load_release_manifest(manifest)
     source, revision, packs, digests = _default_pins(data)
-    if origin == "user" and not packs:
+    roots = _requested_pack_ids(data, packs)
+    if origin == "user" and not roots:
         raise PackInstallError("invalid_release_manifest", "An explicit user release selection must name at least one pack.")
     release_pins = ({pack_id: {"commit": revision, "digest": digests[pack_id]}
                      for pack_id in packs} if origin == "default" else None)
     return install_group(
-        source=source, revision=revision or None, packs=packs, packs_root=packs_root,
+        source=source, revision=revision or None, packs={pack_id: packs[pack_id] for pack_id in roots},
+        approved_pins=data.get("packs", {}), packs_root=packs_root,
         python_packages=dict(python_packages or {}), origin=origin,
         expected_digests=digests, release_pins=release_pins,
         intent="defaults" if origin == "default" else "explicit",

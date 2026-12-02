@@ -7,6 +7,8 @@ packs and the real project config are never read (``disabled_ids`` is patched to
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -130,6 +132,161 @@ def _pack(root: Path, pack_id: str) -> Path:
     folder = root / pack_id
     folder.mkdir(parents=True, exist_ok=True)
     return folder
+
+
+def test_staged_admission_preserves_import_cycle_baseline():
+    checkout = Path(__file__).resolve().parents[3]
+    result = subprocess.run(
+        [sys.executable, "-m", "scripts.reshape.import_cycles", "--baseline",
+         "scripts/reshape/baselines/import_cycles.json"],
+        cwd=checkout, capture_output=True, text=True, check=False,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(
+            [str(checkout), os.environ.get("PYTHONPATH", "")])},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "cross-package 2-cycles: 8" in result.stdout
+
+
+@pytest.mark.parametrize("first_import", ["astrid.core.extensions.model", "astrid.pack_validation"])
+def test_staged_parser_imports_metadata_without_registry(tmp_path, first_import):
+    # A fresh interpreter catches package-facade back edges as well as direct
+    # parser imports, independently of this module's already-loaded registry.
+    result = subprocess.run(
+        [sys.executable, "-c", """
+import importlib
+import sys
+from pathlib import Path
+
+class NoRegistry:
+    def find_spec(self, fullname, path=None, target=None):
+        if (fullname in {"astrid.core.extensions.registry", "astrid.core.extensions.scopes"}
+                or fullname == "astrid.core.pack" or fullname.startswith("astrid.core.pack.")):
+            raise AssertionError(f"metadata parsing imported {fullname}")
+
+guard = NoRegistry()
+sys.meta_path.insert(0, guard)
+importlib.import_module(sys.argv[2])
+from astrid.core.extensions.model import Quarantined
+from astrid import pack_validation
+
+assert pack_validation.parse_staged_candidate({}, sdk_root=Path(sys.argv[1])) == ()
+assert "astrid.core.extensions.registry" not in sys.modules
+sys.meta_path.remove(guard)
+
+from astrid.core import extensions
+from astrid.core.extensions import registry
+
+assert registry.parse_staged_candidate is pack_validation.parse_staged_candidate
+assert pack_validation._DEFAULT_SDK_ROOT == (
+    Path(extensions.__file__).resolve().parents[2] / "sdk" / "timeline" / "extensions"
+)
+for name in ("Disabled", "ExtensionRegistry", "ExtensionUnavailable", "Shadowed"):
+    assert name in extensions.__all__ and name in dir(extensions)
+    assert getattr(extensions, name) is getattr(registry, name)
+try:
+    extensions.missing_extension_export
+except AttributeError:
+    pass
+else:
+    raise AssertionError("unknown extension exports must raise AttributeError")
+""", str(tmp_path / "no-sdk"), first_import],
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_staged_candidate_parse_reports_problems_without_activation(tmp_path, monkeypatch):
+    owner = _pack(tmp_path / "candidate", "owner")
+    provider = _pack(tmp_path / "candidate", "provider")
+    marker = tmp_path / "activated"
+    _write(owner / "extensions/points/widget.yaml", POINT_PROTOCOL)
+    _write(owner / "extensions/points/proto.py", f"open({str(marker)!r}, 'w').close()\n")
+    _write(provider / "extensions/owner.widget/good.yaml", _contribution(entry="entry.py"))
+    _write(provider / "extensions/owner.widget/entry.py", f"open({str(marker)!r}, 'w').close()\n")
+    bad = _write(provider / "extensions/owner.widget/bad.yaml", _contribution(api=2))
+    broken = _write(provider / "extensions/points/broken.yaml", "version: [\n")
+    unknown = _write(provider / "extensions/absent.widget/missing.yaml", _contribution())
+    packs = {
+        "owner": (owner, {"version": "1.0.0", "dependencies": {}}),
+        "provider": (provider, {"version": "1.0.0", "dependencies": {"packs": ["owner"]}}),
+    }
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("staged parsing must not discover, read live config or activate")
+
+    monkeypatch.setattr(ExtensionRegistry, "load", forbidden)
+    monkeypatch.setattr(reg, "_import_ref", forbidden)
+    monkeypatch.setattr(reg, "disabled_ids", forbidden)
+    problems = reg.parse_staged_candidate(packs, sdk_root=tmp_path / "no-sdk")
+
+    assert {p.path for p in problems} == {bad, broken, unknown}
+    assert {p.id for p in problems} == {"provider.bad", "provider.broken", "provider.missing"}
+    assert all(isinstance(p, Quarantined) and p.error and p.fix for p in problems)
+    assert "api 2" in next(p.error for p in problems if p.path == bad)
+    assert not marker.exists()
+    bad.unlink()
+    broken.unlink()
+    unknown.unlink()
+    assert reg.parse_staged_candidate(packs, sdk_root=tmp_path / "no-sdk") == ()
+    assert not marker.exists()
+
+
+def test_staged_candidate_requires_direct_point_owner_dependency(tmp_path):
+    owner = _pack(tmp_path, "owner")
+    middle = _pack(tmp_path, "middle")
+    provider = _pack(tmp_path, "provider")
+    _write(owner / "extensions/points/widget.yaml", POINT_DATA)
+    _write(middle / "extensions/owner.widget/middle.yaml", _contribution())
+    target = _write(provider / "extensions/owner.widget/leaf.yaml", _contribution())
+    packs = {
+        "owner": (owner, {"dependencies": {}}),
+        "middle": (middle, {"dependencies": {"packs": ["owner"]}}),
+        "provider": (provider, {"dependencies": {"packs": ["middle"]}}),
+    }
+    problems = reg.parse_staged_candidate(packs, sdk_root=tmp_path / "no-sdk")
+    assert len(problems) == 1
+    assert problems[0].path == target
+    assert problems[0].id == "provider.leaf"
+    assert "owner.widget" in problems[0].error
+    assert "dependencies.packs" in problems[0].fix and "owner" in problems[0].fix
+    packs["provider"][1]["dependencies"]["packs"].append("owner")
+    assert reg.parse_staged_candidate(packs, sdk_root=tmp_path / "no-sdk") == ()
+
+
+def test_staged_candidate_uses_only_own_sdk_and_admitted_core_exceptions(tmp_path):
+    provider = _pack(tmp_path / "candidate", "provider")
+    core = _pack(tmp_path / "bundled", "generation")
+    sdk_root = tmp_path / "sdk/extensions"
+    _write(provider / "extensions/points/own.yaml", POINT_DATA)
+    _write(core / "extensions/points/engine.yaml", POINT_DATA)
+    _write(sdk_root / "points/operation.yaml", POINT_DATA)
+    for point, key in (("provider.own", "own"), ("timeline.operation", "sdk"),
+                       ("generation.engine", "core")):
+        _write(provider / "extensions" / point / f"{key}.yaml", _contribution())
+    packs = {"provider": (provider, {"dependencies": {}})}
+    assert reg.parse_staged_candidate(
+        packs, core_points={"generation": core}, sdk_root=sdk_root) == ()
+
+    # A pack's spelling or an origin label is not a bundled-core exemption.
+    packs["generation"] = (core, {"dependencies": {}, "origin": "core"})
+    problems = reg.parse_staged_candidate(packs, sdk_root=sdk_root)
+    assert len(problems) == 1
+    assert problems[0].id == "provider.core"
+    assert "generation" in problems[0].fix and "dependencies.packs" in problems[0].fix
+
+
+def test_staged_admission_requires_dependency_on_bundled_noncore_owner(tmp_path):
+    provider = _pack(tmp_path / "candidate", "provider")
+    owner = _pack(tmp_path / "bundled", "h3_av")
+    _write(owner / "extensions/points/provider.yaml", POINT_DATA)
+    target = _write(provider / "extensions/h3_av.provider/item.yaml", _contribution())
+    packs = {"provider": (provider, {"dependencies": {"packs": []}})}
+    problems = reg.parse_staged_candidate(packs, core_points={"h3_av": owner})
+    assert len(problems) == 1
+    assert problems[0].path == target
+    assert "h3_av" in problems[0].fix and "dependencies.packs" in problems[0].fix
+    packs["provider"][1]["dependencies"]["packs"].append("h3_av")
+    assert reg.parse_staged_candidate(packs, core_points={"h3_av": owner}) == ()
 
 
 def test_valid_point_and_contribution(roots, tmp_path):
@@ -369,6 +526,8 @@ def test_duplicate_qualified_id_across_scopes_keeps_the_highest_scope(roots, tmp
 
 
 def test_mtime_cache_skips_reparse_until_a_manifest_changes(roots, tmp_path, monkeypatch):
+    from astrid import pack_validation
+
     alpha = _pack(roots["installed"].path, "alpha")
     _write(alpha / "extensions" / "points" / "widget.yaml", POINT_DATA)
     one = _write(alpha / "extensions" / "alpha.widget" / "one.yaml", _contribution())
@@ -384,8 +543,8 @@ def test_mtime_cache_skips_reparse_until_a_manifest_changes(roots, tmp_path, mon
         counts["contribution"] += 1
         return real_contribution(*args, **kwargs)
 
-    monkeypatch.setattr(reg, "parse_point", counting_point)
-    monkeypatch.setattr(reg, "parse_contribution", counting_contribution)
+    monkeypatch.setattr(pack_validation, "parse_point", counting_point)
+    monkeypatch.setattr(pack_validation, "parse_contribution", counting_contribution)
     reg_ = _registry(roots, tmp_path, _fake_discover(_Record("alpha", alpha)))
 
     reg_.load()
