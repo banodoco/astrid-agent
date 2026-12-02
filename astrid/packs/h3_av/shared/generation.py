@@ -7,13 +7,14 @@ import hashlib
 import json
 import os
 import re
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Mapping, TypedDict
 
 from .engine_facts import facts
-from .timing import frame_index, smallest_h3_run_at_least
+from .timing import ContinuationTiming, frame_index, plan_continuation, smallest_h3_run_at_least
 
 
 class _BuilderSlotValues(TypedDict):
@@ -40,9 +41,12 @@ LIMITS = {
     "place": {
         "family": "Output",
         "shared_fields": {"asset": {"required": True}, "at": {"required": True}, "range": {"default": None}},
-        "params": {"modality": {"default": "inferred"}, "hard": {"default": False}},
+        "params": {"modality": {"default": "inferred"}, "hard": {"default": False},
+                   "hold": {"default": "chunk", "values": ["chunk", "frame"], "when": "timeline image",
+                            "source_kind": "astrid_rule", "source_ref": "Plan 68 CC-8",
+                            "frame_warning": "A single exact frame uses soft guidance; a small jump is possible."}},
         "conflicts": [{"pair_kind": "arrangement_limit", "features": ["continuation=true", "media[].edit"], "reason": "a video edit overlaps the continuation prefix", "fix": "Edit the prefix in one job, then continue the result in a second job.", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-2"}],
-        "node_requirements": [{'when': 'continuation', 'source': 'ComfyUI-H3-Motion-Context-MultiRef', 'repository': 'https://github.com/seitanism/ComfyUI-H3-Motion-Context-MultiRef.git', 'commit': '361624fb406b63eb6694442eac6c895fc1533a70', 'classes': ['MiniMaxH3AVExtensionController', 'MiniMaxH3AVSourceAudioModeParam', 'MiniMaxH3AVStartModeParam', 'MiniMaxH3AudioVAECompatibility', 'MiniMaxH3CropTo32', 'MiniMaxH3CustomKeyframes', 'MiniMaxH3FinalizeVHSOutput', 'MiniMaxH3GeneratedAVMaskedContext', 'MiniMaxH3LastActiveVHSPreviewBarrier', 'MiniMaxH3ReferenceToVideo', 'MiniMaxH3SigmaShift', 'MiniMaxH3SourceAudioPolicy', 'MiniMaxH3SourceAudioRegenLength', 'MiniMaxH3SourceAudioRegenMask', 'MiniMaxH3StartCanvasSelector', 'MiniMaxH3StartMaskedContext', 'MiniMaxH3StreamLiveExtensionAVToVHS', 'MiniMaxH3Validate24FPSVideo'], 'source_kind': 'astrid_rule', 'source_ref': 'Plan 66 CC-2'}, {'when': 'continuation', 'source': 'ComfyUI-VideoHelperSuite', 'repository': 'https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git', 'commit': '4ee72c065db22c9d96c2427954dc69e7b908444b', 'classes': ['VHS_LoadVideoFFmpeg', 'VHS_VideoCombine'], 'source_kind': 'astrid_rule', 'source_ref': 'Plan 66 CC-2'}],
+        "node_requirements": [{'when': 'continuation', 'source': 'ComfyUI-H3-Motion-Context-MultiRef', 'repository': 'https://github.com/seitanism/ComfyUI-H3-Motion-Context-MultiRef.git', 'commit': '361624fb406b63eb6694442eac6c895fc1533a70', 'classes': ['MiniMaxH3AudioVAECompatibility', 'MiniMaxH3ExistingVideoMaskedContext', 'MiniMaxH3AssembleExtension'], 'source_kind': 'astrid_rule', 'source_ref': 'Plan 66 CC-2'}, {'when': 'continuation', 'source': 'ComfyUI-VideoHelperSuite', 'repository': 'https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git', 'commit': '4ee72c065db22c9d96c2427954dc69e7b908444b', 'classes': ['VHS_LoadVideoFFmpeg', 'VHS_VideoCombine'], 'source_kind': 'astrid_rule', 'source_ref': 'Plan 66 CC-2'}],
         "source_kind": "astrid_rule",
         "source_ref": "Plan 66 CC-2",
         "status": "compiles",
@@ -53,7 +57,8 @@ LIMITS = {
         "limits": {
             "continuation_references": {"value": {"image": 2, "video": 0, "audio": 0}, "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"},
             "continuation_canvas": {"value": list(DEFAULT_SIZE), "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"},
-            "timeline_image_frame": {"value": 0, "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"},
+            "timeline_image_frame": {"value": {"min": 0, "max_exclusive": "delivered_frame_count"},
+                                     "source_kind": "astrid_rule", "source_ref": "Plan 68 CC-8"},
         },
     },
     "edit": {
@@ -76,14 +81,23 @@ LIMITS = {
     },
     "guide": {
         "family": "Context",
-        "shared_fields": {},
-        "params": {"guides": {"default": "all conditioning references for generated video; otherwise none"}},
+        "shared_fields": {"asset": {"required": True}, "at": {"required": True}, "range": {"default": None}},
+        "params": {"guides": {"default": "all conditioning references for generated video; otherwise none"},
+                   "role": {"value": "guide", "status": "unavailable",
+                            "fix": "Timed guides are awaiting their compiled proof and recipes."},
+                   "modality": {"default": "inferred"}},
         "conflicts": [],
-        "node_requirements": [],
+        "node_requirements": [{"when": "video_guide", "source_kind": "astrid_rule", "source_ref": "Plan 68 CC-4",
+                               "source": "ComfyUI-VideoHelperSuite", "repository": "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git",
+                               "commit": "4ee72c065db22c9d96c2427954dc69e7b908444b", "classes": ["VHS_LoadVideoFFmpeg"]}],
         "source_kind": "astrid_rule",
         "source_ref": "Plan 66 CC-2",
         "status": "compiles",
         "limits": {
+            "picture_clip_frames": {"value": {"single": [1, 4], "first": 5, "stride": 17},
+                                    "source_kind": "node_schema", "source_ref": "ComfyUI@6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy_extras/nodes_minimax_h3.py#MiniMaxH3AddGuide"},
+            "audio_ticks_per_second": {"value": 40, "source_kind": "node_schema",
+                                       "source_ref": "ComfyUI@6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy_extras/nodes_minimax_h3.py#MiniMaxH3AddGuide"},
         },
     },
     "reference": {
@@ -153,7 +167,7 @@ LIMITS = {
             },
         },
         "params": {"id": {"required": True}},
-        "conflicts": [{"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "continuation=true"], "reason": "character_swap_v1 does not support continuation", "fix": "Remove settings.adapter or continue the result in a separate job.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "settings.model"], "reason": "settings.adapter requires its supported base model", "fix": "Select the supported settings.model or remove settings.adapter.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "media[].role=timeline with modality=audio"], "reason": "character_swap_v1 does not support an audio-only timeline", "fix": "Remove the adapter or use a supported video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "media[].role=timeline with modality other than video"], "reason": "character_swap_v1 supports at most one video timeline source; separate timeline audio or image anchors are unsupported", "fix": "Remove the adapter or use a single video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "multiple media[].role=timeline videos"], "reason": "character_swap_v1 supports at most one timeline video source", "fix": "Remove the adapter or use a single video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}],
+        "conflicts": [{"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "captured continuation=true"], "reason": "character_swap_v1 does not support continuation", "fix": "Remove settings.adapter or continue the result in a separate job.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "settings.model"], "reason": "settings.adapter requires its supported base model", "fix": "Select the supported settings.model or remove settings.adapter.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "media[].role=timeline with modality=audio"], "reason": "character_swap_v1 does not support an audio-only timeline", "fix": "Remove the adapter or use a supported video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "media[].role=timeline with modality other than video"], "reason": "character_swap_v1 supports at most one video timeline source; separate timeline audio or image anchors are unsupported", "fix": "Remove the adapter or use a single video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "multiple media[].role=timeline videos"], "reason": "character_swap_v1 supports at most one timeline video source", "fix": "Remove the adapter or use a single video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}],
         "node_requirements": [],
         "source_kind": "astrid_rule",
         "source_ref": "Plan 66 CC-2",
@@ -235,6 +249,32 @@ LIMITS = {
 }
 # These are compiler-owned operations, not provider patches. The footprint
 # describes managed ComfyUI patch surfaces only; H3 remains the sole mask writer.
+LIMITS["place"]["node_requirements"].extend([
+    {"when": "bridge", "source": "ComfyUI-H3-Motion-Context-MultiRef",
+     "repository": "https://github.com/seitanism/ComfyUI-H3-Motion-Context-MultiRef.git",
+     "commit": "361624fb406b63eb6694442eac6c895fc1533a70",
+     "classes": ["MiniMaxH3MaskedAVBridge", "MiniMaxH3AssembleBridgeAudio"],
+     "source_kind": "astrid_rule", "source_ref": "Plan 70 CC-7b"},
+    {"when": "bridge", "source": "ComfyUI-VideoHelperSuite",
+     "repository": "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git",
+     "commit": "4ee72c065db22c9d96c2427954dc69e7b908444b",
+     "classes": ["VHS_LoadVideoFFmpeg", "VHS_VideoCombine"],
+     "source_kind": "astrid_rule", "source_ref": "Plan 70 CC-7b"},
+])
+LIMITS["place"]["conflicts"].extend([
+    {"pair_kind": "arrangement_limit", "features": ["continuation=true", "exact end still"],
+     "reason": "the prefix context cannot also preserve an exact end still",
+     "fix": "Use two jobs for the prefix continuation and the exact still placement.",
+     "source_kind": "astrid_rule", "source_ref": "Plan 70 CC-7a"},
+    {"pair_kind": "arrangement_limit", "features": ["continuation=true", "prefix audio edit or replacement"],
+     "reason": "prefix continuation keeps both source streams unchanged",
+     "fix": "Edit the prefix in one job, then continue that result in a second job.",
+     "source_kind": "astrid_rule", "source_ref": "Plan 70 CC-7a"},
+    {"pair_kind": "arrangement_limit", "features": ["continuation=true", "guide outside sampled segment"],
+     "reason": "a guide outside the retained context and requested new span cannot map to this sample",
+     "fix": "Move the guide into the sampled span or use a separate job.",
+     "source_kind": "astrid_rule", "source_ref": "Plan 70 CC-7a"},
+])
 for _kind, _row in LIMITS.items():
     _row["footprint"] = {
         "writes": ([{"surface": "weights:*", "mode": "chain", "scope": "global"}]
@@ -253,6 +293,19 @@ LIMITS['place']['conflicts'].append({
     'fix': 'Use source-free Omni or native masked edit, or remove the provider mask claim.',
     'source_kind': 'astrid_rule', 'source_ref': 'Plan 66 CC-13b; H3 decision 174',
 })
+
+LIMITS["place"]["node_requirements"].extend([
+    {"when": "insert", "source_kind": "astrid_rule", "source_ref": "Plan 70 CC-7c",
+     "source": "ComfyUI-H3-Motion-Context-MultiRef",
+     "repository": "https://github.com/seitanism/ComfyUI-H3-Motion-Context-MultiRef.git",
+     "commit": "361624fb406b63eb6694442eac6c895fc1533a70",
+     "classes": ["MiniMaxH3ExistingVideoMaskedContext", "MiniMaxH3AssembleInterior"]},
+    {"when": "insert", "source_kind": "astrid_rule", "source_ref": "Plan 70 CC-7c",
+     "source": "ComfyUI-VideoHelperSuite",
+     "repository": "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git",
+     "commit": "4ee72c065db22c9d96c2427954dc69e7b908444b",
+     "classes": ["VHS_LoadVideoFFmpeg"]},
+])
 
 
 def authored_control_refusal(kind: str, rule_name: str, edits: Any) -> str | None:
@@ -611,12 +664,15 @@ def _h3_locked_urls() -> dict[str, Any]:
     return dict(facts().locked_models())
 
 
-def _locked_asset(models: Mapping[str, Any], destination: str, **kwargs: Any) -> Any:
+def _locked_asset(models: Mapping[str, Any], destination: str, *,
+                  preserve_revision: bool = False, **kwargs: Any) -> Any:
     """A ModelAsset carrying the lock's own url, digest and size."""
     from vibecomfy.templates import ModelAsset
     model = models[destination] if destination in models else None
     url = _required_locked_url(models, destination)
     digest = model.sha256.removeprefix("sha256:")
+    if preserve_revision and model.revision is not None:
+        kwargs['hf_revision'] = model.revision
     return ModelAsset(url=url, sha256=digest, size_bytes=model.bytes, **kwargs)
 
 
@@ -642,6 +698,47 @@ def generation_timing(duration: Fraction | int | float) -> dict[str, Any]:
         raise ValueError("job length frames 5..3600: requested duration exceeds the node grid")
     return {"fps": 24, "requested_frames": frames, "raw_frames": raw,
             "trim_tail_frames": raw - frames, "duration": frames / 24}
+
+
+def still_chunk(frame: int) -> list[int]:
+    """Return the complete H3 1,4,4,4,4 time chunk containing a frame."""
+    if type(frame) is not int or frame < 0:
+        raise ValueError("a still frame must be a non-negative integer")
+    cycle, offset = divmod(frame, 17)
+    first = cycle * 17 if offset == 0 else cycle * 17 + 1 + (offset - 1) // 4 * 4
+    return [first, first + (1 if offset == 0 else 4)]
+
+
+def still_frame_mask(stills: list[Mapping[str, Any]], *, raw_frames: int) -> list[float]:
+    """Keep whole chunk holds, including padding, without freezing frame holds."""
+    if type(raw_frames) is not int or raw_frames < 1:
+        raise ValueError("still mask requires a positive sampled frame count")
+    values = [1.0] * raw_frames
+    for row in stills:
+        frame = row["requested_frame"]
+        chunk = still_chunk(frame)
+        if row.get("snapped_chunk") != chunk or chunk[1] > raw_frames:
+            raise ValueError(f"{row['id']}: still chunk differs from the sampled canvas")
+        if row["hold"] == "chunk":
+            values[chunk[0]:chunk[1]] = [0.0] * (chunk[1] - chunk[0])
+        elif row["hold"] != "frame":
+            raise ValueError(f"{row['id']}: hold must be chunk or frame")
+    return values
+
+
+def bind_still_guides(stills: list[Mapping[str, Any]], bindings: Mapping[str, str]
+                      ) -> tuple[Mapping[str, Any], ...]:
+    """Give frame holds soft context through CC-4's existing ordered guide chain.
+
+    These are builder inputs derived from exact occurrences. They are never
+    additional authored guide occurrences or additional reference slots.
+    """
+    return tuple({"occurrence": row["occurrence"], "id": row["id"],
+                  "modality": "image", "status": "soft", "binding": bindings[row["occurrence"]],
+                  "requested_at": row["requested_at"], "resolved_frame": row["requested_frame"],
+                  "source_range": [row["source_offset"], row["source_offset"] + 1],
+                  "retained_image_frames": 1, "audio_crop": None}
+                 for row in stills if row["hold"] == "frame")
 
 
 def serialize_prompt(prompt: str | list[Mapping[str, Any]]) -> str:
@@ -683,6 +780,7 @@ class GenerationInputs:
     branches: tuple[Mapping[str, Any], ...] = ()
     contribution_snapshot: Mapping[str, Any] | None = None
     socket_assembly: Mapping[str, Any] | None = None
+    guides: tuple[Mapping[str, Any], ...] = ()
 
 
 
@@ -784,7 +882,8 @@ def _model_asset_record(asset: Any) -> dict[str, Any]:
 
 def select_native_model_pins(locked_models: Mapping[str, Any], job: Mapping[str, Any], *,
                              captured_models: list[Mapping[str, Any]] | None = None,
-                             captured_turbo_name: str | None = None) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+                             captured_turbo_name: str | None = None,
+                             continuation: bool = False) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Pure single native selection authority for admission and graph building.
 
     Host lock values and the selected job are explicit inputs. Captured bundle
@@ -817,7 +916,8 @@ def select_native_model_pins(locked_models: Mapping[str, Any], job: Mapping[str,
     }
     if turbo_enabled:
         model_assets["turbo_lora"] = _locked_asset(
-            locked_models, f"loras/{turbo_filename}", filename=turbo_filename, subdir="loras")
+            locked_models, f"loras/{turbo_filename}", filename=turbo_filename, subdir="loras",
+            preserve_revision=continuation)
     if adapter_strength is not None:
         model_assets["character_swap_lora"] = ModelAsset(
             filename=CHARACTER_SWAP_FILENAME,
@@ -1034,7 +1134,628 @@ def _socket_mask(assembly: Mapping[str, Any], stream: str, *, frames: int,
                 channel='red', _id=f'socket_mask_{stream}').out('MASK')
 
 
-def build_generation_workflow(inputs: GenerationInputs):
+def guide_crop(modality: str, frame: int, source_range: list[int], delivered_frames: int,
+               *, label: str) -> dict[str, Any]:
+    """Measure a guide against the delivered canvas, not the rounded sample tail.
+
+    Source ranges are half-open native picture frames or 48 kHz PCM samples.
+    A PCM trim is bounded to whole 40 Hz audio-latent ticks; no decoded
+    adherence or exact output is claimed by this calculation.
+    """
+    if (type(frame) is not int or not 0 <= frame < delivered_frames):
+        if modality == "audio":
+            raise ValueError(f"{label}: guide starts past the delivered audio track or before zero")
+        raise ValueError(f"{label}: guide frame is outside the delivered canvas")
+    if (not isinstance(source_range, list) or len(source_range) != 2
+            or any(type(t) is not int for t in source_range)
+            or not 0 <= source_range[0] < source_range[1]):
+        raise ValueError(f"{label}: guide requires a measured source interval")
+    count = source_range[1] - source_range[0]
+    if modality == "audio":
+        ticks = LIMITS["guide"]["limits"]["audio_ticks_per_second"]["value"]
+        remaining = round(Fraction(delivered_frames * ticks, 24)) - Fraction(frame * ticks, 24)
+        available_ticks = remaining.numerator // remaining.denominator
+        if available_ticks < 1:
+            raise ValueError(f"{label}: guide starts past the delivered audio track")
+        samples_per_tick = 48000 // ticks
+        retained_samples = min(count, available_ticks * samples_per_tick)
+        return {"retained_image_frames": None,
+                "audio_crop": {"source_samples": count, "retained_samples": retained_samples,
+                               "remaining_ticks": available_ticks,
+                               "max_retained_ticks": min(available_ticks, (count + samples_per_tick - 1) // samples_per_tick),
+                               "cropped": retained_samples < count}}
+    if modality not in {"image", "video"}:
+        raise ValueError(f"{label}: guide modality must be image, video or audio")
+    if modality == "image" and count != 1:
+        raise ValueError(f"{label}: image guide must be a single still")
+    lattice = LIMITS["guide"]["limits"]["picture_clip_frames"]["value"]
+    retained = 1 if count < lattice["first"] else lattice["first"] + ((count - lattice["first"]) // lattice["stride"]) * lattice["stride"]
+    if frame + retained > delivered_frames:
+        raise ValueError(f"{label}: {retained}-frame guide clip at frame {frame} would overrun the delivered canvas")
+    return {"retained_image_frames": retained, "audio_crop": None}
+
+
+def chain_guides(wf, guides, positive, latent, video_vae, audio_vae):
+    """Lower ordered timed soft guides, sharing the same target latent."""
+    from vibecomfy.nodes.core import LoadAudio, LoadImage, TrimAudioDuration
+    from vibecomfy.nodes.videohelpersuite import VHS_LoadVideoFFmpeg
+    from vibecomfy.templates import node
+
+    for index, guide in enumerate(guides):
+        binding = guide["binding"]
+        modality = guide["modality"]
+        if modality == "image":
+            loader = LoadImage(image="", _id=binding)
+            field = "image"
+            media = loader.out("IMAGE")
+        elif modality == "video":
+            field = "video"
+            loader = VHS_LoadVideoFFmpeg(
+                custom_height=0, custom_width=0, force_rate=24, format="AnimateDiff",
+                frame_load_cap=guide["retained_image_frames"],
+                start_time=guide["source_range"][0] / 24, video="",
+                videopreview={"hidden": False, "paused": False, "params": {}, "muted": False},
+                _id=binding)
+            media = loader.out("IMAGE")
+        elif modality == "audio":
+            field = "audio"
+            loader = LoadAudio(audio="", _id=binding)
+            media = TrimAudioDuration(audio=loader.out("audio"),
+                                      start_index=guide["source_range"][0] / 48000,
+                                      duration=guide["audio_crop"]["retained_samples"] / 48000).out("AUDIO")
+        else:
+            raise ValueError(f"unsupported timed guide modality {modality!r}")
+        wf.register_input(binding, binding, field, "", type="CHOICE", default="", required=True, media_semantics=modality)
+        if modality == "audio":
+            guide_inputs = {"audio": media, "audio_vae": audio_vae}
+            names, types = ["audio", "audio_vae"], ["AUDIO", "VAE"]
+        else:
+            guide_inputs = {"image": media, "vae": video_vae}
+            names, types = ["image", "vae"], ["IMAGE", "VAE"]
+        positive = node("MiniMaxH3AddGuide", _id=f"timed_guide_{index}", _outputs=("positive",),
+                        _native_ports={"native_input_names": ["positive", "latent", "frame_idx", *names],
+                                       "native_input_types": ["CONDITIONING", "LATENT", "INT", *types],
+                                       "native_output_names": ["positive"], "native_output_types": ["CONDITIONING"]},
+                        positive=positive, latent=latent, frame_idx=guide["resolved_frame"],
+                        **guide_inputs).out("positive")
+    return positive
+
+
+@dataclass(frozen=True)
+class _BridgeContext:
+    sources: tuple[Mapping[str, Any], Mapping[str, Any]]
+    preserve_frames: int
+    raw_frames: int
+    delivered_frames: int
+    guide_clocks: tuple[Mapping[str, Any], ...] = ()
+
+    node_classes = ("MiniMaxH3MaskedAVBridge", "MiniMaxH3AssembleBridgeAudio")
+
+    @property
+    def gap(self) -> tuple[int, int]:
+        return self.sources[0]["interval"][1], self.sources[1]["interval"][0]
+
+    @property
+    def frame_map(self) -> tuple[int, ...]:
+        origin = self.gap[0] - self.preserve_frames
+        return tuple(range(origin, origin + self.raw_frames))
+
+    @property
+    def metadata(self) -> dict[str, Any]:
+        return {"bridge_context": {
+            "preserve_frames": self.preserve_frames, "raw_frames": self.raw_frames,
+            "generated_frames": self.gap[1] - self.gap[0],
+            "delivered_frames": self.delivered_frames, "frame_map": list(self.frame_map),
+            "generated_raw_interval": [self.preserve_frames, self.raw_frames - self.preserve_frames],
+            "generated_interval": list(self.gap),
+            "owners": [{"occurrence": row["occurrence"], "interval": list(row["interval"]),
+                        "source_range": [row["source_offset"], row["source_offset"] + row["interval"][1] - row["interval"][0]]}
+                       for row in self.sources],
+            "guides": list(self.guide_clocks),
+            "assembly": "complete owners at explicit timeline offsets; no overlap or crossfade",
+            "delivery": "composition restores both owners' exact pixels and PCM after mux",
+        }}
+
+    def lower_masks(self, wf, inputs, target_latent, video_vae, audio_vae):
+        return _masked_av_bridge(wf, self, inputs, target_latent, video_vae, audio_vae)
+
+    def lower_compose(self, wf, inputs, state, images, audio):
+        return _assemble_bridge_audio(self, state, images, audio)
+
+
+def _is_bridge_job(job: Mapping[str, Any]) -> bool:
+    video = sorted((row for row in job.get("placed", ()) if row.get("stream") == "video"), key=lambda row: row["interval"][0])
+    return (len(video) == 2 and all(row.get("modality") == "video" for row in video)
+            and video[0]["interval"][0] == 0 and video[1]["interval"][1] == job["canvas"]["frames"]
+            and video[0]["interval"][1] < video[1]["interval"][0])
+
+
+def _bridge_context_plan(canvas: Mapping[str, Any], placed, grants=(), *, preserve_frames: int = 39) -> _BridgeContext:
+    """Map complete owners onto one raw bridge without snapping the gap.
+
+    The native default is one shared 39-frame context. Longer whole owners do
+    not need to be on the context lattice: only their selected tail/head does.
+    ``preserve_frames`` is an internal common count, not a request route flag.
+    """
+    video = sorted((row for row in placed if row.get("stream") == "video"), key=lambda row: row["interval"][0])
+    if len(video) != 2 or any(row.get("modality") != "video" for row in video):
+        raise ValueError("bridge requires exactly two placed video clips")
+    left, right = video
+    labels = [str(row.get("id", row["occurrence"])) for row in video]
+    name = " and ".join(labels)
+    if type(preserve_frames) is not int or preserve_frames < 39 or (preserve_frames - 39) % 51:
+        raise ValueError(f"{name}: both bridge contexts require one shared 39 + 51k frame preserve count")
+    if canvas.get("fps", 24) != 24 or canvas.get("sample_rate", 48000) != 48000:
+        raise ValueError(f"{name}: bridge requires prepared 24 fps and 48000 Hz clocks")
+    total = canvas["frames"]
+    if type(total) is not int or any(
+        len(row["interval"]) != 2 or any(type(point) is not int for point in row["interval"])
+        for row in video
+    ):
+        raise ValueError(f"{name}: bridge placement boundaries must be integer frames")
+    if left["interval"][0] != 0 or right["interval"][1] != total:
+        raise ValueError(f"{name}: bridge owners must bound the complete timeline; use separate jobs for outside time")
+    if left["occurrence"] == right["occurrence"]:
+        raise ValueError(f"{name}: bridge requires distinct occurrence identities, even for one repeated asset")
+    gap = right["interval"][0] - left["interval"][1]
+    if gap <= 0:
+        raise ValueError(f"{name}: bridge requires a non-empty generated middle")
+    for row, label in zip(video, labels, strict=True):
+        count = row["interval"][1] - row["interval"][0]
+        if count < preserve_frames:
+            raise ValueError(f"{label}: bridge kept context requires {preserve_frames} frames on the 39 + 51k lattice; only {count} available")
+        if type(row.get("source_offset")) is not int or row["source_offset"] < 0:
+            raise ValueError(f"{label}: bridge requires a measured nonnegative source trim")
+        audio = [item for item in placed if item.get("stream") == "audio" and item.get("occurrence") == row["occurrence"]]
+        if (len(audio) != 1 or audio[0].get("interval") != [point * 2000 for point in row["interval"]]
+                or audio[0].get("source_offset") != row["source_offset"] * 2000):
+            raise ValueError(f"{label}: bridge requires source audio with exactly matching picture and PCM trims")
+    if len(placed) != 4:
+        raise ValueError(f"{name}: bridge cannot share its context with another placed owner; use two jobs")
+    for grant in grants:
+        if grant.get("action") != "generate" or grant.get("strength", 1) <= 0:
+            continue
+        scale = 2000 if grant.get("stream") == "audio" else 1
+        first, last = grant["interval"]
+        for row, label in zip(video, labels, strict=True):
+            if max(first, row["interval"][0] * scale) < min(last, row["interval"][1] * scale):
+                raise ValueError(f"{grant['id']}: bridge keeps {label} unchanged; edit the clip first, then bridge in a second job")
+    raw = 2 * preserve_frames + gap
+    if raw < 5 or (raw - 5) % 17 or raw > _JOB_LENGTH_FRAME_VALUES["max"]:
+        raise ValueError(f"{name}: the unchanged {gap}-frame gap and shared contexts map to {raw} frames, "
+                         "not a supported 5 + 17k H3 run; choose an explicit compatible gap")
+    return _BridgeContext((left, right), preserve_frames, raw, total)
+
+
+def _bind_bridge_inputs(state: dict[str, Any]) -> None:
+    """Bind each sealed occurrence independently, including reused assets."""
+    job = state["job"]
+    context = _bridge_context_plan(job["canvas"], job["placed"], job["grants"])
+    media = {item["occurrence_id"]: item for item in state["request"].value["media"]}
+    bindings = {}
+    for index, owner in enumerate(context.sources):
+        item = media[owner["occurrence"]]
+        count = owner["interval"][1] - owner["interval"][0]
+        selected = [owner["source_offset"], owner["source_offset"] + count]
+        if item.get("resolved_range") != selected:
+            raise ValueError(f"{owner['id']}: bridge occurrence binding differs from its complete source trim")
+        binding = f"bridge_source_{index}"
+        state["paths"][binding] = state["assets"][item["asset"]]
+        bindings[owner["occurrence"]] = {"input_binding": binding, "frame_count": count}
+    placed = tuple({**owner, **(bindings[owner["occurrence"]] if owner["stream"] == "video" else {})}
+                   for owner in job["placed"])
+    state["inputs"] = replace(state["inputs"], placed=placed, grants=tuple(job["grants"]))
+
+
+def build_bridge_workflow(inputs: GenerationInputs, *, preserve_frames: int = 39):
+    """Lower a native two-ended initializer and complete-owner AV assembly."""
+    context = _bridge_context_plan(inputs.canvas, inputs.placed, inputs.grants, preserve_frames=preserve_frames)
+    for row in context.sources:
+        if (not isinstance(row.get("input_binding"), str) or not row["input_binding"]
+                or row.get("frame_count") != row["interval"][1] - row["interval"][0]):
+            raise ValueError(f"{row.get('id', row['occurrence'])}: bridge requires a complete measured occurrence binding")
+    sockets = inputs.socket_assembly or {}
+    if sockets.get("mask_claims"):
+        owners = ", ".join(dict.fromkeys(row["provider"] for row in sockets["mask_claims"]))
+        raise ValueError(f"{owners}: provider mask_claims cannot replace the native bridge context masks; "
+                         "remove the claim or use a separate job")
+    if "frame_map" in sockets and list(sockets["frame_map"]) != list(context.frame_map):
+        raise ValueError("bridge socket clocks do not match the sampled segment")
+    guides, clocks = [], []
+    for guide in inputs.guides:
+        label = guide.get("id", guide.get("occurrence", "guide"))
+        delivered = guide["resolved_frame"]
+        local = delivered - context.frame_map[0]
+        if local < 0 or local >= context.raw_frames:
+            raise ValueError(f"{label}: guide is outside the sampled bridge segment; use a separate job")
+        crop = guide_crop(guide["modality"], local, list(guide["source_range"]), context.raw_frames, label=label)
+        guides.append({**guide, **crop, "resolved_frame": local})
+        position = Fraction(local * 40, 24)
+        clocks.append({"id": label, "delivered_frame": delivered, "sampled_frame": local,
+                       "audio_position_ticks": {"numerator": position.numerator, "denominator": position.denominator}})
+    context = replace(context, guide_clocks=tuple(clocks))
+    return build_generation_workflow(replace(inputs, canvas={**inputs.canvas, "frames": context.raw_frames},
+                                              guides=tuple(guides)), _placement_context=context)
+
+
+def _masked_av_bridge(wf, context: _BridgeContext, inputs, target, video_vae, audio_vae):
+    from vibecomfy.nodes.core import AudioConcat, ComfyMathExpression, EmptyAudio, GetImageSize, ImageFromBatch, TrimAudioDuration
+    from vibecomfy.nodes.videohelpersuite import VHS_LoadVideoFFmpeg
+    from vibecomfy.templates import node
+
+    owners = {}
+    for side, row in zip(("start", "end"), context.sources, strict=True):
+        ident = f"bridge_{side}"
+        first = row["source_offset"]
+        count = row["frame_count"]
+        source = VHS_LoadVideoFFmpeg(custom_width=inputs.canvas["width"], custom_height=inputs.canvas["height"],
+            force_rate=24, format="AnimateDiff", frame_load_cap=first + count, start_time=0.0, video="",
+            videopreview={"hidden": False, "paused": False, "params": {}, "muted": False}, _id=ident)
+        wf.register_input(row["input_binding"], ident, "video", "", type="CHOICE", default="", required=True, media_semantics="video")
+        size = GetImageSize(image=source.out("IMAGE"), _id=f"{ident}_size")
+        checked_count = ComfyMathExpression(expression=f"{count} / (a == {first + count})",
+            **{"values.a": size.out("batch_size")}, _id=f"{ident}_picture_coverage")
+        pictures = ImageFromBatch(image=source.out("IMAGE"), batch_index=first,
+            length=checked_count.out("INT"), _id=f"{ident}_pictures").out("IMAGE")
+        # Prepared bridge sources use exact 48 kHz delivery. Require the last
+        # selected sample before TrimAudioDuration can clamp or native H3 can
+        # pad it. The probe lies strictly outside the selected owner interval.
+        probe_buffer = EmptyAudio(duration=1.0, sample_rate=48000, channels=2, _id=f"{ident}_probe_buffer")
+        probe_source = AudioConcat(audio1=source.out(2), audio2=probe_buffer.out("AUDIO"),
+            direction="after", _id=f"{ident}_probe_source")
+        probe = TrimAudioDuration(audio=probe_source.out("AUDIO"), start_index=((first + count) * 2000 + 48000 - 1) / 48000,
+            duration=1.0, _id=f"{ident}_audio_coverage")
+        checked_audio = AudioConcat(audio1=source.out(2), audio2=probe.out("AUDIO"),
+            direction="after", _id=f"{ident}_checked_audio")
+        sound = TrimAudioDuration(audio=checked_audio.out("AUDIO"), start_index=first / 24,
+            duration=count / 24, _id=f"{ident}_audio").out("AUDIO")
+        owners.update({f"{side}_frames": pictures, f"{side}_audio": sound})
+    bridge = node("MiniMaxH3MaskedAVBridge", _id="bridge_context", _outputs=("latent", "middle_frames", "preserve_frames"),
+        _native_ports={
+            "native_input_names": ["latent", "vae", "audio_vae", "start_frames", "start_audio", "end_frames", "end_audio", "start_fps", "end_fps", "preserve_frames", "crop"],
+            "native_input_types": ["LATENT", "VAE", "VAE", "IMAGE", "AUDIO", "IMAGE", "AUDIO", "FLOAT", "FLOAT", "INT", "COMBO"],
+            "native_output_names": ["latent", "middle_frames", "preserve_frames"],
+            "native_output_types": ["LATENT", "INT", "INT"]},
+        latent=target, vae=video_vae, audio_vae=audio_vae, **owners,
+        start_fps=24.0, end_fps=24.0, preserve_frames=context.preserve_frames, crop="disabled")
+    return {"sampling_latent": bridge.out("latent"), "bridge_owners": owners,
+            "bridge_middle_frames": bridge.out("middle_frames"), "bridge_preserve_frames": bridge.out("preserve_frames")}
+
+
+def _assemble_bridge_audio(context: _BridgeContext, state, pictures, waveform):
+    """Assemble complete owners on both streams, with one common raw middle."""
+    from vibecomfy.nodes.core import ComfyMathExpression, GetImageSize, ImageBatch, ImageFromBatch
+    from vibecomfy.templates import node
+
+    decoded_size = GetImageSize(image=pictures, _id="bridge_decoded_size")
+    checked_middle = ComfyMathExpression(expression=f"b / (a == {context.raw_frames})",
+        **{"values.a": decoded_size.out("batch_size"), "values.b": state["bridge_middle_frames"]},
+        _id="bridge_picture_coverage")
+    middle = ImageFromBatch(image=pictures, batch_index=state["bridge_preserve_frames"],
+        length=checked_middle.out("INT"), _id="bridge_generated_pictures")
+    owners = state["bridge_owners"]
+    first = ImageBatch(image1=owners["start_frames"], image2=middle.out("IMAGE"), _id="bridge_start_and_gap")
+    full = ImageBatch(image1=first.out("IMAGE"), image2=owners["end_frames"], _id="bridge_complete_pictures")
+    sound = node("MiniMaxH3AssembleBridgeAudio", _id="bridge_assemble_audio", _outputs=("audio",),
+        _native_ports={
+            "native_input_names": ["generated_audio", "start_audio", "end_audio", "start_frames", "end_frames", "target_frames", "preserve_frames"],
+            "native_input_types": ["AUDIO", "AUDIO", "AUDIO", "IMAGE", "IMAGE", "INT", "INT"],
+            "native_output_names": ["audio"], "native_output_types": ["AUDIO"]},
+        generated_audio=waveform, **owners, target_frames=decoded_size.out("batch_size"),
+        preserve_frames=state["bridge_preserve_frames"])
+    return full.out("IMAGE"), sound.out("audio")
+
+
+@dataclass(frozen=True)
+class _PrefixContext:
+    source: Mapping[str, Any]
+    timing: ContinuationTiming
+    guide_clocks: tuple[Mapping[str, Any], ...]
+
+
+def build_prefix_continuation_workflow(inputs: GenerationInputs):
+    """Lower one measured, unchanged AV prefix and one generated suffix.
+
+    These are prepared occurrence bindings, not authored request flags. Public
+    admission and compilation must still authenticate the job and its sources.
+    The returned graph is model output; composition restores exact source pixels
+    and PCM after mux. Source context is chosen from measured timeline facts.
+    """
+    video = [row for row in inputs.placed if row.get("stream") == "video"]
+    prefix = next((row for row in video if row.get("modality") == "video"
+                   and row.get("interval", [None])[0] == 0), None)
+    if prefix is None:
+        raise ValueError("prefix continuation requires one video prefix at frame 0")
+    name = prefix.get("id", prefix["occurrence"])
+    others = [row for row in inputs.placed if row.get("occurrence") != prefix["occurrence"]]
+    if others:
+        other = others[0].get("id", others[0]["occurrence"])
+        raise ValueError(f"{other} and prefix {name}: exact placements cannot share this context; use two jobs")
+    if len(video) != 1:
+        raise ValueError(f"{name}: prefix continuation requires one picture owner")
+    if prefix.get("source_offset") != 0:
+        raise ValueError(f"{name}: source trim must start at the prefix origin; use an explicit timeline placement")
+    frames = prefix["interval"][1]
+    if (type(frames) is not int or prefix.get("frame_count") != frames
+            or not isinstance(prefix.get("input_binding"), str) or not prefix["input_binding"]):
+        raise ValueError(f"{name}: prefix requires a measured complete source binding, without padding")
+    audio = [row for row in inputs.placed if row.get("stream") == "audio"]
+    if (len(audio) != 1 or audio[0].get("interval") != [0, frames * 2000]
+            or audio[0].get("source_offset") != 0):
+        raise ValueError(f"{name}: prefix continuation requires source audio covering the complete prefix")
+    if inputs.canvas.get("fps", 24) != 24 or inputs.canvas.get("sample_rate", 48000) != 48000:
+        raise ValueError(f"{name}: prefix requires the prepared 24 fps and 48000 Hz clocks")
+    for grant in inputs.grants:
+        end = frames * 2000 if grant.get("stream") == "audio" else frames
+        first, last = grant["interval"]
+        if (grant.get("action") == "generate" and grant.get("strength", 1) > 0
+                and max(first, 0) < min(last, end)):
+            raise ValueError(f"{grant['id']}: cannot modify continuation prefix {name}; "
+                             "edit it first, then continue that result in a second job (two jobs)")
+    sockets = inputs.socket_assembly or {}
+    if sockets.get("mask_claims"):
+        owners = ", ".join(dict.fromkeys(row["provider"] for row in sockets["mask_claims"]))
+        raise ValueError(f"{owners}: provider mask_claims and captured continuation context are unsupported; "
+                         "use Omni or native masked edit, or remove the claim")
+    try:
+        timing = plan_continuation(source_end=Fraction(frames, 24),
+                                   output_duration=Fraction(inputs.canvas["frames"], 24))
+    except ValueError as exc:
+        raise ValueError(f"{name}: {exc}") from exc
+    origin = timing.source_frames - timing.context_frames
+    frame_map = list(range(origin, origin + timing.raw_extension_frames))
+    if "frame_map" in sockets and sockets["frame_map"] != frame_map:
+        raise ValueError(f"{name}: socket clocks do not match the sampled prefix segment")
+    guides, clocks = [], []
+    for guide in inputs.guides:
+        label = guide.get("id", guide.get("occurrence", "guide"))
+        delivered = guide["resolved_frame"]
+        local = delivered - origin
+        if local < 0 or delivered >= timing.requested_output_frames:
+            raise ValueError(f"{label}: guide is outside the sampled segment "
+                             f"[{origin}, {timing.requested_output_frames}); use a separate job")
+        crop = guide_crop(guide["modality"], local, list(guide["source_range"]),
+                          timing.context_frames + timing.requested_new_frames, label=label)
+        guides.append({**guide, **crop, "resolved_frame": local})
+        # PackedLayout positions guide rows at frame * 5/3 on the audio axis;
+        # only their retained length is integral. Do not round the anchor.
+        audio_position = Fraction(local * 40, 24)
+        clocks.append({"id": label, "delivered_frame": delivered, "sampled_frame": local,
+                       "audio_position_ticks": {"numerator": audio_position.numerator,
+                                                "denominator": audio_position.denominator}})
+    return build_generation_workflow(
+        replace(inputs, canvas={**inputs.canvas, "frames": timing.raw_extension_frames}, guides=tuple(guides)),
+        _source_context=_PrefixContext(prefix, timing, tuple(clocks)),
+    )
+
+
+@dataclass(frozen=True)
+class _InsertContext:
+    source: Mapping[str, Any]
+    insert_frame: int
+    preserved_frames: int
+    delivered_frames: int
+    raw_frames: int
+
+    node_classes = ("MiniMaxH3ExistingVideoMaskedContext", "MiniMaxH3AssembleInterior")
+
+    @property
+    def metadata(self):
+        audio_ticks = round(Fraction(self.raw_frames * 40, 24))
+        audio_samples = audio_ticks * 800  # Pinned H3 decoder: 32 kHz / 40 Hz.
+        return {"insert_context": {
+            "occurrence": self.source["occurrence"], "insert_frame": self.insert_frame,
+            "preserved_frames": self.preserved_frames, "raw_frames": self.raw_frames,
+            "delivered_frames": self.delivered_frames,
+            "source_range": [self.source["source_offset"],
+                             self.source["source_offset"] + self.preserved_frames],
+            "kept_interval": [self.insert_frame, self.insert_frame + self.preserved_frames],
+            "generated_intervals": [[0, self.insert_frame],
+                                    [self.insert_frame + self.preserved_frames, self.delivered_frames]],
+            "frame_map": list(range(self.raw_frames)),
+            "audio_position_ticks": self.insert_frame * 5 // 3,
+            "decoded_audio_ticks": audio_ticks,
+            "decoded_audio_samples": audio_samples,
+            "generated_tail_padding_samples": max(0, round(Fraction(self.raw_frames * 32000, 24)) - audio_samples),
+            "generated_tail_sample_rate": 32000,
+            "delivery": "composition restores source pixels and PCM after model-output mux",
+        }}
+
+    def lower_masks(self, wf, inputs, target_latent, video_vae, audio_vae):
+        return _existing_video_context(wf, self, inputs, target_latent, video_vae, audio_vae,
+            insert_frame=self.insert_frame, context_frames=self.preserved_frames,
+            source_frames=self.preserved_frames, start_time=self.source["source_offset"] / 24,
+            node_id="insert_context")
+
+    def lower_compose(self, wf, inputs, state, images, audio):
+        return _assemble_insert(self, state, images, audio)
+
+
+def _insert_context_plan(inputs: GenerationInputs) -> _InsertContext:
+    """Keep the selected clip on both native AV lattices without moving it."""
+    video = [row for row in inputs.placed if row.get("stream") == "video"]
+    if len(video) != 1 or video[0].get("modality") != "video":
+        raise ValueError("insert requires exactly one placed video occurrence")
+    source = video[0]
+    name = source.get("id", source["occurrence"])
+    if any(row.get("occurrence") != source["occurrence"] for row in inputs.placed):
+        raise ValueError(f"{name}: insert context cannot share other exact placements; use two jobs")
+    first, last = source["interval"]
+    delivered = inputs.canvas["frames"]
+    if type(first) is not int or first <= 0 or first % 51:
+        raise ValueError(f"{name}: insert offset {first} must be a positive multiple of 51 frames; "
+                         "choose an explicit aligned placement, without snapping")
+    if last > delivered:
+        raise ValueError(f"{name}: inserted clip does not fit the target; shorten the source selection or extend the target")
+    if last == delivered:
+        raise ValueError(f"{name}: insert requires generated time on both sides; extend the target")
+    count = last - first
+    if type(count) is not int or count < 39 or (count - 39) % 51:
+        lower = 39 + 51 * max(0, (int(count) - 39) // 51)
+        nearest = str(lower) if count < 39 else f"{lower} or {lower + 51}"
+        raise ValueError(f"{name}: selected insert has {count} frames and must contain 39 + 51k frames; "
+                         f"nearest valid counts: {nearest} frames. Choose an explicit source range; "
+                         "the clip will not be shortened or enlarged automatically")
+    if type(source.get("source_offset")) is not int or source["source_offset"] < 0:
+        raise ValueError(f"{name}: insert requires a measured source frame offset")
+    audio = [row for row in inputs.placed if row.get("stream") == "audio"]
+    if (len(audio) != 1 or audio[0].get("interval") != [first * 2000, last * 2000]
+            or audio[0].get("source_offset") != source["source_offset"] * 2000):
+        raise ValueError(f"{name}: insert requires paired source audio over the complete selected clip")
+    if inputs.canvas.get("fps", 24) != 24 or inputs.canvas.get("sample_rate", 48000) != 48000:
+        raise ValueError(f"{name}: insert requires the prepared 24 fps and 48000 Hz clocks")
+    for grant in inputs.grants:
+        scale = 2000 if grant.get("stream") == "audio" else 1
+        a, b = grant["interval"]
+        if (grant.get("action") == "generate" and grant.get("strength", 1) > 0
+                and max(first * scale, a) < min(last * scale, b)):
+            raise ValueError(f"{grant['id']}: cannot modify insert {name}; edit it first, then insert in a second job")
+    sockets = inputs.socket_assembly or {}
+    if sockets.get("mask_claims"):
+        owners = ", ".join(dict.fromkeys(row["provider"] for row in sockets["mask_claims"]))
+        raise ValueError(f"{name}: {owners} provider mask_claims cannot share insert context; "
+                         "use native masked edit first or remove the claim")
+    timing = generation_timing(Fraction(delivered, 24))
+    if "frame_map" in sockets and sockets["frame_map"] != list(range(timing["raw_frames"])):
+        raise ValueError(f"{name}: socket clocks do not match the sampled insert timeline")
+    return _InsertContext(source, first, count, delivered, timing["raw_frames"])
+
+
+def build_insert_workflow(inputs: GenerationInputs):
+    """Lower an exact interior occurrence through the prefix's context helper."""
+    context = _insert_context_plan(inputs)
+    source = context.source
+    if (source.get("frame_count") != context.preserved_frames
+            or not isinstance(source.get("input_binding"), str) or not source["input_binding"]):
+        raise ValueError(f"{source.get('id', source['occurrence'])}: insert requires a measured complete source binding")
+    return build_generation_workflow(
+        replace(inputs, canvas={**inputs.canvas, "frames": context.raw_frames}),
+        _placement_context=context,
+    )
+
+
+def _is_insert_job(job: Mapping[str, Any]) -> bool:
+    pictures = [row for row in job.get("placed", ()) if row.get("stream") == "video"]
+    return (len(pictures) == 1 and pictures[0].get("modality") == "video"
+            and pictures[0]["interval"][0] > 0
+            and all(row.get("occurrence") == pictures[0]["occurrence"] for row in job["placed"]))
+
+
+def _bind_insert_inputs(state):
+    """Use authenticated prepared-local offsets, retaining delivered owners."""
+    job = state["job"]
+    source = next(row for row in job["placed"] if row["stream"] == "video")
+    item = next(row for row in state["request"].value["media"] if row["occurrence_id"] == source["occurrence"])
+    first, last = item["resolved_range"]
+    count = source["interval"][1] - source["interval"][0]
+    if last - first != count:
+        raise ValueError(f"{source['id']}: prepared insert range differs from its complete owner")
+    state["paths"]["source_video"] = state["assets"][item["asset"]]
+    placed = tuple({**row, "source_offset": first * (2000 if row["stream"] == "audio" else 1),
+                    **({"input_binding": "source_video", "frame_count": count} if row["stream"] == "video" else {})}
+                   for row in job["placed"])
+    state["inputs"] = replace(state["inputs"], canvas=job["canvas"], placed=placed, grants=tuple(job["grants"]))
+    _insert_context_plan(state["inputs"])
+    state["placement_builder"] = build_insert_workflow
+
+
+def _insert_checked_audio(waveform, *, frames: int, rate: int, ident: str, grid_samples: int | None = None):
+    """Reject shortages; disclose/conform only the model's fractional tail tick."""
+    from vibecomfy.nodes.core import AudioConcat, EmptyAudio, TrimAudioDuration
+
+    end = round(Fraction(frames * rate, 24))
+    needed = end if grid_samples is None else grid_samples
+    buffer = EmptyAudio(duration=1.0, sample_rate=rate, channels=2, _id=f"{ident}_probe_buffer")
+    probe_source = AudioConcat(audio1=waveform, audio2=buffer.out("AUDIO"),
+                              direction="after", _id=f"{ident}_probe_source")
+    probe = TrimAudioDuration(audio=probe_source.out("AUDIO"),
+        start_index=(needed + rate - 1) / rate, duration=1.0, _id=f"{ident}_coverage")
+    checked = AudioConcat(audio1=waveform, audio2=probe.out("AUDIO"),
+                          direction="after", _id=f"{ident}_checked")
+    if needed < end:
+        # temporal_shape rounds target audio to 40 Hz. This named, bounded
+        # generated tail is outside the insert and is recorded in metadata.
+        # Source PCM has no such allowance and must cover every kept sample.
+        checked = AudioConcat(audio1=checked.out("AUDIO"), audio2=buffer.out("AUDIO"),
+                              direction="after", _id=f"{ident}_grid_tail")
+    return TrimAudioDuration(audio=checked.out("AUDIO"), start_index=0.0,
+                             duration=frames / 24, _id=ident).out("AUDIO")
+
+
+def _insert_checked_pictures(pictures, *, frames: int, ident: str):
+    from vibecomfy.nodes.core import ComfyMathExpression, GetImageSize, ImageFromBatch
+
+    size = GetImageSize(image=pictures, _id=f"{ident}_size")
+    count = ComfyMathExpression(expression=f"{frames} / (a == {frames})",
+        **{"values.a": size.out("batch_size")}, _id=f"{ident}_coverage")
+    return ImageFromBatch(image=pictures, batch_index=0, length=count.out("INT"), _id=ident).out("IMAGE")
+
+
+def _assemble_insert(context: _InsertContext, state, pictures, waveform):
+    from vibecomfy.templates import node
+
+    pictures = _insert_checked_pictures(pictures, frames=context.raw_frames, ident="insert_decoded_pictures")
+    waveform = _insert_checked_audio(waveform, frames=context.raw_frames, rate=32000, ident="insert_decoded_audio",
+                                     grid_samples=round(Fraction(context.raw_frames * 40, 24)) * 800)
+    assembled = node("MiniMaxH3AssembleInterior", _id="insert_assemble", _outputs=("images", "audio"),
+        _native_ports={
+            "native_input_names": ["continuation_images", "continuation_audio", "source_frames", "source_audio",
+                                   "source_fps", "insert_frame", "preserved_frames", "fps", "crop"],
+            "native_input_types": ["IMAGE", "AUDIO", "IMAGE", "AUDIO", "FLOAT", "INT", "INT", "FLOAT", "COMBO"],
+            "native_output_names": ["images", "audio"], "native_output_types": ["IMAGE", "AUDIO"]},
+        continuation_images=pictures, continuation_audio=waveform,
+        source_frames=state["context_source_frames"], source_audio=state["context_source_audio"],
+        source_fps=24.0, insert_frame=state["context_insert_frame"],
+        preserved_frames=state["context_preserved_frames"], fps=24.0, crop="disabled")
+    return assembled.out("images"), assembled.out("audio")
+
+
+def _existing_video_context(wf, context, inputs, target, video_vae, audio_vae, *,
+                            insert_frame=0, context_frames=None, source_frames=None,
+                            start_time=0.0, node_id="prefix_context"):
+    """Bind the pinned context node; insert will share this source preparation."""
+    from vibecomfy.nodes.core import LoadAudio
+    from vibecomfy.nodes.videohelpersuite import VHS_LoadVideoFFmpeg
+    from vibecomfy.templates import node
+
+    source = VHS_LoadVideoFFmpeg(
+        custom_width=inputs.canvas["width"], custom_height=inputs.canvas["height"],
+        force_rate=24, format="AnimateDiff",
+        frame_load_cap=source_frames if source_frames is not None else context.timing.source_frames,
+        start_time=start_time, video="", videopreview={"hidden": False, "paused": False, "params": {}, "muted": False},
+        _id="99")
+    wf.register_input(context.source["input_binding"], "99", "video", "", type="CHOICE", default="",
+                      required=True, media_semantics="video")
+    source_audio = source.out(2)
+    if context.source.get("audio_input_binding"):
+        binding = context.source["audio_input_binding"]
+        sound = LoadAudio(audio="", _id=binding)
+        wf.register_input(binding, binding, "audio", "", type="CHOICE", default="",
+                          required=True, media_semantics="audio")
+        source_audio = sound.out("audio")
+    pictures = source.out("IMAGE")
+    if insert_frame:
+        pictures = _insert_checked_pictures(pictures, frames=source_frames, ident="insert_source_pictures")
+        source_audio = _insert_checked_audio(source_audio, frames=source_frames, rate=48000, ident="insert_source_audio")
+    prepared = node("MiniMaxH3ExistingVideoMaskedContext", _id=node_id,
+        _outputs=("latent", "trim_frames", "insert_frame", "preserved_frames"),
+        _native_ports={
+            "native_input_names": ["latent", "vae", "audio_vae", "source_frames", "source_audio",
+                                   "source_fps", "context_length", "crop", "audio_feather_ticks", "insert_frame"],
+            "native_input_types": ["LATENT", "VAE", "VAE", "IMAGE", "AUDIO", "FLOAT", "INT", "COMBO", "INT", "INT"],
+            "native_output_names": ["latent", "trim_frames", "insert_frame", "preserved_frames"],
+            "native_output_types": ["LATENT", "INT", "INT", "INT"]},
+        latent=target, vae=video_vae, audio_vae=audio_vae, source_frames=pictures,
+        source_audio=source_audio, source_fps=24.0,
+        context_length=context_frames if context_frames is not None else context.timing.context_frames,
+        crop="disabled", audio_feather_ticks=8, insert_frame=insert_frame)
+    return {"sampling_latent": prepared.out("latent"), "context_source_frames": pictures,
+            "context_source_audio": source_audio, "context_insert_frame": prepared.out("insert_frame"),
+            "context_preserved_frames": prepared.out("preserved_frames")}
+
+
+def build_generation_workflow(inputs: GenerationInputs, *, _source_context: _PrefixContext | None = None,
+                              _placement_context: Any = None):
     """Build ordinary H3 nodes and one muxed sink, ready for canonical emission.
 
     ``masked_edit`` (keys ``source_binding``, ``start_time``, ``frame_load_cap``,
@@ -1048,6 +1769,15 @@ def build_generation_workflow(inputs: GenerationInputs):
     managed run bindings, not graph defaults; ordered slots bind Picture 1..N
     without implicit keyframe constraints.
     """
+    if (_source_context is None and _placement_context is None
+            and _is_bridge_job({"placed": inputs.placed, "canvas": inputs.canvas})):
+        return build_bridge_workflow(inputs)
+    if _source_context is None and _placement_context is None and any(
+        row.get("stream") == "video" and row.get("modality") == "video"
+        and row.get("interval", [None])[0] == 0
+        and row["interval"][1] < inputs.canvas["frames"] for row in inputs.placed
+    ):
+        return build_prefix_continuation_workflow(inputs)
     references = [row["input_binding"]["binding"] for row in inputs.conditioning if row["modality"] == "image"]
     video_references = [dict(row["input_binding"]) for row in inputs.conditioning if row["modality"] == "video"]
     audio_references = [dict(row["input_binding"]) for row in inputs.conditioning if row["modality"] == "audio"]
@@ -1112,9 +1842,11 @@ def build_generation_workflow(inputs: GenerationInputs):
         BasicScheduler,
         CLIPLoader,
         ConditioningCombine,
+        ComfyMathExpression,
         CropMask,
         EmptyAudio,
         EmptyImage,
+        GetImageSize,
         ImageBatch,
         ImageFromBatch,
         KSamplerSelect,
@@ -1146,7 +1878,13 @@ def build_generation_workflow(inputs: GenerationInputs):
         raise ValueError("this adapter requires at most three video references")
     if len(audio_references) > _BUILDER_SLOT_VALUES["audio"]:
         raise ValueError("this adapter supports at most three standalone audio references")
-    names, model_pins = select_native_model_pins(_h3_locked_urls(), {'model': inputs.model, 'sampling': inputs.sampling})
+    # Match the admitted continuation condition; other arrangements keep their
+    # existing inventory representation, including source-free Turbo jobs.
+    continuation = _source_context is not None and not any(
+        grant['stream'] == 'video' and grant['action'] == 'generate' for grant in inputs.grants)
+    names, model_pins = select_native_model_pins(
+        _h3_locked_urls(), {'model': inputs.model, 'sampling': inputs.sampling},
+        continuation=continuation)
     model_assets = {key: ModelAsset(filename=row['name'], **{name: value for name, value in row.items() if name != 'name'})
                     for key, row in model_pins.items()}
     if inputs.contribution_snapshot is not None:
@@ -1168,15 +1906,30 @@ def build_generation_workflow(inputs: GenerationInputs):
                  "url": motion.repository,
                  "commit": motion.revision,
                  "classes": ["MiniMaxH3AudioVAECompatibility"]
+                            + (["MiniMaxH3ExistingVideoMaskedContext", "MiniMaxH3AssembleExtension"] if _source_context else [])
+                            + (list(_placement_context.node_classes) if _placement_context is not None else [])
                             + (["H3V2VGranularFractionalDenoise"] if masked_edit else [])
                             + (["MiniMaxH3SetAVNoiseMask"] if masked_edit and masked_edit.get("audio_mask_binding") else [])},
                 {"slug": "ComfyUI-VideoHelperSuite", "source": "git",
                  "url": video_helper.repository,
                  "commit": video_helper.revision,
-                 "classes": (["VHS_LoadVideoFFmpeg"] if video_references or masked_edit else []) + ["VHS_VideoCombine"]},
+                 "classes": (["VHS_LoadVideoFFmpeg"] if video_references or masked_edit or _source_context or _placement_context is not None or any(row["modality"] == "video" for row in inputs.guides) else []) + ["VHS_VideoCombine"]},
             ],
         },
     )
+    if _source_context is not None:
+        timing = _source_context.timing
+        origin = timing.source_frames - timing.context_frames
+        metadata["prefix_context"] = {
+            "source_frames": timing.source_frames, "context_frames": timing.context_frames,
+            "raw_frames": timing.raw_extension_frames, "generated_frames": timing.requested_new_frames,
+            "delivered_frames": timing.requested_output_frames, "discarded_capacity_frames": timing.trim_tail_frames,
+            "frame_map": list(range(origin, origin + timing.raw_extension_frames)),
+            "guides": list(_source_context.guide_clocks),
+            "delivery": "composition restores source pixels and PCM after model-output mux",
+        }
+    if _placement_context is not None:
+        metadata.update(_placement_context.metadata)
     if inputs.contribution_snapshot is not None:
         # Preserve native ordering and append only additional admitted pins.
         refs = metadata['requirements']['custom_node_refs']
@@ -1308,6 +2061,14 @@ def build_generation_workflow(inputs: GenerationInputs):
             audio = state["audio"]
             sampling_model = state['shifted']
             sampling_latent = target.out("LATENT")
+            if _placement_context is not None:
+                context = _placement_context.lower_masks(wf, inputs, sampling_latent,
+                    video_vae.out("VAE"), audio.out("audio_vae"))
+                return {**context, "sampling_model": sampling_model, "video_vae": video_vae, "audio": audio}
+            if _source_context is not None:
+                context = _existing_video_context(wf, _source_context, inputs, sampling_latent,
+                                                  video_vae.out("VAE"), audio.out("audio_vae"))
+                return {**context, "sampling_model": sampling_model, "video_vae": video_vae, "audio": audio}
             if masked_edit:
                 from vibecomfy.nodes.core import LoadImageMask
                 source = VHS_LoadVideoFFmpeg(
@@ -1430,7 +2191,8 @@ def build_generation_workflow(inputs: GenerationInputs):
             schedule = BasicScheduler(model=sampling_model, scheduler=scheduler, steps=steps, denoise=1.0, _id="schedule")
             selected = KSamplerSelect(sampler_name=sampler, _id="sampler")
             noise = RandomNoise(noise_seed=seed, _id="noise")
-            positive = state["positive"]
+            positive = chain_guides(wf, inputs.guides, state["positive"], state["target"].out("LATENT"),
+                                    state["video_vae"].out("VAE"), state["audio"].out("audio_vae"))
             if adapter_phase is not None:
                 start, end = adapter_phase
                 hook = CreateHookLoraModelOnly(
@@ -1472,7 +2234,45 @@ def build_generation_workflow(inputs: GenerationInputs):
             audio = state["audio"]
             video = VAEDecode(samples=sampled, vae=video_vae.out("VAE"))
             sound = VAEDecodeAudio(samples=sampled, vae=audio.out("audio_vae"))
-            movie = VHS_VideoCombine(images=video.out("IMAGE"), audio=sound.out("AUDIO"),
+            pictures, waveform = video.out("IMAGE"), sound.out("AUDIO")
+            if _placement_context is not None:
+                pictures, waveform = _placement_context.lower_compose(wf, inputs, state, pictures, waveform)
+            if _source_context is not None:
+                timing = _source_context.timing
+                decoded_size = GetImageSize(image=pictures, _id="prefix_decoded_size")
+                required_frames = ComfyMathExpression(
+                    expression=f"{timing.requested_new_frames} / (a == {timing.raw_extension_frames})",
+                    **{"values.a": decoded_size.out("batch_size")}, _id="prefix_picture_coverage")
+                pictures = ImageFromBatch(image=pictures, batch_index=timing.context_frames,
+                    length=required_frames.out("INT"), _id="prefix_generated_pictures").out("IMAGE")
+                # The pinned H3 audio VAE returns 32 kHz stereo. The probe
+                # makes even an empty decode nonempty, so TrimAudioDuration
+                # rejects a missing last required sample instead of clamping.
+                # The second concat supplies the dependency; the delivery trim
+                # takes only original decoded samples, never probe samples.
+                audio_rate = 32000
+                needed_samples = round(Fraction((timing.context_frames + timing.requested_new_frames) * audio_rate, 24))
+                probe_buffer = EmptyAudio(duration=1.0, sample_rate=audio_rate, channels=2,
+                                          _id="prefix_audio_probe_buffer")
+                probe_source = AudioConcat(audio1=waveform, audio2=probe_buffer.out("AUDIO"),
+                    direction="after", _id="prefix_audio_probe_source")
+                probe = TrimAudioDuration(audio=probe_source.out("AUDIO"),
+                    start_index=(needed_samples + audio_rate - 1) / audio_rate, duration=1.0,
+                    _id="prefix_audio_coverage")
+                checked_audio = AudioConcat(audio1=waveform, audio2=probe.out("AUDIO"),
+                    direction="after", _id="prefix_checked_audio")
+                waveform = checked_audio.out("AUDIO")
+                waveform = TrimAudioDuration(audio=waveform, start_index=timing.context_frames / 24,
+                    duration=timing.requested_new_frames / 24, _id="prefix_generated_audio").out("AUDIO")
+                assembled = node("MiniMaxH3AssembleExtension", _id="prefix_assemble", _outputs=("images", "audio"),
+                    _native_ports={
+                        "native_input_names": ["source_frames", "source_audio", "source_fps", "continuation_images", "continuation_audio", "fps", "crop"],
+                        "native_input_types": ["IMAGE", "AUDIO", "FLOAT", "IMAGE", "AUDIO", "FLOAT", "COMBO"],
+                        "native_output_names": ["images", "audio"], "native_output_types": ["IMAGE", "AUDIO"]},
+                    source_frames=state["context_source_frames"], source_audio=state["context_source_audio"],
+                    source_fps=24.0, continuation_images=pictures, continuation_audio=waveform, fps=24.0, crop="disabled")
+                pictures, waveform = assembled.out("images"), assembled.out("audio")
+            movie = VHS_VideoCombine(images=pictures, audio=waveform,
                                     frame_rate=24, loop_count=0, filename_prefix="h3_av/generated",
                                     format="video/h264-mp4", pingpong=False, save_output=True,
                                     crf=19, pix_fmt="yuv420p", save_metadata=False, trim_to_audio=False)

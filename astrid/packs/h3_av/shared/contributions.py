@@ -539,7 +539,8 @@ def job_snapshot_facts(job: Mapping[str, Any]) -> tuple[dict[str, Any], list[str
         kinds.append('edit')
     if job['conditioning']:
         kinds.append('reference')
-    if any(grant['references'] for grant in job['grants']):
+    if (job.get('guides') or any(grant['references'] for grant in job['grants'])
+            or any(row.get('still', {}).get('hold') == 'frame' for row in job['placed'])):
         kinds.append('guide')
     if job['model'].get('adapters') or job['sampling'].get('turbo', {}).get('enabled', False):
         kinds.append('LoRA')
@@ -549,9 +550,17 @@ def job_snapshot_facts(job: Mapping[str, Any]) -> tuple[dict[str, Any], list[str
     prefix = (len(video) == 1 and video[0].get('modality') == 'video'
               and video[0]['interval'][0] == 0 and video[0]['interval'][1] < job['canvas']['frames'])
     continuation = prefix and not video_grants
+    from .generation import _is_bridge_job
+    bridge = _is_bridge_job(job)
     regional = any(not (row.get('region') or {}).get('full_frame') for row in video_grants)
-    source_latent = bool(video and (not job['model'].get('adapters') or regional or audio_grants)) and not continuation
+    source_latent = bool(video and (not job['model'].get('adapters') or regional or audio_grants)) and not continuation and not bridge
     conditions = ['continuation'] if continuation else ['generated_builder']
+    if bridge:
+        conditions.append('bridge')
+    from .generation import _is_insert_job
+    if _is_insert_job(job):
+        source_latent = False
+        conditions.append('insert')
     if source_latent:
         conditions.append('masked_edit')
         from .prepare import _remaining_ownership, _subtract_owned_interval
@@ -571,6 +580,8 @@ def job_snapshot_facts(job: Mapping[str, Any]) -> tuple[dict[str, Any], list[str
            and (selected_references is None or row['occurrence'] in selected_references)
            for row in job['conditioning']):
         conditions.append('video_reference')
+    if any(row.get('modality') == 'video' for row in job.get('guides', ())):
+        conditions.append('video_guide')
     features = [f'kind={kind}' for kind in kinds]
     if continuation:
         features.append('continuation=true')
