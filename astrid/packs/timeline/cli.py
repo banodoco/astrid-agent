@@ -119,11 +119,24 @@ def _cmd_create(parsed: argparse.Namespace) -> int:
         config=config,
         idempotency_key=parsed.idempotency_key,
     )
+    if result.ok:
+        from astrid.sdk.contracts import DomainResult
+
+        data = dict(result.data) if isinstance(result.data, Mapping) else {}
+        timeline_id = data.get("timeline_id") or parsed.slug or parsed.timeline_id
+        timeline_name = data.get("name") or parsed.name or "Main"
+        if timeline_id is not None:
+            data["timeline_id"] = timeline_id
+        data["name"] = timeline_name
+        result = DomainResult.success(
+            data, receipt=result.receipt, idempotency_key=result.idempotency_key
+        )
     if result.ok and not parsed.json:
         data = result.data if isinstance(result.data, Mapping) else {}
-        print(f"Created timeline {data.get('timeline_id') or parsed.slug or parsed.timeline_id}")
+        timeline_id = data.get('timeline_id') or parsed.slug or parsed.timeline_id
+        print(f"Created timeline {timeline_id} ({data.get('name')})")
         print(f"project: {parsed.project}")
-        print(f"next: astrid timelines show {data.get('timeline_id') or parsed.slug or parsed.timeline_id} --project {parsed.project}")
+        print(f"next: astrid timelines show {timeline_id} --project {parsed.project}")
         return 0
     return print_result(result, as_json=parsed.json)
 
