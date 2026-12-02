@@ -361,6 +361,45 @@ def _changed_ranges(before, after):
     return merged
 
 
+from .model import Clip as _Clip
+
+
+class _AddedShotClip(_Clip):
+    def __init__(self, timeline, shot_id, data, before, command_index):
+        super().__init__(timeline, shot_id, data)
+        self._before_birth = before
+        self._birth_index = command_index
+
+    def trim(self, in_s=None, out_s=None):
+        tl = self._tl
+        if self._birth_index != len(tl._commands) - 1 or tl.bundle != tl._command_bundle:
+            return super().trim(in_s, out_s)
+        super().trim(in_s, out_s)
+        row = copy.deepcopy(self.data)
+        row_id = row['id']
+        command = copy.deepcopy(tl._commands.pop())
+        tl._steps.pop()
+        command['args']['row'] = row
+        # Re-capture the birth on its original staged basis, so trim is part of
+        # the native birth instead of a patch against an unpublished revision.
+        command = {key: value for key, value in command.items()
+                   if key in ('schema_version', 'op', 'version', 'select', 'args', 'intent')}
+        tl.bundle = copy.deepcopy(self._before_birth)
+        tl._command_bundle = copy.deepcopy(self._before_birth)
+        tl._append([command], label="Add media", capture=True)
+        self.data = next(row for row in tl.bundle['shots'][self.shot_id]['internal_timeline']['clips']
+                         if row['id'] == row_id)
+        return self
+
+
+class _AddedShot:
+    def __init__(self, timeline, shot_id, occurrence_id, track):
+        self._timeline, self.shot_id, self.occurrence_id, self.track = timeline, shot_id, occurrence_id, track
+
+    def add(self, source, *, at, track=None, hold=None, id=None):
+        return self._timeline.add(source, at=at, track=track, hold=hold, id=id, _shot=self)
+
+
 class Timeline(Checkout):
     """A local edit session whose only publication boundary is ``commit``.
 
@@ -382,6 +421,7 @@ class Timeline(Checkout):
         self._identity_ordinal = 0
         self._verified_media = []
         self._retry_functions = {}
+        self._added_shots = {}
         self._adopt(bundle)
 
     def _register_asset(self, shot_id, asset, *, replace=False):
@@ -464,8 +504,58 @@ class Timeline(Checkout):
         self._journal.clear()
         self._refresh()
 
+    def add_shot(self, name, *, at, duration, track="V1", id=None):
+        """Create a shot occurrence in a commit function; times are seconds."""
+        from .capture import number
+        from .native_occurrence_create import capture_occurrence_create, frame_snapped_start_ms
+        from .capture import rate
+        from ._command_state import State
+
+        if not self._evaluating:
+            raise TimelineEditError("add_shot requires a commit function")
+        if not isinstance(name, str) or not name.strip():
+            raise TimelineEditError("shot name must be nonempty")
+        at, duration = number(at, "at"), number(duration, "duration", positive=True)
+        if at < 0 or not isinstance(track, str) or not track.strip():
+            raise TimelineEditError("shot requires a nonnegative at and a track ID")
+        if id is not None and (not isinstance(id, str) or not id.strip() or '/' in id or '::' in id):
+            raise TimelineEditError("shot id must be a nonempty raw ID")
+        spec = (at, duration, track, id)
+        if name in self._added_shots:
+            previous, shot = self._added_shots[name]
+            if previous != spec:
+                raise TimelineEditError(f"shot {name!r} was already added with different settings")
+            return shot
+        self._capture_free_edits()
+        fps = rate(self.bundle.get('parent', {}).get('config', {}).get('output', {}).get('fps'))
+        start = frame_snapped_start_ms(at, duration, fps)
+        end = start + round(duration * 1000)
+        for row in self.bundle.get('placements', []):
+            placement = row.get('placement') or {}
+            other_start = placement.get('start_ms', row.get('at_ms'))
+            other_duration = row.get('duration_ms')
+            if (placement.get('track', row.get('track')) == track and
+                    isinstance(other_start, (int, float)) and isinstance(other_duration, (int, float)) and
+                    start < other_start + other_duration and other_start < end):
+                raise TimelineEditError(f"shot {name!r} overlaps existing occurrence {row.get('occurrence_id')!r} on track {track!r}")
+        ordinal = self._identity_ordinal
+        self._identity_ordinal += 1
+        shot_id = id or self._identity_cache.setdefault(f"shot:{ordinal}", "shot-" + uuid.uuid4().hex)
+        occurrence_id = self._identity_cache.setdefault(f"occurrence:{ordinal}", "occ-" + uuid.uuid4().hex)
+        if State(self.bundle).entity('parent/track:' + track, optional=True) is None:
+            self._append([{'schema_version': 1, 'op': 'track.create', 'version': '1',
+                           'select': 'parent', 'args': {'row': {'id': track, 'kind': 'visual', 'label': track}}}],
+                         label="Create shot track", capture=True)
+        command = capture_occurrence_create(self.bundle, occurrence_id, shot_id, name=name,
+                                             track=track, on=at, duration=duration)
+        self._append([command], label="Create shot")
+        shot = _AddedShot(self, shot_id, occurrence_id, track)
+        self._added_shots[name] = (spec, shot)
+        return shot
+
     def add(self, source, *, at, hold=None, duration=None, track=None, id=None, clip_id=None, **options):
         """Stage media, retaining its exact content selection across reruns."""
+        shot = options.pop("_shot", None)
         identity_ordinal = self._identity_ordinal
         if self._evaluating:
             self._identity_ordinal += 1
@@ -476,11 +566,12 @@ class Timeline(Checkout):
         cached = next((entry for entry in (self._media_cache.values() if self._evaluating else ())
                        if source_path is not None and source_path in entry.get("sources", ())), None)
         native_media = (self._evaluating and
+                        (shot is not None or
                         (isinstance(source, (Mapping, Path)) or cached is not None
                          or bool(local_path and local_path.is_file())
                          or bool(local_path and not options
                                  and (local_path.suffix or len(local_path.parts) > 1))
-                         or duration is not None or id is not None))
+                         or duration is not None or id is not None)))
         if not native_media:
             if duration is not None:
                 options["duration"] = duration
@@ -563,13 +654,44 @@ class Timeline(Checkout):
             asset_alias = self._identity_cache.setdefault(identity_key, "media-" + uuid.uuid4().hex)
         length = requested_duration if requested_duration is not None else number(
             verified.get("duration_seconds") or 1.0, "hold", positive=True)
+        if shot is not None and requested_duration is None:
+            occurrence = next(row for row in self.bundle['placements'] if row['occurrence_id'] == shot.occurrence_id)
+            length = min(length, occurrence['duration_ms'] / 1000 - on)
+            number(length, "hold", positive=True)
 
         self._capture_free_edits()
-        commands = _placement_commands(self.bundle, pin, verified, on=on, duration=length,
-                                       track=track, clip_id=clip_id, asset_alias=asset_alias)
+        if shot is None:
+            commands = _placement_commands(self.bundle, pin, verified, on=on, duration=length,
+                                           track=track, clip_id=clip_id, asset_alias=asset_alias)
+        else:
+            from ._command_state import State
+            from .native_occurrence_media_commands import capture_occurrence_add_media
+            from .native_placement_commands import capture_placement_create
+            owner = 'occurrence:' + shot.occurrence_id
+            lane = track or ('A1' if kind == 'audio' else shot.track)
+            if kind == 'image' and lane != shot.track:
+                raise TimelineEditError("still images must use the shot's track")
+            if State(self.bundle).entity(owner + '/track:' + lane, optional=True) is None:
+                self._append([{'schema_version': 1, 'op': 'track.create', 'version': '1',
+                               'select': owner, 'args': {'row': {'id': lane, 'kind': 'audio' if kind == 'audio' else 'visual', 'label': lane}}}],
+                             label="Create shot media track", capture=True)
+            media_inputs = [*self._verified_media, verified]
+            if kind == 'image':
+                occurrence = State(self.bundle).occurrence(owner)
+                from .capture import occurrence_start
+                command = capture_placement_create(self.bundle, owner, clip_id, pin,
+                                                   occurrence_start(occurrence) + on, length,
+                                                   ownership='occurrence', verified_media=media_inputs)
+            else:
+                row = {'id': clip_id, 'clipType': 'audio' if kind == 'audio' else 'media',
+                       'asset': pin['asset'], 'track': lane, 'at': on, 'hold': length,
+                       'from': 0, 'to': length, 'speed': 1}
+                command = capture_occurrence_add_media(self.bundle, owner, row, pin, verified_media=media_inputs)
+            commands = [command]
         verified = {**copy.deepcopy(verified), "object_id": pin["object_id"],
                     "pin": {"media_id": pin["object_id"], "content_digest": pin["object_id"]}}
         verified_media = [*self._verified_media, copy.deepcopy(verified)]
+        before_birth = copy.deepcopy(self._command_bundle) if shot is not None else None
         self._append(commands, label="Add media", verified_media=verified_media, capture=True)
         self._verified_media = verified_media
         if cache_key is not None:
@@ -581,10 +703,13 @@ class Timeline(Checkout):
             })
             if source_path not in entry.setdefault("sources", []):
                 entry["sources"].append(source_path)
-        identity = commands[-1]["args"]["row"]["id"]
-        added = next((candidate for candidate in self._parent_clips() if candidate.get("id") == identity), None)
+        identity = clip_id if shot is not None else commands[-1]["args"]["row"]["id"]
+        rows = self.bundle["shots"][shot.shot_id]["internal_timeline"]["clips"] if shot is not None else self._parent_clips()
+        added = next((candidate for candidate in rows if candidate.get("id") == identity), None)
         if added is None:
             raise TimelineEditError("media capture did not create the requested clip")
+        if shot is not None:
+            return _AddedShotClip(self, shot.shot_id, added, before_birth, len(self._commands) - 1)
         return Clip(self, PARENT_SHOT, added)
 
     def _execution_bundle(self, bundle):
@@ -749,7 +874,7 @@ class Timeline(Checkout):
     def _submission_batch(self):
         """Complete media admission against the final candidate and preserve step boundaries."""
         commands, steps = self._commands, copy.deepcopy(self._steps)
-        if not any(call["op"] == "clip.add-media" for call in commands):
+        if not any(call["op"] in {"clip.add-media", "occurrence.add-media", "placement.create"} for call in commands):
             return commands, steps
 
         from .publish import _media_admission_inputs

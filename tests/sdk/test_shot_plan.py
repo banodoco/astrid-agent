@@ -19,6 +19,7 @@ from astrid.sdk.shot_plan import (
     validate_plan,
 )
 from tests.sdk.test_timeline_restructure import restructure_runtime  # noqa: F401
+from tests.timeline.test_audio_import_runtime import realm  # noqa: F401
 
 FULL = {
     "version": 1, "on_screen": ["Morpheus"], "line": "You have two options.", "intent": "new line, real face",
@@ -455,3 +456,73 @@ def test_unexpected_key_error_is_not_reported_as_conflict(monkeypatch):
     monkeypatch.setattr(Timeline, "open", classmethod(lambda cls, *a, **k: Session()))
     with pytest.raises(KeyError, match="unrelated"):
         shot_plan.set_plan(client, "p", "t", "s1", patch={"method": ["V"]})
+
+
+@pytest.mark.parametrize('separate', [False, True])
+def test_shot_first_sdk_builds_plannable_media_timeline(tmp_path, realm, separate):
+    import subprocess
+    from PIL import Image
+    from astrid.sdk.timeline import Timeline
+    from astrid.sdk import shot_plan
+    from astrid.sdk.timeline._common import TimelineEditError
+    from tests.timeline.test_audio_import_runtime import session_for
+
+    service, writer, candidate = realm
+    project, timeline = candidate['project_id'], candidate['timeline_id']
+    session = session_for(service, writer, candidate, tmp_path / 'outbox.json')
+    client = session.client
+    video, still = tmp_path / 'video.mp4', tmp_path / 'still.png'
+    subprocess.run(['ffmpeg', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=red:s=32x32:r=30:d=4',
+                    '-pix_fmt', 'yuv420p', str(video)], check=True)
+    Image.new('RGB', (32, 32), 'blue').save(still)
+    outbox = tmp_path / 'outbox.json'
+    tl = Timeline.open(project, timeline, client=client, outbox_path=outbox)
+
+    def build(t):
+        first = t.add_shot('Opening', at=0, duration=3, id='opening')
+        assert first is t.add_shot('Opening', at=0, duration=3, id='opening')
+        first.add(video, at=0, id='video').trim(1, 3)
+
+    def closing(t):
+        t.add_shot('Closing', at=3, duration=2, id='closing').add(still, at=0, hold=2, id='still')
+
+    if separate:
+        assert tl.commit(build, label='Build opening')['status'] == 'accepted'
+        result = tl.commit(closing, label='Build closing')
+    else:
+        def both(t):
+            build(t)
+            closing(t)
+        result = tl.commit(both, label='Build shots')
+    assert result['status'] == 'accepted'
+    bundle = Timeline.open(project, timeline, client=client, outbox_path=outbox).bundle
+    first = bundle['shots']['opening']['internal_timeline']['clips'][0]
+    second = bundle['shots']['closing']['internal_timeline']['clips'][0]
+    assert (first['at'], first['from'], first['to'], first['hold']) == (0, 1, 3, 2)
+    assert (second['at'], second['hold']) == (0, 2)
+    written = shot_plan.set_plan(client, project, timeline, 'Opening', patch={'method': ['V']}, outbox_path=outbox)
+    assert written.ok, written.as_dict()
+    listed = shot_plan.list_plans(client, project, timeline)
+    assert listed.ok
+    assert next(row for row in listed.data['shots'] if row['name'] == 'Opening')['plan']['method'] == ['V']
+    tl = Timeline.open(project, timeline, client=client, outbox_path=outbox)
+    with pytest.raises(TimelineEditError, match='overlaps existing occurrence'):
+        tl.commit(lambda t: t.add_shot('Overlap', at=1, duration=1), label='Overlap')
+
+
+def test_shot_first_single_still_commit(tmp_path, realm):
+    from PIL import Image
+    from astrid.sdk.timeline import Timeline
+    from tests.timeline.test_audio_import_runtime import session_for
+
+    service, writer, candidate = realm
+    session = session_for(service, writer, candidate, tmp_path / 'outbox.json')
+    still = tmp_path / 'still.png'
+    Image.new('RGB', (32, 32), 'blue').save(still)
+    tl = Timeline.open(candidate['project_id'], candidate['timeline_id'], client=session.client,
+                       outbox_path=tmp_path / 'outbox.json')
+    result = tl.commit(lambda t: t.add_shot('Still', at=0, duration=2, id='still-shot').add(
+        still, at=0, hold=2, id='still-clip'), label='Still')
+    assert result['status'] == 'accepted'
+    clip = tl.bundle['shots']['still-shot']['internal_timeline']['clips'][0]
+    assert (clip['at'], clip['hold']) == (0, 2)

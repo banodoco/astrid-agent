@@ -52,6 +52,30 @@ print([(row["occurrence_id"], canonical[row["occurrence_id"]]["shot_id"],
 
 The repeated occurrence shares the stored shot, so edits to that shot appear in both placements.
 
+## Build a production timeline from shots
+
+```python
+from astrid.sdk.timeline import Timeline
+
+tl = Timeline.open(project, timeline)
+
+def build(t):
+    opening = t.add_shot("Opening", at=0, duration=3)
+    opening.add("opening.mp4", at=0).trim(1, 3)
+    closing = t.add_shot("Closing", at=3, duration=2)
+    closing.add("closing.png", at=0, hold=2)
+
+tl.commit(build, label="Build shots")
+```
+
+```sh
+astrid timelines shots plan set Opening --timeline "$TIMELINE" --set method=V
+astrid timelines shots plan list --timeline "$TIMELINE"
+```
+
+Media `at` is measured inside its shot. Grouping existing parent clips into a
+shot is not supported; rebuild the timeline shot-first instead.
+
 ## Shot plans
 
 A shot's plan (what it shows, how it will be made, its inputs, status and takes) lives in one place:
