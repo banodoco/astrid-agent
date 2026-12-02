@@ -140,6 +140,52 @@ ask for the gate decision.
 
 **Checklist:** S3.1–S3.2; gate S3. Then [Look, report, get feedback](#look-report-get-feedback).
 
+## S3b — New shots: block the world, then match the cinematography
+
+Use this when the recast adds beats the source never filmed (a new character
+action, a transformation, a chase out of the room). Skip it when every shot
+is an edit of existing footage.
+
+**Block the scene as a world first.** Build a minimal Three.js world of the
+source location with the [world authoring guide](../../../rendering/docs/references/worlds-authoring.md):
+the real room's layout at real scale (furniture, practical lights, where each
+person sits), plain stand-ins for people and props, and the new action as
+time-driven events. Author the new beats as shots inside that one world, so
+screen direction, eyelines, scale and continuity hold across every new angle.
+Keep the stand-ins plain: the world fixes geometry and timing, not looks.
+Render it on the scene's timeline in place of the beats it covers
+(`astrid timelines import-scene`) and review the whole cut, not the
+world alone. Revise blocking before generating anything.
+
+**Match the source's cinematography.** Before writing a new shot, study how
+the source covers similar moments, then state the match in the shot plan:
+aspect ratio and lens feel, the angle family the editors return to,
+recurring motifs (a repeated insert, a reflection shot, a push-in), grade,
+grain and lighting direction. Prefer the source's own grammar for the twist:
+cut to the angle the original would use and change what happens in it.
+
+**Make each new frame from two references.** Generate the keyframe for a new
+shot from its world frame (camera, composition, positions) and the approved
+character or mascot reference sheet (design), using `astrid generate image`
+with the strongest available model. Describe the source's grade and lens in
+the prompt. Insert characters physically: contact shadows, bounce light,
+matching focus. Pasting a flat sprite over a plate reads as an overlay; use
+it only as a placeholder.
+
+**Keep real people as real footage.** New shots show hands, props, new
+characters and places, not new images or speech of the source's actors;
+reuse their existing coverage (or approved recast takes) for reactions and
+lines, with voice over when the mouth need not move. Any new likeness or
+voice of a real person needs the consent recorded in S0.5.
+
+**Use the original plates.** For an edited shot, trim the clean source plate
+from the full scene (`astrid media trim`) rather than reworking an earlier
+processed version that already has changes baked in.
+
+**Review as the whole film.** After each pass, render the full timeline and
+look at its contact sheet; judge sequencing, screen direction, frame size
+consistency and what each cut communicates, then revise.
+
 ## S4 — Source material
 
 Decide what each shot needs and where its result belongs. Import output files
