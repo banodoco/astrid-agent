@@ -586,7 +586,6 @@ def test_native_masked_edit_source_binding_matches_worker_contract(tmp_path: Pat
 def test_native_continuation_binds_zero_one_or_two_actual_reference_slots(tmp_path: Path, count: int) -> None:
     document = {
         "version": 2, "prompt": "Continue the action without a reset.", "duration": 7,
-        "continuation": True,
         "media": [{"id": "source", "asset": "source.mp4", "role": "timeline", "modality": "video",
                    "at": {"frame": 0}, "range": [0, 4]},
                   *[{"asset": "reference.png", "role": "reference", "modality": "image"}

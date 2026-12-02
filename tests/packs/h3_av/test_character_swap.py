@@ -880,7 +880,7 @@ def test_resolved_job_retains_authored_continuation_strength(tmp_path):
 
     source = tmp_path / "source.mkv"
     _av(source, frames=42, color="blue", frequency=440)
-    raw = {"version": 2, "prompt": "Continue", "duration": 2, "continuation": True,
+    raw = {"version": 2, "prompt": "Continue", "duration": 2,
            "media": [{"asset": "source", "role": "timeline", "modality": "video",
                       "at": {"frame": 0}, "range": [0, 1.75],
                       "edit": [{"stream": "audio", "during": [1.75, 2]}]}]}
