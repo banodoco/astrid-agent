@@ -10114,7 +10114,7 @@ class GenericPackHost:
                     "kind": "object", "path": str(path), "role": "log", "output_port": "logs",
                     "variant_key": name, "name": name,
                     "media_type": "application/json" if path.suffix == ".json" else "text/plain",
-                    "durability": "durable",
+                    "durability": row.get("durability", "durable"),
                 })
             return outputs
         except Exception as exc:  # noqa: BLE001 - optional log evidence must not block settlement

@@ -331,6 +331,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Codex per-image timeout seconds (default 300).",
     )
     p.add_argument(
+        "--diagnostics-retention-seconds",
+        type=int,
+        default=None,
+        help="Codex diagnostics managed-output retention in seconds (default 900).",
+    )
+    p.add_argument(
         "--strength",
         type=float,
         default=None,
@@ -718,6 +724,7 @@ def generate_core(
         if args.execution == CODEX_BACKEND_ID:
             params["timeout"] = args.timeout
             params["reasoning"] = args.reasoning
+            params["diagnostics_retention_seconds"] = args.diagnostics_retention_seconds
             if args.codex_model:
                 params["model"] = args.codex_model
             for reference_key in ("style_ref", "brand_ref"):
@@ -842,6 +849,8 @@ def generate_core(
                     manifest_path = out / "manifest.json"
                     if loras_parsed:
                         manifest["loras"] = loras_parsed
+                    if result.backend_metadata:
+                        manifest["backend_metadata"] = result.backend_metadata
                     # Route output metadata through the shared contract.
                     manifest["outputs"] = complete_output_metadata(
                         manifest["outputs"], root_dir=out,
@@ -890,6 +899,8 @@ def generate_core(
     manifest_path = out / "manifest.json"
     if loras_parsed:
         manifest["loras"] = loras_parsed
+    if result.backend_metadata:
+        manifest["backend_metadata"] = result.backend_metadata
     # Route output metadata through the shared contract.
     manifest["outputs"] = complete_output_metadata(
         manifest["outputs"], root_dir=out,
@@ -951,6 +962,8 @@ def _build_inputs_request(
             inputs[key] = val
     if args.execution == CODEX_BACKEND_ID:
         request["reasoning"] = inputs["reasoning"] = args.reasoning
+        if args.diagnostics_retention_seconds is not None:
+            request["diagnostics_retention_seconds"] = inputs["diagnostics_retention_seconds"] = args.diagnostics_retention_seconds
         if args.codex_model:
             request["codex_model"] = inputs["codex_model"] = args.codex_model
     if image_ref_resolved is not None:
