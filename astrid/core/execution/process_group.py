@@ -1048,11 +1048,7 @@ def popen_owned_process(argv: list[str], **kwargs: Any) -> subprocess.Popen:
         process._astrid_process_birth = custody._handles[process.pid][0]
         if sys.platform == "win32":
             return process
-        if not sys.platform.startswith("linux"):
-            observe_tree(process)
-        # Linux's observer already performs and validates the mandatory initial
-        # census before returning. Do not make a short-deadline native launch
-        # pay for a second full proc sweep before that same readiness gate.
+        observe_tree(process)
         custody.start_observer()
         custody.start_inventory_owner()
         custody.release_launch()
@@ -1706,17 +1702,6 @@ def _terminate_tree(process: subprocess.Popen, *, grace_seconds: float,
     known = process._astrid_tree_members
     descendants = {pid: birth for pid, birth in live.items() if pid != process.pid}
     linux_cleanup = sys.platform.startswith("linux") and isinstance(custody, ProcessCustody)
-    if (linux_cleanup and not live
-            and custody.retained_incarnation_exited(process.pid, known[process.pid])
-            and process.poll() is not None):
-        # The retained original child has independently exited and the first
-        # observation proved no live members. No escalation is necessary.
-        # Still perform both ordinary final absence observations, validating
-        # every retained exit and private/terminal obligation before release.
-        if time.monotonic() >= cleanup_deadline:
-            raise CleanupUncertainError("owned cleanup deadline expired")
-        verify_tree_absent(process, **observation_options)
-        return
     # No descendant signal means no separate signal census or grace wait.
     # Keep the fresh pre-escalation observation and every actual signal check.
     if descendants or not linux_cleanup:
