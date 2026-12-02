@@ -326,6 +326,21 @@ def _live(state) -> int | None:
     return state.live_release
 
 
+def _selected_build(state) -> tuple[str, str] | None:
+    """Return the source pins for the selected version when its manifest is readable."""
+    version = getattr(state, "selected_version", None) if state is not None else None
+    root = getattr(version, "root", None)
+    if not isinstance(root, Path):
+        return None
+    try:
+        from .core import read_json
+
+        manifest = read_json(root / "manifest.json")
+        return tuple(manifest[component]["sha"] for component in ("agent", "runtime"))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
 def receipt_warnings(outcomes: dict | None) -> tuple[str, ...]:
     """The warnings a settled run's own steps raised; they never change the exit code."""
     skills = (outcomes or {}).get("skills")
@@ -417,7 +432,9 @@ def settle(request: Request, before, resolver, *, failure: BaseException | None 
     if request.mode == "update":
         # --update: the target is the manifest release, or the activated release when the manifest names none.
         if live is not None and target is not None and live == target:
-            kind = "updated" if start != target else "already-current"
+            before_build, after_build = _selected_build(before), _selected_build(after)
+            unchanged = start == target if before_build is None or after_build is None else before_build == after_build
+            kind = "already-current" if unchanged else "updated"
             return Outcome(kind, live, start, target, None, request.mode, warnings=success_warnings,
                            target_source=source, details=details, runtime_running=runtime_running)
     elif live is not None and after is not None and live == after.selected_release:
