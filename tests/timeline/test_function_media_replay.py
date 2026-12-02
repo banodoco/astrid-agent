@@ -275,7 +275,7 @@ def test_restart_at_conflict_reuses_saved_content_import(realm, tmp_path, monkey
     assert replay['receipt'] == result['receipt']
 
 
-@pytest.mark.parametrize("free_edit", [False, True, "trim"])
+@pytest.mark.parametrize("free_edit", [False, True, "trim", "trim-nonzero"])
 def test_function_preimported_video_and_audio(realm, tmp_path, free_edit):  # noqa: F811
     service, writer, candidate = realm
     project, timeline_id = candidate["project_id"], "fresh-media"
@@ -301,10 +301,11 @@ def test_function_preimported_video_and_audio(realm, tmp_path, free_edit):  # no
         t.add(video, at=0, track="V1", id="video")
         if free_edit is True:
             t.bundle["parent"]["config"]["authoring_note"] = "Between adds"
-        if free_edit == "trim":
-            t.add(video, at=2, track="V1", id="video-again").trim(0, 0.5)
+        if free_edit in ("trim", "trim-nonzero"):
+            start, end = (0, 0.5) if free_edit == "trim" else (0.25, 0.75)
+            t.add(video, at=2, track="V1", id="video-again").trim(start, end)
         t.add(audio, at=0, track="A1", id="audio")
-        if free_edit != "trim":
+        if free_edit not in ("trim", "trim-nonzero"):
             t.add(video, at=2, track="V1", id="video-again")
 
     timeline = opened(session)
@@ -312,9 +313,10 @@ def test_function_preimported_video_and_audio(realm, tmp_path, free_edit):  # no
     assert result["data"]["status"] == "accepted"
     parent = result["data"]["canonical_document"]["parent_revision"]["payload"]
     clips = {row["id"]: row for row in parent["clips"]}
-    if free_edit == "trim":
+    if free_edit in ("trim", "trim-nonzero"):
         assert list(clips) == ["video", "video-again", "audio"]
-        assert clips["video-again"]["to"] == clips["video-again"]["hold"] == 0.5
+        assert clips["video-again"]["hold"] == 0.5
+        assert clips["video-again"]["to"] == (0.5 if free_edit == "trim" else 0.75)
     else:
         assert list(clips) == ["video", "audio", "video-again"]
     assert clips["video"]["asset"] == clips["video-again"]["asset"]
@@ -351,6 +353,5 @@ def test_function_preimported_video_and_audio(realm, tmp_path, free_edit):  # no
     replay = opened(session).commit(place, key="place-preimported")
     assert replay["receipt"] == result["receipt"]
     assert len(evaluations) == 1
-    if free_edit != "trim":
-        timeline.undo(publications=[result["receipt"]["receipt_id"]])
-        assert not opened(session).bundle["parent"]["clips"]
+    timeline.undo(publications=[result["receipt"]["receipt_id"]])
+    assert not opened(session).bundle["parent"]["clips"]
