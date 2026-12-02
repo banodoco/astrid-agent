@@ -15,7 +15,6 @@ from .model import (
     parse_point,
 )
 from .refs import Ref, parse_ref
-from .registry import Disabled, ExtensionRegistry, ExtensionUnavailable, Shadowed
 
 __all__ = [
     "ENVELOPE_KEYS",
@@ -37,3 +36,16 @@ __all__ = [
     "parse_point",
     "parse_ref",
 ]
+
+
+def __getattr__(name: str):
+    # Metadata consumers must not initialize registry discovery through this facade.
+    if name in {"Disabled", "ExtensionRegistry", "ExtensionUnavailable", "Shadowed"}:
+        from . import registry
+
+        return getattr(registry, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

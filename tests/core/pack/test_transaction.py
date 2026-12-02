@@ -573,7 +573,7 @@ def test_staged_admission_refuses_new_or_worsened_retained_extension_problems(
 
 
 def test_staged_admission_refuses_changed_baseline_evidence(repo, packs_root, tmp_path, monkeypatch):
-    from astrid.core.extensions import registry
+    from astrid import pack_validation
 
     core = tmp_path / "core"
     owner = core / "generation"
@@ -591,7 +591,7 @@ def test_staged_admission_refuses_changed_baseline_evidence(repo, packs_root, tm
     pin.update(commit=repo.commit, digest=pack_digest(packs_root / "alpha"))
     write_pin(packs_root / "alpha/PIN", pin)
     before = tree_snapshot(packs_root)
-    parse = registry.parse_staged_candidate
+    parse = pack_validation.parse_staged_candidate
     calls = []
 
     def change_point_after_parse(*args, **kwargs):
@@ -601,7 +601,7 @@ def test_staged_admission_refuses_changed_baseline_evidence(repo, packs_root, tm
             _provider_point(owner, version=2, minimum=2)
         return problems
 
-    monkeypatch.setattr(registry, "parse_staged_candidate", change_point_after_parse)
+    monkeypatch.setattr(pack_validation, "parse_staged_candidate", change_point_after_parse)
     with pytest.raises(PackInstallError) as caught:
         install(repo, packs_root, packs={"shared": "packs/shared"}, core_root=core)
     assert caught.value.code == "pin_mismatch"

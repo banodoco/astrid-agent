@@ -794,7 +794,7 @@ def _validate_staged_extensions(facts: Mapping[str, Mapping[str, Any]],
                                 before_paths: Mapping[str, Path], changed_ids: frozenset[str]
                                 ) -> dict[Path, str]:
     """Refuse new/worsened results, retaining unchanged legacy quarantines."""
-    from astrid.core.extensions.registry import parse_staged_candidate
+    from astrid.pack_validation import parse_staged_candidate
 
     packs, core_points, sources = _extension_admission_inventory(facts, paths, core_root=core_root)
     roots = {**core_points, **{pack_id: value[0] for pack_id, value in packs.items()}}
