@@ -227,19 +227,46 @@ def _linux_process_snapshot() -> _Census:
         return _failed_census(f"Linux census unavailable: {exc}")
 
 
-def _resolve_vanished_linux_rows(snapshot) -> None:
+def _resolve_vanished_linux_rows(snapshot, *, appeared_only: bool = False) -> None:
     """Resolve enumeration churn only after stat ENOENT in the same coordinates."""
+    if not sys.platform.startswith("linux") or not isinstance(snapshot, _Census):
+        return
+    observer = getattr(snapshot, "observer", None)
+    if appeared_only and (
+        "process appeared during census" not in snapshot.unknown.values()
+        or not isinstance(observer, Mapping) or observer.get("pid") != os.getpid()
+    ):
+        return
     clock = _eligible_linux_clock(snapshot.topology_clock)
+    if appeared_only:
+        # A late native lookup needs this reader's own positive control. An
+        # arbitrary supplied census cannot borrow absence from local /proc.
+        if (clock is None or observer.get("clock") != clock
+                or _clock_for_birth(observer.get("birth"), clock) != clock):
+            return
+        try:
+            if process_birth_identity(os.getpid()) != observer["birth"]:
+                return
+        except OSError:
+            return
     if (snapshot.status != "partial" or clock is None or _read_linux_clock() != clock
             or snapshot.topology_scope != {"boot_id": clock["boot_id"],
                                            "pidns_inode": clock["pidns_inode"]}):
         return
     vanished = set()
     for pid, reason in snapshot.unknown.items():
-        if (reason not in {"process disappeared during census", "enumerated process disappeared"}
+        eligible = (reason == "process appeared during census" if appeared_only else
+                    reason in {"process disappeared during census", "enumerated process disappeared"})
+        if (not eligible
                 or pid in snapshot.topology or pid in snapshot
                 or pid in snapshot.unverified_parents):
             continue
+        if appeared_only:
+            try:
+                if scoped_linux_identity(pid) is not None:
+                    continue
+            except OSError:
+                continue
         try:
             Path(f"/proc/{pid}/stat").stat()
         except FileNotFoundError:
@@ -248,7 +275,7 @@ def _resolve_vanished_linux_rows(snapshot) -> None:
             pass  # Permission and I/O failures are still unclassified.
     if not vanished or _read_linux_clock() != clock:
         return
-    snapshot.vanished = frozenset(vanished)
+    snapshot.vanished = (snapshot.vanished | frozenset(vanished) if appeared_only else frozenset(vanished))
     for pid in vanished:
         del snapshot.unknown[pid]
     if snapshot and not snapshot.unknown and not snapshot.unverified_parents:
@@ -283,6 +310,7 @@ def _observer_census_complete(snapshot) -> bool:
     Unavailable identities need their own age and private-selector checks;
     unknown rows and unverified parent edges never gain that classification.
     """
+    _resolve_vanished_linux_rows(snapshot, appeared_only=True)
     if (not snapshot or getattr(snapshot, "unknown", {})
             or getattr(snapshot, "unverified_parents", ())):
         return False
@@ -537,6 +565,7 @@ def _linux_coverage_births(process):
 
 
 def _tree_census_complete(process, snapshot) -> bool:
+    _resolve_vanished_linux_rows(snapshot, appeared_only=True)
     if _census_complete(snapshot):
         return True
     custody, births = _linux_coverage_births(process)
@@ -552,6 +581,36 @@ def _tree_census_complete(process, snapshot) -> bool:
         snapshot, births, getattr(custody, "_linux_birth_clocks", {}),
         groups=groups, sessions=sessions,
     )
+
+
+def _can_refresh_launch_transition(process, snapshot) -> bool:
+    """One new census may observe a bound launch's live-to-zombie transition.
+
+    Keep the original partial sample and its obligations unchanged. Native
+    exit permits only another observation; the ordinary fresh census must
+    still provide the exact zombie and complete descendant coverage.
+    """
+    custody, births = _linux_coverage_births(process)
+    pid = process.pid
+    birth = getattr(process, "_astrid_process_birth", None)
+    if (not sys.platform.startswith("linux") or not isinstance(custody, ProcessCustody)
+            or custody.process is not process or custody._uncertain is not None
+            or linux_birth_scope(birth) is None or not isinstance(snapshot, _Census)
+            or snapshot.status != "partial"
+            or snapshot.unknown.get(pid) != "Linux process incarnation or topology changed across census"
+            or pid in snapshot or pid in snapshot.topology or pid in snapshot.unverified_parents
+            or pid in snapshot.exited):
+        return False
+    entry = custody._handles.get(pid)
+    if entry is None or entry[0] != birth or entry[1] is None:
+        return False
+    groups, sessions = _linux_private_selectors(process)
+    unresolved = (set(snapshot.unknown) | set(snapshot.unverified_parents)) - {pid}
+    if not _scoped_linux_rows_excludable(
+        snapshot, births, custody._linux_birth_clocks, unresolved, groups=groups, sessions=sessions,
+    ):
+        return False
+    return custody.retained_incarnation_exited(pid, birth)
 
 
 def _can_refresh_reaped_root(process, snapshot) -> bool:
@@ -1105,7 +1164,8 @@ def observe_tree(process: subprocess.Popen, *, deadline: float | None = None,
 
 
 def _observe_tree(process: subprocess.Popen, *, deadline: float | None = None,
-                  _transaction=None, _refresh_reaped_root: bool = True) -> dict[int, str]:
+                  _transaction=None, _refresh_reaped_root: bool = True,
+                  _refresh_launch_transition: bool = True) -> dict[int, str]:
     snapshot = _process_snapshot()
     if not snapshot or getattr(snapshot, "status", "complete") == "unavailable":
         raise CleanupUncertainError(_census_message("owned process census unavailable", snapshot))
@@ -1120,6 +1180,11 @@ def _observe_tree(process: subprocess.Popen, *, deadline: float | None = None,
         # census lists exactly the incarnation custody bound at launch.
         bound = getattr(process, "_astrid_process_birth", None)
         if not (bound and getattr(snapshot, "exited", {}).get(process.pid) == bound):
+            if (_refresh_launch_transition and (deadline is None or time.monotonic() < deadline)
+                    and _can_refresh_launch_transition(process, snapshot)):
+                return _observe_tree(process, deadline=deadline, _transaction=_transaction,
+                                     _refresh_reaped_root=_refresh_reaped_root,
+                                     _refresh_launch_transition=False)
             raise CleanupUncertainError("owned leader exited before ancestry capture")
     custody = getattr(process, "_astrid_custody", None)
     clocks = getattr(custody, "_linux_birth_clocks", {})

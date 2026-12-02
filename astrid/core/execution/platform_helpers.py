@@ -182,8 +182,9 @@ def _read_linux_clock() -> dict[str, Any] | None:
 
 def _scoped_linux_census_complete(snapshot, births, clocks, *, groups=(), sessions=(), registered_root=None) -> bool:
     """Qualify all unresolved and observer-excluded rows for this launch."""
-    from .process_group import _census_complete
+    from .process_group import _census_complete, _resolve_vanished_linux_rows
 
+    _resolve_vanished_linux_rows(snapshot, appeared_only=True)
     if _census_complete(snapshot):
         return True
     if (not sys.platform.startswith("linux") or not snapshot
