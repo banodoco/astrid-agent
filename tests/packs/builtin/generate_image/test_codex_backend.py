@@ -54,7 +54,6 @@ def test_codex_backend_copies_fresh_png_and_attaches_reference(
         params={
             "prompt": "a red bicycle",
             "seed": 7,
-            "size": "1024x1024",
             "quality": "low",
             "background": "transparent",
             "image_ref": str(reference),
@@ -69,6 +68,7 @@ def test_codex_backend_copies_fresh_png_and_attaches_reference(
     assert result.model_actual == "reported-model"
     assert result.request_id == SESSION_ID
     assert result.source_urls == [str(session_dir / "ig_result.png")]
+    assert result.output_metadata == [{}]
     cmd = seen["cmd"]
     assert isinstance(cmd, list)
     assert cmd[0:2] == ["codex", "exec"]
@@ -78,6 +78,44 @@ def test_codex_backend_copies_fresh_png_and_attaches_reference(
     assert cmd[cmd.index("--sandbox") + 1] == "read-only"
     assert "model_reasoning_effort=high" in cmd
     assert "-m" not in cmd
+
+
+@pytest.mark.parametrize("source_size,target_size", [((1939, 811), (1920, 800)), ((1672, 941), (1536, 864)), ((11, 17), (8, 3)), ((17, 11), (3, 8))])
+def test_codex_conforms_each_image_and_records_metadata(tmp_path, source_size, target_size):
+    from PIL import Image
+    from astrid.core.generation.backends.codex import _build_codex_prompt
+
+    session = tmp_path / "generated" / SESSION_ID
+    session.mkdir(parents=True)
+    def runner(cmd, **kwargs):
+        for index in range(2):
+            Image.new("RGB", source_size, (index * 100, 20, 30)).save(session / f"ig_{index}.png")
+        return subprocess.CompletedProcess(cmd, 0, stdout=f"session id: {SESSION_ID}")
+
+    entry, _ = _image_entry()
+    params = {"prompt": "test", "size": f"{target_size[0]}x{target_size[1]}"}
+    result = CodexBackend(runner=runner, generated_images_dir=session.parent).generate(entry, "t2i", params, tmp_path / "out")
+    assert len(result.image_paths) == 2
+    for path, metadata in zip(result.image_paths, result.output_metadata):
+        with Image.open(path) as image:
+            assert image.size == target_size
+        assert metadata == {"requested_size": list(target_size), "delivered_size": list(target_size),
+                            "source_size": list(source_size), "conform": "center_crop+resize"}
+    assert f"{target_size[0] / target_size[1]:.2f}:1" in _build_codex_prompt(params)
+
+
+def test_codex_center_crop_discards_edges(tmp_path):
+    from PIL import Image
+    from astrid.core.generation.backends.codex import _conform_image
+    path = tmp_path / "source.png"
+    image = Image.new("RGB", (9, 5), "red")
+    for x in range(2, 7):
+        for y in range(5):
+            image.putpixel((x, y), (0, 255, 0))
+    image.save(path)
+    _conform_image(path, (5, 5))
+    with Image.open(path) as output:
+        assert set(output.getdata()) == {(0, 255, 0)}
 
 
 def test_codex_backend_fails_loud_when_session_has_no_png(tmp_path: Path) -> None:
@@ -422,7 +460,8 @@ def test_codex_receipt_records_model_and_reasoning(tmp_path, monkeypatch):
     session = generated / SESSION_ID
     session.mkdir(parents=True)
     def runner(cmd, **kwargs):
-        (session / "ig_test.png").write_bytes(PNG_BYTES)
+        from PIL import Image
+        Image.new("RGB", (13, 9)).save(session / "ig_test.png")
         return subprocess.CompletedProcess(cmd, 0, stdout=f"session id: {SESSION_ID}\n")
     class Registry:
         def create(self, selected, *, env_file):
@@ -431,8 +470,13 @@ def test_codex_receipt_records_model_and_reasoning(tmp_path, monkeypatch):
     monkeypatch.setattr(run_mod, "codex_unavailable_reason", lambda: None)
     monkeypatch.setattr(run_mod, "embed_png_text", lambda *a, **kw: None)
     result = run_mod.generate_core(["--model", "flux-dev", "--mode", "t2i", "--execution", "codex",
-        "--prompt", "test", "--codex-model", "selected", "--reasoning", "medium", "--out", str(tmp_path / "out")])
+        "--prompt", "test", "--size", "8x5", "--codex-model", "selected", "--reasoning", "medium", "--out", str(tmp_path / "out")])
     manifest = json.loads((tmp_path / "out" / "manifest.json").read_text())
     assert result.model_actual == manifest["model_actual"] == "selected"
     assert manifest["request"]["reasoning"] == "medium"
     assert manifest["request"]["codex_model"] == "selected"
+    output = manifest["outputs"][0]
+    assert {key: output[key] for key in ("source_size", "requested_size", "delivered_size", "conform")} == {
+        "source_size": [13, 9], "requested_size": [8, 5], "delivered_size": [8, 5], "conform": "center_crop+resize"}
+    import hashlib
+    assert output["content_hash"] == "sha256:" + hashlib.sha256((tmp_path / "out" / output["path"]).read_bytes()).hexdigest()

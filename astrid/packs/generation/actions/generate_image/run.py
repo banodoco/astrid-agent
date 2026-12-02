@@ -756,7 +756,7 @@ def generate_core(
             generated_paths.extend(result.image_paths)
 
             # Convert GenerationResult to manifest output dicts
-            for img_path in result.image_paths:
+            for image_index, img_path in enumerate(result.image_paths):
                 rel = str(img_path.relative_to(out))
                 # Embed Astrid metadata as astrid_* tEXt chunks (PR-017).
                 _embed_fields: dict[str, str] = {
@@ -795,6 +795,8 @@ def generate_core(
                     "content_hash": content_hash,
                     "bytes": img_path.stat().st_size,
                 }
+                if image_index < len(result.output_metadata):
+                    output_entry.update(result.output_metadata[image_index])
                 all_outputs.append(output_entry)
 
             final_seed = result.seed_used

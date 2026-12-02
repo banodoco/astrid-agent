@@ -67,15 +67,14 @@ does not read OpenAI API key files. It uses the Codex CLI's own ChatGPT auth at
 1. `codex` binary is on `PATH`
 2. `~/.codex/auth.json` exists
 
-If `--execution codex` is requested and either check fails, the executor falls
-back to `--execution cloud` when the selected model/mode has a cloud backend,
-and prints a warning naming the reason. This is a preflight fallback only; a
-real Codex generation failure does not silently switch backends.
+If `--execution codex` is requested and either check fails, the executor reports
+that Codex is unavailable. A caller can explicitly request the cloud backend.
 
-`--size`, `--quality`, and `--background` are hints for Codex, not structured
-API parameters. The adapter folds them into natural language (for example,
-wide 3:2, high fidelity, transparent background). Aspect ratio is often
-honored, but exact pixels and true alpha are not guaranteed.
+`--size`, `--quality`, and `--background` are folded into natural-language
+Codex hints. For an explicit `WxH` size, Astrid also center-crops each result
+to that aspect ratio and resizes it to exactly those dimensions with Lanczos.
+The output manifest records the source and delivered sizes and the conform
+operation. True alpha remains dependent on the generated image.
 
 ## Escape hatch
 
