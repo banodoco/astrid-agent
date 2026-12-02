@@ -220,7 +220,7 @@ def test_mixed_status_facts_and_metadata_keep_admission_gates(
         path = installed.root / "PIN"
         value = json.loads(path.read_text())
         value["digest"] = "0" * 64
-        path.write_text(json.dumps(value))
+        path.write_text(json.dumps(value) + "\n")
     elif damage == "definitions":
         (installed.root / ".build/definitions.json").write_text("{}")
     elif damage == "group":
