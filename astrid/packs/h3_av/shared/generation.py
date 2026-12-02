@@ -247,6 +247,10 @@ LIMITS = {
         },
     },
 }
+# The explicit compatibility pass retains the captured graph's class inventory.
+# Runtime pins stay identical; the admitted pass selects one inventory.
+LIMITS["place"]["node_requirements"].extend([{'when': 'captured_continuation', 'source': 'ComfyUI-H3-Motion-Context-MultiRef', 'repository': 'https://github.com/seitanism/ComfyUI-H3-Motion-Context-MultiRef.git', 'commit': '361624fb406b63eb6694442eac6c895fc1533a70', 'classes': ['MiniMaxH3AVExtensionController', 'MiniMaxH3AVSourceAudioModeParam', 'MiniMaxH3AVStartModeParam', 'MiniMaxH3AudioVAECompatibility', 'MiniMaxH3CropTo32', 'MiniMaxH3CustomKeyframes', 'MiniMaxH3FinalizeVHSOutput', 'MiniMaxH3GeneratedAVMaskedContext', 'MiniMaxH3LastActiveVHSPreviewBarrier', 'MiniMaxH3ReferenceToVideo', 'MiniMaxH3SigmaShift', 'MiniMaxH3SourceAudioPolicy', 'MiniMaxH3SourceAudioRegenLength', 'MiniMaxH3SourceAudioRegenMask', 'MiniMaxH3StartCanvasSelector', 'MiniMaxH3StartMaskedContext', 'MiniMaxH3StreamLiveExtensionAVToVHS', 'MiniMaxH3Validate24FPSVideo'], 'source_kind': 'astrid_rule', 'source_ref': 'Plan 66 CC-2'}, {'when': 'captured_continuation', 'source': 'ComfyUI-VideoHelperSuite', 'repository': 'https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git', 'commit': '4ee72c065db22c9d96c2427954dc69e7b908444b', 'classes': ['VHS_LoadVideoFFmpeg', 'VHS_VideoCombine'], 'source_kind': 'astrid_rule', 'source_ref': 'Plan 66 CC-2'}])
+
 # These are compiler-owned operations, not provider patches. The footprint
 # describes managed ComfyUI patch surfaces only; H3 remains the sole mask writer.
 LIMITS["place"]["node_requirements"].extend([

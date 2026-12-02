@@ -426,6 +426,30 @@ def test_continuation_mask_claim_has_named_refusal_before_artifacts(tmp_path, mo
     assert not destination.exists()
 
 
+def test_captured_continuation_mask_claim_has_named_refusal_before_artifacts(tmp_path, monkeypatch):
+    from tests.packs.h3_av.test_native_v2_contract import _av
+
+    injected = _socket_inputs(monkeypatch, _mask_provider())
+    source = tmp_path / 'source.mkv'
+    _av(source, frames=120, color='blue', frequency=440)
+    prepared = prepare_request(normalize_request({
+        'version': 2, 'duration': 6, 'prompt': 'Continue the captured source.', 'continuation': True,
+        'media': [{'id': 'prefix', 'asset': 'source', 'role': 'timeline', 'modality': 'video',
+                   'at': {'frame': 0}, 'range': [0, 5]}],
+    }), asset_map={'source': str(source)}, provider_inputs=injected)
+    job = prepared['job']
+    assert 'captured_continuation' in job['contribution_snapshot']['document']['requirement_conditions']
+    bindings = {key: prepared[key] for key in ('assets', 'occurrence_bindings', 'request_digest')}
+    destination = tmp_path / 'refused'
+    with pytest.raises(ValueError) as caught:
+        compile_job(job, bindings, destination)
+    assert str(caught.value) == (
+        'prefix: fixture.conditioning: provider mask_claims and captured continuation context: '
+        'the captured initializer owns context and feather masks and exposes no mask inlet; '
+        'Use source-free Omni or native masked edit, or remove the provider mask claim.')
+    assert not destination.exists()
+
+
 def test_continuation_firstframe_branch_binds_its_image_and_prompt(tmp_path):
     job, bindings = _continuation_fixture(tmp_path, None,
         branches=[{'id': 'first', 'encoder': 'FirstFrame'}, {'id': 'omni', 'encoder': 'Omni'}], reference=True)

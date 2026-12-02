@@ -1964,6 +1964,7 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
         snapshot = snapshot_from_job(job, validate_facts=False)
     except (ValueError, KeyError, TypeError) as exc:
         raise CompilationError(str(exc)) from exc
+    captured = 'captured_continuation' in snapshot.document['requirement_conditions']
     video_owners = [row for row in job["placed"] if row["stream"] == "video"]
     video_occurrences = {row["occurrence"] for row in video_owners}
     from .generation import _bridge_context_plan, _is_bridge_job
@@ -1999,7 +2000,7 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
     refusal = authored_control_refusal("place", "sealed_continuation", job["grants"]) if placed_prefix else None
     if refusal:
         raise CompilationError(refusal)
-    if placed_prefix:
+    if placed_prefix and not captured:
         for grant in job["grants"]:
             end = video_owners[0]["interval"][1] * (2000 if grant["stream"] == "audio" else 1)
             first, last = grant["interval"]
@@ -2049,6 +2050,10 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
         label = f"{video_owners[0]['id']}: " if continuation else ""
         raise CompilationError(label + str(exc)) from exc
     destination.mkdir(parents=True, exist_ok=True)
+    if continuation and captured:
+        return _seal_contribution_snapshot(_compile_continuation_context(
+            request, assets, destination, settings=request.value["settings"], contribution_snapshot=snapshot,
+            socket_assembly=sockets, branches=job['branches']), snapshot)
     if adapters:
         # Preserve the admitted adapter's authored-control refusals before any
         # output artifact is built. Effective per-pass controls remain sealed.

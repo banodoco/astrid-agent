@@ -508,6 +508,45 @@ def _native_edit_document(*, during):
             "settings": {"steps": 12, "seed": 7}}
 
 
+@pytest.mark.parametrize("captured", [False, True])
+def test_captured_compatibility_route_is_sealed(tmp_path, captured):
+    from copy import deepcopy
+    from astrid.packs.h3_av.shared.compile import compile_job
+    from vibecomfy.cli_loader import load_workflow_any
+
+    document = {"version": 2, "prompt": "Continue the same prefix.", "duration": 7,
+                "media": [{"id": "prefix", "asset": "source.mp4", "role": "timeline",
+                           "modality": "video", "at": {"frame": 0}, "range": [0, 4]}]}
+    if captured:
+        document["continuation"] = True
+    prepared = _prepared_v2(tmp_path, document)
+    job = prepared["job"]
+    bindings = {key: prepared[key] for key in ("assets", "occurrence_bindings", "request_digest")}
+    sealed = deepcopy(job)
+    compiled = compile_job(job, bindings, tmp_path / "compiled")
+    graph = load_workflow_any(compiled["workflow"]["workflow.py"]["path"]).compile(
+        "api", run_inputs=compiled["workflow_inputs"])
+    assert job == sealed
+    assert "continuation" not in job
+    assert compiled["contribution_snapshot_digest"] == job["contribution_snapshot"]["digest"]
+    assert job["passes"] == [{"id": "captured-continuation" if captured else "pass-1"}]
+    assert ("captured_continuation" in job["contribution_snapshot"]["document"]["requirement_conditions"]) is captured
+    if captured:
+        assert graph["935"]["class_type"] == "LoraLoaderModelOnly"
+        assert compiled["workflow_inputs"]["source_frames"] == 96
+        assert compiled["workflow_inputs"]["duration"] == 124 / 24
+    else:
+        assert graph["prefix_context"]["class_type"] == "MiniMaxH3ExistingVideoMaskedContext"
+        assert graph["target"]["inputs"]["length"] == 124
+        assert compiled["continuation_timing"]["expected_graph_output_frames"] == 168
+    changed = deepcopy(job)
+    changed["passes"][0]["id"] = "pass-1" if captured else "captured-continuation"
+    destination = tmp_path / "changed-route"
+    with pytest.raises(CompilationError, match="does not match its admitted contribution snapshot"):
+        compile_job(changed, bindings, destination)
+    assert not destination.exists()
+
+
 
 
 def test_imported_v1_regional_change_binds_native_red_mask(tmp_path: Path) -> None:
