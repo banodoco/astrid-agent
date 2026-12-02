@@ -172,6 +172,18 @@ the prompt. Insert characters physically: contact shadows, bounce light,
 matching focus. Pasting a flat sprite over a plate reads as an overlay; use
 it only as a placeholder.
 
+**Work reflections and points of view out physically.** A reflection shows
+what is in front of the reflecting surface, from that surface's position, so
+derive it rather than guess it. Put a camera in the blocking world where the
+eyes or lens are, aim it where the person is looking at that moment, and
+render that view. Place cut-outs of the characters where they actually stand
+in that view, turned the way they face it, and check that what should be gone
+is gone (a person who has left, shrunk or moved). Generate the real frame from
+that mock-up plus the character sheet, then composite it into the surface:
+mirrored, fitted to each lens or mirror shape (both lenses, slightly offset),
+toned down and curved like the surface, with a sheen on top. Review that frame
+before the take.
+
 **Keep real people as real footage.** New shots show hands, props, new
 characters and places, not new images or speech of the source's actors;
 reuse their existing coverage (or approved recast takes) for reactions and
