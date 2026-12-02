@@ -29,6 +29,19 @@ record each shot's selected media and source-file range with
 inputs.voice.media=MEDIA_ID --set inputs.voice.range=START,END` (see the
 [shots guide](../../../../timeline/docs/shots/SKILL.md#shot-plans)).
 
+## Off-screen voices, sound cues and the model's own audio
+
+- **Off-screen and non-human lines** (a character with no visible mouth, a pixel
+  character, a voice from outside the frame) are V shots. Record them in the same
+  voice-first recording as the other lines in that person's voice, slice them,
+  and place the slice on the voice track; the picture is made separately.
+- **Sound cues** (a squeak, a pop, a door, a whoosh) are listed in the shot plan
+  with their time during stage 2 and made in the audio finish. Scratch versions
+  are fine for alignment; do not spend generation on them now.
+- **Generated takes carry invented sound.** Judge takes on picture (and lip sync
+  where it applies), never on their background audio: the audio finish keeps the
+  original's background bed and only the clean voices (SAM Audio).
+
 ## Making the voice (lessons from the Minkhole recast)
 
 1. **Continue from their real voice (LC).** Start with a real clip of the person speaking. Prompt the exact words to follow. Size the speaking window to the line: output duration = source duration + the line's natural length + a short hold, and nothing more. A window much longer than the line invites filler words. On 02c, a 4.25 s window for a 2 s line produced "…the design of voice in VoDs," before the line. A 2.5 s window gave exactly "tuning workflows by hand" (transcript 0.0–2.48 s). Use the default lead-in mode (`drop`). Read the usable `range` in the take’s `h3/take.json` and run `astrid media trim TAKE --project P --range START,END` to keep just the new performance. Check the voice, mouth and final word. This worked on 01, 04 and 02c. LC extends the real footage, so the filmed lens reflections stay as they were (the 16 Nov take and the 23 Nov rerun of the same continuation both still showed Neo in the lenses). A plan whose method is `LC` plus `R` is not finished after the LC take: run the lens pass on it (see Lenses and other regions).

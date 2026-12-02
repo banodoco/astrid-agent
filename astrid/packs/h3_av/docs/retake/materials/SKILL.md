@@ -6,7 +6,7 @@ description: Retake materials workstream.
 # Retake materials
 
 
-Create one approved **look plate**: a hero still of the location in its final
+Make exactly the assets the shot plans call for (see [shot types](../shots/shot-types.md): one anchor per segment, a speaker frame for lip sync, a reference still for region replaces). Create one approved **look plate**: a hero still of the location in its final
 style. Make character sheets with the views and expressions the shots require,
 at the scale used in previs. Generate anchor frames in scene order using these
 four references, in order:
@@ -35,8 +35,8 @@ sheet, capture wardrobe, props, lighting, and eyeline as a shared reference.
 
 | Need | Tool | Output | Destination |
 | --- | --- | --- | --- |
-| Reference still | `astrid generate image --entry image/qwen_image_2512` with a prompt | Generated image file, imported as media | Shot plan `inputs.references`, or shared scene material in the checklist |
-| Edited or composited still | `astrid generate image --entry edit/qwen_image_edit` with a prompt and the source image via `--edit FILE` | Edited image file, imported as media | Shot plan `inputs.references`, or shared scene material in the checklist |
+| Reference still, anchor, look plate, character sheet | `astrid generate image --execution codex` with `--input prompt_mode=verbatim`, ordered references (`--edit` + `--ref`), the strongest `codex_model`, and the project's exact `--width/--height` | Generated image file, imported as media | Shot plan `inputs.references`, or shared scene material in the checklist |
+| Edited or composited still | the same Codex route with the source image as the first reference | Edited image file, imported as media | Shot plan `inputs.references`, or shared scene material in the checklist |
 | Region to change | `astrid media mask` | Mask media | Shot plan `inputs.masks` |
 | Remove baked-in letterbox bars | `astrid media crop --remove-bars` on the source media | Cropped project media | Use as the shot source or attach as `inputs.references` |
 | Voice reference | Choose and listen to a clean reference clip | Imported audio media | Record the reference as shared scene material, or in the shot plan `inputs.references` |

@@ -42,6 +42,11 @@ plan fields and commands.
 
 ## S3 — Choose a method
 
+Record each shot's answers (source, length, camera, beats, speech, changes, in
+frame, neighbours, previs) in its shot plan, then read the method, assets and
+splits from [shot types](shot-types.md). The rest of this section explains the
+methods in detail.
+
 For each shot choose the smallest change that serves the cut. First ask whether
 anything changes; if not, keep it. If speech is heard but the mouth is unseen,
 use voice over. For a visible speaker, prefer continuation when real talking

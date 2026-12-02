@@ -11,6 +11,20 @@ language. Use one project checklist for the scene and shot plans for the
 shot-specific decisions, inputs and approvals. Start with [setup](setup/SKILL.md).
 The existing document kind `h3_av.recast-checklist` remains the accepted kind.
 
+## Stages
+
+| Stage | Goal | Workstreams | Ends with |
+| --- | --- | --- | --- |
+| 1. Creative alignment | Agree the story and how every new beat is covered | [setup](setup/SKILL.md), [story](story/SKILL.md), [previs](previs/SKILL.md) | The creator approves the full cut (previs + scratch voice) |
+| 2. Guidance assets | Make everything the video model needs | [shots](shots/SKILL.md), [materials](materials/SKILL.md), [voice](voice/SKILL.md) | Shot plans complete; look plate, sheets, anchors and main words approved |
+| 3. Generation | Make the takes | [takes](takes/SKILL.md) | Each changed shot has an approved take |
+| 4. Edit | First-pass edit, then picture lock | [finish](finish/SKILL.md) | Picture lock with the main words |
+| 5. Audio finish and delivery | SAM Audio clean-up, sound design, music, mix; deliver | [finish](finish/SKILL.md) | Delivery approved |
+
+In stage 2, start from each shot's answers and [shot types](shots/shot-types.md):
+they give the method, the assets and any splitting. Materials and voice then run
+in parallel.
+
 ## Non-negotiables
 
 - Keep real people as real footage or approved takes. New shots can show hands,

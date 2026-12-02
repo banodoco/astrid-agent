@@ -6,11 +6,18 @@ description: Retake finish workstream.
 # Retake finish
 
 
-Own picture lock with the main words in place, the audio finish with the sound
-person, final delivery and close-out. Return story changes to
+Own the first-pass edit, picture lock with the main words in place, the audio
+finish (SAM Audio clean-up and mix), final delivery and close-out. Return story changes to
 [story](../story/SKILL.md); reopen affected gates.
 
 ## S7 — Edit
+
+**First pass.** Work on the alignment timeline: replace each previs shot as its
+material arrives, first with its approved anchor as a still, then with its take,
+and render the whole film with its contact sheet after each pass. Keep previs
+on a lower track so any shot can fall back to it. When every shot is a take,
+tighten timing to the main words, then ask for picture lock.
+
 
 Assemble the approved takes in the source timeline, preserving its intended
 order and cut points unless the creator approves a change. Match the picture
