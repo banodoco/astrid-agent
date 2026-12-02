@@ -4,9 +4,13 @@ The public `generation.generate_image` SDK entrypoint selects this runtime
 profile when `execution="codex"`. Cloud generation retains its own profile.
 Use a model/mode with an existing Codex catalog cell, such as
 `model="qwen-image-edit", mode="edit"`, or `flux-dev` / `t2i`.
-These catalog labels do not select the actual image model: Codex's current
-built-in image tool selects it. The receipt records `codex/gpt-image`; it
-does not claim a pinned Sunburst model.
+These catalog labels select an Astrid route. Use `--input model=MODEL` to
+select the Codex model and `--input reasoning=high` to set its reasoning
+effort (low, medium, high, or xhigh; default high). The receipt records the
+requested Codex model, or the model reported by Codex when available. This
+identifies the Codex model, not necessarily the underlying image tool model.
+Set `ASTRID_CODEX_BIN` to an absolute executable path when Codex is outside
+the Runtime worker's PATH.
 
 `image_ref`, `style_ref`, and `brand_ref` are optional, ordered managed CAS
 image descriptors, each with digest, safe filename, media_type and size_bytes.

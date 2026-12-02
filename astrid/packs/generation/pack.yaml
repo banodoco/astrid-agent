@@ -709,6 +709,13 @@ actions:
     - name: model
       type: string
       required: true
+    - name: codex_model
+      type: string
+      required: false
+    - name: reasoning
+      type: string
+      default: high
+      required: false
     - name: mode
       type: string
       required: true
@@ -761,7 +768,10 @@ actions:
     metadata:
       output_result_manifest: true
       api_provider: codex
-      env: []
+      env:
+      - ASTRID_CODEX_BIN
+      input_choices:
+        reasoning: [low, medium, high, xhigh]
       secrets_required: []
       storage_estimate_required: true
       storage_estimate_exact: true
@@ -775,6 +785,8 @@ actions:
       estimated_output_bytes: 269484032
       hc04_param_ports:
       - model
+      - codex_model
+      - reasoning
       - mode
       - execution
       - prompt
@@ -862,6 +874,12 @@ actions:
         - --out
         - '{out}'
         input_args:
+        - input: codex_model
+          flag: --codex-model
+          optional: true
+        - input: reasoning
+          flag: --reasoning
+          optional: true
         - input: image_ref
           flag: --image-ref
           optional: true

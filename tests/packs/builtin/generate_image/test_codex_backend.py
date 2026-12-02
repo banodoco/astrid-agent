@@ -42,7 +42,7 @@ def test_codex_backend_copies_fresh_png_and_attaches_reference(
         return subprocess.CompletedProcess(
             cmd,
             0,
-            stdout=f"session id: {SESSION_ID}\nGENERATED\n",
+            stdout=f"model: reported-model\nsession id: {SESSION_ID}\nGENERATED\n",
         )
 
     backend = CodexBackend(runner=fake_runner, generated_images_dir=generated_root)
@@ -66,7 +66,7 @@ def test_codex_backend_copies_fresh_png_and_attaches_reference(
     assert result.ok is True
     assert result.image_paths == [out_dir.resolve() / "codex_000.png"]
     assert result.image_paths[0].read_bytes() == PNG_BYTES
-    assert result.model_actual == "codex/gpt-image"
+    assert result.model_actual == "reported-model"
     assert result.request_id == SESSION_ID
     assert result.source_urls == [str(session_dir / "ig_result.png")]
     cmd = seen["cmd"]
@@ -76,6 +76,8 @@ def test_codex_backend_copies_fresh_png_and_attaches_reference(
     assert seen["kwargs"]["timeout"] == 12  # type: ignore[index]
     assert seen["kwargs"]["stdin"] is subprocess.DEVNULL  # type: ignore[index]
     assert cmd[cmd.index("--sandbox") + 1] == "read-only"
+    assert "model_reasoning_effort=high" in cmd
+    assert "-m" not in cmd
 
 
 def test_codex_backend_fails_loud_when_session_has_no_png(tmp_path: Path) -> None:
@@ -381,3 +383,56 @@ def test_generate_image_codex_preflight_falls_back_to_cloud(
     assert manifest["execution"] == "cloud"
     assert manifest["warnings"][0]["feature"] == "codex"
     assert "not found on PATH" in manifest["warnings"][0]["reason"]
+
+
+def test_codex_explicit_model_and_binary_override(tmp_path, monkeypatch):
+    from astrid.core.generation.backends.codex import codex_unavailable_reason
+
+    binary = tmp_path / "codex"
+    binary.write_text("#!/bin/sh\n")
+    binary.chmod(0o755)
+    auth = tmp_path / "auth"
+    auth.write_text("stub")
+    monkeypatch.setenv("ASTRID_CODEX_BIN", str(binary))
+    assert codex_unavailable_reason(auth_file=auth) is None
+    generated = tmp_path / "generated"
+    session = generated / SESSION_ID
+    session.mkdir(parents=True)
+    seen = []
+    def runner(cmd, **kwargs):
+        seen.extend(cmd)
+        (session / "ig_test.png").write_bytes(PNG_BYTES)
+        return subprocess.CompletedProcess(cmd, 0, stdout=f"model: reported\nsession id: {SESSION_ID}\n")
+    entry, _ = _image_entry()
+    result = CodexBackend(runner=runner, generated_images_dir=generated).generate(
+        entry, "t2i", {"prompt": "test", "model": "requested", "reasoning": "xhigh"}, tmp_path / "out")
+    assert seen[0] == str(binary)
+    assert seen[seen.index("-m") + 1] == "requested"
+    assert "model_reasoning_effort=xhigh" in seen
+    assert result.model_actual == "requested"
+    monkeypatch.setenv("ASTRID_CODEX_BIN", "relative/codex")
+    assert "absolute path" in codex_unavailable_reason(auth_file=auth)
+    with pytest.raises(ValueError, match="absolute path"):
+        CodexBackend(runner=runner)._run_codex_once({"prompt": "test"})
+
+
+def test_codex_receipt_records_model_and_reasoning(tmp_path, monkeypatch):
+    from astrid.packs.generation.actions.generate_image import run as run_mod
+    generated = tmp_path / "generated"
+    session = generated / SESSION_ID
+    session.mkdir(parents=True)
+    def runner(cmd, **kwargs):
+        (session / "ig_test.png").write_bytes(PNG_BYTES)
+        return subprocess.CompletedProcess(cmd, 0, stdout=f"session id: {SESSION_ID}\n")
+    class Registry:
+        def create(self, selected, *, env_file):
+            return CodexBackend(runner=runner, generated_images_dir=generated)
+    monkeypatch.setattr(run_mod, "load_default_generation_backend_registry", Registry)
+    monkeypatch.setattr(run_mod, "codex_unavailable_reason", lambda: None)
+    monkeypatch.setattr(run_mod, "embed_png_text", lambda *a, **kw: None)
+    result = run_mod.generate_core(["--model", "flux-dev", "--mode", "t2i", "--execution", "codex",
+        "--prompt", "test", "--codex-model", "selected", "--reasoning", "medium", "--out", str(tmp_path / "out")])
+    manifest = json.loads((tmp_path / "out" / "manifest.json").read_text())
+    assert result.model_actual == manifest["model_actual"] == "selected"
+    assert manifest["request"]["reasoning"] == "medium"
+    assert manifest["request"]["codex_model"] == "selected"

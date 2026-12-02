@@ -887,6 +887,11 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
         values = timed_call("input reads", _values, parsed)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
+    codex_inputs = {}
+    if parsed.modality == "image" and parsed.execution == "codex":
+        for source, destination in (("model", "codex_model"), ("reasoning", "reasoning")):
+            if source in values:
+                codex_inputs[destination] = values.pop(source)
     template_source = None
     if parsed.modality == 'video':
         if not parsed.template and (parsed.set or parsed.from_shot or parsed.timeline or parsed.write):
@@ -973,6 +978,7 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
             parser.error(str(exc))
     elif 'prompt' not in values and not ('audio_modes' in _KIND_SPEC[parsed.modality] and values):
         parser.error("prompt is required unless declared entry inputs are supplied")
+    values.update(codex_inputs)
     from astrid.sdk.exceptions import AstridSDKError
 
     kwargs: dict[str, Any] = {

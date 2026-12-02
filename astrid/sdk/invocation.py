@@ -4777,6 +4777,7 @@ def invoke(
                 or sorted(selector["ordinal"] for selector in selectors) != list(range(request_inputs["count"]))):
             raise CapabilityValidationError("OpenAI generation_intent differs from the expanded output cardinality")
     if capability.id == "generation.generate_image_codex":
+        _validate_manifest_preview_inputs(capability, inputs=request_inputs, orchestrator_args=())
         count = request_inputs.get("count", 1)
         if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= 4:
             raise CapabilityValidationError("Codex count must be an integer between 1 and 4")
