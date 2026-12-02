@@ -444,7 +444,6 @@ def test_v2_full_timeline_audio_composes_with_independent_video_permissions(
             "version": 2,
             "prompt": "Regenerate the soundtrack while extending the picture.",
             "duration": "8/3",
-            "continuation": True,
             "media": [
                 {
                     "id": "source",

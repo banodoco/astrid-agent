@@ -130,7 +130,12 @@ def test_compiler_exports_raw_h3_duration_not_requested_suffix_duration(tmp_path
 
     source = tmp_path / "source.mp4"
     source.write_bytes(b"synthetic-source")
-    preparation = prepare_request(_request(), asset_map={"source": str(source)})
+    preparation = prepare_request(normalize_request({
+        "version": 2, "duration": 6, "prompt": "Continue the speaker into the requested end state.",
+        "media": [{"id": "source", "asset": "source", "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0, 5]}],
+        "settings": {},
+    }), asset_map={"source": str(source)})
 
     compilation = compile_preparation(preparation, out_dir=tmp_path / "compiled")
 
