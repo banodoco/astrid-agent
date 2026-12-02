@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import copy
 import json
+import subprocess
 
 import pytest
 from PIL import Image
 
+from astrid.sdk.authoring_media import _metadata
 from astrid.sdk.timeline.commit_session import Timeline
-from astrid.sdk.timeline.sync import CommitOutcomeUnknown
+from astrid.sdk.timeline.sync import CommitOutcomeUnknown, CommitRefused
 from tests.timeline.test_audio_import_runtime import realm, session_for, wav  # noqa: F401
 
 
@@ -67,6 +69,8 @@ def test_function_content_imports_one_commit_and_exact_undo(realm, tmp_path, mon
 
 def test_conflict_then_lost_ack_restart_replays_original_media_bytes(
         realm, tmp_path, monkeypatch):  # noqa: F811
+    from runtime_protocol.errors import RuntimeErrorBase
+
     service, writer, candidate = realm
     path = tmp_path / 'outbox.json'
     session = session_for(service, writer, candidate, path)
@@ -74,7 +78,7 @@ def test_conflict_then_lost_ack_restart_replays_original_media_bytes(
     imports = watch_imports(session, monkeypatch)
     source = wav(tmp_path / 'voice.wav')
     original_send = writer.commit_timeline
-    sent, evaluations = [], []
+    sent, evaluations, conflicts = [], [], []
 
     def send(project, timeline, body, **kwargs):
         sent.append((copy.deepcopy(body), kwargs['idempotency_key']))
@@ -84,7 +88,11 @@ def test_conflict_then_lost_ack_restart_replays_original_media_bytes(
                          'select': 'parent', 'args': {'row': {'id': 'peer', 'kind': 'visual'}}},
                         idempotency_key='peer-edit')
             source.write_bytes(b'changed local bytes after the verified import')
-        result = original_send(project, timeline, body, **kwargs)
+        try:
+            result = original_send(project, timeline, body, **kwargs)
+        except RuntimeErrorBase as exc:
+            conflicts.append(exc.details)
+            raise
         if kwargs['idempotency_key'] != 'peer-edit':
             raise ConnectionError('lost function acknowledgement')
         return result
@@ -98,6 +106,11 @@ def test_conflict_then_lost_ack_restart_replays_original_media_bytes(
     with pytest.raises(CommitOutcomeUnknown, match='No reply could be verified'):
         tl.commit(place, idempotency_key='logical-place')
     assert len(evaluations) == 2 and len(imports) == 1
+    conflict, = conflicts
+    assert conflict["status"] == "conflict"
+    assert conflict["reason"] == "atomic_scope_changed"
+    assert conflict["base"] == evaluations[0]
+    assert conflict["current"] == evaluations[1] != evaluations[0]
     state = json.loads(path.read_bytes())
     frozen = copy.deepcopy(state['flight'])
     accepted_request = sent[-1]
@@ -260,3 +273,64 @@ def test_restart_at_conflict_reuses_saved_content_import(realm, tmp_path, monkey
     replay = opened(session).commit(lambda t: pytest.fail('reevaluated acknowledged function'),
                                     idempotency_key='logical-place')
     assert replay['receipt'] == result['receipt']
+
+
+@pytest.mark.parametrize("free_edit", [False, True])
+def test_function_preimported_video_and_audio(realm, tmp_path, monkeypatch, free_edit):  # noqa: F811
+    service, writer, candidate = realm
+    session = session_for(service, writer, candidate, tmp_path / "outbox.json")
+    timeline = opened(session)
+    video = tmp_path / "picture.mp4"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i",
+                    "color=red:s=16x16:d=1", "-c:v", "libx264", str(video)], check=True)
+    audio = wav(tmp_path / "voice.wav")
+    for source in (video, audio):
+        metadata = _metadata(source)
+        service.import_media(
+            session.project_id, source.read_bytes(), original_name=source.name,
+            actor_id="author", idempotency_key=source.name,
+            **{key: metadata[key] for key in ("media_type", "duration_seconds", "width", "height")
+               if key in metadata},
+        )
+    evaluations = []
+
+    def place(t):
+        evaluations.append(t.head)
+        t.add(video, at=0, track="V1", id="video")
+        if free_edit:
+            t.bundle["parent"]["config"]["authoring_note"] = "Between adds"
+        t.add(audio, at=0, track="A1", id="audio")
+        t.add(video, at=2, track="V1", id="video-again")
+
+    if free_edit:
+        from runtime_protocol.errors import RuntimeErrorBase
+
+        send = writer.commit_timeline
+        refusals = []
+
+        def observe(*args, **kwargs):
+            try:
+                return send(*args, **kwargs)
+            except RuntimeErrorBase as exc:
+                refusals.append(exc)
+                raise
+
+        monkeypatch.setattr(writer, "commit_timeline", observe)
+        with pytest.raises(CommitRefused) as caught:
+            timeline.commit(place)
+        assert caught.value.details["code"] == "dependency_changed"
+        refusal, = refusals
+        assert refusal.details["status"] == "conflict"
+        assert refusal.details["base"] == refusal.details["current"] == evaluations[0]
+        assert refusal.details["conflicts"][0]["kind"] == "dependency_changed"
+        admissions = [item for call in writer.requests[-1]["commands"] if call["op"] == "media.admit"
+                      for item in call["args"]["inputs"]]
+        assert {item["pin"]["media_id"] for item in admissions} == {_metadata(video)["digest"]}
+        assert not session.outbox.read().get("pending_changes")
+    else:
+        result = timeline.commit(place)
+        assert result["data"]["status"] == "accepted"
+        parent = result["data"]["canonical_document"]["parent_revision"]["payload"]
+        assert [row["id"] for row in parent["clips"]] == ["video", "audio", "video-again"]
+        assert not result.get("imports")
+    assert len(evaluations) == 1
