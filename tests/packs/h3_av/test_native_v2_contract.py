@@ -1026,3 +1026,163 @@ def test_untouched_native_rate_audio_refuses_nonintegral_sample_endpoints(
         old_prepared = prepare_request(fractional_destination, asset_map={"source": str(source)})
     with pytest.raises(CompositionError, match="native-rate audio has non-integral sample endpoints"):
         compose_candidate(preparation=old_prepared, generated=source, source=source, out_dir=tmp_path / "old-preparation")
+
+
+@pytest.mark.ffmpeg
+def test_reference_character_labels_follow_effective_audio_and_video_ports(tmp_path):
+    from vibecomfy.cli_loader import load_workflow_any
+    from astrid.packs.h3_av.shared.generation import LIMITS
+    from astrid.packs.h3_av.shared.stages import _sealed_plan
+
+    paths = {name: tmp_path / name for name in ("left.wav", "right.wav", "video.mkv")}
+    for name, frequency in (("left.wav", 440), ("right.wav", 660)):
+        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                        "-f", "lavfi", "-i", f"sine=frequency={frequency}:sample_rate=48000:duration=2",
+                        "-c:a", "pcm_s16le", "-ac", "2", str(paths[name])],
+                       check=True, capture_output=True)
+    subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "lavfi", "-i", "color=c=blue:s=64x64:r=24:d=4",
+                    "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000:duration=4",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", "-ac", "2", str(paths["video.mkv"])],
+                   check=True, capture_output=True)
+    # Authored order and the order tags appear in the text both differ from
+    # node order. Character names are deliberately absent from the prompt.
+    prompt = "<Audio 3> replies to <Audio 2> after <Video 1> and <Audio 1>."
+    request = normalize_request({
+        "version": 2, "prompt": prompt, "duration": 5, "media": [
+            {"asset": "left.wav", "role": "reference", "modality": "audio", "for": "left"},
+            {"asset": "right.wav", "role": "reference", "modality": "audio", "for": "right"},
+            {"asset": "video.mkv", "role": "reference", "modality": "video", "for": "narrator"},
+        ], "settings": {},
+    })
+    prepared = prepare_request(request, asset_map={name: str(path) for name, path in paths.items()})
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    view = _sealed_plan(compiled, preparation=prepared)["resolved_job_view"]
+    assert [(row["occurrence"], row["for"]) for row in view["job"]["conditioning"]] == [
+        ("occurrence-1", "left"), ("occurrence-2", "right"), ("occurrence-3", "narrator"),
+    ]
+    assert [(row["tag"], row["occurrence"], row["modality"], row["soundtrack"], row["for"])
+            for row in view["tag_bindings"]] == [
+        ("<Video 1>", "occurrence-3", "video", False, "narrator"),
+        ("<Audio 1>", "occurrence-3", "audio", True, "narrator"),
+        ("<Audio 2>", "occurrence-1", "audio", False, "left"),
+        ("<Audio 3>", "occurrence-2", "audio", False, "right"),
+    ]
+    assert view["character_binding"]["status"] == "soft"
+    assert LIMITS["reference"]["params"]["for"]["status"] == "soft"
+    assert view["prompt"] == compiled["workflow_inputs"]["prompt"] == prompt
+    workflow = load_workflow_any(compiled["workflow"]["workflow.py"]["path"])
+    api = workflow.compile("api", run_inputs=compiled["workflow_inputs"])
+    target = next(row for row in api.values() if row["class_type"] == "MiniMaxH3ReferenceToVideo")
+    assert target["inputs"]["prompt"] == prompt
+    ports = [row["port"] for row in view["tag_bindings"]]
+    assert target["inputs"][ports[1]] == [target["inputs"][ports[0]][0], 2]
+    for index, port in enumerate(ports[2:]):
+        upstream = api[target["inputs"][port][0]]
+        assert upstream["class_type"] == "TrimAudioDuration"
+        loader = api[upstream["inputs"]["audio"][0]]
+        assert loader["inputs"]["audio"] == compiled["workflow_inputs"][f"audio_reference_{index}"]
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_control_unavailable_public_refusal_precedes_build_and_claim(tmp_path, monkeypatch, capsys, dry_run):
+    from astrid.core.generation import cli, entries, preflight, settings
+    from astrid.core.generation.preflight import GenerationReadinessError
+    from astrid.packs.h3_av.shared import generation, prepare
+    from astrid.sdk import generation as sdk_generation
+
+    monkeypatch.setattr(settings, "read", lambda *a, **k: settings.Snapshot({"defaults": {}}, 1, "runtime"))
+    monkeypatch.setattr(preflight, "select_generation_target", lambda *a, **k: None)
+    monkeypatch.setattr(preflight, "require_generation_target_readiness", lambda *a, **k: None)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("unavailable control reached prepare, assets, build or machine claim")
+
+    monkeypatch.setattr(entries, "build_entry", forbidden)
+    monkeypatch.setattr(prepare, "prepare_request", forbidden)
+    monkeypatch.setattr(generation, "select_native_model_pins", forbidden)
+    monkeypatch.setattr(sdk_generation, "_require_claimed_machine", forbidden)
+    document = {"version": 2, "prompt": "Follow the pose video.", "duration": 5,
+                "media": [{"asset": "pose.mp4", "role": "control", "modality": "video",
+                           "range": [0, 5], "strength": 0.8, "phase": [0, 0.6],
+                           "mask": {"asset": "mask.png"},
+                           "params": {"type": "pose", "source": "source.mp4"}}],
+                "settings": {}}
+    jsonschema.validate(document, json.loads((PACK / "schemas/request.v2.json").read_text()))
+    request_path = tmp_path / "control-request.json"
+    request_path.write_text(json.dumps(document))
+    with pytest.raises(GenerationReadinessError) as caught:
+        sdk_generation.GenerationFacade().video(
+            entry="h3", placement="local", request=str(request_path), dry_run=dry_run)
+    for text in ("media[0].role control is unavailable", "supported control types: none",
+                 generation.LIMITS["control"]["reason"], generation.LIMITS["control"]["source_ref"]):
+        assert text in str(caught.value)
+    inputs = tmp_path / "inputs.json"
+    inputs.write_text(json.dumps({"request": str(request_path)}))
+    args = ["video", "--entry", "h3", "--placement", "local", "--inputs-json", str(inputs), "--json"]
+    if dry_run:
+        args.append("--dry-run")
+    assert cli.main(args) == 2
+    output = capsys.readouterr().out
+    assert "media[0].role control is unavailable" in output
+    assert generation.LIMITS["control"]["reason"] in output
+    assert not list(tmp_path.rglob("managed-assets.zip"))
+
+
+def test_native_v2_guide_schema_does_not_change_timeline_ownership(tmp_path):
+    schema = json.loads((PACK / "schemas/request.v2.json").read_text())
+    raw = {"version": 2, "prompt": "A scene.", "duration": 1, "settings": {}, "media": [
+        {"asset": "still", "role": "timeline", "modality": "image", "at": {"frame": 0}, "hard": False},
+        {"asset": "guide", "role": "guide", "modality": "image", "at": 0},
+    ]}
+    jsonschema.validate(raw, schema)
+    still, guide = tmp_path / "still.png", tmp_path / "guide.png"
+    Image.new("RGB", (32, 32), "red").save(still)
+    Image.new("RGB", (32, 32), "blue").save(guide)
+    prepared = prepare_request(normalize_request(raw), asset_map={"still": str(still), "guide": str(guide)})
+    job = prepared["job"]
+    assert len(job["placed"]) == 1
+    assert job["placed"][0]["occurrence"] == "occurrence-1"
+    assert job["placed"][0]["interval"] == [0, 1]
+    assert job["conditioning"] == []
+    assert job["guides"][0]["occurrence"] == "occurrence-2"
+    assert job["guides"][0]["status"] == "soft"
+    assert prepared["mask_schedule"]["video"]["protected_intervals"] == [[0, 1 / 24]]
+    from vibecomfy.cli_loader import load_workflow_any
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    graph = load_workflow_any(compiled["workflow"]["workflow.py"]["path"])
+    api = graph.compile("api", run_inputs=compiled["workflow_inputs"])
+    assert sum(row["class_type"] == "MiniMaxH3AddGuide" for row in api.values()) == 1
+    assert any(row["class_type"] == "H3V2VGranularFractionalDenoise" for row in api.values())
+
+
+def test_native_v2_timed_guides_refuse_collisions_and_edit_reference_alias(tmp_path):
+    from astrid.packs.h3_av.shared.prepare import PreparationError
+    from astrid.packs.h3_av.shared.request import H3RequestError
+    image = tmp_path / "still.png"
+    Image.new("RGB", (32, 32)).save(image)
+    raw = {"version": 2, "prompt": "A scene.", "duration": 1, "media": [
+        {"id": "first", "asset": "still", "role": "guide", "modality": "image", "at": 0},
+        {"id": "second", "asset": "still", "role": "guide", "modality": "image", "at": {"frame": 0}},
+    ]}
+    with pytest.raises(PreparationError, match="first and second"):
+        prepare_request(normalize_request(raw), asset_map={"still": str(image)})
+    raw["media"][1] = {"asset": "video", "role": "timeline", "modality": "video", "at": 0,
+                       "range": [0, 1], "edit": [{"stream": "video", "during": [0, 1], "guides": ["first"]}]}
+    with pytest.raises(H3RequestError, match="timed guide, not a reference"):
+        normalize_request(raw)
+
+
+def test_native_v2_captured_continuation_with_timed_guide_refuses(tmp_path):
+    source = tmp_path / "source.mkv"
+    still = tmp_path / "still.png"
+    _av(source, frames=48, color="blue", frequency=440)
+    Image.new("RGB", (32, 32), "red").save(still)
+    request = normalize_request({"version": 2, "prompt": "Continue.", "duration": 5,
+                                 "continuation": True, "media": [
+        {"asset": "source", "role": "timeline", "modality": "video", "at": 0, "range": [0, 2]},
+        {"asset": "guide", "role": "guide", "modality": "image", "at": -1},
+    ]})
+    prepared = prepare_request(request, asset_map={"source": str(source), "guide": str(still)})
+    with pytest.raises(CompilationError, match="timed guides with captured continuation are unavailable"):
+        compile_preparation(prepared, out_dir=tmp_path / "compiled")
