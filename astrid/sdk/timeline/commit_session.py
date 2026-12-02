@@ -555,6 +555,10 @@ class Timeline(Checkout):
         else:
             pin = copy.deepcopy(cached["pin"])
             pin, verified = _verified(self.session.client._remote._transport, self.session.project_id, pin)
+        if local_path is not None and local_path.is_file():
+            from .media_add import _with_local_dimensions
+
+            verified = _with_local_dimensions(verified, local_path)
         if cache_key is not None and pin.get("object_id") != cache_key:
             raise TimelineEditError("local media changed during import; retry after the file is saved")
         kind = verified.get("media_type", "").split("/", 1)[0]
