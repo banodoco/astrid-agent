@@ -153,6 +153,11 @@ def _census_message(message: str, census: Mapping[int, _ProcessInfo]) -> str:
             "row": integer(row.get("pid")), "late": record.get("late_enabled") is True,
             "appeared": appeared_reason if appeared_reason in appeared_reasons | {"uncalled"} else "other",
         }
+        topology = row.get("topology") or (appeared or {}).get("native_topology", {}) if isinstance(appeared, dict) else row.get("topology") or {}
+        summary["topology"] = [topology.get(k) for k in ("parent_pid", "process_group", "session_id", "kind", "start_ticks")] if "parent_pid" in topology else [topology.get(k) for k in ("parent", "group", "session")]
+        summary["known"] = record.get("known")
+        summary["scope_ticks"] = record.get("earliest_birth_tick")
+        summary["errtype"] = appeared.get("error_type") if isinstance(appeared, dict) else None
         if probe:
             summary["exit"] = probe.get("exit") if probe.get("exit") in {
                 "proved", "unproved", "unavailable", "uncalled", "error"} else "other"
@@ -713,6 +718,7 @@ def _tree_census_complete(process, snapshot, *, phase="tree-coverage") -> bool:
     # Diagnostic data is stored once per owner/sample, not in census evidence.
     # The existing refusal message carries it before sticky uncertainty is set.
     diagnostic = {
+        "known": sorted(pid for pid, birth in births)[:8],
         "phase": phase, "root_pid": getattr(process, "pid", None),
         "root_birth": root_birth[:160] if isinstance(root_birth, str) and linux_birth_scope(root_birth) else None,
         "returncode": getattr(process, "returncode", None),
