@@ -189,7 +189,8 @@ def download(url: str, target: Path, *, sha256: str | None = None) -> None:
         with urlopen_with_tls_fallback(request, timeout=120) as response, target.open("wb") as output:
             shutil.copyfileobj(response, output)
     except (urllib.error.URLError, OSError) as exc:
-        raise urllib.error.URLError(_download_error_message(url, exc)) from exc
+        exc.add_note(_download_error_message(url, exc))
+        raise
     if sha256 and hashlib.sha256(target.read_bytes()).hexdigest() != sha256:
         raise ValueError(f"Download checksum mismatch: {url}")
 
