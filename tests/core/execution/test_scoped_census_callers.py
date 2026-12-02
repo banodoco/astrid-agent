@@ -145,12 +145,10 @@ def test_declined_candidate_initial_census_uses_original_clocks(tmp_path, monkey
     sample[101] = groups._ProcessInfo(101, 100, 100, child, uid=501, session=100)
     fresh = snapshot(live=True)
     monkeypatch.setattr(owner, "register", lambda *_a, **_k: None)
-    def terminal_candidate(*_, deadline):
-        assert deadline is None
-        return {"pid": 101, "birth_id": child, "replacement_birth": None, "witness": "exact-zombie",
-                "capability": "NONE", "subtree": "UNPROVED"}
-
-    monkeypatch.setattr(owner, "_linux_terminal_candidate", terminal_candidate)
+    monkeypatch.setattr(owner, "_linux_terminal_candidate", lambda *_: {
+        "pid": 101, "birth_id": child, "replacement_birth": None, "witness": "exact-zombie",
+        "capability": "NONE", "subtree": "UNPROVED",
+    })
     calls = []
 
     def refresh():

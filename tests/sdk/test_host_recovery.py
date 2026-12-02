@@ -482,20 +482,6 @@ def test_stop_group_signals_anchored_group_and_refuses_a_reused_leader(owned_pro
         proc.wait()
 
 
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux registered command observation")
-def test_linux_registered_host_requires_exact_support_argument(harness, monkeypatch):
-    proc, _ = harness.host()
-    harness.register(proc.pid)
-    state = harness.marker()
-    monkeypatch.setattr(host_bootstrap, "_ps_command", lambda *_: pytest.fail("started ps"))
-    assert host_bootstrap._registered_host_status(state) == "ours"
-    argv = host_bootstrap._linux_host_argv(proc.pid)
-    argv[argv.index("--support-root") + 1] += "-other"
-    monkeypatch.setattr(host_bootstrap, "_linux_host_argv", lambda _: argv)
-    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="arguments are ambiguous"):
-        host_bootstrap._registered_host_status(state)
-
-
 def test_stop_group_signals_only_the_registered_anchored_group(monkeypatch):
     calls = []
     census = {

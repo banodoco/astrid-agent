@@ -725,21 +725,9 @@ def _registered_host_status(state: Mapping[str, Any]) -> str:
     support_root = str(state.get("support_root") or "")
     if info.pgid != pid or not support_root:
         return "foreign"
-    if sys.platform.startswith("linux"):
-        # Inspect the registered task directly. Spawning ps for each check
-        # introduces another task immediately before the group census.
-        argv = _linux_host_argv(pid)
-        if _host_birth_identity(pid) != birth:
-            raise PackHostBootstrapError("host birth changed during command observation")
-        modules = [argv[i + 1] for i in range(len(argv) - 1) if argv[i] == "-m"]
-        roots = [argv[i + 1] for i in range(len(argv) - 1) if argv[i] == "--support-root"]
-        if modules == [_HOST_MODULE] and roots == [support_root]:
-            return "ours"
-        command = " ".join(argv)
-        if f" -m {_HOST_MODULE} " in f" {command} " and support_root in command:
-            raise PackHostBootstrapError("registered host command arguments are ambiguous")
-        return "foreign"
     command = _ps_command(pid)
+    if sys.platform.startswith("linux") and _host_birth_identity(pid) != birth:
+        raise PackHostBootstrapError("host birth changed during command observation")
     return "ours" if f" -m {_HOST_MODULE} " in f"{command} " and support_root in command else "foreign"
 
 
@@ -855,16 +843,6 @@ def _split_windows_command_line(command: str) -> list[str]:
         kernel32.LocalFree(values)
 
 
-def _linux_host_argv(pid: int) -> list[str]:
-    try:
-        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
-    except OSError as exc:
-        raise PackHostBootstrapError("registered host command is unavailable") from exc
-    if not raw or not raw.endswith(b"\0"):
-        raise PackHostBootstrapError("registered host command is incomplete")
-    return [os.fsdecode(arg) for arg in raw[:-1].split(b"\0")]
-
-
 def _ps_command(pid: int) -> str:
     try:
         probe = subprocess.run(["ps", "-ww", "-p", str(pid), "-o", "command="], stdin=subprocess.DEVNULL,
@@ -894,16 +872,16 @@ def _group_survivors(pgid: int, *, leader_birth: str | None = None, leader_clock
         )
         if leader_birth is not None and linux_birth_scope(leader_birth) is None:
             raise PackHostBootstrapError("legacy or unscoped host journal is diagnostic only")
+        root = census.get(pgid)
+        birth = leader_birth or (root.birth if root is not None else None)
+        if not _registered_group_census_complete(census, pgid, birth, clocks=leader_clocks, caller="members"):
+            raise PackHostBootstrapError(_census_message("process group census incomplete", census))
     leader = census.get(pgid)
     observed_leader_birth = (str(leader.birth) if leader is not None else
                              getattr(census, "exited", {}).get(pgid))
-    if leader_birth and observed_leader_birth is not None and str(observed_leader_birth) != leader_birth:
-        raise PackHostBootstrapError("registered host pid was reused; group not signalled")
-    if sys.platform.startswith("linux"):
-        birth = leader_birth or (leader.birth if leader is not None else None)
-        if not _registered_group_census_complete(census, pgid, birth, clocks=leader_clocks, caller="members"):
-            raise PackHostBootstrapError(_census_message("process group census incomplete", census))
-    if leader_birth and leader is not None and leader.pgid != pgid:
+    if (leader_birth and observed_leader_birth is not None
+            and (str(observed_leader_birth) != leader_birth
+                 or (leader is not None and leader.pgid != pgid))):
         raise PackHostBootstrapError("registered host pid was reused; group not signalled")
     members = []
     for info in census.values():

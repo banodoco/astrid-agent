@@ -559,7 +559,8 @@ def test_bootstrap_stops_on_correlated_terminal_registration_failure(
         original_identity = groups.platform.process_identity
         monkeypatch.setattr(groups.platform, "process_identity",
                             lambda pid, **kw: dict(identity) if pid == 4242 else original_identity(pid, **kw))
-        monkeypatch.setattr(host_bootstrap, "_linux_host_argv", lambda pid: list(launches[-1]))
+        import shlex
+        monkeypatch.setattr(host_bootstrap, "_ps_command", lambda pid: shlex.join(launches[-1]))
 
     class FakeProcess:
         pid = 4242

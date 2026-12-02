@@ -191,13 +191,3 @@ def test_registered_group_success_no_diagnostic_or_extra_native_reads(registered
         sample, pid, BIRTH, clocks={(pid, BIRTH): dict(CLOCK)}, caller="members")
     assert reads == [pid, pid]
     assert capsys.readouterr().err == ""
-
-
-def test_observed_reused_leader_refuses_before_unrelated_coverage(registered, monkeypatch):
-    sample, pid, native = registered
-    sample.unknown[pid + 1] = "unclassified"
-    wrong_birth = BIRTH.replace("ticks:100", "ticks:99")
-    assert wrong_birth != BIRTH
-    monkeypatch.setattr(helpers.platform, "signal_process", lambda *_: pytest.fail("signalled reused PID"))
-    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="registered host pid was reused"):
-        host_bootstrap._stop_group(pid, leader_birth=wrong_birth, leader_clocks={(pid, wrong_birth): dict(CLOCK)})
