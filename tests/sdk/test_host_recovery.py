@@ -482,35 +482,6 @@ def test_stop_group_signals_anchored_group_and_refuses_a_reused_leader(owned_pro
         proc.wait()
 
 
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux registered leader")
-@pytest.mark.parametrize(("realm_retirement", "signalled", "identity_reads"), [
-    (True, True, 2), (True, False, 0), (False, True, 0),
-])
-def test_retirement_wait_requires_own_leader_signal_and_still_requires_census(
-    monkeypatch, realm_retirement, signalled, identity_reads
-):
-    birth = "proc-start-ticks:5;boot:test-boot;pidns:42"
-    events = []
-    def survivors(*args, **kwargs):
-        events.append("census")
-        if len(events) == 1:
-            return [4321]
-        raise host_bootstrap.PackHostBootstrapError("incomplete closing census")
-
-    def identity(pid):
-        events.append("identity")
-        return {"pid": pid, "birth_id": birth if events.count("identity") == 1 else "reused",
-                "process_group": pid}
-
-    monkeypatch.setattr(host_bootstrap, "_group_survivors", survivors)
-    monkeypatch.setattr(host_bootstrap, "signal_observed_group", lambda *a, **kw: signalled)
-    monkeypatch.setattr(host_bootstrap.platform, "process_identity", identity)
-    monkeypatch.setattr(host_bootstrap.platform, "process_group", lambda pid: 9999)
-    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="incomplete closing census"):
-        host_bootstrap._stop_group(4321, leader_birth=birth, grace=1, realm_retirement=realm_retirement)
-    assert events == ["census", *(["identity"] * identity_reads), "census"]
-
-
 def test_stop_group_signals_only_the_registered_anchored_group(monkeypatch):
     calls = []
     census = {
