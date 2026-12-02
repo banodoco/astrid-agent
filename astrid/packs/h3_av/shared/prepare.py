@@ -310,6 +310,36 @@ def _conform_identity(conform: Mapping[str, Any] | None) -> dict[str, Any] | Non
             "audio": conform.get("audio"), "timing": conform.get("timing")}
 
 
+def _captured_continuation_request(value: Mapping[str, Any]) -> bool:
+    """Retain the explicit compatibility request within its captured envelope.
+
+    Native-only canvas, conditioning and controls keep their native lowering.
+    The selected pass is sealed below; compilers never reread this request flag.
+    """
+    if not value.get("continuation"):
+        return False
+    canvas = value.get("canvas", {"width": DEFAULT_SIZE[0], "height": DEFAULT_SIZE[1]})
+    if (canvas["width"], canvas["height"]) != DEFAULT_SIZE or value.get("settings", {}).get("adapter"):
+        return False
+    media = value.get("media", ())
+    if any(row.get("role") == "guide" for row in media):
+        return False
+    references = [row for row in media if row.get("role") == "reference"]
+    if (len(references) > LIMITS["place"]["limits"]["continuation_references"]["value"]["image"]
+            or any(row.get("modality") != "image" for row in references)):
+        return False
+    timelines = [row for row in media if row.get("role") == "timeline"]
+    if len(timelines) != 1 or timelines[0].get("modality") != "video":
+        return False
+    source = timelines[0]
+    selected = source.get("resolved_range")
+    return (isinstance(selected, list) and len(selected) == 2
+            and source.get("resolved_at", {}).get("value") == 0
+            and selected[1] - selected[0] < Fraction(value["duration"]) * 24
+            and not any(edit.get("stream") == "video" and edit.get("action") == "generate"
+                        for edit in source.get("edit", ())))
+
+
 def _native_model_pins(job: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Read existing host/native bundle data before the one snapshot is sealed."""
     from copy import deepcopy
@@ -328,7 +358,18 @@ def _native_model_pins(job: Mapping[str, Any]) -> list[dict[str, Any]]:
         digest = character_swap_asset_sha256()
         adapters[0].update(sha256=digest, size_bytes=character_swap_asset_size_bytes(digest))
     _, _, conditions = job_snapshot_facts(job)
-    _, rows = select_native_model_pins(_h3_locked_urls(), selected,
+    captured = {}
+    if 'captured_continuation' in conditions:
+        from vibecomfy.security.provenance import Provenance
+        from vibecomfy.workflow_bundle import load_bundle
+
+        root = Path(__file__).resolve().parents[1]
+        folder = 'native_h3_continuation_refs' if job['conditioning'] else 'native_h3_continuation'
+        workflow = load_bundle(root / 'workflows' / folder / 'workflow.py',
+                               trust=Provenance.USER_CONFIRMED).workflow
+        captured = {'captured_models': workflow.metadata['model_assets'],
+                    'captured_turbo_name': workflow.nodes['935'].inputs['lora_name']}
+    _, rows = select_native_model_pins(_h3_locked_urls(), selected, **captured,
                                        continuation='continuation' in conditions)
     return list(rows.values())
 
@@ -348,8 +389,12 @@ def _native_host_lock_identity(models: list[Mapping[str, Any]]) -> dict[str, Any
 
 def _native_workflow_sources(job: Mapping[str, Any]) -> dict[str, Any]:
     """Identity of the maintained native builder and selected captured sources."""
+    from .contributions import job_snapshot_facts
     root = Path(__file__).resolve().parents[1]
     names = ['shared/generation.py', 'shared/compile.py']
+    if 'captured_continuation' in job_snapshot_facts(job)[2]:
+        folder = 'native_h3_continuation_refs' if job['conditioning'] else 'native_h3_continuation'
+        names.extend(f'workflows/{folder}/{name}' for name in ('workflow.py', 'workflow.vibe.json', 'source.json'))
     result = {}
     for name in names:
         try:
@@ -753,7 +798,8 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
         placed=tuple(placed), grants=tuple(grants), conditioning=tuple(conditioning), prompt=prompt,
         model={"base": settings.get("model"), "adapters": [settings["adapter"]] if settings.get("adapter") else []},
         sampling={**{key: val for key, val in settings.items() if key not in {"model", "adapter"}}, "seed": pass_seed},
-        passes=({"id": "pass-1"},), branches=({"id": "omni", "encoder": "Omni"},)))
+        passes=({"id": "captured-continuation" if _captured_continuation_request(value) else "pass-1"},),
+        branches=({"id": "omni", "encoder": "Omni"},)))
     # Keep historical no-guide jobs byte-compatible.
     job.pop("guides", None)
     if timed_guides:
@@ -2023,6 +2069,8 @@ def prepare_request(
         selected = prefix.get("resolved_range") if prefix else None
         continuation = bool(prefix and isinstance(selected, list) and len(selected) == 2
             and prefix.get("resolved_at", {}).get("value") == 0
+            and not any(edit.get("stream") == "video" and edit.get("action") == "generate"
+                        for edit in prefix.get("edit", ()))
             and selected[1] - selected[0] < Fraction(request.value["duration"]) * 24)
         if not request.value["media"]:
             warnings.append({"limit": "text_only_documented_use", "message": "Text-only generation is outside the documented use of the Ref2VA checkpoint."})
@@ -2103,7 +2151,8 @@ def prepare_request(
             for item in request.value["media"] if item.get("role") == "timeline"
             for edit in item.get("edit", [])
         )
-        if (isinstance(audio_schedule, Mapping)
+        if (not _captured_continuation_request(request.value)
+                and isinstance(audio_schedule, Mapping)
                 and audio_schedule.get("protected_intervals")
                 and (audio_schedule.get("generated_intervals") or active_audio_edits)):
             from .compose import CompositionError, _decode_exact_pcm, _probe

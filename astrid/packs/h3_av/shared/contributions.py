@@ -554,7 +554,8 @@ def job_snapshot_facts(job: Mapping[str, Any]) -> tuple[dict[str, Any], list[str
     bridge = _is_bridge_job(job)
     regional = any(not (row.get('region') or {}).get('full_frame') for row in video_grants)
     source_latent = bool(video and (not job['model'].get('adapters') or regional or audio_grants)) and not continuation and not bridge
-    conditions = ['continuation'] if continuation else ['generated_builder']
+    captured = continuation and any(row.get('id') == 'captured-continuation' for row in job.get('passes', ()))
+    conditions = (['captured_continuation'] if captured else ['continuation']) if continuation else ['generated_builder']
     if bridge:
         conditions.append('bridge')
     from .generation import _is_insert_job
