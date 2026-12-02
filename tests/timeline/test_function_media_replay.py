@@ -32,6 +32,32 @@ def watch_imports(session, monkeypatch):
     return calls
 
 
+def test_existing_catalog_image_and_cached_reuse_have_resolution(realm, tmp_path, monkeypatch):
+    service, writer, candidate = realm
+    session = session_for(service, writer, candidate, tmp_path / 'outbox.json')
+    picture = tmp_path / 'previously-imported.png'
+    Image.new('RGBA', (16, 12), (255, 0, 0, 128)).save(picture)
+    imported = service.import_media(session.project_id, picture.read_bytes(), media_type='image/png',
+                                    actor_id='owner', idempotency_key='previous-import')['data']
+    metadata = service.get_generation(imported['generation_id'])['metadata']
+    metadata['params']['width'] = metadata['params']['height'] = None
+    service.store.conn.execute('UPDATE generations SET metadata_json=? WHERE id=?',
+                               (json.dumps(metadata), imported['generation_id']))
+    imports = watch_imports(session, monkeypatch)
+    tl = opened(session)
+
+    def place(t):
+        t.add(picture, at=0, hold=1, track='V1', id='first')
+        t.add(picture, at=1, hold=1, track='V1', id='second')
+
+    result = tl.commit(place, idempotency_key='reuse-image')
+    parent = result['data']['canonical_document']['parent_revision']['payload']
+    first, second = parent['clips']
+    assert first['asset'] == second['asset']
+    assert parent['registry']['assets'][first['asset']]['resolution'] == '16x12'
+    assert imports == []
+
+
 def test_function_content_imports_one_commit_and_exact_undo(realm, tmp_path, monkeypatch):  # noqa: F811
     service, writer, candidate = realm
     session = session_for(service, writer, candidate, tmp_path / 'outbox.json')
