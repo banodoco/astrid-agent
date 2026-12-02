@@ -293,6 +293,7 @@ class CodexBackend(BackendAdapter):
         reasoning_effort = None
         timestamps: list[dt.datetime] = []
         image_calls: list[dt.datetime | None] = []
+        image_tool_calls: list[dict[str, Any]] = []
         for path in sorted(home_path.glob("sessions/**/rollout-*.jsonl")):
             if not path.is_file() or path.is_symlink():
                 continue
@@ -329,6 +330,8 @@ class CodexBackend(BackendAdapter):
                 reasoning_effort = reasoning_effort or effort
                 if _is_image_generation_call(event):
                     image_calls.append(timestamp)
+                    tool_call = _image_tool_call(event)
+                    image_tool_calls.append(tool_call or {"prompt": None})
             rollouts.append({
                 "path": path.relative_to(home_path).as_posix(), "events": records,
                 "truncated": size > _ROLLOUT_READ_BYTES,
@@ -342,6 +345,11 @@ class CodexBackend(BackendAdapter):
             "wall_time_ms": int((last_stamp - first_stamp).total_seconds() * 1000) if first_stamp and last_stamp else duration_ms,
             "time_to_first_image_ms": int((first_image - first_stamp).total_seconds() * 1000) if first_image and first_stamp else None,
             "image_generation_count": len(image_calls),
+            "image_tool_calls": image_tool_calls,
+            **({"prompt_rewritten": any(
+                call.get("prompt") != _verbatim_tool_prompt(params)
+                for call in image_tool_calls
+            )} if params.get("prompt_mode", "agent") == "verbatim" else {}),
             "rollout_count": len(rollouts),
         }
         payload = {
@@ -350,6 +358,7 @@ class CodexBackend(BackendAdapter):
             "started_at": self._last_started_at,
             "retention_seconds": retention_seconds or _diagnostics_retention_seconds(params),
             "metadata": metadata,
+            "image_tool_calls": image_tool_calls,
             "stdout": _redact_text(self._last_stdout)[-65536:],
             "stderr": _redact_text(self._last_stderr)[-65536:],
             "rollouts": rollouts,
@@ -397,9 +406,32 @@ class CodexBackend(BackendAdapter):
 
 
 def _build_codex_prompt(params: dict[str, Any]) -> str:
-    prompt = str(params.get("prompt") or "").strip()
-    if not prompt:
+    caller_prompt = str(params.get("prompt") or "")
+    prompt = caller_prompt if params.get("prompt_mode", "agent") == "verbatim" else caller_prompt.strip()
+    if not prompt.strip():
         raise RuntimeError("codex backend requires a non-empty prompt")
+    prompt_mode = params.get("prompt_mode", "agent")
+    if prompt_mode not in {"agent", "verbatim"}:
+        raise ValueError("Codex prompt_mode must be 'agent' or 'verbatim'")
+    references = _references(params)
+    if prompt_mode == "verbatim":
+        preamble = "\n".join(f"Reference {index}: {item['role']}" for index, item in enumerate(references, 1))
+        tool_prompt = f"{preamble}\n\n{caller_prompt}" if preamble else caller_prompt
+        instructions = [
+            "Call the built-in image_generation tool exactly once. Pass its prompt argument exactly as the text below, unchanged, with no rewriting, additions, or omissions. Make no other tool calls."
+        ]
+        if references:
+            instructions.append(
+                f"The {len(references)} attached images are provided in the listed order; include all of them with num_last_images_to_include={len(references)} if the tool exposes that option."
+            )
+        return "\n".join([
+            *instructions,
+            "",
+            "Exact image tool prompt:",
+            tool_prompt,
+            "",
+            "After the tool returns, reply with exactly the single line: GENERATED",
+        ])
     parts = [
         "Use ONLY your built-in image generation tool (image_generation or "
         "image_gen.imagegen, as exposed in this session) to create the image "
@@ -418,11 +450,7 @@ def _build_codex_prompt(params: dict[str, Any]) -> str:
     if references:
         # Describe only roles actually attached: a character-only t2i call
         # must not tell the model its character sheet is the source image.
-        roles = [
-            _REFERENCE_ROLE_TEXT[name]
-            for name in ("image_ref", "style_ref", "brand_ref")
-            if params.get(name)
-        ]
+        roles = [reference["role"] for reference in _references(params)]
         parts.extend([
             "",
             "Attached reference images, in order: "
@@ -467,15 +495,50 @@ _REFERENCE_ROLE_TEXT = {
 }
 
 
+def _references(params: dict[str, Any]) -> list[dict[str, str]]:
+    references = []
+    for name in ("image_ref", "style_ref", "brand_ref"):
+        if params.get(name):
+            references.append({"path": str(params[name]), "role": _REFERENCE_ROLE_TEXT[name], "name": name})
+    extra = params.get("extra_refs") or []
+    if not isinstance(extra, list):
+        raise ValueError("Codex extra_refs must be a list")
+    for index, item in enumerate(extra):
+        if isinstance(item, str):
+            path, role = item, f"additional reference {index + 1}"
+        elif isinstance(item, dict):
+            path = item.get("path") or item.get("file") or item.get("ref")
+            role = item.get("role") or f"additional reference {index + 1}"
+            # Managed descriptors are accepted by the SDK boundary; the execution
+            # host replaces them with attempt-local paths before backend dispatch.
+            path = item.get("materialized_path") or path
+        else:
+            raise ValueError("Codex extra_refs entries must be paths or managed descriptors")
+        if not isinstance(path, str) or not path:
+            raise ValueError(f"Codex extra_refs entry {index + 1} needs a materialized path")
+        if not isinstance(role, str) or not role.strip():
+            raise ValueError(f"Codex extra_refs entry {index + 1} role must be non-empty text")
+        references.append({"path": path, "role": role.strip(), "name": f"extra_refs[{index}]"})
+    if len(references) > 4:
+        raise ValueError("Codex accepts at most four reference images")
+    return references
+
+
+def _verbatim_tool_prompt(params: dict[str, Any]) -> str:
+    prompt = str(params.get("prompt") or "")
+    references = _references(params)
+    if not references:
+        return prompt
+    return "\n".join([*(f"Reference {i}: {ref['role']}" for i, ref in enumerate(references, 1)), "", prompt])
+
+
 def _reference_paths(params: dict[str, Any]) -> list[Path]:
     paths = []
-    for name in ("image_ref", "style_ref", "brand_ref"):
-        value = params.get(name)
-        if value:
-            path = Path(str(value)).expanduser()
-            if not path.is_file():
-                raise RuntimeError(f"Codex {name} must be a materialized local image")
-            paths.append(path)
+    for item in _references(params):
+        path = Path(item["path"]).expanduser()
+        if not path.is_file():
+            raise RuntimeError(f"Codex {item['name']} must be a materialized local image: {path}")
+        paths.append(path)
     return paths
 
 
@@ -569,3 +632,19 @@ def _is_image_generation_call(event: dict[str, Any]) -> bool:
         return False
     name = payload.get("name") or payload.get("tool") or payload.get("tool_name")
     return isinstance(name, str) and bool(_IMAGE_TOOL.search(name))
+
+
+def _image_tool_call(event: dict[str, Any]) -> dict[str, Any] | None:
+    payload = event.get("payload")
+    if not isinstance(payload, dict):
+        return None
+    arguments = payload.get("arguments") or payload.get("args") or payload.get("input")
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except ValueError:
+            return None
+    if not isinstance(arguments, dict):
+        return None
+    call = {key: arguments[key] for key in ("prompt", "size", "quality") if key in arguments}
+    return call

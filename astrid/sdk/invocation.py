@@ -2788,7 +2788,7 @@ def _kernel_invoke(
                 continue
             if not isinstance(reference, Mapping):
                 raise CapabilityValidationError(f"{name} requires a managed image descriptor")
-            digest = str(reference.get("digest") or "").removeprefix("sha256:")
+            digest = str(reference.get("digest") or reference.get("object_id") or "").removeprefix("sha256:")
             if not re.fullmatch(r"[0-9a-f]{64}", digest):
                 raise CapabilityValidationError(f"{name} requires a managed SHA-256 digest")
             canonical_digest = "sha256:" + digest
@@ -2796,7 +2796,23 @@ def _kernel_invoke(
                 raise CapabilityValidationError("Codex reference roles must use distinct images")
             seen_reference_digests.add(canonical_digest)
             codex_reference_digests.append(canonical_digest)
+        extra_refs = request_inputs.get("extra_refs") or []
+        if not isinstance(extra_refs, list):
+            raise CapabilityValidationError("extra_refs must be an ordered list of managed image descriptors")
+        for index, reference in enumerate(extra_refs):
+            if not isinstance(reference, Mapping):
+                raise CapabilityValidationError(f"extra_refs[{index}] must be a managed image descriptor")
+            digest = str(reference.get("digest") or reference.get("object_id") or "").removeprefix("sha256:")
+            if not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise CapabilityValidationError(f"extra_refs[{index}] requires a managed SHA-256 digest")
+            canonical_digest = "sha256:" + digest
+            if canonical_digest in seen_reference_digests:
+                raise CapabilityValidationError("Codex reference roles must use distinct images")
+            seen_reference_digests.add(canonical_digest)
+            codex_reference_digests.append(canonical_digest)
         if codex_reference_digests:
+            if len(codex_reference_digests) > 4:
+                raise CapabilityValidationError("Codex accepts at most four ordered reference images")
             codex_reference_set = set(codex_reference_digests)
             input_manifest = [
                 digest for digest in input_manifest

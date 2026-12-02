@@ -77,6 +77,22 @@ API parameters. The adapter folds them into natural language (for example,
 wide 3:2, high fidelity, transparent background). Aspect ratio is often
 honored, but exact pixels and true alpha are not guaranteed.
 
+Codex image calls accept `prompt_mode` (`agent`, the default, or `verbatim`):
+
+```sh
+astrid generate image --model flux-dev --mode t2i --execution codex \
+  --input prompt_mode=verbatim --prompt 'A red bicycle, side view.'
+```
+
+In `verbatim` mode Codex is instructed to call the image tool once, pass the
+prompt text unchanged, and make no other tool calls. Add up to four total
+ordered references with `--edit`/`--image-ref`, the declared `style_ref` and
+`brand_ref` inputs, or repeat `--ref`. An extra reference may include a role:
+`--ref 'look.png role=painted color palette'`. In verbatim mode the role lines
+precede the prompt as a short preamble, and the prompt text itself remains
+unchanged. Managed runs record the image tool's actual prompt and arguments in
+the result metadata and temporary `codex-session.json` receipt.
+
 ## Escape hatch
 
 **For LoRAs, IP-adapter, controlnet, custom samplers, and exotic conditioning,
