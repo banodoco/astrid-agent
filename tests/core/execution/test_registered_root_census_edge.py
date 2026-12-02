@@ -109,3 +109,15 @@ def test_registered_root_edge_resolution_preserves_refusals(census, fault):
             census[300] = groups._ProcessInfo(300, 1, 300, BIRTH.replace("ticks:100", "ticks:150"), uid=501, session=300)
     assert not groups._registered_census_complete(census, 100, BIRTH, clocks=clocks,
                                                  groups={100}, sessions={100})
+
+
+def test_scoped_root_edge_requires_explicit_registration(census):
+    assert not groups._scoped_linux_census_complete(
+        census, {(100, BIRTH)}, {(100, BIRTH): dict(CLOCK)}, groups={100}, sessions={100})
+
+
+def test_registered_root_edge_never_excludes_observers_own_edge(census):
+    census.observer = {"pid": 100, "birth": BIRTH, "clock": dict(CLOCK),
+                       "pgid": 100, "session": 100}
+    assert not groups._registered_census_complete(
+        census, 100, BIRTH, clocks={(100, BIRTH): dict(CLOCK)}, groups={100}, sessions={100})

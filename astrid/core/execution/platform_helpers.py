@@ -180,7 +180,7 @@ def _read_linux_clock() -> dict[str, Any] | None:
         return None
 
 
-def _scoped_linux_census_complete(snapshot, births, clocks, *, groups=(), sessions=()) -> bool:
+def _scoped_linux_census_complete(snapshot, births, clocks, *, groups=(), sessions=(), registered_root=None) -> bool:
     """Qualify all unresolved and observer-excluded rows for this launch."""
     from .process_group import _census_complete
 
@@ -196,10 +196,10 @@ def _scoped_linux_census_complete(snapshot, births, clocks, *, groups=(), sessio
     if not unresolved:
         return False  # An unexplained partial result cannot be excluded.
     return _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved,
-                                         groups=groups, sessions=sessions)
+                                         groups=groups, sessions=sessions, registered_root=registered_root)
 
 
-def _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved, *, groups=(), sessions=()) -> bool:
+def _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved, *, groups=(), sessions=(), registered_root=None) -> bool:
     """Check specified unresolved rows; this alone never certifies a census."""
     from .process_group import _clock_for_birth, linux_birth_scope
 
@@ -230,6 +230,13 @@ def _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved, *, group
                 or row.get("kind") not in {"live", "exited"}):
             return False
         if pid in owned:
+            # General launch coverage cannot waive an owned inbound edge.
+            # Only registered-group recovery supplies this exact root, and an
+            # observer still cannot certify its own cleanup through the edge.
+            observer = getattr(snapshot, "observer", None)
+            if (registered_root not in births or registered_root[0] != pid
+                    or (isinstance(observer, Mapping) and observer.get("pid") in owned)):
+                return False
             # The live launch itself remains an obligation. Only its already
             # classified inbound edge can be resolved here; its outside parent
             # is still checked against every launch by this same loop.

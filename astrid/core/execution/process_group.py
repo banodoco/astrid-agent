@@ -330,7 +330,7 @@ def _registered_census_complete(snapshot, pid, birth, *, clocks=None, groups=(),
     if original.get((pid, birth)) is None:
         return _observer_census_complete(snapshot)
     return _scoped_linux_census_complete(
-        snapshot, {(pid, birth)}, original, groups=groups, sessions=sessions,
+        snapshot, {(pid, birth)}, original, groups=groups, sessions=sessions, registered_root=(pid, birth),
     )
 
 
