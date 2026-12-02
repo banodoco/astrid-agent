@@ -65,6 +65,8 @@ _SAFE_BASE_ENV = frozenset(
         "PWD",
         "SHELL",
         "TMPDIR",
+        "XDG_CACHE_HOME",
+        "NODE_EXTRA_CA_CERTS",
         "USER",
         "USERNAME",
         "VIRTUAL_ENV",
