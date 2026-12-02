@@ -311,7 +311,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--detail",
         action="store_true",
         default=False,
-        help="use enlarged frame, waveform, and text panels for focused review",
+        help="contact: show shot, word, plan, and layer annotations; filmstrip: enlarge focused panels",
     )
     parser.add_argument(
         "--format",
