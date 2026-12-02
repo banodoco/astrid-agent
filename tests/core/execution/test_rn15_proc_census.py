@@ -913,3 +913,27 @@ def test_owner_reaped_root_transition_allows_only_one_verified_refresh(tmp_path,
     assert not groups._tree_census_complete(process, initial)
     if fault == "owner-reaps":
         assert process.returncode == 7 and polls
+
+
+@pytest.mark.parametrize("fault", [None, "no-private-launch", "native-session", "owned-parent",
+                                   "unverified-edge", "namespace-changed", "ordinary-session"])
+def test_young_namespace_denied_worker_requires_disjoint_session_coordinates(monkeypatch, fault):
+    from astrid.core.execution import platform_helpers as helpers
+    snapshot = _scoped_snapshot()
+    snapshot.unknown.clear()
+    snapshot.identity_unavailable[20] = "Linux PID namespace observation unavailable"
+    snapshot.topology[20].update(start_ticks="101", parent_pid=2, process_group=0, session_id=0)
+    if fault == "owned-parent":
+        snapshot.topology[20]["parent_pid"] = 100
+    if fault == "unverified-edge":
+        snapshot.unverified_parents = frozenset({20})
+    if fault == "ordinary-session":
+        snapshot.topology[20]["session_id"] = 23
+    monkeypatch.setattr(helpers, "_read_linux_clock", lambda: None if fault == "namespace-changed" else _SCOPE_CLOCK)
+    monkeypatch.setattr(helpers.platform, "process_group", lambda pid: 0)
+    monkeypatch.setattr(helpers.platform, "session_id", lambda pid: 23 if fault == "native-session" else 0)
+    complete = groups._scoped_linux_census_complete(
+        snapshot, {(100, _BOUND)}, {(100, _BOUND): _SCOPE_CLOCK}, groups={100}, sessions={100},
+        private_launch=None if fault == "no-private-launch" else 100)
+    assert complete is (fault is None)
+    assert 20 in snapshot.identity_unavailable

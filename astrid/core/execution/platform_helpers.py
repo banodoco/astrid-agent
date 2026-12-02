@@ -181,7 +181,7 @@ def _read_linux_clock() -> dict[str, Any] | None:
 
 
 def _scoped_linux_census_complete(snapshot, births, clocks, *, groups=(), sessions=(),
-                                  late_absence=False, diagnostic=None) -> bool:
+                                  late_absence=False, diagnostic=None, private_launch=None) -> bool:
     """Qualify all unresolved and observer-excluded rows for this launch."""
     from .process_group import _census_complete
 
@@ -205,7 +205,8 @@ def _scoped_linux_census_complete(snapshot, births, clocks, *, groups=(), sessio
     # is tested at the coverage decision, never during observer classification.
     return _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved,
                                          groups=groups, sessions=sessions, late_absence=late_absence,
-                                         **({"diagnostic": diagnostic} if diagnostic is not None else {}))
+                                         **({"diagnostic": diagnostic} if diagnostic is not None else {}),
+                                         **({"private_launch": private_launch} if private_launch is not None else {}))
 
 
 def _late_appeared_linux_row_absent(snapshot, pid, owned, *, groups=(), sessions=(), diagnostic=None) -> bool:
@@ -296,8 +297,29 @@ def _late_appeared_linux_row_absent(snapshot, pid, owned, *, groups=(), sessions
         return refuse("native-probe-error")
 
 
+def _kernel_worker_outside_private_session(snapshot, pid, row, clock):
+    """A child of a visible session leader inherits a visible session ID.
+
+    setsid can replace it only with the caller's own (also visible) PID.
+    Require the census and both kernel queries to agree on zero coordinates.
+    This proof is scoped to absence and supplies no process identity.
+    """
+    if (row["kind"] != "live" or row["parent_pid"] != 2
+            or row["process_group"] != 0 or row["session_id"] != 0
+            or snapshot.identity_unavailable.get(pid) != "Linux PID namespace observation unavailable"
+            or pid in snapshot or pid in snapshot.exited or pid in snapshot.unknown
+            or pid in snapshot.unverified_parents or pid in snapshot.outside_scope
+            or _read_linux_clock() != clock):
+        return False
+    try:
+        return (platform.process_group(pid) == 0 and platform.session_id(pid) == 0
+                and _read_linux_clock() == clock)
+    except (OSError, ValueError):
+        return False
+
+
 def _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved, *, groups=(), sessions=(),
-                                  late_absence=False, diagnostic=None) -> bool:
+                                  late_absence=False, diagnostic=None, private_launch=None) -> bool:
     """Check specified unresolved rows; this alone never certifies a census."""
     from .process_group import _clock_for_birth, linux_birth_scope
 
@@ -406,8 +428,12 @@ def _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved, *, group
             return row_refuse("invalid-topology")
         tick = row.get("start_ticks")
         if (not isinstance(tick, str) or not tick.isascii() or not tick.isdigit()
-                or int(tick) >= oldest or row["parent_pid"] in owned
-                or row["process_group"] in groups or row["session_id"] in sessions):
+                or row["parent_pid"] in owned or row["process_group"] in groups
+                or row["session_id"] in sessions):
+            return row_refuse("age-or-owned-private-relation")
+        if int(tick) >= oldest and not (private_launch in owned and private_launch in groups
+                                      and private_launch in sessions
+                                      and _kernel_worker_outside_private_session(snapshot, pid, row, clock)):
             return row_refuse("age-or-owned-private-relation")
         live = snapshot.get(pid)
         if live is not None:
