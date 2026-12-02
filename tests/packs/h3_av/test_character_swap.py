@@ -898,7 +898,7 @@ def test_resolved_job_retains_authored_continuation_strength(tmp_path):
     from vibecomfy.cli_loader import load_workflow_any
     graph = load_workflow_any(result["workflow"]["workflow.py"]["path"]).compile("api", run_inputs=result["workflow_inputs"])
     context_id, context = next((key, row) for key, row in graph.items()
-                               if row["class_type"] == "MiniMaxH3StartMaskedContext")
+                               if row["class_type"] == "MiniMaxH3ExistingVideoMaskedContext")
     timing = result["continuation_timing"]
     assert context["inputs"]["context_length"] == timing["context_frames"] == 39
     assert context["inputs"]["audio_feather_ticks"] == 8

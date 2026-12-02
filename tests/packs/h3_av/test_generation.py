@@ -429,6 +429,124 @@ def test_guide_phase_clock_provider_refusal_preserves_unphased_sealed_compile(tm
     assert not list((tmp_path / "refused").rglob("workflow.py"))
 
 
+@pytest.mark.parametrize("placement,delivered,picture_frame,sampled_picture,sampled_audio", [
+    ("prefix", 144, 130, 49, 62),
+    ("bridge", 222, 130, 49, 140),
+    ("insert", 141, 20, 20, 140),
+])
+def test_guide_phase_joined_placements_keep_native_mapping_and_unphased_fast_path(
+        tmp_path, placement, delivered, picture_frame, sampled_picture, sampled_audio):
+    """Public phase admission reaches the accepted placement's shared sampler."""
+    from copy import deepcopy
+    import subprocess
+    from vibecomfy.cli_loader import load_workflow_any
+    from astrid.packs.h3_av.shared.stages import _resolved_job_view
+
+    source, picture, sound = (tmp_path / name for name in ("source.mkv", "guide.png", "guide.wav"))
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=blue:s=64x32:r=24",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-frames:v", "120",
+        "-t", "5", "-c:v", "ffv1", "-c:a", "pcm_s16le", str(source),
+    ], check=True, capture_output=True)
+    Image.new("RGB", (64, 32), "green").save(picture)
+    _reference_media(sound, "audio")
+    raw = {"version": 2, "duration": str(Fraction(delivered, 24)), "prompt": "Continue the scene.",
+           "output": {"size": [64, 32]}, "settings": {"turbo": {"enabled": False}}, "media": [
+               {"id": "owner", "asset": "source", "role": "timeline", "modality": "video",
+                "at": {"frame": 51 if placement == "insert" else 0},
+                "range": [{"frame": 0}, {"frame": 39 if placement == "insert" else 120}]}]}
+    if placement == "prefix":
+        raw["continuation"] = True  # Exercise the returned native-prefix canvas guard.
+    elif placement == "bridge":
+        raw["media"].append({"id": "right", "asset": "source", "role": "timeline", "modality": "video",
+                             "at": {"frame": 183}, "range": [{"frame": 0}, {"frame": 39}]})
+    raw["media"].extend([
+        {"id": "picture", "asset": "picture", "role": "guide", "modality": "image", "at": {"frame": picture_frame}},
+        {"id": "sound", "asset": "sound", "role": "guide", "modality": "audio", "at": {"frame": delivered - 1}},
+    ])
+    assets = {"source": str(source), "picture": str(picture), "sound": str(sound)}
+    results = {}
+    stable_bindings = None
+    for mode in ("implicit", "full", "phased"):
+        authored = deepcopy(raw)
+        if mode != "implicit":
+            for guide, phase in zip(authored["media"][-2:], [[0, 0.2], [0.3, 1]]):
+                guide["phase"] = phase if mode == "phased" else [0, 1]
+        prepared = prepare_request(normalize_request(authored), asset_map=assets)
+        before = deepcopy(prepared)
+        compiled = compile_preparation(prepared, out_dir=tmp_path / mode)
+        assert prepared == {**before, "compiled": {
+            "manifest_path": compiled["manifest_path"], "compilation_digest": compiled["compilation_digest"]}}
+        workflow = load_workflow_any(compiled["workflow"]["workflow.py"]["path"])
+        if stable_bindings is None:
+            stable_bindings = compiled["workflow_inputs"]
+        assert set(compiled["workflow_inputs"]) == set(stable_bindings)
+        # The same public assets bind all three emitted graphs; output-directory
+        # differences are not changes to their unphased graph structure.
+        api = workflow.compile("api", run_inputs=stable_bindings)
+        results[mode] = prepared, compiled, api
+        view = _resolved_job_view(prepared, compiled)
+        assert view["guides"] == prepared["job"]["guides"]
+        assert [row["resolved_frame"] for row in view["guides"]] == [picture_frame, delivered - 1]
+        assert [row["phase"] for row in view["guides"]] == (
+            [[0, 0.2], [0.3, 1]] if mode == "phased" else [[0, 1], [0, 1]])
+        assert compiled["contribution_snapshot_digest"] == prepared["job"]["contribution_snapshot"]["digest"]
+        assert api[f"{placement}_context"]["inputs"]["latent"] == ["target", 1]
+        sampler = next(row for row in api.values() if row["class_type"] == "SamplerCustomAdvanced")
+        assert sampler["inputs"]["latent_image"] == [f"{placement}_context", 0]
+        assert compiled["socket_assembly"]["frame_map"][sampled_picture] == picture_frame
+        assert compiled["socket_assembly"]["frame_map"][sampled_audio] == delivered - 1
+        assert not any(row["class_type"] == "NKDMiniMaxGuides" for row in api.values())
+
+    plain_job, plain_compiled, plain_api = results["implicit"]
+    phased_job, phased_compiled, phased_api = results["phased"]
+    assert results["full"][2] == plain_api
+    assert not any(row["class_type"] == "ConditioningSetTimestepRange" for row in plain_api.values())
+    ranges = [phased_api[f"guide_phase_{index}"]["inputs"] for index in range(3)]
+    assert [(row["start"], row["end"]) for row in ranges] == [
+        (0, 0.1999994450804115), (0.2, 0.29999974071971025), (0.3, 1)]
+    assert [_phase_chain(phased_api, row["conditioning"])[0] for row in ranges] == [
+        [(sampled_picture, "image")], [], [(sampled_audio, "audio")]]
+    assert all(_phase_chain(phased_api, row["conditioning"])[1] == ["target", 0] for row in ranges)
+    audio = next(row["inputs"] for row in phased_api.values()
+                 if row["class_type"] == "MiniMaxH3AddGuide" and "audio" in row["inputs"])
+    assert phased_api[audio["audio"][0]]["inputs"]["duration"] == 1 / 40
+    assert phased_compiled["socket_assembly"]["frame_map"] == plain_compiled["socket_assembly"]["frame_map"]
+    for key in ("placed", "conditioning", "grants", "canvas", "prompt", "sampling", "model", "branches"):
+        assert phased_job["job"][key] == plain_job["job"][key]
+    for node_id in ("target", "model", "schedule", "sampler", "noise", f"{placement}_context"):
+        assert phased_api[node_id] == plain_api[node_id]
+
+
+def test_guide_phase_joined_frame_hold_stays_active_without_new_authored_occurrences(tmp_path):
+    from tests.packs.h3_av.test_socket_assembly import _api
+
+    image = tmp_path / "still.png"
+    Image.new("RGB", (64, 64), "red").save(image)
+    raw = {"version": 2, "duration": 3, "prompt": "Animate", "output": {"size": [64, 64]}, "media": [
+        {"id": "soft-first", "asset": "still", "role": "guide", "modality": "image",
+         "at": {"frame": 17}, "phase": [0, 0.2]},
+        {"id": "exact", "asset": "still", "role": "timeline", "modality": "image",
+         "at": {"frame": 61}, "hold": "frame"}]}
+    prepared = prepare_request(normalize_request(raw), asset_map={"still": str(image)})
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    api = _api(compiled)
+    ranges = [api[f"guide_phase_{index}"]["inputs"] for index in range(2)]
+    assert [(row["start"], row["end"]) for row in ranges] == [(0, 0.1999994450804115), (0.2, 1)]
+    assert [_phase_chain(api, row["conditioning"])[0] for row in ranges] == [
+        [(17, "image"), (61, "image")], [(61, "image")]]
+    held = [row["inputs"] for row in api.values()
+            if row["class_type"] == "MiniMaxH3AddGuide" and row["inputs"]["frame_idx"] == 61]
+    assert len(held) == 2 and held[0]["image"] == held[1]["image"]
+    assert api[held[0]["image"][0]]["class_type"] == "LoadImage"
+    assert all(row["latent"] == ["target", 1] for row in held)
+    assert [row["occurrence"] for row in prepared["job"]["guides"]] == ["occurrence-1"]
+    assert [row["phase"] for row in prepared["job"]["guides"]] == [[0, 0.2]]
+    assert [row["occurrence"] for row in prepared["job"]["placed"]] == ["occurrence-2"]
+    assert len(prepared["occurrence_bindings"]) == 2
+    assert prepared["job"]["conditioning"] == []
+
+
 def _compile_admitted_request(request, files: dict[str, Path], destination: Path) -> dict:
     prepared = prepare_request(request, asset_map={name: str(path) for name, path in files.items()})
     return compile_preparation(prepared, out_dir=destination)
