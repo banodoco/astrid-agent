@@ -414,6 +414,8 @@ def _registered_group_census_complete(snapshot, pid, birth, *, clocks=None, call
             scope_clock = getattr(snapshot, "topology_clock", None)
             obligations = set(outside) | set(unknown) | set(edges) | set(unavailable)
             missing_topology = nonolder = private = 0
+            nonolder_denied = nonolder_parent_edge = nonolder_same_tick = 0
+            native_unknown = getattr(getattr(snapshot, "native_snapshot", None), "unknown", {})
             for row_pid in obligations:
                 row = topology.get(row_pid)
                 if not isinstance(row, Mapping):
@@ -424,6 +426,9 @@ def _registered_group_census_complete(snapshot, pid, birth, *, clocks=None, call
                         and ticks.isascii() and ticks.isdigit()
                         and int(ticks) >= int(scope[0])):
                     nonolder += 1
+                    nonolder_same_tick += int(ticks) == int(scope[0])
+                    nonolder_denied += native_unknown.get(row_pid) == "Linux PID namespace observation unavailable"
+                    nonolder_parent_edge += outside.get(row_pid) == "unverified parent edge"
                 if pid in (row.get("parent_pid"), row.get("process_group"), row.get("session_id")):
                     private += 1
             record = {
@@ -442,6 +447,9 @@ def _registered_group_census_complete(snapshot, pid, birth, *, clocks=None, call
                 "outside": len(outside), "unknown": len(unknown),
                 "edges": len(edges), "unavailable": len(unavailable),
                 "missing_topology": missing_topology,
+                "nonolder_denied": nonolder_denied,
+                "nonolder_parent_edge": nonolder_parent_edge,
+                "nonolder_same_tick": nonolder_same_tick,
                 "nonolder": nonolder, "private_or_child": private,
             }
             print(json.dumps(record, sort_keys=True), file=sys.stderr, flush=True)
