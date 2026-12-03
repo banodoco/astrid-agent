@@ -304,7 +304,7 @@ def test_the_reset_reads_the_data_root_override_like_pod_bootstrap(tmp_path, mon
                         ready=pod / "ready.json", active=pod / "active.json")
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="pod lock uses Linux flock")
+@pytest.mark.linux_native
 def test_reset_keeps_legacy_lock_inode_and_writes_private_state(tmp_path):
     lock = tmp_path / "reset.lock"
     lock.touch(mode=0o644)

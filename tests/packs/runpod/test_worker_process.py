@@ -995,13 +995,27 @@ def test_provisioning_never_transfers_existing_root_owned_lock_files(tmp_path, m
     assert fence.read_bytes() == b"fenced"
 
 
-@pytest.mark.skipif(sys.platform != "linux" or os.geteuid() != 0, reason="root first-boot fixture")
+@pytest.mark.linux_native
 def test_allocation_owner_store_refuses_missing_replaced_and_foreign_state(tmp_path, monkeypatch):
     from astrid.packs.runpod import pod_account
 
     directory = tmp_path / "owners"
     monkeypatch.setattr(pod_account, "OWNERSHIP_ROOT", str(directory))
     monkeypatch.setattr(pod_account, "OWNER_RECORD", tmp_path / "owner.json")
+    monkeypatch.setattr(pod_account, "WORKER_UID", os.getuid())
+    monkeypatch.setattr(pod_account, "WORKER_GID", os.getgid())
+    # Model the image-installed marker owner while keeping the allocation,
+    # directory generation, file modes and replacement operations real.
+    original_lstat = Path.lstat
+    def image_lstat(path):
+        info = original_lstat(path)
+        if path == pod_account.OWNER_RECORD:
+            fields = list(info)
+            fields[stat.ST_UID] = 0
+            return os.stat_result(fields)
+        return info
+
+    monkeypatch.setattr(Path, "lstat", image_lstat)
     pod_account._publish_owner_store("pod-a")
     pod_account.verify_owner_store("pod-a")
     with pytest.raises(RuntimeError, match="allocation"):
