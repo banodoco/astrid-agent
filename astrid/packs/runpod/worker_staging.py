@@ -347,6 +347,13 @@ class RunPodPreparationTransport:
         self.pod = pod
         self.timeout_seconds = timeout_seconds
 
+    async def _check_transport(self):
+        import asyncio
+        from .scoped_engine import require_scope
+
+        if getattr(getattr(self.pod, "config", None), "transport", None) == "https":
+            await asyncio.to_thread(require_scope, self.pod, timeout=self.timeout_seconds)
+
     async def _run_json_program(
         self, program: str, args: list[str], *, python: str = "python3",
         timeout_seconds: float | None = None
@@ -365,6 +372,7 @@ class RunPodPreparationTransport:
             f"{shlex.quote(python)} -X utf8 -c {shlex.quote(wrapper)} "
             f"{shlex.quote(encoded_program)} {shlex.quote(payload)}"
         )
+        await self._check_transport()
         code, stdout, stderr = await self.pod.exec_ssh(command, timeout=timeout_seconds or self.timeout_seconds)
         if code != 0:
             raise WorkerPreparationError(
@@ -479,6 +487,7 @@ class RunPodPreparationTransport:
         )
 
     async def upload_path(self, local_path: Path, remote_path: str) -> None:
+        await self._check_transport()
         parent = str(PurePosixPath(remote_path).parent)
         code, stdout, stderr = await self.pod.exec_ssh(
             f"mkdir -p -- {shlex.quote(parent)}", timeout=self.timeout_seconds

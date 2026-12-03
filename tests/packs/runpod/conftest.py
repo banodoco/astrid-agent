@@ -11,6 +11,42 @@ _RUNPOD_LIFECYCLE_AVAILABLE = importlib.util.find_spec("runpod_lifecycle") is no
 _INSTALL = 'pip install -e ".[dev]" (the dev extra pins runpod-lifecycle to a public Git revision)'
 
 
+FIXTURE_CONTROL = "worker-control-v1." + "e" * 64
+
+
+def scope_response(request, token):
+    import httpx
+    from astrid.packs.runpod import scoped_engine
+
+    nonce = request.url.path.removeprefix(scoped_engine.SCOPE_ROUTE)
+    assert request.headers["Authorization"] == scoped_engine._challenge(token, nonce)
+    return httpx.Response(200, json=scoped_engine._scope_evidence(token, nonce, scoped_engine.TOKEN_FILE))
+
+
+def scope_http(token):
+    import httpx
+
+    def reply(request):
+        return scope_response(request, token)
+
+    return httpx.Client(base_url="http://localhost", transport=httpx.MockTransport(reply),
+                        headers={"Authorization": "Bearer " + token})
+
+
+def reply_to_scope(handler):
+    import json
+    from astrid.packs.runpod import scoped_engine
+
+    nonce = handler.path.removeprefix(scoped_engine.SCOPE_ROUTE)
+    assert nonce != handler.path
+    assert handler.headers["Authorization"] == scoped_engine._challenge(FIXTURE_CONTROL, nonce)
+    body = json.dumps(scoped_engine._scope_evidence(FIXTURE_CONTROL, nonce, scoped_engine.TOKEN_FILE)).encode()
+    handler.send_response(200)
+    handler.send_header("Content-Length", str(len(body)))
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
 def workload_payload(command):
     """Simulate the dedicated account for the in-memory command transport."""
     import shlex
@@ -29,7 +65,7 @@ def pod_watchdog_transport(request: pytest.FixtureRequest, monkeypatch: pytest.M
 
     from astrid.packs.runpod.remote_placement import _HttpsOps
 
-    token = "test-only-" + "x" * 40
+    token = FIXTURE_CONTROL
     if "retained" in request.fixturenames:
         # The complete pod fixture installs its own transport and captures the
         # real bounded caller for its deadline/cancellation regressions.
@@ -38,6 +74,7 @@ def pod_watchdog_transport(request: pytest.FixtureRequest, monkeypatch: pytest.M
     class Transport:
         def __init__(self, pod_id, https_token, *, deadline=None):
             assert pod_id
+            self.http = scope_http(https_token)
 
         def publish_watchdog(self, deadline, generation):
             return 1, "pod_watchdog:termination_unknown\n", ""
@@ -60,6 +97,7 @@ def acknowledged_watchdog(monkeypatch, pod_watchdog_transport):
 
     class Transport:
         def __init__(self, pod_id, https_token, *, deadline=None):
+            self.http = scope_http(https_token)
             assert pod_id and https_token == pod_watchdog_transport
 
         def publish_watchdog(self, deadline, generation):
@@ -88,7 +126,7 @@ def lease_https_transport(request: pytest.FixtureRequest, monkeypatch: pytest.Mo
 
     case = request.getfixturevalue("lease_selection_case")
     config = case.owner.config_factory
-    token = "test-only-" + "x" * 40
+    token = FIXTURE_CONTROL
 
     def https_config(offer):
         values = vars(config(offer)).copy()
@@ -104,6 +142,7 @@ def lease_https_transport(request: pytest.FixtureRequest, monkeypatch: pytest.Mo
         def __init__(self, pod_id, https_token, *, deadline=None):
             assert any(pod["id"] == pod_id for pod in case.pods)
             assert https_token == token
+            self.http = scope_http(https_token)
 
         def publish_watchdog(self, deadline, generation):
             return 0, "", ""

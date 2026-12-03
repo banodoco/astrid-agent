@@ -1143,6 +1143,9 @@ class _HttpsOps:
             args = (worker_command(args[0]), *args[1:])
         transport = self._transport()
         try:
+            from .scoped_engine import require_client_scope
+            budget = 10 if self.deadline is None else max(0.001, self.deadline - time.monotonic())
+            require_client_scope(transport, timeout=budget)
             http = getattr(transport, "http", None)
             if self.cancelled is not None and http is not None:
                 def before_request(request: Any) -> None:

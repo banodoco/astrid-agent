@@ -5,6 +5,8 @@ import json
 import time
 
 import pytest
+
+from tests.packs.runpod.conftest import FIXTURE_CONTROL, reply_to_scope
 from runpod_lifecycle.https import HttpsPodTransport as _CheckpointTransport
 
 from astrid.core.execution.machine_run import run_on_machine
@@ -267,6 +269,8 @@ def test_earlier_observer_deadline_reason_is_retained_in_receipt(machine_case, m
     entered, unblock = Event(), Event()
 
     class Stalled(BaseHTTPRequestHandler):
+        do_GET = reply_to_scope
+
         def do_POST(self):
             self.rfile.read(int(self.headers.get("Content-Length", "0")))
             entered.set()
@@ -280,7 +284,7 @@ def test_earlier_observer_deadline_reason_is_retained_in_receipt(machine_case, m
     Thread(target=server.serve_forever, daemon=True).start()
     monkeypatch.setattr(_HttpsOps, "_bounded_call", c.real_bounded_call)
     deadline = time.monotonic() + 3
-    original_ops = _HttpsOps("pod1", "x" * 32, deadline=deadline,
+    original_ops = _HttpsOps("pod1", FIXTURE_CONTROL, deadline=deadline,
                              base_url=f"http://127.0.0.1:{server.server_port}")
     lease.claim.ops = original_ops
     try:
@@ -388,6 +392,8 @@ def test_success_checkpoint_verification_does_not_hold_owner_lock_during_stalled
     requests = []
 
     class Stalled(BaseHTTPRequestHandler):
+        do_GET = reply_to_scope
+
         def do_POST(self):
             length = int(self.headers.get("Content-Length", "0"))
             request_body = self.rfile.read(length)
@@ -420,7 +426,7 @@ def test_success_checkpoint_verification_does_not_hold_owner_lock_during_stalled
         return original_bounded(ops, deadline, abort_event=abort_event)
 
     monkeypatch.setattr(_HttpsOps, "bounded", bounded)
-    lease.claim.ops = _HttpsOps("pod1", "x" * 32,
+    lease.claim.ops = _HttpsOps("pod1", FIXTURE_CONTROL,
                                 base_url=f"http://127.0.0.1:{server.server_port}")
     # The fixture replaces the parent transport with its in-memory pod. Keep
     # this one observer on localhost even on the unbounded baseline path.

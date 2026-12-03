@@ -729,6 +729,10 @@ class RunPodWorkerProcessTransport:
             binding["account_ref"] != self.account_ref or binding["pod_id"] != self.pod.id
         ):
             raise WorkerProcessError("selected provider/account/pod differs from the SSH transport")
+        if operation == "launch" or getattr(getattr(self.pod, "config", None), "transport", None) == "https":
+            from .scoped_engine import require_scope
+
+            await asyncio.to_thread(require_scope, self.pod, timeout=self.timeout_seconds)
         wrapper = (
             "import base64,json,sys; sys.path.insert(0,sys.argv[1]); "
             "from astrid.packs.runpod.worker_process import remote_dispatch; "
@@ -769,6 +773,9 @@ class RunPodWorkerProcessTransport:
 
     async def upload_private(self, local_path: Path, remote_path: str) -> None:
         if getattr(getattr(self.pod, "config", None), "transport", "ssh") == "https":
+            from .scoped_engine import require_scope
+
+            await asyncio.to_thread(require_scope, self.pod, timeout=self.timeout_seconds)
             try:
                 await self.pod.put_file(local_path, remote_path, reserved=True)
             except Exception:

@@ -9,6 +9,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.packs.runpod.conftest import FIXTURE_CONTROL, reply_to_scope, scope_http
+
 from astrid.packs.runpod import failure_diagnostics as fd
 from astrid.packs.runpod import machine as rm
 
@@ -168,6 +170,7 @@ def test_failure_observer_uses_one_scoped_transport_deadline(monkeypatch):
 
     class Transport:
         def __init__(self, pod_id, token, *, deadline=None):
+            self.http = scope_http(token)
             seen.append((pod_id, deadline))
         def execute_command(self, command, timeout):
             return 0, "ok", ""
@@ -176,7 +179,7 @@ def test_failure_observer_uses_one_scoped_transport_deadline(monkeypatch):
 
     monkeypatch.setattr(https, "HttpsPodTransport", Transport)
     monkeypatch.setattr(_HttpsOps, "_bounded_call", _HttpsOps._call_direct)
-    original = _HttpsOps("pod-1", "private-token")
+    original = _HttpsOps("pod-1", FIXTURE_CONTROL)
     observer = original.bounded(10**12)
     assert observer.exec("status", 12) == (0, "ok", "")
     assert seen == [("pod-1", 10**12)] and original.deadline is None
@@ -194,6 +197,8 @@ def test_real_https_slow_drip_is_killed_at_outer_deadline(mode):
         def do_POST(self):
             self.do_GET()
         def do_GET(self):
+            if self.path.startswith("/astrid/worker-engine-scope/"):
+                return reply_to_scope(self)
             if mode == 'route_retry':
                 self.send_response(404)
                 self.send_header('Content-Length', '0')
@@ -215,7 +220,7 @@ def test_real_https_slow_drip_is_killed_at_outer_deadline(mode):
     server = ThreadingHTTPServer(('127.0.0.1', 0), Drip)
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    token = 'private-token-' + 'x' * 32
+    token = FIXTURE_CONTROL
     children_before = {child.pid for child in multiprocessing.active_children()}
     try:
         start = time.monotonic()
@@ -250,6 +255,8 @@ def test_real_https_request_enters_then_observer_deadline_fences_result(mode):
             requests.append((self.path, body.get('path')))
             self.do_GET()
         def do_GET(self):
+            if self.path.startswith("/astrid/worker-engine-scope/"):
+                return reply_to_scope(self)
             entered.set()
             if mode == 'route_retry':
                 self.send_response(404)
@@ -275,7 +282,7 @@ def test_real_https_request_enters_then_observer_deadline_fences_result(mode):
     children_before = {child.pid for child in multiprocessing.active_children()}
     try:
         start = time.monotonic()
-        ops = _HttpsOps('pod1', 'x' * 32,
+        ops = _HttpsOps('pod1', FIXTURE_CONTROL,
                         base_url=f'http://127.0.0.1:{server.server_port}').bounded(start + 10)
         with pytest.raises(RemotePlacementError, match='deadline expired'):
             ops.job_poll('a' * 32)
@@ -329,7 +336,7 @@ def test_bounded_observer_rejects_malformed_or_late_child_frame(tmp_path, monkey
     monkeypatch.setattr(rp, '_bounded_https_call_child', _malformed_bounded_child)
     before = {child.pid for child in multiprocessing.active_children()}
     start = time.monotonic()
-    ops = rp._HttpsOps('pod1', 'x' * 32, deadline=start + 2)
+    ops = rp._HttpsOps('pod1', FIXTURE_CONTROL, deadline=start + 2)
     with pytest.raises(rp.RemotePlacementError) as caught:
         ops._bounded_call('detached_poll', mode, str(marker))
     assert marker.read_text() == mode  # The child reached the malformed IPC case.

@@ -330,6 +330,9 @@ class RunPodInstalledVibeComfySessionTransport(InstalledVibeComfySessionTranspor
             # These registry/receipt files fit one existing JSON chunk. Refuse
             # larger files instead of an unbounded download or Range fallback.
             _check(deadline)
+            from .scoped_engine import require_client_scope
+            require_client_scope(client, timeout=max(0.001, deadline - time.monotonic()))
+            _check(deadline)
             # Use the existing authenticated HTTP client without _request's
             # independent retry budget: all files share this caller deadline.
             response = client.http.request(

@@ -693,6 +693,16 @@ async def _get_provider_pod(pod_id: str, config: Any, *, name: str) -> Any:
 
 async def _wait_provider_ready(config: Any, pod: Any, timeout: int) -> Any:
     """Keep lifecycle's worker readiness checks, gating each control-plane poll."""
+    if getattr(config, "transport", None) == "https":
+        # wait_ready sends the full token on health requests, including on an
+        # attached/unpaid pod. Establish scope before that first request.
+        from .scoped_engine import require_client_scope
+        from .remote_placement import _HttpsOps
+        client = _HttpsOps(pod.id, config.https_token)._transport()
+        try:
+            await asyncio.to_thread(require_client_scope, client, timeout=timeout)
+        finally:
+            client.disconnect()
     status = getattr(pod, "status", None)
     if status is None:
         # Test/transport facades without provider status polling.

@@ -13,6 +13,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
+
+from tests.packs.runpod.conftest import FIXTURE_CONTROL, reply_to_scope, scope_response
 from runpod_lifecycle.https import CHUNK, HttpsPodTransport
 
 from astrid.core.execution.machine_run import MachineJob, MachineRunCancelled, run_on_machine
@@ -406,6 +408,8 @@ def test_paid_timer_drains_real_https_slow_drip_without_late_warm_settlement(mac
     entered = Event()
     requests, writes = [], []
     class Slow(BaseHTTPRequestHandler):
+        do_GET = reply_to_scope
+
         def do_POST(self):
             try:
                 body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
@@ -430,7 +434,7 @@ def test_paid_timer_drains_real_https_slow_drip_without_late_warm_settlement(mac
     server = ThreadingHTTPServer(("127.0.0.1", 0), Slow)
     Thread(target=server.serve_forever, daemon=True).start()
     monkeypatch.setattr(_HttpsOps, "_bounded_call", c.real_bounded_call)
-    lease.claim.ops = _HttpsOps("pod1", "x" * 32,
+    lease.claim.ops = _HttpsOps("pod1", FIXTURE_CONTROL,
                                base_url=f"http://127.0.0.1:{server.server_port}")
     monkeypatch.setattr(c.placement, "_canonical_installed",
                         lambda state, **kwargs: state.claim.ops.job_poll("d" * 32))
@@ -479,6 +483,8 @@ def test_exact_cleanup_has_its_own_finite_budget_and_keeps_pending_custody(machi
     entered = Event()
 
     class Slow(BaseHTTPRequestHandler):
+        do_GET = reply_to_scope
+
         def do_POST(self):
             entered.set()
             self.send_response(200)
@@ -498,7 +504,7 @@ def test_exact_cleanup_has_its_own_finite_budget_and_keeps_pending_custody(machi
     Thread(target=server.serve_forever, daemon=True).start()
     monkeypatch.setattr(remote_placement._HttpsOps, "_bounded_call", c.real_bounded_call)
     monkeypatch.setattr(worker_owner, "EXACT_CLEANUP_SECONDS", 10.0)
-    ops = remote_placement._HttpsOps("pod1", "x" * 32,
+    ops = remote_placement._HttpsOps("pod1", FIXTURE_CONTROL,
                                     base_url=f"http://127.0.0.1:{server.server_port}")
     monkeypatch.setattr(remote_placement, "connect_claimed_for_preparation",
                         lambda record: SimpleNamespace(ops=ops))
@@ -758,6 +764,8 @@ def test_cancel_during_shipping_stops_within_one_chunk_and_launches_nothing(mach
     original_transport = _HttpsOps._transport
 
     def upload(request):
+        if request.method == "GET" and request.url.path.startswith("/astrid/worker-engine-scope/"):
+            return scope_response(request, FIXTURE_CONTROL)
         if request.method == "POST" and request.url.path == "/uploads":
             metadata = json.loads(request.content)
             upload_id = f"{len(uploads) + 1:032x}"
@@ -779,9 +787,10 @@ def test_cancel_during_shipping_stops_within_one_chunk_and_launches_nothing(mach
     def transport(ops):
         if not armed:
             return original_transport(ops)
-        remote = HttpsPodTransport("pod1", "x" * 32, base_url="http://localhost")
+        remote = HttpsPodTransport("pod1", FIXTURE_CONTROL, base_url="http://localhost")
         remote.http.close()
-        remote.http = httpx.Client(base_url="http://localhost", transport=httpx.MockTransport(upload))
+        remote.http = httpx.Client(base_url="http://localhost", transport=httpx.MockTransport(upload),
+                                   headers={"Authorization": "Bearer " + FIXTURE_CONTROL})
         # Use the real chunk upload loop and request hooks; other operations stay on the fake pod.
         from tests.packs.runpod.conftest import workload_payload
         remote.execute_command = lambda command, timeout: c.pod.exec(workload_payload(command), timeout)

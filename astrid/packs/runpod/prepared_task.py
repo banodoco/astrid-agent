@@ -633,6 +633,10 @@ class _ProductionPreparedTaskRuntime:
             pod = _run_sync(get_pod(
                 str(claim["pod_id"]), config, name=str(claim.get("name") or claim["pod_id"]),
             ))
+        if not provider_only:
+            from .scoped_engine import require_scope
+
+            require_scope(pod, token_file=reference.readiness_profile_path.parent / "engine-bearer.token")
         preparation_transport = RunPodPreparationTransport(pod)
         session_owner = create_managed_session_owner(
             pod, session_ref=reference.session_ref, preparation_transport=preparation_transport,

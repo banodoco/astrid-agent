@@ -1736,6 +1736,9 @@ class RunPodRemoteWorkerPreparer:
         return WorkerProcessOwner(transport, binding)
 
     def _stage(self, reference: Any) -> dict[str, Any]:
+        from .scoped_engine import require_scope
+
+        require_scope(self.pod, token_file=reference.readiness_profile_path.parent / "engine-bearer.token")
         inputs = dict(self.staging_inputs)
         fixed = {
             "claim_handle_path": self.claim_handle_path,

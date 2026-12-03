@@ -10,6 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.packs.runpod.conftest import FIXTURE_CONTROL, scope_http
+
 from astrid.core.generation.interfaces import RunPodPreparationRequest
 from astrid.packs.runpod.prepared_task import PreparedWorkerError
 from tests.packs.runpod.test_remote_placement import FakePod, _provider, _wrapper, sources as sources
@@ -128,7 +130,7 @@ def retained(small_lease, sources, tmp_path, monkeypatch, request):
     monkeypatch.setattr(api, "get_pod_status", lambda *a: {"cost_per_hr": c.actual_rate})
     monkeypatch.setattr(runpod_lifecycle, "gpu_availability", availability)
     c.owner = module.broker_selection(
-        c.prefs, RunPodConfig(api_key="fake-only", transport="https", https_token="test-only-" + "x" * 40,
+        c.prefs, RunPodConfig(api_key="fake-only", transport="https", https_token=FIXTURE_CONTROL,
                              container_disk_gb=40), account_ref="account-a",
         data_root=tmp_path / "machine", compatibility=compatibility,
     )
@@ -255,6 +257,7 @@ def retained(small_lease, sources, tmp_path, monkeypatch, request):
         def __init__(self, pod_id, token, *, deadline=None):
             assert pod_id == "pod-1"
             assert token == https.read_token_file(c.read()["https_token_file"])
+            self.http = scope_http(token)
             self.deadline = deadline
             c.transport_deadlines.append(deadline)
         def execute_command(self, command, timeout):

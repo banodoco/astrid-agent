@@ -41,13 +41,29 @@ def http_pod(tmp_path, monkeypatch):
         thread.join(2)
 
 
-def test_staging_tree_probe_and_reserved_worker_credential_over_http(http_pod, tmp_path):
+@pytest.mark.linux_native
+def test_staging_tree_probe_and_reserved_worker_credential_over_http(tmp_path, monkeypatch):
+    from astrid.packs.runpod import pod_account, scoped_engine
+    from tests.packs.runpod.test_scoped_engine import nonroot_service
+
+    with nonroot_service() as (directory, _, port, control, _, uid, gid):
+        monkeypatch.setattr(pod_account, "WORKER_UID", uid)
+        monkeypatch.setattr(pod_account, "WORKER_GID", gid)
+        monkeypatch.setattr(scoped_engine, "TOKEN_FILE", directory / "engine" / "engine-bearer.token")
+        pod = Pod("localpod", "test", RunPodConfig(api_key="fixture", transport="https", https_token=control))
+        def transport():
+            return HttpsPodTransport("localpod", control, base_url=f"http://127.0.0.1:{port}", poll_interval=.01)
+        monkeypatch.setattr(pod, "https_transport", transport)
+        _exercise_scoped_staging(pod, tmp_path, directory)
+
+
+def _exercise_scoped_staging(http_pod, tmp_path, directory):
     source = tmp_path / "source"
     source.mkdir()
     (source / "hello.py").write_text("print('hello')\n")
     (source / "__pycache__").mkdir()
     (source / "__pycache__" / "skip").write_bytes(b"skip")
-    remote = tmp_path / "remote"
+    remote = directory / "remote"
     stage = RunPodPreparationTransport(http_pod)
     async def exercise():
         await stage.upload_path(source, str(remote))
@@ -58,7 +74,7 @@ def test_staging_tree_probe_and_reserved_worker_credential_over_http(http_pod, t
         worker = RunPodWorkerProcessTransport(http_pod, account_ref="test-account",
                                               source_root=str(Path(__file__).resolve().parents[3]),
                                               python_executable=sys.executable)
-        reserved = await worker.call("reserve_secret", {"operation_root": str(tmp_path / "private")})
+        reserved = await worker.call("reserve_secret", {"operation_root": str(directory / "private")})
         target = Path(reserved["path"])
         inode = target.stat().st_ino
         local = tmp_path / "credential"
@@ -207,13 +223,15 @@ def test_https_production_composition_selects_claim_token_and_cleanup_needs_no_s
     from astrid.packs.runpod import prepared_task
     from astrid.core.util.credentials_scope import CredentialsScope
     from runpod_lifecycle.https import write_token_file
+    from astrid.packs.runpod.scoped_engine import STATE
+    from tests.packs.runpod.conftest import FIXTURE_CONTROL, scope_http
     from tests.helpers.runtime import use_runtime
 
     use_runtime()
     token_file = tmp_path / "claim.token"
     provider_only = state != "claimed"
     if not provider_only:
-        write_token_file(token_file, TOKEN)
+        write_token_file(token_file, FIXTURE_CONTROL)
     claim_file = tmp_path / "claim.json"
     claim_file.write_text(json.dumps({
         "state": state, "transport": "https", "https_token_file": str(token_file),
@@ -224,13 +242,16 @@ def test_https_production_composition_selects_claim_token_and_cleanup_needs_no_s
     monkeypatch.setenv("ASTRID_ENV_FILE", str(tmp_path / "no-credentials.env"))
     monkeypatch.setenv("RUNPOD_HTTPS_TOKEN_FILE", str(tmp_path / "missing-ambient.token"))
     monkeypatch.setattr(CredentialsScope, "resolve_local", staticmethod(lambda *_a, **_kw: SimpleNamespace(value="test-key")))
-    reference = SimpleNamespace(task_id="task1", runtime_instance_id="runtime1", runtime_epoch=1)
+    reference = SimpleNamespace(task_id="task1", runtime_instance_id="runtime1", runtime_epoch=1,
+                                session_ref="comfyui", readiness_profile_path=STATE / "engine-readiness.json")
     monkeypatch.setattr(prepared_task, "_reference_for_task", lambda *_a: reference)
     lookups = []
     async def get_pod(pod_id, config, **_kwargs):
         assert not provider_only
         lookups.append(pod_id)
-        return SimpleNamespace(id=pod_id, config=config)
+        http = scope_http(config.https_token)
+        return SimpleNamespace(id=pod_id, config=config, https_transport=lambda: SimpleNamespace(
+            http=http, disconnect=http.close))
     monkeypatch.setattr(runpod_lifecycle, "get_pod", get_pod)
     health = {"runtime_instance_id": "runtime1", "runtime_epoch": 1, "runtime_session_id": "session1"}
     runtime = prepared_task._ProductionPreparedTaskRuntime.__new__(prepared_task._ProductionPreparedTaskRuntime)
@@ -245,5 +266,5 @@ def test_https_production_composition_selects_claim_token_and_cleanup_needs_no_s
     assert pod.config.api_key == "test-key"
     assert lookups == ([] if provider_only else ["pod1"])
     if not provider_only:
-        assert pod.config.https_token == TOKEN
-    assert TOKEN not in claim_file.read_text()
+        assert pod.config.https_token == FIXTURE_CONTROL
+    assert FIXTURE_CONTROL not in claim_file.read_text()

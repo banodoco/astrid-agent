@@ -94,6 +94,9 @@ def source_fixture(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     shutil.copytree(VIBECOMFY / "vibecomfy", vibe / "vibecomfy", copy_function=_copy_link_or_copy, ignore=_ignore_vibe_fixture)
     shutil.copy2(VIBECOMFY / "pyproject.toml", vibe / "pyproject.toml")
     shutil.copy2(VIBECOMFY / "README.md", vibe / "README.md")
+    coverage = Path("ready_templates/sources/manifests/coverage.json")
+    (vibe / coverage.parent).mkdir(parents=True)
+    shutil.copy2(VIBECOMFY / coverage, vibe / coverage)
     workflow_dir = vibe / "ready_templates" / "smoke"
     workflow_dir.mkdir(parents=True)
     if str(VIBECOMFY) not in sys.path:
@@ -764,6 +767,10 @@ def test_json_selection_uses_production_composition_and_real_cpu_staging(
     """Exercise file decoding -> production owners -> real P2 with fake I/O."""
     import runpod_lifecycle
 
+    from astrid.packs.runpod.scoped_engine import STATE
+    from runpod_lifecycle.https import write_token_file
+    from tests.packs.runpod.conftest import FIXTURE_CONTROL, scope_http
+
     use_runtime()
     from runtime_protocol.remote_worker_deployment import deployment_binding_from_task
 
@@ -789,11 +796,16 @@ def test_json_selection_uses_production_composition_and_real_cpu_staging(
     )
     selected_python.chmod(0o755)
     claim = json.loads(Path(setup["handle_path"]).read_text(encoding="utf-8"))
+    token_file = tmp_path / "claim.token"
+    write_token_file(token_file, FIXTURE_CONTROL)
+    claim.update(transport="https", https_token_file=str(token_file))
+    Path(setup["handle_path"]).write_text(json.dumps(claim))
     account = claim["provider_account_ref"]
     target = {
         "kind": "runpod",
         "pod_id": claim["pod_id"],
         "provider_account_ref": account,
+        "mounts": [{"source": claim["network_volume_id"], "target": claim["volume_mount_path"], "read_only": False}],
         "storage": {
             "network_volume_id": claim["network_volume_id"],
             "name": claim["network_volume_name"],
@@ -846,7 +858,7 @@ def test_json_selection_uses_production_composition_and_real_cpu_staging(
             "executor_id": "astrid-pack-host",
             "boot_manifest_path": str(owned_root / "runtime" / "boot-manifest.json"),
             "boot_manifest_hash": digest,
-            "readiness_profile_path": str(owned_root / "runtime" / "readiness.json"),
+            "readiness_profile_path": str(STATE / "engine-readiness.json"),
             "readiness_profile_hash": digest,
             "source_checkout_digest": _tree_inventory(Path(source_fixture["astrid"]))[0].removeprefix("sha256:"),
             "executable": executable,
@@ -899,7 +911,10 @@ def test_json_selection_uses_production_composition_and_real_cpu_staging(
     )
 
     async def fake_get_pod(pod_id: str, config: Any, *, name: str):
-        return SimpleNamespace(id=pod_id, config=config)
+        def https_transport():
+            http = scope_http(FIXTURE_CONTROL)
+            return SimpleNamespace(http=http, disconnect=http.close)
+        return SimpleNamespace(id=pod_id, config=config, https_transport=https_transport)
 
     monkeypatch.setattr(runpod_lifecycle, "get_pod", fake_get_pod)
     transport = LocalPreparationTransport()
@@ -993,7 +1008,7 @@ def test_json_selection_uses_production_composition_and_real_cpu_staging(
     result = preparer._stage(reference)
 
     assert credential_calls == [("runpod", "RUNPOD_API_KEY")]
-    assert config_calls == [{"api_key": "fixture-secret-never-logged", "transport": "ssh", "https_token": None}]
+    assert config_calls == [{"api_key": "fixture-secret-never-logged", "transport": "https", "https_token": FIXTURE_CONTROL}]
     assert result["status"] == "cpu_ready"
     assert result["gpu_qualified"] is False
     assert result["worker_qualified"] is False
