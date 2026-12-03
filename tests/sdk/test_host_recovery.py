@@ -1466,3 +1466,19 @@ def test_checked_stop_requires_fresh_coverage_after_sole_leader_term_wait(monkey
     with pytest.raises(host_bootstrap.PackHostBootstrapError, match="unresolved post-TERM census"):
         host_bootstrap._stop_group(pid, grace=2.0, leader_birth=birth, checked_members=True)
     assert calls == ["members", "term", "members"]
+
+
+def test_checked_retirement_requires_fresh_signal_coverage_before_removing_registration(tmp_path, monkeypatch):
+    marker = tmp_path / "generic-host.json"
+    state = {"support_root": str(tmp_path), "pid": 1234}
+    marker.write_text(json.dumps(state))
+    monkeypatch.setattr(host_bootstrap, "_registered_host_status", lambda _: "ours")
+
+    def refuse(record, *, checked_members, checked_signal):
+        assert record == state and checked_members and checked_signal
+        raise host_bootstrap.PackHostBootstrapError("uncertain signal census")
+
+    monkeypatch.setattr(host_bootstrap, "_terminate_old_host", refuse)
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="uncertain signal census"):
+        host_bootstrap._retire_host_locked(state, tmp_path, checked_members=True)
+    assert json.loads(marker.read_text()) == state

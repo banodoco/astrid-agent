@@ -1161,7 +1161,9 @@ def _retire_host_locked(state: Mapping[str, Any], support: Path, *, foreground: 
             _terminate_old_host(state, foreground=True, status=status,
                                 current_runtime_instance_id=current_runtime_instance_id)
         elif checked_members:
-            _terminate_old_host(state, checked_members=True)
+            # The locked realm retirement checks the same exact private leader
+            # at signalling as at membership; collect a fresh provider witness.
+            _terminate_old_host(state, checked_members=True, checked_signal=True)
         elif attach_reason is None:
             _terminate_old_host(state)
         else:
