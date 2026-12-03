@@ -539,6 +539,44 @@ def test_stage_refuses_unusable_uv_before_creating_candidate(tmp_path, monkeypat
     assert not backend.root.exists()
 
 
+@pytest.mark.parametrize("system", ["linux", "darwin", "win32"])
+def test_stage_refuses_low_space_on_program_volume_before_candidate_downloads(
+        tmp_path, monkeypatch, system):
+    from types import SimpleNamespace
+
+    backend = Backend(tmp_path / "program", tmp_path / "log", tmp_path / "uv")
+    backend.root.mkdir()
+    prior = backend.root / "versions" / "existing"
+    prior.mkdir(parents=True)
+    sentinel = prior / "preserved.txt"
+    sentinel.write_text("previous candidate remains available", encoding="utf-8")
+    journal = backend.root / "update-transaction.json"
+    journal.write_text('{"step":"staged","operation_id":"unchanged"}\n', encoding="utf-8")
+    journal_before = journal.read_bytes()
+    backend.service.system = system
+    backend.uv.touch()
+    monkeypatch.setattr(backend, "run", lambda *_args, **_kwargs: "uv 1.2.3")
+    monkeypatch.setattr("astrid.installer.backend.current", lambda _root: None)
+    monkeypatch.setattr(backend, "existing", lambda _data: None)
+    monkeypatch.setattr("astrid.installer.backend.require_git", lambda **_kwargs: "git")
+
+    def low_space(path):
+        assert path == backend.root
+        return SimpleNamespace(free=4 * 1024**3)
+
+    monkeypatch.setattr("astrid.installer.backend.shutil.disk_usage", low_space)
+    monkeypatch.setattr("astrid.installer.backend.source", lambda *_args, **_kwargs: pytest.fail(
+        "candidate sources must not be downloaded after the space refusal"))
+
+    with pytest.raises(core.BackupSpaceError, match="at least 5 GiB is required"):
+        backend.stage(manifest(), backend.root, tmp_path / "workspace")
+
+    candidate = backend.root / "versions" / core.new_version_id(manifest())
+    assert not candidate.exists()
+    assert sentinel.read_text(encoding="utf-8") == "previous candidate remains available"
+    assert journal.read_bytes() == journal_before
+
+
 @pytest.mark.parametrize("outcome", ["ready", "preparation-failure", "busy", "rollback", "never-up",
                                      "rollback-busy"])
 @pytest.mark.parametrize("schema_changed", [True, False])
