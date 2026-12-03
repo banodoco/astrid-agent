@@ -179,6 +179,8 @@ jobs:
 
       - name: Run focused proof
         env:
+          # Custody selectors span the default and integration lanes.
+          PYTEST_ADDOPTS: "-rA -m 'integration or not integration'"
           DRIVER_SHA: ${{ github.workflow_sha }}
           PROOF_SELECTORS: ${{ inputs.selectors }}
           REPORT_DIR: ${{ runner.temp }}/focused-proof
