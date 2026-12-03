@@ -178,6 +178,11 @@ on:
         required: false
         default: false
         type: boolean
+      variant_quit_first:
+        description: R16-Q-91 diagnostic for update_rollback_only (quit the foreground Release 15 Runtime before Update)
+        required: false
+        default: false
+        type: boolean
       row:
         description: Run one direct journey row, all direct rows, one pinokio-* row, all three R1.1 Pinokio rows, or one named direct row
         required: false
@@ -1711,11 +1716,15 @@ jobs:
         env:
           SERVED_RELEASE: ${{ inputs.served_release }}
           SERVED_APP_SHA: ${{ inputs.served_app_sha }}
+          VARIANT_QUIT_FIRST: ${{ inputs.variant_quit_first }}
         run: |
+          variant_args=()
+          if [ "${VARIANT_QUIT_FIRST:-false}" = true ]; then variant_args+=(--variant-quit-first); fi
           python -u -m scripts.journey_hosted_update run-journey \
             --candidate "$RUNNER_TEMP/candidate.json" --app "$PWD/app" --served-app "$PWD/served-app" \
             --served-release "$SERVED_RELEASE" --served-app-sha "$SERVED_APP_SHA" --agent "$PWD/candidate-agent" \
-            --run-root "$RUN_ROOT" --evidence "$RUNNER_TEMP/update-attempt" --media "$RUNNER_TEMP/update-media-preflight"
+            --run-root "$RUN_ROOT" --evidence "$RUNNER_TEMP/update-attempt" --media "$RUNNER_TEMP/update-media-preflight" \
+            "${variant_args[@]}"
       - name: Clean up worker fault and hosted intercept
         if: always()
         run: |

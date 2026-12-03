@@ -34,6 +34,71 @@ from .journey_ur_stack import runtime_read
 from .journey_ur_evidence import compare_reads
 
 
+# Use the installed Release 15 Agent to build its admitted Runtime CLI run command.
+QUIT_FIRST_LAUNCH = '''
+import json, os, sys
+from pathlib import Path
+from astrid.installer.service import Version, command
+
+version_path, data, root = map(Path, sys.argv[1:])
+version = Version.load(json.loads(version_path.read_text(encoding='utf-8')))
+argv = command(version, data, env_file=root / 'service-env.json')
+os.execv(argv[0], argv)
+'''
+
+
+def quit_first_variant(root: Path, data: Path, evidence: Path) -> None:
+    """R16-Q-91 diagnostic: quit the detached owner, then restore the hosted Update door."""
+    evidence.mkdir(parents=True, exist_ok=True)
+    version_path, _, version = journey.installation(root, data)
+    unit = 'astrid.service'
+
+    def main_pid(label: str) -> int:
+        return int(journey.run(['systemctl', '--user', 'show', '--property=MainPID', '--value', unit],
+                               evidence / f'{label}-main-pid.log', timeout=30).strip())
+
+    service_pid = main_pid('initial')
+    if service_pid <= 0 or journey.healthy(data)['pid'] != service_pid:
+        raise RuntimeError('initial Runtime is not the user-service MainPID')
+    journey.run(['systemctl', '--user', 'stop', unit], evidence / 'stop-service.log', timeout=120)
+
+    excluded = {'PYTHONPATH', 'PYTHONHOME', 'ASTRID_WORKSPACE_ENDPOINT', 'ASTRID_WORKSPACE_CREDENTIAL',
+                'ASTRID_RUNTIME_SOURCE_MANIFEST', 'ASTRID_RUNTIME_DATA_ROOT', 'ASTRID_PACKS_PATH'}
+    env = {key: value for key, value in os.environ.items() if key not in excluded}
+    argv = [version['python'], '-I', '-c', QUIT_FIRST_LAUNCH, str(version_path), str(data), str(root)]
+    with (evidence / 'foreground.log').open('w', encoding='utf-8') as log:
+        foreground = subprocess.Popen(argv, cwd=version['root'], env=env, start_new_session=True,
+                                      stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+    try:
+        journey.wait_ready(data, timeout=180)
+        discovery = journey.healthy(data)
+        unit_pid = main_pid('foreground')
+        _write(evidence / 'foreground-owner.json', {
+            'pid': foreground.pid, 'discovery_pid': discovery['pid'], 'systemd_main_pid': unit_pid,
+            'runtime_instance_id': discovery['runtime_instance_id'],
+        })
+        if foreground.poll() is not None or discovery['pid'] != foreground.pid or unit_pid != 0:
+            raise RuntimeError('healthy Runtime is not the detached foreground owner with the service stopped')
+        journey.installed_cli(version, ['down', '--profile', 'astrid', '--data-root', str(data),
+                                       '--source-manifest', version['profile'], '--json'],
+                              evidence, 'release15-down.log', module='astrid_runtime', timeout=180)
+        exit_code = foreground.wait(timeout=30)
+        _write(evidence / 'foreground-exit.json', {'pid': foreground.pid, 'exit_code': exit_code})
+        if exit_code != 0 or main_pid('after-quit') != 0 or (data / 'runtime/discovery.json').exists():
+            raise RuntimeError('Release 15 down did not leave the foreground Runtime cleanly stopped')
+    finally:
+        if foreground.poll() is None:
+            foreground.terminate()
+            foreground.wait(timeout=90)
+
+    # The browser sends Update to the installed Runtime, so restart the original service.
+    journey.run(['systemctl', '--user', 'start', unit], evidence / 'start-service.log', timeout=120)
+    journey.wait_ready(data, timeout=180)
+    resumed = journey.healthy(data)
+    if resumed['pid'] != main_pid('resumed') or resumed['runtime_instance_id'] == discovery['runtime_instance_id']:
+        raise RuntimeError('the Update door did not return under a new user-service Runtime instance')
+
+
 def capture_projection(*, data, fixture, app, identity, snapshot, position, evidence):
     evidence.mkdir(parents=True, exist_ok=True)
     discovery = journey.read_json(data / 'runtime/discovery.json')
@@ -360,10 +425,13 @@ def lifecycle_observation(*, root, data, evidence, app, agent, candidate, manife
             'service_manager_prerequisite': prerequisite, 'service_manager': manager}
 
 
-def collect(*, candidate, app, served_app, agent, run_root, evidence, media, served_release, served_app_sha):
+def collect(*, candidate, app, served_app, agent, run_root, evidence, media, served_release, served_app_sha,
+            variant_quit_first=False):
     """Capture early stages in execution order; never interpret a partial run as a pass."""
     report = {'status': 'failed', 'stages': {name: 'not-run' for name in STAGES},
               'post_update_identity': 'not-run', 'failure': None, 'failures': {}, 'cleanup': 'not-run'}
+    if variant_quit_first:
+        report['diagnostic_variant'] = 'quit-first'
     evidence.mkdir(parents=True, exist_ok=True)
     _write(evidence / 'report.json', report)
     stage = 'setup'
@@ -404,6 +472,9 @@ def collect(*, candidate, app, served_app, agent, run_root, evidence, media, ser
                 _write(evidence / 'fixture.json', fixture)
                 report['stages'][stage] = 'pass'
                 _write(evidence / 'report.json', report)
+                if variant_quit_first:
+                    stage = 'quit_first'
+                    quit_first_variant(root, data, evidence / stage)
                 stage = 'before_projection'
                 baseline = observe(root, data)
                 _write(evidence / 'pre-update-identity.json', baseline)
@@ -539,10 +610,12 @@ def main(argv=None):
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--served-release', type=int, required=True)
     parser.add_argument('--served-app-sha', required=True)
+    parser.add_argument('--variant-quit-first', action='store_true', help='R16-Q-91 hosted quit-first diagnostic')
     args = parser.parse_args(argv)
     with unwind_on_sigterm():
         report = collect(candidate=json.loads(args.candidate.read_text()), app=args.app.resolve(),
-                         served_app=args.served_app.resolve(), agent=args.agent.resolve(), run_root=args.run_root.resolve(), evidence=args.evidence.resolve(), media=args.media.resolve(), served_release=args.served_release, served_app_sha=args.served_app_sha)
+                         served_app=args.served_app.resolve(), agent=args.agent.resolve(), run_root=args.run_root.resolve(), evidence=args.evidence.resolve(), media=args.media.resolve(), served_release=args.served_release, served_app_sha=args.served_app_sha,
+                         variant_quit_first=args.variant_quit_first)
     print(json.dumps(report, indent=2), flush=True)
     return 0 if report['status'] == 'pass' else 1
 
