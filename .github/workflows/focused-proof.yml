@@ -125,6 +125,14 @@ jobs:
       - name: Install pinned Remotion dependencies
         run: npm ci --prefix remotion
 
+      - name: Pinned build-tool inputs for the pack builder tests (proof-only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "ASTRID_BUILD_TEST_NODE=$(command -v node)" >> "$GITHUB_ENV"
+          echo "ASTRID_BUILD_TEST_NODE_VERSION=$(tr -d 'v\n' < .node-version)" >> "$GITHUB_ENV"
+          echo "ASTRID_BUILD_TEST_ESBUILD=$GITHUB_WORKSPACE/remotion/node_modules/esbuild/bin/esbuild" >> "$GITHUB_ENV"
+
       - name: Install system media tools and a system font
         if: runner.os == 'Linux'
         run: |
