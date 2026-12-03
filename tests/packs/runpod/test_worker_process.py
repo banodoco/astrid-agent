@@ -354,6 +354,15 @@ def test_release_fence_is_exact_idempotent_and_blocks_future_launches(
         marker_path=str(root / (binding().physical_key + ".json")),
         lock_path=str(root / (binding().physical_key + ".lock")),
     )
+    if sys.platform.startswith("linux"):
+        # Give the real Linux release check an incarnation this test has reaped.
+        with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.buffer.read()"],
+                              stdin=subprocess.PIPE, start_new_session=True) as child:
+            try:
+                owned = dataclasses.replace(owned, **subject.process_snapshot(child.pid))
+            finally:
+                child.stdin.close()
+        assert child.returncode == 0
     Path(owned.marker_path).write_text(json.dumps(owned.as_dict()))
     observed: list[str] = []
     monkeypatch.setattr(
