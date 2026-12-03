@@ -82,7 +82,7 @@
       "node_lock": {
         "source": "vibecomfy",
         "path": "custom_nodes.lock",
-        "sha256": "40339289d926bebc17ced8dac03e4b0db245057a51fb496762c35841f68b495a"
+        "sha256": "625096e57845631add3a8a4a6ff1b8b6ac5d6ac262f3e6b5042df6505f22801d"
       },
       "source_installs": [
         {
