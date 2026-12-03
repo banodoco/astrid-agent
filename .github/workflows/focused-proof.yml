@@ -169,6 +169,10 @@ jobs:
       - name: Install VibeComfy
         run: python -m pip install -e ./vibecomfy-checkout
 
+      - name: Check refusal before workload exec without delegation
+        if: inputs.ref != 'refs/heads/release/16/main'
+        run: python -m pytest -q -rA tests/core/execution/test_missing_cgroup_delegation.py
+
       - name: Run focused proof
         env:
           PROOF_SELECTORS: ${{ inputs.selectors }}

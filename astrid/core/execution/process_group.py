@@ -9,6 +9,7 @@ import re
 import select
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Mapping
 from contextlib import nullcontext
@@ -1082,6 +1083,41 @@ def launch_exit_witnessed(process: subprocess.Popen, birth: str) -> bool:
     return bool(birth) and getattr(process, "_astrid_census_exited", {}).get(process.pid) == birth
 
 
+def _launch_delegated(argv, options, record_path):
+    from runtime_protocol import linux_cgroup
+
+    if options.get("stdin") is None:
+        options["stdin"] = subprocess.DEVNULL
+    try:
+        scope = linux_cgroup.launch(argv, record_path=record_path, **options)
+    except linux_cgroup.CgroupError as exc:
+        raise CleanupUncertainError(f"delegated cgroup launch refused: {exc}") from exc
+    process = scope.process
+    process._astrid_custody = scope
+    process._astrid_cgroup = scope
+    process._astrid_process_birth = scope.record["birth_id"]
+    process._astrid_tree_members = {process.pid: process._astrid_process_birth}
+    if options.get("start_new_session"):
+        process._astrid_process_group_id = process.pid
+    return process
+
+
+def stop_delegated_scope(scope, *, grace_seconds: float, deadline: float) -> bool:
+    """Stop a launch-bound subtree, returning whether KILL was required."""
+    if scope.is_closed(deadline=deadline):
+        return False
+    scope.send_signal(platform.TERM, deadline=deadline)
+    grace_end = min(deadline, time.monotonic() + max(0.0, grace_seconds))
+    while time.monotonic() < grace_end:
+        if scope.is_closed(deadline=deadline):
+            return False
+        time.sleep(min(0.02, max(0.0, grace_end - time.monotonic())))
+    if scope.is_closed(deadline=deadline):
+        return False
+    scope.kill(deadline=deadline)
+    return True
+
+
 def popen_owned_process(argv: list[str], **kwargs: Any) -> subprocess.Popen:
     """Launch with retained custody while preserving the requested session."""
     options = dict(kwargs)
@@ -1090,6 +1126,12 @@ def popen_owned_process(argv: list[str], **kwargs: Any) -> subprocess.Popen:
     delegate_inventory = options.pop("_delegate_inventory", True)
     if type(delegate_inventory) is not bool:
         raise CleanupUncertainError("inventory launch selection must be explicit")
+    record_path = options.pop("_custody_record_path", None)
+    if sys.platform.startswith("linux"):
+        if record_path is None:
+            record_path = Path(tempfile.mkdtemp(prefix="astrid-custody-")) / "workload.json"
+        options["start_new_session"] = new_session
+        return _launch_delegated(argv, options, record_path)
     custody = ProcessCustody()
     context = {"environment": dict(os.environ if options.get("env") is None else options["env"]), "cwd": str(options.get("cwd") or os.getcwd())} if delegate_inventory else None
     wrapped, registration_env = custody.prepare_launch(argv, start_new_session=new_session, inventory_context=context)
@@ -1279,6 +1321,11 @@ def signal_group(process: subprocess.Popen, sig: int) -> None:
             raise CleanupUncertainError("Windows signal lacks retained Job custody")
         platform.signal_tree(process, sig)
         return
+    scope = getattr(process, "_astrid_cgroup", None)
+    if scope is not None:
+        if not getattr(process, "_astrid_cgroup_retired", False):
+            scope.send_signal(sig)
+        return
     live = observe_tree(process)
     _signal_valid_tree_members(process, live, sig, strict=True)
 
@@ -1373,6 +1420,19 @@ def observe_tree(process: subprocess.Popen, *, deadline: float | None = None,
     An empty or failed census is never evidence of absence.
     Never adopt children of a missing or recycled previously observed parent.
     """
+    scope = getattr(process, "_astrid_cgroup", None)
+    if scope is not None:
+        if getattr(process, "_astrid_tree_uncertain", None):
+            raise CleanupUncertainError(process._astrid_tree_uncertain)
+        if getattr(process, "_astrid_cgroup_retired", False):
+            return {}
+        try:
+            members = scope.member_identities(deadline=deadline)
+        except Exception as exc:
+            process._astrid_tree_uncertain = str(exc)
+            raise CleanupUncertainError(f"delegated cgroup membership unresolved: {exc}") from exc
+        process._astrid_tree_members.update(members)
+        return members
     if sys.platform == "win32":
         job = getattr(process, "_runtime_job", None)
         if job is None:
@@ -1679,6 +1739,17 @@ def verify_tree_absent(process: subprocess.Popen, *, deadline: float | None = No
 
 
 def _verify_tree_absent(process: subprocess.Popen, *, deadline: float | None = None) -> None:
+    scope = getattr(process, "_astrid_cgroup", None)
+    if scope is not None:
+        if getattr(process, "_astrid_tree_uncertain", None):
+            raise CleanupUncertainError(process._astrid_tree_uncertain)
+        if getattr(process, "_astrid_cgroup_retired", False):
+            return
+        if process.poll() is None or not scope.is_closed(deadline=deadline):
+            raise CleanupUncertainError("delegated cgroup or its original child is still live")
+        scope.close(deadline=deadline)
+        process._astrid_cgroup_retired = True
+        return
     if sys.platform == "win32":
         if process.poll() is None or not platform.tree_drained(process):
             raise CleanupUncertainError("Windows Job cleanup is unproved")
@@ -1736,6 +1807,20 @@ def terminate_tree(process: subprocess.Popen, *, grace_seconds: float = 1.0,
     deadline = cleanup_deadline
     if deadline is None:
         deadline = time.monotonic() + max(0.0, grace_seconds) + max(_CLEANUP_FLOOR_SECONDS, grace_seconds)
+    scope = getattr(process, "_astrid_cgroup", None)
+    if scope is not None:
+        if getattr(process, "_astrid_cgroup_retired", False):
+            return
+        try:
+            stop_delegated_scope(scope, grace_seconds=grace_seconds, deadline=deadline)
+            process.wait(timeout=max(0.0, deadline - time.monotonic()))
+            verify_tree_absent(process, deadline=deadline)
+        except Exception as exc:
+            if not getattr(process, "_astrid_tree_uncertain", None):
+                process._astrid_tree_uncertain = str(exc)
+            contain_retained_handles(process, cleanup_deadline=deadline, first_error=process._astrid_tree_uncertain)
+            raise
+        return
     try:
         _terminate_tree(process, grace_seconds=grace_seconds, cleanup_deadline=deadline)
     except BaseException as exc:
@@ -1756,6 +1841,20 @@ def contain_retained_handles(process: subprocess.Popen, *, cleanup_deadline: flo
               "complete_descendant_history": "UNPROVED", "signals": [], "errors": [],
               "original_wait": None, "deadline": cleanup_deadline}
     process._astrid_retained_containment = report
+    scope = getattr(process, "_astrid_cgroup", None)
+    if scope is not None:
+        # The original wait is independent of the subtree verification which
+        # failed. Preserve it even if a new verification also refuses a kill.
+        try:
+            if not scope.is_closed(deadline=cleanup_deadline):
+                scope.kill(deadline=cleanup_deadline)
+        except Exception as exc:
+            report["errors"].append({"stage": "delegated-containment", "error": str(exc)[:600]})
+        try:
+            report["original_wait"] = process.wait(timeout=max(0, cleanup_deadline - time.monotonic()))
+        except Exception as exc:
+            report["errors"].append({"stage": "original-final-wait", "error_type": type(exc).__name__})
+        return
     if not isinstance(custody, ProcessCustody):
         report["errors"].append({"stage": "retained-snapshot", "error": "no retained custody"})
         return

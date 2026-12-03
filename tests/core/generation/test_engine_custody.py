@@ -409,17 +409,18 @@ def test_failed_stop_reaps_original_child_without_retiring_custody(tmp_path, mon
 
     supervisor = custody._Supervisor(_identity(tmp_path), load_recipe("comfyui", PLATFORM), "test-owner")
     owned = supervisor.spawn(_request(tmp_path, "import time;time.sleep(60)"))
-    original = groups._signal_valid_tree_members
+    scope = owned.process._astrid_cgroup
+    original = scope.send_signal
     failure = groups.CleanupUncertainError("injected verification failure after root TERM")
 
-    def fail_after_signal(process, members, sig, *args, **kwargs):
-        original(process, members, sig, *args, **kwargs)
-        if process.pid in members and sig == groups.platform.TERM:
-            stat = Path(f"/proc/{process.pid}/stat")
+    def fail_after_signal(sig, **kwargs):
+        original(sig, **kwargs)
+        if sig == groups.platform.TERM:
+            stat = Path(f"/proc/{owned.process.pid}/stat")
             _wait(lambda: stat.read_text().rsplit(")", 1)[1].split()[0] == "Z")
             raise failure
 
-    monkeypatch.setattr(groups, "_signal_valid_tree_members", fail_after_signal)
+    monkeypatch.setattr(scope, "send_signal", fail_after_signal)
     try:
         with pytest.raises(CustodyUnresolved) as error:
             supervisor.drain(owned, time.monotonic() + 8)
@@ -430,7 +431,7 @@ def test_failed_stop_reaps_original_child_without_retiring_custody(tmp_path, mon
         assert owned.process._astrid_retained_containment["original_wait"] == owned.process.returncode
         assert supervisor.unresolved and supervisor.commands == [owned]
     finally:
-        monkeypatch.setattr(groups, "_signal_valid_tree_members", original)
+        monkeypatch.setattr(scope, "send_signal", original)
         if owned.process.poll() is None:
             groups.contain_retained_handles(owned.process, cleanup_deadline=time.monotonic() + 5,
                                            first_error="test teardown")

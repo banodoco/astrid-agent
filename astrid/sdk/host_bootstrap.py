@@ -568,6 +568,23 @@ _GROUP_GRACE_SECONDS = 3.0
 
 
 
+_HOST_CUSTODY_RECORD = "generic-host.custody.json"
+
+
+def _registered_host_scope(state):
+    from runtime_protocol import linux_cgroup
+
+    if state.get("custody_record") != _HOST_CUSTODY_RECORD or not state.get("support_root"):
+        raise PackHostBootstrapError("registered host lacks launch-bound delegated cgroup custody")
+    try:
+        return linux_cgroup.recover(
+            Path(state["support_root"]) / _HOST_CUSTODY_RECORD,
+            expected_pid=state["pid"], expected_birth_id=state["process_birth_id"],
+        )
+    except linux_cgroup.CgroupError as exc:
+        raise PackHostBootstrapError(f"registered host delegated cgroup verification failed: {exc}") from exc
+
+
 def _host_birth_record(pid: int) -> dict[str, Any]:
     birth = _host_birth_identity(pid)
     record: dict[str, Any] = {"pid": pid, "process_birth_id": birth}
@@ -629,6 +646,27 @@ def _registered_host_status(state: Mapping[str, Any]) -> str:
         from astrid.core.execution.process_group import linux_birth_scope
         if linux_birth_scope(birth) is None:
             raise PackHostBootstrapError("legacy or unscoped host journal is diagnostic only; retirement blocked")
+    if sys.platform.startswith("linux") and state.get("custody_record"):
+        scope = _registered_host_scope(state)
+        member = pid in scope.members()
+        identity = platform.process_identity(pid)
+        if not member:
+            if identity is None:
+                return "gone"
+            if identity["birth_id"] != birth:
+                return "reused"
+            raise PackHostBootstrapError("registered host is outside its bound delegated cgroup")
+        if identity is None:
+            raise PackHostBootstrapError("registered host identity changed during cgroup observation")
+        if identity["birth_id"] != birth:
+            return "reused"
+        support_root = str(state.get("support_root") or "")
+        if identity["process_group"] != pid or not support_root:
+            return "foreign"
+        command = _ps_command(pid)
+        if _host_birth_identity(pid) != birth:
+            raise PackHostBootstrapError("host birth changed during command observation")
+        return "ours" if f" -m {_HOST_MODULE} " in f"{command} " and support_root in command else "foreign"
     if sys.platform == "win32":
         # Windows has no POSIX process-group census. Runtime binds identity to
         # a kernel process handle (including the creation FILETIME), so use
@@ -1116,6 +1154,13 @@ def _terminate_old_host(state: Mapping[str, Any], *, foreground: bool = False,
         raise PackHostBootstrapError(
             "registered Windows host has no retained Job custody; retirement blocked" + f" ({detail})"
         )
+    if sys.platform.startswith("linux"):
+        from astrid.core.execution.process_group import stop_delegated_scope
+        if status not in {"ours", "gone"}:
+            raise PackHostBootstrapError("registered host identity changed; retirement blocked")
+        scope = _registered_host_scope(state)
+        deadline = time.monotonic() + _GROUP_GRACE_SECONDS + 3.0
+        return stop_delegated_scope(scope, grace_seconds=_GROUP_GRACE_SECONDS, deadline=deadline)
     if status != "reused":
         pid, birth = int(state["pid"]), str(state.get("process_birth_id") or "") or None
         clock_options: dict[str, Any] = ({"leader_clocks": {(pid, birth): state["process_birth_clock"]}}
@@ -1175,8 +1220,8 @@ def _retire_host_locked(state: Mapping[str, Any], support: Path, *, foreground: 
         sys.platform == "win32" and status in {"gone", "reused"}
         and _runtime_cleanup_receipt_matches(state, foreground=foreground)
     )
-    if sys.platform == "win32" and status == "foreign":
-        raise PackHostBootstrapError("registered Windows host identity is foreign; retirement blocked")
+    if sys.platform in {"win32", "linux"} and status == "foreign":
+        raise PackHostBootstrapError("registered host identity is foreign; retirement blocked")
     if status != "foreign":
         if foreground:
             _terminate_old_host(state, foreground=True, status=status,
@@ -1189,6 +1234,8 @@ def _retire_host_locked(state: Mapping[str, Any], support: Path, *, foreground: 
             _terminate_old_host(state)
         else:
             _terminate_old_host(state, attach_reason=attach_reason)
+    if sys.platform.startswith("linux"):
+        _registered_host_scope(state).close()
     for name in ("generic-host.ready.json", "generic-host.json"):
         (support / name).unlink(missing_ok=True)
     if used_receipt:
@@ -1236,7 +1283,7 @@ def retire_idle_pack_host_for_realm_replacement(value: Mapping[str, Any], suppor
         ready_path = _safe_local_path(support / "generic-host.ready.json", field="host readiness")
         # A direct Runtime connection (no SDK host) has nothing to retire.
         if not value.get("worker_credential_file") and "host_status" not in value:
-            if state_path.exists() or ready_path.exists():
+            if state_path.exists() or ready_path.exists() or (support / _HOST_CUSTODY_RECORD).exists():
                 phase, reason = "handoff_contract", "predicate_failed"
                 raise PackHostBootstrapError("realm replacement has no matching host receipt")
             return
@@ -1396,6 +1443,8 @@ def _host_idle(pid: int, support_root: Path | None = None) -> bool:
         active = host_occupancy(pid, support_root)
         if active is not None:
             return active == 0
+        if sys.platform.startswith("linux") and (support_root / _HOST_CUSTODY_RECORD).exists():
+            return False  # A scoped host publishes occupancy; absence cannot authorize retirement.
     for check in range(_IDLE_CHECKS):
         if check:
             time.sleep(_IDLE_CHECK_INTERVAL_SECONDS)
@@ -1757,6 +1806,7 @@ class _ParkedPackHostPreparer:
                 platform.owner_only(log.fileno())
                 process = popen_owned_group(
                     argv, cwd=str(reference.support_root if origins else launch.cwd), env=env, stdin=subprocess.DEVNULL,
+                    _custody_record_path=Path(reference.support_root) / _HOST_CUSTODY_RECORD,
                     stdout=log, stderr=log, close_fds=True, pass_fds=(child.fileno(),),
                 )
         except Exception:
@@ -1768,6 +1818,7 @@ class _ParkedPackHostPreparer:
         state = {
             "launch_argv_sha256": launch_digest,
             **_host_birth_record(process.pid),
+            **({"custody_record": _HOST_CUSTODY_RECORD} if getattr(process, "_astrid_cgroup", None) is not None else {}),
             "ready_file": str(reference.ready_file), "source_checkout": str(reference.source_checkout),
             "credential_file": reference.credential_ref.removeprefix("file:"),
             "support_root": str(reference.support_root), "endpoint": reference.runtime_endpoint,
@@ -2526,6 +2577,8 @@ def ensure_pack_host(
         except (ImportError, OSError) as exc:
             raise PackHostBootstrapError(f"generic Astrid pack host lock is unavailable; {reconfigure_action}") from exc
         current = _read_object(state_path)
+        if sys.platform.startswith("linux") and not current and (runtime_support / _HOST_CUSTODY_RECORD).exists():
+            raise PackHostBootstrapError("unregistered host custody record requires recovery")
         ready = _read_object(ready_path)
         if current and not _same_support_root(current, runtime_support):
             # A registration copied from another root (e.g. the R0->R1 workspace adoption) is not
@@ -2713,6 +2766,7 @@ def ensure_pack_host(
             process = popen_owned_group(
                 argv,
                 cwd=str(runtime_support if execution_origins else source_path),
+                _custody_record_path=runtime_support / _HOST_CUSTODY_RECORD,
                 env=child_env,
                 stdin=subprocess.DEVNULL,
                 stdout=log,
@@ -2733,6 +2787,7 @@ def ensure_pack_host(
             **expected,
             "version": 2,
             **_host_birth_record(process.pid),
+            **({"custody_record": _HOST_CUSTODY_RECORD} if getattr(process, "_astrid_cgroup", None) is not None else {}),
         }
         if not process_state["process_birth_id"]:
             if sys.platform == "win32":

@@ -47,6 +47,7 @@ from .engine_contracts import (
 from .engine_runner import _json, _object_info_sha256, _root, _sha, helper_manifest
 from .engine_platforms import LinuxPlatformAdapter
 
+_SUPERVISOR_CUSTODY = "supervisor.custody"
 _SCHEMA = "astrid.engine-service.v1"
 _FRAME_LIMIT = 16 * 1024 * 1024
 _OUTPUT_LIMIT = 1024 * 1024
@@ -290,7 +291,8 @@ class LinuxEngineServiceClient:
             finally:
                 os.close(marker_fd)
             if (not isinstance(marker, dict) or not {"identity", "owner_id"} <= set(marker)
-                    or set(marker) - {"identity", "owner_id", "process", "pod_id"}
+                    or set(marker) - {"identity", "owner_id", "process", "pod_id", "custody_record"}
+                    or ("custody_record" in marker and marker["custody_record"] != _SUPERVISOR_CUSTODY)
                     or not isinstance(marker["identity"], dict)
                     or not isinstance(marker["owner_id"], str)
                     or re.fullmatch(r"[0-9a-f]{32}", marker["owner_id"]) is None):
@@ -349,6 +351,8 @@ class LinuxEngineServiceClient:
                 return False
             if self._marker(fd) != marker:
                 raise self._refusal(CustodyUnresolved, marker, reason="owner_unknown")
+            if "custody_record" in marker or _exists(fd, _SUPERVISOR_CUSTODY) is not None:
+                _settle_supervisor_scope(self.control, deadline, marker=marker)
             for name, kind in (("control.sock", stat.S_ISSOCK), ("session.json", stat.S_ISREG)):
                 info = _exists(fd, name)
                 if info is not None:
@@ -447,16 +451,22 @@ class LinuxEngineServiceClient:
                     continue
                 if _exists(fd, "session.json") is not None or _exists(fd, "control.sock") is not None:
                     continue
+                if _exists(fd, _SUPERVISOR_CUSTODY) is not None:
+                    _settle_supervisor_scope(self.control, deadline)
                 token = uuid.uuid4().hex
                 # The child inherits the locked open description. Closing the parent
                 # copy (without LOCK_UN) leaves ownership with that live supervisor.
-                self._spawned = subprocess.Popen(
-                    _supervisor_argv(self.identity, lock, token), pass_fds=(lock,),
+                from runtime_protocol import linux_cgroup
+                workload = linux_cgroup.launch(
+                    _supervisor_argv(self.identity, lock, token),
+                    record_path=Path(self.control, _SUPERVISOR_CUSTODY),
+                    deadline=deadline, pass_fds=(lock,),
                     cwd=self.identity["root"], stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
                     env=engine_process_env(dict(os.environ), self.identity["root"]),
                 )
-                _publish_owner_marker(fd, self.identity, token, self._spawned.pid, deadline=deadline)
+                self._spawned = workload.process
+                _publish_owner_marker(fd, self.identity, token, self._spawned.pid, deadline=deadline, delegated=True)
             except BaseException as exc:
                 if isinstance(exc, EngineError):
                     raise
@@ -602,12 +612,14 @@ class LinuxEngineServiceClient:
             self._spawned.wait(timeout=_remaining(deadline))
 
 
-def _publish_owner_marker(fd, identity, token, pid, *, deadline=None):
+def _publish_owner_marker(fd, identity, token, pid, *, deadline=None, delegated=False):
     """Both launch and serving publish the same supervisor incarnation."""
     birth = held_child_birth_identity(pid)
     if not birth:
         raise CustodyUnresolved("supervisor process evidence unavailable; leave its control state in place")
     marker = {"identity": identity, "owner_id": token, "process": {"pid": pid, "birth_id": birth}}
+    if delegated:
+        marker["custody_record"] = _SUPERVISOR_CUSTODY
     pod_id = os.environ.get("RUNPOD_POD_ID")
     if isinstance(pod_id, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", pod_id):
         marker["pod_id"] = pod_id
@@ -699,6 +711,31 @@ def _owner_process_state(marker):
     return "unknown", "none"
 
 
+def _settle_supervisor_scope(control, deadline, *, marker=None):
+    """Caller holds the exact owner lock after owner exit or orderly shutdown."""
+    from runtime_protocol import linux_cgroup
+
+    expected = {}
+    if marker is not None:
+        root = marker.get("process")
+        if not isinstance(root, dict) or set(root) != {"pid", "birth_id"}:
+            raise CustodyUnresolved("no supervisor birth for delegated cgroup recovery")
+        expected = dict(expected_pid=root["pid"], expected_birth_id=root["birth_id"])
+    try:
+        scope = linux_cgroup.recover(Path(control, _SUPERVISOR_CUSTODY), deadline=deadline, **expected)
+        # A clean supervisor closes its owner lock just before returning from
+        # main. Preserve its normal exit status. Its recorded pid may be
+        # reused, so compare the frozen member's birth as well.
+        root = scope.record
+        while scope.member_identities(deadline=deadline).get(root["pid"]) == root["birth_id"]:
+            time.sleep(min(0.01, _remaining(deadline)))
+        if not scope.is_closed(deadline=deadline):
+            scope.kill(deadline=deadline)
+        scope.close(deadline=deadline)
+    except linux_cgroup.CgroupError as exc:
+        raise CustodyUnresolved(f"supervisor delegated cgroup remains unverified: {exc}") from exc
+
+
 def _wait_owner_lock(control, deadline):
     """Wait for the inherited owner handle, even after marker retirement."""
     try:
@@ -712,6 +749,8 @@ def _wait_owner_lock(control, deadline):
                 while True:
                     try:
                         native.lock_file(lock, blocking=False)
+                        if _exists(fd, _SUPERVISOR_CUSTODY) is not None:
+                            _settle_supervisor_scope(control, deadline)
                         break
                     except BlockingIOError:
                         time.sleep(min(0.02, _remaining(deadline)))
@@ -1615,7 +1654,7 @@ def _serve(identity, recipe, lock_fd, token):
     threads = []
     clean = False
     with _directory(owner.control, create=False) as fd:
-        _publish_owner_marker(fd, identity, token, os.getpid())
+        _publish_owner_marker(fd, identity, token, os.getpid(), delegated=True)
         with socket.socket(socket.AF_UNIX) as listener:
             pending = "." + uuid.uuid4().hex + ".sock"
             previous_umask = os.umask(0o177)
