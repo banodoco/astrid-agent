@@ -81,11 +81,22 @@ def prepare_pack_host_shutdown(*, support_root: Path, source_checkout: Path,
                 else:
                     # Final down checks process lineage on an observer procfs
                     # whose mounts the workload cannot change.
-                    hosts._terminate_old_host(state, checked_members=True, checked_signal=True)
-                    verify_exit()
-                    # Keep registration custody until exit is positively
-                    # observed, then let its existing owner remove markers.
-                    hosts._retire_host_locked(state, support_root)
+                    phase = "checked_terminate"
+                    try:
+                        hosts._terminate_old_host(state, checked_members=True, checked_signal=True)
+                        phase = "verify_exit"
+                        verify_exit()
+                        # Keep registration custody until exit is positively
+                        # observed, then let its existing owner remove markers.
+                        phase = "locked_retire"
+                        hosts._retire_host_locked(state, support_root)
+                    except Exception:
+                        try:
+                            print(json.dumps({"diagnostic": "astrid.final_down_refusal", "phase": phase}),
+                                  file=sys.stderr, flush=True)
+                        except BaseException:
+                            pass  # Diagnostic output cannot replace the original exception.
+                        raise
 
     return stop
 
