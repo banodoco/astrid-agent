@@ -23,3 +23,16 @@ def test_owned_launch_refuses_before_exec_without_delegation(tmp_path, monkeypat
     with pytest.raises(CleanupUncertainError, match="delegated cgroup"):
         popen_owned_process(command).wait(timeout=5)
     assert not marker.exists()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux systemd user scope")
+def test_owned_launch_refuses_user_scope_before_exec(tmp_path, monkeypatch):
+    import os
+
+    scope = tmp_path / f"user@{os.getuid()}.service" / "app.scope"
+    scope.mkdir(parents=True)
+    monkeypatch.setenv("ASTRID_CGROUP_ROOT", str(scope))
+    marker = tmp_path / "executed"
+    with pytest.raises(CleanupUncertainError, match="systemd user scope.*astrid-custody-setup"):
+        popen_owned_process(["/usr/bin/touch", str(marker)]).wait(timeout=5)
+    assert not marker.exists()
