@@ -1020,3 +1020,31 @@ def test_checked_members_submits_both_adapted_denials_in_one_batch(monkeypatch):
     assert groups._registered_group_census_complete(
         snapshot, 100, _BOUND, clocks={(100, _BOUND): _SCOPE_CLOCK}, caller="members", checked_members=True)
     assert batches == [{20, 21}]
+
+
+@pytest.mark.parametrize("caller,extra_edge,expected", [
+    ("members", False, True), ("members", True, False), ("signal", False, False),
+])
+def test_post_term_member_proof_preserves_independent_edges(monkeypatch, caller, extra_edge, expected):
+    from types import SimpleNamespace
+
+    snapshot = _scoped_snapshot()
+    snapshot.exited = {100: _BOUND}
+    reason = "Linux PID namespace observation unavailable"
+    snapshot.outside_scope = {20: reason}
+    snapshot.unknown = {}
+    snapshot.topology[20]["start_ticks"] = "101"
+    if extra_edge:
+        snapshot.unverified_parents = {99}
+    native = SimpleNamespace(topology=snapshot.topology, unknown={20: reason})
+    snapshot.native_snapshot = native
+    root = object()
+
+    def prove(sample, **kwargs):
+        return (sample is native and kwargs.get("bound_root") is root
+                and kwargs["denied_pids"] == (20,))
+
+    monkeypatch.setattr(groups.process_binding, "prove_namespace_denied_kthreads", prove)
+    assert groups._registered_group_census_complete(
+        snapshot, 100, _BOUND, clocks={(100, _BOUND): _SCOPE_CLOCK}, caller=caller,
+        checked_members=True, bound_root=root) is expected

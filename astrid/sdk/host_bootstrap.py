@@ -853,7 +853,7 @@ def _ps_command(pid: int) -> str:
 
 
 def _group_survivors(pgid: int, *, leader_birth: str | None = None, leader_clocks=None,
-                     checked_members: bool = False) -> list[int]:
+                     checked_members: bool = False, bound_root=None) -> list[int]:
     """Live members of *pgid* (this process excluded)."""
     if sys.platform.startswith("linux") and leader_birth is None:
         from astrid.core.execution.process_group import process_birth_identity
@@ -875,8 +875,9 @@ def _group_survivors(pgid: int, *, leader_birth: str | None = None, leader_clock
             raise PackHostBootstrapError("legacy or unscoped host journal is diagnostic only")
         root = census.get(pgid)
         birth = leader_birth or (root.birth if root is not None else None)
+        proof_options = {"bound_root": bound_root} if bound_root is not None else {}
         if not _registered_group_census_complete(census, pgid, birth, clocks=leader_clocks, caller="members",
-                                                 checked_members=checked_members):
+                                                 checked_members=checked_members, **proof_options):
             raise PackHostBootstrapError(_census_message("process group census incomplete", census))
     leader = census.get(pgid)
     observed_leader_birth = (str(leader.birth) if leader is not None else
@@ -898,7 +899,8 @@ def _group_survivors(pgid: int, *, leader_birth: str | None = None, leader_clock
 
 
 def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | None = None,
-                leader_clocks=None, checked_members: bool = False, checked_signal: bool = False) -> bool:
+                leader_clocks=None, checked_members: bool = False, checked_signal: bool = False,
+                bound_root=None) -> bool:
     """TERM, wait, KILL the anchored group; return whether SIGKILL was sent.
 
     The leader started its own session, so the group id equals the registered pid.
@@ -926,6 +928,8 @@ def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | No
         if checked_members and sys.platform.startswith("linux") and sig == platform.TERM:
             deadline = time.monotonic() + wait
             options = dict(signal_options, leader_exit_deadline=deadline)
+        if bound_root is not None:
+            options = dict(options, bound_root=bound_root)
         try:
             signal_observed_group(pgid, sig, leader_birth=leader_birth, **options)
             if sig == platform.KILL:
@@ -936,7 +940,19 @@ def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | No
             raise PackHostBootstrapError("prior host group cannot be signalled safely") from exc
         if deadline is None:
             deadline = time.monotonic() + wait
-        while time.monotonic() < deadline and _group_survivors(pgid, leader_birth=leader_birth, **member_options):
+        grace_options = member_options
+        if sig == platform.TERM and checked_members and bound_root is not None and bound_root.term_sent:
+            grace_options = dict(member_options, bound_root=bound_root)
+        while time.monotonic() < deadline:
+            if not _group_survivors(pgid, leader_birth=leader_birth, **grace_options):
+                # Confirm an empty grace sample just as the next loop entry
+                # would. Both samples must finish before the TERM deadline
+                # when using its transaction-local witness.
+                if (grace_options is not member_options and time.monotonic() < deadline
+                        and not _group_survivors(pgid, leader_birth=leader_birth, **grace_options)
+                        and time.monotonic() < deadline):
+                    return forced
+                break
             time.sleep(0.05)
     if _group_survivors(pgid, leader_birth=leader_birth, **member_options):
         raise PackHostBootstrapError("prior host group survived SIGKILL; replacement blocked")
@@ -1043,13 +1059,15 @@ def _terminate_old_host(state: Mapping[str, Any], *, foreground: bool = False,
                         status: str | None = None,
                         current_runtime_instance_id: str | None = None,
                         attach_reason: str | None = None, checked_members: bool = False,
-                        checked_signal: bool = False) -> bool:
+                        checked_signal: bool = False, bound_root=None) -> bool:
     """Stop the registered host group and return whether shutdown sent SIGKILL."""
     if sys.platform.startswith("linux"):
         from astrid.core.execution.process_group import linux_birth_scope
         if linux_birth_scope(state.get("process_birth_id")) is None:
             raise PackHostBootstrapError("legacy or unscoped host journal is diagnostic only; retirement blocked")
     status = _registered_host_status(state) if status is None else status
+    if checked_members and sys.platform.startswith("linux") and status not in {"ours", "gone"}:
+        raise PackHostBootstrapError("registered host identity changed during termination")
     if status == "foreign":
         raise PackHostBootstrapError("registered pid is not this Astrid pack host; not signalled")
     if sys.platform == "win32":
@@ -1106,7 +1124,7 @@ def _terminate_old_host(state: Mapping[str, Any], *, foreground: bool = False,
             clock_options["checked_members"] = True
             if checked_signal:
                 clock_options["checked_signal"] = True
-        return _stop_group(pid, leader_birth=birth, **clock_options)
+        return _stop_group(pid, leader_birth=birth, bound_root=bound_root, **clock_options)
     return False
 
 
@@ -1142,7 +1160,8 @@ def _check_locked_host_registration(state: Mapping[str, Any], support: Path) -> 
 
 def _retire_host_locked(state: Mapping[str, Any], support: Path, *, foreground: bool = False,
                         current_runtime_instance_id: str | None = None,
-                        attach_reason: str | None = None, checked_members: bool = False) -> None:
+                        attach_reason: str | None = None, checked_members: bool = False,
+                        bound_root=None) -> None:
     """Caller holds support's host lock. Stop its registered host and drop its markers.
 
     ``attach_reason`` is the attach rejection that led here; it is carried into the
@@ -1150,6 +1169,8 @@ def _retire_host_locked(state: Mapping[str, Any], support: Path, *, foreground: 
     """
     _check_locked_host_registration(state, support)
     status = _registered_host_status(state)
+    if checked_members and sys.platform.startswith("linux") and status not in {"ours", "gone"}:
+        raise PackHostBootstrapError("registered host identity changed during retirement")
     used_receipt = (
         sys.platform == "win32" and status in {"gone", "reused"}
         and _runtime_cleanup_receipt_matches(state, foreground=foreground)
@@ -1163,7 +1184,7 @@ def _retire_host_locked(state: Mapping[str, Any], support: Path, *, foreground: 
         elif checked_members:
             # The locked realm retirement checks the same exact private leader
             # at signalling as at membership; collect a fresh provider witness.
-            _terminate_old_host(state, checked_members=True, checked_signal=True)
+            _terminate_old_host(state, checked_members=True, checked_signal=True, bound_root=bound_root)
         elif attach_reason is None:
             _terminate_old_host(state)
         else:
@@ -1208,6 +1229,7 @@ def retire_idle_pack_host_for_realm_replacement(value: Mapping[str, Any], suppor
         except BaseException:
             pass  # Diagnostics must not replace the original refusal.
 
+    bound_root = None
     try:
         support = _safe_local_path(support, field="runtime support")
         state_path = _safe_local_path(support / "generic-host.json", field="host registration")
@@ -1282,6 +1304,22 @@ def retire_idle_pack_host_for_realm_replacement(value: Mapping[str, Any], suppor
                 if (state.get("runtime_service_launch_id") is not None
                         or _PACK_HOST_SERVICE in _supervised_service_rows(health)):
                     return  # Runtime owns supervised service retirement.
+                if (sys.platform.startswith("linux")
+                        and isinstance(state.get("process_birth_clock"), Mapping)):
+                    # Open the private transaction root before the fresh locked
+                    # worker and native host authentication. This binds only the
+                    # occupant accepted by this transaction, never launch history.
+                    from runtime_protocol.linux_process_binding import (
+                        LinuxPidfdUnavailable, TransactionBoundRoot,
+                    )
+                    try:
+                        bound_root = TransactionBoundRoot.open_before_authentication(
+                            pid, birth_id=str(state.get("process_birth_id") or ""),
+                            uid=os.getuid(), process_group=pid, session_id=pid,
+                            expected_clock=state["process_birth_clock"],
+                        )
+                    except LinuxPidfdUnavailable:
+                        bound_root = None  # Preserve the existing checked Linux path.
                 # /v1/health is public; sending a bearer to health does not
                 # establish authenticated admission. The worker handshake
                 # checks actor, exact scope, schema and protocol.
@@ -1315,7 +1353,9 @@ def retire_idle_pack_host_for_realm_replacement(value: Mapping[str, Any], suppor
                 reason = "busy_or_unproved"
                 raise PackHostBootstrapError("realm replacement host is busy or its idleness is unproved")
             phase, reason = "checked_retirement", "call_raised"
-            _retire_host_locked(state, support, checked_members=True)
+            if bound_root is not None:
+                bound_root.verify(process_group=pid, session_id=pid)
+            _retire_host_locked(state, support, checked_members=True, bound_root=bound_root)
     except PackHostBootstrapError:
         report_refusal()
         raise
@@ -1323,6 +1363,9 @@ def retire_idle_pack_host_for_realm_replacement(value: Mapping[str, Any], suppor
         report_refusal()
         # The reset protocol must not expose credentials or raw transport errors.
         raise PackHostBootstrapError("realm replacement host retirement could not be verified") from exc
+    finally:
+        if bound_root is not None:
+            bound_root.close()
 
 
 def host_occupancy(pid: int, support_root: Path) -> int | None:

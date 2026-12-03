@@ -29,6 +29,7 @@ def old_host(tmp_path, monkeypatch):
         "executor_id": host.PACK_HOST_ACTOR, "support_root": str(support),
         "credential_file": str(worker), "ready_file": str(ready_path),
         "process_birth_id": "original-birth", "runtime_service_launch_id": None,
+        "process_birth_clock": {"fixture": "eligible"},
     }
     value = {
         "host_status": "ready", "host_pid": 42, "host_ready_file": str(ready_path),
@@ -71,9 +72,18 @@ def old_host(tmp_path, monkeypatch):
     monkeypatch.setattr(generic_host, "RuntimeProtocolClient", client)
     monkeypatch.setattr(host, "_registered_host_status", lambda _: "ours")
     monkeypatch.setattr(host, "_host_idle", lambda *_: True)
+    class BoundRoot:
+        pid = state["pid"]
+        def verify(self, **_kwargs): return {"pid": self.pid}
+        def exited(self): return False
+        def close(self): pass
+    from runtime_protocol import linux_process_binding
+    monkeypatch.setattr(linux_process_binding.TransactionBoundRoot, "open_before_authentication",
+                        classmethod(lambda cls, pid, **_kwargs: BoundRoot()))
     calls = []
-    def retire(record, root, *, checked_members):
+    def retire(record, root, *, checked_members, bound_root=None):
         assert checked_members is True
+        assert bound_root is not None
         # The real retirement is still responsible for checked signalling.
         assert record == state and root == support
         calls.append((record["runtime_instance_id"], record["pid"]))
@@ -255,7 +265,7 @@ def test_retirement_first_refusal_is_closed_vocabulary_and_keeps_call_order(
     def idle(*_):
         x.events.append("idle")
         return fault != "idle"
-    def checked(*_, checked_members):
+    def checked(*_, checked_members, bound_root=None):
         assert checked_members is True
         x.events.append("checked_retire")
         raise host.PackHostBootstrapError(secret)
@@ -304,3 +314,14 @@ def test_retirement_success_does_not_emit_refusal(old_host, tmp_path, capsys, ki
         host.retire_idle_pack_host_for_realm_replacement(x.value, x.support)
         assert x.events == (["health"] if kind == "supervised" else ["health", "handshake", "health", "retire"])
     assert "astrid.realm_replacement_host_refusal" not in capsys.readouterr().err
+
+
+def test_supervised_retirement_does_not_open_sdk_transaction(old_host, monkeypatch):
+    from runtime_protocol import linux_process_binding
+    def unexpected(*args, **kwargs):
+        pytest.fail("supervised retirement attempted an SDK transaction bind")
+    monkeypatch.setattr(linux_process_binding.TransactionBoundRoot, "open_before_authentication", unexpected)
+    old_host.health["services"] = [{"name": "pack-host", "state": "running"}]
+    host.retire_idle_pack_host_for_realm_replacement(old_host.value, old_host.support)
+    assert old_host.events == ["health"]
+    assert not old_host.calls

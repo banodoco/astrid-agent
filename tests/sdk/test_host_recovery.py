@@ -1474,7 +1474,7 @@ def test_checked_retirement_requires_fresh_signal_coverage_before_removing_regis
     marker.write_text(json.dumps(state))
     monkeypatch.setattr(host_bootstrap, "_registered_host_status", lambda _: "ours")
 
-    def refuse(record, *, checked_members, checked_signal):
+    def refuse(record, *, checked_members, checked_signal, bound_root=None):
         assert record == state and checked_members and checked_signal
         raise host_bootstrap.PackHostBootstrapError("uncertain signal census")
 
@@ -1482,3 +1482,49 @@ def test_checked_retirement_requires_fresh_signal_coverage_before_removing_regis
     with pytest.raises(host_bootstrap.PackHostBootstrapError, match="uncertain signal census"):
         host_bootstrap._retire_host_locked(state, tmp_path, checked_members=True)
     assert json.loads(marker.read_text()) == state
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux checked retirement")
+@pytest.mark.parametrize("expires_after", [0, 1, 2, None])
+def test_bound_member_decision_finishes_within_term_grace(monkeypatch, expires_after):
+    from types import SimpleNamespace
+    from astrid.core.execution import process_group
+
+    root = SimpleNamespace(term_sent=False)
+    now = [0.]
+    grace_samples = []
+    opening = []
+    monkeypatch.setattr(host_bootstrap.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(process_group, "linux_birth_scope", lambda _: ("10", "boot", "1"))
+    monkeypatch.setattr(host_bootstrap.platform, "process_group", lambda _: 1)
+
+    def members(pid, **opts):
+        if "bound_root" not in opts:
+            if opening:
+                raise host_bootstrap.PackHostBootstrapError("fresh ordinary escalation check")
+            opening.append(pid)
+            return [pid]
+        assert opts["bound_root"] is root
+        grace_samples.append(pid)
+        if len(grace_samples) == expires_after:
+            now[0] = 1.
+        return []
+
+    def signal(pid, sig, **opts):
+        assert opts["bound_root"] is root and sig == host_bootstrap.platform.TERM
+        root.term_sent = True
+        if expires_after == 0:
+            now[0] = 1.
+
+    monkeypatch.setattr(host_bootstrap, "_group_survivors", members)
+    monkeypatch.setattr(host_bootstrap, "signal_observed_group", signal)
+    def stop():
+        return host_bootstrap._stop_group(100, grace=1., leader_birth="test", checked_members=True,
+                                          checked_signal=True, bound_root=root)
+    if expires_after is None:
+        assert stop() is False
+        assert len(grace_samples) == 2
+    else:
+        with pytest.raises(host_bootstrap.PackHostBootstrapError, match="ordinary escalation"):
+            stop()
+        assert len(grace_samples) == expires_after

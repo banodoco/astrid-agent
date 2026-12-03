@@ -117,7 +117,8 @@ def _configure_from_environment() -> None:
 
 
 def signal_observed_group(pgid: int, signum: int, *, leader_birth: str | None,
-                          leader_clocks=None, checked_signal=False, leader_exit_deadline=None) -> None:
+                          leader_clocks=None, checked_signal=False, leader_exit_deadline=None,
+                          bound_root=None) -> None:
     """Recover a journalled group without granting signal authority to a PGID.
 
     Each member is revalidated by Runtime while binding its kernel signal
@@ -131,7 +132,7 @@ def signal_observed_group(pgid: int, signum: int, *, leader_birth: str | None,
         raise ValueError("process group lacks a safe birth anchor")
     if sys.platform.startswith("linux"):
         _signal_linux_observed_group(pgid, signum, leader_birth, clocks=leader_clocks, checked_signal=checked_signal,
-                                     leader_exit_deadline=leader_exit_deadline)
+                                     leader_exit_deadline=leader_exit_deadline, bound_root=bound_root)
         return
     census = _process_snapshot()
     if not census:
@@ -182,7 +183,7 @@ def _read_linux_clock() -> dict[str, Any] | None:
 
 
 def _scoped_linux_census_complete(snapshot, births, clocks, *, groups=(), sessions=(),
-                                  late_absence=False, diagnostic=None, checked_root=None, before_proof=None) -> bool:
+                                  late_absence=False, diagnostic=None, checked_root=None, before_proof=None, bound_root=None) -> bool:
     """Qualify all unresolved and observer-excluded rows for this launch."""
     from .process_group import _census_complete
 
@@ -206,7 +207,7 @@ def _scoped_linux_census_complete(snapshot, births, clocks, *, groups=(), sessio
     # is tested at the coverage decision, never during observer classification.
     return _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved,
                                          groups=groups, sessions=sessions, late_absence=late_absence,
-                                         checked_root=checked_root, before_proof=before_proof,
+                                         checked_root=checked_root, before_proof=before_proof, bound_root=bound_root,
                                          **({"diagnostic": diagnostic} if diagnostic is not None else {}))
 
 
@@ -299,7 +300,7 @@ def _late_appeared_linux_row_absent(snapshot, pid, owned, *, groups=(), sessions
 
 
 def _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved, *, groups=(), sessions=(),
-                                  late_absence=False, diagnostic=None, checked_root=None, before_proof=None) -> bool:
+                                  late_absence=False, diagnostic=None, checked_root=None, before_proof=None, bound_root=None) -> bool:
     """Check specified unresolved rows; this alone never certifies a census."""
     from .process_group import _clock_for_birth, linux_birth_scope
 
@@ -447,7 +448,7 @@ def _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved, *, group
                 native, denied_pids=tuple(denied_kthread_pids),
                 custody_root_pid=checked_root[0], custody_root_birth_id=checked_root[1],
                 custody_process_group=checked_root[0], custody_session_id=checked_root[0],
-                custody_observation_clock=clock)
+                custody_observation_clock=clock, **({"bound_root": bound_root} if bound_root is not None else {}))
         except Exception:
             proved = False
         if proved is not True:
@@ -717,7 +718,7 @@ def _validate_linux_zombies(process, snapshot, custody, *, observed_members=(), 
 
 
 def _signal_linux_observed_group(pgid: int, signum: int, leader_birth: str, *, clocks=None,
-                                 checked_signal=False, leader_exit_deadline=None) -> None:
+                                 checked_signal=False, leader_exit_deadline=None, bound_root=None) -> None:
     from .process_group import (
         _census_message,
         _process_snapshot,
@@ -743,6 +744,12 @@ def _signal_linux_observed_group(pgid: int, signum: int, leader_birth: str, *, c
         return leader
 
     verify_leader()
+    # The transaction pidfd was opened before the fresh native check. A clean
+    # post-census poll closes the authorization window before any target signal.
+    if bound_root is not None:
+        if bound_root.pid != pgid or bound_root.exited():
+            raise OSError("transaction-bound host root exited before signal")
+        bound_root.verify(process_group=pgid, session_id=pgid)
     # A journal is not a retained handle. Never widen a historical group
     # observation to a new leader; recheck its full birth around each member.
     for pid, row in sorted(members.items(), key=lambda item: item[0] == pgid):
@@ -752,6 +759,11 @@ def _signal_linux_observed_group(pgid: int, signum: int, leader_birth: str, *, c
                 or identity["uid"] != row.uid):
             raise OSError("process group member changed")
         verify_leader()
+        if bound_root is not None and pid == pgid:
+            bound_root.signal(signum, linux_exit_deadline=(
+                leader_exit_deadline if signum == platform.TERM
+                and members.keys() == {pgid} else None))
+            continue
         if leader_exit_deadline is not None and signum == platform.TERM and members.keys() == {pgid}:
             platform.signal_process(identity, signum, linux_exit_deadline=leader_exit_deadline)
         else:

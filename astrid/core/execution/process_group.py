@@ -375,18 +375,18 @@ def _observer_census_complete(snapshot) -> bool:
     return True
 
 
-def _registered_census_complete(snapshot, pid, birth, *, clocks=None, groups=(), sessions=(), checked_root=None) -> bool:
+def _registered_census_complete(snapshot, pid, birth, *, clocks=None, groups=(), sessions=(), checked_root=None, bound_root=None) -> bool:
     """Keep original launch evidence when held; otherwise use observer scope."""
     _resolve_appeared_linux_descendants(snapshot, {(pid, birth)})
     original = _linux_observed_birth_clocks if clocks is None else clocks
     if original.get((pid, birth)) is None:
         return _observer_census_complete(snapshot)
     return _scoped_linux_census_complete(
-        snapshot, {(pid, birth)}, original, groups=groups, sessions=sessions, checked_root=checked_root,
+        snapshot, {(pid, birth)}, original, groups=groups, sessions=sessions, checked_root=checked_root, bound_root=bound_root,
     )
 
 
-def _registered_group_census_complete(snapshot, pid, birth, *, clocks=None, caller=None, checked_members=False) -> bool:
+def _registered_group_census_complete(snapshot, pid, birth, *, clocks=None, caller=None, checked_members=False, bound_root=None) -> bool:
     """Qualify the inbound edge of a known live private group leader only.
 
     The general retained/observer/registered census policy is unchanged.
@@ -457,7 +457,7 @@ def _registered_group_census_complete(snapshot, pid, birth, *, clocks=None, call
             and _clock_for_birth(birth, original.get((pid, birth))) is None):
         return refused("original_clock_missing")
     if _registered_census_complete(snapshot, pid, birth, clocks=clocks, groups={pid}, sessions={pid},
-                                   checked_root=checked_root):
+                                   checked_root=checked_root, bound_root=(bound_root if caller == "members" and checked_members else None)):
         return True
     if (not sys.platform.startswith("linux") or not isinstance(snapshot, _Census)
             or type(pid) is not int or pid <= 1 or pid == os.getpid()
