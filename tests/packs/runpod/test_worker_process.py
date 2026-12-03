@@ -908,6 +908,7 @@ def test_worker_handle_refuses_malformed_birth_fields(tmp_path: Path, birth: str
         subject.WorkerProcessHandle.from_dict(value)
 
 
+@pytest.mark.linux_native
 def test_warm_legacy_owner_without_custody_cannot_restart_or_acknowledge_stop(tmp_path, monkeypatch):
     previous = handle(tmp_path)
     marker = Path(previous.marker_path)
@@ -948,6 +949,7 @@ def test_exited_or_invisible_leaf_does_not_certify_live_or_unknown_worker(tmp_pa
     empty.kill.assert_not_called()
 
 
+@pytest.mark.linux_native
 def test_missing_owner_marker_retains_populated_custody_record(tmp_path, monkeypatch):
     from runtime_protocol import linux_cgroup
     previous = handle(tmp_path)
@@ -963,6 +965,7 @@ def test_missing_owner_marker_retains_populated_custody_record(tmp_path, monkeyp
     assert record.is_file()
 
 
+@pytest.mark.linux_native
 def test_workload_account_check_precedes_remote_payload(tmp_path, monkeypatch):
     from astrid.packs.runpod import pod_account
     monkeypatch.setattr(pod_account, "WORKER_UID", os.getuid())
@@ -975,6 +978,7 @@ def test_workload_account_check_precedes_remote_payload(tmp_path, monkeypatch):
     assert result.returncode == 0 and marker.exists()
 
 
+@pytest.mark.linux_native
 def test_provisioning_never_transfers_existing_root_owned_lock_files(tmp_path, monkeypatch):
     from astrid.packs.runpod import pod_account
     root = tmp_path / "owners"
