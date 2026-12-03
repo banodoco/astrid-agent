@@ -4836,7 +4836,7 @@ class ProcessCustody:
                     live = observe_tree(self.process)
                     if not ready.is_set():
                         if self.process.pid not in live and not self._launch_exit_witnessed():
-                            raise CustodyError("initial custody census omitted the suspended launch")
+                            raise CustodyError("initial custody census omitted the suspended launch; opening/closing/live/rc/reconciled=" + str(getattr(self.process, "_astrid_missing_ready_rows", "unobserved")))
                         ready.set()
                     if not live:
                         return

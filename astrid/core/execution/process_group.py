@@ -1567,6 +1567,25 @@ def _observe_tree(process: subprocess.Popen, *, deadline: float | None = None,
         # Only a successfully returned live observation, not an inserted known
         # row or an attempted census, can select the prior-observed route.
         process._astrid_live_root_observed = True
+    if sys.platform.startswith("linux") and process.pid not in live:
+        closing = getattr(live, "latest_snapshot", None)
+        def row_summary(sample):
+            if sample is None:
+                return "no-sample"
+            if sample.get(process.pid) is not None:
+                return "original-live" if sample[process.pid].birth == bound else "other-live"
+            exited = getattr(sample, "exited", {}).get(process.pid)
+            if exited is not None:
+                return "original-zombie" if exited == bound else "other-zombie"
+            if process.pid in getattr(sample, "unknown", {}):
+                return "unknown"
+            if process.pid in getattr(sample, "identity_unavailable", {}):
+                return "identity-unavailable"
+            return "no-row"
+        process._astrid_missing_ready_rows = (
+            row_summary(snapshot), row_summary(closing), bool(live),
+            process.returncode is not None, isinstance(live, _LinuxReconciledMembers),
+        )
     return live
 
 
