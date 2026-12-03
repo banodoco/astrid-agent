@@ -2013,6 +2013,8 @@ def test_installed_consumer_refuses_changed_evidence_without_legacy_control(inst
 def test_remote_installed_files_cannot_fabricate_live_attachment(installed_consumer, session, tmp_path, failure):
     import threading
     from types import SimpleNamespace
+    from tests.packs.runpod.conftest import FIXTURE_CONTROL, reply_to_scope
+    from astrid.packs.runpod.scoped_engine import SCOPE_ROUTE
     from runpod_lifecycle.https import HttpsPodTransport
     from runpod_lifecycle.pod_agent import AgentServer, Handler
     from astrid.packs.runpod.installed_session import RunPodInstalledVibeComfySessionTransport
@@ -2020,15 +2022,21 @@ def test_remote_installed_files_cannot_fabricate_live_attachment(installed_consu
 
     _, _, reference, readiness, registry = installed_consumer
     client, payload, recipe, root, mode, started = session
-    token = "fixture-https-bearer-" + "x" * 40
+    # Keep the wrong-bearer case at the file authorization boundary after
+    # the scoped transport handshake succeeds.
+    token = "worker-control-v1." + "f" * 64 if failure == "wrong_bearer" else FIXTURE_CONTROL
     policy = {"schema": "astrid.pod-observation.v1",
               "roots": [str(registry)], "files": [str(root / ".astrid-engine/install.json")]}
     if failure == "denied_file":
         policy["files"] = []
     server = AgentServer(("127.0.0.1", 0), token, tmp_path / "agent-state", observation_policy=policy)
     calls = []
+    challenges = []
     class AuditedHandler(Handler):
         def handle_request(self):
+            if self.command == "GET" and self.path.startswith(SCOPE_ROUTE):
+                challenges.append(self.path)
+                return reply_to_scope(self)
             calls.append((self.command, self.path, list(self.headers)))
             return super().handle_request()
 
@@ -2042,8 +2050,7 @@ def test_remote_installed_files_cannot_fabricate_live_attachment(installed_consu
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     def https_transport():
-        bearer = "wrong-fixture-bearer-" + "y" * 40 if failure == "wrong_bearer" else token
-        return HttpsPodTransport("pod1", bearer, base_url=f"http://127.0.0.1:{server.server_port}")
+        return HttpsPodTransport("pod1", FIXTURE_CONTROL, base_url=f"http://127.0.0.1:{server.server_port}")
     reference.effective_target["pod_id"] = "pod1"
     pod = SimpleNamespace(id="pod1", config=SimpleNamespace(transport="https"), https_transport=https_transport)
     owner = create_managed_session_owner(pod, session_ref=reference.session_ref)
@@ -2057,6 +2064,7 @@ def test_remote_installed_files_cannot_fabricate_live_attachment(installed_consu
         else:
             with pytest.raises(ManagedSessionError):
                 owner.select(reference, readiness, port=recipe.start.port)
+        assert challenges and len(challenges) == len(set(challenges))
         assert calls and all(method == "POST" and path == "/download-chunk" for method, path, _ in calls)
         assert all(not any(h.lower() in {"range", "upgrade"} for h in headers) for _, _, headers in calls)
         assert not server.jobs

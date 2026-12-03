@@ -179,6 +179,7 @@ jobs:
 
       - name: Run focused proof
         env:
+          PYTEST_ADDOPTS: "-rA -m 'integration or not integration'"
           DRIVER_SHA: ${{ github.workflow_sha }}
           PROOF_SELECTORS: ${{ inputs.selectors }}
           REPORT_DIR: ${{ runner.temp }}/focused-proof
@@ -186,7 +187,10 @@ jobs:
         # driver against each checkout, with reports and driver outside its tree.
         run: |
           git show "$DRIVER_SHA:.github/focused-proof.py" > "$RUNNER_TEMP/focused-proof.py"
-          python3 "$RUNNER_TEMP/focused-proof.py"
+          # Keep the runner UID and primary GID. The worker transport must
+          # reject supplementary groups, including the hosted runner's groups.
+          sudo -n --preserve-env "$(command -v setpriv)" --reuid "$(id -u)" --regid "$(id -g)" --clear-groups \
+            env "PATH=$PATH" "HOME=$HOME" "$(command -v python3)" "$RUNNER_TEMP/focused-proof.py"
       - name: Upload per-test reports
         if: always()
         uses: actions/upload-artifact@v4
