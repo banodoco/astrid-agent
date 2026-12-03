@@ -955,7 +955,7 @@ def test_preview_then_function_call_evaluates_fresh_intent(connected):
 def test_preview_refusal_saves_edit_without_commit_or_key_reservation(connected):
     tl = opened(connected)
     _, generated, path = connected
-    generated.refusal = ApiError(409, "conflict", "preview refused", details={"status": "refused"})
+    generated.refusal = ApiError(409, "conflict", "preview refused", details={"status": "refused", "outcome": "refused"})
     with pytest.raises(CommitRefused) as caught:
         tl.commit(lambda working: working.move("parent/clip:a", 6), dry_run=True,
                   idempotency_key="caller-key")
@@ -974,6 +974,38 @@ def test_preview_refusal_saves_edit_without_commit_or_key_reservation(connected)
     sent_body = json.loads(generated.calls[0][0])
     assert sent_body["dry_run"] is True
     assert generated.accepted == {}
+
+
+def test_legacy_preview_refusal_without_outcome_retries_exact_request(connected):
+    tl = opened(connected)
+    _, generated, path = connected
+    evaluations = []
+
+    def edit(working):
+        evaluations.append(1)
+        working.move("parent/clip:a", 6)
+
+    generated.refusal = ApiError(409, "conflict", "preview refused", details={"status": "refused"})
+    with pytest.raises(CommitOutcomeUnknown) as caught:
+        tl.commit(edit, dry_run=True, idempotency_key="caller-key")
+    assert caught.value.failure["details"] == {"status": "refused"}
+    state = json.loads(path.read_text())
+    first_body, first_key = generated.calls[-1]
+    assert state["flight"] is not None
+    assert state["flight"]["body"].encode() == first_body
+    assert state["flight"]["key"] == first_key
+    assert json.loads(first_body)["dry_run"] is True
+    assert not state.get("pending_changes")
+    assert evaluations == [1] and len(generated.calls) == 1
+
+    generated.refusal = None
+    preview = opened(connected).commit(dry_run=True)
+    assert preview["receipt"] is None and preview["data"]["status"] == "preview"
+    assert generated.calls[-1] == (first_body, first_key)
+    assert evaluations == [1]
+    final = json.loads(path.read_text())
+    assert final["flight"] is None and not final.get("pending_changes")
+    assert not generated.accepted
 
 
 def test_callback_exception_and_nested_commit_publish_nothing(connected):
