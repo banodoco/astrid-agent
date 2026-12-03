@@ -3589,7 +3589,7 @@ class ProcessCustody:
                 transaction.active = False
             self._lock.release()
 
-    def _linux_terminal_candidate(self, pid, birth, parent, parent_birth, parent_uid, caller="direct"):
+    def _linux_terminal_candidate(self, pid, birth, parent, parent_birth, parent_uid, caller="direct", *, deadline=None):
         """Observe a declined incarnation independently, not its subtree."""
         from astrid.core.execution.process_group import (
             _capture_linux_birth,
@@ -3599,6 +3599,36 @@ class ProcessCustody:
             linux_birth_scope,
             scoped_linux_identity,
         )
+
+        def closing_exit_probe():
+            from astrid.core.execution.platform_helpers import _linux_kernel_pid_absent, _read_linux_clock
+            from astrid.core.execution.process_group import _clock_for_birth
+
+            def in_time():
+                return deadline is None or time.monotonic() < deadline
+
+            def unchanged():
+                return (self._handles.get(parent) is opened_entry
+                        and getattr(self, "_pidfd_exit_proofs", {}).get(parent) is opened_watch)
+
+            if (not in_time() or opened_entry is None or opened_entry[0] != parent_birth
+                    or type(opened_entry[1]) is not int or opened_watch is None or not unchanged()):
+                return "no-anchor"
+            if original_clock is None or _clock_for_birth(parent_birth, original_clock) != original_clock or original_clock != _read_linux_clock():
+                return "clock"
+            if not in_time() or not self._retained_pidfd_exit_proven(parent, parent_birth, opened_entry[1]):
+                return "no-exit"
+            if not in_time():
+                return "deadline"
+            zombie = _zombie_birth_identity(parent)
+            if zombie and zombie != parent_birth:
+                return "other-zombie"
+            if not zombie and (not in_time() or not _linux_kernel_pid_absent(parent, original_clock)):
+                return "no-absence"
+            if (not in_time() or scoped_linux_identity(parent) is not None
+                    or not unchanged() or _read_linux_clock() != original_clock or not in_time()):
+                return "unstable"
+            return "exact-zombie" if zombie else "kernel-absent"
 
         def verify_parent(phase):
             entry = self._handles.get(parent)
@@ -3637,10 +3667,19 @@ class ProcessCustody:
                     }
                 except BaseException:
                     record["diagnostic"] = {"state": "unavailable"}
+                if phase == "closing" and identity is None and caller == "declined-admission":
+                    try:
+                        record["probe"] = closing_exit_probe()
+                    except Exception:
+                        record["probe"] = "error"
                 raise CustodyError("terminal candidate parent identity changed; first_refusal="
                                    + json.dumps(record, sort_keys=True))
 
         verify_parent("opening")
+        opened_entry = self._handles.get(parent)
+        opened_watch = getattr(self, "_pidfd_exit_proofs", {}).get(parent)
+        stored_clock = getattr(self, "_linux_birth_clocks", {}).get((parent, parent_birth))
+        original_clock = dict(stored_clock) if isinstance(stored_clock, dict) else None
         if linux_birth_scope(birth) is None:
             raise CustodyError("terminal candidate birth scope unavailable")
         replacement, clock, absence_clock = None, None, None
@@ -3852,7 +3891,7 @@ class ProcessCustody:
                 raise CustodyError("owned zombie reap is unproved")
         return True
 
-    def _admit_linux_census_members(self, members, census):
+    def _admit_linux_census_members(self, members, census, *, deadline=None):
         """Bind new live candidates through the existing retained-parent checks."""
         from astrid.core.execution.process_group import _remember_linux_birth
 
@@ -3895,7 +3934,7 @@ class ProcessCustody:
                         admitted[pid] = birth
                     else:
                         record = self._linux_terminal_candidate(
-                            pid, birth, parent, parent_entry[0], parent_row.get("uid"), "declined-admission",
+                            pid, birth, parent, parent_entry[0], parent_row.get("uid"), "declined-admission", deadline=deadline,
                         )
                         terminal[pid] = record
                         declined = True
@@ -3926,7 +3965,7 @@ class ProcessCustody:
                 raise CustodyError("custody registration or observation is unresolved") from self._uncertain
             try:
                 self._check_linux_terminal_census(census, observed_members=members)
-                admitted, declined = self._admit_linux_census_members(members, census)
+                admitted, declined = self._admit_linux_census_members(members, census, deadline=deadline)
                 terminal = getattr(self, "_linux_unadmitted_terminal", {})
                 zombie_pending = any(getattr(census, "exited", {}).get(pid) == record["birth_id"]
                                      for pid, record in terminal.items())
