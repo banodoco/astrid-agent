@@ -37,16 +37,7 @@ def test_transported_watchdog_uses_exact_policy_without_an_installed_agent(tmp_p
 
     from astrid.packs.runpod import pod_watchdog
 
-    commands = []
-    ops = SimpleNamespace(exec=lambda command, timeout: commands.append(command) or (0, "", ""))
-    assert pod_watchdog.write_deadline(ops, 100, 1) is True
-    loader = ast.parse(shlex.split(commands[0])[2])
-    encoded = next(
-        node.args[0].value for node in ast.walk(loader)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "b64decode"
-    )
-    source = base64.b64decode(encoded)
+    source = pod_watchdog.standalone_program()
     assert Path(_tls_policy.__file__).read_text() in [
         node.value for node in ast.walk(ast.parse(source))
         if isinstance(node, ast.Constant) and isinstance(node.value, str)

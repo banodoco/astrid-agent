@@ -351,7 +351,7 @@ def test_completed_explicit_release_receipt_resumes_without_provider_access(tmp_
         "drain": {"state": "complete", "task_id": "task-1", "activation_id": "activation-1"},
         "runtime_drain": {"state": "drained", "activation_id": "activation-1"},
         "release_fence": fence,
-        "process_stop": {"stopped": True, "pid": 4, "birth_id": "birth-1",
+        "process_stop": {"stopped": True, "custody_closed": True, "pid": 4, "birth_id": "birth-1",
                          "incarnation": "incarnation-1"},
         "credential_remove": {"removed": True},
     }

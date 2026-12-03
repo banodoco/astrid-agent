@@ -139,7 +139,7 @@ def release_case(tmp_path, monkeypatch):
             if self.lose_stop:
                 self.lose_stop = False
                 raise TimeoutError("exact process exited but reply was lost")
-            return {"stopped": True, "already_exited": already, "pid": process.pid,
+            return {"stopped": True, "custody_closed": True, "already_exited": already, "pid": process.pid,
                     "birth_id": process.birth_id, "incarnation": process.incarnation}
 
         async def remove_credential(self, actual, file_identity):
@@ -224,7 +224,7 @@ def test_uncommitted_restart_cleanup_revokes_host_and_exact_reserved_secret(
         assert actual == case.process
         case.owner.stopped = True
         case.calls.append("abort-stop")
-        return {"stopped": True, "already_exited": False, "pid": case.process.pid,
+        return {"stopped": True, "custody_closed": True, "already_exited": False, "pid": case.process.pid,
                 "birth_id": case.process.birth_id, "incarnation": case.process.incarnation}
 
     monkeypatch.setattr(case.owner, "stop", stop)
@@ -325,7 +325,7 @@ def test_stale_same_state_claim_cannot_release_newer_managed_worker(release_case
 @pytest.mark.parametrize("field", ["pid", "birth_id", "incarnation"])
 def test_foreign_stop_evidence_never_authorizes_delete(release_case, field):
     case = release_case
-    stop = {"stopped": True, "pid": case.process.pid, "birth_id": case.process.birth_id,
+    stop = {"stopped": True, "custody_closed": True, "pid": case.process.pid, "birth_id": case.process.birth_id,
             "incarnation": case.process.incarnation}
     stop[field] = 9999 if field == "pid" else "foreign"
     case.owner.stop_override = stop
@@ -411,3 +411,12 @@ def test_lost_final_release_reply_replays_terminal_receipt_without_side_effects(
     monkeypatch.setattr(api, "get_network_volumes", lambda key: pytest.fail("completed release must replay its receipt"))
     assert release(case, resume=True) == completed
     assert case.calls == before
+
+
+def test_legacy_owner_exit_cannot_authorize_delete(release_case):
+    case = release_case
+    case.owner.stop_override = {"stopped": True, "already_exited": True, "pid": case.process.pid,
+                                "birth_id": case.process.birth_id, "incarnation": case.process.incarnation}
+    with pytest.raises(RunPodWorkerOwnerError, match="stop was not confirmed"):
+        release(case)
+    assert "delete" not in case.calls

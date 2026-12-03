@@ -702,7 +702,10 @@ def test_pod_adapter_uses_command_metadata_and_private_preexisting_sftp_file(
 
         async def exec_ssh(self, command: str, timeout: int) -> tuple[int, str, str]:
             self.commands.append(command)
-            args = shlex.split(command)
+            gate = shlex.split(command)
+            inner = gate[gate.index("/bin/bash") + 2]
+            assert command == subject.worker_command(inner)
+            args = shlex.split(inner)
             wrapper_index = args.index("-c") + 1
             compile(args[wrapper_index], "<remote-wrapper>", "exec")
             request = json.loads(base64.b64decode(args[-1]))
@@ -903,3 +906,139 @@ def test_worker_handle_refuses_malformed_birth_fields(tmp_path: Path, birth: str
     value = dataclasses.replace(handle(tmp_path), birth_id=birth).as_dict()
     with pytest.raises(subject.WorkerProcessError):
         subject.WorkerProcessHandle.from_dict(value)
+
+
+def test_warm_legacy_owner_without_custody_cannot_restart_or_acknowledge_stop(tmp_path, monkeypatch):
+    previous = handle(tmp_path)
+    marker = Path(previous.marker_path)
+    marker.write_text(json.dumps(previous.as_dict()))
+    monkeypatch.setattr(subject, "_exact_incarnation_state", lambda _: "absent")
+    request = {"ownership_root": str(marker.parent), "binding": dataclasses.asdict(previous.binding),
+               "incarnation": "next-incarnation"}
+    with pytest.raises(subject.WorkerProcessError, match="custody closure not proven"):
+        subject.launch_owned_process(request)
+    transition = marker.with_suffix(".transition.lock")
+    original = transition.stat()
+    with pytest.raises(subject.WorkerProcessError, match="custody closure not proven"):
+        subject.dispatch("stop", {"handle": previous.as_dict()})
+    assert os.path.samestat(original, transition.stat())
+    assert json.loads(marker.read_text()) == previous.as_dict()
+
+
+def test_dangling_release_fence_refuses_launch(tmp_path):
+    root = tmp_path / "owner"
+    root.mkdir(mode=0o700)
+    subject._release_fence_path(binding(), root).symlink_to(root / "missing")
+    request = {"ownership_root": str(root), "binding": dataclasses.asdict(binding()),
+               "incarnation": "next-incarnation"}
+    with pytest.raises(subject.WorkerProcessError, match="release fence is unsafe"):
+        subject.launch_owned_process(request)
+
+
+@pytest.mark.parametrize("state", ["same", "unknown"])
+def test_exited_or_invisible_leaf_does_not_certify_live_or_unknown_worker(tmp_path, monkeypatch, state):
+    previous = handle(tmp_path)
+    empty = Mock()
+    empty.member_identities.return_value = {}
+    empty.is_closed.return_value = True
+    monkeypatch.setattr(subject, "_recover_host", lambda _: empty)
+    monkeypatch.setattr(subject, "_exact_incarnation_state", lambda _: state)
+    with pytest.raises(subject.WorkerProcessError):
+        subject.dispatch("stop", {"handle": previous.as_dict()})
+    empty.kill.assert_not_called()
+
+
+def test_missing_owner_marker_retains_populated_custody_record(tmp_path, monkeypatch):
+    from runtime_protocol import linux_cgroup
+    previous = handle(tmp_path)
+    root = Path(previous.marker_path).parent
+    record = subject._custody_path(root, previous.binding)
+    record.write_text("{}")
+    custody = Mock()
+    custody.is_closed.return_value = False
+    monkeypatch.setattr(linux_cgroup, "recover", lambda _: custody)
+    with pytest.raises(subject.WorkerProcessError, match="no published owner"):
+        subject.dispatch("reconcile", {"ownership_root": str(root), "binding": dataclasses.asdict(binding())})
+    custody.close.assert_not_called()
+    assert record.is_file()
+
+
+def test_workload_account_check_precedes_remote_payload(tmp_path, monkeypatch):
+    from astrid.packs.runpod import pod_account
+    monkeypatch.setattr(pod_account, "WORKER_UID", os.getuid())
+    monkeypatch.setattr(pod_account, "WORKER_GID", os.getgid())
+    marker = tmp_path / "payload-ran"
+    command = pod_account.worker_command("touch " + str(marker))
+    result = subprocess.run(["/bin/bash", "-c", command], env={"RUNPOD_API_KEY": "fixture"})
+    assert result.returncode != 0 and not marker.exists()
+    result = subprocess.run(["/bin/bash", "-c", command], env={})
+    assert result.returncode == 0 and marker.exists()
+
+
+def test_provisioning_never_transfers_existing_root_owned_lock_files(tmp_path, monkeypatch):
+    from astrid.packs.runpod import pod_account
+    root = tmp_path / "owners"
+    root.mkdir(mode=0o700)
+    lock = root / "physical.transition.lock"
+    fence = root / "physical.release.json"
+    lock.write_bytes(b"")
+    fence.write_bytes(b"fenced")
+    original = lock.stat()
+    monkeypatch.setattr(pod_account, "WORKER_UID", os.getuid() + 1)
+    with pytest.raises(RuntimeError, match="locks and fence require reconciliation"):
+        pod_account._owned_directory(root)
+    assert os.path.samestat(original, lock.stat())
+    assert fence.read_bytes() == b"fenced"
+
+
+@pytest.mark.skipif(sys.platform != "linux" or os.geteuid() != 0, reason="root first-boot fixture")
+def test_allocation_owner_store_refuses_missing_replaced_and_foreign_state(tmp_path, monkeypatch):
+    from astrid.packs.runpod import pod_account
+
+    directory = tmp_path / "owners"
+    monkeypatch.setattr(pod_account, "OWNERSHIP_ROOT", str(directory))
+    monkeypatch.setattr(pod_account, "OWNER_RECORD", tmp_path / "owner.json")
+    pod_account._publish_owner_store("pod-a")
+    pod_account.verify_owner_store("pod-a")
+    with pytest.raises(RuntimeError, match="allocation"):
+        pod_account.verify_owner_store("pod-b")
+    directory.rename(tmp_path / "original")
+    with pytest.raises(FileNotFoundError):
+        pod_account.verify_owner_store("pod-a")
+    pod_account._owned_directory(directory)
+    with pytest.raises(RuntimeError, match="allocation"):
+        pod_account.verify_owner_store("pod-a")
+
+
+
+@pytest.mark.linux_native
+def test_worker_stop_closes_orphan_after_old_owner_exit(tmp_path):
+    import time
+
+    ready = tmp_path / "detach"
+    orphan = tmp_path / "orphan"
+    script = """import os, pathlib, sys, time
+ready, orphan = map(pathlib.Path, sys.argv[1:])
+while not ready.exists():
+    time.sleep(0.01)
+if os.fork():
+    os._exit(0)
+os.setsid()
+orphan.write_text(str(os.getpid()))
+time.sleep(60)
+"""
+    owner = subject.WorkerProcessOwner(LocalTransport(), binding(), ownership_root=str(tmp_path / "owners"))
+    owned = run(owner.launch(python_executable=sys.executable,
+                             argv=[sys.executable, "-c", script, str(ready), str(orphan)]))
+    try:
+        ready.touch()
+        until = time.monotonic() + 5
+        while time.monotonic() < until and (not orphan.exists() or subject._exact_incarnation_state(owned) == "same"):
+            time.sleep(0.01)
+        assert orphan.exists() and subject._exact_incarnation_state(owned) in {"absent", "different"}
+        members = subject._recover_host(owned).member_identities()
+        assert int(orphan.read_text()) in members
+    finally:
+        stopped = run(owner.stop(owned))
+    assert stopped["custody_closed"] and stopped["already_exited"]
+    assert subject._recover_host(owned).is_closed()

@@ -40,6 +40,7 @@ from astrid.core.contracts.errors import AstridError
 
 from .failure_reason import Reason, attach_reason, installation_reason
 from .failure_receipt import checkpoint_refusal
+from .pod_account import POD_ROOT, VENV as POD_VENV, worker_command
 from .pod_bootstrap import SCRIPT as POD_BOOTSTRAP_SCRIPT
 
 PLACEMENT = "runpod"
@@ -50,14 +51,12 @@ STORAGE_NAME = "storage"
 # from it, so the task-storage free-space guard measures the device the models and outputs live on.
 # The network volume (mounted at /workspace, FUSE: it ignores mkdir's mode) is pinned by the storage probe.
 # The engine install is model-free: align fetches only the job manifest's missing rows.
-POD_ROOT = "/root/astrid"
 # Engine custody (astrid.core.generation.engine_custody) needs owner-only directories, which the
 # container disk honours; this is the scripts/pod_session.py route.
 ENGINE_BASE = f"{POD_ROOT}/engines"
 ENGINE_ROOT = f"{ENGINE_BASE}/{ENGINE_ID}"
 BOOTSTRAP_ROOT = f"{POD_ROOT}/bootstrap"
 RUNS_ROOT = f"{POD_ROOT}/runs"
-POD_VENV = "/opt/astrid"
 INSTALL_DEADLINE_SECONDS = 14400
 DEFAULT_MAX_SPEND_EUR = 10.0
 DEFAULT_DEADLINE_SECONDS = 6 * 3600
@@ -1140,6 +1139,8 @@ class _HttpsOps:
 
     def _call_direct(self, name: str, *args: Any, **kwargs: Any) -> Any:
         self._check_cancelled()
+        if name in {"execute_command", "detached_start"}:
+            args = (worker_command(args[0]), *args[1:])
         transport = self._transport()
         try:
             http = getattr(transport, "http", None)

@@ -8,7 +8,7 @@ from pathlib import PurePosixPath
 from astrid.packs.runpod import remote_placement as rp
 from astrid.packs.runpod.pod_bootstrap import SCRIPT
 
-CONTAINER_DISK_ROOT = PurePosixPath("/root/astrid")
+CONTAINER_DISK_ROOT = PurePosixPath("/var/lib/astrid-worker")
 WORKSPACE = PurePosixPath("/workspace")
 
 
@@ -34,10 +34,10 @@ def test_pod_attempt_and_output_roots_are_not_under_workspace():
 
 def test_pod_bootstrap_defaults_are_not_under_workspace():
     assert "/workspace" not in SCRIPT
-    assert "${ASTRID_BOOTSTRAP_ROOT:-/root/astrid/bootstrap}" in SCRIPT
-    assert "${ASTRID_REALM_ROOT:-/root/astrid/realm}" in SCRIPT
+    assert "${ASTRID_BOOTSTRAP_ROOT:-/var/lib/astrid-worker/bootstrap}" in SCRIPT
+    assert "${ASTRID_REALM_ROOT:-/var/lib/astrid-worker/realm}" in SCRIPT
 
 
 def test_engine_custody_root_is_unchanged():
-    assert rp.ENGINE_BASE == "/root/astrid/engines"
-    assert rp.ENGINE_ROOT == "/root/astrid/engines/comfyui"
+    assert rp.ENGINE_BASE == "/var/lib/astrid-worker/engines"
+    assert rp.ENGINE_ROOT == "/var/lib/astrid-worker/engines/comfyui"

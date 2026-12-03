@@ -46,6 +46,9 @@ class FakePod:
         self.template = False
         self.resets: list[dict] = []
 
+    def publish_watchdog(self, deadline, generation):
+        return 0, "", ""
+
     # --- agent surface
     def exec(self, command, timeout=600):
         self.exec_log.append(command)
@@ -159,12 +162,12 @@ class FakePod:
         import shlex as _shlex
 
         assert "ensure_runtime" not in command and "astrid-runtime" not in command, "a warm job ran up/connect"
-        assert "export ASTRID_PREPARED_CONNECTION=/root/astrid/prepared-connection.json" in command
+        assert "export ASTRID_PREPARED_CONNECTION=/var/lib/astrid-worker/prepared-connection.json" in command
         assert "flock -s 9" in command and "ASTRID_RUNTIME_DOOR_PORT=0" in command
         if self.pod_state != "ready" or self.active_job is not None:
             return 75, "the pod is not ready: a reset is pending"
         active = next(row for row in command.splitlines()
-                      if row.startswith("/opt/astrid/bin/python -c ") and "active-job.json" in row)
+                      if row.startswith("/var/lib/astrid-worker/venv/bin/python -c ") and "active-job.json" in row)
         argv = _shlex.split(active)
         assert argv[4] == '$(dirname $0)', argv[4]  # the job's own agent folder (bash "$d/command.sh")
         self.active_job = {**json.loads(argv[3]), "job_dir": directory}

@@ -11,7 +11,6 @@ reuse; cancel mid-poll; a bad mount mapping that fails before install.
 """
 from __future__ import annotations
 
-import ast
 import base64
 import hashlib
 import io
@@ -110,7 +109,7 @@ class MachineProviderHTTP:
             DownloadResult, HealthEvidence, InstallReceipt, StepReceipt,
         )
         recipe = engine_recipe.load_recipe(engine, "linux-x86_64-cu130")
-        root = root or f"/root/astrid/engines/{engine}"
+        root = root or f"/var/lib/astrid-worker/engines/{engine}"
         models_root = f"/workspace/astrid/engines/{engine}/models" if self.volume is not None else None
         plan = engine_runner.plan_install(recipe, root=root, placement="local", models_root=models_root)
         lock = engine_recipe.load_model_lock(recipe.models_lock)
@@ -202,25 +201,22 @@ class MachineProviderHTTP:
 
     # -- pod agent commands --------------------------------------------------
 
+    def publish_watchdog(self, deadline, generation):
+        record = json.loads(self.claim_path.read_text())
+        assert deadline == record["self_stop"]["deadline"]
+        assert generation == record["self_stop"]["generation"]
+        if self.watchdog_publications:
+            previous_deadline, previous_generation = self.watchdog_publications[-1]
+            assert (generation > previous_generation
+                    or (generation == previous_generation and deadline == previous_deadline))
+        self.watchdog_publications.append((deadline, generation))
+        return 0, "", ""
+
     def command(self, command):
+        from tests.packs.runpod.conftest import workload_payload
+        if command.startswith('test "$(/usr/bin/id -u)"'):
+            command = workload_payload(command)
         self.commands.append(command)
-        if command.startswith("python3 -c ") and "__pod_watchdog__" in command:
-            # Claim publishes the watchdog before preparation. Its bounded
-            # transport runs in a spawned process and reaches this same peer.
-            loader = ast.parse(shlex.split(command)[2])
-            call = loader.body[-1].value
-            assert isinstance(call, ast.Call) and ast.unparse(call.func) == "scope['main']"
-            operation, deadline, generation = ast.literal_eval(call.args[0])
-            record = json.loads(self.claim_path.read_text())
-            assert operation == "publish"
-            assert deadline == record["self_stop"]["deadline"]
-            assert generation == record["self_stop"]["generation"]
-            if self.watchdog_publications:
-                previous_deadline, previous_generation = self.watchdog_publications[-1]
-                assert (generation > previous_generation
-                        or (generation == previous_generation and deadline == previous_deadline))
-            self.watchdog_publications.append((deadline, generation))
-            return 0, ""
         if command == "true":
             return 0, ""  # the claim's authenticated readiness probe
         if command.startswith("grep '^pod_watchdog: identity=' "):
@@ -238,7 +234,7 @@ class MachineProviderHTTP:
             reports = [line for line in self.files.get(argv[3], b"").split(b"\n")
                        if line.startswith(b"LOGS_MANIFEST_SHA256=")]
             return 0, (reports[-1] + b"\n").decode(errors="replace") if reports else ""
-        if command.startswith("/opt/astrid/bin/python -c "):
+        if command.startswith("/var/lib/astrid-worker/venv/bin/python -c "):
             argv = shlex.split(command)
             reader = ("import base64,os,stat,sys;"
                       "fd=os.open(sys.argv[1],os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK);"
@@ -262,6 +258,7 @@ class MachineProviderHTTP:
         if "base64 -d" in command and '"$d/command.sh"' in command:
             directory = shlex.split(command.splitlines()[1])[0].removeprefix("d=")
             detached = base64.b64decode(re.search(r"printf %s (\S+) \| base64 -d", command)[1]).decode()
+            detached = workload_payload(detached)
             self.commands.append(detached)
             self.files.update({directory + "/pid": b"123", directory + "/stderr": b""})
             if "pod_reset reset" in detached:
@@ -276,7 +273,7 @@ class MachineProviderHTTP:
                     install_argv = shlex.split(detached)
                     assert install_argv[install_argv.index("--models-root") + 1] == f"/workspace/astrid/engines/{engine}/models"
                     assert "--model-cache-root" not in detached
-                self.files[f"/root/astrid/engines/{engine}/.astrid-engine/install.json"] = json.dumps(
+                self.files[f"/var/lib/astrid-worker/engines/{engine}/.astrid-engine/install.json"] = json.dumps(
                     self._receipt_for(engine)).encode()
                 self._exit(directory, 0, b"")
             else:
@@ -300,7 +297,7 @@ class MachineProviderHTTP:
             return 0, ""
         if "engines status" in command:
             engine = re.search(r"engines status (\S+)", command)[1]
-            installed = f"/root/astrid/engines/{engine}/.astrid-engine/install.json" in self.files
+            installed = f"/var/lib/astrid-worker/engines/{engine}/.astrid-engine/install.json" in self.files
             return 0, json.dumps(self._receipt_for(engine) if installed else None)
         if command.startswith("python3 -c ") and "ASTRID_STORAGE_DIAGNOSTIC" in command:
             return self._storage_probe(command)
@@ -363,11 +360,11 @@ class MachineProviderHTTP:
         # is exercised through real run_job in test_remote_machine_job_seam_cpu.py.
         # T5f: the job's one command opens the prepared connection under the reset lock.
         assert "ensure_runtime" not in detached and "astrid-runtime" not in detached, "a job ran up/connect"
-        assert "export ASTRID_PREPARED_CONNECTION=/root/astrid/prepared-connection.json" in detached
+        assert "export ASTRID_PREPARED_CONNECTION=/var/lib/astrid-worker/prepared-connection.json" in detached
         assert "flock -s 9" in detached and "ASTRID_RUNTIME_DOOR_PORT=0" in detached
         assert self.pod_state == "ready" and self.active_job is None, "a job started on a pod with no ready reset"
         active = next(row for row in detached.splitlines()
-                      if row.startswith("/opt/astrid/bin/python -c ") and "active-job.json" in row)
+                      if row.startswith("/var/lib/astrid-worker/venv/bin/python -c ") and "active-job.json" in row)
         self.active_job = {**json.loads(shlex.split(active)[3]), "job_dir": directory}
         assert detached.index("generate list --json") < detached.index("--placement local")
         argv = shlex.split(next(line for line in detached.splitlines() if "--placement local" in line).split(" > ")[0])
@@ -625,6 +622,9 @@ def serve_pod_agent(provider, monkeypatch):
         initialize(ops, pod_id, token, **kwargs)
 
     monkeypatch.setattr(remote_placement._HttpsOps, "__init__", loopback)
+    monkeypatch.setattr(remote_placement._HttpsOps, "publish_watchdog",
+                        lambda self, deadline, generation: provider.publish_watchdog(deadline, generation),
+                        raising=False)
     return server
 
 

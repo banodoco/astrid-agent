@@ -42,10 +42,10 @@ After staging the standalone script, locate the installed tree to read its
 locks without assuming a checkout path:
 
 ```sh
-AUDIT_SOURCE=$(/opt/astrid/bin/python -c 'from pathlib import Path; import astrid; print(Path(astrid.__file__).resolve().parent.parent)')
+AUDIT_SOURCE=$(/var/lib/astrid-worker/venv/bin/python -c 'from pathlib import Path; import astrid; print(Path(astrid.__file__).resolve().parent.parent)')
 python3 /tmp/astrid-model-storage-audit.py --dry-run \
   --mount /workspace \
-  --engine-root /root/astrid/engines/comfyui \
+  --engine-root /var/lib/astrid-worker/engines/comfyui \
   --models-root /workspace/astrid/engines/comfyui/models \
   --lock "$AUDIT_SOURCE/astrid/packs/runpod/models.lock.json" \
   --lock "$AUDIT_SOURCE/astrid/packs/wan2gp/models.lock.json" \

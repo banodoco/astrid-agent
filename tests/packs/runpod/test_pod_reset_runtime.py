@@ -138,7 +138,7 @@ def test_the_pod_reset_empties_the_one_runtime_in_place(real_runtime, tmp_path):
 
     # The claim's redo (no folders passed): the reset reads them from active-job.json.
     started = time.perf_counter()
-    steps = pod_reset.reset(ensure=ensure, runs_root=pod / "runs", **paths)
+    steps = pod_reset.reset(ensure=ensure, runs_root=pod / "runs", jobs_root=pod / "jobs", **paths)
     elapsed = time.perf_counter() - started
     assert steps["replace"]["state"] == "complete" and "template" not in steps
 
@@ -261,11 +261,11 @@ def test_pending_dirs_only_names_the_jobs_own_folders(tmp_path):
     (job / "command.sh").write_text("true\n")
     active = tmp_path / "active-job.json"
     active.write_text(json.dumps({"run_dir": str(run), "job_dir": str(job)}))
-    assert pod_reset.pending_dirs(active, runs_root=runs) == (run, job)
+    assert pod_reset.pending_dirs(active, runs_root=runs, jobs_root=job.parent) == (run, job)
     active.write_text(json.dumps({"run_dir": str(other), "job_dir": str(other)}))
-    assert pod_reset.pending_dirs(active, runs_root=runs) == (None, None)
+    assert pod_reset.pending_dirs(active, runs_root=runs, jobs_root=job.parent) == (None, None)
     active.write_text(json.dumps({"run_dir": str(runs / ".." / "elsewhere"), "job_dir": "relative"}))
-    assert pod_reset.pending_dirs(active, runs_root=runs) == (None, None)
+    assert pod_reset.pending_dirs(active, runs_root=runs, jobs_root=job.parent) == (None, None)
     assert pod_reset.pending_dirs(tmp_path / "absent.json", runs_root=runs) == (None, None)
 
 
@@ -321,3 +321,15 @@ def test_reset_keeps_legacy_lock_inode_and_writes_private_state(tmp_path):
     assert json.loads(prepared.read_text()) == {"realm_id": "first"}
     assert prepared.stat().st_mode & 0o777 == 0o600
     assert foreign.read_text() == "original"
+
+def test_reset_refuses_out_of_scope_sweep_before_deleting_either_folder(tmp_path):
+    run = tmp_path / "runs" / "active"
+    run.mkdir(parents=True)
+    owners = tmp_path / "owners"
+    owners.mkdir()
+    fence = owners / "retired.release.json"
+    fence.touch()
+    with pytest.raises(pod_reset.ResetError, match="outside"):
+        pod_reset.sweep(run_dir=run, job_dir=owners, data_root=tmp_path / "data",
+                        runs_root=run.parent, jobs_root=tmp_path / "jobs")
+    assert run.is_dir() and fence.is_file()

@@ -190,7 +190,7 @@ class SlotPod(MachineProviderHTTP):
     def _installed_files(self):
         files = []
         for engine, receipt in self.receipts.items():
-            if f"/root/astrid/engines/{engine}/.astrid-engine/install.json" in self.files:
+            if f"/var/lib/astrid-worker/engines/{engine}/.astrid-engine/install.json" in self.files:
                 files += receipt_files(receipt)
         return files
 
@@ -691,7 +691,7 @@ def test_local_managed_voice(tmp_path, monkeypatch, tuple_sources):
     pod = SlotPod(tmp_path / "claim.json", tmp_path / "attempts", _slot_classes(("audio", "tts")))
     # The managed target's inventory is the stand-in pod's install receipt; the controller keeps no model files.
     pod.receipts["comfyui"] = pod._receipt_for("comfyui")
-    pod.files["/root/astrid/engines/comfyui/.astrid-engine/install.json"] = b"{}"
+    pod.files["/var/lib/astrid-worker/engines/comfyui/.astrid-engine/install.json"] = b"{}"
     comfy = pod.comfy
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args): pass

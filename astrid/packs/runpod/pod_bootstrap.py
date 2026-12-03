@@ -13,9 +13,10 @@ SCRIPT = r'''#!/usr/bin/env bash
 # Takes no auth input.
 # Job budget: every job start and execute is one agent job record (cap 128); poll with `job poll` (GET state, no record).
 set -euo pipefail
+umask 077
 
 PY_VERSION="3.12.10"
-VENV="${ASTRID_VENV:-/opt/astrid}"
+VENV="${ASTRID_VENV:-/var/lib/astrid-worker/venv}"
 AGENT_LOCK="src/astrid-agent/requirements/runtime.lock"
 SRC_DIRS=(src/astrid-runtime src/runpod-lifecycle src/astrid-agent src/VibeComfy)
 PACKAGES=(runpod astrid-runtime runpod-lifecycle astrid vibecomfy)
@@ -76,19 +77,19 @@ install_runpod_from_lock() {
 # Headless Runtime setup. The data root follows astrid_runtime/paths.py on Linux.
 # One explicit pod data root (the pod-side run and the reset use the same one; without it the
 # launcher falls back to /root/.astrid-data, which has no workspace).
-DATA_ROOT="${ASTRID_RUNTIME_DATA_ROOT:-/root/astrid/runtime-data}"
+DATA_ROOT="${ASTRID_RUNTIME_DATA_ROOT:-/var/lib/astrid-worker/runtime-data}"
 export ASTRID_RUNTIME_DATA_ROOT="$DATA_ROOT"
-SOURCE_MANIFEST="${ASTRID_RUNTIME_SOURCE_MANIFEST:-/root/astrid/source-manifest.json}"
+SOURCE_MANIFEST="${ASTRID_RUNTIME_SOURCE_MANIFEST:-/var/lib/astrid-worker/source-manifest.json}"
 export ASTRID_RUNTIME_SOURCE_MANIFEST="$SOURCE_MANIFEST"
 # No pod Runtime takes the door port; the one Runtime picks its own port.
 export ASTRID_RUNTIME_DOOR_PORT=0
 # Warm-machine reset state (astrid.packs.runpod.pod_reset).
-REALM_TEMPLATE=/root/astrid/realm-template
-READY_MARKER=/root/astrid/ready.json
-PREPARED_CONNECTION=/root/astrid/prepared-connection.json
-REALM_ROOT="${ASTRID_REALM_ROOT:-/root/astrid/realm}"
-BOOTSTRAP_ROOT="${ASTRID_BOOTSTRAP_ROOT:-/root/astrid/bootstrap}"
-ENGINE_ROOT="${ASTRID_ENGINE_ROOT:-/root/astrid/engines/comfyui}"
+REALM_TEMPLATE=/var/lib/astrid-worker/realm-template
+READY_MARKER=/var/lib/astrid-worker/ready.json
+PREPARED_CONNECTION=/var/lib/astrid-worker/prepared-connection.json
+REALM_ROOT="${ASTRID_REALM_ROOT:-/var/lib/astrid-worker/realm}"
+BOOTSTRAP_ROOT="${ASTRID_BOOTSTRAP_ROOT:-/var/lib/astrid-worker/bootstrap}"
+ENGINE_ROOT="${ASTRID_ENGINE_ROOT:-/var/lib/astrid-worker/engines/comfyui}"
 # uv caches and managed Pythons live under the data root unless the caller set them.
 export UV_CACHE_DIR="${UV_CACHE_DIR:-$DATA_ROOT/uv-cache}"
 export UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR:-$DATA_ROOT/uv-python}"

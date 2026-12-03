@@ -103,6 +103,7 @@ def _quiescence(record: dict[str, Any]) -> dict[str, Any]:
         "drain": {"state": "complete", "task_id": task_id, "activation_id": activation_id},
         "process_stop": {
             "stopped": True,
+            "custody_closed": True,
             "pid": 4321,
             "birth_id": "birth-exact",
             "incarnation": "incarnation-exact",

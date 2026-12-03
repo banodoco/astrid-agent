@@ -5,11 +5,10 @@ pod process reads provider identity; the host sends source and public bounds.
 """
 from __future__ import annotations
 
-import base64
 import json
 import math
 import os
-import shlex
+import stat
 import subprocess
 import sys
 import time
@@ -25,9 +24,9 @@ try:
 except ModuleNotFoundError:  # The host imports this module on every platform; only the pod locks.
     fcntl = None  # type: ignore[assignment]
 
-DEADLINE_PATH = Path("/root/astrid/pod-watchdog-deadline.json")
-PROGRAM_PATH = Path("/root/astrid/pod-watchdog.py")
-IDENTITY_LOG_PATH = Path("/root/astrid/engines/comfyui/runtime/out/sessions/comfyui-logs/engine.log")
+DEADLINE_PATH = Path("/var/lib/astrid-control/watchdog/pod-watchdog-deadline.json")
+PROGRAM_PATH = Path("/var/lib/astrid-control/watchdog/pod-watchdog.py")
+IDENTITY_LOG_PATH = Path("/var/lib/astrid-control/watchdog/engine.log")
 IDENTITY_MARK = "pod_watchdog: identity="
 
 # Filled by the host in the standalone program; the pod imports no package.
@@ -277,25 +276,25 @@ def run(path: Path, default_deadline: float) -> None:
             time.sleep(min(1, max(0.1, watch.deadline - time.time())))
 
 
+def standalone_program() -> bytes:
+    """Build the image-owned watchdog program using the installed TLS policy."""
+    return (Path(__file__).read_text()
+            .replace('"__POD_URL_TEMPLATE__"', repr(POD_URL_TEMPLATE), 1)
+            .replace('"__POD_TERMINATE_METHOD__"', repr(POD_TERMINATE_METHOD), 1)
+            .replace('"__TLS_POLICY_SOURCE__"',
+                     repr(Path(_tls_policy.__file__).read_text()), 1)).encode()
+
+
 def write_deadline(ops: Any, deadline: float, generation: int) -> bool:
-    """Bootstrap the watchdog and publish a bound over the existing transport."""
+    """Only a separately authorized lease controller can amend the paid deadline."""
     from astrid.core.contracts.errors import AstridError
 
     _deadline({"deadline": deadline, "generation": generation})
-    source_text = (Path(__file__).read_text()
-                   .replace('"__POD_URL_TEMPLATE__"', repr(POD_URL_TEMPLATE), 1)
-                   .replace('"__POD_TERMINATE_METHOD__"', repr(POD_TERMINATE_METHOD), 1)
-                   .replace('"__TLS_POLICY_SOURCE__"',
-                            repr(Path(_tls_policy.__file__).read_text()), 1))
-    source = base64.b64encode(source_text.encode()).decode("ascii")
-    loader = (
-        "import base64,pathlib; "
-        f"p=pathlib.Path({str(PROGRAM_PATH)!r}); p.parent.mkdir(parents=True,exist_ok=True); "
-        f"p.write_bytes(base64.b64decode({source!r})); "
-        "scope={'__name__':'__pod_watchdog__'}; exec(compile(p.read_bytes(),str(p),'exec'),scope); "
-        f"scope['main'](['publish',{deadline!r},{generation!r}])")
+    publisher = getattr(ops, "publish_watchdog", None)
+    if not callable(publisher):
+        raise PodWatchdogError("RunPod paid claim lacks an independent watchdog publisher")
     try:
-        code, stdout, _ = ops.exec("python3 -c " + shlex.quote(loader), 10)
+        code, stdout, _ = publisher(deadline, generation)
     except (AstridError, OSError, RuntimeError, ValueError) as exc:
         raise PodWatchdogTransportError("RunPod claim refused: pod watchdog transport failed; release the pod and claim again") from exc
     if code != 0:
@@ -345,5 +344,30 @@ def main(args: list[Any]) -> None:
         raise SystemExit(1) from None
 
 
+def verify_installed_control() -> None:
+    if os.geteuid() != 0:
+        raise PodWatchdogError("protected watchdog requires the image control account")
+    os.umask(0o077)
+    for path in (*reversed(PROGRAM_PATH.parents), PROGRAM_PATH):
+        info = path.lstat()
+        kind = stat.S_ISREG if path == PROGRAM_PATH else stat.S_ISDIR
+        if not kind(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise PodWatchdogError("untrusted image watchdog path")
+    for name in (DEADLINE_PATH, *(DEADLINE_PATH.with_suffix(suffix) for suffix in
+                                 (".update-lock", ".process-lock", ".ready", ".terminating")),
+                 IDENTITY_LOG_PATH):
+        for item in (name, name.with_name(name.name + ".partial")):
+            try:
+                info = item.lstat()
+            except FileNotFoundError:
+                continue
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
+                    or info.st_mode & 0o022):
+                raise PodWatchdogError("untrusted image watchdog state")
+    if Path(__file__).resolve(strict=True) != PROGRAM_PATH:
+        raise PodWatchdogError("watchdog must run from the protected image installation")
+
+
 if __name__ == "__main__":
+    verify_installed_control()
     main(sys.argv[1:])

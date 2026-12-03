@@ -11,6 +11,17 @@ _RUNPOD_LIFECYCLE_AVAILABLE = importlib.util.find_spec("runpod_lifecycle") is no
 _INSTALL = 'pip install -e ".[dev]" (the dev extra pins runpod-lifecycle to a public Git revision)'
 
 
+def workload_payload(command):
+    """Simulate the dedicated account for the in-memory command transport."""
+    import shlex
+    from astrid.packs.runpod.pod_account import worker_command
+
+    argv = shlex.split(command)
+    payload = argv[argv.index("/bin/bash") + 2]
+    assert worker_command(payload) == command
+    return payload
+
+
 @pytest.fixture
 def pod_watchdog_transport(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
     """A reachable pod whose read-only probe cannot confirm delete rights."""
@@ -28,14 +39,16 @@ def pod_watchdog_transport(request: pytest.FixtureRequest, monkeypatch: pytest.M
         def __init__(self, pod_id, https_token, *, deadline=None):
             assert pod_id
 
-        def execute_command(self, command, timeout):
-            assert command.startswith("python3 -c ")
+        def publish_watchdog(self, deadline, generation):
             return 1, "pod_watchdog:termination_unknown\n", ""
 
         def disconnect(self):
             pass
 
     monkeypatch.setattr(https, "HttpsPodTransport", Transport)
+    monkeypatch.setattr(_HttpsOps, "publish_watchdog",
+                        lambda self, deadline, generation: self._transport().publish_watchdog(deadline, generation),
+                        raising=False)
     monkeypatch.setattr(_HttpsOps, "_bounded_call", _HttpsOps._call_direct)
     return token
 
@@ -43,19 +56,22 @@ def pod_watchdog_transport(request: pytest.FixtureRequest, monkeypatch: pytest.M
 @pytest.fixture
 def acknowledged_watchdog(monkeypatch, pod_watchdog_transport):
     from runpod_lifecycle import https
+    from astrid.packs.runpod.remote_placement import _HttpsOps
 
     class Transport:
         def __init__(self, pod_id, https_token, *, deadline=None):
             assert pod_id and https_token == pod_watchdog_transport
 
-        def execute_command(self, command, timeout):
-            assert command.startswith("python3 -c ")
+        def publish_watchdog(self, deadline, generation):
             return 0, "", ""
 
         def disconnect(self):
             pass
 
     monkeypatch.setattr(https, "HttpsPodTransport", Transport)
+    monkeypatch.setattr(_HttpsOps, "publish_watchdog",
+                        lambda self, deadline, generation: self._transport().publish_watchdog(deadline, generation),
+                        raising=False)
 
 
 @pytest.fixture(autouse=True)
@@ -89,14 +105,16 @@ def lease_https_transport(request: pytest.FixtureRequest, monkeypatch: pytest.Mo
             assert any(pod["id"] == pod_id for pod in case.pods)
             assert https_token == token
 
-        def execute_command(self, command, timeout):
-            assert command.startswith("python3 -c ")
+        def publish_watchdog(self, deadline, generation):
             return 0, "", ""
 
         def disconnect(self):
             pass
 
     monkeypatch.setattr(https, "HttpsPodTransport", Transport)
+    monkeypatch.setattr(_HttpsOps, "publish_watchdog",
+                        lambda self, deadline, generation: self._transport().publish_watchdog(deadline, generation),
+                        raising=False)
     # The fake provider and transport live in this process, as in retained.
     monkeypatch.setattr(_HttpsOps, "_bounded_call", _HttpsOps._call_direct)
 

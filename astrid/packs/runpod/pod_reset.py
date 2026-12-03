@@ -17,7 +17,7 @@ The first run on a fresh pod (no template yet) takes the template from the realm
 takes the reset lock, requires ``ready.json`` with no ``active-job.json``, and opens
 the prepared connection: no ``up`` and no ``connect`` per job.
 
-Standard library plus the Agent SDK only; it runs under the pod's ``/opt/astrid``.
+Standard library plus the Agent SDK only; it runs under the pod's ``/var/lib/astrid-worker/venv``.
 """
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
-POD_ROOT = Path("/root/astrid")
+POD_ROOT = Path("/var/lib/astrid-worker")
 DATA_ROOT = POD_ROOT / "runtime-data"
 SOURCE_MANIFEST = POD_ROOT / "source-manifest.json"
 TEMPLATE = POD_ROOT / "realm-template"
@@ -44,6 +44,7 @@ PREPARED = POD_ROOT / "prepared-connection.json"
 ACTIVE_JOB = POD_ROOT / "active-job.json"
 LOCK = POD_ROOT / "reset.lock"
 RUNS_ROOT = POD_ROOT / "runs"
+JOBS_ROOT = Path("/workspace/.astrid-jobs")
 #: The realm store's job tables; an empty realm (the template's source) has none of these rows.
 JOB_TABLES = ("projects", "tasks", "runs", "events", "objects")
 PREPARED_ENV = "ASTRID_PREPARED_CONNECTION"
@@ -146,7 +147,8 @@ def take_template(endpoint: str, token: str, template: Path = TEMPLATE, *, realm
     return _post(endpoint, token, "/v1/backup", {"destination": str(template)})
 
 
-def pending_dirs(active: Path = ACTIVE_JOB, *, runs_root: Path = RUNS_ROOT) -> tuple[Path | None, Path | None]:
+def pending_dirs(active: Path = ACTIVE_JOB, *, runs_root: Path = RUNS_ROOT,
+                 jobs_root: Path = JOBS_ROOT) -> tuple[Path | None, Path | None]:
     """The run and pod-agent job folders a job that never reached its reset recorded.
 
     Only a run folder directly under ``runs_root`` and an agent job folder holding
@@ -169,7 +171,7 @@ def pending_dirs(active: Path = ACTIVE_JOB, *, runs_root: Path = RUNS_ROOT) -> t
     run_dir, job_dir = folder("run_dir"), folder("job_dir")
     if run_dir is not None and run_dir.parent != runs_root:
         run_dir = None
-    if job_dir is not None and not (job_dir / "command.sh").is_file():
+    if job_dir is not None and (job_dir.parent != jobs_root or not (job_dir / "command.sh").is_file()):
         job_dir = None
     return run_dir, job_dir
 
@@ -183,7 +185,7 @@ def runtime_data_root() -> Path:
 def realm_root(realm_id: str, data_root: Path = DATA_ROOT) -> Path:
     """The live realm's root, from the launcher's own catalog (the one source of truth).
 
-    ``pod_bootstrap`` creates the workspace with ``--realm-root /root/astrid/realm``;
+    ``pod_bootstrap`` creates the workspace with ``--realm-root /var/lib/astrid-worker/realm``;
     ``astrid-runtime workspace create`` records that root as the catalog realm's
     ``data_root`` in ``<data root>/runtime/catalog.json``. No path is guessed: a
     catalog without this realm, or a root without its store, fails the reset.
@@ -223,8 +225,14 @@ def replace_realm(endpoint: str, token: str, *, realm_root: Path,
     return result
 
 
-def sweep(*, run_dir: Path | None, job_dir: Path | None, data_root: Path = DATA_ROOT) -> list[str]:
+def sweep(*, run_dir: Path | None, job_dir: Path | None, data_root: Path = DATA_ROOT,
+          runs_root: Path = RUNS_ROOT, jobs_root: Path = JOBS_ROOT) -> list[str]:
     """Remove the job's folders and attempt scratch; truncate logs. Returns what was removed."""
+    # Validate both operands before deleting either. The detached agent and
+    # Runtime own independent roots, and neither permits an alternate parent.
+    for path, root in ((run_dir, runs_root), (job_dir, jobs_root)):
+        if path is not None and (path.parent != root or path.resolve() != path):
+            raise ResetError("reset directory outside the configured job roots")
     removed = []
     for path in (run_dir, job_dir):
         if path is not None and path.exists():
@@ -309,12 +317,13 @@ def _owner_token(data_root: Path) -> str:
 def reset(*, run_dir: Path | None = None, job_dir: Path | None = None,
           ensure: Callable[[], Mapping[str, Any]] | None = None, data_root: Path | None = None,
           template: Path = TEMPLATE, lock: Path = LOCK, prepared: Path = PREPARED, ready: Path = READY,
-          active: Path = ACTIVE_JOB, runs_root: Path = RUNS_ROOT) -> dict[str, Any]:
+          active: Path = ACTIVE_JOB, runs_root: Path = RUNS_ROOT,
+          jobs_root: Path = JOBS_ROOT) -> dict[str, Any]:
     """The whole pod reset under the exclusive lock; raises ResetError on any failure.
 
     The realm root comes from the launcher's catalog under ``data_root`` only;
     ``data_root`` defaults to ``ASTRID_RUNTIME_DATA_ROOT`` when set (as pod_bootstrap
-    and the launcher read it), else ``/root/astrid/runtime-data``.
+    and the launcher read it), else ``/var/lib/astrid-worker/runtime-data``.
     """
     reason = "prepare"
     try:
@@ -325,7 +334,7 @@ def reset(*, run_dir: Path | None = None, job_dir: Path | None = None,
         with reset_lock(lock):
             ready.unlink(missing_ok=True)  # a failed reset leaves the pod not ready
             if run_dir is None and job_dir is None:
-                run_dir, job_dir = pending_dirs(active, runs_root=runs_root)
+                run_dir, job_dir = pending_dirs(active, runs_root=runs_root, jobs_root=jobs_root)
             reason = "runtime_ensure"
             current = ensure()
             reason = "realm_lookup"
@@ -347,7 +356,8 @@ def reset(*, run_dir: Path | None = None, job_dir: Path | None = None,
                 steps["template"] = take_template(current["endpoint"], _owner_token(data_root), template,
                                                   realm_root=root, active=active)
             reason = "sweep"
-            steps["removed"] = sweep(run_dir=run_dir, job_dir=job_dir, data_root=data_root)
+            steps["removed"] = sweep(run_dir=run_dir, job_dir=job_dir, data_root=data_root,
+                                     runs_root=runs_root, jobs_root=jobs_root)
             # Replacement rotates credentials; ensure writes the connection the next job opens.
             reason = "ready_ensure"
             current = ensure()

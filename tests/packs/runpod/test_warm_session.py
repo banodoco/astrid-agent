@@ -63,8 +63,7 @@ def warm_case(release_case, monkeypatch, pod_watchdog_transport):
         def __init__(self, pod_id, https_token, *, deadline=None):
             assert pod_id and https_token == pod_watchdog_transport
 
-        def execute_command(self, command, timeout):
-            assert command.startswith("python3 -c ")
+        def publish_watchdog(self, deadline, generation):
             return 0, "", ""
 
         def disconnect(self):
@@ -376,7 +375,7 @@ def test_real_task_retirement_resumes_credential_cleanup_then_idles(warm_case, m
         assert c.read()["managed_worker"]["task_retirement"]["runtime_drain"]["state"] == "drained"
         c.case.owner.stopped = True
         c.case.calls.append("task-stop")
-        return {"stopped": True, "pid": process.pid, "birth_id": process.birth_id, "incarnation": process.incarnation}
+        return {"stopped": True, "custody_closed": True, "pid": process.pid, "birth_id": process.birth_id, "incarnation": process.incarnation}
 
     remove = c.case.owner.remove_credential
     attempts = []

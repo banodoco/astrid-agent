@@ -247,16 +247,24 @@ def retained(small_lease, sources, tmp_path, monkeypatch, request):
 
     pod = RetainedPod({}, provider.marker)
     c.transport_deadlines = []
+    from astrid.packs.runpod.remote_placement import _HttpsOps
+    monkeypatch.setattr(_HttpsOps, "publish_watchdog",
+                        lambda self, deadline, generation: pod.publish_watchdog(deadline, generation),
+                        raising=False)
     class Transport:
         def __init__(self, pod_id, token, *, deadline=None):
             assert pod_id == "pod-1"
             assert token == https.read_token_file(c.read()["https_token_file"])
             self.deadline = deadline
             c.transport_deadlines.append(deadline)
-        def execute_command(self, *a): return pod.exec(*a)
+        def execute_command(self, command, timeout):
+            from tests.packs.runpod.conftest import workload_payload
+            return pod.exec(workload_payload(command), timeout)
         def put(self, *a): return pod.put(*a)
         def get(self, *a): return pod.get(*a)
-        def detached_start(self, *a, **kw): return pod.job_start(*a, **kw)
+        def detached_start(self, command, **kwargs):
+            from tests.packs.runpod.conftest import workload_payload
+            return pod.job_start(workload_payload(command), **kwargs)
         def detached_poll(self, *a): return pod.job_poll(*a)
         def detached_cancel(self, *a): return pod.job_cancel(*a)
         def disconnect(self): pass
@@ -408,7 +416,7 @@ def test_retained_installation_accepts_only_the_existing_h3_recipe_and_root():
     from astrid.packs.runpod.target_selection import RunPodLeaseCompatibility
 
     recipe = engine_recipe.load_recipe("comfyui", "linux-x86_64-cu130")
-    root = "/root/astrid/engines/comfyui"
+    root = "/var/lib/astrid-worker/engines/comfyui"
     expected = engine_runner.plan_install(recipe, root=root, placement="local")
     vibe = next(source for source in recipe.sources if source.name == "vibecomfy")
     compatibility = RunPodLeaseCompatibility(
@@ -418,7 +426,7 @@ def test_retained_installation_accepts_only_the_existing_h3_recipe_and_root():
     installation = RunPodInstallation(compatibility, engine="comfyui", root=root)
     assert installation.plan() == expected
     with pytest.raises(Exception, match="unsupported retained installation"):
-        replace(installation, root="/root/astrid/engines/other").plan()
+        replace(installation, root="/var/lib/astrid-worker/engines/other").plan()
 
 
 @pytest.mark.parametrize("change", ["denied", "cap", "rate", "datacenter", "stock", "engine", "tuple", "dirty", "validate"])

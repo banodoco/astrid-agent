@@ -17,7 +17,7 @@ def _entry():
 def test_registered_managed_engine_is_ready_without_client(monkeypatch):
     import astrid.core.generation.engine_local_endpoint as endpoint_module
 
-    monkeypatch.setattr(endpoint_module, "recorded_engine_root", lambda engine: "/opt/astrid/engines/comfyui")
+    monkeypatch.setattr(endpoint_module, "recorded_engine_root", lambda engine: "/var/lib/astrid-worker/venv/engines/comfyui")
     result = preflight.check_local_generation_readiness(
         _entry(), "image", require_managed_runtime=True, legacy_local=False,
     )
@@ -28,7 +28,7 @@ def test_registered_engine_endpoint_is_loopback_from_the_recipe():
     import astrid.core.generation.engine_local_endpoint as endpoint_module
 
     original = endpoint_module.recorded_engine_root
-    endpoint_module.recorded_engine_root = lambda engine: "/opt/astrid/engines/comfyui"
+    endpoint_module.recorded_engine_root = lambda engine: "/var/lib/astrid-worker/venv/engines/comfyui"
     try:
         registered = preflight._registered_managed_engine()
     finally:

@@ -48,8 +48,8 @@ Do not hand-edit Runtime's backing store.
 | Exact pod custody, paid limits and live lease | Local `<data-root>/runpod/<sha256(account-ref)>/claim.json`; survives host restarts for reconciliation. Keep it until the owner has confirmed cleanup; never delete it to force a new claim. Ended lease history is the sibling `claim.json.ended.json`. |
 | Bootstrap source cache | Local `<data-root>/runpod/sources`; clean checkouts pinned by the installed release manifest. Rebuildable source cache, not preferences or custody. |
 | Saved network-volume models | `<mount>/astrid/engines/comfyui/models` on the exact selected volume (`/workspace` is the default mount). Persist after pod release; deleting the volume is an explicit owner decision. |
-| Pod engine and models without a volume | `/root/astrid/engines/comfyui` and its `models` directory on the pod's container disk. Warm reuse keeps them; pod termination removes them. |
-| Pod Runtime and job scratch | `/root/astrid/runtime-data` and `/root/astrid/runs/<run-id>` on container disk. Reset removes prior job folders/attempt scratch and replaces the temporary realm before reuse; pod termination removes the disk. These are not durable outputs. |
+| Pod engine and models without a volume | `/var/lib/astrid-worker/engines/comfyui` and its `models` directory on the pod's container disk. Warm reuse keeps them; pod termination removes them. |
+| Pod Runtime and job scratch | `/var/lib/astrid-worker/runtime-data` and `/var/lib/astrid-worker/runs/<run-id>` on container disk. Reset removes prior job folders/attempt scratch and replaces the temporary realm before reuse; pod termination removes the disk. These are not durable outputs. |
 | Published outputs and local copies | Runtime owns published output references and durable readback. Generation copies default to caller-local `./outputs/<task-id>/` or `--out`; pod release does not delete those copies. Preserve an unsettled local spool and the original receipt until publication can be recovered. |
 
 Machine listing reads local custody, not the provider account. The owning

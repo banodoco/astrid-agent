@@ -71,15 +71,15 @@ def test_an_unchanged_key_allows_reuse_and_a_missing_one_refuses():
 
 
 def test_the_pod_side_command_is_the_local_run_with_its_progress_path():
-    command = rm.generation_command("cpu-image", "/root/astrid/runs/abc", mode="t2i")
-    assert "export ASTRID_PROGRESS_PATH=/root/astrid/runs/abc/progress.json" in command
-    argv = rm.generation_argv("cpu-image", "/root/astrid/runs/abc", mode="t2i")
+    command = rm.generation_command("cpu-image", "/var/lib/astrid-worker/runs/abc", mode="t2i")
+    assert "export ASTRID_PROGRESS_PATH=/var/lib/astrid-worker/runs/abc/progress.json" in command
+    argv = rm.generation_argv("cpu-image", "/var/lib/astrid-worker/runs/abc", mode="t2i")
     assert argv[1:5] == ["generate", "cpu-image", "--placement", "local"]
     assert "--port" not in command and "17340" not in command
     # T5f: the warm job opens the prepared connection under the reset lock; no up, no connect.
     assert "ensure_runtime" not in command and "astrid-runtime" not in command
-    assert "flock -s 9" in command and "export ASTRID_PREPARED_CONNECTION=/root/astrid/prepared-connection.json" in command
-    assert "ASTRID_RUNTIME_DATA_ROOT=/root/astrid/runtime-data" in command and "ASTRID_RUNTIME_DOOR_PORT=0" in command
+    assert "flock -s 9" in command and "export ASTRID_PREPARED_CONNECTION=/var/lib/astrid-worker/prepared-connection.json" in command
+    assert "ASTRID_RUNTIME_DATA_ROOT=/var/lib/astrid-worker/runtime-data" in command and "ASTRID_RUNTIME_DOOR_PORT=0" in command
     assert command.index("generate list --json") < command.index("--placement local")
 
 
@@ -160,7 +160,7 @@ def test_a_job_runs_ships_fetches_and_settles_warm(machine_case, tmp_path):
     assert reset["ok"] and reset["active"] == {"run_id": reset["dirs"][0].rsplit("/", 1)[1], "task": "task",
                                                "attempt": "attempt-1", "run_dir": reset["dirs"][0],
                                                "job_dir": reset["dirs"][1]}
-    assert reset["dirs"][0].startswith("/root/astrid/runs/") and reset["dirs"][1].startswith("/workspace/.astrid-jobs/")
+    assert reset["dirs"][0].startswith("/var/lib/astrid-worker/runs/") and reset["dirs"][1].startswith("/workspace/.astrid-jobs/")
     assert not [path for path in c.pod.files if path.startswith(reset["dirs"][0] + "/")]
     assert c.creates == 1 and c.deletes == []
     assert [kind for kind, _ in c.active] == ["begin", "done"]
@@ -727,7 +727,7 @@ def test_a_pending_active_job_at_the_next_claim_redoes_the_reset(machine_case):
     run_on_machine(c.machine, job, destination=job.scratch / "outputs", cancelled=lambda: False,
                    sleep=lambda s: None)
     # A job that never reached its reset: its run and agent folders are still on the pod.
-    lost_run, lost_job = "/root/astrid/runs/lost", "/workspace/.astrid-jobs/lost"
+    lost_run, lost_job = "/var/lib/astrid-worker/runs/lost", "/workspace/.astrid-jobs/lost"
     c.pod.files.update({lost_run + "/out/x": b"x", lost_job + "/stdout": b""})
     c.pod.active_job = {"run_id": "lost", "task": "task", "attempt": "attempt-0", "run_dir": lost_run,
                         "job_dir": lost_job}
@@ -1167,9 +1167,9 @@ def test_the_selection_ships_active_sources_and_the_user_entry_folder(tmp_path):
         names = set(handle.getnames())
     assert {"packs/studio/pack.yaml", "entries/mine/entry.json", "entries/mine/workflow.py", "selection.json"} <= names
     assert not any(".git" in name for name in names)
-    env = rm.selection_env("/root/astrid/runs/x")
-    assert "ASTRID_PACKS_PATH=/root/astrid/runs/x/selection/packs" in env
-    assert "VIBECOMFY_ENTRIES_DIR=/root/astrid/runs/x/selection/entries" in env
+    env = rm.selection_env("/var/lib/astrid-worker/runs/x")
+    assert "ASTRID_PACKS_PATH=/var/lib/astrid-worker/runs/x/selection/packs" in env
+    assert "VIBECOMFY_ENTRIES_DIR=/var/lib/astrid-worker/runs/x/selection/entries" in env
     assert "ASTRID_SOURCE_STATE=" in env and "ASTRID_USER_PACKS=" in env
 
 
@@ -1178,19 +1178,19 @@ def test_the_job_records_its_run_and_agent_folders_in_active_job_json(tmp_path):
     import subprocess
     import sys
 
-    command = rm.generation_command("cpu-image", "/root/astrid/runs/abc", mode="t2i",
+    command = rm.generation_command("cpu-image", "/var/lib/astrid-worker/runs/abc", mode="t2i",
                                     active_job={"run_id": "abc", "task": "t", "attempt": "a"})
     (line,) = [row for row in command.splitlines()
                if row.startswith(f"{rm.POD_VENV}/bin/python -c ") and "active-job.json" in row]
     active = tmp_path / "active-job.json"
-    line = line.replace(f"{rm.POD_VENV}/bin/python", sys.executable).replace("/root/astrid/active-job.json", str(active))
+    line = line.replace(f"{rm.POD_VENV}/bin/python", sys.executable).replace("/var/lib/astrid-worker/active-job.json", str(active))
     job_dir = tmp_path / "agent-job"
     job_dir.mkdir()
     script = job_dir / "command.sh"
     script.write_text(line + "\n")
     subprocess.run(["bash", str(script)], check=True)
     assert json.loads(active.read_text()) == {"run_id": "abc", "task": "t", "attempt": "a",
-                                              "run_dir": "/root/astrid/runs/abc", "job_dir": str(job_dir)}
+                                              "run_dir": "/var/lib/astrid-worker/runs/abc", "job_dir": str(job_dir)}
 
 
 def test_claim_sizes_the_volume_by_the_job_manifest_rows(machine_case, monkeypatch):

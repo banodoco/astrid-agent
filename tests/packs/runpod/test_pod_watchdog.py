@@ -310,20 +310,12 @@ def test_transported_terminate_template_equals_exact_release_template(monkeypatc
     provider = h3_release.RunPodProvider.__new__(h3_release.RunPodProvider)
     monkeypatch.setattr(provider, "request", lambda *a: release_calls.append(a))
 
-    def execute(command, timeout):
-        loader = ast.parse(shlex.split(command)[2])
-        encoded = next(node.args[0].value for node in ast.walk(loader)
-                       if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                       and node.func.attr == "b64decode")
-        scope = {"__name__": "__pod_watchdog__"}
-        exec(compile(base64.b64decode(encoded), "pod-watchdog.py", "exec"), scope)
-        assert scope["POD_URL_TEMPLATE"] == h3_release.POD_URL_TEMPLATE
-        assert scope["POD_TERMINATE_METHOD"] == h3_release.POD_TERMINATE_METHOD
-        scope["urlopen"] = lambda req, **kw: requests.append(req) or io.BytesIO(b"")
-        scope["_request"]("own/id", "fake-only")
-        return 0, "", ""
-
-    module.write_deadline(SimpleNamespace(exec=execute), 100, 1)
+    scope = {"__name__": "__pod_watchdog__"}
+    exec(compile(module.standalone_program(), "pod-watchdog.py", "exec"), scope)
+    assert scope["POD_URL_TEMPLATE"] == h3_release.POD_URL_TEMPLATE
+    assert scope["POD_TERMINATE_METHOD"] == h3_release.POD_TERMINATE_METHOD
+    scope["urlopen"] = lambda req, **kw: requests.append(req) or io.BytesIO(b"")
+    scope["_request"]("own/id", "fake-only")
     provider.delete("own/id")
     assert release_calls == [("DELETE", "https://api.runpod.io/v2/pods/own%2Fid")]
     assert (requests[0].get_method(), requests[0].full_url) == release_calls[0]
@@ -448,23 +440,18 @@ def test_startup_authorisation_controls_claim_and_exact_release(
             pass  # Simulate the child exiting after writing its fixed cause.
         return SimpleNamespace(poll=lambda: 1, wait=lambda **kw: 1, kill=lambda: None)
 
-    original = c.pod.exec
-
-    def execute(command, timeout=600):
-        if command.startswith("python3 -c "):
-            saved = c.read()["self_stop"]
-            output = io.StringIO()
-            with redirect_stdout(output):
-                try:
-                    module.main(["publish", saved["deadline"], saved["generation"]])
-                except SystemExit as exc:
-                    return exc.code, output.getvalue(), ""
-            return 0, output.getvalue(), ""
-        return original(command, timeout)
+    def publish(deadline, generation):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            try:
+                module.main(["publish", deadline, generation])
+            except SystemExit as exc:
+                return exc.code, output.getvalue(), ""
+        return 0, output.getvalue(), ""
 
     monkeypatch.setattr(module, "urlopen", probe_request)
     monkeypatch.setattr(module.subprocess, "Popen", spawn)
-    monkeypatch.setattr(c.pod, "exec", execute)
+    monkeypatch.setattr(c.pod, "publish_watchdog", publish)
     # Paid claims require the independently running pod watchdog.
     with pytest.raises(module.PodWatchdogError, match="missing " + probe if isinstance(probe, str) else "not acknowledged"):
         c.host.acquire(c.grant, requested_idle_seconds=10)
@@ -524,21 +511,16 @@ def test_real_watchdog_startup_acknowledges_successful_paid_claim(retained, tmp_
             stop.set()
 
     monkeypatch.setattr(module.subprocess, "Popen", lambda command, **kwargs: Child(float(command[-1])))
-    original = c.pod.exec
+    def publish(deadline, generation):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            try:
+                module.main(["publish", deadline, generation])
+            except SystemExit as exc:
+                return exc.code, output.getvalue(), ""
+        return 0, output.getvalue(), ""
 
-    def execute(command, timeout=600):
-        if command.startswith("python3 -c "):
-            saved = c.read()["self_stop"]
-            output = io.StringIO()
-            with redirect_stdout(output):
-                try:
-                    module.main(["publish", saved["deadline"], saved["generation"]])
-                except SystemExit as exc:
-                    return exc.code, output.getvalue(), ""
-            return 0, output.getvalue(), ""
-        return original(command, timeout)
-
-    monkeypatch.setattr(c.pod, "exec", execute)
+    monkeypatch.setattr(c.pod, "publish_watchdog", publish)
     try:
         c.host.acquire(c.grant, requested_idle_seconds=10)
         assert armed.wait(2)
@@ -631,3 +613,18 @@ def test_active_restart_retires_jobs_on_exact_absence_even_with_lost_ack(
     assert saved["lease"]["preparation"]["job"]["state"] == "cancelled"
     assert saved["lease"]["ended"] == ("self_stop" if acknowledged else "provider_terminated")
     assert c.creates == 1 and not c.deletes
+
+def test_workload_command_authority_cannot_publish_paid_deadline():
+    module = watchdog_module()
+    ops = SimpleNamespace(exec=lambda *_: pytest.fail("workload command executed"))
+    with pytest.raises(module.PodWatchdogError, match="independent watchdog publisher"):
+        module.write_deadline(ops, 100, 1)
+
+
+def test_missing_independent_watchdog_refuses_before_create(retained, monkeypatch):
+    from astrid.packs.runpod.remote_placement import _HttpsOps
+    module = watchdog_module()
+    monkeypatch.delattr(_HttpsOps, "publish_watchdog")
+    with pytest.raises(module.PodWatchdogError, match="before allocation"):
+        retained.host.acquire(retained.grant, requested_idle_seconds=10)
+    assert retained.creates == 0 and not retained.deletes

@@ -41,7 +41,8 @@ from runtime_protocol.dirfd import filesystem as os
 from astrid.core.execution.platform_helpers import owned_by_current_user, process_control_report
 from astrid.core.execution.process_group import linux_birth_scope, process_birth_identity
 
-OWNERSHIP_ROOT = "/tmp/astrid-runpod-worker-owners"
+from astrid.packs.runpod.pod_account import OWNERSHIP_ROOT, WORKER_UID, verify_owner_store, worker_command
+
 _SAFE_ID = re.compile(r"[A-Za-z0-9_.:/@+-]{1,512}\Z")
 
 
@@ -186,17 +187,29 @@ class WorkerProcessHandle:
         return cls(**row)
 
 
+def _physical_directory(binding: WorkerBinding, directory: Path) -> None:
+    if directory == Path(OWNERSHIP_ROOT) or os.geteuid() == WORKER_UID:
+        if directory != Path(OWNERSHIP_ROOT):
+            raise WorkerProcessError("noncanonical physical worker owner directory")
+        try:
+            verify_owner_store(binding.pod_id)
+        except (RuntimeError, OSError, ValueError) as exc:
+            raise WorkerProcessError("cannot verify physical worker owner directory") from exc
+    else:
+        _private_dir(directory)
+
+
 class TargetProcessLock:
     """Portable flock primitive; keep this FD open in the actual host after exec."""
 
     def __init__(self, binding: WorkerBinding, root: str = OWNERSHIP_ROOT) -> None:
         directory = _absolute(root)
-        _private_dir(directory)
+        _physical_directory(binding, directory)
         self.path = directory / (binding.physical_key + ".lock")
         self.marker_path = directory / (binding.physical_key + ".json")
         self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         info = os.fstat(self.fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not owned_by_current_user(self.fd, info):
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not owned_by_current_user(self.fd, info, mode=0o600):
             os.close(self.fd)
             raise WorkerProcessError("unsafe ownership lock file")
         try:
@@ -216,7 +229,7 @@ class TargetProcessLock:
 def _target_transition_guard(binding: WorkerBinding, root: str):
     """Serialize host launches with the durable pod-release fence."""
     directory = _absolute(root)
-    _private_dir(directory)
+    _physical_directory(binding, directory)
     path = directory / (binding.physical_key + ".transition.lock")
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
@@ -241,10 +254,11 @@ def _release_fence_path(binding: WorkerBinding, root: Path) -> Path:
 
 
 def _read_release_fence(path: Path) -> dict[str, Any] | None:
-    if not path.exists():
-        return None
     try:
         info = path.lstat()
+    except FileNotFoundError:
+        return None
+    try:
         if (not stat.S_ISREG(info.st_mode) or path.is_symlink() or info.st_nlink != 1
                 or not owned_by_current_user(path, info, mode=0o600)):
             raise WorkerProcessError("physical target release fence is unsafe")
@@ -266,6 +280,11 @@ def _write_release_fence(path: Path, value: Mapping[str, Any]) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
@@ -303,7 +322,7 @@ def retire_owned_process_for_release(
             # prove the old process is gone and no replacement is present.
             state = _exact_incarnation_state(handle)
             if state == "same":
-                observe_owned_process(handle)
+                _observe_custodied_host(handle)
             elif state in {"absent", "different"}:
                 marker_path = _safe_path(handle.marker_path)
                 try:
@@ -319,7 +338,7 @@ def retire_owned_process_for_release(
                 try:
                     lock_info = os.fstat(lock_fd)
                     if (not stat.S_ISREG(lock_info.st_mode) or lock_info.st_nlink != 1
-                            or not owned_by_current_user(lock_fd, lock_info)):
+                            or not owned_by_current_user(lock_fd, lock_info, mode=0o600)):
                         raise WorkerProcessError("physical owner lock file is unsafe")
                     try:
                         platform.lock_file(lock_fd, blocking=False)
@@ -481,19 +500,31 @@ def stop_owned_process(
 
 def _exact_incarnation_state(handle: WorkerProcessHandle) -> str:
     """Classify the selected Linux PID as same, replaced, absent or uncertain."""
-    proc = Path("/proc") / str(handle.pid)
+    return _process_state(handle.pid, handle.birth_id)
+
+
+def _process_state(pid: int, birth_id: str) -> str:
+    proc = Path("/proc") / str(pid)
     try:
         raw_stat = (proc / "stat").read_text().rsplit(")", 1)[1].split()
         if raw_stat[0] in {"Z", "X"}:
             return "absent"
-        current_birth = process_birth_identity(handle.pid)
+        current_birth = process_birth_identity(pid)
         if not current_birth:
             return "unknown"
     except WorkerProcessError:
         return "unknown"
+    except FileNotFoundError:
+        try:
+            proc.stat()
+        except FileNotFoundError:
+            return "absent"
+        except OSError:
+            pass
+        return "unknown"
     except (OSError, IndexError, UnicodeError):
-        return "absent" if not proc.exists() else "unknown"
-    return "same" if current_birth == handle.birth_id else "different"
+        return "unknown"
+    return "same" if current_birth == birth_id else "different"
 
 
 def _exec_owned_host(request: Mapping[str, Any]) -> None:
@@ -527,32 +558,122 @@ def _exec_owned_host(request: Mapping[str, Any]) -> None:
     os.execvpe(request["argv"][0], request["argv"], environment)
 
 
+def _custody_path(root: Path, binding: WorkerBinding) -> Path:
+    return root / (binding.physical_key + ".custody.json")
+
+
+def _recover_host(handle: WorkerProcessHandle):
+    from runtime_protocol import linux_cgroup
+
+    root = _safe_path(handle.marker_path).parent
+    _physical_directory(handle.binding, root)
+    if (Path(handle.marker_path) != root / (handle.binding.physical_key + ".json")
+            or Path(handle.lock_path) != root / (handle.binding.physical_key + ".lock")):
+        raise WorkerProcessError("physical owner paths differ from the recorded binding")
+    try:
+        return linux_cgroup.recover(_custody_path(root, handle.binding),
+                                    expected_pid=handle.pid, expected_birth_id=handle.birth_id)
+    except (OSError, linux_cgroup.CgroupError) as exc:
+        raise WorkerProcessError("worker custody closure not proven for the recorded host") from exc
+
+
+def _observe_custodied_host(handle: WorkerProcessHandle) -> dict[str, Any]:
+    observation = observe_owned_process(handle)
+    if _recover_host(handle).member_identities().get(handle.pid) != handle.birth_id:
+        raise WorkerProcessError("observed worker lies outside recorded custody")
+    return observation
+
+
+def _recover_unmarked(root: Path, binding: WorkerBinding) -> None:
+    """Finish an interrupted launch or retirement only after the retained leaf drains."""
+    from runtime_protocol import linux_cgroup
+
+    record_path = _custody_path(root, binding)
+    try:
+        record_path.lstat()
+    except FileNotFoundError:
+        return
+    workload = linux_cgroup.recover(record_path)
+    if not workload.is_closed():
+        raise WorkerProcessError("worker has a custody record and no published owner marker")
+    record = workload.record
+    if _process_state(record["pid"], record["birth_id"]) not in {"absent", "different"}:
+        raise WorkerProcessError("unmarked worker identity remains unresolved")
+    workload.close()
+
+
+def _stop_custodied_host(handle: WorkerProcessHandle) -> dict[str, Any]:
+    with _target_transition_guard(handle.binding, str(Path(handle.marker_path).parent)):
+        workload = _recover_host(handle)
+        state = _exact_incarnation_state(handle)
+        if state == "same":
+            if workload.member_identities().get(handle.pid) != handle.birth_id:
+                raise WorkerProcessError("live host lies outside recorded custody")
+        elif state not in {"absent", "different"}:
+            raise WorkerProcessError("exact worker identity remains unresolved")
+        already_exited = state != "same"
+        workload.kill()
+        if not workload.is_closed() or _exact_incarnation_state(handle) not in {"absent", "different"}:
+            raise WorkerProcessError("worker custody closure not proven after stop")
+        # Keep the binding recoverable if the coordinator dies before recording
+        # this receipt. The next launch closes the empty cgroup under the guard.
+        return {"stopped": True, "already_exited": already_exited, "pid": handle.pid,
+                "birth_id": handle.birth_id, "incarnation": handle.incarnation,
+                "custody_closed": True}
+
+
 def launch_owned_process(request: Mapping[str, Any]) -> dict[str, Any]:
     """Detach one host, with no supervisor and no parent-held ownership lock."""
     binding = WorkerBinding(**request["binding"])
     _identity(request["incarnation"])
     root = _absolute(request["ownership_root"])
-    _private_dir(root)
     with _target_transition_guard(binding, str(root)):
         if _read_release_fence(_release_fence_path(binding, root)) is not None:
             raise WorkerOwnerConflict("physical pod is retired for release")
+        from runtime_protocol import linux_cgroup
+
+        marker_path = root / (binding.physical_key + ".json")
+        try:
+            previous = WorkerProcessHandle.from_dict(json.loads(marker_path.read_text()))
+        except FileNotFoundError:
+            previous = None
+        if previous is not None:
+            if (previous.marker_path != str(marker_path)
+                    or previous.binding.physical_key != binding.physical_key):
+                raise WorkerProcessError("previous worker marker belongs to another physical target")
+            state = _exact_incarnation_state(previous)
+            if state == "same":
+                raise WorkerOwnerConflict("physical pod already has a managed host")
+            if state not in {"absent", "different"}:
+                raise WorkerProcessError("previous worker identity remains unresolved")
+            workload = _recover_host(previous)
+            if not workload.is_closed():
+                raise WorkerOwnerConflict("previous worker descendants remain")
+            marker_path.unlink()
+            directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+            workload.close()
+        else:
+            _recover_unmarked(root, binding)
         payload = base64.b64encode(json.dumps(request, sort_keys=True).encode()).decode()
-        child = platform.spawn_tree(
+        child = linux_cgroup.launch(
             [request["python_executable"], "-X", "utf8", str(Path(__file__).resolve()), "--owned-host", payload],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            detached=True,
-            close_fds=True,
-        )
-        marker_path = root / (binding.physical_key + ".json")
+            start_new_session=True,
+            record_path=_custody_path(root, binding),
+        ).process
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             try:
                 row = json.loads(marker_path.read_text())
                 if row.get("incarnation") == request["incarnation"]:
                     handle = WorkerProcessHandle.from_dict(row)
-                    observe_owned_process(handle)
+                    _observe_custodied_host(handle)
                     return handle.as_dict()
             except (OSError, ValueError, WorkerProcessError):
                 pass
@@ -629,7 +750,7 @@ class RunPodWorkerProcessTransport:
             ]
         )
         try:
-            code, stdout, _stderr = await self.pod.exec_ssh(command, timeout=self.timeout_seconds)
+            code, stdout, _stderr = await self.pod.exec_ssh(worker_command(command), timeout=self.timeout_seconds)
         except Exception:  # noqa: BLE001 — provider errors must remain secret-free
             raise WorkerProcessError("private worker transport failed") from None
         if code:
@@ -740,7 +861,7 @@ def _read_ready_file(path_value: str) -> dict[str, Any] | None:
 def _inspect_executor_source(request: Mapping[str, Any]) -> dict[str, Any]:
     """Measure the selected remote pack source under its exact live process owner."""
     handle = WorkerProcessHandle.from_dict(request["handle"])
-    observe_owned_process(handle)
+    _observe_custodied_host(handle)
     source_root = _absolute(request["source_root"])
     roots_value = request.get("pack_roots")
     if not isinstance(roots_value, list) or not roots_value:
@@ -771,7 +892,7 @@ def _inspect_executor_source(request: Mapping[str, Any]) -> dict[str, Any]:
         }
     except Exception as exc:
         raise WorkerProcessError("selected remote executor source could not be measured") from exc
-    if observe_owned_process(handle).get("process") != {
+    if _observe_custodied_host(handle).get("process") != {
         "pid": handle.pid,
         "birth_id": handle.birth_id,
         "pgid": handle.pgid,
@@ -792,7 +913,7 @@ def _bootstrap_host(request: Mapping[str, Any]) -> dict[str, Any]:
     )
 
     handle = WorkerProcessHandle.from_dict(request["handle"])
-    observed = observe_owned_process(handle)
+    observed = _observe_custodied_host(handle)
     operation_id = _identity(request["operation_id"])
     channel_id = _identity(request["channel_id"])
     activation_id = _identity(request["activation_id"])
@@ -882,33 +1003,39 @@ def dispatch(operation: str, request: Mapping[str, Any]) -> dict[str, Any]:
     if operation == "reconcile":
         binding = WorkerBinding(**request["binding"])
         root = _absolute(request["ownership_root"])
-        marker = root / (binding.physical_key + ".json")
-        if not marker.exists():
-            return {"handle": None}
-        try:
+        with _target_transition_guard(binding, str(root)):
+            marker = root / (binding.physical_key + ".json")
+            try:
+                marker.lstat()
+            except FileNotFoundError:
+                _recover_unmarked(root, binding)
+                return {"handle": None}
             handle = WorkerProcessHandle.from_dict(json.loads(_safe_path(str(marker)).read_text()))
-            if handle.marker_path != str(marker) or handle.lock_path != str(
-                root / (binding.physical_key + ".lock")
-            ):
+            if (handle.marker_path != str(marker) or handle.binding.physical_key != binding.physical_key
+                    or handle.lock_path != str(root / (binding.physical_key + ".lock"))):
                 raise WorkerProcessError("physical ownership marker has aliased paths")
-            observe_owned_process(handle)
-        except WorkerProcessError:
-            # A stale identity marker grants no ownership; a new launch still has
-            # to acquire the physical flock. Never stop a stale/guessed process.
-            return {"handle": None}
-        if handle.binding != binding:
-            raise WorkerOwnerConflict("physical pod is owned by a different runtime/executor")
-        return {"handle": handle.as_dict()}
+            try:
+                observe_owned_process(handle)
+            except WorkerProcessError:
+                if (_exact_incarnation_state(handle) not in {"absent", "different"}
+                        or not _recover_host(handle).is_closed()):
+                    raise WorkerProcessError("warm worker closure remains unresolved") from None
+                return {"handle": None}
+            if _recover_host(handle).member_identities().get(handle.pid) != handle.birth_id:
+                raise WorkerProcessError("warm worker membership is unresolved")
+            if handle.binding != binding:
+                raise WorkerOwnerConflict("physical pod is owned by a different runtime/executor")
+            return {"handle": handle.as_dict()}
     if operation in {"observe", "stop"}:
         handle = WorkerProcessHandle.from_dict(request["handle"])
-        return (
-            observe_owned_process(handle) if operation == "observe" else stop_owned_process(handle)
-        )
+        if operation == "stop":
+            return _stop_custodied_host(handle)
+        return _observe_custodied_host(handle)
     if operation == "bootstrap":
         return _bootstrap_host(request)
     if operation == "read_ready":
         handle = WorkerProcessHandle.from_dict(request["handle"])
-        observe_owned_process(handle)
+        _observe_custodied_host(handle)
         ready = _read_ready_file(request["ready_file"])
         return {"ready": ready}
     if operation == "inspect_source":

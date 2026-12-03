@@ -2496,7 +2496,7 @@ class RunPodRemoteWorkerPreparer:
     def abort(self, handle: object) -> None:
         handle = self._assert_handle(handle)
         stopped = _run_sync(handle.owner.stop(handle.process))
-        if (stopped.get("stopped") is not True
+        if (stopped.get("stopped") is not True or stopped.get("custody_closed") is not True
                 or stopped.get("pid") != handle.process.pid
                 or stopped.get("birth_id") != handle.process.birth_id
                 or stopped.get("incarnation") != handle.incarnation):
@@ -2625,12 +2625,12 @@ class RunPodRemoteWorkerPreparer:
             owner._require_handle(process)
             if stopped is None:
                 stopped = await owner.stop(process)
-                if (not isinstance(stopped, Mapping) or stopped.get("stopped") is not True
+                if (not isinstance(stopped, Mapping) or stopped.get("stopped") is not True or stopped.get("custody_closed") is not True
                         or any(stopped.get(key) != getattr(process, key)
                                for key in ("pid", "birth_id", "incarnation"))):
                     raise RunPodWorkerOwnerError("exact prepared host stop was not confirmed")
                 checkpoint(process_stop=dict(stopped))
-            elif (not isinstance(stopped, Mapping) or stopped.get("stopped") is not True
+            elif (not isinstance(stopped, Mapping) or stopped.get("stopped") is not True or stopped.get("custody_closed") is not True
                     or any(stopped.get(key) != getattr(process, key)
                            for key in ("pid", "birth_id", "incarnation"))):
                 raise RunPodWorkerOwnerError("persisted host stop evidence is foreign")
@@ -2791,7 +2791,7 @@ class RunPodRemoteWorkerPreparer:
         stopped = progress.get("process_stop")
         if stopped is None:
             stopped = await owner.stop(process)
-        if (not isinstance(stopped, Mapping) or stopped.get("stopped") is not True
+        if (not isinstance(stopped, Mapping) or stopped.get("stopped") is not True or stopped.get("custody_closed") is not True
                 or type(stopped.get("pid")) is not int
                 or any(stopped.get(key) != getattr(process, key) for key in ("pid", "birth_id", "incarnation"))):
             raise RunPodWorkerOwnerError("exact release process stop was not confirmed")
@@ -2898,7 +2898,7 @@ class RunPodRemoteWorkerPreparer:
             owner = self._owner(reference)
             owner._require_handle(process)
             stopped = _run_sync(owner.stop(process))
-            if (not isinstance(stopped, Mapping) or stopped.get("stopped") is not True
+            if (not isinstance(stopped, Mapping) or stopped.get("stopped") is not True or stopped.get("custody_closed") is not True
                     or any(stopped.get(key) != getattr(process, key)
                            for key in ("pid", "birth_id", "incarnation"))):
                 raise RunPodWorkerOwnerError("exact unqualified process stop is not confirmed")
@@ -2957,12 +2957,12 @@ class RunPodRemoteWorkerPreparer:
             if stopped is None:
                 owner._require_handle(process)
                 stopped = _run_sync(owner.stop(process))
-                if (not isinstance(stopped, Mapping) or stopped.get("stopped") is not True
+                if (not isinstance(stopped, Mapping) or stopped.get("stopped") is not True or stopped.get("custody_closed") is not True
                         or any(stopped.get(key) != getattr(process, key)
                                for key in ("pid", "birth_id", "incarnation"))):
                     raise RunPodWorkerOwnerError("exact uncommitted GenericPackHost stop was not confirmed")
                 checkpoint(process_stop=dict(stopped))
-            elif (not isinstance(stopped, Mapping) or stopped.get("stopped") is not True
+            elif (not isinstance(stopped, Mapping) or stopped.get("stopped") is not True or stopped.get("custody_closed") is not True
                     or any(stopped.get(key) != getattr(process, key)
                            for key in ("pid", "birth_id", "incarnation"))):
                 raise RunPodWorkerOwnerError("persisted uncommitted process stop evidence is foreign")

@@ -1025,7 +1025,7 @@ def _validate_release_quiescence(value: Any, attempt: Mapping[str, Any]) -> dict
             or drain.get("activation_id") != value["activation_id"]):
         raise TargetObservationError("Runtime did not confirm this exact task activation drain", gate="identity", retryable=False, custody=_record_custody(attempt))
     stopped = value.get("process_stop")
-    if (not isinstance(stopped, Mapping) or stopped.get("stopped") is not True
+    if (not isinstance(stopped, Mapping) or stopped.get("stopped") is not True or stopped.get("custody_closed") is not True
             or type(stopped.get("pid")) is not int or stopped["pid"] <= 0
             or not all(isinstance(stopped.get(field), str) and stopped[field]
                        for field in ("birth_id", "incarnation"))):
@@ -1437,6 +1437,12 @@ async def acquire_target(
                 "a prior capacity response must be explicitly resumed before another create",
                 gate="identity", retryable=False, custody=_record_custody(attempt),
             )
+        if attempt.get("paid_limits") is not None or before_post is not None:
+            from .pod_watchdog import PodWatchdogError
+            from .remote_placement import _HttpsOps
+
+            if not callable(getattr(_HttpsOps, "publish_watchdog", None)):
+                raise PodWatchdogError("RunPod paid claim lacks an independent watchdog publisher before allocation")
         create_attempts = attempt.get("create_attempts", 0)
         if isinstance(create_attempts, bool) or not isinstance(create_attempts, int):
             raise AcquisitionUnresolvedError(

@@ -30,10 +30,10 @@ def test_ready_controller_without_fcntl_keeps_one_exec_zero_process_budget():
 
         paths = pod_paths()
         assert paths == {
-            'root': '/root/astrid', 'data_root': '/root/astrid/runtime-data',
-            'source_manifest': '/root/astrid/source-manifest.json',
-            'ready': '/root/astrid/ready.json', 'prepared': '/root/astrid/prepared-connection.json',
-            'active': '/root/astrid/active-job.json', 'lock': '/root/astrid/reset.lock',
+            'root': '/var/lib/astrid-worker', 'data_root': '/var/lib/astrid-worker/runtime-data',
+            'source_manifest': '/var/lib/astrid-worker/source-manifest.json',
+            'ready': '/var/lib/astrid-worker/ready.json', 'prepared': '/var/lib/astrid-worker/prepared-connection.json',
+            'active': '/var/lib/astrid-worker/active-job.json', 'lock': '/var/lib/astrid-worker/reset.lock',
             'prepared_env': 'ASTRID_PREPARED_CONNECTION',
         }
         command = pod_state_command()
@@ -71,7 +71,7 @@ def test_claim_job_release_controller_imports_without_posix_modules():
         for name in modules:
             importlib.import_module('astrid.packs.runpod.' + name)
         from astrid.packs.runpod.machine import pod_paths, pod_state_command
-        assert pod_paths()['lock'] == '/root/astrid/reset.lock'
+        assert pod_paths()['lock'] == '/var/lib/astrid-worker/reset.lock'
         assert 'pod-state:' in pod_state_command()
     """)
 

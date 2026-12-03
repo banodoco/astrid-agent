@@ -64,7 +64,7 @@ def test_omitted_mode_requires_one_unambiguous_local_mode(tmp_path):
 
 def test_generated_command_carries_selected_mode_to_the_guard():
     import shlex
-    command = machine.generation_command("entry", "/root/astrid/runs/job", mode="edit")
+    command = machine.generation_command("entry", "/var/lib/astrid-worker/runs/job", mode="edit")
     args = shlex.split(command)
     assert args[args.index(machine._ENTRY_CHECK) + 1:][:3] == [
-        "/root/astrid/runs/job/listing.json", "entry", "edit"]
+        "/var/lib/astrid-worker/runs/job/listing.json", "entry", "edit"]

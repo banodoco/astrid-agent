@@ -129,7 +129,7 @@ def test_installation_root_other_than_engine_root_never_restores_or_publishes(tm
     placement = RemotePlacement(provider, limits=Limits(poll_seconds=0), source_root=sources)
     state = placement.begin_claimed(Claim("pod-1", pod, {}), out=tmp_path / "out", deadline_seconds=600)
     state.volume = VOLUME
-    state.installation = RunPodInstallation(compatibility={}, root="/root/astrid/engines/other")
+    state.installation = RunPodInstallation(compatibility={}, root="/var/lib/astrid-worker/engines/other")
     placement._restore_engine_snapshot(state)
     placement._start_snapshot_publish(state)
     assert pod.exec_log == [] and state.steps == []
