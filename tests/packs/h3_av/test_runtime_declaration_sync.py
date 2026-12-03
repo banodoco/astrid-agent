@@ -173,7 +173,7 @@ def test_nkd_cache_join_is_exact_and_not_a_worker_checkout(tmp_path):
     assert subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"],
                                    text=True).strip() == expected
     assert Path(vibecomfy.__file__).resolve().is_relative_to(root.resolve())
-    assert hashlib.sha256((root / "custom_nodes.lock").read_bytes()).hexdigest() == "40339289d926bebc17ced8dac03e4b0db245057a51fb496762c35841f68b495a"
+    assert hashlib.sha256((root / "custom_nodes.lock").read_bytes()).hexdigest() == "625096e57845631add3a8a4a6ff1b8b6ac5d6ac262f3e6b5042df6505f22801d"
     for platform in ("linux-x86_64-cu130", "windows-x86_64-cu130"):
         recipe = load_recipe("comfyui", platform)
         vibe = next(row for row in recipe.sources if row.name == "vibecomfy")
