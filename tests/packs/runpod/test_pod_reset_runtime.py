@@ -302,3 +302,22 @@ def test_the_reset_reads_the_data_root_override_like_pod_bootstrap(tmp_path, mon
                                         "realm_id": "r1", "actor_id": "owner"},
                         template=pod / "realm-template", lock=pod / "reset.lock", prepared=pod / "p.json",
                         ready=pod / "ready.json", active=pod / "active.json")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="pod lock uses Linux flock")
+def test_reset_keeps_legacy_lock_inode_and_writes_private_state(tmp_path):
+    lock = tmp_path / "reset.lock"
+    lock.touch(mode=0o644)
+    original = lock.stat()
+    with pod_reset.reset_lock(lock):
+        assert lock.stat().st_ino == original.st_ino
+        assert lock.stat().st_mode & 0o777 == 0o600
+
+    prepared = tmp_path / "prepared.json"
+    foreign = tmp_path / "other"
+    foreign.write_text("original")
+    (tmp_path / "prepared.json.partial").symlink_to(foreign)
+    pod_reset._write_private(prepared, {"realm_id": "first"})
+    assert json.loads(prepared.read_text()) == {"realm_id": "first"}
+    assert prepared.stat().st_mode & 0o777 == 0o600
+    assert foreign.read_text() == "original"
