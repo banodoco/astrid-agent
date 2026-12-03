@@ -52,10 +52,19 @@ jobs:
           receipts="$RUNNER_TEMP/paired-receipts"
           mkdir -p "$receipts"
           exec > >(tee "$receipts/proof.log") 2>&1
-          test "$(git -C agent rev-parse HEAD)" = "$AGENT_REF"
-          test "$(git -C vc rev-parse HEAD)" = ab250dfa9adaa45a446a9b57196b5b8326cede
-          test "$(git -C vc rev-parse HEAD:vibecomfy/requirements)" = 7b8668190c94f94f6075e40e9496de3dae749252
-          test "$(git -C vc rev-parse HEAD:tests/fixtures/requirements)" = 81cf32deb855c86f821a0a99a1831c54c6e7ea86
+          cd "$GITHUB_WORKSPACE"
+          agent_head=$(git -C agent rev-parse HEAD)
+          vc_head=$(git -C vc rev-parse HEAD)
+          producer_tree=$(git -C vc rev-parse HEAD:vibecomfy/requirements)
+          fixtures_tree=$(git -C vc rev-parse HEAD:tests/fixtures/requirements)
+          printf 'Agent=%s (expected %s)\nVibeComfy=%s\nProducer tree=%s\nFixtures tree=%s\n' "$agent_head" "$AGENT_REF" "$vc_head" "$producer_tree" "$fixtures_tree"
+          test "$agent_head" = "$AGENT_REF"
+          test "$vc_head" = ab250dfa9adaa45a446a9a9b57196b5b8326cede
+          test "$producer_tree" = 7b8668190c94f94f6075e40e9496de3dae749252
+          test "$fixtures_tree" = 81cf32deb855c86f821a0a99a1831c54c6e7ea86
+          printf 'Exact input checks passed\n'
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ffmpeg
           cd agent
           bash "$GITHUB_WORKSPACE/dev/env/agent-setup.sh"
           command_root="$GITHUB_WORKSPACE/agent.env"
