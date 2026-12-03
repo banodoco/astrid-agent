@@ -161,6 +161,10 @@ jobs:
       - name: Install the Runtime and client from the checkout
         run: python -m pip install --no-deps -e ./astrid-runtime -e ./astrid-runtime/packages/python
 
+      - name: Provision Linux custody for the runner account
+        if: runner.os == 'Linux'
+        run: sudo -n "$(command -v astrid-custody-setup)" --uid "$(id -u)"
+
       - name: Read the pinned VibeComfy revision
         id: vibecomfy-pin
         run: |
@@ -332,6 +336,10 @@ jobs:
       - name: Install the Runtime and client from the checkout
         run: python -m pip install --no-deps -e ./astrid-runtime -e ./astrid-runtime/packages/python
 
+      - name: Provision Linux custody for the runner account
+        if: runner.os == 'Linux'
+        run: sudo -n "$(command -v astrid-custody-setup)" --uid "$(id -u)"
+
       - name: Read the pinned VibeComfy revision
         id: vibecomfy-pin
         run: |
@@ -474,6 +482,7 @@ jobs:
           python -m venv "$RUNNER_TEMP/installed-venv"
           "$RUNNER_TEMP/installed-venv/bin/python" -m pip install "$(ls dist/*.whl)[dev]"
           "$RUNNER_TEMP/installed-venv/bin/python" -m pip install --no-deps ./astrid-runtime ./astrid-runtime/packages/python
+          sudo -n "$RUNNER_TEMP/installed-venv/bin/astrid-custody-setup" --uid "$(id -u)"
 
       - name: Install the Remotion dependencies
         id: npm

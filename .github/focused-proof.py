@@ -37,14 +37,11 @@ def run():
     chosen = selectors(explicit if explicit.strip() else trailer(message))
     reports = Path(os.environ['REPORT_DIR'])
     reports.mkdir(parents=True, exist_ok=True)
-    custody = Path("scripts/ci/custody-selectors.txt").read_text().splitlines()
     failed = False
     for index, selector in enumerate(chosen):
         report = reports / f'proof-{index + 1}.xml'
         if KIND == 'python':
             command = [sys.executable, '-m', 'pytest', '-q', '-rA', selector, f'--junitxml={report}']
-            if any(selector == entry or selector.startswith((entry + "::", entry + "[")) for entry in custody):
-                command.insert(0, "scripts/ci/with-delegated-cgroup.sh")
             env = os.environ.copy()
         else:
             env = dict(os.environ, FOCUSED_PROOF_FILE=selector)

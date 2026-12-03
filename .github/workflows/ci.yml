@@ -131,6 +131,10 @@ jobs:
       - name: Install the pinned Runtime and client
         run: python scripts/ci_install_runtime.py
 
+      - name: Provision Linux custody for the runner account
+        if: runner.os == 'Linux'
+        run: sudo -n "$(command -v astrid-custody-setup)" --uid "$(id -u)"
+
       # The collection gate imports every test module in the same environment the shards use, so it needs the pinned
       # VibeComfy checkout; without it every module that imports vibecomfy reports a collection error that is only this job.
       - name: Read the pinned VibeComfy revision
@@ -343,6 +347,10 @@ jobs:
       - name: Install the pinned Runtime and client
         run: python scripts/ci_install_runtime.py
 
+      - name: Provision Linux custody for the runner account
+        if: runner.os == 'Linux'
+        run: sudo -n "$(command -v astrid-custody-setup)" --uid "$(id -u)"
+
       - name: Read the pinned VibeComfy revision
         id: vibecomfy-pin
         run: |
@@ -379,8 +387,7 @@ jobs:
         env:
           PYTHONUNBUFFERED: 1
           ASTRID_PYTEST_HARD_EXIT_ON_LEAKED_THREADS: 1
-          ASTRID_CUSTODY_SHARD: ${{ runner.temp }}/custody-shard.json
-        run: python scripts/ci/run_unit_shard.py ${{ matrix.group }} python -m pytest -v -rA --durations=40
+        run: python -m pytest -v -rA --durations=40 --splits 8 --group ${{ matrix.group }} --durations-path tests/.test_durations --store-durations --clean-durations
 
       - name: Upload measured test durations
         if: always()

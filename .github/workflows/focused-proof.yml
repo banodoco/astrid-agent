@@ -173,6 +173,10 @@ jobs:
         if: inputs.ref != 'refs/heads/release/16/main'
         run: python -m pytest -q -rA tests/core/execution/test_missing_cgroup_delegation.py
 
+      - name: Provision Linux custody for the runner account
+        if: inputs.ref != 'refs/heads/release/16/main'
+        run: sudo -n "$(command -v astrid-custody-setup)" --uid "$(id -u)"
+
       - name: Run focused proof
         env:
           PROOF_SELECTORS: ${{ inputs.selectors }}
