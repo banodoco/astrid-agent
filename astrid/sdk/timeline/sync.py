@@ -58,6 +58,20 @@ class _CommitFailure(TimelineEditError):
         self.failure = copy.deepcopy(failure)
         self.code = failure.get("code")
         self.details = copy.deepcopy(failure.get("details") or {})
+        # Preserve the raw Runtime failure/pending record while exposing the
+        # old-Runtime terminal classification to SDK callers.
+        if "outcome" not in self.details:
+            status = self.details.get("status")
+            if status in ("invalid", "refused"):
+                self.details["outcome"] = "refused"
+            elif status == "conflict":
+                base, current = self.details.get("base"), self.details.get("current")
+                keys = ("revision_id", "publication_id")
+                if (isinstance(base, dict) and isinstance(current, dict)
+                        and all(isinstance(pair.get(key), str) and pair[key]
+                                for pair in (base, current) for key in keys)
+                        and any(base[key] != current[key] for key in keys)):
+                    self.details["outcome"] = "moved"
         self.pending_id = pending_id
         self.clash = copy.deepcopy(clash)
         from ._commit_wording import present_failure
@@ -124,11 +138,13 @@ class _OutboxChanged(TimelineEditError):
 class CommitOutcomeUnknown(TimelineEditError, WorkspaceClientError):
     """A sent request whose outcome cannot yet be verified."""
 
-    def __init__(self, cause, *, key=None):
+    def __init__(self, cause, *, key=None, wire_outcome=None, dry_run=False):
         from ._commit_wording import present_failure
 
         failure = {"code": getattr(cause, "code", type(cause).__name__),
                    "message": str(cause), "details": copy.deepcopy(getattr(cause, "details", {}))}
+        if wire_outcome is not None:
+            failure["details"]["outcome"] = wire_outcome
         self.failure = failure
         self.presentation = present_failure(failure, unknown=True)
         self.headline = self.presentation["headline"]
@@ -136,7 +152,12 @@ class CommitOutcomeUnknown(TimelineEditError, WorkspaceClientError):
         self.fix = self.presentation["fix"]
         self.outcome = "unknown"
         self.cause = self.presentation["cause"]
-        if key:
+        if dry_run:
+            self.headline = 'The preview could not be verified; nothing was committed'
+            self.detail = 'The exact preview request is saved for retry.'
+            self.fix = 'Call tl.commit(dry_run=True) again to confirm the saved preview.'
+            self.presentation.update(headline=self.headline, detail=self.detail, fix=self.fix)
+        elif key:
             self.fix = f'Call tl.commit(key="{key}") again with no other arguments to confirm the saved request.'
             self.presentation["fix"] = self.fix
         message = f"{self.headline}. {self.fix}"
@@ -220,6 +241,46 @@ def _pin(value):
                                              for key in ("revision_id", "publication_id")):
         raise TimelineEditError("timeline has no verified publication; editing is unavailable")
     return {key: value[key] for key in ("revision_id", "publication_id")}
+
+
+_UNAVAILABLE_REASONS = frozenset({"head_busy", "runtime_unavailable", "dependency_unavailable"})
+
+
+def _uncertain_wire_failure(exc, body):
+    """Return unavailable/unknown when a reply must not release request custody.
+
+    No outcome on a legacy semantic error preserves its existing behavior,
+    except the three known unavailable reasons. A typed but contradictory or
+    unverifiable reply is unknown: it cannot authorize a fresh request.
+    """
+    details = getattr(exc, "details", {})
+    if not isinstance(details, dict):
+        return None
+    outcome = details.get("outcome")
+    status = details.get("status")
+    reason = details.get("reason")
+    code = getattr(exc, "code", None)
+    if (("outcome" in details and not isinstance(outcome, str))
+            or (status is not None and not isinstance(status, str))
+            or (reason is not None and not isinstance(reason, str))):
+        return "unknown"
+    if outcome is None:
+        if reason in _UNAVAILABLE_REASONS or (isinstance(code, str) and code in _UNAVAILABLE_REASONS):
+            return "unavailable" if status in (None, "refused") else "unknown"
+        return None
+    if outcome == "unavailable" and status in (None, "refused") and (reason is None or reason in _UNAVAILABLE_REASONS):
+        return "unavailable"
+    if outcome == "refused" and status in ("refused", "invalid") and reason not in _UNAVAILABLE_REASONS:
+        return None
+    if outcome == "moved" and status == "conflict" and reason not in _UNAVAILABLE_REASONS:
+        current = details.get("current")
+        keys = ("revision_id", "publication_id")
+        if (isinstance(current, dict) and all(isinstance(current.get(key), str) and current[key] for key in keys)
+                and {key: current[key] for key in keys} != {
+                    "revision_id": body.get("base_revision_id"),
+                    "publication_id": body.get("base_publication_id")}):
+            return None
+    return "unknown"
 
 
 def _terminal_function_conflict(details, body, flight):
@@ -1185,6 +1246,11 @@ class TimelineSession:
             ))
         except Exception as exc:
             details = getattr(exc, "details", {})
+            uncertain = _uncertain_wire_failure(exc, body)
+            if uncertain:
+                raise CommitOutcomeUnknown(exc, key=_display_key(flight),
+                                           wire_outcome="unavailable" if uncertain == "unavailable" else None,
+                                           dry_run=dry_run) from exc
             if isinstance(details, dict) and details.get("status") in {"conflict", "refused", "invalid"}:
                 failure = {"code": getattr(exc, "code", "conflict"), "message": str(getattr(exc, "message", exc)), "details": details}
                 save_pending = _save_pending_or_refuse(self, failure, body, flight, dry_run, idempotency_key, release_conflict)

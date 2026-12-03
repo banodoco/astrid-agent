@@ -1,0 +1,162 @@
+[
+  {
+    "id": "typed-head-busy",
+    "http_status": 409,
+    "code": "conflict",
+    "message": "busy",
+    "details": {
+      "status": "refused",
+      "reason": "head_busy",
+      "outcome": "unavailable"
+    },
+    "expected": "unavailable"
+  },
+  {
+    "id": "legacy-head-busy",
+    "http_status": 409,
+    "code": "conflict",
+    "message": "busy",
+    "details": {
+      "status": "refused",
+      "reason": "head_busy"
+    },
+    "expected": "unavailable"
+  },
+  {
+    "id": "typed-runtime-unavailable",
+    "http_status": 503,
+    "code": "runtime_unavailable",
+    "message": "runtime unavailable",
+    "details": {
+      "status": "refused",
+      "reason": "runtime_unavailable",
+      "outcome": "unavailable"
+    },
+    "expected": "unavailable"
+  },
+  {
+    "id": "legacy-dependency-unavailable",
+    "http_status": 503,
+    "code": "dependency_unavailable",
+    "message": "dependency unavailable",
+    "details": {
+      "reason": "dependency_unavailable"
+    },
+    "expected": "unavailable"
+  },
+  {
+    "id": "old-runtime-401",
+    "http_status": 401,
+    "code": "unauthorized",
+    "message": "authentication required",
+    "details": {},
+    "expected": "unknown"
+  },
+  {
+    "id": "legacy-untyped-409",
+    "http_status": 409,
+    "code": "conflict",
+    "message": "conflict",
+    "details": {},
+    "expected": "unknown"
+  },
+  {
+    "id": "legacy-no-outcome",
+    "http_status": 503,
+    "code": "not_ready",
+    "message": "unavailable",
+    "details": {},
+    "expected": "unknown"
+  },
+  {
+    "id": "conflicting-typed-outcome",
+    "http_status": 409,
+    "code": "conflict",
+    "message": "contradictory",
+    "details": {
+      "status": "conflict",
+      "reason": "head_busy",
+      "outcome": "unavailable"
+    },
+    "expected": "unknown"
+  },
+  {
+    "id": "terminal-invalid",
+    "http_status": 422,
+    "code": "validation_error",
+    "message": "invalid",
+    "details": {
+      "status": "invalid",
+      "reason": "invalid_commands",
+      "outcome": "refused"
+    },
+    "expected": "refused"
+  },
+  {
+    "id": "conflicting-unavailable-refusal",
+    "http_status": 422,
+    "code": "validation_error",
+    "message": "invalid",
+    "details": {
+      "status": "invalid",
+      "reason": "invalid_commands",
+      "outcome": "unavailable"
+    },
+    "expected": "unknown"
+  },
+  {
+    "id": "typed-moved-same-head",
+    "http_status": 409,
+    "code": "conflict",
+    "message": "no movement",
+    "details": {
+      "status": "conflict",
+      "outcome": "moved",
+      "current": {
+        "revision_id": "r0",
+        "publication_id": "pub0"
+      }
+    },
+    "expected": "unknown"
+  },
+  {
+    "id": "typed-moved-malformed-head",
+    "http_status": 409,
+    "code": "conflict",
+    "message": "no verified head",
+    "details": {
+      "status": "conflict",
+      "outcome": "moved",
+      "current": {
+        "revision_id": "r1"
+      }
+    },
+    "expected": "unknown"
+  },
+  {
+    "id": "malformed-reason",
+    "http_status": 409,
+    "code": "conflict",
+    "message": "bad reason",
+    "details": {
+      "status": "refused",
+      "reason": [
+        "head_busy"
+      ]
+    },
+    "expected": "unknown"
+  },
+  {
+    "id": "malformed-status",
+    "http_status": 409,
+    "code": "conflict",
+    "message": "bad status",
+    "details": {
+      "status": [
+        "conflict"
+      ],
+      "reason": "head_busy"
+    },
+    "expected": "unknown"
+  }
+]
