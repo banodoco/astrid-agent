@@ -18,7 +18,7 @@ jobs:
           - label: base
             agent: ed3f5a5c6b8301b9c0694a2533d9295fe912e045
           - label: candidate
-            agent: 317516211283660ddd3dc6241e4a10f77cf6707c
+            agent: 5661a4790748536121365a5b7e6eba4ea5e2da3f
     steps:
       - uses: actions/checkout@v4
         with:
