@@ -16,7 +16,7 @@ from . import ci_journey as journey
 from . import journey_hosted_update as hosted
 from . import journey_update_gates as gates
 from . import journey_update_live as live
-from .journey_update_receipts import STAGES
+from .journey_update_receipts import STAGES, r10_hivemind_seed_errors
 from .journey_update_start import installed_manifest_bytes
 from .journey_update_start import admit_candidate
 from .journey_update_staged import _write
@@ -32,6 +32,107 @@ from .journey_update_fault_evidence import proof_errors
 from .journey_update_receipts import failed_hosted_attempt_errors, rollback_errors
 from .journey_ur_stack import runtime_read
 from .journey_ur_evidence import compare_reads
+
+R10_HIVEMIND_REPOSITORY = 'https://github.com/banodoco/hivemind.git'
+R10_HIVEMIND_REVISION = 'a4c6610cba1032adb3b4bec541ccf821afba6ba8'
+R10_APP_SHA = '1db36e66043618f345cc4ecb461a6212b97c6588'
+R10_AGENT_SHA = '6e9c4f9c8f4b53aa7c16d4e3e098ab75218bdc45'
+R10_RUNTIME_SHA = '52ec0578963847693a0df758d9bc1d55325f518f'
+R10_MANIFEST_SHA256 = '19094b9f72dc23866dc857db16600463a1b5eb5d46edbaa677eda56864c35160'
+
+
+def _r10_hivemind_seed_observation(version, run_root, evidence, *, phase, provision):
+    """Observe the managed-source inventory from the selected installed Agent."""
+    evidence.mkdir(parents=True, exist_ok=True)
+    if provision:
+        # This is the exact Release 10 auth path up to (but not including) the
+        # Hivemind auth command. It provisions the released default source pin
+        # and checks the helper's --help response; no login or approval starts.
+        env = {key: value for key, value in os.environ.items()
+               if key not in {'PYTHONPATH', 'PYTHONHOME'}}
+        env.update(version['env'])
+        journey.run([version['python'], '-I', '-c',
+                     'from astrid.core.auth import _resolve_auth_cli; '
+                     '_resolve_auth_cli(provision_if_missing=True)'],
+                    evidence / 'auth-provision.log', env=env, timeout=900)
+    checked = json.loads(journey.installed_cli(
+        version, ['--check'], evidence, 'check.json',
+        module='astrid.core.pack.source_setup', timeout=120))
+    sources = checked.get('active') if isinstance(checked, dict) else None
+    if (checked.get('ok') is not True or not isinstance(sources, list) or len(sources) != 1
+            or not isinstance(sources[0], dict)):
+        raise ValueError('Release 10 did not activate exactly one verified managed source')
+    source = sources[0]
+    if (source.get('pack_id') != 'hivemind'
+            or source.get('repository') != R10_HIVEMIND_REPOSITORY
+            or source.get('revision') != R10_HIVEMIND_REVISION
+            or source.get('source_kind') != 'managed'):
+        raise ValueError('Release 10 active Hivemind source differs from its released pin')
+    pack_root = Path(source.get('pack_root', ''))
+    run_root = Path(run_root).resolve(strict=True)
+    if pack_root.is_symlink() or not pack_root.is_dir() or not pack_root.resolve().is_relative_to(run_root):
+        raise ValueError('Release 10 Hivemind checkout is outside the isolated journey')
+    checkout = subprocess.run(['git', '-C', str(pack_root), 'rev-parse', 'HEAD'],
+                              check=True, capture_output=True, text=True, timeout=30).stdout.strip()
+    dirty = subprocess.run(['git', '-C', str(pack_root), 'status', '--porcelain=v1'],
+                           check=True, capture_output=True, text=True, timeout=30).stdout
+    if checkout != R10_HIVEMIND_REVISION or dirty:
+        raise ValueError('Release 10 Hivemind checkout identity is not clean at the released pin')
+    state_home = version.get('env', {}).get('XDG_STATE_HOME')
+    if not isinstance(state_home, str) or not state_home:
+        raise ValueError('isolated Release 10 state home is missing')
+    state_path = Path(state_home) / 'astrid' / 'default' / 'pack-sources.json'
+    if state_path.is_symlink() or not state_path.is_file() or not state_path.resolve().is_relative_to(run_root):
+        raise ValueError('Release 10 active source registration is outside the isolated journey')
+    state_bytes = state_path.read_bytes()
+    state_sha256 = hashlib.sha256(state_bytes).hexdigest()
+    state_evidence = evidence / 'pack-sources.json'
+    state_evidence.write_bytes(state_bytes)
+    prefix = f'r10-hivemind-seed/{phase}'
+    result = {
+        'status': 'verified', 'active': True, 'pack_id': 'hivemind',
+        'repository': R10_HIVEMIND_REPOSITORY, 'revision': R10_HIVEMIND_REVISION,
+        'checkout_sha': checkout, 'checkout_clean': True,
+        'source_kind': source['source_kind'],
+        'run_root': str(run_root),
+        'pack_root': pack_root.resolve().relative_to(run_root).as_posix(),
+        'state_sha256': state_sha256,
+        'state_json': state_bytes.decode('utf-8'),
+        'state_evidence': f'{prefix}/pack-sources.json',
+        'provision_evidence': f'{prefix}/auth-provision.log' if provision else None,
+        'check_evidence': f'{prefix}/check.json',
+        'check_report': checked,
+        'manifest_sha256': source.get('manifest_sha256'),
+        'tree_sha256': source.get('tree_sha256'),
+        'source_inventory_identity': checked.get('source_inventory_identity'),
+    }
+    seed_errors = r10_hivemind_seed_errors(result, phase=phase)
+    if seed_errors:
+        raise ValueError('; '.join(seed_errors))
+    _write(evidence / 'seed.json', result)
+    return result
+
+
+def provision_r10_hivemind_seed(version, run_root, evidence):
+    """Run Release 10's released managed-source provisioner without auth sign-in."""
+    return _r10_hivemind_seed_observation(
+        version, run_root, evidence / 'r10-hivemind-seed' / 'initial',
+        phase='initial', provision=True)
+
+
+def observe_r10_hivemind_seed(version, run_root, evidence, *, phase):
+    """Recheck the active registration and checkout after a release transition."""
+    return _r10_hivemind_seed_observation(
+        version, run_root, evidence / 'r10-hivemind-seed' / phase,
+        phase=phase, provision=False)
+
+
+def require_r10_hivemind_seed_preserved(before, after, phase):
+    fields = ('active', 'pack_id', 'repository', 'revision', 'checkout_sha', 'checkout_clean',
+              'source_kind', 'pack_root', 'state_sha256', 'state_json', 'manifest_sha256',
+              'tree_sha256', 'source_inventory_identity')
+    if any(before.get(field) != after.get(field) for field in fields):
+        raise ValueError(f'R10 managed Hivemind identity changed after {phase}')
 
 
 def capture_projection(*, data, fixture, app, identity, snapshot, position, evidence):
@@ -331,7 +432,11 @@ def assemble_receipt(*, evidence, admission, fixture, baseline, state, candidate
         'reupdate': {'record': reupdate, 'installed': final, 'served_app_sha': identity['app']},
         'final_projection': final_projection,
     }
-    receipt = {'format': 'astrid-update-journey/v1', 'candidate': identity, 'served': {'release': admission['installed']['release'], 'app': admission['installed']['app']},
+    receipt = {'format': 'astrid-update-journey/v1', 'candidate': identity,
+               'served': {'release': admission['installed']['release'], 'app': admission['installed']['app'],
+                          'hivemind_seed': admission.get('hivemind_seed'),
+                          'hivemind_seed_after_rollback': admission.get('hivemind_seed_after_rollback'),
+                          'hivemind_seed_after_reupdate': admission.get('hivemind_seed_after_reupdate')},
                'expected': {'before-update': initial_projection, 'after-rollback': expected_candidate,
                             'after-re-update': expected_final},
                'stages': [{'stage': name, **rows[name]} for name in STAGES]}
@@ -389,6 +494,19 @@ def collect(*, candidate, app, served_app, agent, run_root, evidence, media, ser
                 with hosted.Intercept(routes, python=sys.executable, types=types):
                     admission = live.install_served(app=served_app, root=root, data=data,
                                                        evidence=evidence / stage, origin=hosted.ORIGIN, served_release=served_release, served_app_sha=served_app_sha, agent=agent)
+                if served_release == 10:
+                    expected = {'app': R10_APP_SHA, 'agent': R10_AGENT_SHA,
+                                'runtime': R10_RUNTIME_SHA, 'release': 10,
+                                'manifest_sha256': R10_MANIFEST_SHA256}
+                    if served_app_sha != R10_APP_SHA or any(
+                            admission['installed'].get(key) != value for key, value in expected.items()):
+                        raise ValueError('served R10 install differs from the verified App manifest and tuple')
+                    _, _, served_version = journey.installation(root, data)
+                    installed_manifest = Path(served_version['root']) / 'manifest.json'
+                    if installed_manifest.read_bytes() != installed_manifest_bytes(admission['manifest'].encode()):
+                        raise ValueError('selected installed Agent does not match the served R10 manifest')
+                    admission['hivemind_seed'] = provision_r10_hivemind_seed(
+                        served_version, run_root, evidence)
                 served_identity = admission['installed']
                 errors = gates.admission({'served': {'release': served_release, 'app': served_app_sha}, 'stages': [{'stage': stage, **admission}]})
                 if errors:
@@ -432,6 +550,14 @@ def collect(*, candidate, app, served_app, agent, run_root, evidence, media, ser
                 state = forced_cycle(root=root, data=data, evidence=evidence, fixture=fixture, before=before,
                                      baseline=baseline, app=app, served_app=served_app, served_identity=served_identity, candidate=candidate,
                                      raw=raw, report=report)
+                if served_release == 10:
+                    _, _, restored_version = journey.installation(root, data)
+                    restored_seed = observe_r10_hivemind_seed(
+                        restored_version, run_root, evidence, phase='after-rollback')
+                    require_r10_hivemind_seed_preserved(
+                        admission['hivemind_seed'], restored_seed, 'rollback')
+                    admission['hivemind_seed_after_rollback'] = restored_seed
+                    _write(evidence / 'admission.json', admission)
                 report['stages']['update'] = 'pass'
                 stage = 'reupdate'
                 _, _, version = journey.installation(root, data)
@@ -448,6 +574,14 @@ def collect(*, candidate, app, served_app, agent, run_root, evidence, media, ser
                                                 state['record']['request']['operation_id'])
                 if errors:
                     raise ValueError('; '.join(errors))
+                if served_release == 10:
+                    _, _, updated_version = journey.installation(root, data)
+                    updated_seed = observe_r10_hivemind_seed(
+                        updated_version, run_root, evidence, phase='after-reupdate')
+                    require_r10_hivemind_seed_preserved(
+                        admission['hivemind_seed'], updated_seed, 're-update')
+                    admission['hivemind_seed_after_reupdate'] = updated_seed
+                    _write(evidence / 'admission.json', admission)
                 report['stages'][stage] = 'pass'
                 _write(evidence / 'final-identity.json', final)
                 stage = 'final_projection'

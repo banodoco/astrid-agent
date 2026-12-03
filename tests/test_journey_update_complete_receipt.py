@@ -62,6 +62,109 @@ def test_complete_receipt():
     assert receipt_errors(complete_receipt()) == []
 
 
+def r10_hivemind_seed():
+    import json
+    from scripts.journey_update_attempt import R10_HIVEMIND_REPOSITORY, R10_HIVEMIND_REVISION
+    row = {'pack_id': 'hivemind', 'repository': R10_HIVEMIND_REPOSITORY,
+           'revision': R10_HIVEMIND_REVISION, 'pack_subpath': '.',
+           'pack_root': '/tmp/run/home/.local/share/astrid/packs/hivemind',
+           'manifest_sha256': '2' * 64, 'tree_sha256': '3' * 64, 'source_kind': 'managed'}
+    state_json = json.dumps({'version': 1, 'active': {'hivemind': row}, 'cached': {'hivemind': row}, 'disabled': []})
+    inventory_identity = hashlib.sha256(json.dumps(
+        [row], sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    inventory = {'ok': True, 'active': [row], 'disabled': [], 'source_inventory_identity': inventory_identity}
+    return {'status': 'verified', 'active': True, 'pack_id': 'hivemind',
+            'repository': R10_HIVEMIND_REPOSITORY, 'revision': R10_HIVEMIND_REVISION,
+            'checkout_sha': R10_HIVEMIND_REVISION, 'checkout_clean': True,
+            'source_kind': 'managed',
+            'run_root': '/tmp/run',
+            'pack_root': 'home/.local/share/astrid/packs/hivemind',
+            'state_json': state_json, 'check_report': inventory,
+            'state_evidence': 'r10-hivemind-seed/initial/pack-sources.json',
+            'provision_evidence': 'r10-hivemind-seed/initial/auth-provision.log',
+            'check_evidence': 'r10-hivemind-seed/initial/check.json',
+            'state_sha256': hashlib.sha256(state_json.encode()).hexdigest(),
+            'manifest_sha256': row['manifest_sha256'], 'tree_sha256': row['tree_sha256'],
+            'source_inventory_identity': inventory_identity}
+
+
+def r10_complete_receipt():
+    from pathlib import Path
+    from scripts.journey_update_attempt import R10_APP_SHA, R10_AGENT_SHA, R10_RUNTIME_SHA
+    data = complete_receipt()
+    stages = {row['stage']: row for row in data['stages']}
+    admission = stages['admission']
+    admission['manifest'] = (Path(__file__).parent / 'fixtures/release10-install-manifest.json').read_text()
+    admission['served_app_sha'] = R10_APP_SHA
+    admission['installed'] = {'app': R10_APP_SHA, 'agent': R10_AGENT_SHA, 'runtime': R10_RUNTIME_SHA,
+                              'release': 10, 'manifest_sha256': hashlib.sha256(admission['manifest'].encode()).hexdigest()}
+    admission['hivemind_seed'] = r10_hivemind_seed()
+    data['served'].update(release=10, app=R10_APP_SHA,
+                          hivemind_seed=copy.deepcopy(admission['hivemind_seed']))
+    data['candidate']['served_release'] = 10
+    seed = admission['hivemind_seed']
+    for phase in ('after-rollback', 'after-reupdate'):
+        transition = copy.deepcopy(seed)
+        transition['state_evidence'] = f'r10-hivemind-seed/{phase}/pack-sources.json'
+        transition['check_evidence'] = f'r10-hivemind-seed/{phase}/check.json'
+        transition['provision_evidence'] = None
+        admission[f'hivemind_seed_{phase.replace("-", "_")}'] = transition
+        data['served'][f'hivemind_seed_{phase.replace("-", "_")}'] = copy.deepcopy(transition)
+    manifest_raw = admission['manifest'].encode()
+    manifest = json.loads(manifest_raw)
+    from scripts.journey_update_start import installed_manifest_bytes
+    installed_hash = hashlib.sha256(installed_manifest_bytes(manifest_raw)).hexdigest()
+    for name in ('baseline', 'rollback'):
+        installed = stages[name]['installed']
+        installed['tuple']['release'] = 10
+        installed['tuple']['agent'] = R10_AGENT_SHA
+        installed['tuple']['runtime'] = R10_RUNTIME_SHA
+        installed['health']['identity']['release'] = 10
+        installed['manifest_sha256'] = installed_hash
+        installed['served_app_sha'] = R10_APP_SHA
+    # The complete receipt uses the same legacy R10 source identity on both sides
+    # of rollback while retaining the candidate identity for the candidate snapshots.
+    for name in ('before_projection', 'rollback_projection'):
+        stages[name]['snapshot']['agent_sha'] = R10_AGENT_SHA
+        stages[name]['snapshot']['app_sha'] = R10_APP_SHA
+    stages['old_edit']['runtime'] = R10_RUNTIME_SHA
+    stages['rollback']['job']['old_identity']['release'] = 10
+    stages['failure']['fault']['proof']['installer_log'] = (
+        stages['failure']['fault']['proof']['installer_log'].replace('Release 21.', 'Release 10.'))
+    return data
+
+
+def test_r10_complete_receipt_requires_exact_active_hivemind_seed():
+    data = r10_complete_receipt()
+    assert receipt_errors(data) == []
+    data['served']['hivemind_seed']['revision'] = 'f' * 40
+    assert any('Hivemind' in error for error in receipt_errors(data))
+
+
+def test_r10_complete_receipt_checks_seed_survived_rollback_and_reupdate():
+    data = r10_complete_receipt()
+    assert receipt_errors(data) == []
+    data['served']['hivemind_seed_after_rollback']['checkout_sha'] = 'f' * 40
+    data['stages'][STAGES.index('admission')]['hivemind_seed_after_rollback']['checkout_sha'] = 'f' * 40
+    assert any('identity changed' in error or 'checkout identity' in error
+               for error in receipt_errors(data))
+
+
+def test_r10_complete_receipt_binds_state_digest_to_registration_bytes():
+    data = r10_complete_receipt()
+    assert receipt_errors(data) == []
+    seed = data['stages'][STAGES.index('admission')]['hivemind_seed']
+    seed['state_sha256'] = 'f' * 64
+    data['served']['hivemind_seed']['state_sha256'] = 'f' * 64
+    assert any('does not bind source evidence' in error for error in receipt_errors(data))
+
+
+def test_r10_complete_receipt_rejects_missing_seed_identity():
+    data = r10_complete_receipt()
+    del data['stages'][STAGES.index('admission')]['hivemind_seed']
+    assert receipt_errors(data)
+
+
 @pytest.mark.parametrize('stage', STAGES)
 def test_missing_or_partial_stage_fails(stage):
     data = complete_receipt()
