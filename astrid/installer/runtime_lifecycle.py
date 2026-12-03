@@ -81,10 +81,10 @@ def managed_runtime_lifecycle(*, action: str, source_checkout: Path, data_root: 
             if not isinstance(old_id, str) or not old_id:
                 raise ValueError("No selected Runtime owner to restart; no Runtime was stopped.")
             backend.preflight_stop(data)
-            from astrid.services import prepare_pack_host_shutdown
-            stop_host = prepare_pack_host_shutdown(support_root=data / "runtime", source_checkout=source,
-                                                   runtime_instance_id=old_id)
-            backend.stop(version, data, stop_manager=stop_host)
+            from astrid.services import prepared_pack_host_shutdown
+            with prepared_pack_host_shutdown(support_root=data / "runtime", source_checkout=source,
+                                             runtime_instance_id=old_id) as stop_host:
+                backend.stop(version, data, stop_manager=stop_host)
             register = True  # C1 may have unloaded the canonical service.
         elif discovery:
             pid, birth = discovery.get("pid"), discovery.get("process_birth_id")

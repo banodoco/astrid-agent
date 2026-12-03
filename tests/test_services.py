@@ -125,3 +125,108 @@ def test_unmanaged_host_shutdown_retires_with_the_locked_support_root(tmp_path, 
 
     assert calls["terminated"] == state
     assert calls["retired"] == (state, support)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux transaction pidfd")
+@pytest.mark.parametrize("case", ["complete", "preflight-refused", "fence-refused", "replaced",
+                                  "closed-before-stop", "gone", "survivor", "uncertain", "reused",
+                                  "ready-replaced", "gone-then-reused", "stop-refused", "managed", "legacy"])
+def test_shutdown_transaction_scope(tmp_path, monkeypatch, case):
+    from runtime_protocol import linux_process_binding, platform
+
+    from astrid import services
+    from astrid.sdk import host_bootstrap as hosts
+
+    state = {"pid": 42, "process_birth_id": "b", "process_birth_clock": {"original": True},
+             "runtime_instance_id": "rt", "support_root": str(tmp_path), "source_checkout": str(tmp_path)}
+    if case == "managed":
+        state["runtime_service_launch_id"] = "service-owned"
+    marker = tmp_path / "generic-host.json"
+    marker.write_text(json.dumps(state))
+    events = []
+    gone_cases = {"gone", "closed-before-stop", "survivor", "uncertain", "ready-replaced", "gone-then-reused"}
+    ready = tmp_path / "generic-host.ready.json"
+    ready.write_text(json.dumps(dict(state, status="ready")))
+    class Root:
+        birth_id = "b"
+        def __enter__(self):
+            events.append("open")
+            return self
+        def __exit__(self, *_):
+            events.append("close")
+        def exited(self):
+            return case != "closed-before-stop"
+        def verify(self, *, process_group, session_id):
+            assert process_group == session_id == 42
+            assert events[-1] != "close"
+            events.append("verify")
+    root = Root()
+    monkeypatch.setattr(linux_process_binding.TransactionBoundRoot, "open_before_authentication",
+                        lambda *_args, **_kwargs: root)
+    def authenticate(*_):
+        events.append("status")
+        if case == "preflight-refused":
+            return "foreign"
+        if "fence" in events:
+            if case == "reused" or (case == "gone-then-reused" and "empty" in events):
+                return "reused"
+            if case in gone_cases:
+                return "gone"
+        return "ours"
+    def identity(*_):
+        if "term" in events or (case in gone_cases | {"managed"} and "fence" in events):
+            return None
+        return dict(pid=42, birth_id="b")
+    monkeypatch.setattr(hosts, "_registered_host_status", authenticate)
+    monkeypatch.setattr(platform, "process_identity", identity)
+    monkeypatch.setattr(platform, "process_birth_matches", lambda a,b: a == b)
+    def terminate(record, **options):
+        assert record == state
+        assert options["checked_members"] and options["checked_signal"]
+        if case == "legacy":
+            assert "bound_root" not in options
+        else:
+            assert options["bound_root"] is root and options["bound_term_only"]
+            assert events[-1] == "verify"
+        events.append("term")
+        if case == "stop-refused":
+            raise hosts.PackHostBootstrapError("stop refused")
+    def survivors(pid, **fields):
+        assert pid == 42 and fields == dict(leader_birth="b", leader_clocks={(42, "b"): {"original": True}},
+                                            checked_members=True, require_empty_private=True)
+        if case == "uncertain":
+            raise hosts.PackHostBootstrapError("census incomplete")
+        events.append("empty")
+        return [100] if case == "survivor" else []
+    monkeypatch.setattr(hosts, "_group_survivors", survivors)
+    monkeypatch.setattr(hosts, "_terminate_old_host", terminate)
+    monkeypatch.setattr(hosts, "_retire_host_locked", lambda *args: events.append("retire"))
+    selection = dict(support_root=tmp_path, source_checkout=tmp_path, runtime_instance_id="rt")
+    if case == "legacy":
+        services.prepare_pack_host_shutdown(**selection)()
+    else:
+        def run():
+            with services.prepared_pack_host_shutdown(**selection) as stop:
+                events.append("fence")
+                if case == "fence-refused":
+                    raise hosts.PackHostBootstrapError("fence refused")
+                if case == "ready-replaced":
+                    ready.write_text(json.dumps(dict(state, pid=43)))
+                if case == "replaced":
+                    marker.write_text(json.dumps(dict(state, pid=43)))
+                stop()
+        if case in ("complete", "managed", "gone"):
+            run()
+        else:
+            with pytest.raises(hosts.PackHostBootstrapError):
+                run()
+    if case not in ("legacy", "managed"):
+        assert events[0] == "open" and events[-1] == "close" and events.count("close") == 1
+    else:
+        assert "open" not in events
+    assert ("retire" in events) == (case in ("complete", "legacy"))
+    assert ("term" in events) == (case in ("complete", "legacy", "stop-refused"))
+
+    if case in gone_cases | {"reused"}:
+        assert marker.exists() is (case != "gone")
+        assert ready.exists() is (case != "gone")

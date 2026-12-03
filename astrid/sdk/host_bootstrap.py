@@ -853,7 +853,7 @@ def _ps_command(pid: int) -> str:
 
 
 def _group_survivors(pgid: int, *, leader_birth: str | None = None, leader_clocks=None,
-                     checked_members: bool = False, bound_root=None) -> list[int]:
+                     checked_members: bool = False, bound_root=None, require_empty_private=False) -> list[int]:
     """Live members of *pgid* (this process excluded)."""
     if sys.platform.startswith("linux") and leader_birth is None:
         from astrid.core.execution.process_group import process_birth_identity
@@ -888,6 +888,9 @@ def _group_survivors(pgid: int, *, leader_birth: str | None = None, leader_clock
         raise PackHostBootstrapError("registered host pid was reused; group not signalled")
     members = []
     for info in census.values():
+        if require_empty_private and (info.pgid == pgid or info.session == pgid or info.ppid == pgid):
+            members.append(info.pid)
+            continue
         if info.pgid != pgid or info.pid == os.getpid():
             continue
         try:
@@ -900,7 +903,7 @@ def _group_survivors(pgid: int, *, leader_birth: str | None = None, leader_clock
 
 def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | None = None,
                 leader_clocks=None, checked_members: bool = False, checked_signal: bool = False,
-                bound_root=None) -> bool:
+                bound_root=None, bound_term_only: bool = False) -> bool:
     """TERM, wait, KILL the anchored group; return whether SIGKILL was sent.
 
     The leader started its own session, so the group id equals the registered pid.
@@ -928,7 +931,7 @@ def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | No
         if checked_members and sys.platform.startswith("linux") and sig == platform.TERM:
             deadline = time.monotonic() + wait
             options = dict(signal_options, leader_exit_deadline=deadline)
-        if bound_root is not None:
+        if bound_root is not None and (sig == platform.TERM or not bound_term_only):
             options = dict(options, bound_root=bound_root)
         try:
             signal_observed_group(pgid, sig, leader_birth=leader_birth, **options)
@@ -1059,7 +1062,7 @@ def _terminate_old_host(state: Mapping[str, Any], *, foreground: bool = False,
                         status: str | None = None,
                         current_runtime_instance_id: str | None = None,
                         attach_reason: str | None = None, checked_members: bool = False,
-                        checked_signal: bool = False, bound_root=None) -> bool:
+                        checked_signal: bool = False, bound_root=None, bound_term_only: bool = False) -> bool:
     """Stop the registered host group and return whether shutdown sent SIGKILL."""
     if sys.platform.startswith("linux"):
         from astrid.core.execution.process_group import linux_birth_scope
@@ -1124,6 +1127,8 @@ def _terminate_old_host(state: Mapping[str, Any], *, foreground: bool = False,
             clock_options["checked_members"] = True
             if checked_signal:
                 clock_options["checked_signal"] = True
+        if bound_term_only:
+            clock_options["bound_term_only"] = True
         return _stop_group(pid, leader_birth=birth, bound_root=bound_root, **clock_options)
     return False
 
@@ -1189,10 +1194,14 @@ def _retire_host_locked(state: Mapping[str, Any], support: Path, *, foreground: 
             _terminate_old_host(state)
         else:
             _terminate_old_host(state, attach_reason=attach_reason)
-    for name in ("generic-host.ready.json", "generic-host.json"):
-        (support / name).unlink(missing_ok=True)
+    _remove_host_markers(support)
     if used_receipt:
         _consume_runtime_cleanup_receipt(state)
+
+
+def _remove_host_markers(support: Path) -> None:
+    for name in ("generic-host.ready.json", "generic-host.json"):
+        (support / name).unlink(missing_ok=True)
 
 
 def _stop_registered_host(state: Mapping[str, Any]) -> None:
