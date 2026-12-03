@@ -3620,6 +3620,23 @@ class ProcessCustody:
                     "original_clock_present": getattr(self, "_linux_birth_clocks", {}).get(
                         (parent, parent_birth)) is not None,
                 }
+                # This is a bounded observation of already-retained state and
+                # the closing identity read above. It is diagnostic only: the
+                # same refusal below is unconditional, including if formatting
+                # or any diagnostic predicate fails.
+                try:
+                    clock = getattr(self, "_linux_birth_clocks", {}).get((parent, parent_birth))
+                    entry_now = self._handles.get(parent)
+                    from astrid.core.execution.platform_helpers import _eligible_linux_clock
+                    record["diagnostic"] = {
+                        "retained_entry_unchanged": entry_now is entry,
+                        "original_clock_eligible": _eligible_linux_clock(clock) is not None,
+                        "closing_identity": "absent" if identity is None else
+                        "same" if identity.get("birth_id") == parent_birth else "different",
+                        "retained_exit_watch_present": getattr(self, "_pidfd_exit_proofs", {}).get(parent) is not None,
+                    }
+                except BaseException:
+                    record["diagnostic"] = {"state": "unavailable"}
                 raise CustodyError("terminal candidate parent identity changed; first_refusal="
                                    + json.dumps(record, sort_keys=True))
 

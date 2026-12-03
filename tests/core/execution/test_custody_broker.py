@@ -5978,6 +5978,9 @@ def test_linux_terminal_first_parent_refusal_keeps_original_authority(observed_d
     assert record["parent_pid"] == 100 and record["child_pid"] == 103
     assert record["handle_kind"] == "pidfd" and record["entry_birth_matches"]
     assert record["original_clock_present"] and not record["native_present"]
+    assert record["diagnostic"]["retained_entry_unchanged"]
+    assert record["diagnostic"]["closing_identity"] == "absent"
+    assert record["diagnostic"]["retained_exit_watch_present"] is False
     assert reads == ([100] if phase == "opening" else [100, 100])
     if phase == "closing-clock-change":
         assert groups._read_linux_clock() is None

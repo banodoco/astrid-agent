@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import json
+import logging
 import os
 import re
 import select
@@ -1593,7 +1594,36 @@ def _tree_census_evidence(process, snapshot):
 
 def _validate_linux_private_live(process, snapshot):
     groups, sessions = _linux_private_selectors(process)
-    if any(info.pgid in groups or info.session in sessions for info in snapshot.values()):
+    private_rows = [info for info in snapshot.values()
+                    if info.pgid in groups or info.session in sessions]
+    if private_rows:
+        # Report only counts from this already-taken sample and retained state.
+        # Never resample, resolve a member, or let diagnostics alter the refusal.
+        try:
+            custody = getattr(process, "_astrid_custody", None)
+            handles = getattr(custody, "_handles", {})
+            retained = sum(1 for pid, (birth, _) in handles.items()
+                           if pid in snapshot and snapshot[pid].birth == birth)
+            known = getattr(process, "_astrid_tree_members", {})
+            discovered = sum(1 for pid in snapshot if pid in known)
+            terminal = getattr(custody, "_linux_unadmitted_terminal", {})
+            fields = {
+                "sampled_private_members": len(private_rows),
+                "sampled_retained_members": retained,
+                "sampled_discovered_members": discovered,
+                "sampled_unknown_rows": len(getattr(snapshot, "unknown", ())),
+                "sampled_unverified_parent_rows": len(getattr(snapshot, "unverified_parents", ())),
+                "sampled_identity_unavailable_rows": len(getattr(snapshot, "identity_unavailable", ())),
+                "sampled_terminal_transitions": sum(
+                    1 for pid, record in terminal.items()
+                    if (row := snapshot.get(pid)) is not None
+                    and row.birth != record.get("replacement_birth")),
+            }
+            logging.getLogger(__name__).warning(
+                "astrid_cleanup_refusal %s", json.dumps(fields, sort_keys=True, separators=(",", ":"))
+            )
+        except BaseException:
+            pass
         raise CleanupUncertainError("owned group or session members remain")
 
 

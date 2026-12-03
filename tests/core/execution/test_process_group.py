@@ -6,6 +6,7 @@ import os
 import platform
 import sys
 import select
+import json
 from pathlib import Path
 from types import SimpleNamespace
 import threading
@@ -28,6 +29,40 @@ class FakeCustody:
     def signal(self, pid, birth, signum):
         assert self.registered[pid] == birth
         self.signal_owner(pid, signum)
+
+
+def test_private_member_diagnostic_uses_sample_and_preserves_refusal(monkeypatch):
+    snapshot = groups._Census({7: groups._ProcessInfo(7, 1, 42, "birth", session=42)})
+    snapshot.unknown[99] = "raw diagnostic detail must stay private"
+    process = SimpleNamespace(
+        _astrid_custody=SimpleNamespace(_handles={}),
+        _astrid_tree_members={},
+    )
+    monkeypatch.setattr(groups, "_linux_private_selectors", lambda _: ({42}, {42}))
+
+    class CapturingLogger:
+        def warning(self, _format, payload):
+            self.payload = payload
+
+    logger = CapturingLogger()
+    with monkeypatch.context() as diagnostic_patch:
+        diagnostic_patch.setattr(groups.logging, "getLogger", lambda *_: logger)
+        with pytest.raises(groups.CleanupUncertainError, match="^owned group or session members remain$"):
+            groups._validate_linux_private_live(process, snapshot)
+    fields = json.loads(logger.payload)
+    assert fields["sampled_private_members"] == 1
+    assert fields["sampled_unknown_rows"] == 1
+    assert "raw diagnostic detail" not in logger.payload
+
+    class BrokenLogger:
+        def warning(self, *args, **kwargs):
+            raise RuntimeError("diagnostic sink unavailable")
+
+    with monkeypatch.context() as diagnostic_patch:
+        diagnostic_patch.setattr(groups.logging, "getLogger", lambda *_: BrokenLogger())
+        with pytest.raises(groups.CleanupUncertainError) as caught:
+            groups._validate_linux_private_live(process, snapshot)
+    assert str(caught.value) == "owned group or session members remain"
 
 
 def _unadmitted_process(tmp_path, monkeypatch):
