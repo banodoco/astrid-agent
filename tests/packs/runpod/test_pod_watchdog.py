@@ -1,12 +1,9 @@
 """Pod billing deadlines, with fake clocks, provider and transport only."""
 from __future__ import annotations
 
-import ast
-import base64
 import importlib
 import io
 import json
-import shlex
 from contextlib import redirect_stdout
 from dataclasses import replace
 from pathlib import Path
@@ -572,7 +569,7 @@ def test_host_releases_when_renewal_finds_termination_committed(request, monkeyp
     module = watchdog_module()
     c = request.getfixturevalue("retained")
     c.host.acquire(c.grant, requested_idle_seconds=10)
-    monkeypatch.setattr(c.pod, "exec", lambda *a: (1, "pod_watchdog:termination_committed", ""))
+    monkeypatch.setattr(c.pod, "publish_watchdog", lambda *a: (1, "pod_watchdog:termination_committed", ""))
     with pytest.raises(module.PodWatchdogError, match="termination_committed"):
         c.host.keep("pod-1", replace(c.grant, invocation_id="late-keep"))
     assert c.deletes == ["pod-1"]
