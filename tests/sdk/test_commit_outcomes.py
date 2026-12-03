@@ -61,6 +61,50 @@ def test_typed_refusal_keeps_existing_terminal_behavior(connected):
     assert caught.value.failure['details']['outcome'] == 'refused'
 
 
+def test_wire_protocol_refusal_without_status_releases_flight(connected):
+    from astrid.sdk.timeline.sync import CommitRefused
+    session = open_session(connected)
+    _, generated, path = connected
+    session.queue_move('parent/clip:a', 5)
+    details = {'outcome': 'refused'}
+    generated.refusal = ApiError(400, 'protocol_error', 'Malformed JSON', details=details)
+    with pytest.raises(CommitRefused) as caught:
+        session.flush(idempotency_key='same-key')
+    state = json.loads(path.read_bytes())
+    assert state['flight'] is None
+    assert len(state['pending_changes']) == 1
+    assert caught.value.failure['details'] == details
+
+
+@pytest.mark.parametrize('details', [
+    {'outcome': 'refused', 'status': 'conflict'},
+    {'outcome': 'refused', 'status': None},
+    {'outcome': 'refused', 'reason': 'head_busy'},
+    {'outcome': 'refused', 'reason': None},
+    {'outcome': None},
+])
+def test_malformed_or_contradictory_wire_refusal_retains_flight(connected, details):
+    session = open_session(connected)
+    _, generated, path = connected
+    session.queue_move('parent/clip:a', 5)
+    generated.refusal = ApiError(400, 'protocol_error', 'Malformed JSON', details=details)
+    with pytest.raises(CommitOutcomeUnknown):
+        session.flush(idempotency_key='same-key')
+    state = json.loads(path.read_bytes())
+    assert state['flight']['key'] == 'same-key'
+    assert not state.get('pending_changes')
+
+
+def test_refused_outcome_with_unavailable_code_retains_flight(connected):
+    session = open_session(connected)
+    _, generated, path = connected
+    session.queue_move('parent/clip:a', 5)
+    generated.refusal = ApiError(400, 'head_busy', 'busy', details={'outcome': 'refused'})
+    with pytest.raises(CommitOutcomeUnknown):
+        session.flush(idempotency_key='same-key')
+    assert json.loads(path.read_bytes())['flight']['key'] == 'same-key'
+
+
 def test_typed_movement_requires_distinct_complete_head_pair():
     from astrid.sdk.timeline.sync import _uncertain_wire_failure
     from astrid.sdk.workspace_client import WorkspaceClientError

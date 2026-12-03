@@ -270,7 +270,10 @@ def _uncertain_wire_failure(exc, body):
         return None
     if outcome == "unavailable" and status in (None, "refused") and (reason is None or reason in _UNAVAILABLE_REASONS):
         return "unavailable"
-    if outcome == "refused" and status in ("refused", "invalid") and reason not in _UNAVAILABLE_REASONS:
+    if (outcome == "refused" and ("status" not in details or status in ("refused", "invalid"))
+            and ("reason" not in details or isinstance(reason, str))
+            and reason not in _UNAVAILABLE_REASONS
+            and not (isinstance(code, str) and code in _UNAVAILABLE_REASONS)):
         return None
     if outcome == "moved" and status == "conflict" and reason not in _UNAVAILABLE_REASONS:
         current = details.get("current")
@@ -1251,7 +1254,8 @@ class TimelineSession:
                 raise CommitOutcomeUnknown(exc, key=_display_key(flight),
                                            wire_outcome="unavailable" if uncertain == "unavailable" else None,
                                            dry_run=dry_run) from exc
-            if isinstance(details, dict) and details.get("status") in {"conflict", "refused", "invalid"}:
+            if (isinstance(details, dict) and (details.get("status") in {"conflict", "refused", "invalid"}
+                                               or details.get("outcome") == "refused")):
                 failure = {"code": getattr(exc, "code", "conflict"), "message": str(getattr(exc, "message", exc)), "details": details}
                 save_pending = _save_pending_or_refuse(self, failure, body, flight, dry_run, idempotency_key, release_conflict)
                 if dry_run and save_pending:
