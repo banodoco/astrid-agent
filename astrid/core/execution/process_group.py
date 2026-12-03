@@ -416,6 +416,7 @@ def _registered_group_census_complete(snapshot, pid, birth, *, clocks=None, call
             obligations = set(outside) | set(unknown) | set(edges) | set(unavailable)
             missing_topology = nonolder = private = 0
             nonolder_denied = nonolder_parent_edge = nonolder_same_tick = 0
+            nonolder_observer = nonolder_uid = nonolder_observer_parent = 0
             native_unknown = getattr(getattr(snapshot, "native_snapshot", None), "unknown", {})
             for row_pid in obligations:
                 row = topology.get(row_pid)
@@ -427,6 +428,9 @@ def _registered_group_census_complete(snapshot, pid, birth, *, clocks=None, call
                         and ticks.isascii() and ticks.isdigit()
                         and int(ticks) >= int(scope[0])):
                     nonolder += 1
+                    nonolder_observer += row_pid == os.getpid()
+                    nonolder_observer_parent += row_pid == os.getppid()
+                    nonolder_uid += outside.get(row_pid) == "Linux effective UID observation unavailable"
                     nonolder_same_tick += int(ticks) == int(scope[0])
                     nonolder_denied += native_unknown.get(row_pid) == "Linux PID namespace observation unavailable"
                     nonolder_parent_edge += outside.get(row_pid) == "unverified parent edge"
@@ -448,6 +452,9 @@ def _registered_group_census_complete(snapshot, pid, birth, *, clocks=None, call
                 "outside": len(outside), "unknown": len(unknown),
                 "edges": len(edges), "unavailable": len(unavailable),
                 "missing_topology": missing_topology,
+                "nonolder_observer": nonolder_observer,
+                "nonolder_observer_parent": nonolder_observer_parent,
+                "nonolder_uid": nonolder_uid,
                 "nonolder_denied": nonolder_denied,
                 "nonolder_parent_edge": nonolder_parent_edge,
                 "nonolder_same_tick": nonolder_same_tick,
