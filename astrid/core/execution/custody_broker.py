@@ -3589,7 +3589,7 @@ class ProcessCustody:
                 transaction.active = False
             self._lock.release()
 
-    def _linux_terminal_candidate(self, pid, birth, parent, parent_birth, parent_uid, caller="direct"):
+    def _linux_terminal_candidate(self, pid, birth, parent, parent_birth, parent_uid, caller="direct", deadline=None):
         """Observe a declined incarnation independently, not its subtree."""
         from astrid.core.execution.process_group import (
             _capture_linux_birth,
@@ -3600,9 +3600,39 @@ class ProcessCustody:
             scoped_linux_identity,
         )
 
+        def closed_as_retained_zombie(entry):
+            from astrid.core.execution.process_group import _clock_for_birth, _read_linux_clock
+
+            def within_deadline():
+                return deadline is None or time.monotonic() < deadline
+
+            if (caller != "declined-admission" or type(parent_uid) is not int
+                    or entry is not opened_entry or type(entry[1]) is not int or opened_watch is None
+                    or getattr(self, "_pidfd_exit_proofs", {}).get(parent) is not opened_watch
+                    or original_clock is None or not within_deadline()):
+                return False
+            try:
+                # The bind-time watch authenticates exit of the same kernel object.
+                # Check the native zombie birth and close the bracket before using
+                # that exit solely for this declined child's terminal observation.
+                return (_clock_for_birth(parent_birth, original_clock) == original_clock
+                        and _read_linux_clock() == original_clock and within_deadline()
+                        and self._retained_pidfd_exit_proven(parent, parent_birth, entry[1])
+                        and within_deadline() and _zombie_birth_identity(parent) == parent_birth
+                        and within_deadline() and scoped_linux_identity(parent) is None
+                        and within_deadline() and _read_linux_clock() == original_clock
+                        and self._handles.get(parent) is opened_entry
+                        and self._pidfd_exit_proofs.get(parent) is opened_watch
+                        and self._linux_birth_clocks.get((parent, parent_birth)) == original_clock
+                        and within_deadline())
+            except (OSError, ValueError, KeyError, TypeError):
+                return False
+
         def verify_parent(phase):
             entry = self._handles.get(parent)
             identity = scoped_linux_identity(parent)
+            if phase == "closing" and identity is None and closed_as_retained_zombie(entry):
+                return
             if (entry is None or entry[0] != parent_birth or entry[1] is _PIDFD_RELEASED
                     or identity is None or identity["birth_id"] != parent_birth
                     or (parent_uid is not None and identity["uid"] != parent_uid)):
@@ -3623,7 +3653,12 @@ class ProcessCustody:
                 raise CustodyError("terminal candidate parent identity changed; first_refusal="
                                    + json.dumps(record, sort_keys=True))
 
-        verify_parent("opening")
+            return entry
+
+        opened_entry = verify_parent("opening")
+        opened_watch = getattr(self, "_pidfd_exit_proofs", {}).get(parent)
+        stored_clock = getattr(self, "_linux_birth_clocks", {}).get((parent, parent_birth))
+        original_clock = dict(stored_clock) if isinstance(stored_clock, dict) else None
         if linux_birth_scope(birth) is None:
             raise CustodyError("terminal candidate birth scope unavailable")
         replacement, clock, absence_clock = None, None, None
@@ -3835,7 +3870,7 @@ class ProcessCustody:
                 raise CustodyError("owned zombie reap is unproved")
         return True
 
-    def _admit_linux_census_members(self, members, census):
+    def _admit_linux_census_members(self, members, census, deadline=None):
         """Bind new live candidates through the existing retained-parent checks."""
         from astrid.core.execution.process_group import _remember_linux_birth
 
@@ -3878,7 +3913,7 @@ class ProcessCustody:
                         admitted[pid] = birth
                     else:
                         record = self._linux_terminal_candidate(
-                            pid, birth, parent, parent_entry[0], parent_row.get("uid"), "declined-admission",
+                            pid, birth, parent, parent_entry[0], parent_row.get("uid"), "declined-admission", deadline,
                         )
                         terminal[pid] = record
                         declined = True
@@ -3909,7 +3944,7 @@ class ProcessCustody:
                 raise CustodyError("custody registration or observation is unresolved") from self._uncertain
             try:
                 self._check_linux_terminal_census(census, observed_members=members)
-                admitted, declined = self._admit_linux_census_members(members, census)
+                admitted, declined = self._admit_linux_census_members(members, census, deadline)
                 terminal = getattr(self, "_linux_unadmitted_terminal", {})
                 zombie_pending = any(getattr(census, "exited", {}).get(pid) == record["birth_id"]
                                      for pid, record in terminal.items())
@@ -3970,7 +4005,7 @@ class ProcessCustody:
                     if any(row.get("pgid") in groups or row.get("session") in sessions
                            for row in pending.values()):
                         raise CustodyError("new private session member lacks verified retained parent")
-                    newly_admitted, declined = self._admit_linux_census_members(new_members, fresh)
+                    newly_admitted, declined = self._admit_linux_census_members(new_members, fresh, deadline)
                     discovered.update(newly_admitted)
                     admitted.update(newly_admitted)
                     live = {pid: birth for pid, birth in discovered.items()

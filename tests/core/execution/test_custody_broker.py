@@ -6069,3 +6069,46 @@ def test_linux_terminal_fresh_root_discriminator_preserves_refusal(observed_desc
     with pytest.raises(custody.CustodyError, match="registration or observation is unresolved"):
         owner.observe_census({100: root_birth}, census=groups._census_evidence(initial), fresh_census=sample)
     assert len(sweeps) == 1
+
+
+@pytest.mark.parametrize("fault", [
+    None, "opening", "never-exited", "different-zombie", "missing-zombie", "new-entry",
+    "new-watch", "clock", "live-again", "expired", "different-caller", "unknown-uid",
+])
+def test_declined_child_closing_parent_zombie_requires_retained_exit(observed_descendant, monkeypatch, fault):
+    owner, groups, _, _, native, _, birth, replacement, _ = _linux_terminal_fixture(
+        observed_descendant, monkeypatch)
+    original = owner._handles[100]
+    parent_birth, fd = original
+    watch = SimpleNamespace(exited=lambda handle: handle == fd and fault != "never-exited")
+    owner._pidfd_exit_proofs = {100: watch}
+    if fault == "opening":
+        native.pop(100)
+
+    def zombie(pid):
+        if pid == 103:
+            native.pop(100, None)
+            if fault == "new-entry":
+                owner._handles[100] = (parent_birth, fd + 1)
+            if fault == "new-watch":
+                owner._pidfd_exit_proofs[100] = SimpleNamespace(exited=lambda handle: True)
+            if fault == "clock":
+                monkeypatch.setattr(groups.process_binding, "observation_clock", lambda: None)
+            return birth
+        assert pid == 100
+        if fault == "live-again":
+            native[100] = {"pid": 100, "birth_id": replacement, "uid": 501}
+        return {"different-zombie": replacement, "missing-zombie": None}.get(fault, parent_birth)
+
+    monkeypatch.setattr(groups.process_binding, "zombie_birth", zombie)
+    monkeypatch.setattr(custody.platform, "pidfd_open", lambda *_: pytest.fail("new authority"))
+    args = (103, birth, 100, parent_birth, None if fault == "unknown-uid" else 501,
+            "owned-zombie" if fault == "different-caller" else "declined-admission",
+            0 if fault == "expired" else None)
+    if fault is None:
+        result = owner._linux_terminal_candidate(*args)
+        assert (result["witness"], result["capability"], result["subtree"]) == ("exact-zombie", "NONE", "UNPROVED")
+    else:
+        with pytest.raises(custody.CustodyError, match="terminal candidate parent identity changed"):
+            owner._linux_terminal_candidate(*args)
+    assert 103 not in owner._handles
