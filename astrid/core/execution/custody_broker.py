@@ -4026,7 +4026,7 @@ class ProcessCustody:
                     if any(row.get("pgid") in groups or row.get("session") in sessions
                            for row in pending.values()):
                         raise CustodyError("new private session member lacks verified retained parent")
-                    newly_admitted, declined = self._admit_linux_census_members(new_members, fresh)
+                    newly_admitted, declined = self._admit_linux_census_members(new_members, fresh, deadline=deadline)
                     discovered.update(newly_admitted)
                     admitted.update(newly_admitted)
                     live = {pid: birth for pid, birth in discovered.items()
