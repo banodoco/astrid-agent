@@ -5125,8 +5125,10 @@ def test_linux_descendant_gone_before_registration_is_absent_not_a_violation(obs
     monkeypatch.setattr(custody.platform, "pidfd_open", lambda *_: pytest.fail("bound a pidfd to a gone process"), raising=False)
     # The original returned observation is preserved as evidence, not as a
     # signalable member. The separate admitted mapping must exclude it.
-    assert owner.observe_census({103: birth}, census=groups._census_evidence(initial),
-                                fresh_census=lambda: groups._census_evidence(fresh)) == {}
+    reconciled = owner.observe_census({103: birth}, census=groups._census_evidence(initial),
+                                      fresh_census=lambda: groups._census_evidence(fresh))
+    assert reconciled == {}
+    assert reconciled.latest_snapshot is fresh
     assert owner._linux_unadmitted_terminal[103]["birth_id"] == birth
     assert owner._linux_unadmitted_terminal[103]["witness"] == "exact-zombie"
     assert owner._linux_unadmitted_terminal[103]["subtree"] == "UNPROVED"

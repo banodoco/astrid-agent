@@ -865,6 +865,9 @@ def _group_survivors(pgid: int, *, leader_birth: str | None = None, leader_clock
         census = _process_snapshot(checked_members=True) if checked_members else _process_snapshot()
     except CleanupUncertainError as exc:
         raise PackHostBootstrapError("process census unavailable; field=process_group") from exc
+    leader = census.get(pgid)
+    observed_leader_birth = (str(leader.birth) if leader is not None else
+                             getattr(census, "exited", {}).get(pgid))
     if sys.platform.startswith("linux"):
         from astrid.core.execution.process_group import (
             _census_message,
@@ -873,18 +876,15 @@ def _group_survivors(pgid: int, *, leader_birth: str | None = None, leader_clock
         )
         if leader_birth is not None and linux_birth_scope(leader_birth) is None:
             raise PackHostBootstrapError("legacy or unscoped host journal is diagnostic only")
-        root = census.get(pgid)
-        birth = leader_birth or (root.birth if root is not None else None)
+    if leader_birth and observed_leader_birth is not None and str(observed_leader_birth) != leader_birth:
+        raise PackHostBootstrapError("registered host pid was reused; group not signalled")
+    if sys.platform.startswith("linux"):
+        birth = leader_birth or (leader.birth if leader is not None else None)
         proof_options = {"bound_root": bound_root} if bound_root is not None else {}
         if not _registered_group_census_complete(census, pgid, birth, clocks=leader_clocks, caller="members",
                                                  checked_members=checked_members, **proof_options):
             raise PackHostBootstrapError(_census_message("process group census incomplete", census))
-    leader = census.get(pgid)
-    observed_leader_birth = (str(leader.birth) if leader is not None else
-                             getattr(census, "exited", {}).get(pgid))
-    if (leader_birth and observed_leader_birth is not None
-            and (str(observed_leader_birth) != leader_birth
-                 or (leader is not None and leader.pgid != pgid))):
+    if leader_birth and leader is not None and leader.pgid != pgid:
         raise PackHostBootstrapError("registered host pid was reused; group not signalled")
     members = []
     for info in census.values():

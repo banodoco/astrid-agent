@@ -145,7 +145,7 @@ def test_declined_candidate_initial_census_uses_original_clocks(tmp_path, monkey
     sample[101] = groups._ProcessInfo(101, 100, 100, child, uid=501, session=100)
     fresh = snapshot(live=True)
     monkeypatch.setattr(owner, "register", lambda *_a, **_k: None)
-    monkeypatch.setattr(owner, "_linux_terminal_candidate", lambda *_: {
+    monkeypatch.setattr(owner, "_linux_terminal_candidate", lambda *_a, **_k: {
         "pid": 101, "birth_id": child, "replacement_birth": None, "witness": "exact-zombie",
         "capability": "NONE", "subtree": "UNPROVED",
     })
@@ -235,6 +235,37 @@ def test_unavailable_original_clock_survives_other_identity_observations(monkeyp
         assert groups.process_birth_identity(pid) == BIRTH
     assert groups.process_birth_identity(100) == BIRTH
     assert not groups._registered_census_complete(snapshot(), 100, BIRTH)
+
+
+@pytest.mark.parametrize("fault", ["none", "root-live", "missing-child-proof", "parent-birth",
+                                   "unknown-latest", "fresh-private", "untracked-initial"])
+def test_reconciled_private_uv_root_and_child_keep_both_epochs(tmp_path, monkeypatch, fault):
+    owner, process = bound_owner(tmp_path)
+    child = BIRTH.replace("ticks:100", "ticks:101")
+    initial = groups._Census({100: groups._ProcessInfo(100, 1, 100, BIRTH, uid=501, session=100),
+                              101: groups._ProcessInfo(101, 100, 100, child, uid=501, session=100)})
+    process._astrid_tree_members[101] = child
+    latest = groups._Census({1: groups._ProcessInfo(1, 0, 1, child, uid=0, session=1)})
+    monkeypatch.setattr(owner, "_linux_final_exit_proven", lambda pid, birth: (
+        pid == 100 and birth == BIRTH and fault != "root-live"))
+    owner._linux_unadmitted_terminal = {101: {
+        "pid": 101, "birth_id": child, "parent_pid": 100,
+        "parent_birth": BIRTH if fault != "parent-birth" else None, "witness": "exact-zombie",
+        "replacement_birth": None, "capability": "NONE", "subtree": "UNPROVED",
+    }}
+    if fault == "missing-child-proof":
+        owner._linux_unadmitted_terminal.clear()
+    if fault == "unknown-latest":
+        latest.status, latest.failure = "unavailable", "failed"
+    if fault == "fresh-private":
+        latest[103] = groups._ProcessInfo(103, 1, 100, child, uid=501, session=100)
+    if fault == "untracked-initial":
+        initial[103] = groups._ProcessInfo(103, 1, 100, child, uid=501, session=100)
+    if fault == "none":
+        groups._validate_linux_private_live(process, initial, latest_snapshot=latest)
+    else:
+        with pytest.raises(groups.CleanupUncertainError):
+            groups._validate_linux_private_live(process, initial, latest_snapshot=latest)
 
 
 def observer_snapshot(*, fault="none", live=False):

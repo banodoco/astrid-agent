@@ -213,3 +213,13 @@ def test_checked_stop_wait_targets_only_a_sole_signalled_leader(registered, monk
     if extra:
         expected.insert(0, (child, signum, {}))
     assert signals == expected
+
+
+def test_observed_reused_leader_refuses_before_unrelated_coverage(registered, monkeypatch):
+    sample, pid, native = registered
+    sample.unknown[pid + 1] = "unclassified"
+    wrong_birth = BIRTH.replace("ticks:100", "ticks:99")
+    assert wrong_birth != BIRTH
+    monkeypatch.setattr(helpers.platform, "signal_process", lambda *_: pytest.fail("signalled reused PID"))
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="registered host pid was reused"):
+        host_bootstrap._stop_group(pid, leader_birth=wrong_birth, leader_clocks={(pid, wrong_birth): dict(CLOCK)})

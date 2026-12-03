@@ -1551,7 +1551,8 @@ def _observe_tree(process: subprocess.Popen, *, deadline: float | None = None,
                                      _refresh_reaped_root=False)
             raise CleanupUncertainError(_census_message("owned tree absence is unproved by incomplete census", snapshot))
         if sys.platform.startswith("linux") and isinstance(custody, ProcessCustody):
-            _validate_linux_private_live(process, snapshot)
+            _validate_linux_private_live(
+                process, snapshot, latest_snapshot=getattr(live, "latest_snapshot", snapshot))
     if sys.platform.startswith("linux") and live.get(process.pid) == bound and bound is not None:
         # Only a successfully returned live observation, not an inserted known
         # row or an attempted census, can select the prior-observed route.
@@ -1574,6 +1575,14 @@ class _CensusEvidence(dict):
         self.declined_edges = frozenset(getattr(snapshot, "declined_edges", ()))
 
 
+class _LinuxReconciledMembers(dict):
+    """Reconciled live members plus the latest qualified Linux sample."""
+
+    def __init__(self, members, snapshot):
+        super().__init__(members)
+        self.latest_snapshot = snapshot
+
+
 def _census_evidence(snapshot):
     return _CensusEvidence(snapshot)
 
@@ -1583,10 +1592,40 @@ def _tree_census_evidence(process, snapshot):
     return _census_evidence(snapshot)
 
 
-def _validate_linux_private_live(process, snapshot):
+def _validate_linux_private_live(process, snapshot, *, latest_snapshot=None):
     groups, sessions = _linux_private_selectors(process)
-    if any(info.pgid in groups or info.session in sessions for info in snapshot.values()):
+    private = [row for row in snapshot.values() if row.pgid in groups or row.session in sessions]
+    if not private:
+        if latest_snapshot is not None and latest_snapshot is not snapshot:
+            _validate_linux_private_live(process, latest_snapshot)
+        return
+    if latest_snapshot is None or latest_snapshot is snapshot:
         raise CleanupUncertainError("owned group or session members remain")
+    # This branch is reached only after successful terminal reconciliation
+    # under the custody lock. Preserve each obligation seen in the first pass.
+    custody = process._astrid_custody
+    root_entry = custody._handles.get(process.pid)
+    if root_entry is None or root_entry[0] != process._astrid_process_birth:
+        raise CleanupUncertainError("initial private root lacks retained identity")
+    terminal = custody._linux_unadmitted_terminal
+    for row in private:
+        entry = custody._handles.get(row.pid)
+        if entry is not None and entry[0] == row.birth:
+            if custody._linux_final_exit_proven(row.pid, row.birth):
+                continue
+        record = terminal.get(row.pid)
+        if (entry is None and row.ppid == process.pid and record is not None
+                and record.get("pid") == row.pid and record.get("birth_id") == row.birth
+                and record.get("parent_pid") == row.ppid and record.get("parent_birth") == root_entry[0]
+                and record.get("witness") in {"exact-zombie", "verified-later-birth", "same-clock-stat-enoent"}
+                and record.get("capability") == "NONE" and record.get("subtree") == "UNPROVED"):
+            continue
+        raise CleanupUncertainError("initial private process incarnation lacks terminal proof")
+    if not _tree_census_complete(process, latest_snapshot, phase="terminal-private"):
+        raise CleanupUncertainError(_census_message("reconciled private member coverage unavailable", latest_snapshot))
+    # This only validates the sample. The independent final census still owns
+    # release and all normal signal and group checks run at their original sites.
+    _validate_linux_final_snapshot(process, latest_snapshot)
 
 
 def _validate_linux_final_snapshot(process, snapshot):

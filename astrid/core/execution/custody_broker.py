@@ -4026,8 +4026,12 @@ class ProcessCustody:
                     if not declined:
                         # Active observation only admits; it never terminates
                         # a legitimate child of a command that is still running.
-                        return {pid: birth for pid, birth in admitted.items()
-                                if fresh.get(pid, {}).get("birth_id") == birth}
+                        from astrid.core.execution.process_group import _LinuxReconciledMembers
+                        return _LinuxReconciledMembers(
+                            {pid: birth for pid, birth in admitted.items()
+                             if fresh.get(pid, {}).get("birth_id") == birth},
+                            getattr(fresh, "snapshot", None),
+                        )
                 raise CustodyError("terminal descendants did not converge within five census sweeps")
             except BaseException as error:
                 self._uncertain = error
