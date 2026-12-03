@@ -271,7 +271,7 @@ def trim_document():
     for rows in (payload["clips"], payload["config"]["clips"]):
         rows[0].update(at=1, **{"from": 2, "to": 6, "speed": 2, "hold": 17})
     payload["registry"] = copy.deepcopy(payload["registry"])
-    payload["registry"]["assets"]["picture"].update(type="image", duration=10)
+    payload["registry"]["assets"]["picture"].update(type="video", duration=10)
     document["parent_revision"]["content_digest"] = _digest(payload)
     return document
 
