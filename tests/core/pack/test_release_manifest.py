@@ -512,15 +512,16 @@ def test_h3_nkd_frozen_release_pin_group(tmp_path):
 
 @pytest.mark.parametrize("selected", [True, False], ids=["selected", "candidate"])
 @pytest.mark.parametrize("requested,accepted", [
-    (None, True), (["shared", "alpha"], True), (["alpha"], False), ([], False),
-], ids=["implicit-all", "explicit-all", "subset", "empty"])
+    (None, True), (["shared", "alpha"], True), (["alpha"], True), ([], True),
+    (["alpha", "alpha"], False), (["unapproved"], False),
+], ids=["implicit-all", "explicit-all", "subset", "empty", "duplicate", "unapproved"])
 def test_installed_release_manifest_enforces_complete_requested_pins(
         tmp_path, monkeypatch, selected, requested, accepted):
-    """The installed authority boundary keeps recovery's all-pins contract.
+    """Installed requested roots may be any unique approved subset, even empty.
 
     This is a unit fixture for the module context, not an installed-interpreter
     claim. Manifest, version, pointer and path validation execute unchanged.
-    The source-checkout companion tests above retain their subset semantics.
+    Duplicate and unapproved roots still refuse without changing installed files.
     """
     import json
     from types import SimpleNamespace
@@ -570,5 +571,5 @@ def test_installed_release_manifest_enforces_complete_requested_pins(
         with pytest.raises(PackInstallError) as caught:
             release_manifest.installed_release_manifest(selected=selected)
         assert caught.value.code == "invalid_release_manifest"
-        assert "must request every approved pack" in str(caught.value.__cause__)
+        assert "requested_packs to name unique approved pins" in str(caught.value.__cause__)
     assert {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()} == before
