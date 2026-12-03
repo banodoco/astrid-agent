@@ -117,7 +117,7 @@ def _configure_from_environment() -> None:
 
 
 def signal_observed_group(pgid: int, signum: int, *, leader_birth: str | None,
-                          leader_clocks=None, checked_signal=False) -> None:
+                          leader_clocks=None, checked_signal=False, leader_exit_deadline=None) -> None:
     """Recover a journalled group without granting signal authority to a PGID.
 
     Each member is revalidated by Runtime while binding its kernel signal
@@ -130,7 +130,8 @@ def signal_observed_group(pgid: int, signum: int, *, leader_birth: str | None,
     if pgid <= 1 or pgid == platform.process_group(os.getpid()) or not leader_birth:
         raise ValueError("process group lacks a safe birth anchor")
     if sys.platform.startswith("linux"):
-        _signal_linux_observed_group(pgid, signum, leader_birth, clocks=leader_clocks, checked_signal=checked_signal)
+        _signal_linux_observed_group(pgid, signum, leader_birth, clocks=leader_clocks, checked_signal=checked_signal,
+                                     leader_exit_deadline=leader_exit_deadline)
         return
     census = _process_snapshot()
     if not census:
@@ -716,7 +717,7 @@ def _validate_linux_zombies(process, snapshot, custody, *, observed_members=(), 
 
 
 def _signal_linux_observed_group(pgid: int, signum: int, leader_birth: str, *, clocks=None,
-                                 checked_signal=False) -> None:
+                                 checked_signal=False, leader_exit_deadline=None) -> None:
     from .process_group import (
         _census_message,
         _process_snapshot,
@@ -751,7 +752,10 @@ def _signal_linux_observed_group(pgid: int, signum: int, leader_birth: str, *, c
                 or identity["uid"] != row.uid):
             raise OSError("process group member changed")
         verify_leader()
-        platform.signal_process(identity, signum)
+        if leader_exit_deadline is not None and signum == platform.TERM and members.keys() == {pgid}:
+            platform.signal_process(identity, signum, linux_exit_deadline=leader_exit_deadline)
+        else:
+            platform.signal_process(identity, signum)
 
 
 _configure_from_environment()

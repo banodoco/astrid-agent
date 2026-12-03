@@ -921,15 +921,21 @@ def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | No
             return forced
         if not leader_birth:
             raise PackHostBootstrapError("registered host group lacks a leader birth anchor")
+        deadline = None
+        options = signal_options
+        if checked_members and sys.platform.startswith("linux") and sig == platform.TERM:
+            deadline = time.monotonic() + wait
+            options = dict(signal_options, leader_exit_deadline=deadline)
         try:
-            signal_observed_group(pgid, sig, leader_birth=leader_birth, **signal_options)
+            signal_observed_group(pgid, sig, leader_birth=leader_birth, **options)
             if sig == platform.KILL:
                 forced = True
         except ProcessLookupError:
             pass
         except OSError as exc:
             raise PackHostBootstrapError("prior host group cannot be signalled safely") from exc
-        deadline = time.monotonic() + wait
+        if deadline is None:
+            deadline = time.monotonic() + wait
         while time.monotonic() < deadline and _group_survivors(pgid, leader_birth=leader_birth, **member_options):
             time.sleep(0.05)
     if _group_survivors(pgid, leader_birth=leader_birth, **member_options):

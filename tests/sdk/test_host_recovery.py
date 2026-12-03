@@ -1438,3 +1438,31 @@ def test_no_supervisor_and_no_registration_keeps_the_launch_path(harness, monkey
 
     assert result["host_status"] == "ready"
     assert len(h.launches) == 1
+
+
+def test_checked_stop_requires_fresh_coverage_after_sole_leader_term_wait(monkeypatch):
+    now = [10.0]
+    calls = []
+    pid = os.getpid() + 123
+    birth = "proc-start-ticks:100;boot:exit-wait;pidns:42"
+    monkeypatch.setattr(host_bootstrap, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(host_bootstrap, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(host_bootstrap.platform, "process_group", lambda _: pid + 1)
+
+    def survivors(group, **kwargs):
+        calls.append("members")
+        if len(calls) == 1:
+            return [pid]
+        raise host_bootstrap.PackHostBootstrapError("unresolved post-TERM census")
+
+    def signal_group(group, signum, *, leader_birth, leader_exit_deadline):
+        assert group == pid and signum == host_bootstrap.platform.TERM and leader_birth == birth
+        assert leader_exit_deadline == 12.0
+        calls.append("term")
+        now[0] = leader_exit_deadline
+
+    monkeypatch.setattr(host_bootstrap, "_group_survivors", survivors)
+    monkeypatch.setattr(host_bootstrap, "signal_observed_group", signal_group)
+    with pytest.raises(host_bootstrap.PackHostBootstrapError, match="unresolved post-TERM census"):
+        host_bootstrap._stop_group(pid, grace=2.0, leader_birth=birth, checked_members=True)
+    assert calls == ["members", "term", "members"]

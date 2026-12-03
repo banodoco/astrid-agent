@@ -191,3 +191,25 @@ def test_registered_group_success_no_diagnostic_or_extra_native_reads(registered
         sample, pid, BIRTH, clocks={(pid, BIRTH): dict(CLOCK)}, caller="members")
     assert reads == [pid, pid]
     assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("extra,signum,wait", [(False, helpers.platform.TERM, True),
+                                               (True, helpers.platform.TERM, False),
+                                               (False, helpers.platform.KILL, False)])
+def test_checked_stop_wait_targets_only_a_sole_signalled_leader(registered, monkeypatch, extra, signum, wait):
+    sample, pid, native = registered
+    if extra:
+        child = pid + 1
+        child_birth = BIRTH.replace("ticks:100", "ticks:101")
+        sample[child] = groups._ProcessInfo(child, pid, pid, child_birth, uid=501, session=pid)
+        lookup = groups.scoped_linux_identity
+        monkeypatch.setattr(groups, "scoped_linux_identity", lambda p: (
+            dict(native, pid=child, parent_pid=pid, birth_id=child_birth) if p == child else lookup(p)))
+    signals = []
+    monkeypatch.setattr(helpers.platform, "signal_process",
+                        lambda identity, sig, **kwargs: signals.append((identity["pid"], sig, kwargs)))
+    helpers._signal_linux_observed_group(pid, signum, BIRTH, clocks={(pid, BIRTH): CLOCK}, leader_exit_deadline=10)
+    expected = [(pid, signum, {"linux_exit_deadline": 10} if wait else {})]
+    if extra:
+        expected.insert(0, (child, signum, {}))
+    assert signals == expected
