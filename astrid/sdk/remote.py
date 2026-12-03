@@ -910,14 +910,31 @@ class RemoteTimelines(_RemoteFamily, _RemoteTimelineRevisionMixin):
             return DomainResult.failure(
                 ErrorObject("not_found", "timeline not found", {"project": project_ref, "ref": str(resolved_ref)})
             )
-        match = next(
-            (
+        direct_matches = [
+            item for item in rows
+            if isinstance(item, Mapping)
+            and str(resolved_ref) in {str(item.get("timeline_id", "")), str(item.get("slug", ""))}
+        ]
+        match = direct_matches[0] if direct_matches else None
+        if match is None:
+            # Names are a convenient ref only when they identify exactly one
+            # timeline. Preserve id/slug precedence and never guess between
+            # duplicate display names.
+            name_matches = [
                 item for item in rows
-                if isinstance(item, Mapping)
-                and str(resolved_ref) in {str(item.get("timeline_id", "")), str(item.get("slug", ""))}
-            ),
-            None,
-        )
+                if isinstance(item, Mapping) and item.get("name") == str(resolved_ref)
+            ]
+            if len(name_matches) == 1:
+                match = name_matches[0]
+            elif len(name_matches) > 1:
+                return DomainResult.failure(
+                    ErrorObject(
+                        "conflict",
+                        "timeline name is ambiguous; use its id or slug",
+                        {"project": project_ref, "name": str(resolved_ref),
+                         "timeline_ids": [item.get("timeline_id") or item.get("id") for item in name_matches]},
+                    )
+                )
         if match is None:
             return DomainResult.failure(
                 ErrorObject("not_found", "timeline not found", {"project": project_ref, "ref": str(resolved_ref)})
