@@ -132,6 +132,7 @@ jobs:
           echo "ASTRID_BUILD_TEST_NODE=$(command -v node)" >> "$GITHUB_ENV"
           echo "ASTRID_BUILD_TEST_NODE_VERSION=$(tr -d 'v\n' < .node-version)" >> "$GITHUB_ENV"
           echo "ASTRID_BUILD_TEST_ESBUILD=$GITHUB_WORKSPACE/remotion/node_modules/esbuild/bin/esbuild" >> "$GITHUB_ENV"
+          echo "ASTRID_RUNTIME_ADMISSION_CHECKOUT=$GITHUB_WORKSPACE/astrid-runtime" >> "$GITHUB_ENV"
 
       - name: Install system media tools and a system font
         if: runner.os == 'Linux'
