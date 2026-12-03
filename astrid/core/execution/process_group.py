@@ -1586,22 +1586,42 @@ def _tree_census_evidence(process, snapshot):
 def _validate_linux_private_live(process, snapshot):
     groups, sessions = _linux_private_selectors(process)
     if any(info.pgid in groups or info.session in sessions for info in snapshot.values()):
-        # Diagnostic only. Serialize bounded fields already in this snapshot.
-        matches = []
-        known = getattr(process, "_astrid_tree_members", {})
-        handles = getattr(getattr(process, "_astrid_custody", None), "_handles", {})
-        for pid, row in snapshot.items():
-            if row.pgid in groups or row.session in sessions:
+        # This bounded diagnostic runs only after the original rejection.
+        try:
+            matches = []
+            known = getattr(process, "_astrid_tree_members", {})
+            handles = getattr(getattr(process, "_astrid_custody", None), "_handles", {})
+            for pid, row in snapshot.items():
+                if row.pgid not in groups and row.session not in sessions:
+                    continue
+                label = "unobserved"
+                try:
+                    if scoped_linux_identity(pid)["birth_id"] == row.birth:
+                        comm = Path(f"/proc/{pid}/comm").read_bytes().strip()
+                        if scoped_linux_identity(pid)["birth_id"] == row.birth:
+                            label = comm.decode("ascii") if comm in {
+                                b"git", b"git-lfs", b"git-remote-http", b"git-upload-pack",
+                                b"git-index-pack", b"git-lfs-filter", b"python", b"python3",
+                                b"uv", b"sh", b"bash", b"ssh",
+                            } else "other"
+                except (OSError, TypeError, KeyError, ValueError):
+                    pass
                 matches.append((pid, row.ppid, row.pgid, row.session, row.birth.split(";")[0],
                                 known.get(pid) == row.birth,
-                                pid in handles and handles[pid][0] == row.birth))
+                                pid in handles and handles[pid][0] == row.birth, label))
                 if len(matches) == 3:
                     break
-        command = getattr(process, "args", ())
-        verb = os.path.basename(command[0]) if isinstance(command, (tuple, list)) and command else ""
-        raise CleanupUncertainError("owned group or session members remain " + repr((
-            process.pid, process.returncode, verb if verb in {"git", "uv", "python", "python3"} else "other",
-            matches)))
+            command = getattr(process, "args", ())
+            verb = os.path.basename(command[0]) if isinstance(command, (tuple, list)) and command else ""
+            git_op = next((word for word in command[1:] if word in {
+                "init", "fetch", "checkout", "remote", "rev-parse", "clone", "config", "status",
+            }), "other") if verb == "git" else None
+            detail = repr((process.pid, process.returncode,
+                           verb if verb in {"git", "uv", "python", "python3"} else "other",
+                           git_op, matches))
+        except Exception:
+            detail = "unavailable"
+        raise CleanupUncertainError("owned group or session members remain " + detail)
 
 
 def _validate_linux_final_snapshot(process, snapshot):
