@@ -170,18 +170,23 @@ jobs:
         run: python -m pip install -e ./vibecomfy-checkout
 
       - name: Check refusal before workload exec without delegation
-        if: inputs.ref != 'refs/heads/release/16/main'
+        if: hashFiles('tests/core/execution/test_missing_cgroup_delegation.py') != ''
         run: python -m pytest -q -rA tests/core/execution/test_missing_cgroup_delegation.py
 
       - name: Provision Linux custody for the runner account
-        if: inputs.ref != 'refs/heads/release/16/main'
+        if: hashFiles('tests/core/execution/test_missing_cgroup_delegation.py') != ''
         run: sudo -n "$(command -v astrid-custody-setup)" --uid "$(id -u)"
 
       - name: Run focused proof
         env:
+          DRIVER_SHA: ${{ github.workflow_sha }}
           PROOF_SELECTORS: ${{ inputs.selectors }}
           REPORT_DIR: ${{ runner.temp }}/focused-proof
-        run: python3 .github/focused-proof.py
+        # Older baseline trees predate the driver. Run the same workflow-revision
+        # driver against each checkout, with reports and driver outside its tree.
+        run: |
+          git show "$DRIVER_SHA:.github/focused-proof.py" > "$RUNNER_TEMP/focused-proof.py"
+          python3 "$RUNNER_TEMP/focused-proof.py"
       - name: Upload per-test reports
         if: always()
         uses: actions/upload-artifact@v4
