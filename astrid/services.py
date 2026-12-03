@@ -42,8 +42,6 @@ def prepare_pack_host_shutdown(*, support_root: Path, source_checkout: Path,
     state = read_state()
     kernel_host = None
     bound_root = None
-    ready_path = support_root / "generic-host.ready.json"
-    original_ready = None
     managed = bool(state and state.get("runtime_service_launch_id"))
     if state is not None:
         if (not runtime_instance_id or state.get("runtime_instance_id") != runtime_instance_id
@@ -80,7 +78,6 @@ def prepare_pack_host_shutdown(*, support_root: Path, source_checkout: Path,
             raise hosts.PackHostBootstrapError("pack host kernel identity changed before Runtime shutdown")
 
         if bound_root is not None:
-            original_ready = hosts._read_object(ready_path)
             bound_root.verify(process_group=pid, session_id=pid)
             if kernel_host.get("pid") != pid or kernel_host["birth_id"] != bound_root.birth_id:
                 raise hosts.PackHostBootstrapError("pack host identity changed during shutdown preparation")
@@ -91,30 +88,6 @@ def prepare_pack_host_shutdown(*, support_root: Path, source_checkout: Path,
             if (observed is not None
                     and platform.process_birth_matches(kernel_host["birth_id"], observed.get("birth_id", "")) is not False):
                 raise hosts.PackHostBootstrapError("pack host exit remains unverified after Runtime shutdown")
-
-    def retire_if_gone():
-        # The caller holds the lifecycle lock. This path never signals a PID
-        # and never uses the TERM-only witness to complete a membership census.
-        birth = state["process_birth_id"]
-        clocks = {(pid, birth): state["process_birth_clock"]}
-        for _ in range(2):
-            if not bound_root.exited() or hosts._registered_host_status(state) != "gone":
-                raise hosts.PackHostBootstrapError("registered host exit changed during shutdown")
-            verify_exit()
-            if hosts._group_survivors(pid, leader_birth=birth, leader_clocks=clocks, checked_members=True,
-                                      require_empty_private=True):
-                raise hosts.PackHostBootstrapError("registered group still has a member during shutdown")
-        if hosts._registered_host_status(state) != "gone" or not bound_root.exited():
-            raise hosts.PackHostBootstrapError("registered host exit remains unverified")
-        verify_exit()
-        hosts._check_locked_host_registration(state, support_root)
-        ready = hosts._read_object(ready_path)
-        if (ready_path.is_symlink() or (ready is None and ready_path.exists())
-                or (ready is not None and (ready != original_ready or any(
-                    ready.get(key) != state.get(key) for key in
-                    ("pid", "process_birth_id", "runtime_instance_id", "runtime_epoch", "support_root"))))):
-            raise hosts.PackHostBootstrapError("pack host readiness changed during shutdown")
-        hosts._remove_host_markers(support_root)
 
     def stop():
         with (support_root / "generic-host.lock").open("a+") as lock:
@@ -137,20 +110,29 @@ def prepare_pack_host_shutdown(*, support_root: Path, source_checkout: Path,
                     # Final down checks process lineage on an observer procfs
                     # whose mounts the workload cannot change.
                     options = {}
+                    retirement_options = {}
                     if bound_root is not None:
                         hosts._check_locked_host_registration(state, support_root)
-                        if status == "gone":
-                            retire_if_gone()
-                            return
-                        if status != "ours":
+                        if status == "ours":
+                            options.update(bound_root=bound_root, bound_term_only=True)
+                        elif status == "gone" and bound_root.exited():
+                            options["no_signal"] = True
+                            retirement_options["no_signal"] = True
+                        else:
                             raise hosts.PackHostBootstrapError("bound pack host changed during Runtime shutdown")
-                        bound_root.verify(process_group=pid, session_id=pid)
-                        options.update(bound_root=bound_root, bound_term_only=True, status=status)
-                    hosts._terminate_old_host(state, checked_members=True, checked_signal=True, **options)
+                    try:
+                        hosts._terminate_old_host(state, checked_members=True, checked_signal=True, **options)
+                    except hosts._FinalDownHostExited:
+                        # Raised only before any stop effect, after the fresh
+                        # command check and positive original pidfd exit.
+                        if bound_root is None or not options.get("bound_term_only"):
+                            raise
+                        hosts._terminate_old_host(state, checked_members=True, checked_signal=True, no_signal=True)
+                        retirement_options["no_signal"] = True
                     verify_exit()
                     # Keep registration custody until exit is positively
                     # observed, then let its existing owner remove markers.
-                    hosts._retire_host_locked(state, support_root)
+                    hosts._retire_host_locked(state, support_root, **retirement_options)
 
     return stop
 

@@ -1550,20 +1550,3 @@ def test_final_down_uses_bound_root_only_for_term(monkeypatch):
     assert host_bootstrap._stop_group(100, grace=0, leader_birth="test", checked_members=True,
                                       checked_signal=True, bound_root=root, bound_term_only=True)
     assert events == [(host_bootstrap.platform.TERM, root, True), (host_bootstrap.platform.KILL, None, True)]
-
-
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux shutdown custody")
-@pytest.mark.parametrize("relation", ["group", "session", "child"])
-def test_no_signal_retirement_keeps_all_live_private_relations(monkeypatch, relation):
-    from astrid.core.execution import process_group
-
-    root = 501
-    row = SimpleNamespace(pid=502, pgid=root if relation == "group" else 490,
-                          session=root if relation == "session" else 490,
-                          ppid=root if relation == "child" else 1)
-    monkeypatch.setattr(host_bootstrap, "_process_snapshot", lambda **opts: {502: row})
-    monkeypatch.setattr(process_group, "linux_birth_scope", lambda value: ("10", "boot", "1"))
-    monkeypatch.setattr(process_group, "_registered_group_census_complete", lambda *_args, **_kw: True)
-    monkeypatch.setattr(host_bootstrap, "_host_pid_alive", lambda *_: pytest.fail("discarded a live census row"))
-    assert host_bootstrap._group_survivors(root, leader_birth="bound", checked_members=True,
-                                          require_empty_private=True) == [502]
