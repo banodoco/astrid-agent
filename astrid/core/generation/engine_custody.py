@@ -457,14 +457,17 @@ class LinuxEngineServiceClient:
                 # The child inherits the locked open description. Closing the parent
                 # copy (without LOCK_UN) leaves ownership with that live supervisor.
                 from runtime_protocol import linux_cgroup
-                workload = linux_cgroup.launch(
-                    _supervisor_argv(self.identity, lock, token),
-                    record_path=Path(self.control, _SUPERVISOR_CUSTODY),
-                    deadline=deadline, pass_fds=(lock,),
-                    cwd=self.identity["root"], stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
-                    env=engine_process_env(dict(os.environ), self.identity["root"]),
-                )
+                try:
+                    workload = linux_cgroup.launch(
+                        _supervisor_argv(self.identity, lock, token),
+                        record_path=Path(self.control, _SUPERVISOR_CUSTODY),
+                        deadline=deadline, pass_fds=(lock,),
+                        cwd=self.identity["root"], stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                        env=engine_process_env(dict(os.environ), self.identity["root"]),
+                    )
+                except linux_cgroup.CgroupError as exc:
+                    raise CustodyUnresolved(f"supervisor custody launch refused: {exc}") from exc
                 self._spawned = workload.process
                 _publish_owner_marker(fd, self.identity, token, self._spawned.pid, deadline=deadline, delegated=True)
             except BaseException as exc:
