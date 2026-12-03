@@ -1,183 +1,89 @@
-# Selectors: pytest node ids under tests/, e.g. tests/test_example.py::test_case.
-# Focused proof: one final commit trailer, `Proof: <selector> [<selector> ...]`.
-# Separate selectors with spaces; no commands, options, quoting, or shell syntax.
-# Dispatch: choose the workflow ref, optionally supply ref (refs/heads/...) and
-# selectors; nonempty selectors override the selected commit's trailer.
-# Each selector runs separately; a missing match or zero executed cases fails.
 name: Focused proof
+
 on:
   push:
-    branches: ["task/**"]
-  workflow_dispatch:
-    inputs:
-      ref:
-        description: "Optional branch ref (refs/heads/...); default is the selected workflow ref"
-        required: false
-        type: string
-      selectors:
-        description: "Space-separated test selectors; default is the head commit Proof trailer"
-        required: false
-        type: string
+    branches: [proof/90-ws9-paired-dec03]
+
 permissions:
   contents: read
+
 jobs:
-  proof:
-    if: github.repository == 'banodoco/astrid-agent'
-    runs-on: ubuntu-latest
-    timeout-minutes: 180
-    env:
-      ASTRID_CI_JOB: unit-shard-ubuntu-latest
-      ASTRID_RUNTIME_CHECKOUT: ${{ github.workspace }}/astrid-runtime
-      ASTRID_VIBECOMFY_CHECKOUT: ${{ github.workspace }}/vibecomfy-checkout
-      ASTRID_TEST_LIFECYCLE_CHECKOUT: ${{ github.workspace }}/runpod-lifecycle-checkout
-      PYTEST_ADDOPTS: -rA
-      PYTHONUNBUFFERED: 1
-      ASTRID_PYTEST_HARD_EXIT_ON_LEAKED_THREADS: 1
+  paired-diagnostic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: base
+            agent: ed3f5a5c6b8301b9c0694a2533d9295fe912e045
+          - label: candidate
+            agent: 317516211283660ddd3dc6241e4a10f77cf6707c
     steps:
-      - name: Validate requested ref
-        id: ref
-        env:
-          REQUESTED_REF: ${{ inputs.ref }}
-          EVENT_SHA: ${{ github.sha }}
-        run: |
-          if [ -n "$REQUESTED_REF" ]; then
-            case "$REQUESTED_REF" in refs/heads/*) ;; *) exit 1 ;; esac
-            git check-ref-format "$REQUESTED_REF"
-            echo "ref=$REQUESTED_REF" >> "$GITHUB_OUTPUT"
-          else
-            echo "ref=$EVENT_SHA" >> "$GITHUB_OUTPUT"
-          fi
       - uses: actions/checkout@v4
         with:
-          ref: ${{ steps.ref.outputs.ref }}
-          fetch-depth: 0
+          ref: ${{ matrix.agent }}
+          path: agent
           persist-credentials: false
-      # These release-0 rollback and launcher tests archive a pinned historical
-      # Agent source tree; the default shallow checkout does not contain it.
-      - name: Fetch release-0 Agent archive for installer rollback tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          release0_agent=3204bb00135bec8ee2d2d3fb21eed5abfceca649
-          git fetch --no-tags --depth=1 origin "$release0_agent"
-          test "$(git rev-parse "${release0_agent}^{commit}")" = "$release0_agent"
-          git cat-file -e "${release0_agent}:astrid/installer/core.py"
-          git archive --format=tar "$release0_agent" astrid >/dev/null
-          echo "- Release-0 Agent archive: $release0_agent (tree and archive available)" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Read the pinned Runtime commit
-        id: runtime-pin
-        run: echo "commit=$(python -c 'import json; print(json.load(open("runtime.lock.json"))["source_commit"])')" >> "$GITHUB_OUTPUT"
-
-      - name: Check out the Runtime (test fixtures)
-        uses: actions/checkout@v4
-        with:
-          repository: banodoco/astrid-runtime
-          ref: ${{ steps.runtime-pin.outputs.commit }}
-          path: astrid-runtime
-          persist-credentials: false
-
-      - name: Read the pinned RunPod lifecycle revision
-        id: lifecycle-pin
-        run: |
-          python3 - <<'PY' >> "$GITHUB_OUTPUT"
-          import json
-          from pathlib import Path
-          source = json.loads(Path("astrid/packs/runpod/pins.json").read_text())["sources"]["lifecycle"]
-          print(f"repository={source['repository'].removeprefix('https://github.com/').removesuffix('.git')}")
-          print(f"revision={source['revision']}")
-          PY
-
-      - name: Check out the pinned RunPod lifecycle (test fixtures)
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ steps.lifecycle-pin.outputs.repository }}
-          ref: ${{ steps.lifecycle-pin.outputs.revision }}
-          path: runpod-lifecycle-checkout
-          persist-credentials: false
-
-      - name: Record RunPod lifecycle checkout
-        shell: bash
-        env:
-          LIFECYCLE_REVISION: ${{ steps.lifecycle-pin.outputs.revision }}
-        run: |
-          set -euo pipefail
-          checked_out="$(git -C "$ASTRID_TEST_LIFECYCLE_CHECKOUT" rev-parse HEAD)"
-          test "$checked_out" = "$LIFECYCLE_REVISION"
-          echo "- RunPod lifecycle: $checked_out" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: Set up pinned uv
-        uses: astral-sh/setup-uv@v6
-        with:
-          version: "0.11.32"
-
-      # The product's pinned Node (.node-version), the one the installer ships: the tests run the same Node the product does.
-      - name: Set up Node.js from .node-version
-        uses: actions/setup-node@v4
-        with:
-          node-version-file: .node-version
-
-      - name: Install pinned Remotion dependencies
-        run: npm ci --prefix remotion
-
-      - name: Install system media tools and a system font
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg fonts-dejavu-core
-        shell: bash
-
-      - name: Install package with dev extras
-        run: python -m pip install -e '.[dev]'
-
-      - name: Install the pinned Runtime and client
-        run: python scripts/ci_install_runtime.py
-
-      - name: Read the pinned VibeComfy revision
-        id: vibecomfy-pin
-        run: |
-          rev="$(python3 scripts/vibecomfy_pin.py)"
-          if [[ ! "$rev" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "VibeComfy engine recipe must resolve to a full lowercase 40-hex revision" >&2
-            exit 1
-          fi
-          echo "revision=$rev" >> "$GITHUB_OUTPUT"
-
-      - name: Check out VibeComfy at the pinned engine revision
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           repository: banodoco/VibeComfy
-          ref: ${{ steps.vibecomfy-pin.outputs.revision }}
-          path: vibecomfy-checkout
+          ref: release/16/plan-90
+          path: vc
           persist-credentials: false
-
-      - name: Record VibeComfy checkout
+      - uses: actions/checkout@v4
+        with:
+          repository: banodoco/astrid-dev
+          ref: b8809a743225683afb0a10d8f0b661381cf3f0e7
+          path: dev
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@v6
+      - name: Retain the Agent pin and observe the paired producer
         shell: bash
         env:
-          VIBECOMFY_REVISION: ${{ steps.vibecomfy-pin.outputs.revision }}
+          PROOF_LABEL: ${{ matrix.label }}
+          AGENT_REF: ${{ matrix.agent }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          checked_out="$(git -C "$ASTRID_VIBECOMFY_CHECKOUT" rev-parse HEAD)"
-          test "$checked_out" = "$VIBECOMFY_REVISION"
-          echo "- VibeComfy: $checked_out" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Install VibeComfy
-        run: python -m pip install -e ./vibecomfy-checkout
-
-      - name: Run focused proof
-        env:
-          PROOF_SELECTORS: ${{ inputs.selectors }}
-          REPORT_DIR: ${{ runner.temp }}/focused-proof
-        run: python3 .github/focused-proof.py
-      - name: Upload per-test reports
+          receipts="$RUNNER_TEMP/paired-receipts"
+          mkdir -p "$receipts"
+          exec > >(tee "$receipts/proof.log") 2>&1
+          test "$(git -C agent rev-parse HEAD)" = "$AGENT_REF"
+          test "$(git -C vc rev-parse HEAD)" = ab250dfa9adaa45a446a9b57196b5b8326cede
+          test "$(git -C vc rev-parse HEAD:vibecomfy/requirements)" = 7b8668190c94f94f6075e40e9496de3dae749252
+          test "$(git -C vc rev-parse HEAD:tests/fixtures/requirements)" = 81cf32deb855c86f821a0a99a1831c54c6e7ea86
+          cd agent
+          bash "$GITHUB_WORKSPACE/dev/env/agent-setup.sh"
+          command_root="$GITHUB_WORKSPACE/agent.env"
+          mv "$command_root/vibecomfy" "$command_root/vibecomfy-shipped"
+          ln -s "$GITHUB_WORKSPACE/vc" "$command_root/vibecomfy"
+          PYTHONPATH="$command_root/vibecomfy" VIBECOMFY_SOURCE="$command_root/vibecomfy" "$command_root/venv/bin/python" - <<'PY'
+          import os
+          from pathlib import Path
+          import vibecomfy.requirements as requirements
+          actual = Path(requirements.__file__).resolve()
+          assert actual.is_relative_to(Path(os.environ['VIBECOMFY_SOURCE']).resolve())
+          assert callable(requirements.public_plan)
+          print(f'ACTUAL_VIBECOMFY_REQUIREMENTS={actual}')
+          PY
+          selectors=(
+            tests/core/generation/test_cli_gold_075b.py::test_generate_help_excludes_paid_renting_and_job_override_flags
+            tests/core/generation/test_readiness_inputs_f04.py::test_readiness_missing_drift_unknown_and_details
+            tests/core/generation/test_readiness_inputs_f04.py::test_dry_run_is_the_readiness_envelope_without_source_or_config_writes
+            tests/core/generation/test_requirements_preview.py::test_preview_parser_repeated_inputs_and_no_apply
+            tests/core/generation/test_requirements_preview.py::test_actual_sam_p56_initial_stale_and_matching_retry
+          )
+          if [ "$PROOF_LABEL" = candidate ]; then
+            selectors+=(tests/core/generation/test_requirements_preview.py::test_sam_fixture_preserves_plan_and_fix_owners_through_readiness)
+          fi
+          PYTEST_ADDOPTS=-rA bash "$GITHUB_WORKSPACE/dev/env/agent-pytest.sh" -q "${selectors[@]}" --junitxml="$receipts/$PROOF_LABEL.xml"
+      - uses: actions/upload-artifact@v4
         if: always()
-        uses: actions/upload-artifact@v4
         with:
-          name: focused-proof-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/focused-proof/*.xml
+          name: r16-p90-paired-${{ matrix.label }}
+          path: ${{ runner.temp }}/paired-receipts/
           if-no-files-found: warn
