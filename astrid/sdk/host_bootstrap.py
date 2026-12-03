@@ -1702,7 +1702,8 @@ def _prepare_render_validation(source_path: Path, env: dict[str, str],
 # Launch state the owner holds about a parked host that the host never writes into its ready marker:
 # the process identity is compared field by field, and the launch argv pin and native launch identity
 # are verified against the live process by _parked_host_identity_matches.
-_LAUNCH_ONLY_STATE = frozenset({"pid", "process_birth_id", "process_birth_clock", "launch_argv_sha256", "launch_native_identity"})
+_LAUNCH_ONLY_STATE = frozenset({"pid", "process_birth_id", "process_birth_clock", "launch_argv_sha256",
+                                "launch_native_identity", "custody_record"})
 
 
 @dataclass
@@ -1995,6 +1996,9 @@ class _ParkedPackHostInspector:
 
         if not isinstance(handle, _ParkedPackHostHandle) or not _parked_host_identity_matches(handle.state):
             raise PackHostBootstrapError("parked host OS identity changed")
+        if getattr(handle.process, "_astrid_cgroup", None) is not None:
+            if handle.process.pid not in _registered_host_scope(handle.state).members():
+                raise PackHostBootstrapError("parked host is outside its launch cgroup")
         reference = handle.reference
         # The framework-launcher probe executes the selected interpreter. Verify
         # its admitted bytes before asking it to resolve the process image.

@@ -185,6 +185,13 @@ def test_real_parked_process_inspection_preserves_identity_guards(resident_host,
     assert observed["process"]["birth_id"] == handle.state["process_birth_id"]
     assert observed["process"]["uid"] == os.getuid()
 
+    if sys.platform.startswith("linux"):
+        with monkeypatch.context() as patch:
+            patch.setattr(host_bootstrap, "_registered_host_scope",
+                          lambda state: SimpleNamespace(members=lambda: ()))
+            with pytest.raises(host_bootstrap.PackHostBootstrapError, match="outside its launch cgroup"):
+                witness.inspector.observe(handle)
+
     original_command = host_bootstrap._host_command
     command = original_command(handle.process.pid)
     import shlex
@@ -328,11 +335,9 @@ def test_bootstrap_register_observe_commit_and_same_incarnation_recovery(residen
         result = record(task_id, qualification, **kwargs)
         events.append("commit" if first else "replayed_commit")
         if lost_reply and first:
-            deadline = time.monotonic() + 5
-            while witness.service.task(task_id)["task"]["status"] == "queued" and time.monotonic() < deadline:
-                time.sleep(0.02)
-            assert witness.service.task(task_id)["task"]["status"] != "queued"
-            raise EOFError("committed response lost after host claim")
+            assert witness.service._latest_remote_activation(task_id) == qualification
+            assert witness.service.task(task_id)["task"]["status"] == "queued"
+            raise EOFError("acceptance committed but its response was lost before credential enablement")
         return result
 
     monkeypatch.setattr(witness.preparer, "acknowledge", private_ack)
@@ -376,7 +381,7 @@ def test_precommit_failure_revokes_before_stopping_exact_host(resident_host, mon
     stopped = []
     def fail(*args, **kwargs):
         raise OSError("deliberate precommit failure")
-    if failure == "ack":
+    if failure in {"ack", "cleanup"}:
         monkeypatch.setattr(witness.preparer, "acknowledge", fail)
     elif failure == "ready":
         monkeypatch.setattr(witness.inspector, "observe_ready", fail)
@@ -391,13 +396,16 @@ def test_precommit_failure_revokes_before_stopping_exact_host(resident_host, mon
     monkeypatch.setattr(witness.preparer, "abort", stop)
     with pytest.raises(OSError):
         witness.launcher.activate(witness.task, witness.reference, parked)
-    assert stopped == [parked.handle]
-    cleanup_uncertain = failure == "cleanup" or parked.handle.cleanup_error is not None
-    assert witness.launcher.activation_state == ("unknown" if cleanup_uncertain else "inactive")
     if failure == "ready":
+        assert stopped == []
+        assert witness.launcher.activation_state == "unknown"
+        assert witness.launcher.activation_host is parked
         assert witness.service._latest_remote_activation(witness.task_id) is not None
         assert witness.daemon.credentials.actor_metadata(witness.reference.executor_id) is not None
     else:
+        assert stopped == [parked.handle]
+        cleanup_uncertain = failure == "cleanup" or parked.handle.cleanup_error is not None
+        assert witness.launcher.activation_state == ("unknown" if cleanup_uncertain else "inactive")
         assert witness.service._latest_remote_activation(witness.task_id) is None
         assert witness.daemon.credentials.actor_metadata(witness.reference.executor_id) is None
         assert witness.service.task(witness.task_id)["task"]["status"] == "queued"

@@ -433,7 +433,12 @@ def test_forced_caption_uses_server_owned_executable_routing_and_isolation(
 
     (tmp_path / "render-project").mkdir(parents=True, exist_ok=True)
     runtime = tmp_path / "installed-remotion"
-    _install_composition_package(runtime)
+    package = _install_composition_package(runtime)
+    peers = json.loads((package / "package.json").read_text(encoding="utf-8"))["peerDependencies"]
+    for peer in peers:
+        installed = runtime / "node_modules" / peer
+        installed.parent.mkdir(parents=True, exist_ok=True)
+        installed.symlink_to(REMOTION_ROOT / "node_modules" / peer, target_is_directory=True)
     generated_src = runtime / "src"
     generated_src.mkdir(parents=True)
     for kind in ("effects", "animations", "transitions"):
@@ -453,6 +458,8 @@ def test_forced_caption_uses_server_owned_executable_routing_and_isolation(
     real_ffmpeg = shutil.which("ffmpeg")
     if real_ffmpeg is None:
         pytest.fail("the installed ffmpeg binary is required for this integration test")
+    real_node = shutil.which("node")
+    assert real_node is not None, "the provisioned Remotion install requires Node"
     source_video = tmp_path / "source.mp4"
     source_video.write_bytes(FIXTURE_VIDEO.read_bytes())
     trusted_node = tmp_path / "trusted-node"
@@ -463,6 +470,9 @@ def test_forced_caption_uses_server_owned_executable_routing_and_isolation(
         "    print('v20.19.4')\n"
         "    raise SystemExit(0)\n"
         "args = sys.argv[1:]\n"
+        "if args[:2] == ['--input-type=module', '-e']:\n"
+        f"    raise SystemExit(subprocess.call([{real_node!r}, *args]))\n"
+        "assert len(args) > 1 and args[1] == 'render', args\n"
         "out = pathlib.Path(args[args.index('--output') + 1])\n"
         f"subprocess.run([{str(real_ffmpeg)!r}, '-loglevel', 'error', '-y', '-i', {str(source_video)!r}, '-c', 'copy', '-video_track_timescale', '90000', str(out)], check=True)\n",
         encoding="utf-8",
