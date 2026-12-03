@@ -1586,7 +1586,22 @@ def _tree_census_evidence(process, snapshot):
 def _validate_linux_private_live(process, snapshot):
     groups, sessions = _linux_private_selectors(process)
     if any(info.pgid in groups or info.session in sessions for info in snapshot.values()):
-        raise CleanupUncertainError("owned group or session members remain")
+        # Diagnostic only. Serialize bounded fields already in this snapshot.
+        matches = []
+        known = getattr(process, "_astrid_tree_members", {})
+        handles = getattr(getattr(process, "_astrid_custody", None), "_handles", {})
+        for pid, row in snapshot.items():
+            if row.pgid in groups or row.session in sessions:
+                matches.append((pid, row.ppid, row.pgid, row.session, row.birth.split(";")[0],
+                                known.get(pid) == row.birth,
+                                pid in handles and handles[pid][0] == row.birth))
+                if len(matches) == 3:
+                    break
+        command = getattr(process, "args", ())
+        verb = os.path.basename(command[0]) if isinstance(command, (tuple, list)) and command else ""
+        raise CleanupUncertainError("owned group or session members remain " + repr((
+            process.pid, process.returncode, verb if verb in {"git", "uv", "python", "python3"} else "other",
+            matches)))
 
 
 def _validate_linux_final_snapshot(process, snapshot):
