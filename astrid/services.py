@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import ExitStack, contextmanager
 import argparse
 import json
 import os
@@ -12,15 +11,8 @@ from pathlib import Path
 from typing import Any
 
 
-@contextmanager
-def prepared_pack_host_shutdown(**selection):
-    """Own the independent Linux host's transaction through the caller's stop fence."""
-    with ExitStack() as handles:
-        yield prepare_pack_host_shutdown(**selection, _handles=handles)
-
-
 def prepare_pack_host_shutdown(*, support_root: Path, source_checkout: Path,
-                               runtime_instance_id: str | None, _handles=None):
+                               runtime_instance_id: str | None):
     """Bind Runtime down to this owner's registered host, before any effects.
 
     Canonical services are reaped by Runtime's supervisor. The SDK can also
@@ -41,26 +33,12 @@ def prepare_pack_host_shutdown(*, support_root: Path, source_checkout: Path,
 
     state = read_state()
     kernel_host = None
-    bound_root = None
     managed = bool(state and state.get("runtime_service_launch_id"))
     if state is not None:
         if (not runtime_instance_id or state.get("runtime_instance_id") != runtime_instance_id
                 or state.get("support_root") != str(support_root)
                 or state.get("source_checkout") != str(source_checkout.resolve())):
             raise hosts.PackHostBootstrapError("pack host registration differs from the selected Runtime owner")
-        if (_handles is not None and state.get("runtime_service_launch_id") is None
-                and sys.platform.startswith("linux")
-                and isinstance(state.get("process_birth_clock"), dict)):
-            from runtime_protocol.linux_process_binding import LinuxPidfdUnavailable, TransactionBoundRoot
-
-            pid = int(state["pid"])
-            try:
-                bound_root = _handles.enter_context(TransactionBoundRoot.open_before_authentication(
-                    pid, birth_id=state.get("process_birth_id"), uid=os.getuid(),
-                    process_group=pid, session_id=pid, expected_clock=state["process_birth_clock"],
-                ))
-            except LinuxPidfdUnavailable:
-                pass  # An unsupported kernel retains the existing checked shutdown path.
         status = hosts._registered_host_status(state)
         if status == "foreign":
             raise hosts.PackHostBootstrapError("registered process is not this pack host; shutdown refused")
@@ -76,11 +54,6 @@ def prepare_pack_host_shutdown(*, support_root: Path, source_checkout: Path,
                 or platform.process_birth_matches(kernel_host["birth_id"], kernel_host["birth_id"]) is not True
                 or hosts._registered_host_status(state) != "ours"):
             raise hosts.PackHostBootstrapError("pack host kernel identity changed before Runtime shutdown")
-
-        if bound_root is not None:
-            bound_root.verify(process_group=pid, session_id=pid)
-            if kernel_host.get("pid") != pid or kernel_host["birth_id"] != bound_root.birth_id:
-                raise hosts.PackHostBootstrapError("pack host identity changed during shutdown preparation")
 
     def verify_exit():
         if kernel_host is not None:
@@ -99,8 +72,7 @@ def prepare_pack_host_shutdown(*, support_root: Path, source_checkout: Path,
             if current is not None and current != state:
                 raise hosts.PackHostBootstrapError("pack host registration changed during Runtime shutdown")
             if state is not None:
-                status = hosts._registered_host_status(state)
-                if status == "foreign":
+                if hosts._registered_host_status(state) == "foreign":
                     raise hosts.PackHostBootstrapError("registered process changed during Runtime shutdown")
                 if managed:
                     # Runtime owns the supervised Job. Its next foreground
@@ -109,30 +81,11 @@ def prepare_pack_host_shutdown(*, support_root: Path, source_checkout: Path,
                 else:
                     # Final down checks process lineage on an observer procfs
                     # whose mounts the workload cannot change.
-                    options = {}
-                    retirement_options = {}
-                    if bound_root is not None:
-                        hosts._check_locked_host_registration(state, support_root)
-                        if status == "ours":
-                            options.update(bound_root=bound_root, bound_term_only=True)
-                        elif status == "gone" and bound_root.exited():
-                            options["no_signal"] = True
-                            retirement_options["no_signal"] = True
-                        else:
-                            raise hosts.PackHostBootstrapError("bound pack host changed during Runtime shutdown")
-                    try:
-                        hosts._terminate_old_host(state, checked_members=True, checked_signal=True, **options)
-                    except hosts._FinalDownHostExited:
-                        # Raised only before any stop effect, after the fresh
-                        # command check and positive original pidfd exit.
-                        if bound_root is None or not options.get("bound_term_only"):
-                            raise
-                        hosts._terminate_old_host(state, checked_members=True, checked_signal=True, no_signal=True)
-                        retirement_options["no_signal"] = True
+                    hosts._terminate_old_host(state, checked_members=True, checked_signal=True)
                     verify_exit()
                     # Keep registration custody until exit is positively
                     # observed, then let its existing owner remove markers.
-                    hosts._retire_host_locked(state, support_root, **retirement_options)
+                    hosts._retire_host_locked(state, support_root)
 
     return stop
 

@@ -1528,25 +1528,3 @@ def test_bound_member_decision_finishes_within_term_grace(monkeypatch, expires_a
         with pytest.raises(host_bootstrap.PackHostBootstrapError, match="ordinary escalation"):
             stop()
         assert len(grace_samples) == expires_after
-
-
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux checked shutdown")
-def test_final_down_uses_bound_root_only_for_term(monkeypatch):
-    from astrid.core.execution import process_group
-
-    root = SimpleNamespace(term_sent=False)
-    events = []
-    def signal(pid, sig, **opts):
-        events.append((sig, opts.get("bound_root"), opts["checked_signal"]))
-        if sig == host_bootstrap.platform.TERM:
-            root.term_sent = True
-    def members(pid, **opts):
-        assert opts["checked_members"] and "bound_root" not in opts
-        return [pid] if len(events) < 2 else []
-    monkeypatch.setattr(host_bootstrap, "_group_survivors", members)
-    monkeypatch.setattr(host_bootstrap, "signal_observed_group", signal)
-    monkeypatch.setattr(process_group, "linux_birth_scope", lambda b: ("10", "boot", "1"))
-    monkeypatch.setattr(host_bootstrap.platform, "process_group", lambda p: 1)
-    assert host_bootstrap._stop_group(100, grace=0, leader_birth="test", checked_members=True,
-                                      checked_signal=True, bound_root=root, bound_term_only=True)
-    assert events == [(host_bootstrap.platform.TERM, root, True), (host_bootstrap.platform.KILL, None, True)]

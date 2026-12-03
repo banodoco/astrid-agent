@@ -900,7 +900,7 @@ def _group_survivors(pgid: int, *, leader_birth: str | None = None, leader_clock
 
 def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | None = None,
                 leader_clocks=None, checked_members: bool = False, checked_signal: bool = False,
-                bound_root=None, bound_term_only: bool = False, no_signal: bool = False) -> bool:
+                bound_root=None) -> bool:
     """TERM, wait, KILL the anchored group; return whether SIGKILL was sent.
 
     The leader started its own session, so the group id equals the registered pid.
@@ -921,8 +921,6 @@ def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | No
     for sig, wait in ((platform.TERM, grace), (platform.KILL, 3.0)):
         if not _group_survivors(pgid, leader_birth=leader_birth, **member_options):
             return forced
-        if no_signal:
-            raise PackHostBootstrapError("exited host group has survivors; shutdown unresolved")
         if not leader_birth:
             raise PackHostBootstrapError("registered host group lacks a leader birth anchor")
         deadline = None
@@ -930,7 +928,7 @@ def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | No
         if checked_members and sys.platform.startswith("linux") and sig == platform.TERM:
             deadline = time.monotonic() + wait
             options = dict(signal_options, leader_exit_deadline=deadline)
-        if bound_root is not None and (sig == platform.TERM or not bound_term_only):
+        if bound_root is not None:
             options = dict(options, bound_root=bound_root)
         try:
             signal_observed_group(pgid, sig, leader_birth=leader_birth, **options)
@@ -1057,37 +1055,17 @@ def _consume_runtime_cleanup_receipt(state: Mapping[str, Any]) -> None:
         return
 
 
-class _FinalDownHostExited(PackHostBootstrapError):
-    """The transaction's original host exited before the first stop attempt."""
-
-
 def _terminate_old_host(state: Mapping[str, Any], *, foreground: bool = False,
                         status: str | None = None,
                         current_runtime_instance_id: str | None = None,
                         attach_reason: str | None = None, checked_members: bool = False,
-                        checked_signal: bool = False, bound_root=None, bound_term_only: bool = False, no_signal: bool = False) -> bool:
+                        checked_signal: bool = False, bound_root=None) -> bool:
     """Stop the registered host group and return whether shutdown sent SIGKILL."""
     if sys.platform.startswith("linux"):
         from astrid.core.execution.process_group import linux_birth_scope
         if linux_birth_scope(state.get("process_birth_id")) is None:
             raise PackHostBootstrapError("legacy or unscoped host journal is diagnostic only; retirement blocked")
     status = _registered_host_status(state) if status is None else status
-    if bound_term_only:
-        from runtime_protocol.linux_process_binding import LinuxTransactionRootExited
-
-        if status == "ours":
-            try:
-                bound_root.verify(process_group=state["pid"], session_id=state["pid"])
-            except LinuxTransactionRootExited:
-                status = _registered_host_status(state)
-                if status != "gone":
-                    raise PackHostBootstrapError("bound host exit is not corroborated")
-        if status == "gone":
-            if bound_root.exited():
-                raise _FinalDownHostExited("bound pack host exited before termination")
-            raise PackHostBootstrapError("bound host exit is not corroborated")
-    if no_signal and (not sys.platform.startswith("linux") or status != "gone"):
-        raise PackHostBootstrapError("registered host exit changed before termination")
     if checked_members and sys.platform.startswith("linux") and status not in {"ours", "gone"}:
         raise PackHostBootstrapError("registered host identity changed during termination")
     if status == "foreign":
@@ -1146,10 +1124,6 @@ def _terminate_old_host(state: Mapping[str, Any], *, foreground: bool = False,
             clock_options["checked_members"] = True
             if checked_signal:
                 clock_options["checked_signal"] = True
-        if no_signal:
-            clock_options["no_signal"] = True
-        if bound_term_only:
-            clock_options["bound_term_only"] = True
         return _stop_group(pid, leader_birth=birth, bound_root=bound_root, **clock_options)
     return False
 
@@ -1187,7 +1161,7 @@ def _check_locked_host_registration(state: Mapping[str, Any], support: Path) -> 
 def _retire_host_locked(state: Mapping[str, Any], support: Path, *, foreground: bool = False,
                         current_runtime_instance_id: str | None = None,
                         attach_reason: str | None = None, checked_members: bool = False,
-                        bound_root=None, no_signal: bool = False) -> None:
+                        bound_root=None) -> None:
     """Caller holds support's host lock. Stop its registered host and drop its markers.
 
     ``attach_reason`` is the attach rejection that led here; it is carried into the
@@ -1195,8 +1169,6 @@ def _retire_host_locked(state: Mapping[str, Any], support: Path, *, foreground: 
     """
     _check_locked_host_registration(state, support)
     status = _registered_host_status(state)
-    if no_signal and (not sys.platform.startswith("linux") or status != "gone"):
-        raise PackHostBootstrapError("registered host exit changed before marker retirement")
     if checked_members and sys.platform.startswith("linux") and status not in {"ours", "gone"}:
         raise PackHostBootstrapError("registered host identity changed during retirement")
     used_receipt = (
@@ -1206,9 +1178,7 @@ def _retire_host_locked(state: Mapping[str, Any], support: Path, *, foreground: 
     if sys.platform == "win32" and status == "foreign":
         raise PackHostBootstrapError("registered Windows host identity is foreign; retirement blocked")
     if status != "foreign":
-        if no_signal:
-            _terminate_old_host(state, no_signal=True)
-        elif foreground:
+        if foreground:
             _terminate_old_host(state, foreground=True, status=status,
                                 current_runtime_instance_id=current_runtime_instance_id)
         elif checked_members:

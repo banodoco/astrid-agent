@@ -1551,8 +1551,18 @@ def _observe_tree(process: subprocess.Popen, *, deadline: float | None = None,
                                      _refresh_reaped_root=False)
             raise CleanupUncertainError(_census_message("owned tree absence is unproved by incomplete census", snapshot))
         if sys.platform.startswith("linux") and isinstance(custody, ProcessCustody):
-            _validate_linux_private_live(
-                process, snapshot, latest_snapshot=getattr(live, "latest_snapshot", snapshot))
+            latest = getattr(live, "latest_snapshot", snapshot)
+            _validate_linux_private_live(process, snapshot, latest_snapshot=latest)
+            # Reconciliation can span the original private leader's exit. Its
+            # closing zombie row is the same kind of positive birth witness
+            # as an opening zombie, and is published only after validation.
+            root = snapshot.get(process.pid)
+            if (isinstance(live, _LinuxReconciledMembers) and isinstance(latest, _Census)
+                    and latest is not snapshot and bound is not None
+                    and getattr(process, "_astrid_process_group_id", None) == process.pid
+                    and root is not None and root.birth == bound and root.pgid == root.session == process.pid
+                    and process.pid not in latest and latest.exited.get(process.pid) == bound):
+                process._astrid_census_exited = {process.pid: bound}
     if sys.platform.startswith("linux") and live.get(process.pid) == bound and bound is not None:
         # Only a successfully returned live observation, not an inserted known
         # row or an attempted census, can select the prior-observed route.

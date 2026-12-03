@@ -270,3 +270,47 @@ def test_retained_child_reparenting_needs_both_incarnations(transition, fault):
         assert groups._refresh_retained_reparenting(process, first, None) is first
     assert len(calls) == (1 if fault in ("unretained", "first-child-edge") else 2)
     assert process.returncode is None
+
+
+@pytest.mark.parametrize("fault", ["none", "absent", "wrong-birth", "private", "unknown"])
+def test_first_observer_keeps_exact_closing_zombie_after_validated_reconciliation(
+        transition, monkeypatch, fault):
+    owner, process, first, fresh, calls = transition
+    root = process.pid
+    birth = owner._handles[root][0]
+    # Get the exact exit witness from Runtime while the original Linux child
+    # remains unreaped. The opening sample models the previously live root
+    # and a child that exits before its admission can bind.
+    native = groups.process_binding.census(include_topology=True)
+    assert native.exited[root] == birth
+    first.status, first.failure = "complete", None
+    first.unknown.clear()
+    first[root] = groups._ProcessInfo(root, os.getpid(), root, birth, uid=os.getuid(), session=root)
+    child = 2**30
+    child_birth = birth.replace("proc-start-ticks:", "proc-start-ticks:1", 1)
+    first[child] = groups._ProcessInfo(child, root, root, child_birth, uid=os.getuid(), session=root)
+    monkeypatch.setattr(groups, "_linux_parent_edge", lambda *_a, **_k: False)
+    monkeypatch.setattr(owner, "_linux_terminal_candidate", lambda *_a, **_k: {
+        "pid": child, "birth_id": child_birth, "parent_pid": root, "parent_birth": birth,
+        "replacement_birth": None, "witness": "exact-zombie", "capability": "NONE", "subtree": "UNPROVED",
+    })
+    fresh.exited[root] = native.exited[root]
+    if fault == "absent":
+        fresh.exited.clear()
+        fresh.topology.clear()
+    elif fault == "wrong-birth":
+        fresh.exited[root] = child_birth
+    elif fault == "private":
+        fresh[child + 1] = groups._ProcessInfo(child + 1, 1, root, child_birth, uid=os.getuid(), session=root)
+    elif fault == "unknown":
+        fresh.status, fresh.failure = "partial", "opaque"
+        fresh.unknown[child + 1] = "opaque"
+    if fault == "none":
+        owner.start_observer()
+    else:
+        with pytest.raises(custody.CustodyError):
+            owner.start_observer()
+    assert len(calls) == 2
+    assert owner._launch_exit_witnessed() is (fault == "none")
+    assert process.returncode is None
+    assert os.waitid(os.P_PID, root, os.WEXITED | os.WNOWAIT).si_pid == root
