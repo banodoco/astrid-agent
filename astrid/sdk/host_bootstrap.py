@@ -916,8 +916,20 @@ def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | No
     clock_options = {"leader_clocks": leader_clocks} if leader_clocks is not None else {}
     member_options = dict(clock_options, checked_members=True) if checked_members else clock_options
     signal_options = dict(clock_options, checked_signal=True) if checked_signal else clock_options
+    def members(phase):
+        try:
+            return _group_survivors(pgid, leader_birth=leader_birth, **member_options)
+        except PackHostBootstrapError:
+            try:
+                print(json.dumps({"diagnostic": "astrid.stop_group_phase", "phase": phase,
+                                  "checked_members": checked_members, "checked_signal": checked_signal}),
+                      file=sys.stderr, flush=True)
+            except BaseException:
+                pass
+            raise
+
     for sig, wait in ((platform.TERM, grace), (platform.KILL, 3.0)):
-        if not _group_survivors(pgid, leader_birth=leader_birth, **member_options):
+        if not members("before-term" if sig == platform.TERM else "before-kill"):
             return forced
         if not leader_birth:
             raise PackHostBootstrapError("registered host group lacks a leader birth anchor")
@@ -930,9 +942,9 @@ def _stop_group(pgid: int, *, grace: float | None = None, leader_birth: str | No
         except OSError as exc:
             raise PackHostBootstrapError("prior host group cannot be signalled safely") from exc
         deadline = time.monotonic() + wait
-        while time.monotonic() < deadline and _group_survivors(pgid, leader_birth=leader_birth, **member_options):
+        while time.monotonic() < deadline and members("after-term" if sig == platform.TERM else "after-kill"):
             time.sleep(0.05)
-    if _group_survivors(pgid, leader_birth=leader_birth, **member_options):
+    if members("final"):
         raise PackHostBootstrapError("prior host group survived SIGKILL; replacement blocked")
     return forced
 
