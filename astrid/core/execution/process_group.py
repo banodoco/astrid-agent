@@ -232,6 +232,66 @@ def scoped_linux_identity(pid: int) -> Mapping[str, Any] | None:
     return identity
 
 
+from functools import lru_cache
+
+
+@lru_cache(maxsize=2)
+def _diagnostic_census_code_matches(dispatcher, native):
+    import hashlib
+    import inspect
+
+    functions = (
+        (dispatcher, "runtime_protocol.process_binding",
+         "8dfd89993b9c3bf65d2c3bb4976458a198cc3c899369f9ab3ac82f149871828f"),
+        (native, "runtime_protocol.linux_process_binding",
+         "d28921423cf3a04768ba228cb50c65f3b18192e2771690604ecc6ab534376d71"),
+    )
+    try:
+        return all(function.__module__ == module and function.__name__ == "census"
+                   and hashlib.sha256(inspect.getsource(function).encode()).hexdigest() == expected
+                   for function, module, expected in functions)
+    except (TypeError, OSError, AttributeError):
+        return False
+
+
+def _diagnostic_census(**options):
+    """Record the producer's comparison only at its already caught atomic-row refusal."""
+    from types import FunctionType
+    from runtime_protocol import linux_process_binding
+
+    native = linux_process_binding.census
+    if not _diagnostic_census_code_matches(process_binding.census, native):
+        return process_binding.census(**options)
+    diagnostics = {}
+
+    def observed_reason(exc):
+        reason = str(exc)
+        if type(exc) is OSError and reason == "Linux process incarnation or topology changed across census":
+            try:
+                trace = exc.__traceback__
+                if trace is None or trace.tb_next is not None or trace.tb_frame.f_code is not native.__code__:
+                    return reason
+                values = trace.tb_frame.f_locals
+                first, second = values["first"], values["second"]
+                if second is None:
+                    change = "second-record-missing"
+                elif first[0] == second[0] and first[2] == second[2]:
+                    change = f"same-fields-{first[1]}-to-{second[1]}"
+                else:
+                    change = "other-fields-changed"
+                diagnostics[values["pid"]] = change
+            except Exception:
+                pass
+        return reason
+
+    observed = FunctionType(native.__code__, {**native.__globals__, "str": observed_reason},
+                            native.__name__, native.__defaults__, native.__closure__)
+    observed.__kwdefaults__ = native.__kwdefaults__
+    result = observed(**options)
+    result._row_transition_diagnostics = diagnostics
+    return result
+
+
 def _linux_process_snapshot(*, checked_members=False) -> _Census:
     """Adapt the producer's non-atomic, explicitly qualified observations."""
     try:
@@ -241,11 +301,11 @@ def _linux_process_snapshot(*, checked_members=False) -> _Census:
             observer_clock = None
         # An older diagnostic pin cannot supply age evidence.
         if checked_members:
-            observed = process_binding.census(include_topology=True, capture_kthreads=True)
+            observed = _diagnostic_census(include_topology=True, capture_kthreads=True)
         elif callable(getattr(process_binding, "observation_clock", None)):
-            observed = process_binding.census(include_topology=True)
+            observed = _diagnostic_census(include_topology=True)
         else:
-            observed = process_binding.census()
+            observed = _diagnostic_census()
         entries = _Census()
         if checked_members:
             entries.native_snapshot = observed
@@ -256,6 +316,7 @@ def _linux_process_snapshot(*, checked_members=False) -> _Census:
         entries.status = observed.status
         entries.failure = observed.failure
         entries.unknown = dict(observed.unknown)
+        entries._row_transition_diagnostics = getattr(observed, "_row_transition_diagnostics", {})
         entries.unverified_parents = frozenset(observed.unverified_parents)
         for pid, row in observed.live.items():
             if row.get("pid") != pid or linux_birth_scope(row.get("birth_id")) is None:

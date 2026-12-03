@@ -3717,6 +3717,7 @@ class ProcessCustody:
                 or "root_probe" in record):
             return
         probe = {"when": "after-coverage-refusal", "exit": "uncalled", "identity": "uncalled"}
+        probe["provider_transition"] = getattr(snapshot, "_row_transition_diagnostics", {}).get(pid, "unavailable")
         record["root_probe"] = probe  # one attempt, even if a diagnostic read fails
         started = time.monotonic()
         entry = self._handles.get(pid)
