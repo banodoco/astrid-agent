@@ -189,8 +189,15 @@ jobs:
           git show "$DRIVER_SHA:.github/focused-proof.py" > "$RUNNER_TEMP/focused-proof.py"
           # Keep the runner UID and primary GID. The worker transport must
           # reject supplementary groups, including the hosted runner's groups.
-          sudo -n --preserve-env "$(command -v setpriv)" --reuid "$(id -u)" --regid "$(id -g)" --clear-groups \
-            env "PATH=$PATH" "HOME=$HOME" "$(command -v python3)" "$RUNNER_TEMP/focused-proof.py"
+          proof_env=()
+          for name in HOME PATH LD_LIBRARY_PATH CI GITHUB_ACTIONS GITHUB_WORKSPACE RUNNER_TEMP \
+              REPORT_DIR PROOF_SELECTORS PYTEST_ADDOPTS PYTHONUNBUFFERED ASTRID_CI_JOB \
+              ASTRID_RUNTIME_CHECKOUT ASTRID_VIBECOMFY_CHECKOUT ASTRID_TEST_LIFECYCLE_CHECKOUT \
+              ASTRID_PYTEST_HARD_EXIT_ON_LEAKED_THREADS; do
+            if [[ -v $name ]]; then proof_env+=("$name=${!name}"); fi
+          done
+          sudo -n "$(command -v setpriv)" --reuid "$(id -u)" --regid "$(id -g)" --clear-groups \
+            /usr/bin/env "${proof_env[@]}" "$(command -v python3)" "$RUNNER_TEMP/focused-proof.py"
       - name: Upload per-test reports
         if: always()
         uses: actions/upload-artifact@v4
