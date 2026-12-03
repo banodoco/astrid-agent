@@ -19,7 +19,7 @@ from astrid_runtime_client import WorkspaceClient
 
 pytestmark = pytest.mark.integration  # needs the Runtime from a second checkout (real_runtime fixture)
 
-_PINNED_RUNTIME = "df3d4ddac7bf73cd858106cc51a802521a4d3552"
+_PINNED_RUNTIME = json.loads((Path(__file__).resolve().parents[2] / "runtime.lock.json").read_text())["source_commit"]
 
 
 @pytest.fixture
