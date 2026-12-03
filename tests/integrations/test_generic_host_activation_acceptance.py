@@ -51,6 +51,9 @@ def resident_host(tmp_path, real_runtime, monkeypatch):
     # launch validate Remotion with the canonical interpreter, which has none of the venv's packages; leave
     # the host without a provisioned Remotion (its documented "unavailable capability" launch).
     monkeypatch.setattr(host_bootstrap, "_provision_render_runtime_env", lambda *_args: None)
+    from tests.helpers.runtime import runtime_checkout
+    shutil.copytree(runtime_checkout() / "runtime_protocol", imports / "runtime_protocol",
+                    ignore=shutil.ignore_patterns("__pycache__"))
     owners = importlib.metadata.packages_distributions()
     for name in ("PIL", "yaml", "dotenv", "jsonschema", "attrs", "attr", "referencing", "rpds",
                  "jsonschema_specifications", "typing_extensions"):
@@ -478,7 +481,11 @@ def test_abort_preserves_primary_failure_without_signaling_after_failed_identity
             patch.setattr(host_bootstrap, "terminate_group", failed_identity)
             patch.setattr(os, "kill", observe_without_signaling)
             patch.setattr(os, "killpg", forbidden_signal)
-            patch.setattr(process._astrid_custody, "signal", forbidden_signal)
+            if sys.platform.startswith("linux"):
+                patch.setattr(process._astrid_cgroup, "send_signal", forbidden_signal)
+                patch.setattr(process._astrid_cgroup, "kill", forbidden_signal)
+            else:
+                patch.setattr(process._astrid_custody, "signal", forbidden_signal)
             if has_primary:
                 with pytest.raises(OSError) as caught:
                     try:
