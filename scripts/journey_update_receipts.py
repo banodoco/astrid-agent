@@ -13,6 +13,85 @@ else:
     from journey_ur_evidence import compare_stamps
 
 OPERATION = re.compile(r'^[0-9a-f]{32}$')
+R10_HIVEMIND_REPOSITORY = 'https://github.com/banodoco/hivemind.git'
+R10_HIVEMIND_REVISION = 'a4c6610cba1032adb3b4bec541ccf821afba6ba8'
+R10_APP_SHA = '1db36e66043618f345cc4ecb461a6212b97c6588'
+R10_AGENT_SHA = '6e9c4f9c8f4b53aa7c16d4e3e098ab75218bdc45'
+R10_RUNTIME_SHA = '52ec0578963847693a0df758d9bc1d55325f518f'
+R10_MANIFEST_SHA256 = '19094b9f72dc23866dc857db16600463a1b5eb5d46edbaa677eda56864c35160'
+DIGEST = re.compile(r'^[0-9a-f]{64}$')
+
+
+def r10_hivemind_seed_errors(seed: dict, *, phase: str = 'initial') -> list[str]:
+    """Require the released R10 Hivemind source to be active and verified in-run."""
+    import hashlib
+    import json
+    from pathlib import Path
+    if not isinstance(seed, dict):
+        return ['R10 managed Hivemind seed evidence is missing']
+    errors = []
+    if (seed.get('status') != 'verified' or seed.get('active') is not True
+            or seed.get('pack_id') != 'hivemind'
+            or seed.get('repository') != R10_HIVEMIND_REPOSITORY
+            or seed.get('revision') != R10_HIVEMIND_REVISION
+            or seed.get('checkout_sha') != R10_HIVEMIND_REVISION
+            or seed.get('checkout_clean') is not True
+            or seed.get('source_kind') != 'managed'):
+        errors.append('R10 managed Hivemind registration or checkout identity is invalid')
+    if seed.get('pack_root') != 'home/.local/share/astrid/packs/hivemind':
+        errors.append('R10 managed Hivemind checkout is outside the run-owned pack path')
+    prefix = f'r10-hivemind-seed/{phase}'
+    expected_evidence = {'state_evidence': f'{prefix}/pack-sources.json',
+                         'check_evidence': f'{prefix}/check.json'}
+    if phase == 'initial':
+        expected_evidence['provision_evidence'] = f'{prefix}/auth-provision.log'
+    elif seed.get('provision_evidence') is not None:
+        errors.append('R10 transition check unexpectedly ran source provisioning')
+    if any(seed.get(field) != path for field, path in expected_evidence.items()):
+        errors.append('R10 managed Hivemind registration evidence paths are missing or invalid')
+    try:
+        raw_state = seed['state_json'].encode('utf-8')
+        state = json.loads(raw_state)
+        checked = seed['check_report']
+        checked_sources = checked['active']
+        if (hashlib.sha256(raw_state).hexdigest() != seed['state_sha256']
+                or checked.get('ok') is not True or not isinstance(checked_sources, list)
+                or len(checked_sources) != 1 or not isinstance(checked_sources[0], dict)):
+            raise ValueError('state or verified source inventory is incomplete')
+        row = checked_sources[0]
+        registration = state['active']['hivemind']
+        if (set(state['active']) != {'hivemind'} or 'hivemind' in state.get('disabled', [])
+                or not isinstance(registration, dict)):
+            raise ValueError('active Hivemind registration is absent or ambiguous')
+        fields = ('pack_id', 'repository', 'revision', 'pack_subpath', 'manifest_sha256',
+                  'tree_sha256', 'source_kind', 'pack_root')
+        if any(registration.get(field) != row.get(field) for field in fields):
+            raise ValueError('pack-sources registration differs from the verified inventory')
+        if (row.get('pack_id') != 'hivemind' or row.get('repository') != R10_HIVEMIND_REPOSITORY
+                or row.get('revision') != R10_HIVEMIND_REVISION or row.get('source_kind') != 'managed'
+                or row.get('pack_subpath') != '.' or not isinstance(row.get('pack_root'), str)
+                or not row['pack_root'].replace('\\', '/').endswith('/home/.local/share/astrid/packs/hivemind')
+                or not isinstance(seed.get('run_root'), str) or not seed['run_root'].startswith('/')
+                or row.get('pack_root') != str(Path(seed['run_root']) / seed['pack_root'])
+                or row.get('manifest_sha256') != seed.get('manifest_sha256')
+                or row.get('tree_sha256') != seed.get('tree_sha256')):
+            raise ValueError('verified source inventory differs from the recorded R10 pin')
+        inventory_payload = [{field: row[field] for field in (
+            'pack_id', 'pack_root', 'repository', 'revision', 'pack_subpath',
+            'manifest_sha256', 'tree_sha256', 'source_kind')}]
+        inventory_identity = hashlib.sha256(json.dumps(
+            inventory_payload, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        if (checked.get('source_inventory_identity') != seed.get('source_inventory_identity')
+                or inventory_identity != seed.get('source_inventory_identity')
+                or not isinstance(seed.get('source_inventory_identity'), str)
+                or not DIGEST.fullmatch(seed['source_inventory_identity'])):
+            raise ValueError('verified source inventory identity is missing or malformed')
+    except (KeyError, TypeError, ValueError, UnicodeDecodeError) as exc:
+        errors.append(f'R10 managed Hivemind receipt does not bind source evidence: {exc}')
+    for field in ('state_sha256', 'manifest_sha256', 'tree_sha256', 'source_inventory_identity'):
+        if not isinstance(seed.get(field), str) or not DIGEST.fullmatch(seed[field]):
+            errors.append(f'R10 managed Hivemind {field} is missing or malformed')
+    return errors
 
 
 def installed_hash(candidate: dict) -> str | None:
@@ -260,6 +339,32 @@ def receipt_errors(receipt: dict) -> list[str]:
             raise ValueError('candidate served release differs from admission')
         if admission['installed'] != admitted:
             raise ValueError('installed served release identity differs from served admission')
+        if admitted['release'] == 10:
+            if (admitted.get('app') != R10_APP_SHA or admitted.get('agent') != R10_AGENT_SHA
+                    or admitted.get('runtime') != R10_RUNTIME_SHA
+                    or admitted.get('manifest_sha256') != R10_MANIFEST_SHA256):
+                raise ValueError('served R10 bytes or tuple differ from the verified release source')
+            seed_rows = {
+                'initial': ('hivemind_seed', 'hivemind_seed'),
+                'after-rollback': ('hivemind_seed_after_rollback', 'hivemind_seed_after_rollback'),
+                'after-reupdate': ('hivemind_seed_after_reupdate', 'hivemind_seed_after_reupdate'),
+            }
+            baseline_seed = admission.get('hivemind_seed')
+            stable_fields = ('active', 'pack_id', 'repository', 'revision', 'checkout_sha',
+                             'checkout_clean', 'source_kind', 'pack_root', 'state_sha256',
+                             'state_json', 'manifest_sha256', 'tree_sha256', 'source_inventory_identity')
+            for phase, (admission_key, served_key) in seed_rows.items():
+                seed = admission.get(admission_key)
+                if served_input.get(served_key) != seed:
+                    raise ValueError(f'R10 Hivemind {phase} identity differs between served and admission evidence')
+                errors.extend(r10_hivemind_seed_errors(seed, phase=phase))
+                if phase != 'initial' and any(
+                        not isinstance(baseline_seed, dict) or baseline_seed.get(field) != seed.get(field)
+                        for field in stable_fields):
+                    errors.append(f'R10 managed Hivemind identity changed after {phase}')
+        elif any(admission.get(key) is not None or served_input.get(key) is not None for key in (
+                'hivemind_seed', 'hivemind_seed_after_rollback', 'hivemind_seed_after_reupdate')):
+            raise ValueError('managed Hivemind seed evidence is only valid for the R10 served release')
         fixture = s['fixture']
         if (not fixture['project'] or not fixture['timeline'] or set(fixture['media']) != {'image', 'video', 'audio'}
                 or not fixture['revision'] or not fixture['digest']):

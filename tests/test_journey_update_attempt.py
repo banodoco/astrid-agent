@@ -3,6 +3,7 @@ import hashlib
 import os
 import shutil
 from contextlib import nullcontext
+from pathlib import Path
 
 import pytest
 
@@ -79,6 +80,85 @@ def test_fixture_failure_stops_before_fault(tmp_path, monkeypatch):
     assert report['failure'].startswith('fixture:')
     assert report['stages']['failure'] == 'not-run'
     assert report['cleanup'] == 'pass'
+
+
+def test_r10_collects_verified_managed_hivemind_registration(tmp_path, monkeypatch):
+    args = setup_attempt(tmp_path, monkeypatch, fail='fixture')
+    args['served_release'] = 10
+    from scripts.journey_update_attempt import R10_APP_SHA, R10_AGENT_SHA, R10_RUNTIME_SHA, R10_MANIFEST_SHA256
+    from scripts.journey_update_start import installed_manifest_bytes
+    args['served_app_sha'] = R10_APP_SHA
+    manifest_raw = (Path(__file__).parent / 'fixtures/release10-install-manifest.json').read_bytes()
+    selected_root = tmp_path / 'selected-r10'
+    selected_root.mkdir()
+    (selected_root / 'manifest.json').write_bytes(installed_manifest_bytes(manifest_raw))
+    monkeypatch.setattr(attempt.journey, 'installation',
+                        lambda root, data: (None, data, {'root': str(selected_root), 'python': 'python', 'env': {}}))
+    seed = {'status': 'verified', 'active': True, 'pack_id': 'hivemind'}
+    monkeypatch.setattr(attempt.live, 'install_served', lambda **kwargs: {
+        'ok': True, 'manifest': manifest_raw.decode(),
+        'installed': {'app': R10_APP_SHA, 'agent': R10_AGENT_SHA,
+                                  'runtime': R10_RUNTIME_SHA, 'release': 10,
+                                  'manifest_sha256': R10_MANIFEST_SHA256}})
+    monkeypatch.setattr(attempt, 'provision_r10_hivemind_seed', lambda *args: seed)
+    old = {'tuple': {'release': 10, 'agent': SERVED['agent'], 'runtime': SERVED['runtime']},
+           'manifest_sha256': hashlib.sha256(b'{}\n').hexdigest(),
+           'health': {'status': 'ok', 'identity': {'release': 10}}}
+    monkeypatch.setattr(attempt, 'observe', lambda *args: old)
+
+    report = attempt.collect(**args)
+
+    admission = json.loads((args['evidence'] / 'admission.json').read_text())
+    assert admission['hivemind_seed'] == seed
+    assert report['stages']['admission'] == 'pass'
+    assert report['stages']['fixture'] == 'failed'
+
+
+def test_r10_hivemind_seed_records_active_pin_and_clean_checkout(tmp_path, monkeypatch):
+    run_root = tmp_path / 'run'
+    pack_root = run_root / 'home/.local/share/astrid/packs/hivemind'
+    pack_root.mkdir(parents=True)
+    state_home = run_root / 'home/.local/state'
+    state_path = state_home / 'astrid/default/pack-sources.json'
+    state_path.parent.mkdir(parents=True)
+    from scripts.journey_update_attempt import R10_HIVEMIND_REPOSITORY, R10_HIVEMIND_REVISION
+    source = {'pack_id': 'hivemind', 'pack_root': str(pack_root),
+              'repository': R10_HIVEMIND_REPOSITORY, 'revision': R10_HIVEMIND_REVISION,
+              'pack_subpath': '.', 'source_kind': 'managed',
+              'manifest_sha256': 'a' * 64, 'tree_sha256': 'b' * 64}
+    inventory_identity = hashlib.sha256(json.dumps(
+        [source], sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    state_path.write_text(json.dumps({'version': 1, 'active': {'hivemind': source},
+                                      'cached': {'hivemind': source}, 'disabled': []}))
+    inventory = {'ok': True, 'active': [source], 'disabled': [],
+                 'source_inventory_identity': inventory_identity}
+    monkeypatch.setattr(attempt.journey, 'installed_cli',
+                        lambda version, argv, evidence, name, **kwargs:
+                        json.dumps(inventory))
+    provision_calls = []
+    def run_provision(argv, log, *, env, timeout):
+        provision_calls.append((argv, env, timeout))
+        Path(log).write_text('managed Hivemind auth helper resolved\n')
+        return ''
+    monkeypatch.setattr(attempt.journey, 'run', run_provision)
+    class Result:
+        def __init__(self, stdout=''):
+            self.stdout = stdout
+    monkeypatch.setattr(attempt.subprocess, 'run',
+                        lambda argv, **kwargs: Result(R10_HIVEMIND_REVISION + '\n' if 'rev-parse' in argv else ''))
+
+    record = attempt.provision_r10_hivemind_seed(
+        {'python': 'python', 'env': {'XDG_STATE_HOME': str(state_home)}},
+        run_root, tmp_path / 'evidence')
+
+    assert record['active'] is True and record['checkout_clean'] is True
+    assert record['checkout_sha'] == R10_HIVEMIND_REVISION
+    assert record['pack_root'] == 'home/.local/share/astrid/packs/hivemind'
+    assert record['state_sha256'] == hashlib.sha256(state_path.read_bytes()).hexdigest()
+    assert (tmp_path / 'evidence/r10-hivemind-seed/initial/pack-sources.json').read_bytes() == state_path.read_bytes()
+    assert len(provision_calls) == 1
+    assert provision_calls[0][0][0:2] == ['python', '-I']
+    assert '_resolve_auth_cli(provision_if_missing=True)' in provision_calls[0][0][3]
 
 
 def test_projection_failure_does_not_prevent_independent_fault(tmp_path, monkeypatch):
@@ -344,8 +424,8 @@ def test_lifecycle_observation_binds_checkouts_and_installed_origins(tmp_path, m
 
 
 def test_assemble_receipt_validates_real_saved_projection_inputs(tmp_path):
-    from tests.test_journey_update_complete_receipt import complete_receipt
-    receipt = complete_receipt()
+    from tests.test_journey_update_complete_receipt import r10_complete_receipt
+    receipt = r10_complete_receipt()
     stages = {item['stage']: item for item in receipt['stages']}
     for name in ('before_projection', 'candidate_projection', 'rollback_projection', 'final_projection'):
         folder = tmp_path / name
@@ -364,7 +444,9 @@ def test_assemble_receipt_validates_real_saved_projection_inputs(tmp_path):
         baseline=stages['baseline']['installed'], state=state, candidate=candidate,
         raw=candidate['manifest'].encode(), reupdate=stages['reupdate']['record'], final=stages['reupdate']['installed'])
     assert errors == []
-    assert json.loads((tmp_path / 'complete-receipt.json').read_text())['stages']
+    assembled = json.loads((tmp_path / 'complete-receipt.json').read_text())
+    assert assembled['stages']
+    assert assembled['served']['hivemind_seed'] == stages['admission']['hivemind_seed']
 
 
 def test_preinstall_checks_both_tools_and_manager_paths_and_records_result(tmp_path, monkeypatch):
