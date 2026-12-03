@@ -451,6 +451,21 @@ def _scoped_linux_rows_excludable(snapshot, births, clocks, unresolved, *, group
                 custody_observation_clock=clock, **({"bound_root": bound_root} if bound_root is not None else {}))
         except Exception:
             proved = False
+        if bound_root is not None:
+            try:
+                import json
+                root_pid = checked_root[0]
+                flags = {
+                    "diagnostic": "astrid.checked_term_denied_batch",
+                    "root_live": root_pid in snapshot,
+                    "root_exited": root_pid in snapshot.exited,
+                    "root_unknown": root_pid in snapshot.unknown,
+                    "denied_count": len(denied_kthread_pids),
+                    "proved": proved is True,
+                }
+                print(json.dumps(flags, sort_keys=True), file=sys.stderr, flush=True)
+            except Exception:
+                pass
         if proved is not True:
             return refuse("native-denied-batch-refused")
     return True
