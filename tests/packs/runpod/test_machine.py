@@ -783,8 +783,9 @@ def test_cancel_during_shipping_stops_within_one_chunk_and_launches_nothing(mach
         remote.http.close()
         remote.http = httpx.Client(base_url="http://localhost", transport=httpx.MockTransport(upload))
         # Use the real chunk upload loop and request hooks; other operations stay on the fake pod.
-        remote.execute_command = c.pod.exec
-        remote.detached_start = c.pod.job_start
+        from tests.packs.runpod.conftest import workload_payload
+        remote.execute_command = lambda command, timeout: c.pod.exec(workload_payload(command), timeout)
+        remote.detached_start = lambda command, **kwargs: c.pod.job_start(workload_payload(command), **kwargs)
         remote.detached_poll = c.pod.job_poll
         remote.detached_cancel = c.pod.job_cancel
         remote.get = c.pod.get
