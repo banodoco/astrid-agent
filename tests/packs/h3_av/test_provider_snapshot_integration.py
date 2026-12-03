@@ -42,7 +42,7 @@ def _hooks():
 def _engine(inputs=None):
     from astrid.core.generation.engine_facts import comfyui_facts
     facts = comfyui_facts()
-    return SimpleNamespace(**vars(facts), extension_facts={'h3_av.provider': inputs or _inputs()})
+    return SimpleNamespace(**{**vars(facts), 'extension_facts': {'h3_av.provider': inputs or _inputs()}})
 
 
 def _image(path):
@@ -201,7 +201,7 @@ def test_injected_provider_refusals_precede_public_graph_compilation(tmp_path, m
         injected = replace(injected, admitted_actions=())
         expected = 'preprocessing action is absent or unadmitted'
     engine = _engine(injected)
-    monkeypatch.setattr(host_facts, 'comfyui_facts', lambda: engine)
+    monkeypatch.setattr(host_facts, 'comfyui_facts', lambda registry=None: engine)
     import astrid.packs.vibecomfy.extensions  # noqa: F401
     entry = entries.find_entry('h3')
     hook = entries.entry_hooks(entry)['build']
@@ -282,7 +282,7 @@ def test_native_snapshot_pins_equal_exact_emitted_graph_inventory(tmp_path, case
         source = tmp_path / 'continuation-source.mp4'
         _source(source)
         files = {'baseline.mp4': str(source)}
-        document = {'version': 2, 'prompt': 'Continue the scene.', 'duration': 2, 'continuation': True,
+        document = {'version': 2, 'prompt': 'Continue the scene.', 'duration': 2,
                     'media': [{'asset': 'baseline.mp4', 'role': 'timeline', 'modality': 'video',
                                'at': {'frame': 0}, 'range': [0, 1.75]}]}
     prepared = prepare_request(normalize_request(document), asset_map=files, out_dir=tmp_path / 'prepare')

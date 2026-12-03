@@ -880,7 +880,7 @@ def test_resolved_job_retains_authored_continuation_strength(tmp_path):
 
     source = tmp_path / "source.mkv"
     _av(source, frames=42, color="blue", frequency=440)
-    raw = {"version": 2, "prompt": "Continue", "duration": 2, "continuation": True,
+    raw = {"version": 2, "prompt": "Continue", "duration": 2,
            "media": [{"asset": "source", "role": "timeline", "modality": "video",
                       "at": {"frame": 0}, "range": [0, 1.75],
                       "edit": [{"stream": "audio", "during": [1.75, 2]}]}]}
@@ -898,7 +898,7 @@ def test_resolved_job_retains_authored_continuation_strength(tmp_path):
     from vibecomfy.cli_loader import load_workflow_any
     graph = load_workflow_any(result["workflow"]["workflow.py"]["path"]).compile("api", run_inputs=result["workflow_inputs"])
     context_id, context = next((key, row) for key, row in graph.items()
-                               if row["class_type"] == "MiniMaxH3StartMaskedContext")
+                               if row["class_type"] == "MiniMaxH3ExistingVideoMaskedContext")
     timing = result["continuation_timing"]
     assert context["inputs"]["context_length"] == timing["context_frames"] == 39
     assert context["inputs"]["audio_feather_ticks"] == 8

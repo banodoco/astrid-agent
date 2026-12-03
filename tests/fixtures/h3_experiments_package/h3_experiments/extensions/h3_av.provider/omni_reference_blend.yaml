@@ -1,0 +1,180 @@
+{
+  "api": 1,
+  "version": "0.1.0",
+  "summary": "Beta — Omni Reference Blend",
+  "example": "See the Omni Reference Blend section in docs/SKILL.md.",
+  "effects": "none",
+  "status": "experimental",
+  "sockets": [
+    "conditioning"
+  ],
+  "nodes": [
+    {
+      "repository": "https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment.git",
+      "commit": "14cc4824d965f7c900b427b4d2d0241c8e7df58c",
+      "classes": [
+        "H3ExperimentsOmniReferenceBlend"
+      ]
+    }
+  ],
+  "ports": {
+    "conditioning_a": "CONDITIONING",
+    "conditioning_b": "CONDITIONING",
+    "conditioning": "CONDITIONING",
+    "mix_report": "STRING"
+  },
+  "parameters_schema": {
+    "type": "object",
+    "properties": {
+      "context_mix": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 1,
+        "default": 0.5
+      },
+      "reference_latent_mix": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 1,
+        "default": 0.5
+      },
+      "reference_curve": {
+        "type": "string",
+        "enum": [
+          "constant",
+          "sine",
+          "triangle",
+          "linear",
+          "ease_in",
+          "ease_out",
+          "ease_in_out"
+        ],
+        "default": "constant"
+      },
+      "curve_start": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 1,
+        "default": 0
+      },
+      "curve_end": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 1,
+        "default": 1
+      },
+      "curve_cycles": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 32,
+        "default": 1
+      },
+      "curve_phase": {
+        "type": "number",
+        "minimum": -1,
+        "maximum": 1,
+        "default": 0
+      }
+    },
+    "additionalProperties": false
+  },
+  "clocks": {},
+  "footprint": {
+    "writes": [],
+    "requirements": [],
+    "refuses": [],
+    "cost": 0,
+    "node_classes": [
+      "H3ExperimentsOmniReferenceBlend"
+    ],
+    "noise_mask": false
+  },
+  "dependencies": [],
+  "capabilities": {
+    "h3_experiments.omni_reference_blend": {
+      "family": "Context",
+      "shared_fields": {},
+      "params": {
+        "context_mix": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 0.5
+        },
+        "reference_latent_mix": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 0.5
+        },
+        "reference_curve": {
+          "type": "string",
+          "enum": [
+            "constant",
+            "sine",
+            "triangle",
+            "linear",
+            "ease_in",
+            "ease_out",
+            "ease_in_out"
+          ],
+          "default": "constant"
+        },
+        "curve_start": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 0
+        },
+        "curve_end": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 1
+        },
+        "curve_cycles": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 32,
+          "default": 1
+        },
+        "curve_phase": {
+          "type": "number",
+          "minimum": -1,
+          "maximum": 1,
+          "default": 0
+        }
+      },
+      "limits": {
+        "reason": "Omni Reference Blend requires two separate singleton conditioning values with compatible reference slots, not the single joined conditioning handle or a multi-entry conditioning value. The current post-join socket cannot supply both independent inputs. https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/conditioning/reference_blend.py#L16-L106",
+        "requires": "Two singleton conditioning values; same nonempty image/video reference slots and compatible shapes; no audio or preexisting control/hooks/gligen/model_conds/minimax_keyframes.",
+        "conditioning_write": "Replacement context and reference latents, with A token tags retained; gating metadata removed.",
+        "clock": "reference_media_time (not the generated canvas)"
+      },
+      "conflicts": [],
+      "node_requirements": [],
+      "status": "unavailable",
+      "source_kind": "node_schema",
+      "source_ref": "https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/conditioning/reference_blend.py#L16-L106",
+      "footprint": {
+        "writes": [],
+        "requirements": [],
+        "refuses": [],
+        "cost": 0,
+        "node_classes": [],
+        "noise_mask": false
+      }
+    }
+  },
+  "actions": [],
+  "admit": "admit.py:admit_omni_reference_blend",
+  "intent": {
+    "line": "Beta — Omni Reference Blend",
+    "choose_when": "Choose when two independent, compatible image/video reference conditionings should be interpolated.",
+    "gives_up": "Omni Reference Blend requires two separate singleton conditioning values with compatible reference slots, not the single joined conditioning handle or a multi-entry conditioning value. The current post-join socket cannot supply both independent inputs. https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/conditioning/reference_blend.py#L16-L106"
+  },
+  "templates": [
+    "docs/templates/steer-generated-timeline.md"
+  ],
+  "skill_section": "docs/SKILL.md#omni-reference-blend"
+}
