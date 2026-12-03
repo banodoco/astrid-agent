@@ -4856,7 +4856,9 @@ class ProcessCustody:
         if not ready.wait(timeout):
             raise CustodyError("initial custody observer census timed out")
         if self._uncertain is not None:
-            raise CustodyError("initial custody observer census is unresolved") from self._uncertain
+            detail = getattr(self._uncertain, "initial_linux_observation", None)
+            prefix = "initial custody observer census is unresolved"
+            raise CustodyError(prefix + (" initial_linux=" + detail if isinstance(detail, str) else "")) from self._uncertain
 
     def release_launch(self) -> None:
         """Release a Darwin launch only after bind and observer initialization."""

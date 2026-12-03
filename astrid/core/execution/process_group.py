@@ -1506,7 +1506,28 @@ def _observe_tree(process: subprocess.Popen, *, deadline: float | None = None,
         # census lists exactly the incarnation custody bound at launch.
         bound = getattr(process, "_astrid_process_birth", None)
         if not (bound and getattr(snapshot, "exited", {}).get(process.pid) == bound):
-            raise CleanupUncertainError("owned leader exited before ancestry capture")
+            refusal = CleanupUncertainError("owned leader exited before ancestry capture")
+            if sys.platform.startswith("linux"):
+                try:
+                    reason = snapshot.unknown.get(process.pid)
+                    allowed = {"Linux process incarnation or topology changed across census",
+                               "Linux process incarnation, effective UID or topology changed during observation",
+                               "Linux PID namespace observation unavailable", "process disappeared during census",
+                               "enumerated process disappeared", "process appeared during census"}
+                    row = snapshot.topology.get(process.pid, {})
+                    fields = {"unknown": reason if reason in allowed else ("other" if reason else "none"),
+                              "row_kind": row.get("kind") if row.get("kind") in {"live", "exited"} else "none",
+                              "exited_row": process.pid in snapshot.exited,
+                              "outside": process.pid in snapshot.outside_scope,
+                              "identity_unavailable": process.pid in snapshot.identity_unavailable,
+                              "root_child": any(info.ppid == process.pid for info in snapshot.values()),
+                              "returncode_known": process.returncode is not None,
+                              "provider_transition": getattr(snapshot, "_row_transition_diagnostics", {}).get(
+                                  process.pid, "unavailable")}
+                    refusal.initial_linux_observation = json.dumps(fields, sort_keys=True)
+                except Exception:
+                    pass
+            raise refusal
     custody = getattr(process, "_astrid_custody", None)
     clocks = getattr(custody, "_linux_birth_clocks", {})
     terminal = getattr(custody, "_linux_unadmitted_terminal", {})
