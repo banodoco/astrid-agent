@@ -274,6 +274,30 @@ def test_reopened_remote_handoff_rejects_rehashed_outer_intent(tmp_path, monkeyp
     assert not list(handoff_dir.iterdir())
 
 
+def test_direct_h3_after_outputs_refuses_missing_host_context(admitted_build, tmp_path, monkeypatch):
+    import importlib
+
+    from astrid.core.generation import entries
+    from astrid.core.generation.engine_facts import comfyui_facts
+
+    root, state = admitted_build
+    request_file = tmp_path / "request.json"
+    request_file.write_text(json.dumps(state["request"]))
+    hooks = entries.entry_hooks(entries.find_entry("h3"))
+    job = tmp_path / "job"
+    engine = comfyui_facts()
+    hooks["build"]({"request": str(request_file), "asset_map": {"source": str(root.parent / "source.mkv")}},
+                   {}, job, engine=engine)
+    pack = hooks["after_outputs"].__globals__["_PACK"]
+    monkeypatch.setattr(importlib.import_module(f"{pack}.shared.compose"), "compose_candidate",
+                        lambda **_: pytest.fail("composition started without host custody"))
+    with pytest.raises(ValueError, match="requires a complete trusted build execution context"):
+        hooks["after_outputs"](job, {}, {}, [state["source"]], engine=engine)
+    assert not (job / "h3" / "compose").exists()
+    assert not (job / "h3" / "verify.json").exists()
+    assert not (job / "h3" / "take.json").exists()
+
+
 @pytest.mark.parametrize("mask_kind", ["rectangle", "file"])
 def test_admitted_hook_composition_preserves_protected_pixels_and_returns_computed_identity(
         admitted_build, tmp_path, mask_kind):
@@ -415,6 +439,7 @@ def test_h3_hook_checks_admitted_build_through_output_return(admitted_build, tmp
         hooks["after_outputs"](job, {}, {}, outputs, engine=engine,
                                 execution_context=retained.for_role("vibecomfy_run:0"))
     assert not (work / "verify.json").exists()
+    assert not (work / "take.json").exists()
 
 
 def test_genuine_ordered_child_reloads_under_its_own_admitted_intent(admitted_build, tmp_path):

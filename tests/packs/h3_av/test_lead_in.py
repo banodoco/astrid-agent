@@ -5,12 +5,14 @@ import importlib
 import importlib.util
 import json
 import sys
+from copy import deepcopy
 from pathlib import Path
 from types import ModuleType
 
 import jsonschema
 import pytest
 
+from astrid.core.execution.build_commitment import retain_context
 from astrid.core.generation.engine_facts import comfyui_facts
 from astrid.packs.h3_av.shared import take
 from astrid.packs.h3_av.shared.request import H3RequestError, normalize_request
@@ -116,45 +118,24 @@ def test_range_needs_a_composition_manifest() -> None:
 # -- the hook: verify the whole take first, then report ----------------------
 
 
-def _install_hook_fakes(monkeypatch, tmp_path: Path, candidate: Path, calls: list[str], request_value: dict):
+def _install_hook_fakes(monkeypatch, tmp_path: Path, candidate: Path, calls: list[str], document: dict):
     spec = importlib.util.spec_from_file_location(
         "h3_lead_in_hooks", PACK / "extensions/vibecomfy.workflows/hooks.py")
     hooks = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(hooks)
     hooks._pack()  # registers the private package the hook's shared modules load from
 
-    engine = importlib.import_module("_h3_av_pack.shared.engine_facts")
-    engine.install(comfyui_facts())
+    document = deepcopy(document)
+    if document.get("continuation"):
+        document["media"][0]["range"] = [0, 3.25]
+    request_path = tmp_path / "request.json"
+    request_path.write_text(json.dumps(document))
+    built = hooks.build({"request": str(request_path), "asset_map": {"source.mp4": str(candidate)}},
+                       {}, tmp_path / "job", engine=comfyui_facts())
+    admitted = retain_context({"build_commitment": built["transport"].build_commitment},
+                              task_id="take-task", attempt_id="take-attempt")
     composition = {**_manifest(), "candidate": {"path": str(candidate)}}
 
-    stages = ModuleType("fake_stages")
-    request_digest, prepared_digest = "0" * 64, "1" * 64
-    compilation = {"request_digest": prepared_digest, "compilation_digest": "2" * 64}
-    preparation = {"request_digest": prepared_digest, "intent_digest": request_digest, "intent": request_value,
-                   "compiled": {"manifest_path": str(tmp_path / "retained-compilation.json"),
-                                "compilation_digest": compilation["compilation_digest"]}}
-    view = {"request_digest": request_digest, "job_digest": "3" * 64,
-            "compilation_digest": compilation["compilation_digest"],
-            "contribution_snapshot_digest": "4" * 64}
-    plan = {"compilation_digest": compilation["compilation_digest"], "resolved_job_view": dict(view)}
-    stages.load_build_state = lambda work: {
-        "preparation": preparation, "source": None, "request_digest": request_digest, "plan": plan}
-
-    def load_compilation_manifest(work, *, expected_digest, expected_request_digest, preparation):
-        assert work == tmp_path / "job" / "h3"
-        assert expected_digest == preparation["compiled"]["compilation_digest"] == compilation["compilation_digest"]
-        assert expected_request_digest == preparation["request_digest"] == compilation["request_digest"]
-        assert preparation["intent_digest"] == request_digest
-        return dict(compilation)
-
-    def sealed_plan(manifest, *, preparation):
-        assert manifest == compilation
-        assert preparation["compiled"]["compilation_digest"] == view["compilation_digest"]
-        assert preparation["intent_digest"] == view["request_digest"]
-        return {"compilation_digest": manifest["compilation_digest"], "resolved_job_view": dict(view)}
-
-    stages.load_compilation_manifest = load_compilation_manifest
-    stages._sealed_plan = sealed_plan
     compose = ModuleType("fake_compose")
     compose.compose_candidate = lambda **kwargs: composition
     verify = ModuleType("fake_verify")
@@ -166,10 +147,9 @@ def _install_hook_fakes(monkeypatch, tmp_path: Path, candidate: Path, calls: lis
         return {"status": "verified"}
 
     verify.verify_candidate = verify_candidate
-    for name, module in {"compose": compose, "verify": verify, "stages": stages}.items():
+    for name, module in {"compose": compose, "verify": verify}.items():
         monkeypatch.setitem(sys.modules, f"_h3_av_pack.shared.{name}", module)
-    monkeypatch.setattr(hooks, "_shared", lambda name: importlib.import_module(f"_h3_av_pack.shared.{name}"))
-    return hooks
+    return hooks, admitted.for_role("vibecomfy_run:0")
 
 
 def test_after_outputs_returns_one_file_per_output_and_writes_take_json(tmp_path, monkeypatch) -> None:
@@ -177,16 +157,12 @@ def test_after_outputs_returns_one_file_per_output_and_writes_take_json(tmp_path
     before = source.read_bytes()
     job = tmp_path / "job"
     job.mkdir()
-    value = normalize_request(_continue()).value
     calls: list[str] = []
-    hooks = _install_hook_fakes(monkeypatch, tmp_path, source, calls, value)
-
-    secondary = tmp_path / "secondary.txt"
-    secondary.write_text("output")
-    outputs = hooks.after_outputs(str(job), {}, {}, ["generated.mkv", str(secondary)])
+    hooks, context = _install_hook_fakes(monkeypatch, tmp_path, source, calls, _continue())
+    outputs = hooks.after_outputs(str(job), {}, {}, ["generated.mkv"], execution_context=context)
 
     assert calls == ["verify"]
-    assert outputs == [str(source), str(secondary)]
+    assert outputs == [str(source)]
     assert source.read_bytes() == before, "the full take is never rewritten"
     report = json.loads((job / "h3" / "take.json").read_text())
     assert report["range"] == [3.25, 6.5] and report["lead_in"] == "drop"
@@ -196,41 +172,39 @@ def test_after_outputs_returns_one_file_per_output_and_writes_take_json(tmp_path
 # -- review fixes: always report, never fail a verified job, keep end, digests ----
 
 
-def _run_hook(tmp_path, monkeypatch, value, composition_video=((3.25, 6.5),)):
+def _run_hook(tmp_path, monkeypatch, document, composition_video=((3.25, 6.5),)):
     source = _source(tmp_path / "candidate.mkv")
     job = tmp_path / "job"
     job.mkdir()
-    hooks = _install_hook_fakes(monkeypatch, tmp_path, source, [], value)
+    hooks, context = _install_hook_fakes(monkeypatch, tmp_path, source, [], document)
     compose = sys.modules["_h3_av_pack.shared.compose"]
     compose.compose_candidate = lambda **kwargs: {**_manifest(composition_video),
                                                   "candidate": {"path": str(source)}}
-    outputs = hooks.after_outputs(str(job), {}, {}, [str(source)])
+    outputs = hooks.after_outputs(str(job), {}, {}, [str(source)], execution_context=context)
     report = json.loads((job / "h3" / "take.json").read_text())
     return source, outputs, report
 
 
 @pytest.mark.parametrize("mode, expected", [("drop", [3.25, 6.5]), ("keep", [0.0, 8.0])])
 def test_take_json_is_written_for_every_continuation(tmp_path, monkeypatch, mode, expected) -> None:
-    value = normalize_request(_continue(lead_in=mode)).value
-    source, outputs, report = _run_hook(tmp_path, monkeypatch, value)
+    source, outputs, report = _run_hook(tmp_path, monkeypatch, _continue(lead_in=mode))
     assert outputs == [str(source)]
     assert report["range"] == expected and report["lead_in"] == mode
     assert "clip" not in report and "error" not in report
 
 
 def test_no_take_json_for_a_non_continuation(tmp_path, monkeypatch) -> None:
-    value = normalize_request(_v2(continuation=False)).value
     source = _source(tmp_path / "candidate.mkv")
     job = tmp_path / "job"
     job.mkdir()
-    hooks = _install_hook_fakes(monkeypatch, tmp_path, source, [], value)
-    assert hooks.after_outputs(str(job), {}, {}, [str(source)]) == [str(source)]
+    hooks, context = _install_hook_fakes(monkeypatch, tmp_path, source, [], _v2(continuation=False, media=[]))
+    outputs = hooks.after_outputs(str(job), {}, {}, [str(source)], execution_context=context)
+    assert outputs == [str(source)]
     assert not (job / "h3" / "take.json").exists()
 
 
 def test_two_generated_spans_are_recorded_not_fatal(tmp_path, monkeypatch) -> None:
-    value = normalize_request(_continue()).value
-    source, outputs, report = _run_hook(tmp_path, monkeypatch, value, ((0.0, 1.0), (2.0, 3.0)))
+    source, outputs, report = _run_hook(tmp_path, monkeypatch, _continue(), ((0.0, 1.0), (2.0, 3.0)))
     assert outputs == [str(source)]
     assert "TakeError" in report["error"] and "exactly one" in report["error"]
     assert "range" not in report and "clip" not in report
@@ -241,11 +215,10 @@ def test_keep_ends_at_the_last_video_frame_not_the_container(tmp_path, monkeypat
     audio_long = SimpleNamespace(frames=192, fps_rational=(24, 1), duration_seconds=8.04)
     assert take.video_duration(audio_long) == 8.0
     assert take.video_duration(SimpleNamespace(frames=None, fps_rational=(24, 1), duration_seconds=8.04)) == 8.04
-    value = normalize_request(_continue(lead_in="keep")).value
     source = _source(tmp_path / "candidate.mkv")
     job = tmp_path / "job"
     job.mkdir()
-    hooks = _install_hook_fakes(monkeypatch, tmp_path, source, [], value)
+    hooks, context = _install_hook_fakes(monkeypatch, tmp_path, source, [], _continue(lead_in="keep"))
     facts = comfyui_facts()
     real = facts.probe_media
 
@@ -257,7 +230,7 @@ def test_keep_ends_at_the_last_video_frame_not_the_container(tmp_path, monkeypat
     engine = importlib.import_module("_h3_av_pack.shared.engine_facts")
     engine.install(type(facts)(**{**facts.__dict__, "probe_media": probe}) if hasattr(facts, "__dict__")
                    else facts)
-    hooks.after_outputs(str(job), {}, {}, [str(source)])
+    hooks.after_outputs(str(job), {}, {}, [str(source)], execution_context=context)
     report = json.loads((job / "h3" / "take.json").read_text())
     assert report["range"] == [0.0, 8.0] and "error" not in report
 

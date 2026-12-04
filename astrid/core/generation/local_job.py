@@ -86,6 +86,20 @@ def run_job(entry: str, job_path: str | Path, out: str | Path, *, mode: str | No
         POD_ALIGN.reset(token)
 
 
+def _admit_local_build(proposal, *, task: str, attempt: str) -> dict[str, Any]:
+    """Retain the local host's proposal before its output hook can run."""
+    from astrid.core.execution.build_commitment import freeze_proposal_authority, retain_context
+    from astrid.core.execution.host_errors import HostError
+
+    try:
+        retained = retain_context(freeze_proposal_authority(None, proposal), task_id=task, attempt_id=attempt)
+    except HostError as exc:
+        raise JobInputError(str(exc)) from exc
+    if retained is None or len(retained.output_roles) != 1:
+        raise JobInputError("local build admission requires one output role")
+    return retained.for_role(retained.output_roles[0])
+
+
 def _run_job(entry: str, job: dict[str, Any], out: str | Path, *, mode: str | None = None,
              align: str | None = None) -> dict[str, Any]:
     """Run one job file locally; returns the run's manifest. ``align`` overrides the job's."""
@@ -107,13 +121,24 @@ def _run_job(entry: str, job: dict[str, Any], out: str | Path, *, mode: str | No
     attempt = job.get("attempt_identity") or "-"
     if job.get("entry") not in (None, entry) and entry != "workflow":
         raise JobFileError(f"job entry {job.get('entry')!r} differs from the requested {entry!r}")
+    local_admission = {}
+    if entry == "h3" and (execution is None or execution.get("build_execution_context") is None):
+        # A controller-prepared worker job already has its own admission. The
+        # unclaimed legacy job-file route may be admitted in this process.
+        if execution is not None and ("task_identity" in job or "attempt_identity" in job):
+            raise JobInputError("H3 requires a complete trusted build execution context")
+        from uuid import uuid4
+
+        task = job.get("task_identity") or f"local-job-{uuid4().hex}"
+        attempt = f"local-attempt-{uuid4().hex}"
+        local_admission = {"admit_build": _admit_local_build}
     if execution is not None:
         bindings = job.get("bindings", json.loads(execution.get("workflow_inputs") or "{}"))
         if not isinstance(bindings, dict):
             raise JobFileError("job entry bindings must be an object")
         return run_prepared_job(entry, inputs, execution, bindings, Path(out), task=task, attempt=attempt,
                                mode=mode or job.get("mode"), align=align or job["align"], discovery=discovery,
-                               code_approvals=job["code_approvals"], placement_class="runpod")
+                               code_approvals=job["code_approvals"], placement_class="runpod", **local_admission)
     if entry == "workflow":
         shipped = next((inputs.pop(name) for name in _WORKFLOW_INPUTS if name in inputs), None)
         if shipped is None:
@@ -135,4 +160,4 @@ def _run_job(entry: str, job: dict[str, Any], out: str | Path, *, mode: str | No
         raise JobFileError(f"entry {entry!r} is not available on this machine")
     return run_named_entry(described, named, inputs, files, Path(out), task=task, attempt=attempt,
                            mode=mode or job.get("mode"), align=align or job["align"], discovery=discovery,
-                           code_approvals=job["code_approvals"], placement_class="runpod")
+                           code_approvals=job["code_approvals"], placement_class="runpod", **local_admission)

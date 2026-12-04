@@ -171,7 +171,59 @@ def inspect_inputs(inputs, *, host):
     return host.input_requirements(handle_ids=handles, file_map_port="asset_map", lineage_port="request.asset")
 
 
-def build(inputs, files, out, *, engine=None, check_runtime=False, publish_source=None, execution_context=None):
+def _seal_local_compilation(compilation, preparation, native_bindings, facts):
+    """Seal the local job-file bindings before the host retains the proposal."""
+    compiler = _shared("compile")
+    inputs = compilation["workflow_inputs"]
+    overrides = {name: value for name, value in native_bindings.items()
+                 if name not in inputs or json.dumps(value, sort_keys=True, allow_nan=False) !=
+                 json.dumps(inputs[name], sort_keys=True, allow_nan=False)}
+    if overrides:
+        # A legacy prepared job can supply a resolved seed separately from its
+        # public document. Leave the admitted request and source lineage intact.
+        from vibecomfy.security.provenance import Provenance
+        from vibecomfy.workflow_bundle import emit_bundle
+
+        seed = overrides.get("seed")
+        seed_min, seed_max = _shared("generation").LIMITS["settings"]["limits"]["seed"]["value"]
+        if (set(overrides) != {"seed"} or "seed" not in inputs
+                or type(seed) is not int or not seed_min <= seed <= seed_max):
+            raise ValueError("H3 local job can override only the compiled native seed")
+        workflow = Path(compilation["workflow"]["workflow.py"]["path"])
+        graph = _load_graph(workflow.parent)
+        graph.set_input("seed", seed)
+        emit_bundle(graph, workflow, provenance=Provenance.AGENT_AUTHORED)
+        for member in compilation["workflow"].values():
+            member["sha256"] = compiler._sha256(Path(member["path"]))
+        inputs["seed"] = seed
+        if "effective_settings" in compilation:
+            compilation["effective_settings"]["seed"] = seed
+        if "effective_configuration" in compilation:
+            compilation["effective_configuration"]["sampling"]["seed"] = seed
+        if "managed_assets" in compilation:
+            import zipfile
+
+            # Keep the existing binding-to-member names and every media byte.
+            managed = compilation["managed_assets"]
+            path = Path(managed["path"])
+            archive = facts.read_archive(path)
+            manifest = {**archive.manifest, "workflow_inputs": dict(inputs)}
+            with zipfile.ZipFile(path) as original:
+                members = original.infolist()
+            with zipfile.ZipFile(path, "w") as rewritten:
+                for member in members:
+                    data = (compiler._canonical_bytes(manifest) if member.filename == "manifest.json"
+                            else archive.members[member.filename])
+                    rewritten.writestr(member, data)
+            managed.update(manifest=manifest, sha256=compiler._sha256(path))
+    compilation["local_admission"] = {"custody": "local-process", "admitted_by": "host",
+                                     "native_bindings": overrides}
+    snapshot = _shared("contributions").snapshot_from_job(preparation["job"])
+    compiler._seal_contribution_snapshot(compilation, snapshot)
+
+
+def build(inputs, files, out, *, engine=None, check_runtime=False, publish_source=None, execution_context=None,
+          local_native_bindings=None):
     """Build the chosen trio, its bindings and media, and the controller transport."""
     # Source inspection checks its own tools during planning. Output composition
     # tools belong to execution, on the machine that will run after_outputs.
@@ -216,6 +268,8 @@ def build(inputs, files, out, *, engine=None, check_runtime=False, publish_sourc
     if publish_source is not None:
         options["publish_source"] = publish_source
     paths, preparation, compilation = stages.compile_stages(request, asset_map, work / "plan", **options)
+    if local_native_bindings is not None:
+        _seal_local_compilation(compilation, preparation, local_native_bindings, facts)
     # Compile scratch can be moved or discarded after build. Retain the exact
     # declared artifacts with the job, independently of the engine's writable
     # execution copy, so reload never rediscovers or trusts a replacement seal.
@@ -323,6 +377,8 @@ def _load_graph(trio: Path):
 
 def after_outputs(job_dir, inputs, files, outputs, *, engine=None, execution_context=None):
     """Compose the generated candidate and verify it; a failure raises and fails the job."""
+    if execution_context is None:
+        raise ValueError("H3 requires a complete trusted build execution context")
     if engine is not None:
         _shared("engine_facts").install(engine)
     facts = _shared("engine_facts").facts()
@@ -333,11 +389,10 @@ def after_outputs(job_dir, inputs, files, outputs, *, engine=None, execution_con
     outputs = list(outputs or [])
     if not outputs:
         raise ValueError("h3 after_outputs received no generated output")
-    if execution_context is not None and len(outputs) != 1:
+    if len(outputs) != 1:
         raise ValueError("H3 build commitment admits one output role")
     work = _state_dir(job_dir)
-    state = stages.load_build_state(work, **({"execution_context": execution_context}
-                                            if execution_context is not None else {}))
+    state = stages.load_build_state(work, execution_context=execution_context)
     preparation, source = state["preparation"], state["source"]
     stored_plan = state.get("plan") if isinstance(state.get("plan"), Mapping) else {}
     compilation = stages.load_compilation_manifest(
@@ -346,8 +401,6 @@ def after_outputs(job_dir, inputs, files, outputs, *, engine=None, execution_con
     )
 
     def verify_execution_bundle():
-        if execution_context is None:
-            return
         import hashlib
 
         selected = work / "execution-bundle"
@@ -385,22 +438,22 @@ def after_outputs(job_dir, inputs, files, outputs, *, engine=None, execution_con
         if "audio" in verification["reference_view"]:
             settled_view["audio"] = verification["reference_view"]["audio"]
     verification["resolved_job_view"] = settled_view
-    build_commitments = None
-    if execution_context is not None:
-        # Reopen with the same host authority before writing settled evidence.
-        # Using the earlier state here would miss a replaced or removed file.
-        verify_execution_bundle()
-        reopened = stages.load_build_state(work, execution_context=execution_context)
-        commitment = reopened["verified_build_commitment"]
-        build_commitments = {commitment["output_role"]: commitment}
-    facts.write_json_atomic(work / "verify.json", verification)
-    _continuation_take(work, preparation["intent"], composition, facts)
-    paths = [composition["candidate"]["path"], *outputs[1:]]
-    return _SettledOutputs(paths, {
+    # Reopen with the same host authority before writing settled evidence.
+    # Using the earlier state here would miss a replaced or removed file.
+    verify_execution_bundle()
+    reopened = stages.load_build_state(work, execution_context=execution_context)
+    commitment = reopened["verified_build_commitment"]
+    evidence = {
         "authority": {key: view[key] for key in (
             "request_digest", "job_digest", "compilation_digest", "contribution_snapshot_digest")},
         "view": settled_view,
-    }, build_commitments=build_commitments)
+    }
+    if "local_admission" in compilation:
+        verification["local_admission"] = evidence["local_admission"] = compilation["local_admission"]
+    facts.write_json_atomic(work / "verify.json", verification)
+    _continuation_take(work, preparation["intent"], composition, facts)
+    return _SettledOutputs([composition["candidate"]["path"]], evidence,
+                           build_commitments={commitment["output_role"]: commitment})
 
 
 def _continuation_take(work, request, composition, facts) -> None:
