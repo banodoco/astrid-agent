@@ -1987,3 +1987,200 @@ def test_cc8_join_short_still_compile_refuses_model_minimum(tmp_path, frames, ho
     assert str(error.value) == "job length frames 5..3600: requested duration exceeds the node grid"
     assert (sealed, bindings) == before
     assert not destination.exists()
+
+
+@pytest.mark.ffmpeg
+@pytest.mark.parametrize("case", ["silent", "whole-audio", "source-offset"])
+@pytest.mark.parametrize("references", [0, 2])
+def test_cc7d_option2_retained_captured_routes(tmp_path, case, references):
+    """The three retained envelopes must still compile, with sealed requirements.
+
+    Exercise both captured bundles through public preparation and compilation.
+    This is CPU graph/binding evidence, not execution of an H3 model.
+    """
+    from copy import deepcopy
+    from vibecomfy.cli_loader import load_workflow_any
+
+    source = tmp_path / "source.mkv"
+    if case == "silent":
+        subprocess.run([
+            "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+            "color=c=blue:s=1024x576:r=24:d=2", "-frames:v", "48",
+            "-an", "-c:v", "ffv1", str(source),
+        ], check=True, capture_output=True)
+    else:
+        _av(source, frames=96 if case == "source-offset" else 48,
+            color="blue", frequency=440)
+
+    item = {"id": "prefix", "asset": "source", "role": "timeline",
+            "modality": "video", "at": {"frame": 0},
+            "range": [1, 3] if case == "source-offset" else [0, 2]}
+    if case == "whole-audio":
+        item["edit"] = [{"stream": "audio", "during": [0, 3],
+                         "action": "generate", "channels": "all"}]
+    media = [item]
+    files = {"source": str(source)}
+    for index in range(references):
+        asset = f"look-{index}.png"
+        picture = tmp_path / asset
+        Image.new("RGB", (32, 32), (40 + 80 * index, 10, 160)).save(picture)
+        files[asset] = str(picture)
+        media.append({"id": f"look-{index}", "asset": asset,
+                      "role": "reference", "modality": "image"})
+    document = {"version": 2, "prompt": "Continue the source.", "duration": 3,
+                "continuation": True, "media": media, "settings": {"seed": 17}}
+    before = deepcopy(document)
+    prepared = prepare_request(normalize_request(document), asset_map=files)
+    job = prepared["job"]
+    frozen = deepcopy(job)
+    snapshot = job["contribution_snapshot"]
+    assert job["passes"] == [{"id": "captured-continuation"}]
+    assert "captured_continuation" in snapshot["document"]["requirement_conditions"]
+    picture = next(owner for owner in job["placed"] if owner["stream"] == "video")
+    assert picture["interval"] == [0, 48]
+    assert picture["source_offset"] == (24 if case == "source-offset" else 0)
+    audio = [owner for owner in job["placed"] if owner["stream"] == "audio"]
+    if case == "silent":
+        assert audio == []
+    else:
+        assert len(audio) == 1
+        assert audio[0]["interval"] == [0, 48 * 2000]
+        assert audio[0]["source_offset"] == (48000 if case == "source-offset" else 0)
+    if case == "whole-audio":
+        grant = next(row for row in job["grants"] if row["stream"] == "audio")
+        assert grant["interval"] == [0, 3 * 48000]
+        assert grant["action"] == "generate" and grant.get("channels", "all") == "all"
+        assert not grant["references"]
+        assert prepared["mask_schedule"]["audio"]["protected_intervals"] == []
+        assert prepared["mask_schedule"]["audio"]["generated_intervals"] == [[0.0, 3.0]]
+
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    inputs = compiled["workflow_inputs"]
+    graph = load_workflow_any(compiled["workflow"]["workflow.py"]["path"]).compile(
+        "api", run_inputs=inputs)
+    assert document == before and job == frozen
+    assert compiled["contribution_snapshot_digest"] == snapshot["digest"]
+    assert compiled["provider_requirements"]["models"] == snapshot["document"]["model_requirements"]
+    assert compiled["provider_requirements"]["nodes"] == snapshot["document"]["node_requirements"]
+    assert graph["935"]["class_type"] == "LoraLoaderModelOnly"
+    assert inputs["source_start"] == (1.0 if case == "source-offset" else 0.0)
+    assert inputs["source_frames"] == 48
+    assert inputs["duration"] == 73 / 24
+    assert compiled["continuation_timing"]["requested_output_frames"] == 72
+    assert compiled["capabilities"]["output_contract"] == "muxed_av_full_timeline"
+    assert compiled["capabilities"]["references"] == references
+    assert {key for key in inputs if key.startswith("reference_")} == {
+        f"reference_{index}" for index in range(references)}
+    # This proves captured admission and compilation, without claiming a
+    # generated soundtrack, native inference or silent-PCM manufacture.
+
+
+@pytest.mark.ffmpeg
+@pytest.mark.parametrize("references", [0, 1, 2])
+def test_cc7d_cpu_prefix_delivery_parity(tmp_path, references):
+    """Compare authored flag forms at the real CPU compile/compose boundary.
+
+    The captured path historically duplicates one image and returns raw tail
+    capacity; the native path binds each image once and trims in the graph.
+    Compare the admitted ownership, effective controls, raw timing and final
+    decoded delivery, not graph byte identity or model inference.
+    """
+    from copy import deepcopy
+    from astrid.packs.h3_av.shared.compose import _decode_exact_pcm
+    from vibecomfy.cli_loader import load_workflow_any
+
+    source = tmp_path / "source.mkv"
+    _av(source, frames=48, color="blue", frequency=440)
+    files = {"source": str(source)}
+    media = [{"id": "prefix", "asset": "source", "role": "timeline",
+              "modality": "video", "at": 0, "range": [0, 2]}]
+    for index in range(references):
+        name = f"look-{index}.png"
+        path = tmp_path / name
+        Image.new("RGB", (32, 32), (50 + index * 80, 20, 130)).save(path)
+        files[name] = str(path)
+        media.append({"id": f"look-{index}", "asset": name,
+                      "role": "reference", "modality": "image"})
+
+    receipts = []
+    for flag in (True, False):
+        name = "flagged" if flag else "placement"
+        raw = {"version": 2, "prompt": "Continue the same prefix.", "duration": 3,
+               "media": deepcopy(media), "settings": {"seed": 17}}
+        if flag:
+            raw["continuation"] = True
+        authored = deepcopy(raw)
+        request = normalize_request(raw)
+        preparation = prepare_request(request, asset_map=files)
+        job = preparation["job"]
+        frozen = deepcopy(job)
+        compiled = compile_preparation(preparation, out_dir=tmp_path / (name + "-compile"))
+        timing = compiled["continuation_timing"]
+        inputs = compiled["workflow_inputs"]
+        graph = load_workflow_any(compiled["workflow"]["workflow.py"]["path"]).compile(
+            "api", run_inputs=inputs)
+        snapshot = job["contribution_snapshot"]
+        captured = "captured_continuation" in snapshot["document"]["requirement_conditions"]
+        # The unchanged explicit captured-route test is the baseline route
+        # oracle. This delivery comparison remains valid when a reviewed
+        # retirement makes the flagged route use the native graph.
+        if captured:
+            assert flag
+            assert graph["935"]["class_type"] == "LoraLoaderModelOnly"
+            assert inputs["source_frames"] == 48 and inputs["duration"] == 73 / 24
+            assert timing["expected_graph_output_frames"] == 82
+            slots = {key for key in inputs if key.startswith("reference_")}
+            assert slots == ({"reference_0", "reference_1"} if references else set())
+            if references == 1:
+                rows = {row["binding"]: row["sha256"]
+                        for row in compiled["managed_assets"]["manifest"]["assets"]}
+                assert rows["reference_0"] == rows["reference_1"]
+        else:
+            assert graph["prefix_context"]["class_type"] == "MiniMaxH3ExistingVideoMaskedContext"
+            assert graph["prefix_context"]["inputs"]["insert_frame"] == 0
+            assert graph["target"]["inputs"]["length"] == 73
+            assert timing["expected_graph_output_frames"] == 72
+            assert {key for key in inputs if key.startswith("reference_")} == {
+                f"reference_{index}" for index in range(references)}
+        assert raw == authored and job == frozen
+        assert compiled["contribution_snapshot_digest"] == snapshot["digest"]
+        assert compiled["provider_requirements"]["models"] == snapshot["document"]["model_requirements"]
+        assert compiled["provider_requirements"]["nodes"] == snapshot["document"]["node_requirements"]
+        assert compiled["capabilities"]["output_contract"] == "muxed_av_full_timeline"
+        assert compiled["capabilities"]["references"] == references
+        assert timing["source_frames"] == 48 and timing["requested_output_frames"] == 72
+        assert timing["requested_new_frames"] == 24 and timing["raw_extension_frames"] == 73
+
+        generated = tmp_path / (name + "-generated.mkv")
+        _av(generated, frames=timing["expected_graph_output_frames"],
+            color="red", frequency=880)
+        composition = compose_candidate(preparation=preparation, source=source,
+                                        generated=generated, out_dir=tmp_path / (name + "-compose"))
+        verification = verify_candidate(preparation=preparation, composition=composition,
+                                        source=source)
+        candidate = Path(composition["candidate"]["path"])
+        assert composition["coverage"]["candidate"]["video"]["frames"] == 72
+        assert verification["preservation"]["status"] == "protected_sample_evidence"
+        assert _sample_digest(candidate, "video", 0, 2) == _sample_digest(source, "video", 0, 2)
+        assert _sample_digest(candidate, "video", 2, 1) == _sample_digest(generated, "video", 2, 1)
+        pcm, channels = _decode_exact_pcm(candidate)
+        source_pcm, source_channels = _decode_exact_pcm(source)
+        standin_pcm, standin_channels = _decode_exact_pcm(generated)
+        assert channels == source_channels == standin_channels
+        boundary = 48 * 2000 * channels * 2
+        total = 72 * 2000 * channels * 2
+        assert len(pcm) == total
+        assert pcm[:boundary] == source_pcm[:boundary]
+        assert pcm[boundary:] == standin_pcm[boundary:total]
+        receipts.append({
+            "placed": job["placed"], "grants": job["grants"],
+            "conditioning": job["conditioning"], "settings": compiled["effective_settings"],
+            "timing": {key: timing[key] for key in (
+                "source_frames", "requested_output_frames", "requested_new_frames",
+                "context_frames", "raw_extension_frames", "generated_capacity_frames", "trim_tail_frames")},
+            "permissions": composition["changed_permissions"],
+            "video": _sample_digest(candidate, "video", 0, 3), "pcm": pcm,
+        })
+        print(f"CC-7d CPU witness {name}: {'captured' if captured else 'native'}, "
+              f"{references} references, {timing['expected_graph_output_frames']} graph frames, 72 delivered")
+    assert receipts[0] == receipts[1]
