@@ -412,6 +412,7 @@ def test_saved_probe_keeps_verified_part_settlement_that_arrives_during_probe(tm
     result = retry_module.retry(timeline, "pc_saved")
     saved = timeline.session.state["pending_changes"]["pc_saved"]
     assert result["status"] == "landed" and result["data"]["publication_id"] == "p2"
+    assert "retry_probe" not in result["record"]
     assert saved["state"] == "landed" and "retry_probe" not in saved
     assert len(saved["settled_parts"]) == 1 and saved["settled_parts"][0]["publication_id"] == "p2"
 

@@ -664,6 +664,8 @@ def retry(timeline, ref, fn=None, *, overwrite=False):
     data = _probe(timeline.session, request)
     _check_saved_probe(owner, record["id"], token)
     result = _interpret_saved_probe(timeline, path, record, part, request, captured_function_list, data)
+    if isinstance(result.get("record"), dict):
+        result["record"].pop("retry_probe", None)
     _finish_saved_probe(owner, record["id"], token, record, result)
     return result
 
