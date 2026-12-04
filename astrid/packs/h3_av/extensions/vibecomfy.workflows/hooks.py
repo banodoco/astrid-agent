@@ -297,7 +297,7 @@ def build(inputs, files, out, *, engine=None, check_runtime=False, publish_sourc
     remote = None
     # Remote live builds publish on the controller and check output tools on the worker.
     if publish_source is not None and not check_runtime and source is not None:
-        handoff = _shared("handoff")._h3_remote_handoff({"job_dir": work.parent}, work)
+        handoff = _shared("handoff")._h3_remote_handoff({"job_dir": work.parent}, work, state=state)
         if handoff is not None:
             remote = facts.remote_build_transport(
                 inputs=handoff["inputs"], descriptor=handoff["descriptor"],
@@ -333,6 +333,8 @@ def after_outputs(job_dir, inputs, files, outputs, *, engine=None, execution_con
     outputs = list(outputs or [])
     if not outputs:
         raise ValueError("h3 after_outputs received no generated output")
+    if execution_context is not None and len(outputs) != 1:
+        raise ValueError("H3 build commitment admits one output role")
     work = _state_dir(job_dir)
     state = stages.load_build_state(work, **({"execution_context": execution_context}
                                             if execution_context is not None else {}))
@@ -383,16 +385,17 @@ def after_outputs(job_dir, inputs, files, outputs, *, engine=None, execution_con
         if "audio" in verification["reference_view"]:
             settled_view["audio"] = verification["reference_view"]["audio"]
     verification["resolved_job_view"] = settled_view
-    facts.write_json_atomic(work / "verify.json", verification)
-    _continuation_take(work, state, composition, facts)
-    paths = [composition["candidate"]["path"], *outputs[1:]]
     build_commitments = None
     if execution_context is not None:
-        # Recheck before returning publication evidence as well as before compose.
-        # A worker-saved context or replacement digest is never consulted.
+        # Reopen with the same host authority before writing settled evidence.
+        # Using the earlier state here would miss a replaced or removed file.
         verify_execution_bundle()
-        commitment = stages.verify_build_execution_context(state, execution_context)
+        reopened = stages.load_build_state(work, execution_context=execution_context)
+        commitment = reopened["verified_build_commitment"]
         build_commitments = {commitment["output_role"]: commitment}
+    facts.write_json_atomic(work / "verify.json", verification)
+    _continuation_take(work, preparation["intent"], composition, facts)
+    paths = [composition["candidate"]["path"], *outputs[1:]]
     return _SettledOutputs(paths, {
         "authority": {key: view[key] for key in (
             "request_digest", "job_digest", "compilation_digest", "contribution_snapshot_digest")},
@@ -400,10 +403,9 @@ def after_outputs(job_dir, inputs, files, outputs, *, engine=None, execution_con
     }, build_commitments=build_commitments)
 
 
-def _continuation_take(work, state, composition, facts) -> None:
+def _continuation_take(work, request, composition, facts) -> None:
     """Record the verified continuation's range or its derivation error."""
     take = _shared("take")
-    request = state["request_object"].value
     if not take.is_continuation(request):
         return
     candidate = Path(composition["candidate"]["path"])

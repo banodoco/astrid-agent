@@ -256,6 +256,24 @@ def test_real_hooks_preserve_commitment_across_controller_and_worker_roots(admit
     assert worker["plan"]["job_digest"] == controller["plan"]["job_digest"]
 
 
+def test_reopened_remote_handoff_rejects_rehashed_outer_intent(tmp_path, monkeypatch):
+    from astrid.packs.h3_av.shared.handoff import _h3_remote_handoff
+    from tests.packs.h3_av.test_remote_prepared_source_handoff import _controller_plan
+
+    plan, _, _, _, _ = _controller_plan(tmp_path, monkeypatch)
+    saved = Path(plan["job_dir"]) / "h3" / stages.STATE_NAME
+    state = json.loads(saved.read_text())
+    state["request"]["prompt"] = "Unrelated remote prompt"
+    state["request_digest"] = normalize_request(state["request"]).digest
+    saved.write_text(json.dumps(state))
+    handoff_dir = tmp_path / "handoff"
+    handoff_dir.mkdir()
+
+    with pytest.raises(ValueError, match="outer request differs from admitted original intent"):
+        _h3_remote_handoff(plan, handoff_dir)
+    assert not list(handoff_dir.iterdir())
+
+
 @pytest.mark.parametrize("mask_kind", ["rectangle", "file"])
 def test_admitted_hook_composition_preserves_protected_pixels_and_returns_computed_identity(
         admitted_build, tmp_path, mask_kind):
@@ -343,6 +361,62 @@ def test_changed_hook_build_is_refused_before_composition(admitted_build, tmp_pa
                                 execution_context=retained.for_role("vibecomfy_run:0"))
 
 
+@pytest.mark.parametrize(("change", "refusal"), [
+    ("extra_output", "one output role"),
+    ("missing_state", "build state is missing"),
+    ("resealed_state", "admitted build commitment"),
+], ids=["extra_output", "missing_state", "resealed_state"])
+def test_h3_hook_checks_admitted_build_through_output_return(admitted_build, tmp_path, monkeypatch, change, refusal):
+    import importlib
+
+    from astrid.core.execution.build_commitment import retain_context
+    from astrid.core.generation import entries
+    from astrid.core.generation.engine_facts import comfyui_facts
+
+    root, state = admitted_build
+    request_file = tmp_path / "request.json"
+    request_file.write_text(json.dumps(state["request"]))
+    hooks = entries.entry_hooks(entries.find_entry("h3"))
+    job = tmp_path / "job"
+    engine = comfyui_facts()
+    built = hooks["build"]({"request": str(request_file), "asset_map": {"source": str(root.parent / "source.mkv")}},
+                           {}, job, engine=engine)
+    retained = retain_context({"build_commitment": built["transport"].build_commitment},
+                              task_id="admitted-task", attempt_id="current-attempt")
+    work = job / "h3"
+    saved = work / stages.STATE_NAME
+    outputs = [state["source"]]
+    if change == "extra_output":
+        outputs.append(state["source"])
+
+    def compose(**kwargs):
+        if change == "extra_output":
+            pytest.fail("composition started with an unadmitted output role")
+        if change == "missing_state":
+            saved.unlink()
+        else:
+            replacement = json.loads(saved.read_text())
+            record = replacement["preparation"]["compiled"]
+            alternate = work / "substituted-compilation.json"
+            alternate.write_bytes(Path(record["manifest_path"]).read_bytes())
+            record["manifest_path"] = str(alternate)
+            _rewrite_manifest(work, replacement, lambda manifest: manifest["workflow_inputs"].update(
+                seed=manifest["workflow_inputs"]["seed"] + 1))
+            changed = stages.load_build_state(work)
+            assert stages.build_commitment_proposal(changed) != built["transport"].build_commitment
+        return {"candidate": {"path": kwargs["generated"]}}
+
+    pack = hooks["after_outputs"].__globals__["_PACK"]
+    monkeypatch.setattr(importlib.import_module(f"{pack}.shared.compose"), "compose_candidate", compose)
+    monkeypatch.setattr(importlib.import_module(f"{pack}.shared.verify"), "verify_candidate", lambda **_: {})
+    monkeypatch.setattr(importlib.import_module(f"{pack}.shared.stages"),
+                        "_settled_reference_view", lambda *_args, **_kwargs: {})
+    with pytest.raises(ValueError, match=refusal):
+        hooks["after_outputs"](job, {}, {}, outputs, engine=engine,
+                                execution_context=retained.for_role("vibecomfy_run:0"))
+    assert not (work / "verify.json").exists()
+
+
 def test_genuine_ordered_child_reloads_under_its_own_admitted_intent(admitted_build, tmp_path):
     """Child compatibility; retained ordered execution is a separate open claim."""
     from astrid.packs.h3_av.shared.spec import sampling_request, sampling_request_document
@@ -356,6 +430,7 @@ def test_genuine_ordered_child_reloads_under_its_own_admitted_intent(admitted_bu
             {"during": [0.5, 1], "area": {"full_frame": True}, "action": "generate"},
         ], "audio": []}, "references": [], "overrides": {},
     })
+    children = []
     for index in range(2):
         document = sampling_request_document(parent, index)
         child = sampling_request(parent, index)
@@ -368,6 +443,14 @@ def test_genuine_ordered_child_reloads_under_its_own_admitted_intent(admitted_bu
         stages.save_build_state(child_root, request=child, document=document, preparation=preparation,
                                 source=source, plan=stages._sealed_plan(compilation, preparation=preparation))
         state = json.loads((child_root / stages.STATE_NAME).read_text())
-        loaded = stages.load_build_state(child_root, execution_context=_context(state, task=f"child-{index}"))
+        context = _context(state, task=f"child-{index}")
+        loaded = stages.load_build_state(child_root, execution_context=context)
         assert loaded["request_object"].digest == child.digest
         assert loaded["preparation"]["intent_digest"] == child.digest
+        children.append((child_root, context))
+
+    (first_root, first_context), (second_root, second_context) = children
+    assert first_context["expected_digest"] != second_context["expected_digest"]
+    for child_root, sibling_context in ((first_root, second_context), (second_root, first_context)):
+        with pytest.raises(ValueError, match="admitted build commitment"):
+            stages.load_build_state(child_root, execution_context=sibling_context)
