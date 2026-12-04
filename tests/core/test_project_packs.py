@@ -432,3 +432,25 @@ def test_fresh_scaffold_declares_current_pack_api_and_is_not_quarantined(configu
     shutil.copytree(result['elements'][0]['snapshot']['root'], staged)
     loaded = load_pack_elements(project_root=staged.parent, extra_pack_roots=(str(staged),))
     assert [e.id for e in loaded if e.root.is_relative_to(staged)] == ['reveal']
+
+
+def test_sweep_122_i6_validation_admission_parity(configured):
+    from astrid.core.pack.validate import validate_pack
+    from astrid.core.element.schema import ElementValidationError
+    root, directory, _ = seed()
+    manifest = directory / "element.yaml"
+    definition = yaml.safe_load(manifest.read_text())
+    definition["description"] = "Valid reveal."
+    manifest.write_text(yaml.safe_dump(definition))
+    errors, _ = validate_pack(root)
+    assert not errors, errors
+    selected = packs.admit_project_pack("realm", "project")
+    prior = copy.deepcopy(configured.rows[("project", selected["documentId"])])
+    definition["description"] = "x" * 501
+    manifest.write_text(yaml.safe_dump(definition))
+    errors, _ = validate_pack(root)
+    with pytest.raises(ElementValidationError) as refusal:
+        packs.admit_project_pack("realm", "project")
+    assert "description" in str(refusal.value) and "500" in str(refusal.value)
+    assert configured.rows[("project", selected["documentId"])] == prior
+    assert errors and any("description" in str(e) and "500" in str(e) for e in errors)
