@@ -155,3 +155,35 @@ def test_engine_facts_positional_compatibility_and_canonical_custom_node_sources
                 if PurePosixPath(source.relative_path).parent.name == "custom_nodes"}
     assert actual == expected
     assert {"ComfyUI-H3-Motion-Context-MultiRef", "ComfyUI-VideoHelperSuite"} <= set(actual)
+
+
+def test_nkd_cache_join_is_exact_and_not_a_worker_checkout(tmp_path):
+    import os
+    import runpy
+    import subprocess
+    from pathlib import PurePosixPath
+
+    import vibecomfy
+
+    root = Path(os.environ.get("ASTRID_VIBECOMFY_CHECKOUT",
+                              Path(vibecomfy.__file__).resolve().parents[1]))
+    from astrid.core.generation.vibecomfy_dependency import VIBECOMFY_ENGINE_REVISION
+
+    expected = VIBECOMFY_ENGINE_REVISION
+    assert subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"],
+                                   text=True).strip() == expected
+    assert Path(vibecomfy.__file__).resolve().is_relative_to(root.resolve())
+    assert hashlib.sha256((root / "custom_nodes.lock").read_bytes()).hexdigest() == "625096e57845631add3a8a4a6ff1b8b6ac5d6ac262f3e6b5042df6505f22801d"
+    for platform in ("linux-x86_64-cu130", "windows-x86_64-cu130"):
+        recipe = load_recipe("comfyui", platform)
+        vibe = next(row for row in recipe.sources if row.name == "vibecomfy")
+        assert vibe.pin.revision == expected
+        assert "ComfyUI-NKD-Basic-Tools" not in {
+            PurePosixPath(row.relative_path).name for row in recipe.sources
+        }
+        assert all("NKD" not in row.name for row in recipe.sources)
+    # Execute the pinned VibeComfy capture-reproduction and consumer tests in
+    # the exact dependency checkout used by the existing focused-proof job.
+    tests = runpy.run_path(str(root / "tests/test_nkd_object_info_cache.py"))
+    tests["test_nkd_capture_reproduces_shipped_cache"](tmp_path / "cache")
+    tests["test_nkd_cache_consumer_preserves_runtime_node_contract"]()

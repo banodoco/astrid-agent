@@ -6,18 +6,18 @@ description: >-
 ---
 # Timeline
 
-A timeline is the single source of truth for a film: what plays when, on which track, with which words and which plan. Work it with three verbs, in a loop:
+A timeline is the film's source of truth: what plays when, on which track, with which words and plan. Work it in a loop:
 
 - **Show** reads it as structure and text: cuts, clips, words, assets, plans, history. Load `timeline-show`.
 - **Visualize** looks at it as pictures and sound, without rendering. Load `timeline-visualize`; for close study of a shot (frame by frame, words against picture, regions, masks, takes) load `timeline-visualize-advanced`.
 - **Edit** changes it through commits, one undo each. Load `timeline-editing`.
 
-Show to find, visualize to see, edit to change, visualize again to check. The quick start below covers the commonest path.
+Show to find, visualize to see, edit to change, then visualize to check. The quick start covers the common path.
 
-Astrid commands here run through the launcher; its path on each OS is in the [astrid-setup skill's Launcher paths](../../setup/docs/SKILL.md#launcher-paths), and the blocks show the Linux path.
+Commands use the launcher; paths by OS are in [astrid-setup: Launcher paths](../../setup/docs/SKILL.md#launcher-paths). Blocks show Linux.
 
-Start with the Astrid skill for the current project. Find timelines with
-`"${XDG_DATA_HOME:-$HOME/.local/share}/astrid/run-astrid" timelines list --recent`; if more than one fits,
+Start with the Astrid skill for this project. Find timelines with
+`"${XDG_DATA_HOME:-$HOME/.local/share}/astrid/run-astrid" timelines list --recent`; if several fit,
 ask the user and name the candidates. Never guess from files. Run SDK scripts
 with the same Python that runs Astrid.
 
@@ -44,8 +44,8 @@ except CommitConflict as err:
 print(r["summary"])
 ```
 
-The function runs on the latest timeline; if someone changed it first,
-`tl.retry` runs the function again on top of their edit.
+The function runs on the latest timeline. If it changed first, `tl.retry`
+runs it again on top of that edit.
 
 ## Create a timeline
 
@@ -56,7 +56,7 @@ from astrid.sdk.timeline.api import Timeline; tl = Timeline.open("<project>", "<
 clips = [("<clip-one>", 0), ("<clip-two>", 4)]; tl.commit(lambda t: [t.add(path, at=at, track="V1") for path, at in clips], label="Add clips", idempotency_key="opening-clips")'
 ```
 
-Add all files in one commit, so one undo removes them. `t.add(path)` imports or reuses media by digest, so importing first is optional.
+Add files in one commit so one undo removes them. `t.add(path)` imports or reuses media by digest; pre-importing is optional.
 From a source checkout, run the CLI as a Python module instead of the launcher; see [running from source](https://github.com/banodoco/astrid-agent/blob/main/docs/setup/run-from-source.md).
 
 ## Look and report
@@ -65,11 +65,13 @@ From a source checkout, run the CLI as a Python module instead of the launcher; 
 "${XDG_DATA_HOME:-$HOME/.local/share}/astrid/run-astrid" timelines visualize <timeline> --project <project> --at 0 --mode inputs
 ```
 
-For a vague span such as "the intro", look first, say what you mean, then edit.
-Report the edit summary, what you looked at, and the editor link. The commit
-result has no link; build it from the ids: `https://astrid.haus/tools/video-editor?project=<project-id>&timeline=<timeline>`
-for an installed setup, or `http://127.0.0.1:5180/tools/video-editor?project=<project-id>&timeline=<timeline>` from a
-source checkout. Render only when asked.
+For a vague span such as "the intro", look first, clarify, then edit. Report the
+edit summary, what you inspected, and the editor link. Build it from the ids:
+`https://astrid.haus/tools/video-editor?project=<project-id>&timeline=<timeline>`
+for installed setups, or `http://127.0.0.1:5180/tools/video-editor?project=<project-id>&timeline=<timeline>`
+from source. Then ask a specific question about it, after every change unless the
+person chose a lighter cadence or said not to. Render when asked, or when they cannot
+use the App.
 
 Load `timeline-narrated` for words, beats, shots, or music beds;
 `timeline-review` when a person approves exact values first; `timeline-series`

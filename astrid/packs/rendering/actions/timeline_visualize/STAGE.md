@@ -59,10 +59,12 @@ the definition `timelines show` and `editorial.pacing` use; a layer edge is
 never a cut), taken once the cut's layers have entered and settled
 (`cut_sample_time`). Explicit `every`/`every_frames` keeps a strict grid. Tiles
 are capped at 120 (thinned evenly, `index.contact.thinned_from`) and labelled
-`#N start–end`, shot name and the words spoken across the cut. Frames default
-to 480x270. `--layer bounds` draws declared element bounds, the presenter face
-box and title/action-safe margins on each tile. Input lanes are not drawn in
-this view, and `columns` defaults to 10 (max 12).
+with one small caption: cut number, start time and (when present) shot name.
+The header contains the timeline title, duration and cut count. Shot and audio
+bands appear only when labeled shots or audio clips are present. Use `--detail`
+to show shot, spoken-word, shot-plan and layer annotations. Frames default to
+480x270. Input lanes are not drawn in this view, and `columns` defaults to 10
+(max 12).
 
 `view=motion` with `cut=N` studies one cut as stills: at most `frame_budget`
 (default 60) frames at 480x270, dense for half a second after the cut-in and

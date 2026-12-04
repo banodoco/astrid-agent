@@ -708,6 +708,72 @@ def _infer_image_mode(
     return "t2i"
 
 
+def _prepare_codex_image_ref(
+    image_ref: Any,
+    *,
+    client: Any | None,
+    project: str | None,
+    project_root: str | Path | None,
+    dry_run: bool,
+) -> tuple[Any, str | None]:
+    """Import a caller-local image before sending it to an executor worker."""
+    import hashlib
+
+    from astrid.core.execution.managed_inputs import managed_file_digest
+
+    try:
+        managed_file_digest(image_ref, "image_ref")
+    except ValueError as exc:
+        invalid_ref = exc
+    else:
+        return image_ref, project
+
+    # Dry runs are read-only and must expose the same input refusal that the
+    # executor would return if given this caller-local path.
+    if dry_run:
+        raise GenerationInputError(str(invalid_ref)) from invalid_ref
+
+    if not isinstance(image_ref, (str, Path)):
+        raise GenerationInputError(str(invalid_ref)) from invalid_ref
+    path = Path(image_ref).expanduser()
+    if not path.is_file():
+        raise GenerationInputError(str(invalid_ref)) from invalid_ref
+    path = path.resolve()
+
+    importer = getattr(getattr(client, "media", None), "import_file", None)
+    if not callable(importer):
+        raise CapabilityPreconditionError(
+            "image_ref is a caller-local file; generation requires a connected Runtime "
+            "client with media.import_file to import it into the project"
+        )
+
+    invoke_out, invoke_project = _resolve_invoke_destination(
+        client=client, out=None, project=project, project_root=project_root,
+    )
+    del invoke_out
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        while chunk := source.read(1024 * 1024):
+            digest.update(chunk)
+    sha256 = digest.hexdigest()
+    idempotency_key = "generation-image-ref-" + sha256
+    imported = importer(project=invoke_project, path=path, idempotency_key=idempotency_key)
+    stored = getattr(imported, "data", None) if getattr(imported, "ok", False) else None
+    if not isinstance(stored, Mapping):
+        error = getattr(imported, "error", None)
+        raise CapabilityInvocationError(
+            f"could not import image_ref {path.name}: "
+            f"{getattr(error, 'message', None) or error or 'no result'}"
+        )
+    try:
+        object_digest = managed_file_digest(stored, "image_ref")
+    except ValueError as exc:
+        raise CapabilityInvocationError(str(exc)) from exc
+    if object_digest != "sha256:" + sha256:
+        raise CapabilityInvocationError(f"imported image_ref {path.name} does not match its digest")
+    return dict(stored), invoke_project
+
+
 _EXPLICIT_ONLY_IMAGE_MODES: frozenset[str] = frozenset(
     {"edit", "inpaint", "outpaint", "upscale"}
 )
@@ -2678,6 +2744,11 @@ class GenerationFacade:
                 resolved_mode,
                 execution,
                 model=model,
+            )
+        if resolved_execution == "codex" and inputs.get("image_ref") is not None:
+            inputs["image_ref"], project = _prepare_codex_image_ref(
+                inputs["image_ref"], client=client, project=project,
+                project_root=project_root, dry_run=dry_run,
             )
         from astrid.core.generation.preflight import (
             require_local_generation_readiness,
