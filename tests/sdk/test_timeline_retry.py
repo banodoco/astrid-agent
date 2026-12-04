@@ -1578,19 +1578,12 @@ def test_retry_returns_history_receipt_when_another_actor_already_landed(monkeyp
     assert timeline.session.submissions == []
 
 
-def test_two_actors_retry_owner_record_and_refused_loser_releases_flight(
-    editing_case, tmp_path, monkeypatch,
-):
+def _two_actor_retry_case(editing_case, tmp_path, monkeypatch):
     daemon, client, project, _ = editing_case
     monkeypatch.setenv("ASTRID_RUNTIME_DATA_ROOT", str(tmp_path / "two-actor-data"))
-
     from astrid.sdk.timeline import Timeline
-    from astrid.sdk.timeline.sync import CommitConflict
     from tests.editing_conformance.test_commit_runtime_m1 import open_client
-    from tests.editing_conformance.test_timeline_clash_back_acceptance_runtime import (
-        _move_commands, _seed_clip,
-    )
-    from astrid_runtime_client import ApiError
+    from tests.editing_conformance.test_timeline_clash_back_acceptance_runtime import _move_commands, _seed_clip
 
     owner = Timeline.open(project, "film", client=client)
     _seed_clip(owner, tmp_path)
@@ -1599,54 +1592,254 @@ def test_two_actors_retry_owner_record_and_refused_loser_releases_flight(
         "handshake", "projects:read", "projects:write", "objects:read", "objects:write",
         "tasks:read", "tasks:write",
     ])
-    peer_client = open_client(daemon, actor="retry-peer", credential=credential)
-    peer = Timeline.open(project, "film", client=peer_client)
-    owner_transport = client._remote._transport._generated
-    original = owner_transport.commit_timeline
-    initial = ApiError(409, "conflict", "initial conflict", details={
-        "status": "conflict", "reason": "guard_changed", "conflicts": [],
-    })
+    peer = Timeline.open(project, "film", client=open_client(daemon, actor="retry-peer", credential=credential))
+    return owner, peer, client, project, commands
 
+
+def _saved_retry_record(timeline, commands, *, label, key):
+    """Capture a pending fixture without deriving it from an unknown wire reply."""
+    error = timeline.session.save_interrupted(
+        commands, base=timeline.session._state()["base"], label=label, key=key,
+        steps=[{"id": "saved-part", "label": label, "intent": "", "tags": [],
+                "command_ordinals": list(range(len(commands))), "patch": []}],
+        merge="fields", reads=[], evaluation={"kind": "list"},
+    )
+    assert error.pending_id
+    return timeline.session._state()["pending_changes"][error.pending_id]
+
+
+def _legacy_retry_flight(timeline, record, key):
+    """An exact pre-lease flight fixture; receipts still come from real Runtime."""
+    from astrid.sdk.timeline.outbox import request_bytes
+    request = retry_module._request(record, record["parts"][record.get("part", 0)])
+    body = {key: copy.deepcopy(value) for key, value in request.items() if key != "imports"}
+    body.update(api_version=1, project_id=timeline.session.project_id,
+                timeline_id=timeline.session.timeline_id, dry_run=False,
+                group_id=request.get("group_id", record["id"]), steps=request.get("steps", []))
+    return {"path": timeline.session.path, "body": request_bytes(body).decode(),
+            "key": key, "logical_key": record["key"], "explicit_key": True,
+            "count": len(body["commands"]), "fence": uuid.uuid4().hex,
+            "pending_id": record["id"], "pending_path": str(timeline.session.outbox.path),
+            "pending_part": record.get("part", 0), "pending_identity": retry_module._part_identity(record),
+            "pending_how": "retry"}
+
+
+def _restore_legacy_retry_flight(timeline, flight, suffix=()):
+    body = json.loads(flight["body"])
+    state = timeline.session._state()
+    state["base"] = {"revision_id": body["base_revision_id"], "publication_id": body["base_publication_id"]}
+    state["pending"] = copy.deepcopy(body["commands"]) + copy.deepcopy(list(suffix))
+    state["flight"] = copy.deepcopy(flight)
+    timeline.session.outbox.write(state)
+
+
+@pytest.mark.parametrize("reply", ["initial_conflict", "losing_refusal"])
+def test_two_actor_old_wire_reply_keeps_unknown_custody(editing_case, tmp_path, monkeypatch, reply):
+    from astrid.sdk.timeline import Timeline
+    from astrid.sdk.timeline._common import TimelineEditError
+    from astrid.sdk.timeline.sync import CommitOutcomeUnknown
+    from astrid_runtime_client import ApiError
+
+    owner, _, client, project, commands = _two_actor_retry_case(editing_case, tmp_path, monkeypatch)
+    generated = client._remote._transport._generated
+    original = generated.commit_timeline
+    details = ({"status": "conflict", "reason": "guard_changed", "conflicts": []}
+               if reply == "initial_conflict" else {"status": "refused"})
+    initial = ApiError(409, "conflict" if reply == "initial_conflict" else "refused",
+                       "initial conflict" if reply == "initial_conflict" else "losing retry refused",
+                       details=details)
+    sent = []
     def refuse_initial(project_id_arg, timeline_id_arg, body, **kwargs):
-        if body.get("label") == "Two actor retry":
-            raise initial
-        return original(project_id_arg, timeline_id_arg, body, **kwargs)
-
-    monkeypatch.setattr(owner_transport, "commit_timeline", refuse_initial)
-    with pytest.raises(CommitConflict) as caught:
+        sent.append((copy.deepcopy(body), kwargs["idempotency_key"]))
+        raise initial
+    monkeypatch.setattr(generated, "commit_timeline", refuse_initial)
+    with pytest.raises(CommitOutcomeUnknown) as caught:
         owner.commit(commands, label="Two actor retry", key="two-actor-retry")
-    pending_id = caught.value.pending_id
+    path = owner.session.outbox.path
+    frozen = path.read_bytes()
+    state = json.loads(frozen)
+    assert caught.value.failure["details"] == details
+    assert json.loads(state["flight"]["body"]) == sent[0][0]
+    assert state["flight"]["key"] == sent[0][1] == "two-actor-retry"
+    assert state["pending"] == commands and not state.get("pending_changes")
+    with pytest.raises(TimelineEditError):
+        owner.pending_drop("two-actor-retry")
+    assert path.read_bytes() == frozen and len(sent) == 1
+    monkeypatch.setattr(generated, "commit_timeline", original)
+    reopened = Timeline.open(project, "film", client=client)
+    accepted = reopened.commit(commands, label="Two actor retry", key="two-actor-retry")
+    assert accepted["receipt"]["idempotency_key"] == sent[0][1]
+    assert json.loads(path.read_bytes())["flight"] is None
+
+
+@pytest.mark.parametrize("claimant_name", ["owner", "peer"])
+def test_saved_retry_competing_owner_is_refused_before_work(
+    editing_case, tmp_path, monkeypatch, claimant_name,
+):
+    from astrid.sdk.timeline._common import TimelineEditError
+
+    owner, peer, client, project, commands = _two_actor_retry_case(editing_case, tmp_path, monkeypatch)
+    record = _saved_retry_record(owner, commands, label="Two actor retry", key="two-actor-retry")
+    pending_id = record["id"]
     assert pending_id
-    monkeypatch.setattr(owner_transport, "commit_timeline", original)
-
-    owner_preview = owner.retry(pending_id)
-    peer_preview = peer.retry(pending_id)
-    assert owner_preview["status"] == peer_preview["status"] == "preview"
     owner_path = owner.session.outbox.path
-    assert peer_preview["_retry_path"] == str(owner_path)
-
-    nested = []
-    refused = ApiError(409, "refused", "losing retry refused", details={"status": "refused"})
-
-    def peer_wins_then_refuse_owner(*args, **kwargs):
-        assert json.loads(owner_path.read_text())["flight"] is not None
-        nested.append(peer.commit(peer_preview))
-        assert nested[0]["receipt"]["receipt_id"]
-        # The peer settles the shared owner record while this owner's flight is
-        # still on disk; this refusal must release only that flight.
-        raise refused
-
-    monkeypatch.setattr(owner.session.client.timelines, "commit", peer_wins_then_refuse_owner)
-    loser = owner.commit(owner_preview)
-
+    claimant, other = (owner, peer) if claimant_name == "owner" else (peer, owner)
+    before_history = client.timelines.history(project, "film", limit=100).data
+    probe = retry_module._probe
+    probes = []
+    def observe(*args):
+        probes.append(1)
+        return probe(*args)
+    monkeypatch.setattr(retry_module, "_probe", observe)
+    preview = claimant.retry(pending_id)
+    assert preview["status"] == "preview"
+    assert preview["_retry_path"] == str(owner_path)
+    snapshots = {timeline.session.outbox.path: timeline.session.outbox.path.read_bytes()
+                 for timeline in (owner, peer)}
+    callbacks = []
+    def forbidden(working):
+        callbacks.append(1)
+        working.move("parent/clip:b", 8)
+    attempts = [lambda: other.retry(pending_id), lambda: other.retry(pending_id, forbidden),
+                lambda: other.commit(preview),
+                lambda: other.session.submit(commands, label="Two actor retry", steps=record["parts"][0]["commit_options"]["steps"],
+                    expected_state=other.session._state(), base=record["parts"][0]["base"],
+                    pending_id=pending_id, pending_path=str(owner_path), pending_part=0,
+                    pending_identity=retry_module._part_identity(record))]
+    for attempt in attempts:
+        with pytest.raises(TimelineEditError):
+            attempt()
+        assert callbacks == [] and probes == [1]
+        assert all(path.read_bytes() == raw for path, raw in snapshots.items())
+    nested = [claimant.commit(preview)]
+    assert nested[0]["receipt"]["receipt_id"]
     state = json.loads(owner_path.read_text())
     saved = state["pending_changes"][pending_id]
     assert state["flight"] is None
     assert saved["state"] == "landed"
     assert saved["receipts"] == [nested[0]["receipt"]["receipt_id"]]
-    monkeypatch.setattr(owner_transport, "commit_timeline", original)
+    loser = other.retry(pending_id)
     assert loser["status"] == "landed"
     assert loser["data"]["receipt"]["receipt_id"] == nested[0]["receipt"]["receipt_id"]
+    after_history = client.timelines.history(project, "film", limit=100).data
+    assert len(after_history["items"]) == len(before_history["items"]) + 1
+
+
+def test_two_actors_retry_owner_record_and_refused_loser_releases_flight(
+    editing_case, tmp_path, monkeypatch,
+):
+    # Lead #7425306782 split: this is legacy durable-winner recovery. A newly
+    # competing caller is refused in the separate test above. The original
+    # status-only failures remain unknown in their own exact-input controls.
+    owner, peer, client, project, commands = _two_actor_retry_case(editing_case, tmp_path, monkeypatch)
+    record = _saved_retry_record(owner, commands, label="Two actor retry", key="two-actor-retry")
+    pending_id = record["id"]
+    assert pending_id
+    owner_path = owner.session.outbox.path
+    legacy_flight = _legacy_retry_flight(owner, record, "legacy-losing-retry")
+    peer_preview = peer.retry(pending_id)
+    assert peer_preview["status"] == "preview"
+    assert peer_preview["_retry_path"] == str(owner_path)
+    sent = []
+    actual_submit = peer.session.client.timelines.commit
+
+    def observe_actual_request(project_id, timeline_id, body, **kwargs):
+        sent.append(copy.deepcopy(body))
+        return actual_submit(project_id, timeline_id, body, **kwargs)
+
+    monkeypatch.setattr(peer.session.client.timelines, "commit", observe_actual_request)
+    nested = [peer.commit(peer_preview)]
+    assert sent == [json.loads(legacy_flight["body"])]
+    assert nested[0]["receipt"]["receipt_id"]
+    # Restore a pre-lease crash snapshot alongside the genuine durable winner.
+    # This fixture is not permission to start overlapping new retry operations.
+    _restore_legacy_retry_flight(owner, legacy_flight)
+    assert json.loads(owner_path.read_text())["flight"] is not None
+    before_history = client.timelines.history(project, "film", limit=100).data
+    monkeypatch.setattr(owner.session.client.timelines, "commit",
+                        lambda *args, **kwargs: pytest.fail("re-sent legacy losing request"))
+    loser = owner.retry(pending_id)
+    state = json.loads(owner_path.read_text())
+    saved = state["pending_changes"][pending_id]
+    assert state["flight"] is None
+    assert saved["state"] == "landed"
+    assert saved["receipts"] == [nested[0]["receipt"]["receipt_id"]]
+    assert loser["status"] == "landed"
+    assert loser["data"]["receipt"]["receipt_id"] == nested[0]["receipt"]["receipt_id"]
+    assert client.timelines.history(project, "film", limit=100).data == before_history
+
+
+@pytest.mark.parametrize("changed", ["body", "identity", "owner_path", "receipt_hash", "publisher"])
+def test_legacy_winner_does_not_release_an_unmatched_flight(
+    editing_case, tmp_path, monkeypatch, changed,
+):
+    owner, peer, _, _, commands = _two_actor_retry_case(editing_case, tmp_path, monkeypatch)
+    record = _saved_retry_record(owner, commands, label="Legacy guarded recovery", key="legacy-guarded")
+    legacy_flight = _legacy_retry_flight(owner, record, "legacy-loser")
+    winner = peer.commit(peer.retry(record["id"]))
+    assert winner["receipt"]["receipt_id"]
+    _restore_legacy_retry_flight(owner, legacy_flight)
+    state = owner.session._state()
+    if changed == "body":
+        body = json.loads(state["flight"]["body"])
+        body["commands"][0]["args"]["on"] = 999
+        state["flight"]["body"] = json.dumps(body)
+    elif changed == "identity":
+        state["flight"]["pending_identity"] = "another-part"
+    elif changed == "owner_path":
+        state["flight"]["pending_path"] = str(peer.session.outbox.path)
+    elif changed == "receipt_hash":
+        state["pending_changes"][record["id"]]["settled_parts"][0]["receipt"]["request_hash"] = "wrong"
+    else:
+        state["pending_changes"][record["id"]]["settled_parts"][0]["receipt"]["result"]["publisher"] = "another-actor"
+    owner.session.outbox.write(state)
+    frozen = owner.session.outbox.path.read_bytes()
+    monkeypatch.setattr(owner.session.client.timelines, "commit", lambda *a, **k: pytest.fail("re-sent losing flight"))
+    assert retry_module._recover_saved_winner(owner, owner.session.outbox.path, record) is None
+    assert owner.session.outbox.path.read_bytes() == frozen
+
+
+@pytest.mark.parametrize("legacy_part", [False, True])
+def test_saved_foreign_retry_recovers_ack_after_owner_close_failure(
+    editing_case, tmp_path, monkeypatch, legacy_part,
+):
+    from astrid.sdk.timeline.outbox import Outbox
+
+    owner, peer, client, project, commands = _two_actor_retry_case(editing_case, tmp_path, monkeypatch)
+    record = _saved_retry_record(owner, commands, label="Owner close failure", key="owner-close")
+    owner_path = owner.session.outbox.path
+    original_write = Outbox.write
+    failures = []
+
+    def fail_owner_close_once(box, state):
+        saved = state.get("pending_changes", {}).get(record["id"], {})
+        if box.path == owner_path and saved.get("state") == "landed" and not failures:
+            failures.append(True)
+            raise OSError("owner close fsync failed after acceptance")
+        return original_write(box, state)
+
+    monkeypatch.setattr(Outbox, "write", fail_owner_close_once)
+    result = peer.commit(peer.retry(record["id"]))
+    assert result["receipt"]["receipt_id"] and failures == [True]
+    saved = owner.session.outbox.read()["pending_changes"][record["id"]]
+    assert saved["state"] == "pending" and saved["retry_probe"]["phase"] == "commit"
+    assert peer.session.outbox.read()["flight"] is None
+    if legacy_part:
+        with peer.session.outbox.locked():
+            state = peer.session._state()
+            next(ack for ack in state["acknowledged"].values()
+                 if ack.get("pending_id") == record["id"]).pop("pending_part")
+            peer.session.outbox.write(state)
+    before = client.timelines.history(project, "film", limit=100).data
+    monkeypatch.setattr(peer.session.client.timelines, "commit", lambda *a, **k: pytest.fail("re-sent acknowledged retry"))
+    recovered = peer.retry(record["id"])
+    assert recovered["status"] == "landed"
+    assert recovered["data"]["receipt"] == result["receipt"]
+    saved = owner.session.outbox.read()["pending_changes"][record["id"]]
+    assert saved["state"] == "landed" and "retry_probe" not in saved
+    assert saved["receipts"] == [result["receipt"]["receipt_id"]]
+    assert client.timelines.history(project, "film", limit=100).data == before
+
 
 
 def test_retry_replays_landed_multipart_prefix_then_lands_suffix(

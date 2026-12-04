@@ -58,6 +58,20 @@ class _CommitFailure(TimelineEditError):
         self.failure = copy.deepcopy(failure)
         self.code = failure.get("code")
         self.details = copy.deepcopy(failure.get("details") or {})
+        # Preserve the raw Runtime failure/pending record while exposing the
+        # old-Runtime terminal classification to SDK callers.
+        if "outcome" not in self.details:
+            status = self.details.get("status")
+            if status in ("invalid", "refused"):
+                self.details["outcome"] = "refused"
+            elif status == "conflict":
+                base, current = self.details.get("base"), self.details.get("current")
+                keys = ("revision_id", "publication_id")
+                if (isinstance(base, dict) and isinstance(current, dict)
+                        and all(isinstance(pair.get(key), str) and pair[key]
+                                for pair in (base, current) for key in keys)
+                        and any(base[key] != current[key] for key in keys)):
+                    self.details["outcome"] = "moved"
         self.pending_id = pending_id
         self.clash = copy.deepcopy(clash)
         from ._commit_wording import present_failure
@@ -109,6 +123,7 @@ class _CommitFailure(TimelineEditError):
         super().__init__(message)
 
 
+
 class CommitConflict(_CommitFailure):
     """A Runtime conflict that may be resolved by retrying the edit."""
 
@@ -124,11 +139,13 @@ class _OutboxChanged(TimelineEditError):
 class CommitOutcomeUnknown(TimelineEditError, WorkspaceClientError):
     """A sent request whose outcome cannot yet be verified."""
 
-    def __init__(self, cause, *, key=None):
+    def __init__(self, cause, *, key=None, wire_outcome=None, dry_run=False):
         from ._commit_wording import present_failure
 
         failure = {"code": getattr(cause, "code", type(cause).__name__),
                    "message": str(cause), "details": copy.deepcopy(getattr(cause, "details", {}))}
+        if wire_outcome is not None:
+            failure["details"]["outcome"] = wire_outcome
         self.failure = failure
         self.presentation = present_failure(failure, unknown=True)
         self.headline = self.presentation["headline"]
@@ -136,12 +153,18 @@ class CommitOutcomeUnknown(TimelineEditError, WorkspaceClientError):
         self.fix = self.presentation["fix"]
         self.outcome = "unknown"
         self.cause = self.presentation["cause"]
-        if key:
+        if dry_run:
+            self.headline = 'The preview could not be verified; nothing was committed'
+            self.detail = 'The exact preview request is saved for retry.'
+            self.fix = 'Call tl.commit(dry_run=True) again to confirm the saved preview.'
+            self.presentation.update(headline=self.headline, detail=self.detail, fix=self.fix)
+        elif key:
             self.fix = f'Call tl.commit(key="{key}") again with no other arguments to confirm the saved request.'
             self.presentation["fix"] = self.fix
         message = f"{self.headline}. {self.fix}"
         WorkspaceClientError.__init__(self, 0, "timeline_outcome_unknown", message,
                                       {**self.presentation, "cause": failure})
+
 
 
 class PreviewUnanswered(CommitOutcomeUnknown):
@@ -222,17 +245,59 @@ def _pin(value):
     return {key: value[key] for key in ("revision_id", "publication_id")}
 
 
+_UNAVAILABLE_REASONS = frozenset({"head_busy", "runtime_unavailable", "dependency_unavailable"})
+
+
+def _uncertain_wire_failure(exc, body):
+    """Return unavailable/unknown when a reply must not release request custody.
+
+    A reply without an attributable outcome cannot authorize a fresh request.
+    Typed but contradictory or unverifiable replies are also unknown.
+    """
+    details = getattr(exc, "details", {})
+    if not isinstance(details, dict):
+        return "unknown"
+    outcome = details.get("outcome")
+    status = details.get("status")
+    reason = details.get("reason")
+    code = getattr(exc, "code", None)
+    if (("outcome" in details and not isinstance(outcome, str))
+            or ("status" in details and not isinstance(status, str))
+            or ("reason" in details and not isinstance(reason, str))):
+        return "unknown"
+    if outcome is None:
+        return "unknown"
+    # R17 cannot attribute authored-guard origin to a provider. A terminal
+    # dependency_changed claim therefore cannot release request custody.
+    if outcome == "refused" and reason == "dependency_changed":
+        return "unknown"
+    if outcome == "unavailable" and status in (None, "refused") and (reason is None or reason in _UNAVAILABLE_REASONS):
+        return "unavailable"
+    if (outcome == "refused" and ("status" not in details or status in ("refused", "invalid"))
+            and ("reason" not in details or isinstance(reason, str))
+            and reason not in _UNAVAILABLE_REASONS
+            and not (isinstance(code, str) and code in _UNAVAILABLE_REASONS)):
+        return None
+    if (outcome == "moved" and status == "conflict" and reason not in _UNAVAILABLE_REASONS
+            and not (isinstance(code, str) and code in _UNAVAILABLE_REASONS)):
+        current = details.get("current")
+        keys = ("revision_id", "publication_id")
+        base = {"revision_id": body.get("base_revision_id"),
+                "publication_id": body.get("base_publication_id")}
+        claimed_base = details.get("base", base)
+        if (all(isinstance(base[key], str) and base[key] for key in keys)
+                and isinstance(claimed_base, dict)
+                and all(claimed_base.get(key) == base[key] for key in keys)
+                and isinstance(current, dict) and all(isinstance(current.get(key), str) and current[key] for key in keys)
+                and {key: current[key] for key in keys} != base):
+            return None
+    return "unknown"
+
+
+
 def _terminal_function_conflict(details, body, flight):
-    evaluation = flight.get("evaluation") or {}
-    if evaluation.get("kind") != "function" or details.get("status") != "conflict":
-        return False
-    # Provider admission can fail before reading the head or while validating
-    # the original request. Dependency failures during replay may be resolved
-    # by evaluating the function on the newer head.
-    current = details.get("current")
-    base = {"revision_id": body.get("base_revision_id"), "publication_id": body.get("base_publication_id")}
-    return (details.get("reason") == "dependency_changed"
-            and (current is None or current == base))
+    # Same-head dependency failures have no trusted provider provenance.
+    return False
 
 
 def _terminal_refusal(failure, *, timeline_id, project_id):
@@ -245,17 +310,8 @@ def _terminal_refusal(failure, *, timeline_id, project_id):
 
 def _save_pending_or_refuse(session, failure, body, flight, dry_run, idempotency_key, release_conflict):
     details = failure["details"]
-    if _terminal_function_conflict(details, body, flight):
-        with session.outbox.locked():
-            state = session._state()
-            if state["flight"] == flight:
-                session._flight_body(state, flight, idempotency_key, dry_run)
-                _release_preview(state, flight, refused=True)
-                for field in ("rationale", "group_id", "media_input", "media_imports"):
-                    state.pop(field, None)
-                session.outbox.write(state)
-        raise _terminal_refusal(failure, timeline_id=session.timeline_id, project_id=session.project_id)
     return release_conflict or details.get("status") != "conflict"
+
 
 
 def _native_command(command):
@@ -356,7 +412,7 @@ def _save_enrichment(session, record, field, value):
         state = session._state()
         saved = state.get("pending_changes", {}).get(record["id"])
         if (saved is None or saved.get("id") != record.get("id")
-                or saved.get("state") != "pending"
+                or saved.get("state") != "pending" or "retry_probe" in saved
                 or saved.get("rev") != record.get("rev")
                 or _part_identity(saved) != _part_identity(record)):
             return copy.deepcopy(saved or record)
@@ -433,6 +489,7 @@ def _settle_pending(record, *, expected_part, actor_id, publication_id, how, bas
     if (expected_part is None or index != expected_part or receipt_id in record.get("receipts", [])
             or (expected_identity is not None and _part_identity(record) != expected_identity)):
         return False
+    record.pop("retry_probe", None)
     record.setdefault("settled_parts", []).append({"part": index, "identity": _part_identity(record),
                                                   "receipt_id": receipt_id, "publication_id": publication_id,
                                                   "receipt": copy.deepcopy(receipt)})
@@ -466,6 +523,7 @@ def _retry_conflict(record, replacement, *, expected_part=None, expected_identit
     if (record is None or record.get("state") != "pending"
             or (expected_part is not None and record.get("part", 0) != expected_part)):
         raise TimelineEditError("saved edit is unavailable or has advanced; original flight retained")
+    record.pop("retry_probe", None)
     index = record.get("part", 0)
     record.setdefault("versions", []).append({key: copy.deepcopy(record.get(key))
                                                for key in ("failure", "head", "diff", "attempts", "flight", "parts", "part", "label", "origin")})
@@ -517,7 +575,11 @@ class TimelineSession:
                     from ._pending import migrate
                     if migrate(state):
                         session.outbox.write(state)
-                    if state["pending"] or state["flight"] is not None:
+                    saved = state.get("pending_changes", {})
+                    marked = (isinstance(saved, dict) and any(
+                        isinstance(record, dict) and "retry_probe" in record
+                        for record in saved.values()))
+                    if state["pending"] or state["flight"] is not None or marked:
                         session._state()
                         if base is not None and state["base"] != base:
                             raise TimelineEditError("pending intent belongs to a different original base")
@@ -961,7 +1023,7 @@ class TimelineSession:
     def save_interrupted(self, commands, *, base, label, steps, merge, reads, key, evaluation,
                          failure=None, release_flight=None, release_dry_run=False,
                          pending_id=None, pending_path=None, pending_part=None, pending_identity=None,
-                         via='python'):
+                         via='python', _retry_lease=None):
         """Save captured intent without changing another writer's queue or flight."""
         from ._pending import clash, snapshot
 
@@ -1010,6 +1072,12 @@ class TimelineSession:
             if matches:
                 replacement = record
                 record = matches[0]
+                if "retry_probe" in record:
+                    from .retry import _checked_lease, SavedRetryOutcomeUnknown
+                    if _retry_lease is None:
+                        raise SavedRetryOutcomeUnknown()
+                    _checked_lease(self, target_outbox.path, target, record, token=_retry_lease,
+                                   phases={"function", "commit"})
                 _retry_conflict(record, replacement, expected_part=pending_part, expected_identity=pending_identity,
                                 request_identity=release_flight.get("fence") if owned else None)
             else:
@@ -1037,30 +1105,35 @@ class TimelineSession:
                idempotency_key=None, dry_run=False, expected_state, base=None, evaluation=None,
                pending_id=None, pending_path=None, pending_part=None, pending_how="retry", group_id=None,
                pending_identity=None,
-               logical_key=None, rationale=None, imports=(), via="python"):
+               logical_key=None, rationale=None, imports=(), via="python", _retry_lease=None):
         """Freeze an already captured v2 batch, without recapturing its guards.
 
         A replacement is allowed only after an explicit conflict. Transport
         retries use flush(), which retains the entire original request.
         """
-        if pending_id is not None:
-            owner = self.outbox if not pending_path or Path(pending_path).resolve() == self.outbox.path.resolve() else Outbox(Path(pending_path))
-            with owner.locked():
-                owner_state = owner.read()
-                saved = owner_state.get("pending_changes", {}).get(pending_id)
-                if saved is None or saved.get("state") != "pending" or saved.get("part", 0) != pending_part:
-                    raise TimelineEditError("saved edit is unavailable or has advanced; original flight retained")
-                if pending_identity is not None and _part_identity(saved) != pending_identity:
-                    raise TimelineEditError("saved edit changed; original flight retained")
-                pending_identity = _part_identity(saved)
         commands = [_native_command(command) for command in commands]
         options = {"label": label, "steps": copy.deepcopy(steps), "merge": merge}
         if reads is not None:
             options["reads"] = copy.deepcopy(reads)
 
         def prepare(state):
+            nonlocal pending_identity
             if state != expected_state:
                 raise _OutboxChanged("outbox changed during evaluation; nothing was submitted")
+            if pending_id is not None:
+                from .retry import _lease_context, _checked_lease, SavedRetryOutcomeUnknown
+                _, owner_state, saved = _lease_context(self, pending_path or self.outbox.path, pending_id, state)
+                if saved.get("state") != "pending" or saved.get("part", 0) != pending_part:
+                    raise TimelineEditError("saved edit is unavailable or has advanced; original flight retained")
+                if pending_identity is not None and _part_identity(saved) != pending_identity:
+                    raise TimelineEditError("saved edit changed; original flight retained")
+                if "retry_probe" in saved:
+                    marker = _checked_lease(self, pending_path or self.outbox.path, owner_state, saved,
+                                            token=_retry_lease)
+                    if marker.get("phase") != "completed" and (
+                            _retry_lease is None or marker.get("phase") not in {"function", "commit"}):
+                        raise SavedRetryOutcomeUnknown()
+                pending_identity = _part_identity(saved)
             if state["pending"] or state["flight"] is not None:
                 if state.get("conflict", {}).get("details", {}).get("status") != "conflict":
                     raise TimelineEditError("retry the original in-flight request before another edit")
@@ -1102,14 +1175,35 @@ class TimelineSession:
                             or evaluation.get("kind") != "function"
                             or evaluation.get("count", 0) >= 3)
         return self._flush(idempotency_key=idempotency_key, dry_run=dry_run, via=via, prepare=prepare,
-                           release_conflict=release_conflict)
+                           release_conflict=release_conflict,
+                           _retry_path=pending_path if pending_id else None, _retry_lease=_retry_lease)
 
     def _flush(self, *, idempotency_key=None, dry_run=False, via="python", prepare=None,
-               release_conflict=False, expected_flight=None):
+               release_conflict=False, expected_flight=None, _retry_path=None, _retry_lease=None):
+        from .retry import (_checked_lease, _completed_result, _lease_context,
+                            _recover_completed_preview, _refused, _stage_saved_lease,
+                            _store_completed_lease, _validate_saved_flight, SavedRetryOutcomeUnknown)
+
         with self.outbox.locked():
+            current = self._state().get("flight") or {}
+            target_path = _retry_path or current.get("pending_path")
+        with _retry_outbox_locks(self.outbox, target_path):
             state = self._state()
+            live_path = _retry_path or (state.get("flight") or {}).get("pending_path")
+            if Path(live_path or self.outbox.path).resolve() != Path(target_path or self.outbox.path).resolve():
+                raise _OutboxChanged("retry owner changed before staging; original flight retained")
             if expected_flight is not None and state["flight"] != expected_flight:
                 return None
+            previous = state.get("flight")
+            if isinstance(previous, dict) and previous.get("pending_id"):
+                _, owner_state, saved = _lease_context(
+                    self, target_path or self.outbox.path, previous["pending_id"], state)
+                if (saved.get("retry_probe") or {}).get("phase") == "completed":
+                    marker = _checked_lease(self, target_path or self.outbox.path, owner_state, saved,
+                                            phases={"completed"})
+                    recovered = _completed_result(saved, marker)
+                    _recover_completed_preview(self, target_path or self.outbox.path, state, saved, marker)
+                    return recovered
             if prepare is not None:
                 prepare(state)
             flight = state["flight"]
@@ -1173,8 +1267,13 @@ class TimelineSession:
                 elif state.get('media_imports'):
                     flight['imports'] = copy.deepcopy(state['media_imports'])
                 state["flight"] = flight
+                if flight.get("pending_id") is not None:
+                    _stage_saved_lease(self, target_path or self.outbox.path, state, flight,
+                                       token=_retry_lease, new=True)
                 self.outbox.write(state)
             body = self._flight_body(state, flight, idempotency_key, dry_run)
+            if confirmed and flight.get("pending_id") is not None:
+                _stage_saved_lease(self, target_path or self.outbox.path, state, flight)
             if "fence" not in flight:  # Preserve requests persisted before fencing was added.
                 flight["fence"] = uuid.uuid4().hex
                 self.outbox.write(state)
@@ -1185,30 +1284,75 @@ class TimelineSession:
             ))
         except Exception as exc:
             details = getattr(exc, "details", {})
-            if isinstance(details, dict) and details.get("status") in {"conflict", "refused", "invalid"}:
+            uncertain = _uncertain_wire_failure(exc, body)
+            if uncertain:
+                raise CommitOutcomeUnknown(exc, key=_display_key(flight),
+                                           wire_outcome="unavailable" if uncertain == "unavailable" else None,
+                                           dry_run=dry_run) from exc
+            if (isinstance(details, dict) and (details.get("status") in {"conflict", "refused", "invalid"}
+                                               or details.get("outcome") == "refused")):
                 failure = {"code": getattr(exc, "code", "conflict"), "message": str(getattr(exc, "message", exc)), "details": details}
                 save_pending = _save_pending_or_refuse(self, failure, body, flight, dry_run, idempotency_key, release_conflict)
-                if dry_run and save_pending:
-                    # A refused preview changed nothing in the Runtime. It is
-                    # reported, never saved as a pending record to clear later.
+                if (dry_run and save_pending and not flight.get("pending_id")
+                        and details.get("outcome") == "refused"):
+                    from ._pending import snapshot
+                    record = None
                     with self.outbox.locked():
                         state = self._state()
                         if state["flight"] == flight:
                             self._flight_body(state, flight, idempotency_key, dry_run)
+                            saved_flight = copy.deepcopy(flight)
+                            saved_flight.pop("logical_key", None)
+                            saved_flight["explicit_key"] = False
+                            record = snapshot(state, saved_flight, failure)
+                            record["flight"] = None
+                            state.setdefault("pending_changes", {})[record["id"]] = record
+                            _release_preview(state, flight, refused=True)
+                            state["pending"] = []  # The snapshot includes any dependent suffix.
+                            for field in ("rationale", "group_id", "media_input", "media_imports"):
+                                state.pop(field, None)
+                            self.outbox.write(state)
+                    raise CommitRefused(failure, timeline_id=self.timeline_id, project_id=self.project_id,
+                                        label=body.get("label"),
+                                        pending_id=record["id"] if record else None) from exc
+                if dry_run and save_pending:
+                    target_path = flight.get("pending_path") if flight.get("pending_id") else None
+                    with _retry_outbox_locks(self.outbox, target_path):
+                        state = self._state()
+                        if state["flight"] == flight:
+                            self._flight_body(state, flight, idempotency_key, dry_run)
+                            if flight.get("pending_id") is not None:
+                                owner, owner_state, saved = _lease_context(
+                                    self, target_path or self.outbox.path, flight["pending_id"], state)
+                                _validate_saved_flight(self, target_path or self.outbox.path,
+                                                       owner_state, saved, flight)
+                                completed = _refused(saved, failure, details)
+                                if details.get("status") == "conflict":
+                                    completed.update(status="re_derive",
+                                                     summary="The saved preview conflicts with the current timeline; "
+                                                             "re-run the original edit function and review it.",
+                                                     next=f'tl.retry({saved["id"]!r}, your_function)')
+                                _store_completed_lease(saved["retry_probe"], completed)
+                                if owner is not self.outbox:
+                                    owner.write(owner_state)
                             _release_preview(state, flight, refused=True)
                             self.outbox.write(state)
                     error_type = CommitConflict if details.get("status") == "conflict" else CommitRefused
                     raise error_type(failure, fixed_list=release_conflict and details.get("status") == "conflict",
                                      timeline_id=self.timeline_id, project_id=self.project_id,
-                                     label=body.get("label")) from exc
+                                     label=body.get("label"), pending_id=flight.get("pending_id")) from exc
                 record = None
                 external_conflict = None
                 settled = None
-                target_path = flight.get("pending_path") if save_pending and flight.get("pending_id") else None
+                target_path = flight.get("pending_path") if flight.get("pending_id") else None
                 with _retry_outbox_locks(self.outbox, target_path):
                     state = self._state()
                     if state["flight"] == flight:
                         self._flight_body(state, flight, idempotency_key, dry_run)
+                        if flight.get("pending_id") is not None:
+                            _, owner_state, saved = _lease_context(self, target_path or self.outbox.path,
+                                                                  flight["pending_id"], state)
+                            _validate_saved_flight(self, target_path or self.outbox.path, owner_state, saved, flight)
                         if save_pending:
                             from ._pending import snapshot
                             replacement = snapshot(state, flight, failure)
@@ -1284,30 +1428,37 @@ class TimelineSession:
                                      pending_id=record["id"] if record else None,
                                      retry_clash=bool(details.get("status") == "conflict" and flight.get("pending_id") and record),
                                      clash=(record.get("clash") or clash(record)) if record and not settled else None) from exc
-            if dry_run and isinstance(exc, (WorkspaceClientError, OSError, TimeoutError)):
-                # A preview that got no answer, or an error answer, cannot have
-                # landed: there is nothing to confirm later, and keeping it would
-                # block every commit. A reply that cannot be parsed or verified
-                # is kept, exactly as for a real commit.
-                with self.outbox.locked():
-                    state = self._state()
-                    if state["flight"] == flight:
-                        self._flight_body(state, flight, idempotency_key, dry_run)
-                        _release_preview(state, flight)
-                        self.outbox.write(state)
-                raise PreviewUnanswered(exc) from exc
-            raise CommitOutcomeUnknown(exc, key=_display_key(flight)) from exc  # Keep the durable flight byte-for-byte retryable.
+            raise CommitOutcomeUnknown(exc, key=_display_key(flight), dry_run=dry_run) from exc
         try:
             data, receipt = _ack(result, body, flight, self.identity)
         except TimelineEditError as exc:
             raise CommitOutcomeUnknown(exc, key=_display_key(flight)) from exc
+        presented = self._present(result, data, receipt, imports=flight.get('imports', ()),
+                                  confirmed=confirmed, label=body.get("label"))
         external_close = None
-        with self.outbox.locked():
+        with _retry_outbox_locks(self.outbox, flight.get("pending_path")):
             state = self._state()
             # A duplicate send may finish after another send acknowledged this
             # prefix and even started the next flight. Its response is read-only.
             if state["flight"] == flight:
                 self._flight_body(state, flight, idempotency_key, dry_run)
+                owner_matches = True
+                if flight.get("pending_id") is not None:
+                    try:
+                        owner, owner_state, saved = _lease_context(
+                            self, flight.get("pending_path") or self.outbox.path, flight["pending_id"], state)
+                        _validate_saved_flight(self, flight.get("pending_path") or self.outbox.path,
+                                               owner_state, saved, flight)
+                    except SavedRetryOutcomeUnknown:
+                        if dry_run:
+                            raise
+                        # The verified receipt still acknowledges this exact
+                        # caller flight. It cannot settle a replaced owner part.
+                        owner_matches = False
+                    if dry_run:
+                        _store_completed_lease(saved["retry_probe"], presented)
+                        if owner is not self.outbox:
+                            owner.write(owner_state)
                 if not dry_run:
                     external_pending = (flight.get('pending_id') is not None
                                         and flight.get('pending_path') is not None
@@ -1339,7 +1490,7 @@ class TimelineSession:
                 state["flight"] = None
                 state.pop("conflict", None)
                 pending_id = flight.get("pending_id")
-                if pending_id is not None and not dry_run:
+                if pending_id is not None and not dry_run and owner_matches:
                     target_path = flight.get("pending_path")
                     if target_path is not None and target_path != str(self.outbox.path):
                         external_close = (target_path, pending_id, flight.get("pending_how", "retry"))
@@ -1361,10 +1512,12 @@ class TimelineSession:
             target_path, pending_id, how = external_close
             try:
                 target_outbox = Outbox(Path(target_path))
-                with target_outbox.locked():
+                with _retry_outbox_locks(self.outbox, target_path):
+                    self._state()
                     target = target_outbox.read()
                     record = target.get("pending_changes", {}).get(pending_id) if isinstance(target, dict) else None
                     if record is not None and record.get("state") == "pending":
+                        _validate_saved_flight(self, target_path, target, record, flight)
                         _settle_pending(record, expected_part=flight.get("pending_part"), actor_id=self.identity["actor_id"],
                                         publication_id=receipt["receipt_id"], expected_identity=(flight.get("pending_identity")
                                                 if _legacy_request_matches(record, flight, self) else flight.get("pending_identity") or ""), how=how,
@@ -1373,8 +1526,8 @@ class TimelineSession:
                         target_outbox.write(target)
             except Exception:  # noqa: BLE001 - the accepted receipt stands if local close bookkeeping fails
                 pass
-        return self._present(result, data, receipt, imports=flight.get('imports', ()),
-                             confirmed=confirmed, label=body.get("label"))
+        return presented
+
 
     def _present(self, result, data, receipt, *, imports=(), replayed=False, confirmed=False, label=None):
         result = copy.deepcopy(result)

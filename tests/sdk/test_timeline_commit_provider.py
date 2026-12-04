@@ -271,7 +271,7 @@ def trim_document():
     for rows in (payload["clips"], payload["config"]["clips"]):
         rows[0].update(at=1, **{"from": 2, "to": 6, "speed": 2, "hold": 17})
     payload["registry"] = copy.deepcopy(payload["registry"])
-    payload["registry"]["assets"]["picture"].update(type="image", duration=10)
+    payload["registry"]["assets"]["picture"].update(type="video", duration=10)
     document["parent_revision"]["content_digest"] = _digest(payload)
     return document
 
@@ -444,6 +444,21 @@ def test_original_capture_claims_are_verified_before_refresh():
     assert error.value.failure["details"]["reason"] == "dependency_changed"
     assert error.value.failure["details"]["status"] == "conflict"
     assert len(realm.accepted) == 1
+
+
+def test_original_guard_provenance_reaches_rejection_without_changing_failure():
+    realm = DetachedRealm()
+    command = realm.move()
+    guard_key = next(iter(command['expect']))
+    command['expect'][guard_key] = {'state': 'present', 'value': 999}
+    head = detached(realm.head)
+    with pytest.raises(CommitRejected) as caught:
+        realm.call([command])
+    assert caught.value.failure['details']['reason'] == 'dependency_changed'
+    assert caught.value.failure['details']['base'] == caught.value.failure['details']['current'] == head
+    assert not getattr(caught.value.__cause__, '_original_authored_guard', False)
+    assert '_original_authored_guard' not in json.dumps(caught.value.failure)
+    assert realm.head == head and not realm.accepted
 
 
 def test_undo_detects_aba_and_unchanged_write_publications():

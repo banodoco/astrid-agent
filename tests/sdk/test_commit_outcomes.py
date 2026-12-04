@@ -873,3 +873,320 @@ def test_saved_retry_completion_write_failure_keeps_unknown_custody(
     with pytest.raises(TimelineEditError):
         reopened.pending_drop(pending_id)
     assert probes == [1] and outbox.path.read_bytes() == frozen
+
+
+@pytest.mark.parametrize('reply', [None, {}, {'would_status': 'unavailable'},
+                                 {'would_status': 'accepted'}, {'details': []}])
+def test_saved_retry_malformed_success_stays_unknown(connected, monkeypatch, tmp_path, reply):
+    from astrid.sdk.timeline import Timeline, retry as retry_module
+    from astrid.sdk.timeline._common import TimelineEditError
+
+    owner, client, _, pending_id = _saved_retry_case(connected, monkeypatch, tmp_path)
+    probes = []
+    monkeypatch.setattr(retry_module, '_probe', lambda *args: probes.append(1) or reply)
+    with pytest.raises(TimelineEditError) as unknown:
+        owner.retry(pending_id)
+    assert unknown.value.outcome == 'unknown'
+    frozen = owner.session.outbox.path.read_bytes()
+    reopened = Timeline.open('p', 't', client=client)
+    with pytest.raises(TimelineEditError):
+        reopened.retry(pending_id)
+    with pytest.raises(TimelineEditError):
+        reopened.pending_drop(pending_id)
+    assert probes == [1] and owner.session.outbox.path.read_bytes() == frozen
+    saved = owner.session.outbox.read()['pending_changes'][pending_id]
+    assert saved['state'] == 'pending' and saved['retry_probe']['phase'] == 'probe'
+
+
+@pytest.mark.parametrize('kind', ['function', 'commands'])
+@pytest.mark.parametrize('crash', [False, True])
+def test_saved_direct_preview_recovers_completed_result(
+    connected, monkeypatch, tmp_path, kind, crash,
+):
+    from astrid.sdk.timeline import Timeline
+
+    owner, client, generated, pending_id = _saved_retry_case(connected, monkeypatch, tmp_path)
+    record = owner.session.outbox.read()['pending_changes'][pending_id]
+    edit = (lambda working: working.move('parent/clip:a', 5)) if kind == 'function' else record['parts'][0]['commands']
+    original_write = owner.session.outbox.write
+
+    def interrupt_after_completed(state):
+        original_write(state)
+        if state['pending_changes'][pending_id].get('retry_probe', {}).get('phase') == 'completed':
+            raise _SavedRetryCrash('saved direct preview is durable')
+
+    if crash:
+        monkeypatch.setattr(owner.session.outbox, 'write', interrupt_after_completed)
+        with pytest.raises(_SavedRetryCrash, match='direct preview is durable'):
+            owner.commit(edit, label='Saved preview', pending=pending_id, dry_run=True)
+        expected = owner.session.outbox.read()['pending_changes'][pending_id]['retry_probe']['result']
+    else:
+        expected = owner.commit(edit, label='Saved preview', pending=pending_id, dry_run=True)
+    assert expected['status'] == 'preview' and expected['receipt'] is None
+    state = owner.session.outbox.read()
+    assert state['flight'] is None and state['pending'] == []
+    assert state['pending_changes'][pending_id]['retry_probe']['phase'] == 'completed'
+    assert state['pending_changes'][pending_id]['state'] == 'pending'
+    calls = list(generated.calls)
+    reopened = Timeline.open('p', 't', client=client)
+    assert reopened.retry(pending_id) == expected
+    assert reopened.retry(pending_id) == expected
+    assert generated.calls == calls
+    reopened.pending_drop(pending_id, reason='explicitly declined the completed preview')
+    assert 'retry_probe' not in reopened.session.outbox.read()['pending_changes'][pending_id]
+
+
+def test_saved_foreign_preview_recovers_after_owner_write_before_caller_cleanup(
+    connected, monkeypatch, tmp_path,
+):
+    from astrid.sdk.timeline import Timeline
+    from astrid.sdk.timeline.outbox import Outbox
+    from tests.sdk.test_timeline_sync import Client
+
+    owner, _, generated, pending_id = _saved_retry_case(connected, monkeypatch, tmp_path)
+    peer_client = Client(generated)
+    peer_client._remote._transport._last_handshake['actor_id'] = 'foreign-preview'
+    peer = Timeline.open('p', 't', client=peer_client)
+    generated.path = peer.session.outbox.path
+    owner_path = owner.session.outbox.path
+    original_write = Outbox.write
+
+    def interrupt_between_outboxes(box, state):
+        original_write(box, state)
+        marker = state.get('pending_changes', {}).get(pending_id, {}).get('retry_probe', {})
+        if box.path == owner_path and marker.get('phase') == 'completed':
+            raise _SavedRetryCrash('owner completed before caller cleanup')
+
+    monkeypatch.setattr(Outbox, 'write', interrupt_between_outboxes)
+    with pytest.raises(_SavedRetryCrash, match='before caller cleanup'):
+        peer.commit(lambda working: working.move('parent/clip:a', 5),
+                    label='Foreign preview', pending=pending_id, dry_run=True)
+    completed = owner.session.outbox.read()['pending_changes'][pending_id]['retry_probe']['result']
+    assert peer.session.outbox.read()['flight'] is not None
+    calls = list(generated.calls)
+    reopened = Timeline.open('p', 't', client=peer_client)
+    assert reopened.retry(pending_id) == completed
+    assert reopened.session.outbox.read()['flight'] is None
+    assert reopened.session.outbox.read()['pending'] == []
+    assert generated.calls == calls
+
+
+@pytest.mark.parametrize('kind', ['function', 'commands'])
+def test_saved_direct_preview_refusal_retains_completed_result(
+    connected, monkeypatch, tmp_path, kind,
+):
+    from astrid.sdk.timeline import Timeline
+    from astrid.sdk.timeline.sync import CommitRefused
+
+    owner, client, generated, pending_id = _saved_retry_case(connected, monkeypatch, tmp_path)
+    record = owner.session.outbox.read()['pending_changes'][pending_id]
+    edit = (lambda working: working.move('parent/clip:a', 5)) if kind == 'function' else record['parts'][0]['commands']
+    details = {'outcome': 'refused', 'status': 'refused', 'reason': 'invalid_command'}
+    generated.refusal = ApiError(400, 'invalid_command', 'Definitive preview refusal', details=details)
+    with pytest.raises(CommitRefused) as refused:
+        owner.commit(edit, label='Refused saved preview', pending=pending_id, dry_run=True)
+    assert refused.value.pending_id == pending_id and refused.value.failure['details'] == details
+    state = owner.session.outbox.read()
+    assert state['flight'] is None and state['pending'] == []
+    assert state['pending_changes'][pending_id]['retry_probe']['phase'] == 'completed'
+    calls = list(generated.calls)
+    reopened = Timeline.open('p', 't', client=client)
+    result = reopened.retry(pending_id)
+    assert result['status'] == 'refused' and result['data'] == details
+    assert reopened.retry(pending_id) == result and generated.calls == calls
+
+
+def test_saved_retry_function_does_not_hold_locks_across_callback(
+    connected, monkeypatch, tmp_path,
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from astrid.sdk.timeline import Timeline, retry as retry_module
+    from astrid.sdk.timeline._common import TimelineEditError
+    from tests.sdk.test_timeline_sync import Client
+
+    owner, _, generated, pending_id = _saved_retry_case(connected, monkeypatch, tmp_path)
+    peer_client = Client(generated)
+    peer_client._remote._transport._last_handshake['actor_id'] = 'callback-peer'
+    peer = Timeline.open('p', 't', client=peer_client)
+    monkeypatch.setattr(retry_module.clash, '_history', lambda *args: (owner.head, []))
+    entered, release = Event(), Event()
+
+    def callback(working):
+        entered.set()
+        assert release.wait(10)
+        raise _SavedRetryCrash('callback interrupted')
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(owner.retry, pending_id, callback)
+        try:
+            assert entered.wait(10)
+            second = pool.submit(peer.retry, pending_id)
+            with pytest.raises(TimelineEditError):
+                second.result(timeout=3)
+        finally:
+            release.set()
+        with pytest.raises(_SavedRetryCrash, match='callback interrupted'):
+            first.result(timeout=10)
+    assert owner.session.outbox.read()['pending_changes'][pending_id]['retry_probe']['phase'] == 'function'
+
+
+def test_saved_preview_staging_keeps_owner_and_caller_validation_atomic(
+    connected, monkeypatch, tmp_path,
+):
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError
+    from threading import Event
+    from astrid.sdk.timeline import Timeline, retry as retry_module
+    from astrid.sdk.timeline._common import TimelineEditError
+    from tests.sdk.test_timeline_sync import Client
+
+    owner, _, generated, pending_id = _saved_retry_case(connected, monkeypatch, tmp_path)
+    peer_client = Client(generated)
+    peer_client._remote._transport._last_handshake['actor_id'] = 'staging-peer'
+    peer = Timeline.open('p', 't', client=peer_client)
+    generated.path = peer.session.outbox.path
+    monkeypatch.setattr(retry_module, '_probe', lambda *args: _saved_preview_reply(owner))
+    monkeypatch.setattr(retry_module, '_preview_diff', lambda *args: {'changes': []})
+    preview = peer.retry(pending_id)
+    original_write = peer.session.outbox.write
+    staging, staged, sending, sent, competing = (Event() for _ in range(5))
+
+    def pause_caller_stage(state):
+        flight = state.get('flight')
+        if flight and flight.get('pending_id') == pending_id:
+            staging.set()
+            assert staged.wait(10)
+        original_write(state)
+
+    def pause_network(*args, **kwargs):
+        sending.set()
+        assert sent.wait(10)
+        raise _SavedRetryCrash('interrupted after atomic staging')
+
+    def competing_retry():
+        competing.set()
+        return owner.retry(pending_id)
+
+    monkeypatch.setattr(peer.session.outbox, 'write', pause_caller_stage)
+    monkeypatch.setattr(generated, 'commit_timeline', pause_network)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(peer.commit, preview)
+        try:
+            assert staging.wait(10)
+            second = pool.submit(competing_retry)
+            assert competing.wait(10)
+            # Owner validation cannot slip between its lease write and the
+            # caller's durable flight write, even for different actor outboxes.
+            with pytest.raises(TimeoutError):
+                second.result(timeout=0.2)
+            assert not sending.is_set()
+            staged.set()
+            assert sending.wait(10)
+            with pytest.raises(TimelineEditError):
+                second.result(timeout=3)
+        finally:
+            staged.set()
+            sent.set()
+        with pytest.raises(_SavedRetryCrash, match='after atomic staging'):
+            first.result(timeout=10)
+    saved = owner.session.outbox.read()['pending_changes'][pending_id]
+    flight = peer.session.outbox.read()['flight']
+    assert saved['state'] == 'pending' and saved['retry_probe']['phase'] == 'commit'
+    assert saved['retry_probe']['fence'] == flight['fence']
+    assert len(generated.accepted) == 0
+
+
+def test_saved_preview_staging_revalidates_exact_completed_lease(
+    connected, monkeypatch, tmp_path,
+):
+    import copy
+    import uuid
+    from astrid.sdk.timeline import Timeline, retry as retry_module
+    from astrid.sdk.timeline._common import TimelineEditError
+    from tests.sdk.test_timeline_sync import Client
+
+    owner, _, generated, pending_id = _saved_retry_case(connected, monkeypatch, tmp_path)
+    peer_client = Client(generated)
+    peer_client._remote._transport._last_handshake['actor_id'] = 'replacement-peer'
+    peer = Timeline.open('p', 't', client=peer_client)
+    generated.path = peer.session.outbox.path
+    monkeypatch.setattr(retry_module, '_probe', lambda *args: _saved_preview_reply(owner))
+    monkeypatch.setattr(retry_module, '_preview_diff', lambda *args: {'changes': []})
+    preview = peer.retry(pending_id)
+    original_submit = peer.session.submit
+    caller_before = peer.session.outbox.path.read_bytes()
+    replacements = []
+
+    def replace_completed_lease_before_staging(*args, **kwargs):
+        # A concurrent operation by this same caller finished with a new lease
+        # after commit_preview validated the old result. The saved part and
+        # caller outbox are unchanged, so their identities alone cannot fence it.
+        with owner.session.outbox.locked():
+            state = owner.session.outbox.read()
+            marker = state['pending_changes'][pending_id]['retry_probe']
+            marker['token'] = uuid.uuid4().hex
+            replacements.append(copy.deepcopy(marker))
+            owner.session.outbox.write(state)
+        return original_submit(*args, **kwargs)
+
+    monkeypatch.setattr(peer.session, 'submit', replace_completed_lease_before_staging)
+    with pytest.raises(TimelineEditError):
+        peer.commit(preview)
+    assert len(replacements) == 1
+    assert owner.session.outbox.read()['pending_changes'][pending_id]['retry_probe'] == replacements[0]
+    assert peer.session.outbox.path.read_bytes() == caller_before
+    assert generated.calls == []
+
+
+@pytest.mark.parametrize('boundary', ['owner_lease', 'caller_flight'])
+def test_saved_foreign_stage_write_failure_prevents_send(
+    connected, monkeypatch, tmp_path, boundary,
+):
+    from astrid.sdk.timeline import Timeline
+    from astrid.sdk.timeline._common import TimelineEditError
+    from astrid.sdk.timeline.outbox import Outbox
+    from astrid.sdk.timeline.sync import _part_identity
+    from tests.sdk.test_timeline_sync import Client
+
+    owner, _, generated, pending_id = _saved_retry_case(connected, monkeypatch, tmp_path)
+    peer_client = Client(generated)
+    peer_client._remote._transport._last_handshake['actor_id'] = 'stage-fsync-peer'
+    peer = Timeline.open('p', 't', client=peer_client)
+    original_write = Outbox.write
+    owner_before = owner.session.outbox.path.read_bytes()
+    caller_before = peer.session.outbox.path.read_bytes()
+    record = owner.session.outbox.read()['pending_changes'][pending_id]
+    part = record['parts'][0]
+    failures = []
+
+    def fail_before_write(box, state):
+        marker = state.get('pending_changes', {}).get(pending_id, {}).get('retry_probe')
+        fail_owner = boundary == 'owner_lease' and box.path == owner.session.outbox.path and marker
+        fail_caller = boundary == 'caller_flight' and box.path == peer.session.outbox.path and state.get('flight')
+        if fail_owner or fail_caller:
+            failures.append(boundary)
+            raise OSError('saved stage fsync failed')
+        original_write(box, state)
+
+    monkeypatch.setattr(Outbox, 'write', fail_before_write)
+    with pytest.raises(OSError, match='saved stage fsync failed'):
+        peer.session.submit(
+            part['commands'], label=part['commit_options']['label'],
+            steps=part['commit_options']['steps'], reads=[], expected_state=peer.session._state(),
+            base=part['base'], pending_id=pending_id, pending_path=str(owner.session.outbox.path),
+            pending_part=0, pending_identity=_part_identity(record),
+        )
+    assert failures == [boundary] and generated.calls == []
+    assert peer.session.outbox.path.read_bytes() == caller_before
+    if boundary == 'owner_lease':
+        assert owner.session.outbox.path.read_bytes() == owner_before
+    else:
+        saved = owner.session.outbox.read()['pending_changes'][pending_id]
+        assert saved['state'] == 'pending' and saved['retry_probe']['phase'] == 'commit'
+        assert peer.session.outbox.read()['flight'] is None
+        frozen = owner.session.outbox.path.read_bytes()
+        with pytest.raises(TimelineEditError):
+            peer.retry(pending_id)
+        with pytest.raises(TimelineEditError):
+            owner.pending_drop(pending_id)
+        assert owner.session.outbox.path.read_bytes() == frozen

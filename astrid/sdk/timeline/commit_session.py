@@ -13,7 +13,8 @@ from typing import Any, cast
 
 from ._common import PARENT_SHOT, TimelineEditError
 from .checkout import Checkout
-from .sync import CommitConflict, CommitRefused, TimelineSession, _OutboxChanged, _enrich_pending_diff, _pending_clash, _part_identity, _pin
+from astrid.sdk.workspace_client import WorkspaceClientError
+from .sync import CommitOutcomeUnknown, _uncertain_wire_failure, CommitConflict, CommitRefused, TimelineSession, _OutboxChanged, _enrich_pending_diff, _pending_clash, _part_identity, _pin
 
 
 def _retain_clip_rows(before, after):
@@ -1029,6 +1030,17 @@ class Timeline(Checkout):
                 if function:
                     error.retry_fn = function
                 raise error
+            # Old persisted conflicts can predate typed outcomes. Never rerun
+            # a function until the saved request and moved head are verified.
+            saved_flight = state.get("flight")
+            try:
+                saved_body = json.loads(saved_flight["body"])
+            except (TypeError, KeyError, ValueError):
+                saved_body = {}
+            cause = WorkspaceClientError(0, conflict.get("code", "conflict"),
+                                         conflict.get("message", "conflict"), conflict.get("details"))
+            if not saved_body or _uncertain_wire_failure(cause, saved_body) is not None:
+                raise CommitOutcomeUnknown(cause, key=(saved_flight or {}).get("key"), dry_run=dry_run)
             if not function or evaluation.get("kind") != "function" or count >= 3:
                 error = CommitConflict(conflict, attempts=count if function and count >= 3 else None,
                                        label=commit_label, timeline_id=self.session.timeline_id,
@@ -1041,6 +1053,20 @@ class Timeline(Checkout):
         else:
             base = self._basis if not function and state["base"] != self._basis else state["base"]
             count = 0
+
+        retry_lease = None
+        lease_record = None
+        if function and pending_id is not None:
+            from .retry import _acquire_saved_lease, _record, SavedRetryOutcomeUnknown
+
+            lease_path, lease_record = _record(self, pending_id)
+            if (str(lease_path) != pending_path or lease_record.get("part", 0) != pending_part
+                    or _part_identity(lease_record) != pending_identity):
+                raise SavedRetryOutcomeUnknown()
+            lease_record, retry_lease = _acquire_saved_lease(
+                self.session, lease_path, lease_record, "function")
+            with self.session.outbox.locked():
+                state = self.session._state()
 
         while True:
             if function:
@@ -1087,7 +1113,8 @@ class Timeline(Checkout):
                         merge=effective_merge, reads=reads, key=idempotency_key,
                         evaluation=evaluation, failure=overlap, release_flight=state.get("flight"),
                         release_dry_run=dry_run, pending_id=pending_id,
-                        pending_path=pending_path, pending_part=pending_part, pending_identity=pending_identity)
+                        pending_path=pending_path, pending_part=pending_part, pending_identity=pending_identity,
+                        **({"_retry_lease": retry_lease} if retry_lease is not None else {}))
                     error.retry_fn = function
                     self._retry_functions[error.pending_id] = function
                     raise error
@@ -1111,6 +1138,7 @@ class Timeline(Checkout):
                     pending_part=pending_part,
                     pending_identity=pending_identity,
                     pending_how="rerun" if function else "rederive",
+                    **({"_retry_lease": retry_lease} if retry_lease is not None else {}),
                 )
             except _OutboxChanged:
                 if dry_run or (pending_id is not None and not function):
@@ -1131,7 +1159,8 @@ class Timeline(Checkout):
                                                       steps=steps, merge=effective_merge, reads=reads,
                                                       key=idempotency_key, evaluation=evaluation,
                                                       pending_id=pending_id, pending_path=pending_path,
-                                                      pending_part=pending_part, pending_identity=pending_identity)
+                                                      pending_part=pending_part, pending_identity=pending_identity,
+                                                      **({"_retry_lease": retry_lease} if retry_lease is not None else {}))
                 if function:
                     error.retry_fn = function
                     self._retry_functions[error.pending_id] = function
@@ -1146,7 +1175,8 @@ class Timeline(Checkout):
             except CommitConflict as exc:
                 if exc.pending_id is not None and working is self:
                     self._adopt(self._base_bundle)
-                retryable = exc.failure["details"].get("status") == "conflict"
+                retryable = (exc.failure["details"].get("status") == "conflict"
+                             and exc.failure["details"].get("outcome") == "moved")
                 if not function or not retryable or count >= 3:
                     if function and not retryable:
                         exc.retry_fn = function
@@ -1177,7 +1207,12 @@ class Timeline(Checkout):
                 if separator:
                     result["summary"] += " Media:" + media
                 result["data"]["summary"] = result["summary"]
+            if dry_run and retry_lease is not None:
+                from .retry import _complete_saved_lease
+                _complete_saved_lease(self.session, pending_path, lease_record, retry_lease,
+                                      result, phases={"completed"})
             return self._accepted(result)
+
 
     def retry(self, err_or_ref, fn=None, *, overwrite=False):
         """Retry a saved edit, retaining an exhausted function when available."""
@@ -1257,6 +1292,8 @@ class Timeline(Checkout):
         with self.session.outbox.locked():
             state = self.session._state()
         steps = _list_steps(commands, label)
+        retry_lease = None
+        lease_record = None
         try:
             list_reads = [] if reads is None and merge == "fields" else reads
             flight = state.get("flight")
@@ -1275,11 +1312,23 @@ class Timeline(Checkout):
                 raise self.session.save_interrupted(commands, base=self._basis, label=label,
                                                     steps=steps, merge=merge, reads=list_reads,
                                                     key=idempotency_key, evaluation={"kind": "list"})
+            if pending_id is not None:
+                from .retry import _acquire_saved_lease, _record, SavedRetryOutcomeUnknown
+
+                lease_path, lease_record = _record(self, pending_id)
+                if (str(lease_path) != pending_path or lease_record.get("part", 0) != pending_part
+                        or _part_identity(lease_record) != pending_identity):
+                    raise SavedRetryOutcomeUnknown()
+                lease_record, retry_lease = _acquire_saved_lease(
+                    self.session, lease_path, lease_record, "commit")
+                with self.session.outbox.locked():
+                    state = self.session._state()
             result = self.session.submit(commands, label=label, steps=steps, merge=merge, reads=list_reads,
                                          idempotency_key=idempotency_key, dry_run=dry_run,
                                          expected_state=state, base=state["base"],
                                          pending_id=pending_id, pending_path=pending_path, pending_part=pending_part,
-                                         pending_how="rederive", pending_identity=pending_identity, imports=_imports_in_commands(commands))
+                                         pending_how="rederive", pending_identity=pending_identity, imports=_imports_in_commands(commands),
+                                         **({"_retry_lease": retry_lease} if retry_lease is not None else {}))
         except _OutboxChanged:
             if dry_run or pending_id is not None:
                 raise
@@ -1306,6 +1355,10 @@ class Timeline(Checkout):
                 result["data"]["summary"] = result["summary"]
         if dry_run:
             self._add_preview_diff(result, self.bundle)
+            if retry_lease is not None:
+                from .retry import _complete_saved_lease
+                _complete_saved_lease(self.session, pending_path, lease_record, retry_lease,
+                                      result, phases={"completed"})
         return self._accepted(result)
 
     def _add_preview_diff(self, result, before_bundle=None):
@@ -1377,9 +1430,15 @@ class Timeline(Checkout):
         with self.session.outbox.locked():
             state = self.session._state()
             record = self._pending_record(ref, state)
+            if "retry_probe" in record:
+                from .retry import _checked_lease, _completed_result
+                marker = _checked_lease(self.session, self.session.outbox.path, state, record,
+                                        phases={"completed"})
+                _completed_result(record, marker)
             if record.get("state") not in {"pending", "dropped"}:
                 raise TimelineEditError(f"cannot drop pending change in state {record.get('state')!r}")
             if record.get("state") != "dropped":
+                record.pop("retry_probe", None)
                 record["state"] = "dropped"
                 record["rev"] = int(record.get("rev", 0)) + 1
                 record["updated_at"] = datetime.now(timezone.utc).isoformat()
