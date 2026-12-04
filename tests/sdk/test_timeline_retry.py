@@ -391,6 +391,31 @@ def test_recorded_probe_survives_failure_to_clear_marker(tmp_path, monkeypatch):
     assert calls == [1]
 
 
+def test_saved_probe_keeps_verified_part_settlement_that_arrives_during_probe(tmp_path, monkeypatch):
+    timeline = FakeTimeline(tmp_path / "outbox.json")
+    monkeypatch.setattr(retry_module, "_landed", lambda *args: None)
+    monkeypatch.setattr(retry_module.clash, "explain", lambda *args: {"receipts": []})
+    calls = []
+
+    def already(timeline, path, record, packet):
+        calls.append(1)
+        if len(calls) == 1:
+            return None
+        entry = {"revision_id": "r2", "publication_id": "p2", "publisher": "peer",
+                 "receipt": {"receipt_id": "p2"}}
+        closed = retry_module._close(path, record, timeline.session, entry, "already_applied")
+        return retry_module._part_result(closed, {"publication_id": "p2", "receipt": entry["receipt"],
+                                                 "publisher": "peer", "part": 0}, already=True)
+
+    monkeypatch.setattr(retry_module, "_already_applied", already)
+    monkeypatch.setattr(retry_module, "_probe", lambda *args: {"would_status": "conflict", "conflicts": []})
+    result = retry_module.retry(timeline, "pc_saved")
+    saved = timeline.session.state["pending_changes"]["pc_saved"]
+    assert result["status"] == "landed" and result["data"]["publication_id"] == "p2"
+    assert saved["state"] == "landed" and "retry_probe" not in saved
+    assert len(saved["settled_parts"]) == 1 and saved["settled_parts"][0]["publication_id"] == "p2"
+
+
 def test_list_retry_previews_original_base_with_saved_options(monkeypatch, tmp_path):
     timeline = FakeTimeline(tmp_path / "outbox.json")
     calls = []

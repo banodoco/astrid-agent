@@ -78,7 +78,7 @@ def _check_saved_probe(owner, pending_id, token):
             raise SavedRetryOutcomeUnknown()
 
 
-def _finish_saved_probe(owner, pending_id, token, result):
+def _finish_saved_probe(owner, pending_id, token, original, result):
     """Record a definitive probe result before clearing its marker."""
     digest = hashlib.sha256(json.dumps(result, sort_keys=True, separators=(",", ":"),
                                        ensure_ascii=False).encode()).hexdigest()
@@ -86,7 +86,17 @@ def _finish_saved_probe(owner, pending_id, token, result):
         state = owner.read()
         current = (state or {}).get("pending_changes", {}).get(pending_id)
         if not _saved_probe_matches(current, token):
-            raise SavedRetryOutcomeUnknown()
+            marker = current.get("retry_probe") if isinstance(current, dict) else None
+            identity = _part_identity(original)
+            settled = (_settled_part(current, original.get("part", 0), identity)
+                       if isinstance(current, dict) and identity is not None else None)
+            data = result.get("data", {}) if isinstance(result, dict) else {}
+            if (not isinstance(marker, dict) or marker.get("token") != token
+                    or not settled or not isinstance(result, dict)
+                    or result.get("status") not in {"landed", "part_landed"}
+                    or not isinstance(data, dict)
+                    or data.get("publication_id") != settled.get("publication_id")):
+                raise SavedRetryOutcomeUnknown()
         marker = current["retry_probe"]
         marker["outcome"] = result.get("status")
         marker["outcome_digest"] = digest
@@ -653,7 +663,7 @@ def retry(timeline, ref, fn=None, *, overwrite=False):
     data = _probe(timeline.session, request)
     _check_saved_probe(owner, record["id"], token)
     result = _interpret_saved_probe(timeline, path, record, part, request, captured_function_list, data)
-    _finish_saved_probe(owner, record["id"], token, result)
+    _finish_saved_probe(owner, record["id"], token, record, result)
     return result
 
 
