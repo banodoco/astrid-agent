@@ -794,7 +794,7 @@ def _validate_staged_extensions(facts: Mapping[str, Mapping[str, Any]],
                                 before_paths: Mapping[str, Path], changed_ids: frozenset[str]
                                 ) -> dict[Path, str]:
     """Refuse new/worsened results, retaining unchanged legacy quarantines."""
-    from astrid.core.extensions.registry import parse_staged_candidate
+    from astrid.pack_validation import parse_staged_candidate
 
     packs, core_points, sources = _extension_admission_inventory(facts, paths, core_root=core_root)
     roots = {**core_points, **{pack_id: value[0] for pack_id, value in packs.items()}}
@@ -1571,7 +1571,6 @@ def install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: s
             carried = _retained_collection_bytes(candidate, carried_ids)
             admissions = {i: a for i, a in old["admissions"].items() if i not in remove and i not in packs}
             pin_bindings = {i: p for i, p in old.get("pins", {}).items() if i not in remove and i not in packs}
-            _verify_admitted_pins(candidate, pin_bindings, admissions)
             build_records = _retained_build_records(candidate, admissions, old["revision"])
             facts: dict[str, dict[str, Any]] = dict(host_selected)
             for pack_id, path in _paths(candidate).items():
@@ -1643,6 +1642,10 @@ def install_group(*, source: str | Path, packs: Mapping[str, str], packs_root: s
             extension_sources = _validate_staged_extensions(
                 facts, _paths(candidate), core_root=core_root,
                 before_paths=_paths(root), changed_ids=carried_ids)
+            # Report staged extension/baseline failures before a retained PIN
+            # mismatch, but still verify every canonical binding before consent
+            # or builds. Publication independently rechecks the same bindings.
+            _verify_admitted_pins(candidate, pin_bindings, admissions)
             _verify_extension_admission(companion_host_seals)
             mark("validated")
             identities = {i: (pack_digest(candidate / i), read_pin(candidate / i / "PIN")) for i in packs}

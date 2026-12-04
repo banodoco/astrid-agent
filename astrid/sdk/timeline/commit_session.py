@@ -738,6 +738,31 @@ class Timeline(Checkout):
             self._verified_media = preview_media
             self._free_edits = True
 
+    def _submission_batch(self):
+        """Complete media admission against the final candidate and preserve step boundaries."""
+        commands, steps = self._commands, copy.deepcopy(self._steps)
+        if not any(call["op"] == "clip.add-media" for call in commands):
+            return commands, steps
+
+        from .publish import _media_admission_inputs
+
+        admission_ordinals = [i for i, call in enumerate(commands) if call["op"] == "media.admit"]
+        # Native adds already carry an exact selection. When explicit admission is
+        # present, Runtime also requires it to cover the final registry.
+        if not admission_ordinals:
+            return commands, steps
+        admitted = [item for i in admission_ordinals for item in commands[i]["args"]["inputs"]]
+        inputs = _media_admission_inputs(
+            self._execution_bundle(self._base_bundle), self.bundle,
+            self.session.client._remote._transport,
+        )
+        missing = [item for item in inputs if "selection" in item and item not in admitted]
+        if not missing:
+            return commands, steps
+        commands = copy.deepcopy(commands)
+        commands[admission_ordinals[-1]]["args"]["inputs"].extend(missing)
+        return commands, steps
+
     def _append(self, commands, *, label, intent="", tags=(), reads=None, verified_media=None,
                 schema_inputs=(), capture=False, hydrate_retained=None):
         from .commands import CommandError, execute
@@ -1038,7 +1063,7 @@ class Timeline(Checkout):
             working._capture_free_edits()
             if not working._commands:
                 raise TimelineEditError("no pending timeline edits")
-            steps = copy.deepcopy(working._steps)
+            commands, steps = working._submission_batch()
             effective_merge = merge
             if working._occurrence_timing_writes or (reads is None and (
                     function or working._free_edits
@@ -1057,7 +1082,7 @@ class Timeline(Checkout):
                     self.session, original_base, base, before_bundle, working.bundle, working._occurrence_timing_writes)
                 if overlap is not None:
                     error = self.session.save_interrupted(
-                        working._commands, base=original_base, label=commit_label, steps=steps,
+                        commands, base=original_base, label=commit_label, steps=steps,
                         via=getattr(self, '_commit_via', 'python'),
                         merge=effective_merge, reads=reads, key=idempotency_key,
                         evaluation=evaluation, failure=overlap, release_flight=state.get("flight"),
@@ -1069,7 +1094,7 @@ class Timeline(Checkout):
             if not function and state["base"] != self._basis:
                 if dry_run or pending_id is not None:
                     raise TimelineEditError("session base changed; reopen before committing")
-                error = self.session.save_interrupted(working._commands, base=base, label=commit_label,
+                error = self.session.save_interrupted(commands, base=base, label=commit_label,
                                                       via=getattr(self, '_commit_via', 'python'),
                                                       steps=steps, merge=effective_merge, reads=reads,
                                                       key=idempotency_key, evaluation=evaluation)
@@ -1077,7 +1102,7 @@ class Timeline(Checkout):
                 raise error
             try:
                 result = self.session.submit(
-                    working._commands, label=commit_label, steps=steps, merge=effective_merge, reads=reads,
+                    commands, label=commit_label, steps=steps, merge=effective_merge, reads=reads,
                     via=getattr(self, '_commit_via', 'python'),
                     idempotency_key=idempotency_key, dry_run=dry_run, expected_state=state, base=base,
                     evaluation=evaluation,
@@ -1101,7 +1126,7 @@ class Timeline(Checkout):
                         state = latest
                         base = _pin(latest["base"])
                         continue
-                error = self.session.save_interrupted(working._commands, base=original_base if function else base, label=commit_label,
+                error = self.session.save_interrupted(commands, base=original_base if function else base, label=commit_label,
                                                       via=getattr(self, '_commit_via', 'python'),
                                                       steps=steps, merge=effective_merge, reads=reads,
                                                       key=idempotency_key, evaluation=evaluation,
