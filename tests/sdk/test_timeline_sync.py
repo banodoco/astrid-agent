@@ -195,6 +195,41 @@ def open_session(connected):
     return TimelineSession.open("project-slug", "timeline-slug", client=client, outbox_path=path)
 
 
+def install_verified_moved_reply(generated, monkeypatch):
+    original = generated.commit_timeline
+    def commit(*args, **kwargs):
+        try:
+            return original(*args, **kwargs)
+        except ApiError as error:
+            if isinstance(error.details, dict) and error.details.get("status") == "conflict":
+                body = args[2]
+                base = {"revision_id": body["base_revision_id"], "publication_id": body["base_publication_id"]}
+                assert base != generated.head
+                error.details.update(base=base, current=copy.deepcopy(generated.head), outcome="moved")
+            raise
+    monkeypatch.setattr(generated, "commit_timeline", commit)
+
+
+def test_legacy_guard_changed_keeps_exact_flight_until_retry(connected):
+    session = open_session(connected)
+    _, generated, path = connected
+    original = session.queue_move("parent/clip:a", 5)
+    details = {"status": "conflict", "reason": "guard_changed"}
+    generated.refusal = ApiError(409, "conflict", "original authored guard changed", details=details)
+    with pytest.raises(CommitOutcomeUnknown) as caught:
+        session.flush(idempotency_key="legacy-guard-key")
+    state = json.loads(path.read_bytes())
+    first = generated.calls[-1]
+    assert caught.value.failure["details"] == details
+    assert state["flight"]["key"] == first[1] == "legacy-guard-key"
+    assert state["flight"]["body"].encode() == first[0]
+    assert state["pending"] == [original] and not state.get("pending_changes")
+    generated.refusal = None
+    open_session(connected).flush(idempotency_key="legacy-guard-key")
+    assert generated.calls[-1] == first
+    assert json.loads(path.read_bytes())["flight"] is None
+
+
 @pytest.mark.parametrize("reopen", [False, True], ids=["same-handle", "reopen"])
 def test_literal_list_key_replays_lost_ack_exactly_once(connected, reopen):
     from astrid.sdk import timeline
@@ -464,10 +499,11 @@ def test_conflict_reevaluation_keeps_logical_key_and_uses_fresh_wire_key(connect
     assert session.resolve_acknowledged("logical-key")["receipt"] == result["receipt"]
 
 
-def test_fresh_timeline_open_after_clash_observes_runtime_head(connected, tmp_path):
+def test_fresh_timeline_open_after_clash_observes_runtime_head(connected, tmp_path, monkeypatch):
     from astrid.sdk import timeline
 
     client, generated, path = connected
+    install_verified_moved_reply(generated, monkeypatch)
     stale = timeline.open("project-slug", "timeline-slug", client=client, outbox_path=path)
     peer_path = tmp_path / "peer-outbox.json"
     peer = timeline.open("project-slug", "timeline-slug", client=client,
@@ -752,9 +788,10 @@ def test_changed_intent_key_and_dry_run_cannot_replace_an_ambiguous_request(conn
     assert len(generated.calls) == 1
 
 
-def test_semantic_conflict_is_retained_but_transport_failure_stays_ambiguous(connected):
+def test_semantic_conflict_is_retained_but_transport_failure_stays_ambiguous(connected, monkeypatch):
     session = open_session(connected)
     _, generated, path = connected
+    install_verified_moved_reply(generated, monkeypatch)
     session.queue_move("parent/clip:a", 5)
     peer = execute(initial_bundle(), [capture_move(initial_bundle(), "parent/clip:a", 3)])
     generated.bundles["peer"] = peer.bundle
@@ -1776,9 +1813,10 @@ def test_restart_preserves_parsed_body_source_and_optional_presence(connected, o
 
 
 @pytest.mark.parametrize("change", ["read", "identity"])
-def test_dependent_suffix_conflict_preserves_original_guards_and_identity(connected, change):
+def test_dependent_suffix_conflict_preserves_original_guards_and_identity(connected, monkeypatch, change):
     session = open_session(connected)
     _, generated, path = connected
+    install_verified_moved_reply(generated, monkeypatch)
     generated.lose_ack = True
     with pytest.raises(WorkspaceClientError):
         session.move("parent/clip:a", 5)

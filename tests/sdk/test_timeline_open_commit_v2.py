@@ -56,6 +56,14 @@ def conflict(generated, *, status="conflict", current=True):
     })
 
 
+def moved_conflict(generated, body):
+    error = conflict(generated)
+    base = {"revision_id": body["base_revision_id"], "publication_id": body["base_publication_id"]}
+    assert base != generated.head
+    error.details.update(base=base, outcome="moved")
+    return error
+
+
 def test_open_exports_and_default_connection(connected, monkeypatch):
     from astrid.sdk import AstridClient
 
@@ -426,7 +434,7 @@ def test_function_reads_each_returned_head_and_recomputes_with_new_keys(connecte
         sent.append((copy.deepcopy(args[2]), kwargs["idempotency_key"]))
         if len(sent) < 3:
             advance(generated, len(sent) * 10)
-            raise conflict(generated)
+            raise moved_conflict(generated, args[2])
         return original(*args, **kwargs)
 
     monkeypatch.setattr(generated, "commit_timeline", reply)
@@ -448,6 +456,36 @@ def test_function_reads_each_returned_head_and_recomputes_with_new_keys(connecte
     assert at(tl) == 21
     assert result["attempts"] == 3
     assert "after re-reading the timeline (3 attempts)" in result["summary"]
+
+
+@pytest.mark.parametrize("shape", ["helper", "guard"])
+def test_legacy_distinct_head_conflict_retains_original_function_flight(connected, shape):
+    tl = opened(connected)
+    _, generated, path = connected
+    advance(generated, 10, clip="b")
+    refusal = (conflict(generated) if shape == "helper" else
+               ApiError(409, "conflict", "peer changed the timeline", details={
+                   "status": "conflict", "reason": "value_conflict", "current": copy.deepcopy(generated.head)}))
+    assert refusal.details["current"] == generated.head
+    assert "outcome" not in refusal.details and "base" not in refusal.details
+    generated.refusal = refusal
+    evaluations = []
+    def edit(working):
+        evaluations.append(1)
+        working.move("parent/clip:a", 6)
+    with pytest.raises(CommitOutcomeUnknown) as caught:
+        tl.commit(edit, idempotency_key="legacy-moved-key")
+    state = json.loads(path.read_bytes())
+    first = generated.calls[-1]
+    assert caught.value.failure["details"] == refusal.details
+    assert state["flight"]["key"] == first[1] == "legacy-moved-key"
+    assert state["flight"]["body"].encode() == first[0]
+    assert not state.get("pending_changes") and evaluations == [1]
+    generated.refusal = None
+    opened(connected).commit(edit, idempotency_key="legacy-moved-key")
+    assert generated.calls[-1] == first
+    assert evaluations == [1]
+    assert json.loads(path.read_bytes())["flight"] is None
 
 
 def test_declared_function_reads_allow_fields(connected):
@@ -494,7 +532,7 @@ def test_three_evaluation_bound_saves_function_record(connected, monkeypatch):
     def refuse(*args, **kwargs):
         sent.append(kwargs["idempotency_key"])
         advance(generated, len(sent))
-        raise conflict(generated)
+        raise moved_conflict(generated, args[2])
 
     monkeypatch.setattr(generated, "commit_timeline", refuse)
 
@@ -757,8 +795,11 @@ def test_function_rerun_guard_saves_flight_and_dependent_suffix_in_order(connect
         first_request.append((copy.deepcopy(body), idempotency_key))
         entered.set()
         assert release.wait(10)
+        base = {"revision_id": body["base_revision_id"], "publication_id": body["base_publication_id"]}
+        if base == generated.head:
+            raise AssertionError("moved fixture requires a distinct head")
         raise ApiError(409, "conflict", "peer changed the timeline", details={
-            "status": "conflict", "reason": "value_conflict",
+            "status": "conflict", "reason": "value_conflict", "base": base, "outcome": "moved",
             "current": copy.deepcopy(generated.head),
         })
 
@@ -1151,12 +1192,12 @@ def test_unknown_retry_then_conflict_continues_with_persisted_evaluation_count(c
         sent.append((copy.deepcopy(args[2]), kwargs["idempotency_key"]))
         if len(sent) == 1:
             advance(generated, 10)
-            raise conflict(generated)
+            raise moved_conflict(generated, args[2])
         if len(sent) == 2:
             raise ApiError(503, "not_ready", "unknown")
         if len(sent) == 3:
             advance(generated, 20)
-            raise conflict(generated)
+            raise moved_conflict(generated, args[2])
         return original(*args, **kwargs)
 
     monkeypatch.setattr(generated, "commit_timeline", send)
@@ -1219,7 +1260,7 @@ def test_label_commit_does_not_reauthor_after_conflict(connected, monkeypatch):
     def refuse(*args, **kwargs):
         sent.append(kwargs["idempotency_key"])
         advance(generated, 10)
-        raise conflict(generated)
+        raise moved_conflict(generated, args[2])
 
     monkeypatch.setattr(generated, "commit_timeline", refuse)
     tl.move("parent/clip:a", 4)
@@ -1238,7 +1279,7 @@ def test_conflict_replacement_preserves_later_pending_dependents(connected, monk
 
     def refuse(*args, **kwargs):
         advance(generated, 10)
-        raise conflict(generated)
+        raise moved_conflict(generated, args[2])
 
     monkeypatch.setattr(generated, "commit_timeline", refuse)
     tl.move("parent/clip:a", 4)
