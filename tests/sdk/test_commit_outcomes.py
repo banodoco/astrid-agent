@@ -291,6 +291,106 @@ def test_untyped_stored_conflict_does_not_reevaluate(connected):
     assert path.read_bytes() == frozen
 
 
+def test_legacy_same_head_dependency_conflict_keeps_function_flight(connected):
+    import copy
+    from tests.sdk.test_timeline_open_commit_v2 import opened
+    tl = opened(connected)
+    _, generated, path = connected
+    evaluations = []
+    def edit(working):
+        evaluations.append(1)
+        working.move('parent/clip:a', 1)
+    details = {'status': 'conflict', 'code': 'dependency_changed', 'reason': 'dependency_changed',
+               'current': copy.deepcopy(generated.head)}
+    generated.refusal = ApiError(409, 'conflict', 'admission refused', details=details)
+    with pytest.raises(CommitOutcomeUnknown) as caught:
+        tl.commit(edit, idempotency_key='same-key')
+    state = json.loads(path.read_bytes())
+    first = generated.calls[-1]
+    assert caught.value.failure['details'] == details
+    assert state['flight']['key'] == first[1] == 'same-key'
+    assert state['flight']['body'].encode() == first[0]
+    assert not state.get('pending_changes') and evaluations == [1]
+    generated.refusal = None
+    opened(connected).commit(edit, idempotency_key='same-key')
+    assert generated.calls[-1] == first
+    assert evaluations == [1]
+
+
+def test_typed_same_head_guard_refuses_fixed_list_and_preserves_raw_details(connected):
+    import copy
+    from astrid.sdk.timeline.sync import CommitRefused
+    session = open_session(connected)
+    _, generated, path = connected
+    command = session.queue_move('parent/clip:a', 5)
+    base = {'revision_id': 'r0', 'publication_id': 'pub0'}
+    details = {'status': 'conflict', 'outcome': 'refused', 'reason': 'dependency_changed',
+               'code': 'dependency_changed', 'base': copy.deepcopy(base), 'current': copy.deepcopy(base),
+               'conflicts': [{'kind': 'dependency_changed', 'ref': 'parent/clip:a', 'path': ['at'],
+                              'base': {'state': 'present', 'value': 99},
+                              'theirs': {'state': 'present', 'value': 0},
+                              'ours': {'state': 'absent'}, 'choices': []}]}
+    generated.refusal = ApiError(409, 'conflict', 'original authored guard changed', details=details)
+    with pytest.raises(CommitRefused) as caught:
+        session.flush(idempotency_key='same-key')
+    state = json.loads(path.read_bytes())
+    assert caught.value.failure['details'] == details
+    assert state['flight'] is None and state['pending'] == []
+    assert len(state['pending_changes']) == 1
+    record = state['pending_changes'][caught.value.pending_id]
+    assert record['failure']['details'] == details and record['parts'][0]['commands'] == [command]
+    assert 'pending_show' in caught.value.fix
+    assert 'original dependency' in caught.value.headline
+
+
+@pytest.mark.parametrize('change', [
+    'no_outcome', 'wrong_outcome', 'wrong_reason', 'wrong_code', 'missing_base',
+    'incomplete_base', 'foreign_base', 'missing_current', 'incomplete_current',
+    'moved_current', 'missing_conflicts', 'malformed_conflicts', 'wrong_guard_kind',
+    'missing_guard_ref', 'malformed_guard_path', 'multiple_guards', 'wrong_error_code',
+    'missing_guard_state', 'malformed_guard_state', 'missing_guard_value', 'missing_choices',
+])
+def test_ambiguous_same_head_dependency_refusal_retains_flight(connected, change):
+    import copy
+    session = open_session(connected)
+    _, generated, path = connected
+    session.queue_move('parent/clip:a', 5)
+    base = {'revision_id': 'r0', 'publication_id': 'pub0'}
+    details = {'status': 'conflict', 'outcome': 'refused', 'reason': 'dependency_changed',
+               'code': 'dependency_changed', 'base': copy.deepcopy(base), 'current': copy.deepcopy(base),
+               'conflicts': [{'kind': 'dependency_changed', 'ref': 'parent/clip:a', 'path': ['at'],
+                              'base': {'state': 'present', 'value': 99},
+                              'theirs': {'state': 'present', 'value': 0},
+                              'ours': {'state': 'absent'}, 'choices': []}]}
+    if change == 'no_outcome': details.pop('outcome')
+    elif change == 'wrong_outcome': details['outcome'] = 'moved'
+    elif change == 'wrong_reason': details['reason'] = 'value_conflict'
+    elif change == 'wrong_code': details['code'] = 'other'
+    elif change == 'missing_base': details.pop('base')
+    elif change == 'incomplete_base': details['base'] = {'revision_id': 'r0'}
+    elif change == 'foreign_base': details['base']['revision_id'] = 'foreign'
+    elif change == 'missing_current': details.pop('current')
+    elif change == 'incomplete_current': details['current'] = {'revision_id': 'r0'}
+    elif change == 'moved_current': details['current']['revision_id'] = 'r1'
+    elif change == 'missing_conflicts': details.pop('conflicts')
+    elif change == 'malformed_conflicts': details['conflicts'] = 'bad'
+    elif change == 'wrong_guard_kind': details['conflicts'][0]['kind'] = 'value_conflict'
+    elif change == 'missing_guard_ref': details['conflicts'][0].pop('ref')
+    elif change == 'malformed_guard_path': details['conflicts'][0]['path'] = 'at'
+    elif change == 'multiple_guards': details['conflicts'].append(copy.deepcopy(details['conflicts'][0]))
+    elif change == 'missing_guard_state': details['conflicts'][0].pop('base')
+    elif change == 'malformed_guard_state': details['conflicts'][0]['base']['state'] = []
+    elif change == 'missing_guard_value': details['conflicts'][0]['base'].pop('value')
+    elif change == 'missing_choices': details['conflicts'][0].pop('choices')
+    generated.refusal = ApiError(409, 'head_busy' if change == 'wrong_error_code' else 'conflict',
+                                 'admission refused', details=details)
+    with pytest.raises(CommitOutcomeUnknown) as caught:
+        session.flush(idempotency_key='same-key')
+    state = json.loads(path.read_bytes())
+    assert caught.value.failure['details'] == details
+    assert state['flight']['key'] == 'same-key' and not state.get('pending_changes')
+
+
 def test_typed_distinct_movement_reevaluates_once(connected, monkeypatch):
     import copy
     from astrid.sdk.timeline import commit_session

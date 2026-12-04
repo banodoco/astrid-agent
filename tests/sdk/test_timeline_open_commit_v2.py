@@ -505,7 +505,12 @@ def test_function_admission_refusal_does_not_rerun_or_save(connected, monkeypatc
     def refuse(*args, **kwargs):
         raise ApiError(409, "conflict", "admission refused", details={
             "status": "conflict", "code": "dependency_changed", "reason": "dependency_changed",
+            "outcome": "refused", "base": copy.deepcopy(generated.head),
             "current": copy.deepcopy(generated.head),
+            "conflicts": [{"kind": "dependency_changed", "ref": "parent/clip:a", "path": ["at"],
+                           "base": {"state": "present", "value": 99},
+                           "theirs": {"state": "present", "value": 0},
+                           "ours": {"state": "absent"}, "choices": []}],
         })
 
     monkeypatch.setattr(generated, "commit_timeline", refuse)
