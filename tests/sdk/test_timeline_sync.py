@@ -817,15 +817,23 @@ def test_semantic_conflict_is_retained_but_transport_failure_stays_ambiguous(con
     assert saved["flight"] is not None and saved["pending"]
 
 
-def test_record_saved_before_enrichment_failure(connected, monkeypatch):
+@pytest.mark.integration
+def test_record_saved_before_enrichment_failure(real_runtime, tmp_path, monkeypatch):
     from astrid.sdk.timeline import sync
+    from tests.sdk.timeline_moved_fixture import moved_case, move_peer
 
-    session = open_session(connected)
-    _, generated, path = connected
-    session.queue_move("parent/clip:a", 5)
-    generated.refusal = ApiError(409, "conflict", "guards changed", details={
-        "status": "conflict", "reason": "guard_changed", "conflicts": [],
-    })
+    _, client, project, path, tl = moved_case(real_runtime, tmp_path)
+    session = tl.session
+    base = session._state()["base"]
+    command = session.queue_move("parent/clip:a", 5)
+    current = move_peer(real_runtime, client, project, tmp_path, base)
+    sent = []
+    send = client.timelines.commit
+    def observe(*args, **kwargs):
+        result = send(*args, **kwargs)
+        sent.append((request_bytes(args[2]), kwargs["idempotency_key"], result))
+        return result
+    monkeypatch.setattr(client.timelines, "commit", observe)
 
     def fail_enrichment(saved_session, record):
         persisted = json.loads(path.read_bytes())
@@ -834,7 +842,13 @@ def test_record_saved_before_enrichment_failure(connected, monkeypatch):
 
     monkeypatch.setattr(sync, "_pending_diff", fail_enrichment)
     with pytest.raises(CommitConflict) as error:
-        session.flush()
+        session.flush(idempotency_key="enrichment-failure")
+    assert len(sent) == 1 and sent[0][1] == "enrichment-failure"
+    body = json.loads(sent[0][0])
+    assert body["commands"] == [command]
+    assert (body["base_revision_id"], body["base_publication_id"]) == (base["revision_id"], base["publication_id"])
+    assert sent[0][2].error.details["outcome"] == "moved"
+    assert sent[0][2].error.details["base"] == base and sent[0][2].error.details["current"] == current
 
     state = json.loads(path.read_bytes())
     record = state["pending_changes"][error.value.pending_id]
@@ -843,6 +857,26 @@ def test_record_saved_before_enrichment_failure(connected, monkeypatch):
     assert record["attempts"] == 1
     assert record["closed_by"] is None
     assert not {"choices", "candidate", "flight_fence"} & record.keys()
+
+
+def test_original_enrichment_conflict_keeps_flight_until_retry(connected):
+    session = open_session(connected)
+    _, generated, path = connected
+    command = session.queue_move("parent/clip:a", 5)
+    details = {"status": "conflict", "reason": "guard_changed", "conflicts": []}
+    generated.refusal = ApiError(409, "conflict", "guards changed", details=details)
+    with pytest.raises(CommitOutcomeUnknown) as caught:
+        session.flush(idempotency_key="old-enrichment")
+    state = json.loads(path.read_bytes())
+    first = generated.calls[-1]
+    assert caught.value.failure["details"] == details
+    assert state["flight"]["key"] == first[1] == "old-enrichment"
+    assert state["flight"]["body"].encode() == first[0]
+    assert state["pending"] == [command] and not state.get("pending_changes")
+    generated.refusal = None
+    open_session(connected).flush(idempotency_key="old-enrichment")
+    assert generated.calls[-1] == first
+    assert json.loads(path.read_bytes())["flight"] is None
 
 
 def test_original_packet_same_head_stays_durable_without_enrichment(connected,monkeypatch):
@@ -1337,31 +1371,44 @@ def test_external_refusal_replay_after_owner_write_keeps_suffix_once(connected, 
     assert json.loads(retry_path.read_bytes())["pending"] == []
 
 
-def test_final_conflict_saves_flight_and_dependent_suffix_as_separate_parts(connected, monkeypatch):
-    session = open_session(connected)
-    _, generated, path = connected
-    entered, release = Event(), Event()
-    conflict = ApiError(409, "conflict", "guards changed", details={
-        "status": "conflict", "reason": "guard_changed", "conflicts": [],
-    })
+@pytest.mark.integration
+def test_final_conflict_saves_flight_and_dependent_suffix_as_separate_parts(real_runtime, tmp_path, monkeypatch):
+    from tests.sdk.timeline_moved_fixture import moved_case, move_peer
 
-    def conflict_after_suffix(*args, **kwargs):
+    _, client, project, path, tl = moved_case(real_runtime, tmp_path)
+    session = tl.session
+    base = session._state()["base"]
+    entered, release = Event(), Event()
+    sent = []
+    send = client.timelines.commit
+    def conflict_after_suffix(project_id, timeline_id, body, *, idempotency_key):
+        if idempotency_key != "conflicted-flight":
+            return send(project_id, timeline_id, body, idempotency_key=idempotency_key)
         entered.set()
         assert release.wait(10)
-        raise conflict
+        current = move_peer(real_runtime, client, project, tmp_path, base)
+        result = send(project_id, timeline_id, body, idempotency_key=idempotency_key)
+        sent.append((request_bytes(body), idempotency_key, current, result))
+        return result
 
-    monkeypatch.setattr(generated, "commit_timeline", conflict_after_suffix)
+    monkeypatch.setattr(client.timelines, "commit", conflict_after_suffix)
     flight_command = session.queue_move("parent/clip:a", 5)
     with ThreadPoolExecutor(max_workers=2) as pool:
         sending = pool.submit(session.flush, idempotency_key="conflicted-flight")
         try:
             assert entered.wait(10)
-            suffix_command = open_session(connected).queue_move("parent/clip:a", 7)
+            suffix_command = TimelineSession.open(project, "film", client=client, outbox_path=path).queue_move("parent/clip:a", 7)
         finally:
             release.set()
         with pytest.raises(CommitConflict):
             sending.result(timeout=10)
 
+    assert len(sent) == 1 and sent[0][1] == "conflicted-flight"
+    body = json.loads(sent[0][0])
+    assert body["commands"] == [flight_command]
+    assert (body["base_revision_id"], body["base_publication_id"]) == (base["revision_id"], base["publication_id"])
+    assert sent[0][3].error.details["outcome"] == "moved"
+    assert sent[0][3].error.details["base"] == base and sent[0][3].error.details["current"] == sent[0][2]
     state = json.loads(path.read_bytes())
     assert state["flight"] is None and state["pending"] == []
     assert not state.get("rejected")
@@ -1372,6 +1419,40 @@ def test_final_conflict_saves_flight_and_dependent_suffix_as_separate_parts(conn
     assert record["parts"][0]["commands"] == [flight_command]
     assert record["parts"][1]["commands"] == [suffix_command]
     assert record["parts"][0]["base"] == state["base"]
+
+
+def test_original_late_untyped_conflict_keeps_flight_and_suffix(connected, monkeypatch):
+    session = open_session(connected)
+    _, generated, path = connected
+    entered, release = Event(), Event()
+    send = generated.commit_timeline
+    sent = []
+    details = {"status": "conflict", "reason": "guard_changed", "conflicts": []}
+    def conflict_after_suffix(*args, **kwargs):
+        sent.append((request_bytes(args[2]), kwargs["idempotency_key"]))
+        entered.set()
+        assert release.wait(10)
+        raise ApiError(409, "conflict", "guards changed", details=details)
+    monkeypatch.setattr(generated, "commit_timeline", conflict_after_suffix)
+    command = session.queue_move("parent/clip:a", 5)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        sending = pool.submit(session.flush, idempotency_key="old-flight")
+        try:
+            assert entered.wait(10)
+            suffix = open_session(connected).queue_move("parent/clip:a", 7)
+        finally:
+            release.set()
+        with pytest.raises(CommitOutcomeUnknown) as caught:
+            sending.result(timeout=10)
+    state = json.loads(path.read_bytes())
+    assert caught.value.failure["details"] == details
+    assert len(sent) == 1 and state["flight"]["key"] == sent[0][1] == "old-flight"
+    assert state["flight"]["body"].encode() == sent[0][0]
+    assert state["pending"] == [command, suffix] and not state.get("pending_changes")
+    monkeypatch.setattr(generated, "commit_timeline", send)
+    open_session(connected).flush(idempotency_key="old-flight")
+    assert generated.calls[-1] == sent[0]
+    assert json.loads(path.read_bytes())["pending"] == [suffix]
 
 
 def test_old_rejected_conflict_migrates_to_pending_change_on_open(connected):
