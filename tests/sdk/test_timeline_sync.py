@@ -1005,7 +1005,7 @@ def test_final_refusal_saves_and_releases_dependent_queued_suffix(connected, mon
     _, generated, path = connected
     entered, release = Event(), Event()
     refusal = ApiError(409, status, "edit is not allowed",
-                       details={"status": status, "reason": "policy"})
+                       details={"status": status, "reason": "policy", "outcome": "refused"})
 
     def refuse_after_suffix(*args, **kwargs):
         entered.set()
@@ -1041,6 +1041,29 @@ def test_final_refusal_saves_and_releases_dependent_queued_suffix(connected, mon
     assert path.read_bytes() == before
 
 
+@pytest.mark.parametrize("status", ["refused", "invalid"])
+def test_legacy_policy_refusal_keeps_exact_flight_until_retry(connected, status):
+    session = open_session(connected)
+    _, generated, path = connected
+    original = session.queue_move("parent/clip:a", 5)
+    details = {"status": status, "reason": "policy"}
+    generated.refusal = ApiError(409, status, "edit is not allowed", details=details)
+    with pytest.raises(CommitOutcomeUnknown) as caught:
+        session.flush(idempotency_key="legacy-key")
+    state = json.loads(path.read_bytes())
+    first = generated.calls[-1]
+    assert caught.value.failure["details"] == details
+    assert state["flight"]["key"] == first[1] == "legacy-key"
+    assert state["flight"]["body"].encode() == first[0]
+    assert state["pending"] == [original]
+    assert not state.get("pending_changes")
+    generated.refusal = None
+    open_session(connected).flush(idempotency_key="legacy-key")
+    assert generated.calls[-1] == first
+    assert json.loads(path.read_bytes())["flight"] is None
+    assert len(generated.accepted) == 1
+
+
 def test_typed_preview_refusal_saves_dependent_suffix_once(connected, monkeypatch):
     session = open_session(connected)
     _, generated, path = connected
@@ -1074,7 +1097,7 @@ def test_rederived_refusal_replaces_current_part_and_keeps_suffix_ordered(connec
     _, generated, path = connected
     session.queue_move("parent/clip:a", 5)
     generated.refusal = ApiError(409, "refused", "edit is not allowed",
-                                 details={"status": "refused", "reason": "policy"})
+                                 details={"status": "refused", "reason": "policy", "outcome": "refused"})
     with pytest.raises(CommitRefused) as refused:
         session.flush(idempotency_key="repeat-refusal")
 
@@ -1109,7 +1132,7 @@ def test_late_external_ack_does_not_settle_replaced_saved_part(connected, monkey
     _, generated, owner_path = connected
     rejected = owner.queue_move("parent/clip:a", 5)
     generated.refusal = ApiError(409, "refused", "edit is not allowed",
-                                 details={"status": "refused", "reason": "policy"})
+                                 details={"status": "refused", "reason": "policy", "outcome": "refused"})
     with pytest.raises(CommitRefused) as refused:
         owner.flush(idempotency_key="saved-edit")
 
@@ -1164,7 +1187,7 @@ def test_external_refusal_replay_after_owner_write_keeps_suffix_once(connected, 
     _, generated, owner_path = connected
     rejected = owner.queue_move("parent/clip:a", 5)
     generated.refusal = ApiError(409, "refused", "edit is not allowed",
-                                 details={"status": "refused", "reason": "policy"})
+                                 details={"status": "refused", "reason": "policy", "outcome": "refused"})
     with pytest.raises(CommitRefused) as refused:
         owner.flush(idempotency_key="saved-edit")
 
@@ -1351,7 +1374,7 @@ def test_failed_refusal_persistence_keeps_exact_flight_for_restart(connected, mo
     _, generated, path = connected
     command = session.queue_move("parent/clip:a", 5)
     refusal = ApiError(409, "refused", "edit is not allowed",
-                       details={"status": "refused", "reason": "policy"})
+                       details={"status": "refused", "reason": "policy", "outcome": "refused"})
     generated.refusal = refusal
     send = generated.commit_timeline
     durable_at_send = []

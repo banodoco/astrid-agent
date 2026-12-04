@@ -580,7 +580,11 @@ def test_definitive_nonconflicts_never_rerun(connected, monkeypatch, status):
     tl = opened(connected)
     _, generated, _ = connected
     evaluations = []
-    monkeypatch.setattr(generated, "commit_timeline", lambda *args, **kwargs: (_ for _ in ()).throw(conflict(generated, status=status)))
+    def refuse(*args, **kwargs):
+        error = conflict(generated, status=status)
+        error.details["outcome"] = "refused"
+        raise error
+    monkeypatch.setattr(generated, "commit_timeline", refuse)
 
     def edit(working):
         evaluations.append(1)
@@ -597,6 +601,31 @@ def test_definitive_nonconflicts_never_rerun(connected, monkeypatch, status):
     assert saved["origin"] == "function"
     assert saved["failure"] == caught.value.failure
     assert saved["parts"][0]["commands"]
+
+
+@pytest.mark.parametrize("status", ["refused", "invalid"])
+def test_legacy_nonconflict_reply_keeps_function_flight(connected, status):
+    tl = opened(connected)
+    _, generated, path = connected
+    evaluations = []
+    def edit(working):
+        evaluations.append(1)
+        working.move("parent/clip:a", 3)
+    refusal = conflict(generated, status=status)
+    generated.refusal = refusal
+    with pytest.raises(CommitOutcomeUnknown) as caught:
+        tl.commit(edit, idempotency_key="legacy-key")
+    state = json.loads(path.read_bytes())
+    first = generated.calls[-1]
+    assert caught.value.failure["details"] == refusal.details
+    assert state["flight"]["key"] == first[1] == "legacy-key"
+    assert state["flight"]["body"].encode() == first[0]
+    assert not state.get("pending_changes") and evaluations == [1]
+    generated.refusal = None
+    opened(connected).commit(edit, idempotency_key="legacy-key")
+    assert generated.calls[-1] == first
+    assert evaluations == [1]
+    assert json.loads(path.read_bytes())["flight"] is None
 
 
 @pytest.mark.parametrize("lost_ack", [False, True])
