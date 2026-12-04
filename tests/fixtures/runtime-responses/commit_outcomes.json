@@ -20,7 +20,7 @@
       "status": "refused",
       "reason": "head_busy"
     },
-    "expected": "unavailable"
+    "expected": "unknown"
   },
   {
     "id": "typed-runtime-unavailable",
@@ -42,7 +42,7 @@
     "details": {
       "reason": "dependency_unavailable"
     },
-    "expected": "unavailable"
+    "expected": "unknown"
   },
   {
     "id": "old-runtime-401",
@@ -156,6 +156,96 @@
         "conflict"
       ],
       "reason": "head_busy"
+    },
+    "expected": "unknown"
+  },
+  {
+    "id": "legacy-refused-no-outcome",
+    "http_status": 409,
+    "code": "conflict",
+    "message": "preview refused",
+    "details": {
+      "status": "refused"
+    },
+    "expected": "unknown"
+  },
+  {
+    "id": "legacy-conflict-distinct-head",
+    "http_status": 409,
+    "code": "conflict",
+    "message": "changed",
+    "details": {
+      "status": "conflict",
+      "current": {
+        "revision_id": "r1",
+        "publication_id": "pub1"
+      }
+    },
+    "expected": "unknown"
+  },
+  {
+    "id": "legacy-conflict-same-head",
+    "http_status": 409,
+    "code": "conflict",
+    "message": "unchanged",
+    "details": {
+      "status": "conflict",
+      "current": {
+        "revision_id": "r0",
+        "publication_id": "pub0"
+      }
+    },
+    "expected": "unknown"
+  },
+  {
+    "id": "typed-moved-unavailable-code",
+    "http_status": 409,
+    "code": "head_busy",
+    "message": "contradictory",
+    "details": {
+      "status": "conflict",
+      "outcome": "moved",
+      "current": {
+        "revision_id": "r1",
+        "publication_id": "pub1"
+      }
+    },
+    "expected": "unknown"
+  },
+  {
+    "id": "typed-moved-foreign-base",
+    "http_status": 409,
+    "code": "conflict",
+    "message": "wrong base",
+    "details": {
+      "status": "conflict",
+      "outcome": "moved",
+      "base": {
+        "revision_id": "other",
+        "publication_id": "pub0"
+      },
+      "current": {
+        "revision_id": "r1",
+        "publication_id": "pub1"
+      }
+    },
+    "expected": "unknown"
+  },
+  {
+    "id": "typed-moved-incomplete-base",
+    "http_status": 409,
+    "code": "conflict",
+    "message": "bad base",
+    "details": {
+      "status": "conflict",
+      "outcome": "moved",
+      "base": {
+        "revision_id": "r0"
+      },
+      "current": {
+        "revision_id": "r1",
+        "publication_id": "pub1"
+      }
     },
     "expected": "unknown"
   }

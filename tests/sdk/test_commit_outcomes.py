@@ -246,3 +246,124 @@ def test_function_preview_unavailable_retries_without_reevaluation(connected):
     assert generated.calls[-1] == original
     assert json.loads(path.read_bytes())['flight'] is None
     assert not generated.accepted
+
+
+@pytest.mark.parametrize('case', [c for c in json.loads(FIXTURE.read_text()) if c['expected'] == 'unknown'], ids=lambda case: case['id'])
+def test_unattributable_preview_keeps_exact_request_until_retry(connected, case):
+    session = open_session(connected)
+    _, generated, path = connected
+    session.queue_move('parent/clip:a', 5)
+    generated.refusal = ApiError(case['http_status'], case['code'], case['message'], details=case['details'])
+    with pytest.raises(CommitOutcomeUnknown):
+        session.flush(idempotency_key='same-key', dry_run=True)
+    state = json.loads(path.read_bytes())
+    original = generated.calls[-1]
+    assert state['flight']['key'] == 'same-key'
+    assert state['flight']['body'].encode() == original[0]
+    assert not state.get('pending_changes')
+    generated.refusal = None
+    open_session(connected).flush(idempotency_key='same-key', dry_run=True)
+    assert generated.calls[-1] == original
+    assert json.loads(path.read_bytes())['flight'] is None
+    assert not generated.accepted
+
+
+def test_untyped_stored_conflict_does_not_reevaluate(connected):
+    from tests.sdk.test_timeline_open_commit_v2 import opened
+    tl = opened(connected)
+    _, generated, path = connected
+    evaluations = []
+    def edit(working):
+        evaluations.append(1)
+        working.move('parent/clip:a', 6)
+    details = {'status': 'conflict', 'current': {'revision_id': 'r0', 'publication_id': 'pub0'}}
+    generated.refusal = ApiError(409, 'conflict', 'unchanged', details=details)
+    with pytest.raises(CommitOutcomeUnknown):
+        tl.commit(edit)
+    with tl.session.outbox.locked():
+        state = tl.session._state()
+        state['conflict'] = {'code': 'conflict', 'message': 'unchanged', 'details': details}
+        tl.session.outbox.write(state)
+    frozen = path.read_bytes()
+    with pytest.raises(CommitOutcomeUnknown):
+        opened(connected).commit(edit)
+    assert evaluations == [1]
+    assert path.read_bytes() == frozen
+
+
+def test_typed_distinct_movement_reevaluates_once(connected, monkeypatch):
+    import copy
+    from astrid.sdk.timeline import commit_session
+    from tests.sdk.test_timeline_open_commit_v2 import advance, opened
+    tl = opened(connected)
+    _, generated, _ = connected
+    original = generated.commit_timeline
+    sent, evaluations = [], []
+    monkeypatch.setattr(commit_session, '_function_rerun_conflict', lambda *args: None)
+    def reply(*args, **kwargs):
+        sent.append((copy.deepcopy(args[2]), kwargs['idempotency_key']))
+        if len(sent) == 1:
+            advance(generated, 10)
+            raise ApiError(409, 'conflict', 'moved', details={
+                'status': 'conflict', 'outcome': 'moved', 'current': copy.deepcopy(generated.head)})
+        return original(*args, **kwargs)
+    monkeypatch.setattr(generated, 'commit_timeline', reply)
+    def edit(working):
+        evaluations.append(working.head['revision_id'])
+        working.move('parent/clip:a', 6)
+    result = tl.commit(edit, idempotency_key='same-key')
+    assert evaluations == ['r0', 'other-10']
+    assert sent[0][1] == 'same-key' and sent[1][1] != sent[0][1]
+    assert result['data']['status'] in {'accepted', 'merged', 'rebased'}
+
+
+def test_unanswered_preview_transport_retains_original_flight(connected):
+    session = open_session(connected)
+    _, generated, path = connected
+    session.queue_move('parent/clip:a', 5)
+    generated.refusal = TimeoutError('no reply')
+    with pytest.raises(CommitOutcomeUnknown):
+        session.flush(idempotency_key='same-key', dry_run=True)
+    state = json.loads(path.read_bytes())
+    assert state['flight']['key'] == 'same-key'
+    original = generated.calls[-1]
+    assert state['flight']['body'].encode() == original[0]
+    assert not state.get('pending_changes')
+    generated.refusal = None
+    open_session(connected).flush(idempotency_key='same-key', dry_run=True)
+    assert generated.calls[-1] == original
+    assert not generated.accepted
+
+
+def test_duplicate_terminal_preview_refusals_do_not_create_two_pending_records(connected, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from astrid.sdk.timeline.sync import CommitRefused
+    from tests.sdk.test_timeline_open_commit_v2 import opened
+    tl = opened(connected)
+    _, generated, path = connected
+    entered, release = Event(), Event()
+    calls = []
+    def refuse(*args, **kwargs):
+        calls.append(kwargs['idempotency_key'])
+        if len(calls) == 1:
+            entered.set()
+            assert release.wait(10)
+        raise ApiError(409, 'conflict', 'refused', details={'status': 'refused', 'outcome': 'refused'})
+    monkeypatch.setattr(generated, 'commit_timeline', refuse)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(tl.commit, lambda working: working.move('parent/clip:a', 6), dry_run=True)
+        try:
+            assert entered.wait(10)
+            with pytest.raises(CommitRefused) as other:
+                tl.session.flush(dry_run=True, idempotency_key=calls[0])
+        finally:
+            release.set()
+        with pytest.raises(CommitRefused) as late:
+            first.result(timeout=10)
+    state = json.loads(path.read_bytes())
+    assert calls == [calls[0], calls[0]]
+    assert other.value.pending_id in state['pending_changes']
+    assert len(state['pending_changes']) == 1
+    # The late caller does not acquire a second independently retryable record.
+    assert late.value.pending_id is None

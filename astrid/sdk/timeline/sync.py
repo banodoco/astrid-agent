@@ -185,8 +185,8 @@ class PreviewUnanswered(CommitOutcomeUnknown):
 def _release_preview(state, flight, *, refused=False):
     """Drop every trace of a dry run from the outbox, as an answered preview does.
 
-    The Runtime keeps nothing for a preview, so a dry-run request never needs
-    an exact retry: no in-flight record, conflict or pending record survives it.
+    A definitive reply releases the preview request; refused edit intent may
+    first be saved separately. Unknown replies retain the original flight.
     A refused preview also drops its queued commands, which cannot commit.
     """
     if refused or "commit_options" in state:
@@ -249,25 +249,22 @@ _UNAVAILABLE_REASONS = frozenset({"head_busy", "runtime_unavailable", "dependenc
 def _uncertain_wire_failure(exc, body):
     """Return unavailable/unknown when a reply must not release request custody.
 
-    No outcome on a legacy semantic error preserves its existing behavior,
-    except the three known unavailable reasons. A typed but contradictory or
-    unverifiable reply is unknown: it cannot authorize a fresh request.
+    A reply without an attributable outcome cannot authorize a fresh request.
+    Typed but contradictory or unverifiable replies are also unknown.
     """
     details = getattr(exc, "details", {})
     if not isinstance(details, dict):
-        return None
+        return "unknown"
     outcome = details.get("outcome")
     status = details.get("status")
     reason = details.get("reason")
     code = getattr(exc, "code", None)
     if (("outcome" in details and not isinstance(outcome, str))
-            or (status is not None and not isinstance(status, str))
-            or (reason is not None and not isinstance(reason, str))):
+            or ("status" in details and not isinstance(status, str))
+            or ("reason" in details and not isinstance(reason, str))):
         return "unknown"
     if outcome is None:
-        if reason in _UNAVAILABLE_REASONS or (isinstance(code, str) and code in _UNAVAILABLE_REASONS):
-            return "unavailable" if status in (None, "refused") else "unknown"
-        return None
+        return "unknown"
     if outcome == "unavailable" and status in (None, "refused") and (reason is None or reason in _UNAVAILABLE_REASONS):
         return "unavailable"
     if (outcome == "refused" and ("status" not in details or status in ("refused", "invalid"))
@@ -275,13 +272,18 @@ def _uncertain_wire_failure(exc, body):
             and reason not in _UNAVAILABLE_REASONS
             and not (isinstance(code, str) and code in _UNAVAILABLE_REASONS)):
         return None
-    if outcome == "moved" and status == "conflict" and reason not in _UNAVAILABLE_REASONS:
+    if (outcome == "moved" and status == "conflict" and reason not in _UNAVAILABLE_REASONS
+            and not (isinstance(code, str) and code in _UNAVAILABLE_REASONS)):
         current = details.get("current")
         keys = ("revision_id", "publication_id")
-        if (isinstance(current, dict) and all(isinstance(current.get(key), str) and current[key] for key in keys)
-                and {key: current[key] for key in keys} != {
-                    "revision_id": body.get("base_revision_id"),
-                    "publication_id": body.get("base_publication_id")}):
+        base = {"revision_id": body.get("base_revision_id"),
+                "publication_id": body.get("base_publication_id")}
+        claimed_base = details.get("base", base)
+        if (all(isinstance(base[key], str) and base[key] for key in keys)
+                and isinstance(claimed_base, dict)
+                and all(claimed_base.get(key) == base[key] for key in keys)
+                and isinstance(current, dict) and all(isinstance(current.get(key), str) and current[key] for key in keys)
+                and {key: current[key] for key in keys} != base):
             return None
     return "unknown"
 
@@ -1258,9 +1260,30 @@ class TimelineSession:
                                                or details.get("outcome") == "refused")):
                 failure = {"code": getattr(exc, "code", "conflict"), "message": str(getattr(exc, "message", exc)), "details": details}
                 save_pending = _save_pending_or_refuse(self, failure, body, flight, dry_run, idempotency_key, release_conflict)
+                if (dry_run and save_pending and not flight.get("pending_id")
+                        and details.get("outcome") == "refused"):
+                    from ._pending import snapshot
+                    record = None
+                    with self.outbox.locked():
+                        state = self._state()
+                        if state["flight"] == flight:
+                            self._flight_body(state, flight, idempotency_key, dry_run)
+                            saved_flight = copy.deepcopy(flight)
+                            saved_flight.pop("logical_key", None)
+                            saved_flight["explicit_key"] = False
+                            record = snapshot(state, saved_flight, failure)
+                            record["flight"] = None
+                            state.setdefault("pending_changes", {})[record["id"]] = record
+                            _release_preview(state, flight, refused=True)
+                            state["pending"] = []  # The snapshot includes any dependent suffix.
+                            for field in ("rationale", "group_id", "media_input", "media_imports"):
+                                state.pop(field, None)
+                            self.outbox.write(state)
+                    raise CommitRefused(failure, timeline_id=self.timeline_id, project_id=self.project_id,
+                                        label=body.get("label"),
+                                        pending_id=record["id"] if record else None) from exc
                 if dry_run and save_pending:
-                    # A refused preview changed nothing in the Runtime. It is
-                    # reported, never saved as a pending record to clear later.
+                    # Preserve existing conflict and saved-retry preview behavior.
                     with self.outbox.locked():
                         state = self._state()
                         if state["flight"] == flight:
@@ -1354,19 +1377,7 @@ class TimelineSession:
                                      pending_id=record["id"] if record else None,
                                      retry_clash=bool(details.get("status") == "conflict" and flight.get("pending_id") and record),
                                      clash=(record.get("clash") or clash(record)) if record and not settled else None) from exc
-            if dry_run and isinstance(exc, (WorkspaceClientError, OSError, TimeoutError)):
-                # A preview that got no answer, or an error answer, cannot have
-                # landed: there is nothing to confirm later, and keeping it would
-                # block every commit. A reply that cannot be parsed or verified
-                # is kept, exactly as for a real commit.
-                with self.outbox.locked():
-                    state = self._state()
-                    if state["flight"] == flight:
-                        self._flight_body(state, flight, idempotency_key, dry_run)
-                        _release_preview(state, flight)
-                        self.outbox.write(state)
-                raise PreviewUnanswered(exc) from exc
-            raise CommitOutcomeUnknown(exc, key=_display_key(flight)) from exc  # Keep the durable flight byte-for-byte retryable.
+            raise CommitOutcomeUnknown(exc, key=_display_key(flight), dry_run=dry_run) from exc
         try:
             data, receipt = _ack(result, body, flight, self.identity)
         except TimelineEditError as exc:

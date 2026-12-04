@@ -13,7 +13,8 @@ from typing import Any, cast
 
 from ._common import PARENT_SHOT, TimelineEditError
 from .checkout import Checkout
-from .sync import CommitConflict, CommitRefused, TimelineSession, _OutboxChanged, _enrich_pending_diff, _pending_clash, _part_identity, _pin
+from .sync import CommitConflict, CommitOutcomeUnknown, CommitRefused, TimelineSession, _OutboxChanged, _enrich_pending_diff, _pending_clash, _part_identity, _pin, _uncertain_wire_failure
+from astrid.sdk.workspace_client import WorkspaceClientError
 
 
 def _retain_clip_rows(before, after):
@@ -1029,6 +1030,17 @@ class Timeline(Checkout):
                 if function:
                     error.retry_fn = function
                 raise error
+            # Old persisted conflicts can predate typed outcomes. Never rerun
+            # a function until the saved request and moved head are verified.
+            saved_flight = state.get("flight")
+            try:
+                saved_body = json.loads(saved_flight["body"])
+            except (TypeError, KeyError, ValueError):
+                saved_body = {}
+            cause = WorkspaceClientError(0, conflict.get("code", "conflict"),
+                                         conflict.get("message", "conflict"), conflict.get("details"))
+            if not saved_body or _uncertain_wire_failure(cause, saved_body) is not None:
+                raise CommitOutcomeUnknown(cause, key=(saved_flight or {}).get("key"), dry_run=dry_run)
             if not function or evaluation.get("kind") != "function" or count >= 3:
                 error = CommitConflict(conflict, attempts=count if function and count >= 3 else None,
                                        label=commit_label, timeline_id=self.session.timeline_id,
@@ -1146,7 +1158,8 @@ class Timeline(Checkout):
             except CommitConflict as exc:
                 if exc.pending_id is not None and working is self:
                     self._adopt(self._base_bundle)
-                retryable = exc.failure["details"].get("status") == "conflict"
+                retryable = (exc.failure["details"].get("status") == "conflict"
+                             and exc.failure["details"].get("outcome") == "moved")
                 if not function or not retryable or count >= 3:
                     if function and not retryable:
                         exc.retry_fn = function

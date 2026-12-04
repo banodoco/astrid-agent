@@ -1041,6 +1041,34 @@ def test_final_refusal_saves_and_releases_dependent_queued_suffix(connected, mon
     assert path.read_bytes() == before
 
 
+def test_typed_preview_refusal_saves_dependent_suffix_once(connected, monkeypatch):
+    session = open_session(connected)
+    _, generated, path = connected
+    entered, release = Event(), Event()
+    def refuse_after_suffix(*args, **kwargs):
+        entered.set()
+        assert release.wait(10)
+        raise ApiError(409, 'conflict', 'preview refused',
+                       details={'status': 'refused', 'outcome': 'refused'})
+    monkeypatch.setattr(generated, 'commit_timeline', refuse_after_suffix)
+    original = session.queue_move('parent/clip:a', 5)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        sending = pool.submit(session.flush, idempotency_key='preview-key', dry_run=True)
+        try:
+            assert entered.wait(10)
+            suffix = open_session(connected).queue_move('parent/clip:a', 7)
+        finally:
+            release.set()
+        with pytest.raises(CommitRefused):
+            sending.result(timeout=10)
+    state = json.loads(path.read_bytes())
+    assert state['flight'] is None and state['pending'] == []
+    assert len(state['pending_changes']) == 1
+    record = next(iter(state['pending_changes'].values()))
+    assert [part['commands'] for part in record['parts']] == [[original], [suffix]]
+    assert record['flight'] is None and record['key'] != 'preview-key'
+
+
 def test_rederived_refusal_replaces_current_part_and_keeps_suffix_ordered(connected):
     session = open_session(connected)
     _, generated, path = connected
