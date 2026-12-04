@@ -343,6 +343,30 @@ def test_typed_same_head_guard_refuses_fixed_list_and_preserves_raw_details(conn
     assert 'original dependency' in caught.value.headline
 
 
+def test_original_guard_provenance_is_private_and_narrow():
+    from astrid.sdk.timeline._command_state import CommandError
+    from astrid.sdk.timeline._recording import guard
+    class Changed:
+        def get(self, ref, path):
+            return {'state': 'present', 'value': 2}
+        def matches(self, ref, path, expected):
+            return False
+    expected = {'state': 'present', 'value': 1}
+    with pytest.raises(CommandError) as caught:
+        guard(Changed(), 'parent/clip:a', ['at'], expected)
+    assert caught.value._original_authored_guard is True
+    assert caught.value.to_json() == {
+        'kind': 'dependency_changed', 'ref': 'parent/clip:a', 'path': ['at'],
+        'base': expected, 'theirs': {'state': 'present', 'value': 2},
+        'ours': {'state': 'absent'}, 'choices': [],
+    }
+    assert '_original_authored_guard' not in caught.value.to_json()
+    with pytest.raises(CommandError) as other:
+        guard(Changed(), 'parent/clip:a', ['at'], expected, kind='value_conflict')
+    assert not hasattr(other.value, '_original_authored_guard')
+    assert not hasattr(CommandError('other', kind='dependency_changed'), '_original_authored_guard')
+
+
 @pytest.mark.parametrize('change', [
     'no_outcome', 'wrong_outcome', 'wrong_reason', 'wrong_code', 'missing_base',
     'incomplete_base', 'foreign_base', 'missing_current', 'incomplete_current',

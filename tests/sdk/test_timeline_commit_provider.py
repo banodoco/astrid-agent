@@ -446,6 +446,21 @@ def test_original_capture_claims_are_verified_before_refresh():
     assert len(realm.accepted) == 1
 
 
+def test_original_guard_provenance_reaches_rejection_without_changing_failure():
+    realm = DetachedRealm()
+    command = realm.move()
+    guard_key = next(iter(command['expect']))
+    command['expect'][guard_key] = {'state': 'present', 'value': 999}
+    head = detached(realm.head)
+    with pytest.raises(CommitRejected) as caught:
+        realm.call([command])
+    assert caught.value.failure['details']['reason'] == 'dependency_changed'
+    assert caught.value.failure['details']['base'] == caught.value.failure['details']['current'] == head
+    assert getattr(caught.value.__cause__, '_original_authored_guard', False) is True
+    assert '_original_authored_guard' not in json.dumps(caught.value.failure)
+    assert realm.head == head and not realm.accepted
+
+
 def test_undo_detects_aba_and_unchanged_write_publications():
     for unchanged in (False, True):
         realm = DetachedRealm()
