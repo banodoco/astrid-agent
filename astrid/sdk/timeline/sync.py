@@ -1272,11 +1272,11 @@ class TimelineSession:
                                        token=_retry_lease, new=True)
                 self.outbox.write(state)
             body = self._flight_body(state, flight, idempotency_key, dry_run)
-            if confirmed and flight.get("pending_id") is not None:
-                _stage_saved_lease(self, target_path or self.outbox.path, state, flight)
             if "fence" not in flight:  # Preserve requests persisted before fencing was added.
                 flight["fence"] = uuid.uuid4().hex
                 self.outbox.write(state)
+            if confirmed and flight.get("pending_id") is not None:
+                _stage_saved_lease(self, target_path or self.outbox.path, state, flight)
             flight = copy.deepcopy(flight)
         try:
             result = _response(self.client.timelines.commit(

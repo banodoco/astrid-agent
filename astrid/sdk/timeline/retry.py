@@ -208,6 +208,16 @@ def _stage_saved_lease(session, path, caller, flight, *, token=None, new=False):
     """Validate and fence a staged flight while both owner and caller are locked."""
     owner, state, saved = _lease_context(session, path, flight["pending_id"], caller)
     if not new:
+        if "retry_probe" not in saved and json.loads(flight["body"]).get("dry_run", False):
+            # Adopt a pre-lease preview only for its exact still-pending part.
+            # Legacy commit/refusal replay keeps its existing receipt guards.
+            if (saved.get("state") != "pending" or saved.get("part", 0) != flight.get("pending_part")
+                    or _part_identity(saved) != flight.get("pending_identity")):
+                raise SavedRetryOutcomeUnknown()
+            marker = _new_lease(session, path, state, saved, "commit")
+            marker["fence"] = flight["fence"]
+            saved["retry_probe"] = marker
+            owner.write(state)
         _validate_saved_flight(session, path, state, saved, flight)
         return
     if (saved.get("state") != "pending" or saved.get("part", 0) != flight.get("pending_part")
@@ -630,15 +640,21 @@ def _probe(session, request):
                 body=json.dumps(body, separators=(",", ":"), allow_nan=False).encode(),
                 headers={"Content-Type": "application/json",
                          "Idempotency-Key": "clash-probe-" + uuid.uuid4().hex})
-            return generated._json(payload)["data"]
-        return _response(session.client.timelines.commit(
-            session.project_id, session.timeline_id, body,
-            idempotency_key="clash-probe-" + uuid.uuid4().hex))["data"]
+            data = generated._json(payload)["data"]
+        else:
+            data = _response(session.client.timelines.commit(
+                session.project_id, session.timeline_id, body,
+                idempotency_key="clash-probe-" + uuid.uuid4().hex))["data"]
     except Exception as exc:  # noqa: BLE001 - unattributable probes retain their lease
         details = getattr(exc, "details", None)
         if _uncertain_wire_failure(exc, body) is None and isinstance(details, dict) and details:
             return exc.details
         raise SavedRetryOutcomeUnknown(exc) from exc
+    if (not isinstance(data, dict)
+            or (data.get("would_status", data.get("status")) in {"accepted", "merged"}
+                and not isinstance(data.get("canonical_document"), dict))):
+        raise SavedRetryOutcomeUnknown()
+    return data
 
 
 def _preview_diff(timeline, data, evaluated_head):
@@ -875,8 +891,7 @@ def retry(timeline, ref, fn=None, *, overwrite=False):
         head = data.get("evaluated_head")
         if (not isinstance(head, dict)
                 or not all(isinstance(head.get(key), str) and head[key]
-                           for key in ("revision_id", "publication_id"))
-                or not isinstance(data.get("canonical_document"), dict)):
+                           for key in ("revision_id", "publication_id"))):
             raise SavedRetryOutcomeUnknown()
         head = _pin(head)
         token_data = json.dumps([record["id"], record.get("attempts", 1), head],

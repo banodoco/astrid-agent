@@ -1430,6 +1430,10 @@ class Timeline(Checkout):
         with self.session.outbox.locked():
             state = self.session._state()
             record = self._pending_record(ref, state)
+            flight = state.get("flight")
+            if isinstance(flight, dict) and flight.get("pending_id") == record["id"]:
+                from .retry import SavedRetryOutcomeUnknown
+                raise SavedRetryOutcomeUnknown()
             if "retry_probe" in record:
                 from .retry import _checked_lease, _completed_result
                 marker = _checked_lease(self.session, self.session.outbox.path, state, record,

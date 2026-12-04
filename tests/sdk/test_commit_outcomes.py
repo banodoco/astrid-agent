@@ -1190,3 +1190,80 @@ def test_saved_foreign_stage_write_failure_prevents_send(
         with pytest.raises(TimelineEditError):
             owner.pending_drop(pending_id)
         assert owner.session.outbox.path.read_bytes() == frozen
+
+
+def test_saved_retry_real_malformed_preview_response_stays_unknown(
+    connected, monkeypatch, tmp_path,
+):
+    from types import SimpleNamespace
+    from astrid.sdk.timeline._common import TimelineEditError
+
+    owner, _, _, pending_id = _saved_retry_case(connected, monkeypatch, tmp_path)
+    replies = []
+
+    def incomplete_preview(*args, **kwargs):
+        replies.append(1)
+        return SimpleNamespace(ok=True, as_dict=lambda: {'data': {
+            'status': 'preview', 'would_status': 'accepted', 'evaluated_head': owner.head,
+        }})
+
+    monkeypatch.setattr(owner.session.client.timelines, 'commit', incomplete_preview)
+    with pytest.raises(TimelineEditError) as unknown:
+        owner.retry(pending_id)
+    assert unknown.value.outcome == 'unknown' and replies == [1]
+    frozen = owner.session.outbox.path.read_bytes()
+    with pytest.raises(TimelineEditError):
+        owner.pending_drop(pending_id)
+    assert owner.session.outbox.path.read_bytes() == frozen
+
+
+@pytest.mark.parametrize('legacy_fence', [False, True])
+def test_legacy_saved_preview_flight_acquires_lease_before_exact_replay(
+    connected, monkeypatch, tmp_path, legacy_fence,
+):
+    import copy
+    from astrid.sdk.timeline import Timeline
+
+    owner, client, generated, pending_id = _saved_retry_case(connected, monkeypatch, tmp_path)
+    original_commit = generated.commit_timeline
+    before_send = []
+
+    def crash_before_send(*args, **kwargs):
+        before_send.append(owner.session.outbox.read()['flight'])
+        raise _SavedRetryCrash('saved preview was staged')
+
+    monkeypatch.setattr(generated, 'commit_timeline', crash_before_send)
+    with pytest.raises(_SavedRetryCrash, match='preview was staged'):
+        owner.commit(lambda working: working.move('parent/clip:a', 5),
+                     label='Legacy saved preview', pending=pending_id, dry_run=True)
+    with owner.session.outbox.locked():
+        state = owner.session._state()
+        state['pending_changes'][pending_id].pop('retry_probe')
+        if legacy_fence:
+            state['flight'].pop('fence')
+        owner.session.outbox.write(state)
+    original_flight = copy.deepcopy(state['flight'])
+    inspected = []
+
+    def verify_lease_before_replay(*args, **kwargs):
+        durable = owner.session.outbox.read()
+        marker = durable['pending_changes'][pending_id]['retry_probe']
+        assert marker['phase'] == 'commit' and marker['fence'] == durable['flight']['fence']
+        assert durable['flight']['body'] == original_flight['body']
+        assert durable['flight']['key'] == original_flight['key']
+        inspected.append(1)
+        return original_commit(*args, **kwargs)
+
+    monkeypatch.setattr(generated, 'commit_timeline', verify_lease_before_replay)
+    reopened = Timeline.open('p', 't', client=client)
+    from astrid.sdk.timeline._common import TimelineEditError
+    frozen = reopened.session.outbox.path.read_bytes()
+    with pytest.raises(TimelineEditError):
+        reopened.pending_drop(pending_id)
+    assert reopened.session.outbox.path.read_bytes() == frozen
+    result = reopened.session.flush(dry_run=True)
+    assert result['status'] == 'preview' and inspected == [1]
+    assert reopened.session.outbox.read()['flight'] is None
+    assert reopened.session.outbox.read()['pending_changes'][pending_id]['retry_probe']['phase'] == 'completed'
+    assert reopened.retry(pending_id) == result
+    assert len(generated.calls) == 1 and generated.accepted == {}
