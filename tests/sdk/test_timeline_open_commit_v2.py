@@ -955,21 +955,58 @@ def test_dry_run_has_no_history_or_key_reservation_and_returns_commands_and_diff
     assert generated.bundles[generated.head["revision_id"]]["parent"] == before["parent"]
 
 
-def test_fixed_list_does_not_recompute_after_conflict(connected, monkeypatch):
-    tl = opened(connected)
-    _, generated, path = connected
-    preview = tl.commit(lambda working: working.move("parent/clip:a", 6), dry_run=True)
-    commands = copy.deepcopy(preview["data"]["commands"])
-    sent = []
-
-    def refuse(*args, **kwargs):
-        sent.append(copy.deepcopy(args[2]))
+def test_original_fixed_same_head_stays_durable_without_reauthoring(connected,monkeypatch):
+    from astrid.sdk.timeline.outbox import request_bytes
+    tl=opened(connected); _,generated,path=connected
+    evaluations=[]
+    def edit(w):
+        evaluations.append(1); w.move('parent/clip:a',6)
+    commands=tl.commit(edit,dry_run=True)['data']['commands']
+    original=generated.commit_timeline; sent=[]
+    def refuse(*args,**kwargs):
+        sent.append((request_bytes(args[2]),kwargs['idempotency_key']))
         raise conflict(generated)
+    monkeypatch.setattr(generated,'commit_timeline',refuse)
+    with pytest.raises(CommitOutcomeUnknown) as caught:
+        tl.commit(commands,label='Fixed',idempotency_key='same')
+    state=json.loads(path.read_bytes())
+    assert caught.value.failure['details']==conflict(generated).details
+    assert len(sent)==1 and state['flight']['key']==sent[0][1]=='same'
+    assert state['flight']['body'].encode()==sent[0][0]
+    assert state['pending']==commands and not state.get('pending_changes') and evaluations==[1]
+    monkeypatch.setattr(generated,'commit_timeline',original)
+    opened(connected).commit(commands,label='Fixed',idempotency_key='same')
+    assert generated.calls[-1]==sent[0] and evaluations==[1]
 
-    monkeypatch.setattr(generated, "commit_timeline", refuse)
+
+@pytest.mark.integration
+def test_fixed_list_does_not_recompute_after_conflict(real_runtime, tmp_path, monkeypatch):
+    from tests.sdk.timeline_moved_fixture import moved_case, move_peer
+
+    _, client, project, path, tl = moved_case(real_runtime, tmp_path)
+    evaluations = []
+    def edit(working):
+        evaluations.append(1)
+        working.move("parent/clip:a", 6)
+    preview = tl.commit(edit, dry_run=True)
+    commands = copy.deepcopy(preview["data"]["commands"])
+    base = tl.session._state()["base"]
+    current = move_peer(real_runtime, client, project, tmp_path, base)
+    sent, wire = [], []
+    send = client.timelines.commit
+    def observe(*args, **kwargs):
+        result = send(*args, **kwargs)
+        sent.append(copy.deepcopy(args[2]))
+        wire.append((kwargs["idempotency_key"], result))
+        return result
+    monkeypatch.setattr(client.timelines, "commit", observe)
     with pytest.raises(CommitConflict):
-        tl.commit(commands, label="Fixed")
+        tl.commit(commands, label="Fixed", idempotency_key="fixed")
     assert len(sent) == 1 and sent[0]["commands"] == commands
+    assert wire[0][0] == "fixed" and evaluations == [1]
+    assert (sent[0]["base_revision_id"], sent[0]["base_publication_id"]) == (base["revision_id"], base["publication_id"])
+    assert wire[0][1].error.details["outcome"] == "moved"
+    assert wire[0][1].error.details["base"] == base and wire[0][1].error.details["current"] == current
     state = json.loads(path.read_text())
     assert state["pending"] == [] and state["flight"] is None
     record = next(iter(state["pending_changes"].values()))

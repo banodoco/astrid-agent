@@ -845,14 +845,37 @@ def test_record_saved_before_enrichment_failure(connected, monkeypatch):
     assert not {"choices", "candidate", "flight_fence"} & record.keys()
 
 
-def test_conflict_packet_enrichment_runs_after_pending_record_is_saved(connected, monkeypatch):
+def test_original_packet_same_head_stays_durable_without_enrichment(connected,monkeypatch):
     from astrid.sdk.timeline import clash
+    session=open_session(connected)
+    _,generated,path=connected
+    details={'status':'conflict','current':generated.head,'conflicts':[]}
+    generated.refusal=ApiError(409,'conflict','concurrent edit',details=details)
+    def forbidden(*args,**kwargs): pytest.fail('must not enrich unknown')
+    monkeypatch.setattr(clash,'explain',forbidden)
+    command=capture_move(initial_bundle(),'parent/clip:a',5)
+    with pytest.raises(CommitOutcomeUnknown) as caught:
+        session.submit([command],label='Move clip',steps=[],expected_state=session._state(),idempotency_key='same')
+    state=json.loads(path.read_bytes()); first=generated.calls[-1]
+    assert caught.value.failure['details']==details
+    assert state['flight']['key']==first[1]=='same' and state['flight']['body'].encode()==first[0]
+    assert state['pending']==[command] and not state.get('pending_changes')
+    generated.refusal=None
+    open_session(connected).flush(idempotency_key='same')
+    assert generated.calls[-1]==first
+@pytest.mark.integration
+def test_conflict_packet_enrichment_runs_after_pending_record_is_saved(real_runtime, tmp_path, monkeypatch):
+    from astrid.sdk.timeline import clash
+    from astrid.sdk.timeline.capture import capture_move
+    from astrid.sdk.timeline.commit import bundle_from_document
+    from tests.sdk.timeline_moved_fixture import moved_case, move_peer
 
-    session = open_session(connected)
-    _, generated, path = connected
-    generated.refusal = ApiError(409, "conflict", "concurrent edit", details={
-        "status": "conflict", "current": generated.head, "conflicts": [],
-    })
+    _, client, project, path, tl = moved_case(real_runtime, tmp_path)
+    session = tl.session
+    base = session._state()["base"]
+    command = capture_move(bundle_from_document(tl._runtime_document), "parent/clip:a", 5)
+    expected_state = session._state()
+    current = move_peer(real_runtime, client, project, tmp_path, base)
     packet = {"schema": "astrid.clash/2", "summary": "saved", "receipts": []}
 
     def enrich(saved_session, record):
@@ -861,11 +884,26 @@ def test_conflict_packet_enrichment_runs_after_pending_record_is_saved(connected
         assert record["parts"][0]["commands"]
         return packet
 
-    monkeypatch.setattr(clash, "explain", enrich)
-    command = capture_move(initial_bundle(), "parent/clip:a", 5)
+    monkeypatch.setattr(clash, "explain", enrich)  # Deliberate packet double.
+    sent = []
+    send = client.timelines.commit
+    def observe(*args, **kwargs):
+        result = send(*args, **kwargs)
+        sent.append((request_bytes(args[2]), kwargs["idempotency_key"], result))
+        return result
+    monkeypatch.setattr(client.timelines, "commit", observe)
+    # Runtime validates a nonempty step list; the original fake accepted [].
+    steps = [{"id": "edit", "label": "Move clip", "intent": "Move clip", "tags": ["integration"],
+              "command_ordinals": [0], "patch": [], "reads": []}]
     with pytest.raises(CommitConflict) as conflict:
-        session.submit([command], label="Move clip", steps=[], expected_state=session._state())
-
+        session.submit([command], label="Move clip", steps=steps, expected_state=expected_state,
+                       idempotency_key="enrichment")
+    assert len(sent) == 1 and sent[0][1] == "enrichment"
+    body = json.loads(sent[0][0])
+    assert body["commands"] == [command]
+    assert (body["base_revision_id"], body["base_publication_id"]) == (base["revision_id"], base["publication_id"])
+    assert sent[0][2].error.details["outcome"] == "moved"
+    assert sent[0][2].error.details["base"] == base and sent[0][2].error.details["current"] == current
     saved = json.loads(path.read_bytes())["pending_changes"][conflict.value.pending_id]
     assert conflict.value.clash == packet
     assert saved["clash"] == packet
@@ -1488,6 +1526,7 @@ def test_failed_conflict_persistence_keeps_exact_flight_and_pending_for_restart(
     durable_at_conflict = []
     attempts = []
     conflict_seen = False
+    conflict_writes = []
 
     def conflict_after_suffix(*args, **kwargs):
         nonlocal conflict_seen
@@ -1503,6 +1542,7 @@ def test_failed_conflict_persistence_keeps_exact_flight_and_pending_for_restart(
 
     def fail_conflict_write(fd):
         if conflict_seen:
+            conflict_writes.append(fd)
             raise OSError("fsync failed while recording conflict")
         fsync(fd)
 
@@ -1515,13 +1555,17 @@ def test_failed_conflict_persistence_keeps_exact_flight_and_pending_for_restart(
             monkeypatch.setattr(outbox.os, "fsync", fail_conflict_write)
         finally:
             release.set()
-        with pytest.raises(OSError, match="recording conflict"):
+        with pytest.raises(CommitOutcomeUnknown) as caught:
             sending.result(timeout=10)
+    assert caught.value.failure["details"] == conflict.details
+    assert conflict_writes == []
 
     assert len(durable_at_conflict) == 1
     assert path.read_bytes() == durable_at_conflict[0]
     state = json.loads(durable_at_conflict[0])
     assert state["flight"] is not None
+    assert state["flight"]["key"] == attempts[0][1] == "conflicted-flight"
+    assert state["flight"]["body"].encode() == attempts[0][0]
     assert json.loads(state["flight"]["body"])["commands"] == [flight_command]
     assert state["pending"] == [flight_command, suffix_command]
     assert not state.get("pending_changes")
@@ -1542,6 +1586,66 @@ def test_failed_conflict_persistence_keeps_exact_flight_and_pending_for_restart(
     open_session(connected).flush()
     assert len(generated.accepted) == 2
     assert json.loads(path.read_bytes())["pending"] == []
+
+
+@pytest.mark.integration
+def test_real_moved_conflict_fsync_restart_retains_exact_request(real_runtime, tmp_path, monkeypatch):
+    from astrid.sdk.timeline import outbox
+    from astrid.sdk.timeline.sync import TimelineSession
+    from tests.sdk.timeline_moved_fixture import moved_case, move_peer
+
+    _, client, project, path, tl = moved_case(real_runtime, tmp_path)
+    session = tl.session
+    base = session._state()["base"]
+    command = session.queue_move("parent/clip:a", 5)
+    send = client.timelines.commit
+    fsync = outbox.os.fsync
+    captured = []
+    def opened():
+        return TimelineSession.open(project, "film", client=client, outbox_path=path)
+    def interrupted(project_id, timeline_id, body, *, idempotency_key):
+        if idempotency_key != "flight":
+            return send(project_id, timeline_id, body, idempotency_key=idempotency_key)
+        suffix = opened().queue_move("parent/clip:a", 7)
+        current = move_peer(real_runtime, client, project, tmp_path, base)
+        result = send(project_id, timeline_id, body, idempotency_key=idempotency_key)
+        captured.append((request_bytes(body), idempotency_key, path.read_bytes(), suffix, current, result))
+        def fail(fd):
+            raise OSError("fsync failed while recording conflict")
+        monkeypatch.setattr(outbox.os, "fsync", fail)
+        return result
+    monkeypatch.setattr(client.timelines, "commit", interrupted)
+    with pytest.raises(OSError, match="recording conflict"):
+        session.flush(idempotency_key="flight")
+    monkeypatch.setattr(outbox.os, "fsync", fsync)
+    raw, key, before, suffix, current, result = captured[0]
+    assert result.error.details["outcome"] == "moved"
+    assert result.error.details["base"] == base and result.error.details["current"] == current
+    state = json.loads(before)
+    assert path.read_bytes() == before
+    assert state["flight"]["key"] == key == "flight" and state["flight"]["body"].encode() == raw
+    assert state["pending"] == [command, suffix] and not state.get("pending_changes")
+    before_retry = client.timelines.history(project, "film", limit=100)
+    assert before_retry.ok
+    retried = []
+    def observe(project_id, timeline_id, body, *, idempotency_key):
+        retried.append((request_bytes(body), idempotency_key))
+        return send(project_id, timeline_id, body, idempotency_key=idempotency_key)
+    monkeypatch.setattr(client.timelines, "commit", observe)
+    reopened = opened()
+    assert reopened._state() == state
+    with pytest.raises(CommitConflict) as conflict:
+        reopened.flush(idempotency_key="flight")
+    assert retried == [(raw, key)]
+    assert conflict.value.failure["details"]["outcome"] == "moved"
+    assert conflict.value.failure["details"]["current"] == current
+    settled = json.loads(path.read_bytes())
+    assert settled["flight"] is None and settled["pending"] == []
+    assert len(settled["pending_changes"]) == 1
+    saved = next(iter(settled["pending_changes"].values()))
+    assert [part["commands"] for part in saved["parts"]] == [[command], [suffix]]
+    after_retry = client.timelines.history(project, "film", limit=100)
+    assert after_retry.ok and after_retry.data == before_retry.data
 
 
 def test_preview_remains_unsent_and_does_not_reserve_its_key(connected):
