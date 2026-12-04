@@ -497,14 +497,32 @@ class ProviderInputs:
         object.__setattr__(self, 'parameters', freeze(self.parameters or {}))
 
 
+def _provider_inputs_from_extension_facts(
+        facts: Mapping[str, Any], metadata: Mapping[str, Any]) -> ProviderInputs:
+    """Pair admitted identities with this point's metadata from the same host snapshot."""
+    if not isinstance(metadata, Mapping):
+        raise ValueError('engine extension_metadata must be a mapping')
+    providers = []
+    actions = set()
+    for identifier, admitted in sorted(facts.items()):
+        record = metadata.get(identifier)
+        if not isinstance(record, Mapping) or record.get('point') != 'h3_av.provider':
+            continue
+        providers.append(ProviderContribution(identifier, record['api'],
+            {'pack': admitted['pack_id'], 'version': record['version'], 'digest': record['digest']},
+            record['fields']))
+        actions.update(admitted['action_ids'])
+    return ProviderInputs(contributions=tuple(providers), admitted_actions=tuple(sorted(actions)))
+
+
 def host_provider_inputs(engine: Any) -> ProviderInputs:
-    """Read an injected value only; never load or discover an installed pack."""
+    """Read explicit host values; never load or discover an installed pack."""
     injected = getattr(engine, 'extension_facts', {})
     if not isinstance(injected, Mapping):
         raise ValueError('engine extension_facts must be a mapping')
     value = injected.get('h3_av.provider')
     if value is None:
-        return ProviderInputs()
+        return _provider_inputs_from_extension_facts(injected, getattr(engine, 'extension_metadata', {}))
     # Hooks load their own pack namespace. Structural conversion avoids requiring
     # the host and hook to have imported the identical Python module instance.
     if not all(hasattr(value, field) for field in ProviderInputs.__dataclass_fields__):
@@ -521,7 +539,8 @@ def job_snapshot_facts(job: Mapping[str, Any]) -> tuple[dict[str, Any], list[str
         kinds.append('edit')
     if job['conditioning']:
         kinds.append('reference')
-    if any(grant['references'] for grant in job['grants']):
+    if (job.get('guides') or any(grant['references'] for grant in job['grants'])
+            or any(row.get('still', {}).get('hold') == 'frame' for row in job['placed'])):
         kinds.append('guide')
     if job['model'].get('adapters') or job['sampling'].get('turbo', {}).get('enabled', False):
         kinds.append('LoRA')
@@ -531,9 +550,18 @@ def job_snapshot_facts(job: Mapping[str, Any]) -> tuple[dict[str, Any], list[str
     prefix = (len(video) == 1 and video[0].get('modality') == 'video'
               and video[0]['interval'][0] == 0 and video[0]['interval'][1] < job['canvas']['frames'])
     continuation = prefix and not video_grants
+    from .generation import _is_bridge_job
+    bridge = _is_bridge_job(job)
     regional = any(not (row.get('region') or {}).get('full_frame') for row in video_grants)
-    source_latent = bool(video and (not job['model'].get('adapters') or regional or audio_grants)) and not continuation
-    conditions = ['continuation'] if continuation else ['generated_builder']
+    source_latent = bool(video and (not job['model'].get('adapters') or regional or audio_grants)) and not continuation and not bridge
+    captured = continuation and any(row.get('id') == 'captured-continuation' for row in job.get('passes', ()))
+    conditions = (['captured_continuation'] if captured else ['continuation']) if continuation else ['generated_builder']
+    if bridge:
+        conditions.append('bridge')
+    from .generation import _is_insert_job
+    if _is_insert_job(job):
+        source_latent = False
+        conditions.append('insert')
     if source_latent:
         conditions.append('masked_edit')
         from .prepare import _remaining_ownership, _subtract_owned_interval
@@ -553,6 +581,8 @@ def job_snapshot_facts(job: Mapping[str, Any]) -> tuple[dict[str, Any], list[str
            and (selected_references is None or row['occurrence'] in selected_references)
            for row in job['conditioning']):
         conditions.append('video_reference')
+    if any(row.get('modality') == 'video' for row in job.get('guides', ())):
+        conditions.append('video_guide')
     features = [f'kind={kind}' for kind in kinds]
     if continuation:
         features.append('continuation=true')

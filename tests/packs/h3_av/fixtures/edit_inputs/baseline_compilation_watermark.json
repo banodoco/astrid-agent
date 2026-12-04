@@ -83,8 +83,8 @@
       "video_tail": "repeat_last_selected_frame"
     }
   },
-  "compilation_digest": "c810a9aa959331f16afe80f8471b2951627097f5b653be01fea771a9e6955d1d",
-  "contribution_snapshot_digest": "402fb119954332afa709b137bb4c50100fa5c1f974918277c2b2ceecd4d903d2",
+  "compilation_digest": "21c8be378ffda9ce3e06fde2af63d34e5bafd4158f9fe00980c6bb51f6cbaf6c",
+  "contribution_snapshot_digest": "0e62a3e7504a1e0e2d14913f0b101a8c415d7a5e83364fca0a5eac56077f46ba",
   "effective_settings": {
     "audio_shift": 3.0,
     "cfg": 1.0,
@@ -264,7 +264,7 @@
       "api": 1,
       "id": "h3_av.lora",
       "provenance": {
-        "digest": "6056f79f6340e0b2a62cda47abe484b3ff5c7b380a6048ddea1073f43bbc1a35",
+        "digest": "82a5ad4396d74a39bc77093c0eed924a1adae5dc1a1cc41897fdae7233ea8189",
         "pack": "h3_av",
         "version": "1"
       }
@@ -282,7 +282,7 @@
       "api": 1,
       "id": "h3_av.prompt",
       "provenance": {
-        "digest": "3239c13d7e3e28cd434dc05c919770d4cea4efa19bd09c9513a1644c9bbfd48d",
+        "digest": "02d6bf0ce7d9f15fd340266b04e35ba16f3c0b7e1e43bd2f4faca18c1a7fd738",
         "pack": "h3_av",
         "version": "1"
       }
