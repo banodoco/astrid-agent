@@ -88,6 +88,7 @@ def _finish_saved_probe(owner, pending_id, token, result):
         if not _saved_probe_matches(current, token):
             raise SavedRetryOutcomeUnknown()
         marker = current["retry_probe"]
+        marker["outcome"] = result.get("status")
         marker["outcome_digest"] = digest
         owner.write(state)
         current.pop("retry_probe")

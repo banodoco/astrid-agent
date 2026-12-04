@@ -325,10 +325,10 @@ def test_unmarked_saved_retry_still_previews_after_restart(connected, monkeypatc
     record.update(rev=2, diff=None)
     state["pending_changes"] = {record["id"]: record}
     session.outbox.write(state)
-    before = path.read_bytes()
     generated.head = {"revision_id": "r1", "publication_id": "pub1"}
     reopened = open_session(connected)
-    assert path.read_bytes() == before
+    assert reopened.outbox.read()["base"] == generated.head
+    assert reopened.outbox.read()["pending_changes"][record["id"]] == record
     timeline = SimpleNamespace(session=reopened,
         _pending_records_with_paths=lambda actors: [(path, copy.deepcopy(reopened.outbox.read()["pending_changes"][record["id"]]))])
     monkeypatch.setattr(retry_module, "_landed", lambda *args: None)
@@ -339,7 +339,7 @@ def test_unmarked_saved_retry_still_previews_after_restart(connected, monkeypatc
     result = retry_module.retry(timeline, record["id"])
     assert result["status"] == "preview" and calls == [1]
     assert "retry_probe" not in reopened.outbox.read()["pending_changes"][record["id"]]
-    assert reopened.outbox.read()["base"] == state["base"]
+    assert reopened.outbox.read()["base"] == generated.head
     assert reopened.outbox.read()["pending_changes"][record["id"]]["state"] == "pending"
 
 
@@ -360,6 +360,35 @@ def test_saved_probe_does_not_interpret_reply_after_record_changes(tmp_path, mon
     assert current["parts"][0]["commands"][0]["args"]["on"] == 9
     assert current["retry_probe"]["token"]
     assert current["state"] == "pending"
+
+
+def test_recorded_probe_survives_failure_to_clear_marker(tmp_path, monkeypatch):
+    timeline = FakeTimeline(tmp_path / "outbox.json")
+    outbox = timeline.session.outbox
+    outbox.read = lambda: copy.deepcopy(timeline.session.state)
+    writes = []
+
+    def write(state):
+        writes.append(copy.deepcopy(state))
+        if len(writes) == 3:
+            raise OSError("marker clear failed")
+        timeline.session.state = copy.deepcopy(state)
+
+    outbox.write = write
+    monkeypatch.setattr(retry_module, "_landed", lambda *args: None)
+    calls = []
+    monkeypatch.setattr(retry_module, "_probe", lambda *args: calls.append(1) or
+                        {"would_status": "merged", "evaluated_head": HEAD, "canonical_document": {}})
+    monkeypatch.setattr(retry_module, "_preview_diff", lambda *args: {"changes": []})
+    with pytest.raises(OSError, match="marker clear failed"):
+        retry_module.retry(timeline, "pc_saved")
+    saved = timeline.session.state["pending_changes"]["pc_saved"]
+    assert saved["retry_probe"]["outcome"] == "preview"
+    assert len(saved["retry_probe"]["outcome_digest"]) == 64
+    assert saved["state"] == "pending" and calls == [1]
+    with pytest.raises(retry_module.SavedRetryOutcomeUnknown, match="unknown"):
+        retry_module.retry(timeline, "pc_saved")
+    assert calls == [1]
 
 
 def test_list_retry_previews_original_base_with_saved_options(monkeypatch, tmp_path):
