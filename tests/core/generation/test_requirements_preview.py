@@ -28,6 +28,10 @@ COUNTS = [{"name": "max_tokens", "kind": "nonnegative_integer", "value": 12},
           {"name": "token_count", "kind": "nonnegative_integer", "value": 4}]
 
 
+SAM_DRY_RUN_FIXTURE = Path(__file__).parent / "fixtures" / "sam.requirements-dry-run.expected.json"
+SAM_DRY_RUN_DIGEST = "956a7bd910a4f3038b0f8a97cb59280e9c17982475bc176a258af2e528b1b402"
+
+
 def snapshot(root):
     """Observe contents, path kind, mode and mtime, not read-induced atime."""
     result = {}
@@ -249,6 +253,12 @@ def _command(case, capsys, *args):
     if payload["status"] == "blocked":
         assert generation_error(payload).to_envelope() == payload
         assert all(fix["who"] in ("human", "agent") for fix in payload["fixes"])
+        fixes = {fix["id"]: fix for fix in payload["fixes"]}
+        for issue in payload["issues"]:
+            gap = issue["details"].get("gap")
+            if gap is not None:
+                fix_id, = issue["fix_ids"]
+                assert fixes[fix_id]["who"] == gap["who"]
         assert all(any(issue["details"].get("gap") == gap for issue in payload["issues"])
                    for gap in value["gaps"])
     # Actual public argv/exit/JSON/digest from the CLI, no fabricated receipt.
@@ -361,6 +371,76 @@ def test_actual_local_model_and_missing_capacity(public_case, capsys):
     assert not dest.exists()
 
 
+def _sam_dry_run_fixture():
+    # Complete first SAM CLI JSON from paired RS1.4 run 46721471225,
+    # VibeComfy job 142907736525, WS9_COMMAND_RECEIPT.
+    # This is the raw --add URL@main route, not the producer's separate
+    # explicitly supplied three-package recipe golden.
+    expected = _json(SAM_DRY_RUN_FIXTURE)
+    assert expected["plan"]["digest"] == SAM_DRY_RUN_DIGEST == _digest(expected["plan"])
+    return expected
+
+
+def _expected_sam_dry_run(case):
+    """Bind the independent recorded JSON to this test's local fixture.
+
+    Bind ephemeral paths, installed receipt facts and observed interpreter
+    bytes from the test inputs, never from the CLI result. Recompute only
+    the expected fixture digest, not the actual producer or transport digest.
+    """
+    expected = _sam_dry_run_fixture()
+    old_root = str(Path(expected["target"]["root"]).parent)
+
+    def bind_paths(value):
+        if isinstance(value, dict):
+            return {key: bind_paths(child) for key, child in value.items()}
+        if isinstance(value, list):
+            return [bind_paths(child) for child in value]
+        if isinstance(value, str) and (value == old_root or value.startswith(old_root + "/")):
+            return str(case.root) + value[len(old_root):]
+        return value
+
+    expected = bind_paths(expected)
+    receipt_bytes = (case.managed / ".astrid-engine" / "install.json").read_bytes()
+    receipt = json.loads(receipt_bytes)
+    recipe = {
+        "sha256": receipt["recipe_sha256"],
+        "models_lock_sha256": receipt["models_lock_sha256"],
+        "receipt_sha256": hashlib.sha256(receipt_bytes).hexdigest(),
+    }
+    expected["target"]["recipe"] = recipe
+    expected["plan"]["target"]["recipe"] = copy.deepcopy(recipe)
+    executable = case.python.resolve(strict=True)
+    executable_bytes = executable.read_bytes()
+    expected["plan"]["target_observed"]["python"].update(
+        executable=str(executable),
+        size_bytes=len(executable_bytes),
+        sha256=hashlib.sha256(executable_bytes).hexdigest(),
+    )
+    expected["plan"]["digest"] = _digest(expected["plan"])
+    return expected
+
+
+def test_sam_fixture_preserves_plan_and_fix_owners_through_readiness():
+    # Independent transport replay; does not claim to call the producer.
+    expected = _sam_dry_run_fixture()
+    plan = expected["plan"]
+    source = Path(expected["fixes"][0]["instruction"]["then_argv"][3])
+    args = SimpleNamespace(add=plan["inputs"]["add"], add_model=plan["inputs"]["add_models"], consent=[])
+    issues, fixes = requirements._readiness(plan, args, source)
+    assert issues == expected["issues"]
+    assert fixes == expected["fixes"]
+    assert {fix["who"] for fix in fixes} == {"agent", "human"}
+    for issue in issues:
+        fix_id, = issue["fix_ids"]
+        fix, = [row for row in fixes if row["id"] == fix_id]
+        assert fix["who"] == issue["details"]["gap"]["who"]
+    with pytest.raises(GenerationReadinessError) as exc:
+        requirements.preview_envelope(plan, entry=None, target=plan["target"], issues=issues, fixes=fixes)
+    assert exc.value.to_envelope() == expected
+    assert generation_error(expected).to_envelope() == expected
+
+
 def test_actual_sam_p56_initial_stale_and_matching_retry(public_case, capsys, monkeypatch):
     from vibecomfy.node_approvals import approval_record, consent_token
 
@@ -370,6 +450,7 @@ def test_actual_sam_p56_initial_stale_and_matching_retry(public_case, capsys, mo
     args = [str(source), "--placement", "managed", "--add", SAM_REPO + "@main", "--json", "--dry-run"]
     first = _command(case, capsys, *args)
     assert first["status"] == "blocked" and len(case.calls) == 1
+    assert first == _expected_sam_dry_run(case)
     value = first["plan"]
     node, = [item for item in value["requirements"] if item["kind"] == "node"]
     assert node["source"] == {"repo": SAM_REPO, "commit": SAM_COMMIT}
