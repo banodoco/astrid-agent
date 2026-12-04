@@ -456,7 +456,7 @@ def test_original_guard_provenance_reaches_rejection_without_changing_failure():
         realm.call([command])
     assert caught.value.failure['details']['reason'] == 'dependency_changed'
     assert caught.value.failure['details']['base'] == caught.value.failure['details']['current'] == head
-    assert getattr(caught.value.__cause__, '_original_authored_guard', False) is True
+    assert not getattr(caught.value.__cause__, '_original_authored_guard', False)
     assert '_original_authored_guard' not in json.dumps(caught.value.failure)
     assert realm.head == head and not realm.accepted
 

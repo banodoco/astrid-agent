@@ -20,6 +20,7 @@ from astrid.sdk.timeline.commit_session import _changed_ranges
 from astrid.sdk.timeline._common import TimelineEditError
 from astrid.sdk.timeline.commands import execute
 from astrid.sdk.timeline.commit import bundle_from_document
+from astrid.sdk.timeline.outbox import request_bytes
 from astrid.sdk.timeline.sync import CommitConflict, CommitOutcomeUnknown, CommitRefused
 from astrid.sdk.workspace_client import WorkspaceClientError
 from astrid_runtime_client import ApiError
@@ -500,9 +501,10 @@ def test_declared_function_reads_allow_fields(connected):
 def test_function_admission_refusal_does_not_rerun_or_save(connected, monkeypatch):
     tl = opened(connected)
     _, generated, path = connected
-    evaluations = []
+    evaluations, sent = [], []
 
     def refuse(*args, **kwargs):
+        sent.append((request_bytes(args[2]), kwargs["idempotency_key"]))
         raise ApiError(409, "conflict", "admission refused", details={
             "status": "conflict", "code": "dependency_changed", "reason": "dependency_changed",
             "outcome": "refused", "base": copy.deepcopy(generated.head),
@@ -519,11 +521,16 @@ def test_function_admission_refusal_does_not_rerun_or_save(connected, monkeypatc
         evaluations.append(1)
         working.move("parent/clip:a", 1)
 
-    with pytest.raises(CommitRefused) as caught:
-        tl.commit(edit)
-    assert caught.value.details["code"] == "dependency_changed"
+    with pytest.raises(CommitOutcomeUnknown) as caught:
+        tl.commit(edit, idempotency_key="same-key")
+    state = json.loads(path.read_text())
+    assert caught.value.failure["details"]["code"] == "dependency_changed"
     assert evaluations == [1]
-    assert not json.loads(path.read_text()).get("pending_changes")
+    assert len(sent) == 1
+    assert state["flight"]["key"] == sent[0][1] == "same-key"
+    assert state["flight"]["body"].encode() == sent[0][0]
+    assert state["pending"] == json.loads(sent[0][0])["commands"]
+    assert not state.get("pending_changes")
 
 
 def test_three_evaluation_bound_saves_function_record(connected, monkeypatch):

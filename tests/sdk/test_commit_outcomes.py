@@ -62,7 +62,6 @@ def test_typed_refusal_keeps_existing_terminal_behavior(connected):
 
 
 def test_wire_protocol_refusal_without_status_releases_flight(connected):
-    from astrid.sdk.timeline.sync import CommitRefused
     session = open_session(connected)
     _, generated, path = connected
     session.queue_move('parent/clip:a', 5)
@@ -396,16 +395,16 @@ def test_typed_same_head_guard_refuses_fixed_list_and_preserves_raw_details(conn
                               'theirs': {'state': 'present', 'value': 0},
                               'ours': {'state': 'absent'}, 'choices': []}]}
     generated.refusal = ApiError(409, 'conflict', 'original authored guard changed', details=details)
-    with pytest.raises(CommitRefused) as caught:
+    with pytest.raises(CommitOutcomeUnknown) as caught:
         session.flush(idempotency_key='same-key')
     state = json.loads(path.read_bytes())
+    first = generated.calls[-1]
     assert caught.value.failure['details'] == details
-    assert state['flight'] is None and state['pending'] == []
-    assert len(state['pending_changes']) == 1
-    record = state['pending_changes'][caught.value.pending_id]
-    assert record['failure']['details'] == details and record['parts'][0]['commands'] == [command]
-    assert 'pending_show' in caught.value.fix
-    assert 'original dependency' in caught.value.headline
+    assert state['flight']['key'] == first[1] == 'same-key'
+    assert state['flight']['body'].encode() == first[0]
+    assert state['pending'] == [command] and not state.get('pending_changes')
+    assert len(generated.calls) == 1
+
 
 
 def test_original_guard_provenance_is_private_and_narrow():
@@ -419,7 +418,7 @@ def test_original_guard_provenance_is_private_and_narrow():
     expected = {'state': 'present', 'value': 1}
     with pytest.raises(CommandError) as caught:
         guard(Changed(), 'parent/clip:a', ['at'], expected)
-    assert caught.value._original_authored_guard is True
+    assert not hasattr(caught.value, '_original_authored_guard')
     assert caught.value.to_json() == {
         'kind': 'dependency_changed', 'ref': 'parent/clip:a', 'path': ['at'],
         'base': expected, 'theirs': {'state': 'present', 'value': 2},
