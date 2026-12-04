@@ -159,28 +159,14 @@ def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_rem
     import hashlib
     import importlib
     import shutil
+    from types import SimpleNamespace
 
-    # Load the actual private pack module used by the public build hook.
-    # Only the test fixture supplies hypothetical identity-matched label data;
-    # normal compilation has no receipt intake and remains untested.
     entry = entries.find_entry("h3")
-    build = entries.entry_hooks(entry)["build"]
-    generation = build.__globals__["_shared"]("generation")
-    original_labels = generation.contribution_receipt_labels
-    original_assembly = generation.prepare_socket_assembly
-    if receipt_case in {"verified", "unverified"}:
-        from tests.packs.h3_av.test_socket_receipt_labels import fixture_receipt_for_native_snapshot
+    hooks = entries.entry_hooks(entry)
+    if receipt_case == "absent-labels":
+        generation = hooks["build"].__globals__["_shared"]("generation")
+        original_assembly = generation.prepare_socket_assembly
 
-        def fixture_labels(snapshot):
-            receipt, expected = fixture_receipt_for_native_snapshot(snapshot)
-            if receipt_case == "unverified":
-                with pytest.raises(ValueError, match="independent expected proof identity"):
-                    original_labels(snapshot, receipt)
-                return original_labels(snapshot)
-            return original_labels(snapshot, receipt, expected=expected)
-
-        monkeypatch.setattr(generation, "contribution_receipt_labels", fixture_labels)
-    elif receipt_case == "absent-labels":
         def assembly_without_labels(*args, **kwargs):
             result = original_assembly(*args, **kwargs)
             del result["receipt_labels"]
@@ -192,7 +178,6 @@ def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_rem
     from tests.test_producer_evidence_f06 import _managed_payload, _write_production
 
     prompt = "A kite with <Image 1>; reference https://example.com/a?q=1"
-    entry = entries.find_entry("h3")
     source = _video(tmp_path / "source.mp4", frames=57)
     request = json.loads(REQUEST.read_text())
     request["prompt"] = prompt
@@ -208,7 +193,23 @@ def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_rem
               "asset_map": {request["media"][0]["asset"]["id"]: str(source), "source": str(source),
                             "reference": str(image)}}
     job_dir = tmp_path / "job"
-    built = entries.build_entry(entry, inputs, job_dir)
+    engine = entries.engine_table()["comfyui"]
+    with monkeypatch.context() as host:
+        if receipt_case in {"verified", "unverified"}:
+            from astrid.packs.h3_av.shared.contributions import snapshot_from_job
+            from tests.packs.h3_av.test_socket_receipt_labels import fixture_receipt_for_native_snapshot
+
+            baseline = engine.dry_run(entries.entry_job(entry, inputs, tmp_path / "baseline", hooks=hooks))
+            snapshot = snapshot_from_job(baseline["plan"]["resolved_job_view"]["job"])
+            receipt, expected = fixture_receipt_for_native_snapshot(snapshot)
+            proof = {"receipt": receipt}
+            if receipt_case == "verified":
+                proof["expected"] = expected
+            facts = SimpleNamespace(**vars(engine_facts.comfyui_facts()), extension_facts={
+                "h3_av.testkit_proofs": {snapshot.digest: proof},
+            })
+            host.setattr(engine_facts, "comfyui_facts", lambda: facts)
+        built = engine.dry_run(entries.entry_job(entry, inputs, job_dir, hooks=hooks))
     compilation = json.loads((job_dir / "h3/retained-compilation/compilation.json").read_text())
     dry_view = built["plan"]["resolved_job_view"]
     labels = dry_view["contribution_receipt_labels"]
