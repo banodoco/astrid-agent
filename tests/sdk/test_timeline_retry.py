@@ -280,6 +280,7 @@ def test_saved_probe_unknown_survives_restart_without_retry_or_base_refresh(conn
     state = session.outbox.read()
     record = _record()
     record.update(rev=2, diff=None)
+    record["flight"] = {"key": "original-key", "body": "original-body"}
     state["pending_changes"] = {record["id"]: record}
     session.outbox.write(state)
     timeline = SimpleNamespace(session=session,
@@ -307,7 +308,11 @@ def test_saved_probe_unknown_survives_restart_without_retry_or_base_refresh(conn
         retry_module.retry(resumed, record["id"], fn=lambda working: pytest.fail("re-evaluated"))
     assert sends == [1]
     assert path.read_bytes() == before_restart
-    assert reopened.outbox.read()["pending_changes"][record["id"]]["state"] == "pending"
+    saved = reopened.outbox.read()["pending_changes"][record["id"]]
+    assert saved["state"] == "pending" and saved["flight"] == record["flight"]
+    assert saved["rev"] == record["rev"]
+    saved.pop("retry_probe")
+    assert saved == record
 
 
 def test_unmarked_saved_retry_still_previews_after_restart(connected, monkeypatch):
