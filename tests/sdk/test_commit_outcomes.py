@@ -143,7 +143,7 @@ def test_legacy_terminal_refusal_exposes_outcome_without_rewriting_raw_record(co
     session = open_session(connected)
     _, generated, path = connected
     session.queue_move('parent/clip:a', 5)
-    details = {'status': 'refused', 'reason': 'policy'}
+    details = {'status': 'refused', 'reason': 'policy', 'outcome': 'refused'}
     generated.refusal = ApiError(409, 'conflict', 'not allowed', details=details)
     with pytest.raises(CommitRefused) as caught:
         session.flush(idempotency_key='same-key')
@@ -151,6 +151,40 @@ def test_legacy_terminal_refusal_exposes_outcome_without_rewriting_raw_record(co
     assert caught.value.failure['details'] == details
     record = next(iter(json.loads(path.read_bytes())['pending_changes'].values()))
     assert record['failure']['details'] == details
+
+
+def test_original_legacy_terminal_reply_keeps_exact_flight_until_retry(connected, monkeypatch):
+    from astrid.sdk.timeline import capture
+    session = open_session(connected)
+    _, generated, path = connected
+    original = session.queue_move('parent/clip:a', 5)
+    monkeypatch.setattr(capture, 'capture_move', lambda *args, **kwargs: pytest.fail('reauthored original intent'))
+    before = json.loads(path.read_bytes())
+    details = {'status': 'refused', 'reason': 'policy'}
+    generated.refusal = ApiError(409, 'conflict', 'not allowed', details=details)
+    send, flights = generated.commit_timeline, []
+    def observe(*args, **kwargs):
+        flights.append(json.loads(path.read_bytes())['flight'])
+        return send(*args, **kwargs)
+    monkeypatch.setattr(generated, 'commit_timeline', observe)
+    with pytest.raises(CommitOutcomeUnknown) as caught:
+        session.flush(idempotency_key='same-key')
+    state = json.loads(path.read_bytes())
+    first = generated.calls[-1]
+    assert caught.value.failure['details'] == details
+    assert state['flight']['key'] == first[1] == 'same-key'
+    assert state['flight']['body'].encode() == first[0]
+    assert state['flight'] == flights[0]
+    assert state['pending'] == before['pending'] == [original]
+    assert state['base'] == before['base']
+    assert not state.get('pending_changes') and len(generated.calls) == 1
+    generated.refusal = None
+    open_session(connected).flush(idempotency_key='same-key')
+    assert generated.calls[-1] == first
+    assert flights[1] == flights[0]
+    final = json.loads(path.read_bytes())
+    assert final['flight'] is None and final['pending'] == []
+    assert not final.get('pending_changes') and len(generated.accepted) == 1
 
 
 def test_contradictory_preview_remains_in_flight(connected):
