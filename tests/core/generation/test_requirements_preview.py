@@ -238,6 +238,47 @@ def public_case(tmp_path, monkeypatch):
                               files=files, producer=producer, calls=calls, git_calls=git_calls, store=store)
 
 
+def _assert_gap_fixes(payload):
+    fixes = {fix["id"]: fix for fix in payload["fixes"]}
+    assert len(fixes) == len(payload["fixes"])
+    model_ids = {row["id"] for row in payload["plan"]["requirements"] if row["kind"] == "model"}
+    reports = {}
+    linked = []
+    for issue in payload["issues"]:
+        details = issue["details"]
+        gap = details.get("gap")
+        if gap is None:
+            continue
+        fix_id, = issue["fix_ids"]
+        fix = fixes[fix_id]
+        linked.append(fix_id)
+        # Eligibility comes from the original producer gap, not the presence
+        # of an advisory field (which could itself be missing or misplaced).
+        kind = ("node_packs" if gap["code"] == "node_class_unresolved" else
+                "models" if gap["requirement"] in model_ids else None)
+        expected_details = {"gap": gap, "state": gap["state"]}
+        if kind is None:
+            assert fix["who"] == gap["who"]
+            assert fix["details"] == {}
+        else:
+            if kind not in reports:
+                report = details["reconciliation"]
+                assert report["kind"] == kind
+                assert report["selection_required"] is True and report["runnable"] is False
+                reports[kind] = fix_id
+                expected_details["reconciliation"] = report
+            else:
+                expected_details["reconciliation_ref"] = reports[kind]
+            assert fix["who"] == "human" and fix["scope"] == "read_only"
+            assert fix["details"] == {"selection_required": True, "runnable": False,
+                                      "reconciliation_ref": reports[kind]}
+            argv = fix["instruction"]["then_argv"]
+            assert argv[:3] == ["astrid", "generate", "requirements"]
+            assert not any(part.split("=", 1)[0] in ("--apply", "--consent") for part in argv)
+        assert details == expected_details
+    assert len(linked) == len(set(linked)) and set(linked) == set(fixes)
+
+
 def _command(case, capsys, *args):
     payload, capture = _invoke(case.root, capsys, list(args))
     assert "plan" in payload, capture.err
@@ -253,12 +294,7 @@ def _command(case, capsys, *args):
     if payload["status"] == "blocked":
         assert generation_error(payload).to_envelope() == payload
         assert all(fix["who"] in ("human", "agent") for fix in payload["fixes"])
-        fixes = {fix["id"]: fix for fix in payload["fixes"]}
-        for issue in payload["issues"]:
-            gap = issue["details"].get("gap")
-            if gap is not None:
-                fix_id, = issue["fix_ids"]
-                assert fixes[fix_id]["who"] == gap["who"]
+        _assert_gap_fixes(payload)
         assert all(any(issue["details"].get("gap") == gap for issue in payload["issues"])
                    for gap in value["gaps"])
     # Actual public argv/exit/JSON/digest from the CLI, no fabricated receipt.
@@ -441,6 +477,53 @@ def test_sam_fixture_preserves_plan_and_fix_owners_through_readiness():
     assert generation_error(expected).to_envelope() == expected
 
 
+def _assert_current_sam_dry_run(first, case):
+    # The historical fixture remains an independent, exact pre-WS-4 replay.
+    # On the current base, only the five model-linked issues/fixes acquire
+    # the advisory. Build the new expected envelope without rewriting any
+    # producer gap, owner, digest, or unrelated envelope field.
+    expected = _expected_sam_dry_run(case)
+    assert first["plan"] == expected["plan"]
+    model, = [item for item in expected["plan"]["requirements"] if item["kind"] == "model"]
+    report = first["issues"][0]["details"]["reconciliation"]
+    # Packaged locks may be unavailable; neither state resolves this model's
+    # unknown destination. Every other report field has an exact expectation.
+    assert report["locked_source_state"] in ("observed", "unavailable")
+    expected_report = {
+        "kind": "models", "locked_source_state": report["locked_source_state"],
+        "runnable": False, "selection_required": True,
+        "rows": [{
+            "requirements": [model["model"]], "plan_requirement_ids": [model["id"]],
+            "destination": None, "relative_destination": None, "destination_root": None,
+            "sources": [], "target_observation": {"state": "unknown"}, "candidate": None,
+            "runnable": False, "selection_required": True, "source_status": "unknown",
+            "next_step": "Identify the exact model destination and source, then replan.",
+        }],
+    }
+    assert report == expected_report
+    linked_ids = []
+    for issue, fix in zip(expected["issues"], expected["fixes"], strict=True):
+        if issue["details"]["gap"]["requirement"] != model["id"]:
+            continue
+        if not linked_ids:
+            issue["details"]["reconciliation"] = expected_report
+        else:
+            issue["details"]["reconciliation_ref"] = linked_ids[0]
+        linked_ids.append(fix["id"])
+        fix["who"] = "human"
+        fix["details"] = {"selection_required": True, "runnable": False,
+                          "reconciliation_ref": linked_ids[0]}
+        fix["instruction"]["step"] = (
+            "Identify or explicitly choose the exact model destination and source, then "
+            "replan with --add-model DEST=URL#sha256 or place the exact file manually. "
+            "Unknown, conflicting and unavailable observations are not proof of presence. "
+            "Do not carry consent across a changed declaration.")
+        # The historical read-only retry argv is still exact: same pinned
+        # declaration, no apply and no carried consent.
+    assert linked_ids == [f"requirements-{i}" for i in range(1, 6)]
+    assert first == expected
+
+
 def test_actual_sam_p56_initial_stale_and_matching_retry(public_case, capsys, monkeypatch):
     from vibecomfy.node_approvals import approval_record, consent_token
 
@@ -450,7 +533,7 @@ def test_actual_sam_p56_initial_stale_and_matching_retry(public_case, capsys, mo
     args = [str(source), "--placement", "managed", "--add", SAM_REPO + "@main", "--json", "--dry-run"]
     first = _command(case, capsys, *args)
     assert first["status"] == "blocked" and len(case.calls) == 1
-    assert first == _expected_sam_dry_run(case)
+    _assert_current_sam_dry_run(first, case)
     value = first["plan"]
     node, = [item for item in value["requirements"] if item["kind"] == "node"]
     assert node["source"] == {"repo": SAM_REPO, "commit": SAM_COMMIT}
