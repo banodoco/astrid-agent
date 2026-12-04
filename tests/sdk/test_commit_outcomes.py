@@ -351,6 +351,37 @@ def test_legacy_same_head_dependency_conflict_keeps_function_flight(connected):
     assert evaluations == [1]
 
 
+@pytest.mark.parametrize('outcome', [None, 'refused'], ids=['untyped', 'forged-refused'])
+@pytest.mark.parametrize('status', ['conflict', 'refused', 'invalid'])
+def test_same_head_dependency_fails_closed_for_any_provider(connected, outcome, status):
+    import copy
+    session = open_session(connected)
+    _, generated, path = connected
+    original = session.queue_move('parent/clip:a', 5)
+    base = {'revision_id': 'r0', 'publication_id': 'pub0'}
+    details = {'status': status, 'reason': 'dependency_changed', 'code': 'dependency_changed',
+               'base': copy.deepcopy(base), 'current': copy.deepcopy(base),
+               'conflicts': [{'kind': 'dependency_changed', 'ref': 'parent/clip:a', 'path': ['at'],
+                              'base': {'state': 'present', 'value': 99},
+                              'theirs': {'state': 'present', 'value': 0},
+                              'ours': {'state': 'absent'}, 'choices': []}]}
+    if outcome is not None:
+        details['outcome'] = outcome
+    generated.refusal = ApiError(409, 'conflict', 'original authored guard changed', details=details)
+    with pytest.raises(CommitOutcomeUnknown) as caught:
+        session.flush(idempotency_key='same-key')
+    state = json.loads(path.read_bytes())
+    first = generated.calls[-1]
+    assert caught.value.failure['details'] == details
+    assert state['flight']['key'] == first[1] == 'same-key'
+    assert state['flight']['body'].encode() == first[0]
+    assert state['pending'] == [original] and not state.get('pending_changes')
+    generated.refusal = None
+    open_session(connected).flush(idempotency_key='same-key')
+    assert generated.calls[-1] == first
+    assert json.loads(path.read_bytes())['flight'] is None
+
+
 def test_typed_same_head_guard_refuses_fixed_list_and_preserves_raw_details(connected):
     import copy
     from astrid.sdk.timeline.sync import CommitRefused

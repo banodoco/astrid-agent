@@ -77,10 +77,6 @@ class _CommitFailure(TimelineEditError):
         from ._commit_wording import present_failure
 
         self.presentation = present_failure(self.failure)
-        if (self.details.get("status") == "conflict" and self.details.get("outcome") == "refused"
-                and self.details.get("reason") == "dependency_changed"):
-            self.presentation["headline"] = "The edit's original dependency did not match; nothing was committed"
-            self.presentation["fix"] = "Inspect the edit and its dependency, then make the correction."
         if attempts is not None:
             self.presentation.update(
                 headline=f'The timeline kept changing; "{label or "Timeline edit"}" was not committed',
@@ -96,8 +92,7 @@ class _CommitFailure(TimelineEditError):
                 fix=(f'Run astrid timelines discard {timeline_id} --project {project_id}, '
                      'preview again with dry_run=True, then commit the reviewed commands.'),
             )
-        if (pending_id is not None and (self.failure.get("details", {}).get("status") != "conflict"
-                                        or self.failure.get("details", {}).get("outcome") == "refused")):
+        if pending_id is not None and self.failure.get("details", {}).get("status") != "conflict":
             self.presentation["fix"] = (f'Inspect the saved edit with tl.pending_show("{pending_id}"), '
                                         'fix the edit, then retry or drop it.')
             self.presentation.update(pending_id=pending_id, clash=copy.deepcopy(clash))
@@ -251,34 +246,6 @@ def _pin(value):
 _UNAVAILABLE_REASONS = frozenset({"head_busy", "runtime_unavailable", "dependency_unavailable"})
 
 
-def _same_head_guard_refusal(details, body, code):
-    """Recognize the narrowly attributed, request-bound provider guard refusal."""
-    if (not isinstance(details, dict) or details.get("status") != "conflict"
-            or details.get("outcome") != "refused" or details.get("reason") != "dependency_changed"
-            or code != "conflict" or ("code" in details and details["code"] != "dependency_changed")):
-        return False
-    keys = ("revision_id", "publication_id")
-    base = {"revision_id": body.get("base_revision_id"), "publication_id": body.get("base_publication_id")}
-    if not all(isinstance(base[key], str) and base[key] for key in keys):
-        return False
-    for pair in (details.get("base"), details.get("current")):
-        if not isinstance(pair, dict) or any(pair.get(key) != base[key] for key in keys):
-            return False
-    conflicts = details.get("conflicts")
-    if not isinstance(conflicts, list) or len(conflicts) != 1 or not isinstance(conflicts[0], dict):
-        return False
-    guard = conflicts[0]
-    if not (guard.get("kind") == "dependency_changed" and isinstance(guard.get("ref"), str)
-            and guard["ref"] and isinstance(guard.get("path"), list) and isinstance(guard.get("choices"), list)):
-        return False
-    for key in ("base", "theirs", "ours"):
-        tagged = guard.get(key)
-        if (not isinstance(tagged, dict) or tagged.get("state") not in ("present", "absent")
-                or (tagged["state"] == "present" and "value" not in tagged)):
-            return False
-    return True
-
-
 def _uncertain_wire_failure(exc, body):
     """Return unavailable/unknown when a reply must not release request custody.
 
@@ -298,8 +265,10 @@ def _uncertain_wire_failure(exc, body):
         return "unknown"
     if outcome is None:
         return "unknown"
-    if _same_head_guard_refusal(details, body, code):
-        return None
+    # R17 cannot attribute authored-guard origin to a provider. A terminal
+    # dependency_changed claim therefore cannot release request custody.
+    if outcome == "refused" and reason == "dependency_changed":
+        return "unknown"
     if outcome == "unavailable" and status in (None, "refused") and (reason is None or reason in _UNAVAILABLE_REASONS):
         return "unavailable"
     if (outcome == "refused" and ("status" not in details or status in ("refused", "invalid"))
@@ -323,32 +292,9 @@ def _uncertain_wire_failure(exc, body):
     return "unknown"
 
 
-def _terminal_function_conflict(details, body, flight, code):
-    evaluation = flight.get("evaluation") or {}
-    return evaluation.get("kind") == "function" and _same_head_guard_refusal(details, body, code)
-
-
-def _terminal_refusal(failure, *, timeline_id, project_id):
-    error = CommitRefused(failure, timeline_id=timeline_id, project_id=project_id)
-    error.detail = failure["message"]
-    error.presentation["detail"] = error.detail
-    error.args = (failure["message"],)
-    return error
-
-
 def _save_pending_or_refuse(session, failure, body, flight, dry_run, idempotency_key, release_conflict):
     details = failure["details"]
-    if _terminal_function_conflict(details, body, flight, failure.get("code")):
-        with session.outbox.locked():
-            state = session._state()
-            if state["flight"] == flight:
-                session._flight_body(state, flight, idempotency_key, dry_run)
-                _release_preview(state, flight, refused=True)
-                for field in ("rationale", "group_id", "media_input", "media_imports"):
-                    state.pop(field, None)
-                session.outbox.write(state)
-        raise _terminal_refusal(failure, timeline_id=session.timeline_id, project_id=session.project_id)
-    return release_conflict or details.get("status") != "conflict" or details.get("outcome") == "refused"
+    return release_conflict or details.get("status") != "conflict"
 
 
 def _native_command(command):
@@ -1361,8 +1307,7 @@ class TimelineSession:
                             else:
                                 record = replacement
                                 state.setdefault("pending_changes", {})[record["id"]] = record
-                            if (not settled and record is not None and record.get("state") == "pending"
-                                    and (details.get("status") != "conflict" or details.get("outcome") == "refused")):
+                            if not settled and record is not None and record.get("state") == "pending" and details.get("status") != "conflict":
                                 from ._pending import clash
                                 record["clash"] = clash(record)
                                 record["clash"]["next"] = f'tl.pending_show("{record["id"]}")'
@@ -1384,7 +1329,7 @@ class TimelineSession:
                             # Function commits retain the known conflict only
                             # while bounded reevaluation remains available.
                             state["conflict"] = copy.deepcopy(failure)
-                        if release_conflict or details.get("status") != "conflict" or details.get("outcome") == "refused":
+                        if release_conflict or details.get("status") != "conflict":
                             state.pop("pending_close", None)
                             state.pop("pending_close_path", None)
                             state.pop("pending_how", None)
@@ -1395,17 +1340,15 @@ class TimelineSession:
                     if external_conflict is None:
                         record = _enrich_pending_diff(self, record)
                     if (external_conflict is None and record.get("state") == "pending"
-                            and (record.get("failure", {}).get("details") or {}).get("status") == "conflict"
-                            and (record.get("failure", {}).get("details") or {}).get("outcome") != "refused"):
+                            and (record.get("failure", {}).get("details") or {}).get("status") == "conflict"):
                         record = _pending_clash(self, record)
                 from ._pending import clash
-                is_conflict = details.get("status") == "conflict" and details.get("outcome") != "refused"
-                error_type = CommitConflict if is_conflict else CommitRefused
-                raise error_type(failure, fixed_list=release_conflict and is_conflict,
+                error_type = CommitConflict if details.get("status") == "conflict" else CommitRefused
+                raise error_type(failure, fixed_list=release_conflict and details.get("status") == "conflict",
                                      timeline_id=self.timeline_id, project_id=self.project_id,
                                      label=record["label"] if record else None,
                                      pending_id=record["id"] if record else None,
-                                     retry_clash=bool(is_conflict and flight.get("pending_id") and record),
+                                     retry_clash=bool(details.get("status") == "conflict" and flight.get("pending_id") and record),
                                      clash=(record.get("clash") or clash(record)) if record and not settled else None) from exc
             raise CommitOutcomeUnknown(exc, key=_display_key(flight), dry_run=dry_run) from exc
         try:

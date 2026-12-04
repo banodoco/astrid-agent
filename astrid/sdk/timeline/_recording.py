@@ -286,10 +286,5 @@ class Recording:
 def guard(state, ref, path, expected, *, kind='dependency_changed'):
     actual = state.get(ref, path)
     if not state.matches(ref, path, expected):
-        error = CommandError("original authored guard changed", kind=kind, ref=ref, path=path,
-                             base=expected, theirs=actual)
-        if kind == 'dependency_changed':
-            # Private provenance only; Runtime must independently verify the
-            # request/head and its final durable idempotency lookup.
-            error._original_authored_guard = True
-        raise error
+        raise CommandError("original authored guard changed", kind=kind, ref=ref, path=path,
+                           base=expected, theirs=actual)
