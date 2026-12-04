@@ -14,8 +14,20 @@ from . import clash
 from ._command_state import ABSENT, equal, present
 from ._commit_patch import canonical_site
 from ._doc_patch import value_at
-from .sync import _legacy_request_matches, _native_command, _part_identity, _response, _settle_pending, _settled_part
+from ._common import TimelineEditError
+from .sync import _legacy_request_matches, _native_command, _part_identity, _response, _settle_pending, _settled_part, _uncertain_wire_failure
 from .outbox import Outbox
+
+
+class SavedRetryOutcomeUnknown(TimelineEditError):
+    """A saved retry cannot be interpreted without proven request custody."""
+
+    def __init__(self, cause=None):
+        self.outcome = "unknown"
+        self.failure = {"code": getattr(cause, "code", None),
+                        "message": str(cause) if cause is not None else None,
+                        "details": copy.deepcopy(getattr(cause, "details", {}))}
+        super().__init__("Saved retry outcome unknown; reload and resolve the saved edit.")
 
 
 def _pin(value):
@@ -355,9 +367,9 @@ def _probe(session, request):
             idempotency_key="clash-probe-" + uuid.uuid4().hex))["data"]
     except Exception as exc:  # noqa: BLE001 - retain Runtime refusal details
         details = getattr(exc, "details", None)
-        if isinstance(details, dict) and details:
+        if isinstance(details, dict) and details and not _uncertain_wire_failure(exc, body):
             return exc.details
-        raise
+        raise SavedRetryOutcomeUnknown(exc) from exc
 
 
 def _preview_diff(timeline, data, evaluated_head):

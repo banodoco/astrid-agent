@@ -817,6 +817,49 @@ def test_probe_reads_conflict_preview_before_generated_dto_rejects_it(tmp_path):
     assert captured["path"] == "/v1/projects/project/timelines/timeline/commit"
 
 
+@pytest.mark.parametrize("details", [
+    {"status": "conflict", "reason": "guard_changed"},
+    {"status": "refused", "reason": "policy"},
+    {"status": "conflict", "outcome": "refused"},
+    {"status": "conflict", "outcome": "moved", "current": BASE},
+    {"status": "refused", "outcome": "unavailable", "reason": "head_busy"},
+    {"status": "conflict", "outcome": {"unexpected": True}},
+])
+def test_saved_retry_probe_rejects_unattributable_errors(tmp_path, details):
+    from astrid.sdk.workspace_client import WorkspaceClientError
+
+    timeline = FakeTimeline(tmp_path / "outbox.json")
+    before = copy.deepcopy(timeline.session.state)
+    sends = []
+
+    def reject(project, timeline_id, body, *, idempotency_key):
+        sends.append((copy.deepcopy(body), idempotency_key))
+        raise WorkspaceClientError(409, "conflict", "probe failed", details)
+
+    timeline.session.client.timelines = SimpleNamespace(commit=reject)
+    record = timeline.session.state["pending_changes"]["pc_saved"]
+    with pytest.raises(retry_module.SavedRetryOutcomeUnknown, match="unknown") as caught:
+        retry_module._probe(timeline.session, retry_module._request(record, record["parts"][0]))
+    assert caught.value.outcome == "unknown"
+    assert caught.value.failure["details"] == details
+    assert len(sends) == 1 and sends[0][0]["dry_run"] is True
+    assert timeline.session.state == before
+
+
+def test_saved_retry_probe_preserves_attributable_refusal(tmp_path):
+    from astrid.sdk.workspace_client import WorkspaceClientError
+
+    timeline = FakeTimeline(tmp_path / "outbox.json")
+    details = {"status": "refused", "reason": "policy", "outcome": "refused"}
+
+    def reject(*args, **kwargs):
+        raise WorkspaceClientError(422, "invalid", "probe refused", details)
+
+    timeline.session.client.timelines = SimpleNamespace(commit=reject)
+    record = timeline.session.state["pending_changes"]["pc_saved"]
+    assert retry_module._probe(timeline.session, retry_module._request(record, record["parts"][0])) == details
+
+
 def test_saved_function_reads_turn_stale_retry_preview_into_rederive(monkeypatch, tmp_path):
     timeline = FakeTimeline(tmp_path / "outbox.json")
     record = timeline.session.state["pending_changes"]["pc_saved"]
