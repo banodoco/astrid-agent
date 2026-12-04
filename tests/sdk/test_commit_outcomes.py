@@ -62,6 +62,7 @@ def test_typed_refusal_keeps_existing_terminal_behavior(connected):
 
 
 def test_wire_protocol_refusal_without_status_releases_flight(connected):
+    from astrid.sdk.timeline.sync import CommitRefused
     session = open_session(connected)
     _, generated, path = connected
     session.queue_move('parent/clip:a', 5)
@@ -383,7 +384,6 @@ def test_same_head_dependency_fails_closed_for_any_provider(connected, outcome, 
 
 def test_typed_same_head_guard_refuses_fixed_list_and_preserves_raw_details(connected):
     import copy
-    from astrid.sdk.timeline.sync import CommitRefused
     session = open_session(connected)
     _, generated, path = connected
     command = session.queue_move('parent/clip:a', 5)
