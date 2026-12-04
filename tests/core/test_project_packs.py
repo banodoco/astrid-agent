@@ -454,3 +454,33 @@ def test_sweep_122_i6_validation_admission_parity(configured):
     assert "description" in str(refusal.value) and "500" in str(refusal.value)
     assert configured.rows[("project", selected["documentId"])] == prior
     assert errors and any("description" in str(e) and "500" in str(e) for e in errors)
+
+
+@pytest.mark.parametrize(
+    ("fields", "expected_error"),
+    [
+        ({"description": "x" * 500, "short_description": "s" * 120,
+          "keywords": ["reveal"]}, None),
+        ({"description": None, "short_description": None, "keywords": None}, None),
+        ({"description": False}, "description must be a string"),
+        ({"short_description": "x" * 121}, "short_description"),
+        ({"keywords": ["two words"]}, "keywords[0]"),
+        ({"keywords": [False]}, "keywords must be a list of strings"),
+    ],
+)
+def test_sweep_122_i6_static_element_text_controls(fields, expected_error):
+    from astrid.core.pack.validate import validate_pack
+    root, directory, _ = seed()
+    manifest = directory / "element.yaml"
+    definition = yaml.safe_load(manifest.read_text())
+    definition.update(fields)
+    manifest.write_text(yaml.safe_dump(definition))
+    errors, _ = validate_pack(root)
+    if expected_error is None:
+        assert not errors, errors
+    else:
+        assert any(
+            "rendering/elements/effects/reveal/element.yaml" in error
+            and expected_error in error
+            for error in errors
+        ), errors
