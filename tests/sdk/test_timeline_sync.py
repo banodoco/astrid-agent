@@ -1666,6 +1666,7 @@ def test_blocked_send_allows_queue_and_acknowledges_only_frozen_prefix(connected
 
 @pytest.mark.parametrize("late", ["ack", "timeout", "conflict", "refused"])
 def test_duplicate_flush_and_late_completion_cannot_overwrite_new_flight(connected, monkeypatch, late):
+    # This generated-client fake substitutes late replies after the accepted winner.
     session = open_session(connected)
     _, generated, path = connected
     entered_a, entered_b, release_a, release_b = Event(), Event(), Event(), Event()
@@ -1695,6 +1696,11 @@ def test_duplicate_flush_and_late_completion_cannot_overwrite_new_flight(connect
             assert entered_a.wait(10)
             open_session(connected).flush(idempotency_key="a")
             assert generated.calls[0] == generated.calls[1]
+            if late in {"conflict", "refused"}:
+                first_request = generated.calls[0]
+                assert first_request[1] == "a"
+                assert generated.accepted["a"][0] == first_request[0]
+                assert generated.accepted["a"][1]["receipt"]["idempotency_key"] == "a"
             session.queue_move("parent/clip:a", 7)
             second = pool.submit(session.flush, idempotency_key="b")
             assert entered_b.wait(10)
@@ -1702,17 +1708,26 @@ def test_duplicate_flush_and_late_completion_cannot_overwrite_new_flight(connect
             release_a.set()
             if late == "ack":
                 first.result(timeout=10)
+            elif late in {"conflict", "refused"}:
+                with pytest.raises(CommitOutcomeUnknown) as caught:
+                    first.result(timeout=10)
+                assert caught.value.failure["details"] == {"status": late}
             else:
-                with pytest.raises(CommitConflict if late == "conflict" else
-                                   CommitRefused if late == "refused" else WorkspaceClientError):
+                with pytest.raises(WorkspaceClientError):
                     first.result(timeout=10)
             assert path.read_bytes() == newer
             assert json.loads(newer)["flight"]["key"] == "b"
+            if late in {"conflict", "refused"}:
+                assert generated.accepted["a"][0] == first_request[0]
+                assert json.loads(path.read_bytes())["flight"]["key"] != first_request[1]
         finally:
             release_a.set()
             release_b.set()
         second.result(timeout=10)
     assert len(generated.accepted) == 2
+    if late in {"conflict", "refused"}:
+        assert set(generated.accepted) == {"a", "b"}
+        assert generated.accepted["a"][0] == first_request[0]
     assert json.loads(path.read_bytes())["pending"] == []
 
 
