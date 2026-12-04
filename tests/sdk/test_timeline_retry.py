@@ -416,6 +416,22 @@ def test_saved_probe_keeps_verified_part_settlement_that_arrives_during_probe(tm
     assert len(saved["settled_parts"]) == 1 and saved["settled_parts"][0]["publication_id"] == "p2"
 
 
+def test_saved_probe_does_not_reuse_a_preexisting_settlement(tmp_path):
+    timeline = FakeTimeline(tmp_path / "outbox.json")
+    record = timeline.session.state["pending_changes"]["pc_saved"]
+    identity = retry_module._part_identity(record)
+    prior = {"part": 0, "identity": identity, "publication_id": "p2", "receipt_id": "p2"}
+    record["settled_parts"] = [copy.deepcopy(prior)]
+    original = copy.deepcopy(record)
+    owner, token = retry_module._begin_saved_probe(timeline, timeline.session.outbox.path, original)
+    record["label"] = "changed by another writer"
+    with pytest.raises(retry_module.SavedRetryOutcomeUnknown):
+        retry_module._finish_saved_probe(owner, "pc_saved", token, original,
+                                       {"status": "landed", "data": {"publication_id": "p2"}})
+    assert record["retry_probe"]["token"] == token
+    assert record["label"] == "changed by another writer"
+
+
 def test_list_retry_previews_original_base_with_saved_options(monkeypatch, tmp_path):
     timeline = FakeTimeline(tmp_path / "outbox.json")
     calls = []

@@ -93,6 +93,7 @@ def _finish_saved_probe(owner, pending_id, token, original, result):
             data = result.get("data", {}) if isinstance(result, dict) else {}
             if (not isinstance(marker, dict) or marker.get("token") != token
                     or not settled or not isinstance(result, dict)
+                    or settled in original.get("settled_parts", [])
                     or result.get("status") not in {"landed", "part_landed"}
                     or not isinstance(data, dict)
                     or data.get("publication_id") != settled.get("publication_id")):
