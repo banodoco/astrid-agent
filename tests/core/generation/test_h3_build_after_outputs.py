@@ -12,10 +12,16 @@ from pathlib import Path
 
 import pytest
 
+from astrid.core.execution.build_commitment import retain_context
 from astrid.core.generation import entries
 from astrid.core.generation import engine_facts  # noqa: F401  (the facts the engine hands the hooks)
 
 REQUEST = Path(__file__).resolve().parents[2] / "fixtures" / "h3_cpu" / "request.v2.json"
+
+
+def _admitted_context(proposal):
+    retained = retain_context({"build_commitment": proposal}, task_id="task-1", attempt_id="attempt-1")
+    return retained.for_role("vibecomfy_run:0")
 
 
 def _video(path, *, seconds=3, size="1024x576", frames=None):
@@ -84,7 +90,8 @@ def test_h3_contribution_build_and_after_outputs_end_to_end(tmp_path):
 
     import astrid.packs.vibecomfy.extensions  # noqa: F401
     job = {**entries.entry_job(entry, inputs, job_dir, hooks=hooks),
-           "manifest": {"models": [], "extra": {"nodes": []}}}
+           "manifest": {"models": [], "extra": {"nodes": []}},
+           "execution_context": _admitted_context(built["transport"].build_commitment)}
     original_commands = engine.commands
     engine.commands = NoCommands()
     try:
@@ -116,7 +123,8 @@ def test_the_run_actions_after_outputs_spec_composes_the_candidate(tmp_path):
     job_dir = tmp_path / "job"
     built = entries.build_entry(entry, inputs, job_dir)
     job = entries.entry_job(entry, inputs, job_dir, hooks={})
-    spec = json.dumps({"entry": "h3", "job_dir": str(job_dir), "inputs": job["inputs"], "files": job["files"]})
+    spec = json.dumps({"entry": "h3", "job_dir": str(job_dir), "inputs": job["inputs"], "files": job["files"],
+                       "execution_context": _admitted_context(built["transport"].build_commitment)})
     run = importlib.import_module("astrid.packs.vibecomfy.actions.run.run")
     after_outputs = run._after_outputs(spec)
     generated = _video(tmp_path / "generated.mp4", seconds=4.5)
@@ -139,7 +147,8 @@ def test_settled_hook_refuses_same_digest_resolved_view_corruption(tmp_path):
     inputs = {"request": str(REQUEST),
               "asset_map": {request["media"][0]["asset"]["id"]: str(source), "source": str(source)}}
     job_dir = tmp_path / "job"
-    entries.build_entry(entry, inputs, job_dir)
+    built = entries.build_entry(entry, inputs, job_dir)
+    context = _admitted_context(built["transport"].build_commitment)
     state_path = job_dir / "h3" / "build-state.json"
     state = json.loads(state_path.read_text())
     # Preserve every digest label and alter one view field the prior hook trusted.
@@ -147,10 +156,10 @@ def test_settled_hook_refuses_same_digest_resolved_view_corruption(tmp_path):
     state_path.write_text(json.dumps(state))
     job = entries.entry_job(entry, inputs, job_dir, hooks={})
     spec = json.dumps({"entry": "h3", "job_dir": str(job_dir),
-                       "inputs": job["inputs"], "files": job["files"]})
+                       "inputs": job["inputs"], "files": job["files"], "execution_context": context})
     run = importlib.import_module("astrid.packs.vibecomfy.actions.run.run")
     generated = _video(tmp_path / "generated.mp4", seconds=4.5)
-    with pytest.raises(ValueError, match="authenticated preparation and compilation"):
+    with pytest.raises(ValueError, match="admitted build commitment"):
         run._after_outputs(spec)([generated])
 
 
@@ -230,9 +239,12 @@ def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_rem
         assert labels["testkit"] is None
     assert dry_view["job"]["contribution_snapshot"]["document"]["combination_status"] == "untested"
 
+    stages = hooks["build"].__globals__["_shared"]("stages")
+    proposed = stages.build_commitment_proposal(stages.load_build_state(job_dir / "h3"))
+    context = _admitted_context(proposed)
     job = entries.entry_job(entry, inputs, job_dir, hooks={})
     spec = json.dumps({"entry": "h3", "job_dir": str(job_dir),
-                       "inputs": job["inputs"], "files": job["files"]})
+                       "inputs": job["inputs"], "files": job["files"], "execution_context": context})
     run = importlib.import_module("astrid.packs.vibecomfy.actions.run.run")
     after_outputs = run._after_outputs(spec)
     generated = _video(tmp_path / "generated.mp4", seconds=4.5)

@@ -508,13 +508,15 @@ def validate_prepared_permissions(preparation: Mapping[str, Any], *,
     changes = preparation.get("mask_schedule", {}).get("video", {}).get("changes", [])
     selected = [change for change in changes if change.get("prepared_mask_asset") is not None]
     by_id = {row.get("asset"): row for row in derived}
-    if len(by_id) != len(derived):
+    # Composition resolves a path from the entire prepared asset table. A
+    # second row carrying a derived asset's ID would shadow its verified path.
+    if sum(row.get("asset") in by_id for row in assets) != len(by_id):
         raise PreparationError("prepared permission asset identities are duplicated")
     if any(change["prepared_mask_asset"] not in by_id for change in selected):
         raise PreparationError("prepared permission mask is missing from its scheduled grant")
-    if not derived:
-        return
     if compilation is None:
+        if not derived and "compiled" not in preparation:
+            return
         from .stages import _load_compilation
         compilation = _load_compilation(preparation)
     published = compilation.get("managed_assets", {}).get("manifest", {}).get("assets", [])
@@ -522,25 +524,40 @@ def validate_prepared_permissions(preparation: Mapping[str, Any], *,
                 if str(row.get("binding", "")).startswith("permission_mask_")}
     if set(expected) != {row.get("binding") for row in derived} or len(expected) != len(derived):
         raise PreparationError("prepared permission set differs from its compilation")
-    grant_ids = set()
+
+    # The native compiler advances the slot for every positive video grant,
+    # including moving masks, which have no derived raster in the archive.
+    video_grants = [grant for grant in job["grants"] if grant["stream"] == "video"
+                    and grant["action"] == "generate" and grant["strength"] > 0]
+    slots = {f"permission_mask_{index}": grant for index, grant in enumerate(video_grants)}
+    scheduled_grants = set()
+    for change in changes:
+        if change.get("action") != "generate":
+            continue
+        grant = next((grant for grant in video_grants if grant["occurrence"] == change.get("occurrence_id")
+                      and grant["id"].endswith(f".edit[{change.get('index')}]")), None)
+        if (grant is None or grant["id"] in scheduled_grants or change.get("area") != grant.get("region")
+                or change.get("mask_asset") not in (None, (grant.get("region") or {}).get("asset"))):
+            raise PreparationError("scheduled video permission differs from its sealed grant")
+        scheduled_grants.add(grant["id"])
+    if len(scheduled_grants) != len(video_grants):
+        raise PreparationError("scheduled video permission is missing its sealed grant")
+
     for row in derived:
         derivation = row.get("derivation")
         if not isinstance(derivation, Mapping) or type(derivation.get("index")) is not int:
             raise PreparationError("prepared permission has no exact grant association")
-        grants = [grant for grant in job["grants"]
-                  if grant["occurrence"] == derivation.get("occurrence_id")
-                  and grant["id"].endswith(f".edit[{derivation['index']}]")
-                  and grant["stream"] == "video" and grant["action"] == "generate"
-                  and grant["strength"] > 0]
-        if (len(grants) != 1 or grants[0]["id"] in grant_ids
-                or derivation.get("selector") != grants[0].get("region")):
+        grant = slots.get(row["binding"])
+        if (grant is None or grant["occurrence"] != derivation.get("occurrence_id")
+                or not grant["id"].endswith(f".edit[{derivation['index']}]")
+                or derivation.get("selector") != grant.get("region")):
             raise PreparationError("prepared permission differs from its sealed grant selector or occurrence")
-        grant_ids.add(grants[0]["id"])
         linked = [change for change in selected if change["prepared_mask_asset"] == row["asset"]]
-        if not linked or any(derivation != {
-                "selector": change.get("area"), "mask_asset": change.get("mask_asset"),
-                "occurrence_id": change.get("occurrence_id"), "index": change.get("index")}
-                for change in linked):
+        if len(linked) != 1 or linked[0].get("action") != "generate":
+            raise PreparationError("prepared permission differs from its scheduled grant association")
+        change = linked[0]
+        if derivation != {"selector": change.get("area"), "mask_asset": change.get("mask_asset"),
+                          "occurrence_id": change.get("occurrence_id"), "index": change.get("index")}:
             raise PreparationError("prepared permission differs from its scheduled grant association")
         sealed = expected[row["binding"]]
         try:
@@ -548,7 +565,7 @@ def validate_prepared_permissions(preparation: Mapping[str, Any], *,
             valid = (row.get("status") == "resolved" and row.get("member") == sealed["member"]
                      and row.get("sha256") == sealed["sha256"]
                      and _file_digest(path) == sealed["sha256"]
-                     and path.stat().st_size == row.get("size"))
+                     and path.stat().st_size == row.get("size") == sealed["size"])
         except (OSError, KeyError, TypeError) as exc:
             raise PreparationError("prepared permission artifact cannot be read") from exc
         if not valid:
