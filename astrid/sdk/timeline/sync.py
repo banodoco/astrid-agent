@@ -556,7 +556,11 @@ class TimelineSession:
                     from ._pending import migrate
                     if migrate(state):
                         session.outbox.write(state)
-                    if state["pending"] or state["flight"] is not None:
+                    saved = state.get("pending_changes", {})
+                    saved_pending = (isinstance(saved, dict) and any(
+                        isinstance(record, dict) and record.get("state") == "pending"
+                        for record in saved.values()))
+                    if state["pending"] or state["flight"] is not None or saved_pending:
                         session._state()
                         if base is not None and state["base"] != base:
                             raise TimelineEditError("pending intent belongs to a different original base")

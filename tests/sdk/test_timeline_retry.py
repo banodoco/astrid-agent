@@ -12,6 +12,7 @@ import pytest
 
 from astrid.sdk.timeline import retry as retry_module
 from astrid.sdk.timeline.sync import CommitConflict
+from tests.sdk.test_timeline_sync import connected
 
 
 def test_commit_refused_is_exported_from_public_timeline_apis():
@@ -269,6 +270,91 @@ class FakeTimeline:
 
     def _accepted(self, result):
         return result
+
+
+def test_saved_probe_unknown_survives_restart_without_retry_or_base_refresh(connected, monkeypatch):
+    from tests.sdk.test_timeline_sync import open_session
+
+    _, generated, path = connected
+    session = open_session(connected)
+    state = session.outbox.read()
+    record = _record()
+    record.update(rev=2, diff=None)
+    state["pending_changes"] = {record["id"]: record}
+    session.outbox.write(state)
+    timeline = SimpleNamespace(session=session,
+        _pending_records_with_paths=lambda actors: [(path, copy.deepcopy(session.outbox.read()["pending_changes"][record["id"]]))])
+    monkeypatch.setattr(retry_module, "_landed", lambda *args: None)
+    sends = []
+
+    def unknown(*args):
+        saved = session.outbox.read()["pending_changes"][record["id"]]
+        assert saved["retry_probe"]["token"]
+        sends.append(1)
+        raise retry_module.SavedRetryOutcomeUnknown()
+
+    monkeypatch.setattr(retry_module, "_probe", unknown)
+    with pytest.raises(retry_module.SavedRetryOutcomeUnknown, match="unknown"):
+        retry_module.retry(timeline, record["id"])
+    before_restart = path.read_bytes()
+    generated.head = {"revision_id": "r1", "publication_id": "pub1"}
+    reopened = open_session(connected)
+    assert path.read_bytes() == before_restart
+    assert reopened.outbox.read()["base"] == state["base"]
+    resumed = SimpleNamespace(session=reopened,
+        _pending_records_with_paths=lambda actors: [(path, copy.deepcopy(reopened.outbox.read()["pending_changes"][record["id"]]))])
+    with pytest.raises(retry_module.SavedRetryOutcomeUnknown, match="unknown"):
+        retry_module.retry(resumed, record["id"], fn=lambda working: pytest.fail("re-evaluated"))
+    assert sends == [1]
+    assert path.read_bytes() == before_restart
+    assert reopened.outbox.read()["pending_changes"][record["id"]]["state"] == "pending"
+
+
+def test_unmarked_saved_retry_still_previews_after_restart(connected, monkeypatch):
+    from tests.sdk.test_timeline_sync import open_session
+
+    _, generated, path = connected
+    session = open_session(connected)
+    state = session.outbox.read()
+    record = _record()
+    record.update(rev=2, diff=None)
+    state["pending_changes"] = {record["id"]: record}
+    session.outbox.write(state)
+    before = path.read_bytes()
+    generated.head = {"revision_id": "r1", "publication_id": "pub1"}
+    reopened = open_session(connected)
+    assert path.read_bytes() == before
+    timeline = SimpleNamespace(session=reopened,
+        _pending_records_with_paths=lambda actors: [(path, copy.deepcopy(reopened.outbox.read()["pending_changes"][record["id"]]))])
+    monkeypatch.setattr(retry_module, "_landed", lambda *args: None)
+    calls = []
+    monkeypatch.setattr(retry_module, "_probe", lambda *args: calls.append(1) or
+                        {"would_status": "merged", "evaluated_head": HEAD, "canonical_document": {}})
+    monkeypatch.setattr(retry_module, "_preview_diff", lambda *args: {"changes": []})
+    result = retry_module.retry(timeline, record["id"])
+    assert result["status"] == "preview" and calls == [1]
+    assert "retry_probe" not in reopened.outbox.read()["pending_changes"][record["id"]]
+    assert reopened.outbox.read()["base"] == state["base"]
+    assert reopened.outbox.read()["pending_changes"][record["id"]]["state"] == "pending"
+
+
+def test_saved_probe_does_not_interpret_reply_after_record_changes(tmp_path, monkeypatch):
+    timeline = FakeTimeline(tmp_path / "outbox.json")
+    monkeypatch.setattr(retry_module, "_landed", lambda *args: None)
+
+    def changed(*args):
+        record = timeline.session.state["pending_changes"]["pc_saved"]
+        record["parts"][0]["commands"][0]["args"]["on"] = 9
+        return {"would_status": "merged", "evaluated_head": HEAD, "canonical_document": {}}
+
+    monkeypatch.setattr(retry_module, "_probe", changed)
+    monkeypatch.setattr(retry_module, "_preview_diff", lambda *args: pytest.fail("stale preview interpreted"))
+    with pytest.raises(retry_module.SavedRetryOutcomeUnknown, match="unknown"):
+        retry_module.retry(timeline, "pc_saved")
+    current = timeline.session.state["pending_changes"]["pc_saved"]
+    assert current["parts"][0]["commands"][0]["args"]["on"] == 9
+    assert current["retry_probe"]["token"]
+    assert current["state"] == "pending"
 
 
 def test_list_retry_previews_original_base_with_saved_options(monkeypatch, tmp_path):

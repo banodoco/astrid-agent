@@ -39,6 +39,61 @@ def _record_digest(record):
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _probe_owner(timeline, path):
+    outbox = timeline.session.outbox
+    return outbox if Path(path).resolve() == Path(outbox.path).resolve() else Outbox(Path(path))
+
+
+def _begin_saved_probe(timeline, path, record):
+    """Reserve one outstanding probe on the saved record before sending it."""
+    owner = _probe_owner(timeline, path)
+    token = uuid.uuid4().hex
+    with owner.locked():
+        state = owner.read()
+        current = (state or {}).get("pending_changes", {}).get(record["id"])
+        if (not isinstance(current, dict) or current.get("state") != "pending"
+                or "retry_probe" in current or _record_digest(current) != _record_digest(record)):
+            raise SavedRetryOutcomeUnknown()
+        current["retry_probe"] = {"token": token, "record_digest": _record_digest(record)}
+        owner.write(state)
+    return owner, token
+
+
+def _saved_probe_matches(current, token):
+    if not isinstance(current, dict):
+        return False
+    marker = current.get("retry_probe")
+    if not isinstance(marker, dict) or marker.get("token") != token:
+        return False
+    unmarked = copy.deepcopy(current)
+    unmarked.pop("retry_probe")
+    return marker.get("record_digest") == _record_digest(unmarked)
+
+
+def _check_saved_probe(owner, pending_id, token):
+    with owner.locked():
+        state = owner.read()
+        current = (state or {}).get("pending_changes", {}).get(pending_id)
+        if not _saved_probe_matches(current, token):
+            raise SavedRetryOutcomeUnknown()
+
+
+def _finish_saved_probe(owner, pending_id, token, result):
+    """Record a definitive probe result before clearing its marker."""
+    digest = hashlib.sha256(json.dumps(result, sort_keys=True, separators=(",", ":"),
+                                       ensure_ascii=False).encode()).hexdigest()
+    with owner.locked():
+        state = owner.read()
+        current = (state or {}).get("pending_changes", {}).get(pending_id)
+        if not _saved_probe_matches(current, token):
+            raise SavedRetryOutcomeUnknown()
+        marker = current["retry_probe"]
+        marker["outcome_digest"] = digest
+        owner.write(state)
+        current.pop("retry_probe")
+        owner.write(state)
+
+
 def _record(timeline, ref):
     if not isinstance(ref, str):
         ref = getattr(ref, "pending_id", None)
@@ -525,6 +580,8 @@ def retry(timeline, ref, fn=None, *, overwrite=False):
         return {"status": "refused", "pending_id": record.get("id"),
                 "summary": f'Cannot retry a pending change in state {record.get("state")!r}.',
                 "next": None}
+    if "retry_probe" in record:
+        raise SavedRetryOutcomeUnknown()
     landed = _landed(timeline, path, record)
     if landed is not None:
         return landed
@@ -591,9 +648,23 @@ def retry(timeline, ref, fn=None, *, overwrite=False):
 
     part = _part(record)
     request = _request(record, part)
+    owner, token = _begin_saved_probe(timeline, path, record)
     data = _probe(timeline.session, request)
-    details = data.get("details", data) if isinstance(data, dict) else {}
+    _check_saved_probe(owner, record["id"], token)
+    result = _interpret_saved_probe(timeline, path, record, part, request, captured_function_list, data)
+    _finish_saved_probe(owner, record["id"], token, result)
+    return result
+
+
+def _interpret_saved_probe(timeline, path, record, part, request, captured_function_list, data):
+    if not isinstance(data, dict):
+        raise SavedRetryOutcomeUnknown()
+    details = data.get("details", data)
+    if not isinstance(details, dict):
+        raise SavedRetryOutcomeUnknown()
     status = data.get("would_status", data.get("status", details.get("status")))
+    if status not in {"accepted", "merged", "conflict", "refused", "invalid"}:
+        raise SavedRetryOutcomeUnknown()
     if status in {"accepted", "merged"}:
         head = data.get("evaluated_head")
         if not isinstance(head, dict) or not head.get("revision_id") or not head.get("publication_id"):
