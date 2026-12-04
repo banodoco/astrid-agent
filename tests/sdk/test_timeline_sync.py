@@ -1003,7 +1003,7 @@ def test_final_refusal_releases_flight_and_saves_pending_edit(connected, status,
     _, generated, path = connected
     rejected = session.queue_move("parent/clip:a", 5)
     generated.refusal = ApiError(409, status, "edit is not allowed",
-                                 details={"status": status, "reason": reason})
+                                 details={"status": status, "reason": reason, "outcome": "refused"})
 
     with pytest.raises(CommitRefused) as error:
         session.flush(idempotency_key="rejected-edit")
@@ -1020,7 +1020,7 @@ def test_final_refusal_releases_flight_and_saves_pending_edit(connected, status,
     assert json.loads(record["flight"]["body"])["commands"] == [rejected]
     assert record["failure"] == {
         "code": status, "message": "edit is not allowed",
-        "details": {"status": status, "reason": reason},
+        "details": {"status": status, "reason": reason, "outcome": "refused"},
     }
     assert error.value.failure == record["failure"]
     assert error.value.fix == f'Inspect the saved edit with tl.pending_show("{record["id"]}"), fix the edit, then retry or drop it.'
@@ -1034,6 +1034,28 @@ def test_final_refusal_releases_flight_and_saves_pending_edit(connected, status,
     assert json.loads(generated.calls[-1][0])["commands"] == [later]
     assert generated.calls[-1][1] == "later-edit"
     assert json.loads(path.read_bytes())["pending_changes"][record["id"]] == record
+
+
+@pytest.mark.parametrize(("status", "reason"), [("refused", "policy"), ("invalid", "bad_command")])
+def test_original_untyped_final_refusal_retains_staged_intent(connected, status, reason):
+    session = open_session(connected)
+    _, generated, path = connected
+    original = session.queue_move("parent/clip:a", 5)
+    before = json.loads(path.read_bytes())
+    details = {"status": status, "reason": reason}
+    generated.refusal = ApiError(409, status, "edit is not allowed", details=details)
+    with pytest.raises(CommitOutcomeUnknown) as caught:
+        session.flush(idempotency_key="rejected-edit")
+    state = json.loads(path.read_bytes())
+    sent = generated.calls[-1]
+    assert caught.value.failure["details"] == details
+    assert state["flight"]["key"] == sent[1] == "rejected-edit"
+    assert state["flight"]["body"].encode() == sent[0]
+    assert state["pending"] == before["pending"] == [original]
+    assert state["base"] == before["base"]
+    assert state.get("commit_options") == before.get("commit_options")
+    assert state.get("evaluation") == before.get("evaluation")
+    assert not state.get("pending_changes") and len(generated.calls) == 1
 
 
 @pytest.mark.parametrize("status", ["refused", "invalid"])

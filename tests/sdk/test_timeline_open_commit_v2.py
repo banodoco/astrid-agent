@@ -1240,10 +1240,11 @@ def test_unknown_payload_cannot_change_key_or_preview_mode(connected):
 
 def test_conflict_without_verified_current_pair_does_not_rerun(connected, monkeypatch):
     tl = opened(connected)
-    _, generated, _ = connected
-    evaluations = []
+    _, generated, path = connected
+    evaluations, sent = [], []
 
     def refuse(*args, **kwargs):
+        sent.append((copy.deepcopy(args[2]), kwargs["idempotency_key"]))
         raise conflict(generated, current=False)
 
     monkeypatch.setattr(generated, "commit_timeline", refuse)
@@ -1252,9 +1253,16 @@ def test_conflict_without_verified_current_pair_does_not_rerun(connected, monkey
         evaluations.append(1)
         working.move("parent/clip:a", 4)
 
-    with pytest.raises(TimelineEditError, match="verified publication"):
+    with pytest.raises(TimelineEditError, match="No reply could be verified") as caught:
         tl.commit(edit)
     assert len(evaluations) == 1
+    assert isinstance(caught.value, CommitOutcomeUnknown)
+    state = json.loads(path.read_bytes())
+    assert len(sent) == 1
+    assert state["flight"]["key"] == sent[0][1]
+    assert json.loads(state["flight"]["body"]) == sent[0][0]
+    assert state["pending"] == sent[0][0]["commands"]
+    assert not state.get("pending_changes")
 
 
 def test_label_commit_does_not_reauthor_after_conflict(connected, monkeypatch):
