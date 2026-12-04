@@ -757,3 +757,119 @@ def test_saved_retry_function_takes_lease_before_user_callback(
     assert len(callbacks) == 1
     assert isinstance(callbacks[0].get('retry_probe'), dict)
     assert callbacks[0]['state'] == 'pending'
+
+
+@pytest.mark.parametrize('operation', ['retry', 'function', 'preview_commit', 'submit'])
+def test_completed_saved_retry_refuses_another_caller_before_any_effect(
+    connected, monkeypatch, tmp_path, operation,
+):
+    """A returned preview still owns the saved part until explicit resolution."""
+    from astrid.sdk.timeline import Timeline, retry as retry_module
+    from astrid.sdk.timeline._common import TimelineEditError
+    from astrid.sdk.timeline.sync import _part_identity
+    from tests.sdk.test_timeline_sync import Client
+
+    owner, _, generated, pending_id = _saved_retry_case(connected, monkeypatch, tmp_path)
+    probes = []
+    monkeypatch.setattr(retry_module.clash, '_history',
+                        lambda session, *args: (session._state()['base'], []))
+    monkeypatch.setattr(retry_module, '_probe',
+                        lambda *args: probes.append(1) or _saved_preview_reply(owner))
+    monkeypatch.setattr(retry_module, '_preview_diff', lambda *args: {'changes': []})
+    preview = owner.retry(pending_id)
+    assert preview['status'] == 'preview'
+    peer_client = Client(generated)
+    peer_client._remote._transport._last_handshake['actor_id'] = 'completed-lease-peer'
+    peer = Timeline.open('p', 't', client=peer_client)
+    owner_before = owner.session.outbox.path.read_bytes()
+    peer_before = peer.session.outbox.path.read_bytes()
+    sends_before = list(generated.calls)
+    callbacks = []
+
+    def edit(working):
+        callbacks.append(1)
+        working.move('parent/clip:a', 8)
+
+    saved = owner.session.outbox.read()['pending_changes'][pending_id]
+    part = saved['parts'][saved.get('part', 0)]
+    with pytest.raises(TimelineEditError):
+        if operation == 'retry':
+            peer.retry(pending_id)
+        elif operation == 'function':
+            peer.retry(pending_id, edit)
+        elif operation == 'preview_commit':
+            peer.commit(preview)
+        else:
+            peer.session.submit(
+                part['commands'], label=part['commit_options']['label'],
+                steps=part['commit_options']['steps'], merge='fields',
+                expected_state=peer.session._state(), base=part['base'],
+                pending_id=pending_id, pending_path=str(owner.session.outbox.path),
+                pending_part=saved.get('part', 0), pending_identity=_part_identity(saved),
+            )
+    assert callbacks == [] and probes == [1]
+    assert generated.calls == sends_before
+    assert owner.session.outbox.path.read_bytes() == owner_before
+    assert peer.session.outbox.path.read_bytes() == peer_before
+
+
+def test_saved_retry_lease_write_failure_prevents_probe(connected, monkeypatch, tmp_path):
+    from astrid.sdk.timeline import retry as retry_module
+
+    owner, _, _, pending_id = _saved_retry_case(connected, monkeypatch, tmp_path)
+    outbox = owner.session.outbox
+    original_write = outbox.write
+    before = outbox.path.read_bytes()
+    attempts, probes = [], []
+
+    def fail_lease_write(state):
+        if 'retry_probe' in state['pending_changes'][pending_id]:
+            attempts.append(1)
+            raise OSError('lease fsync failed before probe')
+        original_write(state)
+
+    monkeypatch.setattr(outbox, 'write', fail_lease_write)
+    monkeypatch.setattr(retry_module, '_probe',
+                        lambda *args: probes.append(1) or _saved_preview_reply(owner))
+    monkeypatch.setattr(retry_module, '_preview_diff', lambda *args: {'changes': []})
+    with pytest.raises(OSError, match='lease fsync failed'):
+        owner.retry(pending_id)
+    assert attempts == [1] and probes == []
+    assert outbox.path.read_bytes() == before
+
+
+def test_saved_retry_completion_write_failure_keeps_unknown_custody(
+    connected, monkeypatch, tmp_path,
+):
+    from astrid.sdk.timeline import Timeline, retry as retry_module
+    from astrid.sdk.timeline._common import TimelineEditError
+
+    owner, client, _, pending_id = _saved_retry_case(connected, monkeypatch, tmp_path)
+    outbox = owner.session.outbox
+    original_write = outbox.write
+    attempts, probes = [], []
+
+    def fail_completion_write(state):
+        marker = state['pending_changes'][pending_id].get('retry_probe')
+        if isinstance(marker, dict) and marker.get('phase') == 'completed':
+            attempts.append(1)
+            raise OSError('completed result fsync failed')
+        original_write(state)
+
+    monkeypatch.setattr(outbox, 'write', fail_completion_write)
+    monkeypatch.setattr(retry_module, '_probe',
+                        lambda *args: probes.append(1) or _saved_preview_reply(owner))
+    monkeypatch.setattr(retry_module, '_preview_diff', lambda *args: {'changes': []})
+    with pytest.raises(OSError, match='completed result fsync failed'):
+        owner.retry(pending_id)
+    assert attempts == [1] and probes == [1]
+    frozen = outbox.path.read_bytes()
+    saved = outbox.read()['pending_changes'][pending_id]
+    assert saved['state'] == 'pending' and saved['retry_probe']['phase'] != 'completed'
+    reopened = Timeline.open('p', 't', client=client)
+    with pytest.raises(TimelineEditError) as unknown:
+        reopened.retry(pending_id)
+    assert unknown.value.outcome == 'unknown'
+    with pytest.raises(TimelineEditError):
+        reopened.pending_drop(pending_id)
+    assert probes == [1] and outbox.path.read_bytes() == frozen
