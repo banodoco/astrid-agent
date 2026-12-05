@@ -470,19 +470,20 @@ def test_managed_attempt_home_restores_nested_override_after_exception(tmp_path,
 
 
 # Parent coverage retained during the Release-1 + Timeline merge.
-def test_generate_image_codex_preflight_falls_back_to_cloud(
+def test_generate_image_codex_unavailable_does_not_fall_back_to_cloud(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
 ) -> None:
+    """An explicit Codex request fails closed even when a working cloud backend is there to fall back to."""
+    from astrid.core.contracts.errors import AstridError
     from astrid.packs.generation.actions.generate_image import run as run_mod
+
+    created: list[str] = []
 
     class FakeAdapter:
         def generate(self, *, entry, mode: str, params: dict[str, object], out_dir: Path):
             image_path = out_dir / "cloud_result.png"
             image_path.write_bytes(PNG_BYTES)
-            assert mode == "t2i"
-            assert params["prompt"] == "fallback test"
             return GenerationResult(
                 image_paths=[image_path],
                 seed_used=int(params["seed"]),
@@ -493,7 +494,7 @@ def test_generate_image_codex_preflight_falls_back_to_cloud(
 
     class FakeRegistry:
         def create(self, execution: str, *, env_file: Path | None) -> FakeAdapter:
-            assert execution == "cloud"
+            created.append(execution)
             return FakeAdapter()
 
     monkeypatch.setattr(
@@ -509,30 +510,30 @@ def test_generate_image_codex_preflight_falls_back_to_cloud(
     monkeypatch.setattr(run_mod, "embed_png_text", lambda path, fields: None)
 
     out = tmp_path / "out"
-    result = run_mod.generate_core(
-        [
-            "--model",
-            "flux-dev",
-            "--mode",
-            "t2i",
-            "--execution",
-            "codex",
-            "--prompt",
-            "fallback test",
-            "--out",
-            str(out),
-            "--seed",
-            "9",
-        ]
-    )
+    with pytest.raises(AstridError) as exc_info:
+        run_mod.generate_core(
+            [
+                "--model",
+                "flux-dev",
+                "--mode",
+                "t2i",
+                "--execution",
+                "codex",
+                "--prompt",
+                "fallback test",
+                "--out",
+                str(out),
+                "--seed",
+                "9",
+            ]
+        )
 
-    captured = capsys.readouterr()
-    assert captured.err == ""
-    assert result.model_actual == "fal-ai/flux/dev"
-    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["execution"] == "cloud"
-    assert manifest["warnings"][0]["feature"] == "codex"
-    assert "not found on PATH" in manifest["warnings"][0]["reason"]
+    error = exc_info.value
+    assert error.code == "CODEX_BACKEND_UNAVAILABLE"
+    assert "Codex backend requested but unavailable" in error.message
+    assert "not found on PATH" in error.message
+    assert created == []  # the cloud backend is never used in Codex's place
+    assert not out.exists()
 
 
 def test_codex_explicit_model_and_binary_override(tmp_path, monkeypatch):

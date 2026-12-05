@@ -397,7 +397,11 @@ and [`shared/live_scenes/package.py`](../../shared/live_scenes/package.py).
 ## Bring a world into a project
 
 Run every command below **from the repository root**. First type-check the
-source (optional but quick), then bundle and package it with one command:
+source (optional but quick), then bundle and package it with one command.
+In an installed Astrid with no repository checkout, that root is the installed
+version's `a/` folder (`program/versions/<id>/a` in the Astrid install, where
+`<id>` is the name in `program/current`), and `three` and `esbuild` come from its
+`remotion/node_modules`; there, give `--out` an absolute path outside that folder:
 
 ```bash
 remotion/node_modules/.bin/tsc --noEmit --strict --skipLibCheck \
