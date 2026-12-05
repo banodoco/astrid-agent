@@ -77,6 +77,11 @@ def test_runpod_dry_live_shipped_t2i(cell, tmp_path, monkeypatch, live_machine, 
     if cell == ('audio', 'sfx'):
         values['video_ref'] = str(_video_source(tmp_path / 'source.mp4', '256x144'))
     if h3:
+        from vibecomfy.registry import pack_resolver
+
+        registry_cache = tmp_path / 'vibecomfy-registry-cache'
+        monkeypatch.setenv('VIBECOMFY_REGISTRY_CACHE', str(registry_cache))
+        monkeypatch.setattr(pack_resolver, 'DEFAULT_CACHE_ROOT', registry_cache)
         source = tmp_path / 'source.mp4'
         subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i',
                         'color=c=blue:s=1024x576:r=24', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=3',
@@ -87,7 +92,7 @@ def test_runpod_dry_live_shipped_t2i(cell, tmp_path, monkeypatch, live_machine, 
         assets.write_text(json.dumps({request['media'][0]['asset']['id']: str(source), 'source': str(source)}))
         values = dict(entry='h3', request=str(H3_REQUEST), asset_map=str(assets))
         extra_classes = set(json.loads(H3_CLASSES.read_text())) | _h3_built_classes(
-            H3_REQUEST, json.loads(assets.read_text()), tmp_path)
+            H3_REQUEST, json.loads(assets.read_text()), tmp_path, registry_cache)
     else:
         values['mode'] = mode
     method = {'image': facade.image, 'audio': facade.audio, 'video': facade.video}[modality]
