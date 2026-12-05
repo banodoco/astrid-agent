@@ -1924,8 +1924,8 @@ def build_filmstrip_pack(*, out_root: Path, video_path: Path | None = None, snap
                 shot_id=options.get('shot'),
             )
     columns, page_size = int(options.get('columns') or 5), int(options.get('page_size') or 50)
-    if not 1 <= columns <= 12 or not 1 <= page_size <= 200:
-        raise ValueError('columns must be 1–12 and page_size 1–200.')
+    if not 1 <= columns <= 16 or not 1 <= page_size <= 200:
+        raise ValueError('columns must be 1–16 and page_size 1–200.')
     out_root.mkdir(parents=True, exist_ok=True)
     # Keep the complete frozen snapshot as a sidecar for provenance, while
     # the compact frame index below is the bounded agent-facing receipt.
