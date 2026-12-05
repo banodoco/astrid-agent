@@ -172,6 +172,9 @@ def test_runpod_dry_live_shipped_t2i(cell, tmp_path, monkeypatch, live_machine, 
         return bundle(*args, **kwargs)
     monkeypatch.setattr(local_server_engine, '_approve_live', spy_approve)
     monkeypatch.setattr(local_server_engine, 'local_server_bundle', spy_bundle)
+    if transcribe:
+        # The selected Agent contribution is absent from the packaged slot lookup.
+        extra_classes |= {node.class_type for node in workflow.runtime_nodes().values()}
     provider = SlotPod(tmp_path / 'claim.json', tmp_path / 'attempts', _slot_classes(cell) | extra_classes)
     from vibecomfy.model_assets import _referenced_model_values
     from tests.integrations._pinned_source import owned_cpu_peer, read_peer_events
