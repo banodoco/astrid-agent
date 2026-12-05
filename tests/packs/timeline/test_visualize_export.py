@@ -87,8 +87,7 @@ def test_media_materialization_failure_is_typed_without_success_summary(tmp_path
 
     client = SimpleNamespace(timelines=Timelines(), media=Media())
     parser = cli.build_parser(client)
-    parsed = parser.parse_args(["visualize", "main", "--project", "demo", "--mode", "inputs",
-                                "--out", str(tmp_path / "out"), "--json"])
+    parsed = parser.parse_args(["visualize", "main", "--project", "demo", "--out", str(tmp_path / "out"), "--json"])
 
     assert cli._cmd_visualize(parsed) == 1
     captured = capsys.readouterr()
@@ -102,8 +101,7 @@ def test_media_materialization_failure_is_typed_without_success_summary(tmp_path
     assert "filmstrip:" not in captured.out
     assert "unstructured" not in captured.err
 
-    parsed = parser.parse_args(["visualize", "main", "--project", "demo", "--mode", "inputs",
-                                "--out", str(tmp_path / "out-human")])
+    parsed = parser.parse_args(["visualize", "main", "--project", "demo", "--out", str(tmp_path / "out-human")])
     assert cli._cmd_visualize(parsed) == 1
     human = capsys.readouterr()
     assert human.out == ""
