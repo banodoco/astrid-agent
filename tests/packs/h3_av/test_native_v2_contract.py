@@ -118,7 +118,7 @@ def test_compile_and_plan_refusal_literals_do_not_name_retired_routes() -> None:
     # without treating workflow provenance, comments or function names as UI.
     forbidden = ("native-v2", "lanpaint", "spec-min", "extension_context", "source_backed_v2v")
     violations = []
-    for filename in ("compile.py", "planner.py", "generation.py"):
+    for filename in ("compile.py", "planner.py", "generation.py", "prepare.py", "compose.py"):
         source = PACK / "shared" / filename
         for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):
             expressions = []
@@ -1105,3 +1105,108 @@ def test_untouched_native_rate_audio_refuses_nonintegral_sample_endpoints(
         old_prepared = prepare_request(fractional_destination, asset_map={"source": str(source)})
     with pytest.raises(CompositionError, match="native-rate audio has non-integral sample endpoints"):
         compose_candidate(preparation=old_prepared, generated=source, source=source, out_dir=tmp_path / "old-preparation")
+
+
+@pytest.mark.parametrize("stream", ["video", "audio"])
+@pytest.mark.parametrize("reason", ["missing_baseline", "overlap"])
+def test_v2_mask_schedule_refusals_name_public_streams(stream: str, reason: str) -> None:
+    from astrid.packs.h3_av.shared.masks import MaskScheduleError
+    from astrid.packs.h3_av.shared.prepare import _v2_mask_schedule
+    from astrid.packs.h3_av.shared.request import H3Request
+
+    # Exercise the schedule's own refusal boundary with a normalized-shape
+    # input; no media probe, source file, or compiler is involved.
+    if reason == "missing_baseline":
+        edits = [{"stream": stream, "action": "preserve", "during": [1, 2]}]
+        source_end = 1
+        expected = (
+            f"{stream} preserve edit has no source {stream} coverage; "
+            "keep it within the source interval or remove the preserve edit."
+        )
+    else:
+        edits = [
+            {"stream": stream, "action": "generate", "during": [0.5, 1.5]},
+            {"stream": stream, "action": "preserve", "during": [0, 1]},
+        ]
+        source_end = 2
+        expected = f"{stream} generate and preserve edits overlap; separate their intervals."
+    if stream == "video":
+        for edit in edits:
+            edit["mask"] = {"full_frame": True}
+    request = H3Request(value={
+        "version": 2, "duration": 2, "profile": "h3_av.native.v2",
+        "media": [{
+            "role": "timeline", "modality": stream, "asset": "source",
+            "occurrence_id": "occurrence-1", "resolved_at": {"value": 0},
+            "range": [0, source_end], "edit": edits,
+        }],
+    }, digest="0" * 64)
+    with pytest.raises(MaskScheduleError) as caught:
+        _v2_mask_schedule(request)
+    assert str(caught.value) == expected
+    assert all(route not in str(caught.value).lower()
+               for route in ("native-v2", "lanpaint", "spec-min"))
+
+
+@pytest.mark.parametrize(("video_ranges", "expected"), [
+    (
+        [[0, 1.75], [0, 1.75]],
+        "continuation=true requires exactly one video timeline; remove extra video timelines.",
+    ),
+    (
+        [None],
+        "continuation=true requires media[].range=[start, end] for its video timeline.",
+    ),
+])
+def test_continuation_timing_refusals_name_public_media(
+    video_ranges: list, expected: str,
+) -> None:
+    from astrid.packs.h3_av.shared.compose import _continuation_timing
+
+    media = [{"role": "timeline", "modality": "video", **(
+        {"range": rng} if rng is not None else {})} for rng in video_ranges]
+    preparation = {
+        "request": {"version": 2, "continuation": True, "duration": 2, "media": media},
+        "mask_schedule": {"duration": 2},
+    }
+    with pytest.raises(CompositionError) as caught:
+        _continuation_timing(preparation)
+    assert str(caught.value) == expected
+    assert all(route not in str(caught.value).lower()
+               for route in ("native-v2", "lanpaint", "spec-min"))
+
+
+@pytest.mark.parametrize(("fps", "duration", "frames", "expected"), [
+    (
+        23.0, 1.0, 23,
+        "video timeline candidate must be 24 fps; provide a 24 fps candidate.",
+    ),
+    (
+        24.0, 1.01, 24,
+        "video timeline duration is not representable on the 24 fps frame grid; "
+        "use a whole-frame duration.",
+    ),
+    (
+        24.0, 1.0, 23,
+        "video timeline candidate does not match requested frame coverage: "
+        "observed 23, expected 24",
+    ),
+])
+def test_video_timeline_coverage_refusals_name_public_frames(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    fps: float, duration: float, frames: int, expected: str,
+) -> None:
+    monkeypatch.setattr(compose_module, "_video_coverage",
+                        lambda _path: {"fps": fps, "frames": frames, "duration": frames / fps})
+    monkeypatch.setattr(compose_module, "_audio_coverage",
+                        lambda _path: {"duration": duration, "sample_rate": 48_000})
+    preparation = {
+        "request": {"version": 2, "media": [
+            {"asset": "source", "role": "timeline", "modality": "video"}]},
+        "mask_schedule": {"duration": duration},
+    }
+    with pytest.raises(CompositionError) as caught:
+        _validate_candidate_coverage(preparation=preparation, candidate=tmp_path / "candidate.mkv")
+    assert str(caught.value) == expected
+    assert all(route not in str(caught.value).lower()
+               for route in ("native-v2", "lanpaint", "spec-min"))
