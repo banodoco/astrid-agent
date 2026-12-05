@@ -53,6 +53,15 @@ def run():
             }:
                 command.extend(['-m', ''])
             env = os.environ.copy()
+            # Proof-only source binding for the two DS-4 retry controls.
+            # The stock checkout is already pinned and installed by the
+            # workflow. Prioritize its module origins over site-packages.
+            if selector in {
+                'tests/sdk/test_timeline_retry.py::test_function_retry_saves_explicit_read_conflicts_in_record_and_packet',
+                'tests/sdk/test_timeline_retry.py::test_explicit_read_change_after_refusal_requires_fresh_preview_before_commit',
+            }:
+                runtime = env['ASTRID_RUNTIME_CHECKOUT']
+                env['PYTHONPATH'] = runtime + os.pathsep + env.get('PYTHONPATH', '')
         else:
             env = dict(os.environ, FOCUSED_PROOF_FILE=selector)
             command = ['./node_modules/.bin/vitest', 'run', '--config', '.github/focused-proof.config.ts', '--reporter=default', '--reporter=junit', f'--outputFile.junit={report}']
