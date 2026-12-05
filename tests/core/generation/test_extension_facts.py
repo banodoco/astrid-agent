@@ -8,9 +8,12 @@ import pytest
 
 from astrid.core.extensions.registry import ExtensionRegistry
 from astrid.core.generation.engine_facts import comfyui_facts
-from tests.core.extensions.test_installed_provider_host import installed_provider
 from tests.core.pack.test_transaction import (
-    Repository, _provider_contribution, _provider_point, accepted_refresh, install,
+    Repository,
+    _provider_contribution,
+    _provider_point,
+    accepted_refresh,
+    install,
 )
 
 
@@ -50,7 +53,7 @@ def test_extension_metadata_is_exact_detached_and_captured_once(installed_provid
     metadata = facts.extension_metadata["fixture.palette"]
     assert _plain(metadata) == expected
     assert set(facts.extension_facts["fixture.palette"]) == {
-        "pack_id", "group_identity", "action_ids"}
+        "pack_id", "group_identity", "action_ids", "action_outputs"}
     with pytest.raises(TypeError):
         facts.extension_metadata["fixture.palette"] = {}
     with pytest.raises(TypeError):

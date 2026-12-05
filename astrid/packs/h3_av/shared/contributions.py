@@ -498,18 +498,59 @@ class ProviderInputs:
 
 
 def host_provider_inputs(engine: Any) -> ProviderInputs:
-    """Read an injected value only; never load or discover an installed pack."""
+    """Project admitted generic host facts into H3-owned provider inputs.
+
+    The host owns discovery, current admission and source identity. H3 interprets
+    only metadata for its own point and never loads or discovers installed packs.
+    """
     injected = getattr(engine, 'extension_facts', {})
     if not isinstance(injected, Mapping):
         raise ValueError('engine extension_facts must be a mapping')
-    value = injected.get('h3_av.provider')
-    if value is None:
+    metadata = getattr(engine, 'extension_metadata', {})
+    if not isinstance(metadata, Mapping):
+        raise ValueError('engine extension_metadata must be a mapping')
+    facts = injected.get('h3_av.provider')
+    if facts is None:
         return ProviderInputs()
-    # Hooks load their own pack namespace. Structural conversion avoids requiring
-    # the host and hook to have imported the identical Python module instance.
-    if not all(hasattr(value, field) for field in ProviderInputs.__dataclass_fields__):
-        raise ValueError('h3_av.provider facts must be an explicit ProviderInputs value')
-    return ProviderInputs(**{field: getattr(value, field) for field in ProviderInputs.__dataclass_fields__})
+    if not isinstance(facts, Mapping):
+        raise ValueError('h3_av.provider facts must be a mapping of admitted contribution ids')
+
+    providers = []
+    actions = set()
+    requirements = set()
+    for identifier, row in sorted(facts.items()):
+        details = metadata.get(identifier)
+        if (not isinstance(identifier, str) or not isinstance(row, Mapping)
+                or not isinstance(details, Mapping) or details.get('point') != 'h3_av.provider'):
+            continue
+        pack = row.get('pack_id')
+        identity = row.get('group_identity')
+        version, digest, api, fields = (details.get(name) for name in ('version', 'digest', 'api', 'fields'))
+        if (not isinstance(pack, str) or not pack or identifier.split('.', 1)[0] != pack
+                or not isinstance(identity, Mapping)
+                or not isinstance(version, str) or not version
+                or type(api) is not int or api != API_VERSION
+                or not isinstance(digest, str)
+                or re.fullmatch(r'(?:[0-9a-f]{12}|[0-9a-f]{64})', digest) is None
+                or not isinstance(fields, Mapping)):
+            continue
+        providers.append(ProviderContribution(identifier, api,
+            {'pack': pack, 'version': version, 'digest': digest}, fields))
+
+        action_ids = row.get('action_ids', ())
+        action_outputs = row.get('action_outputs', {})
+        if isinstance(action_ids, (list, tuple)) and isinstance(action_outputs, Mapping):
+            for action in action_ids:
+                if not isinstance(action, str) or action.split('.', 1)[0] != pack:
+                    continue
+                actions.add(action)
+                outputs = action_outputs.get(action, ())
+                if isinstance(outputs, (list, tuple)):
+                    requirements.update(f'{action}.{name}' for name in outputs
+                                        if isinstance(name, str) and name)
+
+    return ProviderInputs(contributions=tuple(providers), admitted_actions=tuple(sorted(actions)),
+                          available_requirements=tuple(sorted(requirements)))
 
 
 def job_snapshot_facts(job: Mapping[str, Any]) -> tuple[dict[str, Any], list[str], list[str]]:

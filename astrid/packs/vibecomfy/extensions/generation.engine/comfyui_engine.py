@@ -28,9 +28,8 @@ def _call_hook(hook: Any, *args: Any, check_runtime: bool | None = None, publish
     parameters = inspect.signature(hook).parameters
     kwargs = {}
     if "engine" in parameters:
-        from astrid.core.generation.engine_facts import _BUILD_REGISTRY, comfyui_facts
-        registry = _BUILD_REGISTRY.get()
-        kwargs['engine'] = comfyui_facts(registry) if registry is not None else comfyui_facts()
+        from astrid.core.generation.engine_facts import comfyui_facts
+        kwargs['engine'] = comfyui_facts()
     if check_runtime is not None and 'check_runtime' in parameters:
         kwargs['check_runtime'] = check_runtime
     if publish_source is not None:

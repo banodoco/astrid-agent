@@ -125,6 +125,15 @@ def current_extension_facts(registry: Any, *, with_metadata: bool = False) -> (
                 # These are the pack's own admitted action ids; interpreting a
                 # contribution's point-specific fields is its point owner's job.
                 actions = tuple(sorted(f"{pack_id}.{key}" for key in pack.actions))
+                action_outputs = {}
+                for action_name, definition in pack.actions.items():
+                    outputs = definition.get("outputs", ()) if isinstance(definition, Mapping) else ()
+                    names = tuple(sorted(
+                        name for output in outputs
+                        if isinstance(output, Mapping)
+                        and isinstance((name := output.get("name")), str) and name
+                    ))
+                    action_outputs[f"{pack_id}.{action_name}"] = names
                 row = MappingProxyType({
                     "pack_id": pack_id,
                     "group_identity": MappingProxyType({
@@ -133,6 +142,7 @@ def current_extension_facts(registry: Any, *, with_metadata: bool = False) -> (
                         "committedRevision": revision,
                     }),
                     "action_ids": actions,
+                    "action_outputs": MappingProxyType(action_outputs),
                 })
                 for contribution in current:
                     result[contribution.id] = row
@@ -157,6 +167,8 @@ def comfyui_facts(registry: Any = None) -> EngineFacts:
     from astrid.core._shared import run_logs
     from astrid.core.extensions.registry import ExtensionRegistry
 
+    if registry is None:
+        registry = _BUILD_REGISTRY.get()
     if registry is None:
         registry = ExtensionRegistry()
     extension_facts, extension_metadata = current_extension_facts(registry, with_metadata=True)

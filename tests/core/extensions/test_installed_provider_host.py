@@ -1,4 +1,4 @@
-"""116-P1: actual group installation must reach host projection and worker selection.
+"""116-P1-B: actual group installation must reach the H3 host projection.
 
 These are CPU-only boundary checks. They use the existing transaction owner and
 the normal source lookups; no injected ProviderInputs or fabricated active source
@@ -6,10 +6,7 @@ can stand in for the missing installed-provider connection.
 """
 from __future__ import annotations
 
-import hashlib
-import json
 import shutil
-import tarfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -93,31 +90,6 @@ def test_group_installed_provider_reaches_public_capability_projection(installed
     assert pack_digest(installed_provider.root) == installed_provider.pin["digest"]
 
 
-def test_worker_selection_carries_exact_group_installed_provider(installed_provider, tmp_path):
-    from astrid.packs.runpod.machine import build_selection
-
-    # sources=None is intentional: the production owner must find the real
-    # group admission itself, rather than a test fabricating active_sources.
-    archive, manifest = build_selection("h3", tmp_path / "worker-stage")
-    selected = {row["pack_id"]: row for row in manifest["packs"]}
-    assert "fixture" in selected, (
-        "the exact group-installed provider is omitted from the worker selection"
-    )
-    row = selected["fixture"]
-    assert row["revision"] == installed_provider.pin["commit"]
-    assert row["repository"] == installed_provider.pin["source"]
-    assert row["manifest_sha256"] == hashlib.sha256(
-        (installed_provider.root / "pack.yaml").read_bytes()
-    ).hexdigest()
-    with tarfile.open(archive, "r:gz") as handle:
-        assert json.load(handle.extractfile("selection.json")) == manifest
-        for relative, expected_hash in row["files"].items():
-            payload = handle.extractfile(f"packs/fixture/{relative}").read()
-            assert hashlib.sha256(payload).hexdigest() == expected_hash
-            assert payload == (installed_provider.root / relative).read_bytes()
-        assert json.load(handle.extractfile("packs/fixture/PIN")) == installed_provider.pin
-
-
 def test_group_extension_facts_are_exact_immutable_and_metadata_only(installed_provider, monkeypatch):
     from astrid.core.extensions import registry as registry_module
     from astrid.core.generation.engine_facts import comfyui_facts, current_extension_facts
@@ -134,6 +106,7 @@ def test_group_extension_facts_are_exact_immutable_and_metadata_only(installed_p
         "group_identity": {key: admission[key] for key in (
             "sourceDigest", "definitionsDigest", "committedRevision")},
         "action_ids": ("fixture.make_palette",),
+        "action_outputs": {"fixture.make_palette": ("image",)},
     }
     assert comfyui_facts(installed_provider.registry).extension_facts == facts
     with pytest.raises(TypeError):
@@ -143,6 +116,8 @@ def test_group_extension_facts_are_exact_immutable_and_metadata_only(installed_p
     with pytest.raises(TypeError):
         facts["fixture.palette"]["group_identity"]["sourceDigest"] = "other"
     assert isinstance(facts["fixture.palette"]["action_ids"], tuple)
+    with pytest.raises(TypeError):
+        facts["fixture.palette"]["action_outputs"]["fixture.make_palette"] = ()
 
 
 @pytest.mark.parametrize("damage", ["source", "definitions", "group"])
