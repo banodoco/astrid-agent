@@ -63,6 +63,23 @@ def test_default_distribution_mapping_requires_real_declared_packages(tmp_path):
     assert [item.code for item in found] == ["undeclared_python", "undeclared_python", "deep_import"]
 
 
+def test_opencv_import_is_satisfied_by_any_opencv_distribution(tmp_path):
+    pack = _pack(tmp_path)
+    (pack / "entry.py").write_text("import cv2\n", encoding="utf-8")
+    manifest = _manifest()
+    for requirement in ("opencv-python-headless>=4.5", "opencv-python>=4", "opencv-contrib-python"):
+        manifest["dependencies"] = {"packs": [], "python_requirements": [requirement]}
+        assert check_pack_imports(pack, contract=ImportContract(), manifest=manifest) == [], requirement
+    manifest["dependencies"] = {"packs": [], "python_requirements": []}
+    found = check_pack_imports(pack, contract=ImportContract(), manifest=manifest)
+    assert [(item.module, item.code) for item in found] == [("cv2", "undeclared_python")]
+    # The import name is not a distribution name.
+    manifest["dependencies"] = {"packs": [], "python_requirements": ["cv2"]}
+    assert [item.code for item in check_pack_imports(pack, contract=ImportContract(), manifest=manifest)] == [
+        "undeclared_python"
+    ]
+
+
 def test_relative_imports_resolve_from_each_source_file_and_allow_own_pack_private_modules(tmp_path):
     pack = _pack(tmp_path)
     (pack / "entry.py").write_text("from .helpers import make\n", encoding="utf-8")
