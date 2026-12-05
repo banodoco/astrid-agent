@@ -3656,16 +3656,10 @@
             "--compare-media": {
               "required": false
             },
-            "--context": {
-              "required": false
-            },
             "--cut": {
               "required": false
             },
             "--cuts": {
-              "required": false
-            },
-            "--detail": {
               "required": false
             },
             "--draft": {
@@ -3701,12 +3695,6 @@
             "--highlight": {
               "required": false
             },
-            "--include-cuts": {
-              "required": false
-            },
-            "--include-media": {
-              "required": false
-            },
             "--json": {
               "required": false
             },
@@ -3722,17 +3710,6 @@
             "--mask": {
               "required": false
             },
-            "--mode": {
-              "choices": [
-                "auto",
-                "composed",
-                "inputs"
-              ],
-              "required": false
-            },
-            "--neighbors": {
-              "required": false
-            },
             "--no-capture": {
               "required": false
             },
@@ -3743,12 +3720,6 @@
               "required": false
             },
             "--out": {
-              "required": false
-            },
-            "--overlay": {
-              "required": false
-            },
-            "--page-size": {
               "required": false
             },
             "--plan": {
@@ -3784,25 +3755,10 @@
             "--render-every": {
               "required": false
             },
-            "--render-run": {
-              "required": false
-            },
-            "--resolution": {
-              "required": false
-            },
             "--revision-id": {
               "required": false
             },
             "--rules": {
-              "required": false
-            },
-            "--sample": {
-              "choices": [
-                "clips",
-                "cuts",
-                "interval",
-                "shots"
-              ],
               "required": false
             },
             "--shot": {
@@ -3821,19 +3777,6 @@
               "required": false
             },
             "--to": {
-              "required": false
-            },
-            "--track": {
-              "required": false
-            },
-            "--view": {
-              "choices": [
-                "contact",
-                "diff",
-                "filmstrip",
-                "motion",
-                "overview"
-              ],
               "required": false
             },
             "--window": {
