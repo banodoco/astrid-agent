@@ -1561,6 +1561,22 @@ print(json.dumps({'prefix':sys.prefix,'purelib':sysconfig.get_path('purelib'),'o
         prior = current(root) or self.existing(data)
         git = require_git(recorded=prior.env.get("ASTRID_GIT_EXECUTABLE") if prior else None)
         folder = root / "versions" / new_version_id(manifest)
+        # A normal candidate occupies about 3.0–3.2 GiB on the observed Linux
+        # install. Keep a 1.8 GiB staging margin; this is a stage floor only,
+        # separate from the backup-space check before workspace mutation.
+        minimum_free = 5 * 1024**3
+        volume = root
+        while not volume.exists() and volume != volume.parent:
+            volume = volume.parent
+        free = shutil.disk_usage(volume).free
+        if free < minimum_free:
+            required_gib = minimum_free / (1024**3)
+            available_gib = free / (1024**3)
+            raise BackupSpaceError(
+                f"There is not enough free disk space to stage the next version on {volume}: "
+                f"at least {required_gib:.0f} GiB is required, {available_gib:.1f} GiB is available. "
+                "Free space on the program disk and retry."
+            )
         folder.mkdir(parents=True)
         try:
             return self._stage(manifest, folder, data, prior=prior, git=git, copy_from=copy_from)
