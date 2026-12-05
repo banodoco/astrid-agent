@@ -135,7 +135,7 @@ def test_cache_key_ignores_media_clips_and_window_position() -> None:
 @pytest.fixture
 def element_env(tmp_path, monkeypatch):
     monkeypatch.setattr(elements, "cache_root", lambda: tmp_path / "cache")
-    monkeypatch.setattr(elements, "_element_digests", lambda clips, theme_path: {"chapter-card": "src"})
+    monkeypatch.setattr(elements, "_element_digests", lambda clips, theme_path, registry=None: {"chapter-card": "src"})
     monkeypatch.setattr(elements, "renderer_digest", lambda project_dir, composition_id: "remotion")
     calls: list[dict] = []
 
@@ -206,6 +206,39 @@ def test_cache_hit_skips_remotion(tmp_path, element_env) -> None:
     edited = _timeline(_card("a", 1, titleLines=["Changed"]))
     _, _, third = _resolve(tmp_path, edited, fake_render)
     assert len(calls) == 2 and third[0]["cache_hit"] is False
+
+
+def test_project_pack_elements_are_digested_from_their_staged_snapshots(tmp_path, element_env, monkeypatch) -> None:
+    """A timeline pinning project-pack elements stages them before the window digests are taken."""
+
+    from astrid.core.rendering import project_elements
+
+    _calls, fake_render = element_env
+    staged_registry = object()
+    staged_into: list[Path] = []
+    seen: list[object] = []
+
+    def fake_stage(config, root, *, registry=None):
+        staged_into.append(Path(root))
+        return staged_registry, []
+
+    monkeypatch.setattr(project_elements, "selections", lambda config: [{"reference": {"packId": "project-pack"}}])
+    monkeypatch.setattr(project_elements, "stage_project_elements", fake_stage)
+    monkeypatch.setattr(
+        elements, "_element_digests",
+        lambda clips, theme_path, registry=None: seen.append(registry) or {"chapter-card": "src"},
+    )
+    _resolve(tmp_path, _timeline(_card("a", 1)), fake_render)
+
+    assert seen == [staged_registry]
+    assert staged_into == [tmp_path / "ws" / "element-pass" / "project-elements"]
+
+
+def test_installed_pack_elements_need_no_staging(tmp_path, element_env) -> None:
+    _calls, fake_render = element_env
+
+    _resolve(tmp_path, _timeline(_card("a", 1)), fake_render)
+    assert not (tmp_path / "ws" / "element-pass" / "project-elements").exists()
 
 
 # -- structural check and routing ---------------------------------------------
@@ -290,7 +323,7 @@ def test_ffmpeg_backend_composes_element_intermediate(tmp_path, monkeypatch) -> 
         return out
 
     monkeypatch.setattr(elements, "cache_root", lambda: tmp_path / "cache")
-    monkeypatch.setattr(elements, "_element_digests", lambda clips, theme_path: {"chapter-card": "src"})
+    monkeypatch.setattr(elements, "_element_digests", lambda clips, theme_path, registry=None: {"chapter-card": "src"})
     monkeypatch.setattr(elements, "renderer_digest", lambda project_dir, composition_id: "remotion")
     monkeypatch.setattr(elements, "_render_with_remotion", fake_render)
     monkeypatch.setattr(ffmpeg_run, "_element_runtime_problem", lambda: None)

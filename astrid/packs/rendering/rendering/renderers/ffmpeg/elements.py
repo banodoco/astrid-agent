@@ -272,11 +272,16 @@ def _element_digests(
     clips: Sequence[Mapping[str, Any]],
     *,
     theme_path: Path | None,
+    registry: Any | None = None,
 ) -> dict[str, str]:
+    """Source digest of each element the clips use.
+
+    ``registry`` is the render registry with the timeline's pinned project
+    element snapshots staged into it; without it only installed packs resolve.
+    """
     from astrid.packs.rendering.rendering.renderers.remotion import run as remotion_backend
 
     effects, aliases = remotion_backend._effect_registry_for_assets(theme_path)
-    registry = None
     digests: dict[str, str] = {}
     for clip in clips:
         clip_type = str(clip.get("clipType"))
@@ -371,12 +376,22 @@ def resolve_element_clips(
     replacements: dict[int, dict[str, Any]] = {}
     replaced: set[int] = set()
     records: list[dict[str, Any]] = []
+    # Project-pack elements are pinned snapshots carried by the timeline; they
+    # are staged for the digests exactly as the Remotion window render stages them.
+    registry = None
+    from astrid.core.rendering.project_elements import selections, stage_project_elements
+    if selections(timeline_data):
+        from astrid.packs.rendering.rendering.renderers.remotion import run as remotion_backend
+
+        registry, _ = stage_project_elements(
+            timeline_data, pass_dir / "project-elements", registry=remotion_backend._load_render_element_registry(),
+        )
     for index, window in enumerate(element_windows(timeline_data)):
         sub = window_timeline(timeline_data, window)
         key = window_cache_key(
             sub,
             asset_digests=referenced_asset_digests(window.clips, assets, assets_path=assets_path),
-            element_digests=_element_digests(window.clips, theme_path=theme_path),
+            element_digests=_element_digests(window.clips, theme_path=theme_path, registry=registry),
             theme_digest=theme_digest,
             renderer_digest=rendered_by,
         )
