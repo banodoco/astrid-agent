@@ -214,9 +214,9 @@ def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_rem
             proof = {"receipt": receipt}
             if receipt_case == "verified":
                 proof["expected"] = expected
-            facts = SimpleNamespace(**vars(engine_facts.comfyui_facts()), extension_facts={
+            facts = SimpleNamespace(**{**vars(engine_facts.comfyui_facts()), "extension_facts": {
                 "h3_av.testkit_proofs": {snapshot.digest: proof},
-            })
+            }})
             host.setattr(engine_facts, "comfyui_facts", lambda: facts)
         built = engine.dry_run(entries.entry_job(entry, inputs, job_dir, hooks=hooks))
     compilation = json.loads((job_dir / "h3/retained-compilation/compilation.json").read_text())
