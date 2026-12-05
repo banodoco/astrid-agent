@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import re
 import shutil
@@ -378,6 +379,104 @@ def test_journal_with_another_offer_digest_changes_nothing(tmp_path, case):
     assert caught.value.code == "consent_mismatch"
     assert snapshot(tmp_path) == before
     assert case.fake.work_calls == (1, 1)
+
+
+@pytest.mark.parametrize(
+    "state", ["absent", "started", "downloaded", "renaming", "extracted", "complete", "broken_complete"],
+)
+def test_old_consent_identity_cannot_authorize_or_mutate(tmp_path, case, monkeypatch, state):
+    # Reconstruct the exact retired identity independently of product code.
+    release = case.pin["release"]
+    old_identity = {
+        "destination": str(case.destination),
+        "release": release["tag"],
+        "archive_sha256": release["archive_sha256"],
+        "platform": "win32",
+        "peak_bytes": max(2 * release["archive_bytes"],
+                          release["archive_bytes"] + release["extracted_bytes"]) + (1 << 30),
+        "gpu_devices": case.kwargs["gpu"]["devices"],
+    }
+    old_digest = hashlib.sha256(
+        json.dumps(old_identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    assert old_digest != case.consent
+
+    if state == "started":
+        case.fake.fail_download_once = True
+        with pytest.raises(InterruptedError, match="download interrupted"):
+            apply(case)
+    elif state == "downloaded":
+        interrupt_extract(case)
+    elif state in ("renaming", "extracted"):
+        write = portable._write_journal
+        interrupted_phase = "extracted" if state == "renaming" else "complete"
+
+        def interrupt(path, record):
+            if record["phase"] == interrupted_phase:
+                raise InterruptedError("interrupted journal advance")
+            return write(path, record)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(portable, "_write_journal", interrupt)
+            with pytest.raises(InterruptedError, match="interrupted journal advance"):
+                apply(case)
+    elif state != "absent":
+        apply(case)
+        if state == "broken_complete":
+            (case.root / "python_embeded" / "python.exe").unlink()
+
+    if state != "absent":
+        journal = read_journal(case)
+        expected_phase = {"renaming": "downloaded", "broken_complete": "complete"}.get(state, state)
+        assert journal["phase"] == expected_phase
+        assert journal["renaming"] is (state == "renaming")
+        assert journal["release"] == release
+        journal["offer_sha256"] = old_digest
+        case.journal.write_text(json.dumps(journal), encoding="utf-8")
+        personal = case.destination / "personal.txt"
+        personal.write_text("keep this", encoding="utf-8")
+        journal_before = case.journal.read_bytes()
+    before = snapshot(tmp_path)
+    calls_before = case.fake.work_calls
+
+    def assert_unchanged():
+        assert snapshot(tmp_path) == before
+        assert case.fake.work_calls == calls_before
+        if state == "absent":
+            assert not case.destination.exists()
+        else:
+            assert case.journal.read_bytes() == journal_before
+            assert personal.read_text(encoding="utf-8") == "keep this"
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("A retired consent identity must not probe disk or acquire an install lock.")
+
+    monkeypatch.setattr(portable, "FileLock", unexpected)
+    kwargs = {**case.kwargs, "disk_usage": unexpected}
+    # The retired token itself can never authorize apply, even on a fresh destination.
+    with pytest.raises(portable.PortableError) as caught:
+        portable.install_portable(case.destination, old_digest, steps=case.fake.steps, **kwargs)
+    assert caught.value.code == "consent_mismatch"
+    assert_unchanged()
+
+    if state != "absent":
+        # A current offer cannot admit an old journal or credit its partial work.
+        offer = portable.build_offer(case.destination, **kwargs)
+        assert offer["offer_sha256"] == case.consent
+        assert offer["status"] == "refused"
+        assert offer["refusal"]["code"] == "consent_mismatch"
+        assert "resume" not in offer
+        assert offer["free_bytes"] is None
+        assert offer["peak_bytes"] == portable.peak_bytes(release)
+        assert_unchanged()
+
+        # Even fresh, valid v2 consent cannot renew the journal or mutate its tree.
+        with pytest.raises(portable.PortableError) as caught:
+            portable.install_portable(
+                case.destination, case.consent, steps=case.fake.steps, **kwargs,
+            )
+        assert caught.value.code == "consent_mismatch"
+        assert_unchanged()
 
 
 @pytest.mark.parametrize("situation", ["not_renaming", "still_staged", "incomplete_final"])

@@ -281,13 +281,12 @@ def _digest(identity):
 def build_offer(destination, *, pin=None, platform=None, gpu=None,
                 disk_usage=shutil.disk_usage, environ=None):
     """Construct a consent offer or the first applicable refusal. Never write."""
-    offer, _ = _build_offer(destination, pin=pin, platform=platform, gpu=gpu,
-                            disk_usage=disk_usage, environ=environ)
-    return offer
+    return _build_offer(destination, pin=pin, platform=platform, gpu=gpu,
+                        disk_usage=disk_usage, environ=environ)
 
 
 def _build_offer(destination, *, pin, platform, gpu, disk_usage, environ, consent=None):
-    """Return the current offer and the historical journal identity, never consent."""
+    """Return the current offer; only the full-scope v2 identity authorizes apply."""
     pin = load_pin() if pin is None else _validate_pin(pin)
     platform = sys.platform if platform is None else platform
     environ = os.environ if environ is None else environ
@@ -314,16 +313,6 @@ def _build_offer(destination, *, pin, platform, gpu, disk_usage, environ, consen
 
         gpu = gpu_environment.detect_nvidia()
     devices = list(gpu.get("devices", [])) if gpu is not None else []
-    # The v1 digest is useful solely to recognize a historical journal whose
-    # separately recorded full release still matches. It cannot authorize apply.
-    legacy_digest = _digest({
-        "destination": str(destination),
-        "release": offer["release"],
-        "archive_sha256": release["archive_sha256"] if release is not None else None,
-        "platform": platform,
-        "peak_bytes": peak,
-        "gpu_devices": devices,
-    })
     offer["offer_sha256"] = _digest({
         "schema": "astrid.comfy-install-consent.v2",
         "destination": str(destination),
@@ -346,7 +335,7 @@ def _build_offer(destination, *, pin, platform, gpu, disk_usage, environ, consen
     def refuse(code, message, works):
         offer["status"] = "refused"
         offer["refusal"] = {"code": code, "message": message, "works": works}
-        return offer, legacy_digest
+        return offer
 
     if platform != "win32":
         works = (
@@ -394,7 +383,7 @@ def _build_offer(destination, *, pin, platform, gpu, disk_usage, environ, consen
         if journal is None:
             return refuse("destination_changed", "The install journal disappeared.", "Retry the offer.")
         try:
-            _validate_journal(journal, offer, release, legacy_digest)
+            _validate_journal(journal, offer, release)
         except PortableError as exc:
             return refuse(exc.code, str(exc), "Keep the existing folder and choose another destination.")
         done = _work_bytes(destination)
@@ -420,13 +409,13 @@ def _build_offer(destination, *, pin, platform, gpu, disk_usage, environ, consen
             f"Only {offer['free_bytes']} bytes are free; {offer['peak_bytes']} bytes are needed at the peak.",
             "Free enough disk space or choose a folder on a drive with enough space.",
         )
-    return offer, legacy_digest
+    return offer
 
 
-def _validate_journal(journal, offer, release, legacy_digest):
-    """Validate custody; return whether a recognized v1 journal needs renewal."""
+def _validate_journal(journal, offer, release):
+    """Validate custody against the current consent identity only."""
     if journal is None:
-        return False
+        return
     # A different descriptor cannot redirect repair/cleanup, even when the
     # person freshly confirms that new offer. Preserve the old installation.
     if (
@@ -436,14 +425,8 @@ def _validate_journal(journal, offer, release, legacy_digest):
         or (journal["renaming"] and journal["phase"] != "downloaded")
     ):
         raise PortableError("destination_changed", "The install journal has changed.")
-    digest = journal.get("offer_sha256")
-    if digest == offer["offer_sha256"]:
-        return False
-    if digest == legacy_digest:
-        # This is historical custody only, not approval: install_portable has
-        # already required the current full-scope digest before reaching here.
-        return True
-    raise PortableError("consent_mismatch", "The install journal belongs to a different offer.")
+    if journal.get("offer_sha256") != offer["offer_sha256"]:
+        raise PortableError("consent_mismatch", "The install journal belongs to a different offer.")
 
 
 def _check_final_root(journal, root, staged_root, pin, steps):
@@ -486,7 +469,7 @@ def install_portable(destination, consent, *, pin=None, steps, platform=None, gp
     if not isinstance(consent, str):
         raise PortableError("consent_mismatch")
     pin = load_pin() if pin is None else _validate_pin(pin)
-    offer, legacy_digest = _build_offer(
+    offer = _build_offer(
         destination, pin=pin, platform=platform, gpu=gpu,
         disk_usage=disk_usage, environ=environ, consent=consent,
     )
@@ -504,7 +487,7 @@ def install_portable(destination, consent, *, pin=None, steps, platform=None, gp
     staged_root = staging / release["inner_directory"]
     _check_layout(destination, release)
     journal = _read_journal(destination)
-    _validate_journal(journal, offer, release, legacy_digest)
+    _validate_journal(journal, offer, release)
     _check_final_root(journal, root, staged_root, pin, steps)
     resumed_from = journal["phase"] if journal is not None else None
     kept_previous = None
@@ -534,7 +517,7 @@ def install_portable(destination, consent, *, pin=None, steps, platform=None, gp
     try:
         _check_layout(destination, release)
         locked_journal = _read_journal(destination)
-        renew_journal = _validate_journal(locked_journal, offer, release, legacy_digest)
+        _validate_journal(locked_journal, offer, release)
         _check_final_root(locked_journal, root, staged_root, pin, steps)
         if journal is not None and locked_journal is None:
             raise PortableError("destination_changed", "The install journal disappeared.")
@@ -555,15 +538,6 @@ def install_portable(destination, consent, *, pin=None, steps, platform=None, gp
         if journal["phase"] == "complete":
             if not _required_missing(root, pin) and not steps.missing(root, pin):
                 return result("already_installed")
-
-        if renew_journal:
-            # Fresh v2 consent and matching historical custody were checked
-            # before the lock and again under it. Keep all journal fields and
-            # verified progress, changing only the authorization identity.
-            journal = {**journal, "offer_sha256": consent}
-            _write_journal(journal_path, journal)
-
-        if journal["phase"] == "complete":
             kept_previous = _preserve_broken(root)
             advance("started")
 
@@ -1064,8 +1038,8 @@ def main(parsed, *, steps=None, stderr=None):
             return 0 if offer["status"] == "offered" else 2
         # Use the same consent gate as the installer before inspecting the
         # destination for progress/display (C1's validated offer producer).
-        offer, _ = _build_offer(destination, **options, platform=None, gpu=None,
-                                environ=None, consent=parsed.apply)
+        offer = _build_offer(destination, **options, platform=None, gpu=None,
+                             environ=None, consent=parsed.apply)
 
         def progress(stage, done, total):
             if stage == "download":
