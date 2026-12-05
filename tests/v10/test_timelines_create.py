@@ -139,13 +139,14 @@ class _RecordingTimelines:
     def __init__(self, owner: "_FakeClient") -> None:
         self._owner = owner
 
-    def create_empty(self, *, project, timeline_id=None, config=None, idempotency_key=None):
+    def create_empty(self, *, project, timeline_id=None, name=None, config=None, idempotency_key=None):
         self._owner.calls.append(
             (
                 "timelines.create_empty",
                 {
                     "project": project,
                     "timeline_id": timeline_id,
+                    **({"name": name} if name is not None else {}),
                     "config": config,
                     "idempotency_key": idempotency_key,
                 },
@@ -153,7 +154,8 @@ class _RecordingTimelines:
         )
         key = idempotency_key or "generated-key"
         return DomainResult.success(
-            {"project_id": "P-1", "timeline_id": timeline_id or "T-1", "head_revision_id": "H-1", "created": True},
+            {"project_id": "P-1", "timeline_id": timeline_id or "T-1", "name": name or "Main",
+             "head_revision_id": "H-1", "created": True},
             receipt=_receipt(key),
             idempotency_key=key,
         )
@@ -188,14 +190,27 @@ def test_timelines_create_is_one_sdk_call_with_default_canvas(capsys) -> None:
     assert set(envelope) == ENVELOPE_KEYS
     assert envelope["ok"] is True
     assert envelope["data"]["head_revision_id"] == "H-1"
+    assert envelope["data"]["timeline_id"] == "T-1"
+    assert envelope["data"]["name"] == "Main"
 
 
 def test_timelines_create_human_output_is_short_and_actionable(capsys) -> None:
     client = _FakeClient()
     assert _run(["create", "--project", "render-smoke"], client=client) == 0
     output = capsys.readouterr().out
-    assert "Created timeline T-1" in output
+    assert "Created timeline T-1 (Main)" in output
     assert "next: astrid timelines show T-1 --project render-smoke" in output
+
+
+def test_timelines_create_includes_requested_name_in_json_and_human_output(capsys) -> None:
+    client = _FakeClient()
+    assert _run(["create", "--project", "render-smoke", "--name", "Keyframes v1", "--json"], client=client) == 0
+    envelope = json.loads(capsys.readouterr().out)
+    assert envelope["data"]["timeline_id"] == "T-1"
+    assert envelope["data"]["name"] == "Keyframes v1"
+
+    assert _run(["create", "--project", "render-smoke", "--name", "Keyframes v1"], client=client) == 0
+    assert "Created timeline T-1 (Keyframes v1)" in capsys.readouterr().out
 
 
 def test_timelines_create_forwards_id_canvas_fps_and_key(capsys) -> None:

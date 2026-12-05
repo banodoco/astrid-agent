@@ -304,6 +304,23 @@ def test_render_without_draft_is_the_published_render(no_draft, monkeypatch):
     assert "authoring_preview" not in seen["inputs"]
 
 
+def test_render_cli_forwards_bare_output_stem_to_shared_admission(no_draft, monkeypatch):
+    from astrid.sdk import authoring_render_preview
+
+    monkeypatch.setattr(authoring_render_preview, "render_authoring_candidate_preview",
+                        lambda *a, **k: pytest.fail("--draft is not set"))
+    client = FakeClient()
+    seen = {}
+
+    def invoke_result(name, **kwargs):
+        seen.update(kwargs["inputs"])
+        return _render_result("r")
+
+    client.invoke_result = invoke_result
+    assert _render(["--output-name", "recast-cut-r16", "--json"], client) == 0
+    assert seen["output_name"] == "recast-cut-r16"
+
+
 def test_render_draft_without_checkout_fails_before_rendering(no_draft, monkeypatch, capsys):
     from astrid.sdk import authoring_render_preview
 
