@@ -123,10 +123,7 @@ def test_contact_view_plans_one_tile_per_picture_cut_at_review_size():
 
 def test_cut_sampling_brackets_picture_cuts_only():
     snapshot = layered_snapshot()
-    options = filmstrip_options({"sample": "cuts"})
-    options["view"] = "motion"
-    options["range"] = (0, 5)
-    index = plan_filmstrip(snapshot, options)
+    index = plan_filmstrip(snapshot, filmstrip_options({"sample": "cuts"}))
     frames = [card["frame"] for card in index["cards"]]
     # boundaries at 0, 60, 90, 150 (end) -> no frame at the stamp (15) or type (66) edges
     assert 15 not in frames and 66 not in frames
