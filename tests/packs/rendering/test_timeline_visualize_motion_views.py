@@ -25,7 +25,9 @@ from astrid.packs.rendering.actions.timeline_visualize.filmstrip_options import 
 from astrid.packs.rendering.actions.timeline_visualize.layers import base as layer_base
 from astrid.packs.rendering.actions.timeline_visualize.layers import layer_help, resolve_layers
 from astrid.packs.rendering.actions.timeline_visualize.motion import lint, model
-from astrid.packs.rendering.actions.timeline_visualize.motion.sheet import plan_motion_frames
+from astrid.packs.rendering.actions.timeline_visualize.motion.sheet import _summary_lines, build_context, plan_motion_frames
+from astrid.packs.rendering.actions.timeline_visualize.motion.window import scan_layout
+from astrid.packs.rendering.actions.timeline_visualize.layers import builtin
 
 FPS = 30
 
@@ -142,6 +144,30 @@ def test_motion_frames_are_dense_after_events_and_bounded():
         filmstrip_options({"view": "motion"})
     with pytest.raises(ValueError, match="choose one window"):
         filmstrip_options({"view": "motion", "cut": "1", "range": "0..1"})
+
+
+def test_optional_layers_are_registered_and_tracks_omit_one_flat_clip():
+    assert {name for name in ("audio", "words", "tracks") if name in layer_base._REGISTRY} == {"audio", "words", "tracks"}
+    flat = SimpleNamespace(tracks=[], all_elements=[model.Element("clip-123456", "media", "V1", 0, 8, {}, {}, asset="/media/only.mov")],
+                           window=(0.0, 8.0))
+    assert builtin.render_tracks(flat).image is None
+
+
+def test_words_layer_draws_vo_words_and_scan_layout_scales_with_count():
+    snapshot = layered_snapshot()
+    cut = picture_cuts(occurrences_from_snapshot(snapshot), fps=FPS)[0]
+    ctx = build_context(snapshot, cut, {}, fps=FPS, frame_size=(480, 270))
+    assert builtin.render_words(ctx).image is not None
+    assert [scan_layout(n) for n in (4, 5, 12, 13, 30, 31)] == [(2, 960), (4, 640), (4, 640), (5, 480), (5, 480), (8, 190)]
+
+
+def test_header_uses_asset_basename_and_keeps_canvas_note_out():
+    snapshot = layered_snapshot()
+    cut = picture_cuts(occurrences_from_snapshot(snapshot), fps=FPS)[0]
+    ctx = build_context(snapshot, cut, {}, fps=FPS, frame_size=(480, 270))
+    lines = _summary_lines(ctx)
+    assert any("C-01" in line for line in lines)
+    assert not any(line.startswith("canvas ") for line in lines)
 
 
 def _frame(path: Path, t: float) -> None:

@@ -242,10 +242,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--view",
-        choices=StaticChoices(("filmstrip", "contact", "motion", "diff")),
-        default="filmstrip",
+        choices=StaticChoices(("contact", "motion", "diff")),
+        default="contact",
         help=(
-            "filmstrip: paired drill-down pages (default); contact: one overview page of the whole video; "
+            "contact: one overview page of the whole video; "
             "motion: one cut's motion sheet (--cut N); diff: host-admitted before/after revision composition."
         ),
     )

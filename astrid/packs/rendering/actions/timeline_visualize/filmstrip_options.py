@@ -188,10 +188,9 @@ def filmstrip_options(values: Mapping[str, Any]) -> dict[str, Any]:
     # normalized fields alongside the resolved contract so the executor and
     # the public CLI describe the same filmstrip request.
     shared = inspection_options(values)
-    view = values.get('view') or 'filmstrip'
-    if view not in {'filmstrip', 'contact', 'motion'}:
-        raise ValueError('view must be filmstrip (paired drill-down), contact (one overview page) '
-                         'or motion (one cut: frames, onion skins, curves, sync)')
+    view = values.get('view') or 'contact'
+    if view not in {'contact', 'motion'}:
+        raise ValueError('view must be contact or motion')
     contact = view == 'contact'
     motion = view == 'motion'
     every, frames = values.get('every'), values.get('every_frames')

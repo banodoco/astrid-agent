@@ -106,91 +106,149 @@ def _offset_note(ctx: LayerContext, t: float, *, context: bool = False) -> str:
 
 # ---------------------------------------------------------------- sync (data)
 
-def render_sync(ctx: LayerContext) -> LayerResult:
-    """One time axis: words, music beats/hits, sfx, element events and cuts, with offsets."""
-    audio = ctx.shared.get("audio")
-    # any app.data.* track (not the derived words/beats already drawn) gets its own lane
-    extra = [t for t in ctx.tracks if not t.derived and t.kind in ("points", "intervals", "series", "boxes")][:6]
-    rows = ([("VO words", 34), ("music", 26), ("sfx", 24)] + ([("audio", 34)] if audio is not None else [])
-            + [(f"data:{t.name}", 26) for t in extra])
-    event_rows = sorted({e.element for e in ctx.events if e.kind != "cut"})
-    height = 30 + sum(h for _n, h in rows) + 22 * max(1, len(event_rows)) + 12
-    image = ctx.panel(height, title="sync")
+def _music_exists(ctx: LayerContext) -> bool:
+    return any(e.audio and e.track == "music" and ctx.visible(e.start, e.end) for e in ctx.all_elements)
+
+
+def _draw_words_panel(ctx: LayerContext, title: str = "words") -> LayerResult:
+    """VO words, music marks when a music clip exists, and sound effects."""
+    music = _music_exists(ctx)
+    rows = ([("VO words", 34)] if ctx.words else []) + ([ ("music", 26) ] if music else []) + ([ ("sfx", 24) ] if ctx.sfx else [])
+    if not rows:
+        return LayerResult(None, [], title)
+    image = ctx.panel(30 + sum(h for _, h in rows) + 12, title=title)
     draw = ImageDraw.Draw(image)
     y = 30
-    findings: list[str] = []
-    # words
-    draw_text(draw, (10, y + 8), "VO words", 13, PALETTE["muted"])
-    for index, word in enumerate(w for w in ctx.words if ctx.visible(w.start, w.end)):
-        x0, x1 = ctx.x_of(word.start), max(ctx.x_of(word.end), ctx.x_of(word.start) + 2)
-        draw.rectangle((x0, y + 2, x1, y + 30), fill=PALETTE["word"])
-        label = word.text
-        if text_width(draw, label, 12) <= x1 - x0 + 30:
-            draw_text(draw, (x0 + 2, y + (4 if index % 2 == 0 else 16)), label, 12, PALETTE["word_ink"])
-    y += rows[0][1]
-    # music
-    draw_text(draw, (10, y + 1), "music", 13, PALETTE["muted"])
-    for t in ctx.beats.get("beats") or []:
-        draw.line((ctx.x_of(t), y + 12, ctx.x_of(t), y + 24), fill=PALETTE["beat"], width=1)
-    for t in ctx.beats.get("downbeats") or []:
-        draw.line((ctx.x_of(t), y + 4, ctx.x_of(t), y + 24), fill=PALETTE["downbeat"], width=2)
-    for t, kind in ctx.beats.get("hits") or []:
-        x = ctx.x_of(t)
-        draw.polygon(((x - 5, y + 2), (x + 5, y + 2), (x, y + 12)), fill=PALETTE["hit"])
-        draw_text(draw, (x + 6, y), kind, 11, PALETTE["hit"])
-    if not any(ctx.beats.get(key) for key in ("beats", "downbeats", "hits")):
-        draw_text(draw, (ctx.plot_left + 4, y + 6),
-                  "no beats: the music clip carries no app.beats (rebuild with the EDL builder) and no --beats was given",
-                  11, PALETTE["muted"])
-    elif ctx.beats.get("source"):
-        draw_text(draw, (10, y + 15), ("beats: " + ", ".join(ctx.beats["source"]))[:26], 10, PALETTE["muted"])
-    y += rows[1][1]
-    # sfx
-    draw_text(draw, (10, y + 5), "sfx", 13, PALETTE["muted"])
-    for start, end, name in (item for item in ctx.sfx if ctx.visible(item[0], item[1])):
-        x0 = ctx.x_of(start)
-        draw.rectangle((x0, y + 4, max(ctx.x_of(end), x0 + 3), y + 18), fill=PALETTE["sfx"])
-        draw_text(draw, (x0 + 5, y + 3), name, 11, PALETTE["ink"])
-    y += rows[2][1]
-    if audio is not None:
-        from ..motion.audio import draw_lane
+    if ctx.words:
+        draw_text(draw, (10, y + 8), "VO words", 13, PALETTE["muted"])
+        for index, word in enumerate(w for w in ctx.words if ctx.visible(w.start, w.end)):
+            x0, x1 = ctx.x_of(word.start), max(ctx.x_of(word.end), ctx.x_of(word.start) + 2)
+            draw.rectangle((x0, y + 2, x1, y + 30), fill=PALETTE["word"])
+            if text_width(draw, word.text, 12) <= x1 - x0 + 30:
+                draw_text(draw, (x0 + 2, y + (4 if index % 2 == 0 else 16)), word.text, 12, PALETTE["word_ink"])
+        y += 34
+    if music:
+        draw_text(draw, (10, y + 1), "music", 13, PALETTE["muted"])
+        for t in ctx.beats.get("beats") or []:
+            draw.line((ctx.x_of(t), y + 12, ctx.x_of(t), y + 24), fill=PALETTE["beat"], width=1)
+        for t in ctx.beats.get("downbeats") or []:
+            draw.line((ctx.x_of(t), y + 4, ctx.x_of(t), y + 24), fill=PALETTE["downbeat"], width=2)
+        for t, kind in ctx.beats.get("hits") or []:
+            x = ctx.x_of(t)
+            draw.polygon(((x - 5, y + 2), (x + 5, y + 2), (x, y + 12)), fill=PALETTE["hit"])
+            draw_text(draw, (x + 6, y), kind, 11, PALETTE["hit"])
+        y += 26
+    if ctx.sfx:
+        draw_text(draw, (10, y + 5), "sfx", 13, PALETTE["muted"])
+        for start, end, name in (item for item in ctx.sfx if ctx.visible(item[0], item[1])):
+            x0 = ctx.x_of(start)
+            draw.rectangle((x0, y + 4, max(ctx.x_of(end), x0 + 3), y + 18), fill=PALETTE["sfx"])
+            draw_text(draw, (x0 + 5, y + 3), name, 11, PALETTE["ink"])
+    return LayerResult(image, [], title)
 
-        draw_text(draw, (10, y + 2), "audio", 13, PALETTE["muted"])
-        draw_text(draw, (10, y + 17), "music up · VO down", 10, PALETTE["muted"])
-        draw_lane(draw, audio, x0=ctx.plot_left, x1=ctx.plot_right, y0=y + 2, y1=y + 32,
-                  colours={"music": "#5b4a86", "vo": "#5fd4c4", "sfx": PALETTE["hit"]}, silence_colour=PALETTE["warn"])
-        y += rows[3][1]
-    for track in extra:
+
+def _draw_audio_panel(ctx: LayerContext, title: str = "audio") -> LayerResult:
+    audio = ctx.shared.get("audio")
+    if audio is None:
+        return LayerResult(None, [], title)
+    image = ctx.panel(64, title=title)
+    draw = ImageDraw.Draw(image)
+    draw_text(draw, (10, 35), "music up · VO down", 10, PALETTE["muted"])
+    from ..motion.audio import draw_lane
+    draw_lane(draw, audio, x0=ctx.plot_left, x1=ctx.plot_right, y0=32, y1=62,
+              colours={"music": "#5b4a86", "vo": "#5fd4c4", "sfx": PALETTE["hit"]}, silence_colour=PALETTE["warn"])
+    findings = []
+    start, end = float(ctx.cut["start"]), float(ctx.cut["end"])
+    for begin, finish in audio.silences("vo"):
+        lo, hi = max(begin, start), min(finish, end)
+        if hi - lo >= 0.4:
+            music_level = audio.level_db("music", lo, hi)
+            under = f"music under it at {music_level:.0f} dBFS" if music_level > -60 else "and no music: dead air"
+            findings.append(f"AUDIO  no VO {ctx.rel(lo)}…{ctx.rel(hi)} ({hi - lo:.2f} s); {under}")
+    flagged = audio.missing_lines(minimum=0.3)
+    for begin, finish in audio.dead_air():
+        lo, hi = max(begin, start), min(finish, end)
+        if hi - lo >= 0.3:
+            expected = any(a < hi and lo < b for a, b in flagged)
+            findings.append(f"AUDIO  dead air {ctx.rel(lo)}…{ctx.rel(hi)} ({hi - lo:.2f} s): no VO, music or sfx"
+                            + ("" if expected or getattr(audio, "expected", None) is None else " (no line placed or planned here: intended silence?)"))
+    findings.extend(f"AUDIO  {note}" for note in audio.notes[:2])
+    return LayerResult(image, findings[:12], title)
+
+
+def _draw_tracks_panel(ctx: LayerContext, title: str = "tracks") -> LayerResult:
+    extras = [t for t in ctx.tracks if not t.derived and t.kind in ("points", "intervals", "series", "boxes")]
+    media_tracks: dict[str, list[model.Element]] = {}
+    for element in ctx.all_elements:
+        if not element.audio and element.type in ("media", "video", "image"):
+            media_tracks.setdefault(element.track or "media", []).append(element)
+    media_tracks = {name: es for name, es in media_tracks.items()
+                    if len(es) > 1 or any(ctx.window[0] < e.start < ctx.window[1] for e in es)}
+    if not extras and not media_tracks:
+        return LayerResult(None, [], title)
+    rows = len(extras) + len(media_tracks)
+    image = ctx.panel(30 + rows * 26 + 12, title=title)
+    draw = ImageDraw.Draw(image)
+    y = 30
+    for name, elements in sorted(media_tracks.items()):
+        draw_text(draw, (10, y + 4), name[:22], 12, PALETTE["muted"])
+        for element in elements:
+            if not ctx.visible(element.start, element.end):
+                continue
+            x0, x1 = ctx.x_of(element.start), max(ctx.x_of(element.end), ctx.x_of(element.start) + 3)
+            draw.rectangle((x0, y + 6, x1, y + 20), fill=PALETTE["enter"])
+            if ctx.window[0] <= element.start <= ctx.window[1]:
+                draw.line((x0, y + 2, x0, y + 23), fill=PALETTE["ink"], width=2)
+        y += 26
+    for track in extras:
         _draw_track_lane(ctx, draw, track, y)
         y += 26
-    # element events
-    labels = {e.id: e.label for e in ctx.elements}
-    labels.update({e.element: e.label for e in ctx.events if e.element not in labels})
-    for row, element_id in enumerate(event_rows):
-        ry = y + row * 22
-        label = labels.get(element_id, element_id)
-        draw_text(draw, (10, ry + 3), label[:20], 12, PALETTE["muted"])
-        for event in (e for e in ctx.events if e.element == element_id):
-            x = ctx.x_of(event.t)
-            colour = PALETTE[{"enter": "enter", "exit": "exit"}.get(event.kind, "key")]
-            if event.kind == "enter":
-                draw.polygon(((x, ry + 2), (x + 9, ry + 9), (x, ry + 16)), fill=colour)
-            elif event.kind == "exit":
-                draw.polygon(((x, ry + 2), (x - 9, ry + 9), (x, ry + 16)), fill=colour)
-            else:
-                draw.polygon(((x, ry + 3), (x + 5, ry + 9), (x, ry + 15), (x - 5, ry + 9)), fill=colour)
-        accents = [e for e in ctx.events if e.element == element_id and e.kind == "enter"
-                   and float(ctx.cut["start"]) + 1 / ctx.fps < e.t < float(ctx.cut["end"])]
-        for event in accents[:1]:
-            note = _offset_note(ctx, event.t)
-            if note:
-                draw_text(draw, (ctx.x_of(event.t) + 12, ry + 3), note, 11, PALETTE["ink"])
-    # findings: every accent's distance to the nearest word onset and music mark
-    start, end = float(ctx.cut["start"]), float(ctx.cut["end"])
+    return LayerResult(image, [], title)
+
+
+def render_audio(ctx: LayerContext) -> LayerResult:
+    return _draw_audio_panel(ctx)
+
+
+def render_words(ctx: LayerContext) -> LayerResult:
+    return _draw_words_panel(ctx)
+
+
+def render_tracks(ctx: LayerContext) -> LayerResult:
+    return _draw_tracks_panel(ctx)
+
+
+def render_sync(ctx: LayerContext) -> LayerResult:
+    """All timeline strips, retained for specialist sheets."""
+    panels = [_draw_audio_panel(ctx), _draw_words_panel(ctx), _draw_tracks_panel(ctx)]
+    panels = [result for result in panels if result.image is not None]
+    event_rows = sorted({e.element for e in ctx.events if e.kind != "cut"})
+    if event_rows:
+        image = ctx.panel(30 + 22 * len(event_rows) + 12, title="events")
+        draw = ImageDraw.Draw(image)
+        labels = {e.id: e.label for e in ctx.elements}
+        labels.update({e.element: e.label for e in ctx.events if e.element not in labels})
+        for row, element_id in enumerate(event_rows):
+            ry = 30 + row * 22
+            draw_text(draw, (10, ry + 3), labels.get(element_id, element_id)[:20], 12, PALETTE["muted"])
+            for event in (event for event in ctx.events if event.element == element_id):
+                x = ctx.x_of(event.t)
+                colour = PALETTE[{"enter": "enter", "exit": "exit"}.get(event.kind, "key")]
+                draw.polygon(((x, ry + 2), (x + 7, ry + 9), (x, ry + 16)), fill=colour)
+        panels.append(LayerResult(image, [], "events"))
+    if not panels:
+        return LayerResult(None, [], "sync")
+    combined = Image.new("RGB", (ctx.width, sum(p.image.height for p in panels)), PALETTE["bg"])
+    y = 0
+    for panel in panels:
+        combined.paste(panel.image, (0, y))
+        y += panel.image.height
+    findings = [line for result in panels for line in result.findings]
     marks = [(t, kind) for t, kind in ctx.beats.get("hits") or []] + [(t, "downbeat") for t in ctx.beats.get("downbeats") or []]
+    start, end = float(ctx.cut["start"]), float(ctx.cut["end"])
     for element in ctx.elements:
         if element.sequence or element.type in model.PLATE_TYPES:
-            continue  # the picture (and a sequence's steps) is the cut, not an accent on it
+            continue
         for event in model.accents(element, ctx.fps):
             if not start + 1 / ctx.fps <= event.t < end - 1 / ctx.fps:
                 continue
@@ -199,31 +257,14 @@ def render_sync(ctx: LayerContext) -> LayerResult:
             if note:
                 parts.append(note)
             if marks:
-                mark, kind = min(marks, key=lambda m: abs(m[0] - event.t))
+                mark, kind = min(marks, key=lambda item: abs(item[0] - event.t))
                 if abs(mark - event.t) <= 0.3:
                     parts.append(f"{event.t - mark:+.2f}s vs music {kind}")
-            hit = min(ctx.sfx, key=lambda s: abs(s[0] - event.t), default=None)
+            hit = min(ctx.sfx, key=lambda item: abs(item[0] - event.t), default=None)
             if hit is not None and abs(hit[0] - event.t) <= 0.3:
                 parts.append(f"sfx {hit[2]} {hit[0] - event.t:+.2f}s")
             findings.append("TIME   " + "; ".join(parts))
-    if audio is not None:
-        for begin, finish in audio.silences("vo"):
-            lo, hi = max(begin, start), min(finish, end)
-            if hi - lo >= 0.4:
-                music = audio.level_db("music", lo, hi)
-                under = f"music under it at {music:.0f} dBFS" if music > -60 else "and no music: dead air"
-                findings.append(f"AUDIO  no VO {ctx.rel(lo)}…{ctx.rel(hi)} ({hi - lo:.2f} s); {under}")
-        flagged = audio.missing_lines(minimum=0.3)
-        for begin, finish in audio.dead_air():
-            lo, hi = max(begin, start), min(finish, end)
-            if hi - lo >= 0.3:
-                expected = any(a < hi and lo < b for a, b in flagged)
-                findings.append(f"AUDIO  dead air {ctx.rel(lo)}…{ctx.rel(hi)} ({hi - lo:.2f} s): no VO, music or sfx"
-                                + ("" if expected or getattr(audio, "expected", None) is None
-                                   else " (no line placed or planned here: intended silence?)"))
-        findings.extend(f"AUDIO  {note}" for note in audio.notes[:2])
-    return LayerResult(image, findings[:12], "sync")
-
+    return LayerResult(combined, findings[:12], "sync")
 
 def _draw_track_lane(ctx: LayerContext, draw, track, y: float) -> None:
     """One lane for a data track: points as ticks, intervals as bars, a series as a line, boxes as ticks."""
@@ -946,8 +987,12 @@ def render_labels(ctx: LayerContext) -> LayerResult:
 
 # ---------------------------------------------------------------- registry
 
-register(Layer("sync", "words, music beats/hits, sfx, element events and cuts on one axis, with offsets",
-               render_sync, needs=("doc", "words", "beats"), order=10))
+register(Layer("audio", "loudness lane aligned to the window", render_audio, needs=("audio",), order=8))
+register(Layer("words", "VO words, music marks and sound effects aligned to the window",
+               render_words, needs=("doc", "words", "beats"), order=9))
+register(Layer("tracks", "media and data track lanes with entry markers", render_tracks, needs=("doc",), order=10))
+register(Layer("sync", "words, music beats/hits, sfx, tracks and events on one axis",
+               render_sync, needs=("doc", "words", "beats", "audio"), order=11))
 register(Layer("curves", "x/y/scale/reveal/mouth of every element per frame, from the element models",
                render_curves, needs=("doc",), order=20))
 register(Layer("still", "holds: share of the cut with ~zero pixel change, longest frozen run",
