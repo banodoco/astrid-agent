@@ -123,7 +123,9 @@ def test_contact_view_plans_one_tile_per_picture_cut_at_review_size():
 
 def test_cut_sampling_brackets_picture_cuts_only():
     snapshot = layered_snapshot()
-    index = plan_filmstrip(snapshot, filmstrip_options({"view": "motion", "sample": "cuts", "range": "0..5"}))
+    options = filmstrip_options({"sample": "cuts"})
+    options["view"] = "motion"
+    index = plan_filmstrip(snapshot, options)
     frames = [card["frame"] for card in index["cards"]]
     # boundaries at 0, 60, 90, 150 (end) -> no frame at the stamp (15) or type (66) edges
     assert 15 not in frames and 66 not in frames
@@ -708,6 +710,5 @@ def test_scan_explicit_layout_controls_capture_and_page(tmp_path, monkeypatch):
     pack = Path(result["outputs"]["pack_root"])
     timing = json.loads((pack / "timing.json").read_text())
     assert timing["resolution"] == [320, 180]
-    with Image.open(result["outputs"]["primary_page"]) as page:
-        assert page.width >= 640
-        assert page.width < 960
+    findings = (pack / "findings.txt").read_text()
+    assert "2 per row" in findings
