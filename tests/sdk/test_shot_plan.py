@@ -578,6 +578,25 @@ def test_shot_first_single_still_commit(tmp_path, realm):
     assert (clip['at'], clip['hold']) == (0, 2)
 
 
+def test_shot_still_trim_names_hold(tmp_path, realm):
+    from PIL import Image
+    from astrid.sdk.timeline import Timeline
+    from astrid.sdk.timeline._common import TimelineEditError
+    from tests.timeline.test_audio_import_runtime import session_for
+
+    service, writer, candidate = realm
+    session = session_for(service, writer, candidate, tmp_path / 'outbox.json')
+    still = tmp_path / 'still.png'
+    Image.new('RGB', (32, 32), 'blue').save(still)
+    tl = Timeline.open(candidate['project_id'], candidate['timeline_id'], client=session.client,
+                       outbox_path=tmp_path / 'outbox.json')
+    with pytest.raises(TimelineEditError, match='still images have no source duration to trim; set its length with'):
+        tl.commit(lambda t: t.add_shot('Still', at=0, duration=2, id='still-shot').add(
+            still, at=0, hold=2, id='still-clip').trim(0, 1), label='Still trim')
+    with pytest.raises(TimelineEditError, match=r'still images have no source duration to trim; .*hold_for'):
+        tl.commit(lambda t: t.add(still, at=3, hold=2).trim(0, 1), label='Parent still trim')
+
+
 def test_shot_media_rounds_only_sub_half_frame_boundary_overruns(tmp_path, realm):
     import subprocess
     from PIL import Image
