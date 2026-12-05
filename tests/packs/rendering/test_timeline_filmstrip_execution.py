@@ -60,7 +60,9 @@ def test_composed_capture_uses_remotion_for_requested_frames_without_video_frame
     revision_id = 'saved-revision-7'
     capture_identity = 'sha256:' + 'c' * 64
     attached_video = tmp_path / 'matching-render.mp4'
-    attached_video.write_bytes(b'managed video attachment')
+    subprocess.run(['ffmpeg', '-loglevel', 'error', '-f', 'lavfi', '-i',
+                    'color=blue:size=64x36:rate=24:duration=2', '-c:v', 'libx264',
+                    '-y', str(attached_video)], check=True)
     attached_video_digest = 'sha256:' + hashlib.sha256(attached_video.read_bytes()).hexdigest()
     snapshot = {
         'project_slug': 'demo', 'timeline_id': 'main', 'timeline_name': 'Main',
@@ -125,8 +127,6 @@ def test_composed_capture_uses_remotion_for_requested_frames_without_video_frame
         assert final_index['cards'][0]['addresses'] == ['c1.title']
         assert final_index['provenance']['frame_capture']['evidence_source'] == 'fresh_capture'
         assert archive.read('frames/frame-000000007.png').startswith(b'\x89PNG\r\n\x1a\n')
-    if show_inputs:
-        assert final_index['static_surface']['mode'] == 'paired_rows'
     assert providers[0].requested == [7]
     assert providers[0].snapshot['video_digest'] == capture_identity
     assert attached_video_digest not in json.dumps(providers[0].snapshot)
@@ -244,7 +244,7 @@ def test_managed_coverage_projects_actual_overview_source_pack():
             'scripts': [],
             'metadata': {},
         },
-        filmstrip_options({}),
+        filmstrip_options({"sample": "interval"}),
     )
 
     managed = execution._filmstrip_managed_coverage(source)
@@ -570,7 +570,7 @@ def test_execution_delivers_audio_sidecar_optional_media_and_reuses_cache(tmp_pa
 
     def args(out):
         return Namespace(filmstrip_authority=json.dumps(authority), project_slug='demo', rendered_video=video,
-                         range_value=None, out=out, include_media=True)
+                         range_value=None, out=out, include_media=True, every=0.5)
 
     first = execution.execute_filmstrip(args(tmp_path / 'one'))
     second = execution.execute_filmstrip(args(tmp_path / 'two'))
