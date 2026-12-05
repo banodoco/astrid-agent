@@ -163,6 +163,35 @@ def test_silence_is_flagged_only_where_a_line_is_placed(tmp_path):
     assert not any("dead air" in line for line in lines)
 
 
+def test_audio_legend_lists_only_the_kinds_in_the_lane(tmp_path, monkeypatch):
+    (tmp_path / "frames").mkdir()
+    Image.new("RGB", (480, 270), (20, 60, 90)).save(tmp_path / "frames/f0.png")
+    card = {"id": "f0", "frame": 0, "image": "frames/f0.png", "time_seconds": 0.5,
+            "cut": {"index": 1, "start": 0.0, "end": 4.0}, "clips": [], "captions": [], "timed_words": []}
+    # voice all the way through and an sfx hit: no music, no silence, nothing unread
+    env = audio.Envelope(start=0.0, step=0.1, lanes={"vo": [0.3] * 40, "music": [0.0] * 40,
+                                                     "sfx": [0.0] * 20 + [0.5] * 2 + [0.0] * 18}, expected=[])
+
+    def legend(envelope):
+        drawn = []
+        original = contact_sheet._png_draw_text
+        monkeypatch.setattr(contact_sheet, "_png_draw_text",
+                            lambda draw, xy, text, font, fill=None: (drawn.append(text), original(draw, xy, text, font, fill=fill))[1])
+        static_contact_png([card], tmp_path, columns=10, timeline_name="Film", render_run_id="r",
+                           render_selection="composed", duration_seconds=4.0, cut_count=1, occurrences=[],
+                           audio=envelope)
+        monkeypatch.setattr(contact_sheet, "_png_draw_text", original)
+        return [text for item in contact_sheet.LEGEND_ITEMS for text in [item[2]] if text in drawn]
+
+    assert legend(env) == ["voice (down)", "sfx"]
+    # a quiet voice stretch where a line is placed, plus audio that could not be read, adds those keys in order
+    env.lanes["vo"][10:25] = [0.0] * 15
+    env.lanes["sfx"] = [0.0] * 40
+    env.expected = [(0.0, 4.0)]
+    env.unknown = [(3.5, 4.0)]
+    assert legend(env) == ["voice (down)", "no voice", "silent where a line is placed", "audio not read"]
+
+
 def test_scripted_or_planned_lines_count_as_expected():
     spans = audio.expected_line_spans([_element("v", "vo", 3.0, 6.0, "vo")], [(0.0, 2.0), (4.0, 5.0)])
     assert spans == [(0.0, 2.0), (3.0, 6.0)]  # a planned line already covered by a VO clip adds nothing

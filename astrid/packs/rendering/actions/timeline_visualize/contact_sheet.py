@@ -219,6 +219,28 @@ LEGEND_ITEMS = (
 )
 
 
+_LEGEND_LANES = {'music (up)': 'music', 'voice (down)': 'vo', 'sfx': 'sfx'}
+_AUDIBLE = 1e-3  # -60 dB: the floor of the drawn lane, quieter bins draw nothing
+
+
+def legend_items(audio) -> tuple:
+    """The legend entries for what the audio lane actually shows, in ``LEGEND_ITEMS`` order."""
+    shown = []
+    for item in LEGEND_ITEMS:
+        text = item[2]
+        if text in _LEGEND_LANES:
+            present = any(value > _AUDIBLE for value in audio.lanes.get(_LEGEND_LANES[text]) or ())
+        elif text == 'no voice':
+            present = bool(audio.silences('vo'))
+        elif text == 'silent where a line is placed':
+            present = bool(audio.missing_lines())
+        else:
+            present = bool(audio.unknown)
+        if present:
+            shown.append(item)
+    return tuple(shown)
+
+
 def _draw_legend(draw, x: int, y: int, font, items=LEGEND_ITEMS) -> int:
     """One row of swatch + words; returns the x after the last item. Drawn, never pasted."""
     for kind, colour, text in items:
@@ -335,7 +357,8 @@ def static_contact_png(cards, out_root: Path, *, columns: int, timeline_name: st
     header_bottom = 12 + 30 * len(title_lines) + 22 * len(facts_lines) + 4 + 20 * len(guide_lines)
     band_y = header_bottom + 10
     audio_h = CONTACT_AUDIO_HEIGHT if audio is not None else 0
-    legend_h = 24 if audio is not None else 0
+    legend = legend_items(audio) if audio is not None else ()
+    legend_h = 24 if legend else 0
     labelled_occurrences = [o for o in occurrences if isinstance(o, Mapping)
                             and str(o.get('shot_name') or o.get('shot_id') or '').strip()]
     has_shot_band = bool(labelled_occurrences)
@@ -397,11 +420,11 @@ def static_contact_png(cards, out_root: Path, *, columns: int, timeline_name: st
         end_label = f'{total:.1f} s'
         _png_draw_text(draw, (band_right - _png_text_width(draw, end_label, chrome_font), label_y),
                        end_label, chrome_font, fill=_CONTACT_MUTED)
-    if audio is not None:
+    if legend:
         legend_y = label_y + 22
         x = _png_text_width(draw, 'audio:', chrome_font) + band_left + 10
         _png_draw_text(draw, (band_left, legend_y), 'audio:', chrome_font, fill=_CONTACT_MUTED)
-        _draw_legend(draw, x, legend_y, chrome_font)
+        _draw_legend(draw, x, legend_y, chrome_font, legend)
 
     y = grid_top
     index = 0
