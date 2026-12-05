@@ -1,0 +1,124 @@
+name: 94-C real Portable archive receipt (proof only)
+on:
+  push:
+    branches: ['proof/94/94-C-portable-archive']
+permissions:
+  contents: read
+jobs:
+  archive-receipt:
+    if: github.repository == 'banodoco/astrid-agent'
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - name: Checkout isolated proof ref
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify and unpack the official x64 NVIDIA archive without executing it
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $candidate = 'a47913f722acf18a431c6499160863d60c78954f'
+          $parent = (git rev-parse HEAD^).Trim()
+          if ($LASTEXITCODE -ne 0 -or $parent -ne $candidate) { throw 'Wrong proof parent' }
+          $tag = 'v0.46.0'
+          $archiveName = 'ComfyUI_windows_portable_nvidia.7z'
+          $url = "https://github.com/Comfy-Org/ComfyUI/releases/download/$tag/$archiveName"
+          $expectedBytes = [long]2085169944
+          $expectedHash = '6a5255c7ec01fdc54bdbd8e4507073cf6acda2fbeea74ae1829a50681af5fac6'
+          $work = Join-Path $env:RUNNER_TEMP 'p94-portable'
+          if (Test-Path -LiteralPath $work) { throw 'Unexpected pre-existing work directory' }
+          $null = New-Item -ItemType Directory -Path $work
+          $archive = Join-Path $work $archiveName
+          $unpack = Join-Path $work 'unpack'
+          $null = New-Item -ItemType Directory -Path $unpack
+          $volume = (Get-Item -LiteralPath $work).PSDrive
+          $freeBefore = [long]$volume.Free
+          Write-Host "OS: $([System.Environment]::OSVersion.VersionString); image: $env:ImageOS $env:ImageVersion; arch: $env:RUNNER_ARCH"
+          Write-Host "Free before download on $($volume.Name): $freeBefore bytes"
+          Write-Host "Archive: $url; publisher bytes=$expectedBytes sha256=$expectedHash"
+          tar.exe --version
+          if ($LASTEXITCODE -ne 0) { throw 'tar is unavailable' }
+          $allTime = [System.Diagnostics.Stopwatch]::StartNew()
+          $downloadTime = [System.Diagnostics.Stopwatch]::StartNew()
+          curl.exe --fail --location --silent --show-error --output $archive $url
+          if ($LASTEXITCODE -ne 0) { throw 'Archive download failed' }
+          $downloadTime.Stop()
+          $bytes = [long](Get-Item -LiteralPath $archive).Length
+          $digest = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "Downloaded bytes=$bytes sha256=$digest download_seconds=$($downloadTime.Elapsed.TotalSeconds)"
+          if ($bytes -ne $expectedBytes -or $digest -ne $expectedHash) { throw 'Publisher size/hash mismatch' }
+          $listing = Join-Path $work 'archive-list.txt'
+          tar.exe -tf $archive | Set-Content -LiteralPath $listing -Encoding utf8
+          if ($LASTEXITCODE -ne 0) { throw 'tar listing failed' }
+          $listed = @(Get-Content -LiteralPath $listing)
+          $extractTime = [System.Diagnostics.Stopwatch]::StartNew()
+          tar.exe -xf $archive -C $unpack
+          $extractExit = $LASTEXITCODE
+          $extractTime.Stop()
+          if ($extractExit -ne 0) { throw "tar -xf failed: $extractExit" }
+          $top = @(Get-ChildItem -LiteralPath $unpack -Force)
+          if ($top.Count -ne 1 -or -not $top[0].PSIsContainer) {
+            $top | Select-Object Name,PSIsContainer | Format-Table | Out-String | Write-Host
+            throw 'Unexpected archive layout'
+          }
+          $root = $top[0]
+          $entries = @(Get-ChildItem -LiteralPath $unpack -Recurse -Force)
+          $redirected = @($entries | Where-Object { ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0 })
+          if ($redirected.Count -ne 0) { throw 'Archive contains redirected entries' }
+          $files = @($entries | Where-Object { -not $_.PSIsContainer })
+          $extracted = [long](($files | Measure-Object -Property Length -Sum).Sum)
+          if ($extracted -le 0) { throw 'Unpacked size not measured' }
+          $required = @('python_embeded/python.exe','ComfyUI/main.py','run_nvidia_gpu.bat')
+          $requiredFacts = @()
+          foreach ($relative in $required) {
+            $file = Get-Item -LiteralPath (Join-Path $root.FullName $relative)
+            if ($file.PSIsContainer -or $file.Length -le 0) { throw "Required file missing or empty: $relative" }
+            $requiredFacts += [ordered]@{ path = $relative; bytes = [long]$file.Length }
+          }
+          $scriptPath = Join-Path $root.FullName 'run_nvidia_gpu.bat'
+          $scriptText = Get-Content -LiteralPath $scriptPath -Raw
+          if ($scriptText -notmatch 'python_embeded[\\/]python.exe.*ComfyUI[\\/]main.py') { throw 'Unexpected start script' }
+          $allTime.Stop()
+          $receipt = [ordered]@{
+            schema = 'p94.portable.archive-receipt.v1'
+            candidate = $candidate
+            proof_head = $env:GITHUB_SHA
+            run_id = $env:GITHUB_RUN_ID
+            runner = 'windows-2025'
+            os_version = [System.Environment]::OSVersion.VersionString
+            image_os = $env:ImageOS
+            image_version = $env:ImageVersion
+            arch = $env:RUNNER_ARCH
+            tag = $tag
+            url = $url
+            archive_name = $archiveName
+            archive_bytes = $bytes
+            archive_sha256 = $digest
+            extracted_bytes = $extracted
+            archive_member_count = $listed.Count
+            extracted_file_count = $files.Count
+            inner_directory = $root.Name
+            start_script = 'run_nvidia_gpu.bat'
+            start_script_text = $scriptText
+            start_script_sha256 = (Get-FileHash -LiteralPath $scriptPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            required_files = $requiredFacts
+            download_seconds = $downloadTime.Elapsed.TotalSeconds
+            extract_seconds = $extractTime.Elapsed.TotalSeconds
+            total_seconds = $allTime.Elapsed.TotalSeconds
+            free_before_bytes = $freeBefore
+            tar_exit = $extractExit
+            launched_archive_code = $false
+          }
+          $json = $receipt | ConvertTo-Json -Depth 6 -Compress
+          Write-Host "P94_PORTABLE_RECEIPT=$json"
+          $json | Set-Content -LiteralPath (Join-Path $work 'receipt.json') -Encoding utf8
+      - name: Upload receipt only
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: p94-portable-archive-receipt
+          path: ${{ runner.temp }}/p94-portable/receipt.json
+          retention-days: 7
+          if-no-files-found: error
