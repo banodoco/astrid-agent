@@ -348,7 +348,7 @@ def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_rem
     fallback = _reconstruct_generation_result(InvocationResult(
         "vibecomfy.run", "executor", "command", True, kernel_task_id="task-1",
         kernel_attempt_id="attempt-1", raw_result=outputs_only))
-    assert "_producer_hook_evidence" not in fallback.manifest
+    assert fallback.manifest is None
 
     # A declared view with the stored envelope missing must refuse, not fall back.
     missing = deepcopy(raw)
