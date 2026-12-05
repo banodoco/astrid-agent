@@ -383,7 +383,9 @@ def resolve_element_clips(
         cached = root / f"{key}.mov"
         hit = cached.is_file()
         if not hit:
-            produced = (render_window or _render_with_remotion)(request, sub, workspace=pass_dir / f"window-{index}", config=config)
+            produced = (render_window or _render_with_remotion)(
+                request, sub, workspace=pass_dir / f"window-{index}", config=config,
+            )
             staging = root / f".{key}.{os.getpid()}.tmp.mov"
             shutil.move(str(produced), staging)
             os.replace(staging, cached)
