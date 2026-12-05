@@ -1108,7 +1108,7 @@ def _visualize_add_visualize_flags(subparser: argparse.ArgumentParser) -> None:
                            help="diff/compare: the revision after (default: head; alias of --after-revision-id).")
 
 
-PRESET_CHOICES = ("overview", "scan", "motion", "beat", "frame", "cut", "compare")
+PRESET_CHOICES = ("overview", "scan", "motion", "beat", "frame", "cut", "compare", "diff")
 
 
 def _visualize_lenient_json_or_path(value: str) -> Any:
@@ -1201,17 +1201,18 @@ def _configure_visualize(subparser: argparse.ArgumentParser) -> None:
             "2 fps, 8 per row, up to 30 s); motion (<= 3 s at every 2nd frame, big 640x360 frames, 3 per row, onion "
             "skins + curves); beat (a frame at each word onset, music hit and sfx, labelled); frame (one exact "
             "frame, 1280x720, with --at or --frame); cut (a cut's motion sheet, with --cut); compare (--from REV: "
-            "before/after of what changed). Defaults: no window -> overview, --range -> scan, --at -> frame, "
+            "before/after of what changed); diff (compare two explicitly selected revisions). "
+            "Defaults: no window -> overview, --range -> scan, --at -> frame, "
             "--cut -> cut."
         ),
     )
     subparser.add_argument(
         "--before-revision-id", default=None,
-        help="Required with --view diff: exact immutable before revision; no current-head fallback.",
+        help="Required with --preset diff: exact immutable before revision; no current-head fallback.",
     )
     subparser.add_argument(
         "--after-revision-id", default=None,
-        help="Required with --view diff: exact immutable after revision; no current-head fallback.",
+        help="Required with --preset diff: exact immutable after revision; no current-head fallback.",
     )
     subparser.add_argument("--cut", default=None, help="Motion cut number, picture clip id, or @seconds.")
     subparser.add_argument(

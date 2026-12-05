@@ -362,7 +362,7 @@ def test_visualize_forwards_admitted_diff_revision_selectors(capsys) -> None:
     client = _Client()
     parser = build_parser(client)
     args = parser.parse_args([
-        "visualize", "main", "--project", "demo", "--view", "diff",
+        "visualize", "main", "--project", "demo", "--preset", "diff",
         "--before-revision-id", "rev-before", "--after-revision-id", "rev-after", "--json",
     ])
     assert _cmd_visualize(args) == 0
@@ -380,7 +380,7 @@ def test_visualize_diff_requires_explicit_project_timeline_and_revisions(capsys)
     client = _Client()
     parser = build_parser(client)
     args = parser.parse_args([
-        "visualize", "--view", "diff", "--before-revision-id", "rev-before", "--json",
+        "visualize", "--preset", "diff", "--before-revision-id", "rev-before", "--json",
     ])
     assert _cmd_visualize(args) == 1
     error = json.loads(capsys.readouterr().out)["error"]
@@ -389,7 +389,7 @@ def test_visualize_diff_requires_explicit_project_timeline_and_revisions(capsys)
     assert client.visualize_inputs is None
 
     args = parser.parse_args([
-        "visualize", "main", "--project", "demo", "--view", "diff",
+        "visualize", "main", "--project", "demo", "--preset", "diff",
         "--before-revision-id", "rev-before", "--json",
     ])
     assert _cmd_visualize(args) == 1

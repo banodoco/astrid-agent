@@ -238,6 +238,7 @@ def filmstrip_options(values: Mapping[str, Any]) -> dict[str, Any]:
     density = ({'mode': 'every_frames', 'value': frames}
                if frames is not None else {'mode': 'every_seconds', 'value': normalized_every})
     result: dict[str, Any] = {'view': view, 'sample': sample, 'every': normalized_every,
+                              'explicit_sample': values.get('sample') not in (None, ''),
                               'every_frames': frames, 'density': density,
                               'explicit_interval': explicit_interval,
                               'include_cuts': include_cuts,

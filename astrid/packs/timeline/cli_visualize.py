@@ -253,7 +253,9 @@ def _id_span(ids: list[str]) -> str:
 def _resolve_view(parsed: argparse.Namespace) -> None:
     """Resolve the single page design from the requested preset and window."""
     preset = getattr(parsed, "preset", None)
-    if preset == "overview":
+    if preset == "diff":
+        parsed.view = "diff"
+    elif preset == "overview":
         parsed.view = "contact"
     elif preset:
         parsed.view = "motion"
@@ -787,7 +789,7 @@ def cmd_visualize(parsed: argparse.Namespace) -> int:
         parsed.view = "contact"
     view_was_explicit = getattr(parsed, "view", None) is not None
     try:
-        is_diff_view = getattr(parsed, "view", None) == "diff"
+        is_diff_view = getattr(parsed, "preset", None) == "diff"
         working = None if is_diff_view else _select_visualize_source(parsed)
         at_note = _resolve_visualize_addresses(parsed)
     except ValueError as exc:
@@ -847,7 +849,7 @@ def cmd_visualize(parsed: argparse.Namespace) -> int:
                     pass
             if span <= 1.0 + 1e-6:
                 inputs["every_frames"] = 1
-    elif getattr(parsed, "preset", None) and inputs.get("view") != "motion":
+    elif getattr(parsed, "preset", None) and inputs.get("view") not in ("motion", "diff"):
         inputs["preset"] = parsed.preset
     try:
         layers = _layer_names(parsed)

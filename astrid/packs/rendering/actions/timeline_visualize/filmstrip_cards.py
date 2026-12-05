@@ -1042,7 +1042,7 @@ def plan_filmstrip(
         # into 5s + 7.03s + 7.06s + shot beats.  A cut is a picture cut
         # (astrid.core.timeline.cuts), never a layer edge: the contact view
         # takes one settled still per cut, cut sampling the frames either side.
-        if mode == 'cuts' and options.get('view') == 'contact':
+        if mode == 'cuts' and options.get('view') == 'contact' and not options.get('explicit_sample'):
             wanted = set(options.get('cuts') or ())
             for cut in picture:
                 if wanted and cut['index'] not in wanted:
@@ -1089,7 +1089,8 @@ def plan_filmstrip(
     contact_info = None
     if options.get('view') == 'contact':
         from .contact_sheet import CONTACT_MAX_TILES, contact_reasons
-        reasons, thinned_from = contact_reasons(reasons, mode=mode, limit=CONTACT_MAX_TILES)
+        contact_mode = 'interval' if mode == 'cuts' and options.get('explicit_sample') else mode
+        reasons, thinned_from = contact_reasons(reasons, mode=contact_mode, limit=CONTACT_MAX_TILES)
         tiles = sum(1 for why in reasons.values() if set(why) != {'sequence_step'})
         contact_info = {'tiles': tiles, 'cap': CONTACT_MAX_TILES, 'sample': mode, 'thinned_from': thinned_from}
         if len(reasons) > tiles:
