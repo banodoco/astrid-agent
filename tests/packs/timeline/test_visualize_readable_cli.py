@@ -151,3 +151,12 @@ def test_default_window_and_component_routing():
 def test_removed_page_options_are_rejected(option):
     with pytest.raises(SystemExit):
         cli.build_parser(object()).parse_args(["visualize", "T1", option, "1"])
+
+
+def test_scan_show_components_stack_as_layers():
+    parsed = cli.build_parser(object()).parse_args(
+        ["visualize", "T1", "--range", "1..2", "--show", "audio,words,tracks"]
+    )
+    cv._resolve_view(parsed)
+    assert (parsed.view, parsed.preset) == ("motion", "scan")
+    assert cv._layer_names(parsed) == ["strip", "audio", "words", "tracks"]
