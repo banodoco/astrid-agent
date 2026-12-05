@@ -221,6 +221,10 @@ def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_rem
         built = engine.dry_run(entries.entry_job(entry, inputs, job_dir, hooks=hooks))
     compilation = json.loads((job_dir / "h3/retained-compilation/compilation.json").read_text())
     dry_view = built["plan"]["resolved_job_view"]
+    assert dry_view["canvas"] == {"width": 1024, "height": 576}
+    assert dry_view["delivered_frame_count"] == 96
+    assert "observed_delivery" not in dry_view
+    assert "observed_delivery" not in built["plan"]
     labels = dry_view["contribution_receipt_labels"]
     if receipt_case == "absent-labels":
         assert "receipt_labels" not in compilation["socket_assembly"]
@@ -240,6 +244,17 @@ def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_rem
     assert dry_view["job"]["contribution_snapshot"]["document"]["combination_status"] == "untested"
 
     stages = hooks["build"].__globals__["_shared"]("stages")
+    # The submitted after_outputs hook must reconstruct the same serialized
+    # view from authenticated build state; no alternative view writer.
+    serialized = []
+    original_serializer = stages._sealed_plan
+
+    def observe_serializer(*args, **kwargs):
+        plan = original_serializer(*args, **kwargs)
+        serialized.append(plan["resolved_job_view"])
+        return plan
+
+    monkeypatch.setattr(stages, "_sealed_plan", observe_serializer)
     proposed = stages.build_commitment_proposal(stages.load_build_state(job_dir / "h3"))
     context = _admitted_context(proposed)
     job = entries.entry_job(entry, inputs, job_dir, hooks={})
@@ -289,6 +304,15 @@ def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_rem
                               kernel_task_id="task-1", kernel_attempt_id="attempt-1", raw_result=raw)
     reconstructed = _reconstruct_generation_result(result)
     evidence = reconstructed.manifest["_producer_hook_evidence"]
+    assert serialized == [dry_view]
+    assert evidence["value"]["observed_delivery"] == {
+        "video": {"width": 1024, "height": 576, "frames": 96},
+        "basis": "verified_candidate",
+    }
+    assert evidence["authority"] == {
+        "task_id": "task-1", "attempt_id": "attempt-1",
+        "primary_output_sha256": primary_output["sha256"],
+    }
     view = evidence["value"]["view"]
     assert view["contribution_receipt_labels"] == labels
     assert view["prompt"] == prompt

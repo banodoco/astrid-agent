@@ -428,8 +428,11 @@ def after_outputs(job_dir, inputs, files, outputs, *, engine=None, execution_con
     # CPU re-decode derives the VHS frame count from the exact managed bytes and
     # leaves the metadata upper-bound estimate distinct.
     if isinstance(canonical_plan.get("reference_view"), Mapping):
+        # Start from the canonical resolved rows, not a second projection.
+        # The legacy reference_view contributes the frame cap and audio detail.
+        reference_view = {**canonical_plan["reference_view"], "references": view["references"]}
         verification["reference_view"] = stages._settled_reference_view(
-            canonical_plan["reference_view"], reference_assets=state.get("reference_assets", {}), workdir=work,
+            reference_view, reference_assets=state.get("reference_assets", {}), workdir=work,
             composition=composition.get("composition") if isinstance(composition, Mapping) else None,
         )
     settled_view = dict(view)
@@ -448,6 +451,14 @@ def after_outputs(job_dir, inputs, files, outputs, *, engine=None, execution_con
             "request_digest", "job_digest", "compilation_digest", "contribution_snapshot_digest")},
         "view": settled_view,
     }
+    # Keep expected delivery in the sealed view. Actual dimensions and frame
+    # count come only from the verified candidate, in this same receipt.
+    video = verification.get("coverage", {}).get("video")
+    if isinstance(video, Mapping):
+        evidence["observed_delivery"] = {
+            "video": {key: video[key] for key in ("width", "height", "frames")},
+            "basis": "verified_candidate",
+        }
     if "local_admission" in compilation:
         verification["local_admission"] = evidence["local_admission"] = compilation["local_admission"]
     facts.write_json_atomic(work / "verify.json", verification)
