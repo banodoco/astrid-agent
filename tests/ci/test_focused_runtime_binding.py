@@ -389,8 +389,13 @@ class FixtureBindingTests(unittest.TestCase):
 
     def probe(self, scenario):
         code = textwrap.dedent('''
-            import importlib, json, os, subprocess, sys
+            import importlib, importlib.util, json, os, subprocess, sys
             from pathlib import Path
+            # Bind Agent's test package without reordering Runtime/client imports.
+            spec = importlib.util.spec_from_file_location("tests", Path("tests/__init__.py").resolve())
+            agent_tests = importlib.util.module_from_spec(spec)
+            sys.modules["tests"] = agent_tests
+            spec.loader.exec_module(agent_tests)
             scenario = sys.argv[1]
             runtime = Path(os.environ["ASTRID_RUNTIME_CHECKOUT"]).resolve()
             actual = subprocess.check_output(["git", "-C", str(runtime), "rev-parse", "HEAD"], text=True).strip()
