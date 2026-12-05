@@ -461,6 +461,69 @@ def test_original_guard_provenance_reaches_rejection_without_changing_failure():
     assert realm.head == head and not realm.accepted
 
 
+def test_bad_original_guard_with_distinct_head_stays_untyped():
+    realm = DetachedRealm()
+    base = copy.deepcopy(realm.head)
+    command = realm.move()
+    guard_key = next(iter(command['expect']))
+    command['expect'][guard_key] = {'state': 'present', 'value': 999}
+    realm.call([realm.move(on=4.004)])
+    current = copy.deepcopy(realm.head)
+    assert current != base
+    before = copy.deepcopy(realm.accepted)
+
+    with pytest.raises(CommitRejected) as caught:
+        realm.call([command], base=base)
+
+    details = caught.value.failure['details']
+    assert details['reason'] == 'dependency_changed'
+    assert details['status'] == 'conflict'
+    assert details['base'] == base
+    assert details['current'] == current
+    assert details['conflicts']
+    assert all(row['kind'] == 'dependency_changed' for row in details['conflicts'])
+    assert 'outcome' not in details
+    assert realm.head == current
+    assert realm.accepted == before
+    assert len(realm.accepted) == 1
+    print('DS4_BAD_BASE_COUNTEREXAMPLE ' + json.dumps(details, sort_keys=True))
+
+    from astrid.sdk.timeline.sync import _uncertain_wire_failure
+    from astrid.sdk.workspace_client import WorkspaceClientError
+
+    failure = caught.value.failure
+    error = WorkspaceClientError(failure['http_status'], failure['code'],
+                                 failure['message'], details)
+    assert _uncertain_wire_failure(error, {
+        'base_revision_id': base['revision_id'],
+        'base_publication_id': base['publication_id'],
+    }) == 'unknown'
+
+
+def test_rebased_value_conflict_is_not_typed_as_dependency_movement():
+    realm = DetachedRealm()
+    base = copy.deepcopy(realm.head)
+    command = realm.move()
+    realm.call([realm.move(on=4.004)])
+    current = copy.deepcopy(realm.head)
+    assert current != base
+    before = copy.deepcopy(realm.accepted)
+    context = realm.context([command], base=base)
+    context['request']['merge'] = 'fields'
+    context['request_hash'] = _digest(context['invocation'])
+
+    with pytest.raises(CommitRejected) as caught:
+        create_runtime_commit_service().commit(context, DetachedPort(realm, context))
+
+    details = caught.value.failure['details']
+    assert details['reason'] == 'value_conflict'
+    assert details['status'] == 'conflict'
+    assert details['base'] == base and details['current'] == current
+    assert details['conflicts'][0]['kind'] == 'value_conflict'
+    assert 'outcome' not in details
+    assert realm.head == current and realm.accepted == before
+
+
 def test_undo_detects_aba_and_unchanged_write_publications():
     for unchanged in (False, True):
         realm = DetachedRealm()

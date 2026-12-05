@@ -1476,8 +1476,19 @@ class RuntimeCommitService:
                                 raise CommandError('missing history boundary', kind='history_unavailable')
                             return (_load(port, context, previous['revision_id']),
                                     _load(port, context, entry['revision_id']))
-                        bindings = ({} if undo_of else rebase_patch(
-                            original, entries, head_bundle, load_boundary=patch_boundary))
+                        try:
+                            bindings = ({} if undo_of else rebase_patch(
+                                original, entries, head_bundle, load_boundary=patch_boundary))
+                        except CommandError as exc:
+                            if exc.kind != 'dependency_changed':
+                                raise
+                            # Original execution succeeded at its base. This guard
+                            # failed against authenticated intervening publications.
+                            failure = _failure(exc.kind, str(exc), base, current,
+                                               conflicts=[exc.to_json()],
+                                               path=getattr(exc, 'path', ()), invalid=None)
+                            failure['details']['outcome'] = 'moved'
+                            raise CommitRejected(failure) from exc
                         try:
                             replay_calls = (execution_calls if undo_of else [
                                 call if call['op'] == 'doc.patch' else original.commands[index]
