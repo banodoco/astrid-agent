@@ -772,6 +772,10 @@ def cmd_visualize(parsed: argparse.Namespace) -> int:
 
         print(layer_help())
         return 0
+    for selector in ("shot", "clip", "asset", "occurrence"):
+        if getattr(parsed, selector, None) not in (None, ""):
+            print(f"error: --{selector} is not supported yet; use --range START..END", file=sys.stderr)
+            return 2
     # The pre-port spellings of the diff selectors.
     if getattr(parsed, "from_revision", None) and not getattr(parsed, "before_revision_id", None):
         parsed.before_revision_id = parsed.from_revision
