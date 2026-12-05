@@ -139,6 +139,46 @@ def is_media_clip(clip: Mapping[str, Any], track: Mapping[str, Any]) -> bool:
     return clip_type == "media" or (clip_type == "audio" and track.get("kind") == "audio")
 
 
+# Clip kinds that are not Remotion elements: FFmpeg draws them itself, or
+# refuses them for reasons the element pass cannot remove (media spellings
+# FFmpeg does not read, adjustment layers that filter what lies beneath them,
+# live scenes that need another composition, its own audio-reactive path).
+_NON_ELEMENT_CLIP_TYPES = frozenset({
+    "media", "video", "image", "audio", "hold", "text",
+    "effect-layer", "haus.astrid.liveScene", audio_reactive_colour.EFFECT_ID,
+})
+
+
+def is_element_clip(clip: Mapping[str, Any], track: Mapping[str, Any]) -> bool:
+    """A Remotion element on a visual track: its frames come from the element pass."""
+
+    clip_type = clip.get("clipType")
+    return (
+        track.get("kind") == "visual"
+        and isinstance(clip_type, str)
+        and bool(clip_type)
+        and clip_type not in _NON_ELEMENT_CLIP_TYPES
+    )
+
+
+def element_clips(timeline_data: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """Element clips in timeline order (empty for malformed timelines)."""
+
+    raw_tracks = timeline_data.get("tracks")
+    raw_clips = timeline_data.get("clips")
+    if not isinstance(raw_tracks, list) or not isinstance(raw_clips, list):
+        return []
+    tracks = {
+        track.get("id"): track for track in raw_tracks if isinstance(track, Mapping)
+    }
+    return [
+        clip
+        for clip in raw_clips
+        if isinstance(clip, Mapping)
+        and is_element_clip(clip, tracks.get(clip.get("track"), {}))
+    ]
+
+
 def _source_bounds(clip: Mapping[str, Any]) -> tuple[float, float]:
     """Validate a media clip's timing and return its source ``(from, to)`` seconds.
 
@@ -401,8 +441,14 @@ def structural_reasons(
     timeline_data: Mapping[str, Any],
     *,
     allow_audio_reactive: bool = True,
+    allow_elements: bool = False,
 ) -> list[str]:
-    """Return semantic rejections that do not require filesystem probing."""
+    """Return semantic rejections that do not require filesystem probing.
+
+    With ``allow_elements`` the element clips are accepted: the element pass
+    renders them with Remotion into alpha intermediates on their own tracks,
+    so their transforms, effects and params are Remotion's to honour.
+    """
 
     reasons: list[str] = _unapplied_timeline_reasons(timeline_data)
     raw_tracks = timeline_data.get("tracks")
@@ -465,6 +511,9 @@ def structural_reasons(
                     f"rendering.ffmpeg media path does not support clip kind {clip_type!r}"
                 )
         elif clip_type != "text" and not is_media_clip(raw_clip, track):
+            if allow_elements and is_element_clip(raw_clip, track):
+                reasons.extend(_validate_element_semantics(raw_clip))
+                continue
             reasons.append(
                 f"Clip {clip_id!r} has unsupported clip kind {clip_type!r}"
             )
@@ -486,8 +535,15 @@ def structural_reasons(
         track_id: [] for track_id in visual_track_ids
     }
     audio_ranges: list[_ClipRange] = []
+    element_ranges: list[tuple[int, int, Mapping[str, Any]]] = []
     for clip in clips:
         track = tracks.get(str(clip.get("track")), {})
+        if allow_elements and is_element_clip(clip, track):
+            try:
+                element_ranges.append((clip_start_frame(clip, fps), clip_end_frame(clip, fps), clip))
+            except ValueError:
+                pass
+            continue
         if not is_media_clip(clip, track):
             continue
         if track.get("kind") == "visual":
@@ -499,27 +555,40 @@ def structural_reasons(
                 continue
 
     base_ranges: list[_ClipRange] = []
-    for track_clips in visual_clips_by_track.values():
+    for track_id, track_clips in visual_clips_by_track.items():
         ranges: list[_ClipRange] = []
         for clip in track_clips:
             try:
                 ranges.append(_clip_range(clip, fps))
             except ValueError:
                 continue
-        ranges.sort(key=lambda item: item.start)
+        # Element clips may overlap each other (one window renders them
+        # together) but not a media clip on the same track.
+        spans = sorted(
+            [(bounds.start, bounds.end, bounds.clip, False) for bounds in ranges]
+            + [(start, end, clip, True) for start, end, clip in element_ranges
+               if str(clip.get("track")) == track_id],
+            key=lambda item: item[0],
+        )
         cursor = 0
-        for bounds in ranges:
-            if bounds.start < cursor:
+        previous_element = False
+        for start, end, clip, is_element in spans:
+            if start < cursor and not (is_element and previous_element):
                 reasons.append(
-                    f"Visual overlap at clip {bounds.clip.get('id')!r}: starts at frame {bounds.start}, previous visual ends at frame {cursor}"
+                    f"Visual overlap at clip {clip.get('id')!r}: starts at frame {start}, previous visual ends at frame {cursor}"
                 )
-            cursor = max(cursor, bounds.end)
+            if end >= cursor:
+                previous_element = is_element
+            cursor = max(cursor, end)
         base_ranges.extend(ranges)
+    if element_ranges:
+        reasons.extend(_text_below_element_reasons(clips, tracks, visual_track_ids, element_ranges, fps))
 
     if not base_ranges:
         reasons.append("rendering.ffmpeg needs at least one visual media clip")
     else:
-        cursor = max(bounds.end for bounds in base_ranges)
+        # Element windows become media clips, so they extend the picture.
+        cursor = max([bounds.end for bounds in base_ranges] + [end for _, end, _ in element_ranges])
         audio_ranges.sort(key=lambda item: item.start)
         audio_cursor = 0
         for bounds in audio_ranges:
@@ -533,7 +602,7 @@ def structural_reasons(
                     f"Audio clip {clip_id!r} ends outside the visual frame bounds"
                 )
             audio_cursor = max(audio_cursor, bounds.end)
-        media_coverage_end = max(bounds.end for bounds in base_ranges)
+        media_coverage_end = cursor
         for clip in clips:
             if clip.get("clipType") != "text":
                 continue
@@ -547,6 +616,55 @@ def structural_reasons(
                     f"the visual media coverage end {media_coverage_end / fps:.6f}"
                 )
     return _dedupe(reasons)
+
+
+def _validate_element_semantics(clip: Mapping[str, Any]) -> list[str]:
+    """What the element pass cannot preserve for one element clip."""
+
+    clip_id = clip.get("id")
+    reasons: list[str] = []
+    try:
+        validate_clip_timing(clip)
+    except ValueError as exc:
+        reasons.append(f"Clip {clip_id!r} {exc}")
+    if _nonempty(clip.get("transition")):
+        reasons.append(
+            f"Element clip {clip_id!r} uses a transition; the element pass renders "
+            "element clips apart from the clips next to them"
+        )
+    return reasons
+
+
+def _text_below_element_reasons(
+    clips: list[Mapping[str, Any]],
+    tracks: Mapping[str, Mapping[str, Any]],
+    visual_track_ids: list[str],
+    element_ranges: list[tuple[int, int, Mapping[str, Any]]],
+    fps: float,
+) -> list[str]:
+    """Text under an element would be drawn over it: FFmpeg puts text on top."""
+
+    order = {track_id: index for index, track_id in enumerate(visual_track_ids)}
+    reasons: list[str] = []
+    for clip in clips:
+        if clip.get("clipType") != "text":
+            continue
+        text_track = order.get(str(clip.get("track")))
+        try:
+            at, end = _text_window(clip)
+        except ValueError:
+            continue
+        start_frame, end_frame = math.floor(at * fps + 0.5), math.floor(end * fps + 0.5)
+        for start, stop, element in element_ranges:
+            element_track = order.get(str(element.get("track")))
+            if (text_track is not None and element_track is not None
+                    and text_track > element_track and start < end_frame and start_frame < stop):
+                reasons.append(
+                    f"Text clip {clip.get('id')!r} lies under element clip {element.get('id')!r}; "
+                    "rendering.ffmpeg draws text above all video"
+                )
+                break
+    return reasons
 
 
 def _dedupe(reasons: list[str]) -> list[str]:
@@ -1017,8 +1135,13 @@ def support(
     *,
     probe: Probe | None = None,
     which: BinaryResolver | None = None,
+    element_runtime_problem: Callable[[], str | None] | None = None,
 ) -> SupportReport:
-    """Return strict support evidence for one already-decoded request."""
+    """Return strict support evidence for one already-decoded request.
+
+    Element clips are accepted when ``element_runtime_problem`` reports that
+    the Remotion runtime for the element pass is usable (returns ``None``).
+    """
 
     reasons: list[str] = []
     probe_media = probe or ffprobe_metadata_strict
@@ -1047,7 +1170,20 @@ def support(
         reasons.append(str(exc))
     else:
         reasons.extend(_theme_canvas_reasons(request, timeline_data))
-    reasons.extend(structural_reasons(timeline_data))
+    reasons.extend(structural_reasons(timeline_data, allow_elements=True))
+    elements = element_clips(timeline_data)
+    if elements:
+        problem = (
+            "rendering.ffmpeg was given no Remotion runtime for its element pass"
+            if element_runtime_problem is None
+            else element_runtime_problem()
+        )
+        if problem:
+            reasons.extend(
+                f"Clip {clip.get('id')!r} has unsupported clip kind {clip.get('clipType')!r} "
+                f"without the Remotion element pass: {problem}"
+                for clip in elements
+            )
 
     table = _assets_table(assets)
     if table is None:
@@ -1198,17 +1334,18 @@ def support(
             break
     whole_media = (
         not reactive
+        and not elements
         and not has_text_overlay
         and _whole_media_optimization(timeline_data, assets, probes)
     )
     cut_list = (
         _whole_media_cut_list(timeline_data, assets, probes)
-        if not reactive and not has_text_overlay and not static_overlay_clips
+        if not reactive and not elements and not has_text_overlay and not static_overlay_clips
         else None
     )
     concat_copy = cut_list is not None and len(cut_list) > 1
     features: dict[str, bool | str] = {
-        "media_only": not specialization and not has_text_overlay,
+        "media_only": not specialization and not has_text_overlay and not elements,
         "full_timeline": True,
         "windows": False,
         "sequential_audio": True,
@@ -1220,6 +1357,7 @@ def support(
         "stream_copy": whole_media,
         "concat_copy": concat_copy,
         "static_image_overlay": bool(static_overlay_clips),
+        "element_pass": bool(elements),
         "audio_ownership": ownership.value,
     }
     if specialization:
@@ -1244,6 +1382,8 @@ __all__ = [
     "BACKEND_ID",
     "BACKEND_VERSION",
     "effective_gain",
+    "element_clips",
+    "is_element_clip",
     "structural_reasons",
     "support",
 ]

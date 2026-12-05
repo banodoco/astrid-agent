@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, cast
 
 from astrid.core.env_vars import ASTRID_REMOTION_PROJECT_DIR
-from astrid.core.rendering.routing import remotion_routing_reasons
+from astrid.core.rendering.routing import choose_renderer, remotion_routing_reasons
 from astrid.pack_api import load_default_registry
 from astrid.core.execution.executor.runner import ExecutorRunRequest, run_executor
 from astrid.pack_api import require_runtime_materialized_file
@@ -37,7 +37,8 @@ FAMILY = "render_export"
 # The paired/local worker owns backend selection.  Ordinary media timelines
 # use the canonical FFmpeg renderer; timelines the FFmpeg backend's structural
 # check rejects (see ``remotion_routing_reasons``) require the server-owned
-# Remotion runtime.  This is fixed policy, never a
+# Remotion runtime: for element clips only (FFmpeg's element pass), else for
+# the whole timeline (``choose_renderer``).  This is fixed policy, never a
 # task/browser parameter.
 FFMPEG_SELECTOR = "rendering.ffmpeg"
 REMOTION_SELECTOR = "rendering.remotion"
@@ -337,7 +338,7 @@ class RenderExportTaskAdapter:
         remotion_reasons = remotion_routing_reasons(config)
         requires_remotion = bool(remotion_reasons)
         if requires_remotion:
-            _LOG.info("rendering with Remotion because: %s", remotion_reasons[0])
+            _LOG.info("Remotion runtime needed because: %s", remotion_reasons[0])
         remotion_status = (
             remotion_runtime_status(require_explicit_project=True)
             if requires_remotion
@@ -442,7 +443,13 @@ class RenderExportTaskAdapter:
                     "render_export output_filename must be a plain .mp4 filename"
                 )
             output_path = staging_dir / output_name
-            selector = REMOTION_SELECTOR if requires_remotion else FFMPEG_SELECTOR
+            # Element-only refusals stay on FFmpeg, which renders just those
+            # clips with the Remotion runtime configured below.
+            selector = (
+                choose_renderer(config, remotion_ok=True)[0]
+                if requires_remotion
+                else FFMPEG_SELECTOR
+            )
             renderer_inputs: dict[str, Any] = {
                 "timeline": str(owned_timeline_path),
                 # The canonical executor manifest requires the immutable
