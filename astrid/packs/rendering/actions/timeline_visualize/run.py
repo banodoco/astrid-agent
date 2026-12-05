@@ -281,7 +281,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--columns",
         type=int,
-        help="cards per row: paired filmstrip default 5 (max 8); contact overview default 10 (max 12)",
+        help="cards per row: contact overview default 10 (max 12); motion sheet default 8 (max 16)",
     )
     parser.add_argument("--page-size", type=int)
     parser.add_argument("--resolution", metavar="WIDTHxHEIGHT")
@@ -311,7 +311,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--detail",
         action="store_true",
         default=False,
-        help="contact: show shot, word, plan, and layer annotations; filmstrip: enlarge focused panels",
+        help="show shot, word, plan, and layer annotations",
     )
     parser.add_argument(
         "--format",
