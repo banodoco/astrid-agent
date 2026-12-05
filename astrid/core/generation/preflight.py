@@ -674,6 +674,38 @@ def _separate_copy():
                     "For a separate copy, manually install and start your own ComfyUI."}
 
 
+def _portable_install_offer():
+    """Preview the existing consent-bound Windows installer, without writes."""
+    from . import comfy_portable
+
+    alternative = {"kind": "separate_copy", "owner": "plan-94", "available": False}
+    try:
+        # The public install command uses the same pin, default destination,
+        # host observation and disk probe. Never derive a second install plan.
+        offer = comfy_portable.build_offer(None, disk_usage=comfy_portable.shutil.disk_usage)
+    except (OSError, comfy_portable.PortableError):
+        return {**alternative, "reason": "offer_unverified",
+                "step": "I could not verify a safe official ComfyUI Portable offer. "
+                        "Nothing was written. You can manually install and start your own ComfyUI."}
+    if offer["status"] != "offered":
+        return {**alternative, "reason": offer["refusal"]["code"],
+                "step": comfy_portable.render_offer(offer)}
+    return {**alternative, "available": True, "offer": offer,
+            "requires_consent": "install_comfyui",
+            "apply_argv": ["astrid", "generate", "install-comfyui", "--destination",
+                           offer["destination"], "--apply", offer["offer_sha256"]],
+            "step": (
+                f"I can set up official ComfyUI Portable in {offer['destination']}: "
+                f"about {offer['download_bytes'] / 1e9:.1f} GB to download, "
+                f"about {offer['peak_bytes'] / 1e9:.1f} GB of additional free disk "
+                f"at the peak including temporary files, about {offer['minutes']} minutes, "
+                "no cost. Your previous target and placement will be kept for restoration. "
+                "Only if you explicitly agree, use the exact install command in apply_argv; "
+                "otherwise do nothing. After installation, follow the person-side start "
+                "instructions before rechecking the target."
+            )}
+
+
 def ladder_next_action(ladder, *, url=None, installation=None, choices=None, bound=True):
     """Project the first missing observation into one person or agent action."""
     stop = ladder_stop(ladder)
@@ -693,7 +725,13 @@ def ladder_next_action(ladder, *, url=None, installation=None, choices=None, bou
     if stop["reason"] in ("stale_registration", "no_install_found", "discovery_incomplete",
                           "installation_access_denied"):
         command[-1] = "auto" if not bound or stop["reason"] == "stale_registration" else url or "auto"
-    alternative = _separate_copy() if stop["reason"] in ("stale_registration", "no_install_found") else None
+    # Only conclusive absence on the owner-selected Windows route opens an
+    # install offer. Stale/ambiguous/denied/closed targets keep their repair
+    # or observation path; Linux managed installation is a separate card.
+    if stop["reason"] == "no_install_found" and _platform() == "win32":
+        alternative = _portable_install_offer()
+    else:
+        alternative = _separate_copy() if stop["reason"] in ("stale_registration", "no_install_found") else None
     if stop["reason"] == "several_installs":
         return make_next_action("person", LADDER_TEXT["several_installs"]["step"], choices=choices)
     wording = LADDER_TEXT.get(stop["reason"])
@@ -702,12 +740,13 @@ def ladder_next_action(ladder, *, url=None, installation=None, choices=None, bou
         return make_next_action("person", step, then_argv=command)
     step = wording["step"].format(url=url or "auto")
     if stop["reason"] == "no_install_found":
-        # The person can still name an existing endpoint. If there is none,
-        # manual setup is the route, not an executable managed-install offer.
+        # A digest-bound offer is a person decision, never an agent fix.
+        # then_argv remains the read-only recheck, not the install command.
         step += " " + alternative["step"]
-        if _platform() == "linux":
-            step += " On Linux without a GPU, use ComfyUI's CPU mode."
-        step += " Once it is running, ask me to recheck its local address."
+        if not alternative["available"]:
+            if _platform() == "linux":
+                step += " On Linux without a GPU, use ComfyUI's CPU mode."
+            step += " Once it is running, ask me to recheck its local address."
     if wording["who"] == "agent":
         return make_next_action("agent", step, argv=command)
     return make_next_action("person", step, then_argv=command, alternative=alternative)
