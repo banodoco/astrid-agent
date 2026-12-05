@@ -1272,6 +1272,10 @@ print(json.dumps({'prefix':sys.prefix,'purelib':sysconfig.get_path('purelib'),'o
                     write_json(self.service.selection, selected)
                     self.service._foreground_process = None
                     self._foreground_stop_retired = True
+                    stale = getattr(self.service, "stale_foreground", None)
+                    if stale:
+                        self.diagnostic(stale)
+                        self.service.stale_foreground = None
         except Exception as exc:
             raise self._downstream_stop_failure(exc) from exc
         return result
