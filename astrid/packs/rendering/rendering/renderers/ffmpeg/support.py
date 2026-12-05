@@ -1136,11 +1136,16 @@ def support(
     probe: Probe | None = None,
     which: BinaryResolver | None = None,
     element_runtime_problem: Callable[[], str | None] | None = None,
+    element_adapter: Callable[[Mapping[str, Any]], str] | None = None,
+    python_runtime_problem: Callable[[], str | None] | None = None,
 ) -> SupportReport:
     """Return strict support evidence for one already-decoded request.
 
-    Element clips are accepted when ``element_runtime_problem`` reports that
-    the Remotion runtime for the element pass is usable (returns ``None``).
+    Element clips are accepted when the runtime of their adapter for the
+    element pass is usable: ``element_runtime_problem`` reports on Remotion
+    (the default adapter) and ``python_runtime_problem`` on the ``python``
+    adapter, each returning ``None`` when usable.  ``element_adapter`` names
+    a clip's adapter (``remotion`` when omitted).
     """
 
     reasons: list[str] = []
@@ -1173,8 +1178,12 @@ def support(
     reasons.extend(structural_reasons(timeline_data, allow_elements=True))
     elements = element_clips(timeline_data)
     if elements:
+        python_clips = [clip for clip in elements
+                        if element_adapter is not None and element_adapter(clip) == "python"]
+        remotion_clips = [clip for clip in elements if clip not in python_clips]
         problem = (
-            "rendering.ffmpeg was given no Remotion runtime for its element pass"
+            None if not remotion_clips
+            else "rendering.ffmpeg was given no Remotion runtime for its element pass"
             if element_runtime_problem is None
             else element_runtime_problem()
         )
@@ -1182,7 +1191,19 @@ def support(
             reasons.extend(
                 f"Clip {clip.get('id')!r} has unsupported clip kind {clip.get('clipType')!r} "
                 f"without the Remotion element pass: {problem}"
-                for clip in elements
+                for clip in remotion_clips
+            )
+        python_problem = (
+            None if not python_clips
+            else "rendering.ffmpeg was given no Python runtime for its element pass"
+            if python_runtime_problem is None
+            else python_runtime_problem()
+        )
+        if python_problem:
+            reasons.extend(
+                f"Clip {clip.get('id')!r} has unsupported clip kind {clip.get('clipType')!r} "
+                f"without the Python element adapter: {python_problem}"
+                for clip in python_clips
             )
 
     table = _assets_table(assets)

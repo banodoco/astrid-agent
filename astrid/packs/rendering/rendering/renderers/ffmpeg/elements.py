@@ -33,6 +33,8 @@ from astrid.core.timeline.duration import clip_end_frame, clip_start_frame
 from astrid.packs.rendering.rendering.renderers.ffmpeg.support import _canvas, is_element_clip
 
 ELEMENT_PASS_VERSION = "1"
+REMOTION_ADAPTER = "remotion"
+PYTHON_ADAPTER = "python"
 INTERMEDIATE_PREFIX = "astrid-element-window-"
 _REMOTION_CONFIG_KEYS = ("project_dir", "composition_id", "theme_path", "min_free_gb")
 # Pack files whose change can change an element's pixels.  The element's own
@@ -50,14 +52,20 @@ class ElementWindow:
     start: int
     end: int
     clips: tuple[Mapping[str, Any], ...]
+    adapter: str = REMOTION_ADAPTER
 
 
-def element_windows(timeline_data: Mapping[str, Any]) -> list[ElementWindow]:
-    """Group element clips per visual track into touching or overlapping runs.
+def element_windows(
+    timeline_data: Mapping[str, Any],
+    adapter_of: Callable[[Mapping[str, Any]], str] | None = None,
+) -> list[ElementWindow]:
+    """Group element clips per visual track and adapter into touching or overlapping runs.
 
     Windows are returned in track order, then time.  Element clips separated
     by a gap (or by a media clip) get separate windows; adjacent ones share
-    one render.
+    one render.  ``adapter_of`` names the renderer of a clip's element
+    (default: every clip is a Remotion element); clips of different adapters
+    never share a window.
     """
 
     fps = _canvas(timeline_data)[2]
@@ -74,24 +82,31 @@ def element_windows(timeline_data: Mapping[str, Any]) -> list[ElementWindow]:
             ),
             key=lambda item: (item[0], item[2]),
         )
-        current: list[Any] = []
+        by_adapter: dict[str, list[Any]] = {}
         for span in spans:
-            if current and span[0] > max(item[1] for item in current):
-                windows.append(_window(str(track.get("id")), current))
-                current = []
-            current.append(span)
-        if current:
-            windows.append(_window(str(track.get("id")), current))
+            by_adapter.setdefault(adapter_of(span[3]) if adapter_of else REMOTION_ADAPTER, []).append(span)
+        track_windows: list[ElementWindow] = []
+        for adapter, adapter_spans in by_adapter.items():
+            current: list[Any] = []
+            for span in adapter_spans:
+                if current and span[0] > max(item[1] for item in current):
+                    track_windows.append(_window(str(track.get("id")), current, adapter))
+                    current = []
+                current.append(span)
+            if current:
+                track_windows.append(_window(str(track.get("id")), current, adapter))
+        windows.extend(sorted(track_windows, key=lambda window: (window.start, window.end)))
     return windows
 
 
-def _window(track: str, spans: list[Any]) -> ElementWindow:
+def _window(track: str, spans: list[Any], adapter: str = REMOTION_ADAPTER) -> ElementWindow:
     ordered = sorted(spans, key=lambda item: item[2])
     return ElementWindow(
         track=track,
         start=min(item[0] for item in spans),
         end=max(item[1] for item in spans),
         clips=tuple(item[3] for item in ordered),
+        adapter=adapter,
     )
 
 
@@ -268,33 +283,72 @@ def remotion_config(ffmpeg_config: Mapping[str, Any]) -> dict[str, Any]:
     return {key: raw[key] for key in _REMOTION_CONFIG_KEYS if raw.get(key) is not None}
 
 
+class _ElementLookup:
+    """Resolve element clips to their definitions through the render registry (loaded once)."""
+
+    def __init__(self, theme_path: Path | None) -> None:
+        self._theme_path = theme_path
+        self._effects: Mapping[str, Any] | None = None
+        self._aliases: Mapping[str, str] = {}
+        self._registry: Any = None
+
+    def find(self, clip: Mapping[str, Any]) -> tuple[Any, str]:
+        """``(element definition, label)``; raises ``ValueError`` for an unregistered element."""
+
+        from astrid.packs.rendering.rendering.renderers.remotion import run as remotion_backend
+
+        if self._effects is None:
+            self._effects, self._aliases = remotion_backend._effect_registry_for_assets(self._theme_path)
+        clip_type = str(clip.get("clipType"))
+        ref = clip.get("elementRef")
+        if isinstance(ref, Mapping) and ref.get("packId"):
+            if self._registry is None:
+                self._registry = remotion_backend._load_render_element_registry()
+            element = self._registry.get(str(ref.get("kind")), str(ref.get("id")),
+                                         pack_id=str(ref.get("packId")), revision=ref.get("revision"))
+            return element, json.dumps(dict(ref), sort_keys=True, default=str)
+        element_id = clip_type if clip_type in self._effects else self._aliases.get(clip_type)
+        if element_id is None:
+            raise ValueError(f"Clip {clip.get('id')!r} uses unregistered element {clip_type!r}")
+        return self._effects[element_id], clip_type
+
+
+def element_adapter_id(element: Any) -> str:
+    """The renderer an element declares (``runtime.adapter``); Remotion when it declares none."""
+
+    runtime = getattr(element, "runtime", None)
+    adapter = runtime.get("adapter") if isinstance(runtime, Mapping) else None
+    return adapter if isinstance(adapter, str) and adapter else REMOTION_ADAPTER
+
+
+def clip_adapter(clip: Mapping[str, Any], *, theme_path: Path | None = None,
+                 lookup: _ElementLookup | None = None) -> str:
+    """Adapter of a clip's element.  A clip that does not resolve stays a Remotion
+    clip, so the Remotion path reports unregistered elements exactly as before."""
+
+    try:
+        element, _label = (lookup or _ElementLookup(theme_path)).find(clip)
+    except Exception:  # noqa: BLE001
+        return REMOTION_ADAPTER
+    return element_adapter_id(element)
+
+
 def _element_digests(
     clips: Sequence[Mapping[str, Any]],
     *,
     theme_path: Path | None,
 ) -> dict[str, str]:
-    from astrid.packs.rendering.rendering.renderers.remotion import run as remotion_backend
-
-    effects, aliases = remotion_backend._effect_registry_for_assets(theme_path)
-    registry = None
+    lookup = _ElementLookup(theme_path)
     digests: dict[str, str] = {}
     for clip in clips:
-        clip_type = str(clip.get("clipType"))
-        ref = clip.get("elementRef")
-        if isinstance(ref, Mapping) and ref.get("packId"):
-            if registry is None:
-                registry = remotion_backend._load_render_element_registry()
-            element = registry.get(str(ref.get("kind")), str(ref.get("id")),
-                                   pack_id=str(ref.get("packId")), revision=ref.get("revision"))
-            label = json.dumps(dict(ref), sort_keys=True, default=str)
-        else:
-            element_id = clip_type if clip_type in effects else aliases.get(clip_type)
-            if element_id is None:
-                raise ValueError(f"Clip {clip.get('id')!r} uses unregistered element {clip_type!r}")
-            element = effects[element_id]
-            label = clip_type
+        element, label = lookup.find(clip)
         if label not in digests:
-            digests[label] = element_source_digest(Path(element.root))
+            if element_adapter_id(element) == PYTHON_ADAPTER:
+                from astrid.packs.rendering.rendering.renderers.ffmpeg import python_adapter
+
+                digests[label] = python_adapter.python_source_digest(element)
+            else:
+                digests[label] = element_source_digest(Path(element.root))
     return digests
 
 
@@ -325,6 +379,14 @@ def _render_with_remotion(
     return (workspace / result.video.path).resolve()
 
 
+def _render_with_python(request: RenderRequest, sub_timeline: Mapping[str, Any], **kwargs: Any) -> Path:
+    """Render one window of Python-adapter element clips; return its ProRes 4444 file."""
+
+    from astrid.packs.rendering.rendering.renderers.ffmpeg import python_adapter
+
+    return python_adapter.render_window(request, sub_timeline, **kwargs)
+
+
 RenderWindow = Callable[..., Path]
 
 
@@ -336,6 +398,7 @@ def resolve_element_clips(
     assets: Mapping[str, Any],
     config: Mapping[str, Any],
     render_window: RenderWindow | None = None,
+    python_render_window: RenderWindow | None = None,
 ) -> tuple[RenderRequest, list[dict[str, Any]]]:
     """Run the element pass and return the media-only request FFmpeg composes.
 
@@ -355,7 +418,20 @@ def resolve_element_clips(
     theme_digest = _file_digest(theme_path) if theme_path is not None and theme_path.is_file() else None
     project_dir = Path(str(config.get("project_dir") or os.environ.get("ASTRID_REMOTION_PROJECT_DIR") or ""))
     composition_id = str(config.get("composition_id") or "TimelineComposition")
-    rendered_by = renderer_digest(project_dir, composition_id)
+    lookup = _ElementLookup(theme_path)
+    windows = element_windows(timeline_data, lambda clip: clip_adapter(clip, lookup=lookup))
+    digests_by_adapter: dict[str, str] = {}
+
+    def rendered_by_adapter(adapter: str) -> str:
+        # The Remotion project is only inspected when a Remotion window exists.
+        if adapter not in digests_by_adapter:
+            if adapter == PYTHON_ADAPTER:
+                from astrid.packs.rendering.rendering.renderers.ffmpeg import python_adapter
+
+                digests_by_adapter[adapter] = python_adapter.renderer_digest()
+            else:
+                digests_by_adapter[adapter] = renderer_digest(project_dir, composition_id)
+        return digests_by_adapter[adapter]
 
     root = cache_root()
     root.mkdir(parents=True, exist_ok=True)
@@ -371,21 +447,33 @@ def resolve_element_clips(
     replacements: dict[int, dict[str, Any]] = {}
     replaced: set[int] = set()
     records: list[dict[str, Any]] = []
-    for index, window in enumerate(element_windows(timeline_data)):
+    for index, window in enumerate(windows):
         sub = window_timeline(timeline_data, window)
+        if window.adapter not in (REMOTION_ADAPTER, PYTHON_ADAPTER):
+            raise ValueError(
+                f"Element clips {[clip.get('id') for clip in window.clips]} use unsupported "
+                f"runtime adapter {window.adapter!r}"
+            )
         key = window_cache_key(
             sub,
             asset_digests=referenced_asset_digests(window.clips, assets, assets_path=assets_path),
             element_digests=_element_digests(window.clips, theme_path=theme_path),
             theme_digest=theme_digest,
-            renderer_digest=rendered_by,
+            renderer_digest=rendered_by_adapter(window.adapter),
         )
         cached = root / f"{key}.mov"
         hit = cached.is_file()
         if not hit:
-            produced = (render_window or _render_with_remotion)(
-                request, sub, workspace=pass_dir / f"window-{index}", config=config,
-            )
+            if window.adapter == PYTHON_ADAPTER:
+                produced = (python_render_window or _render_with_python)(
+                    request, sub, workspace=pass_dir / f"window-{index}", config=config,
+                    elements=[lookup.find(clip)[0] for clip in window.clips],
+                    assets=resolved_assets, assets_dir=assets_path.parent,
+                )
+            else:
+                produced = (render_window or _render_with_remotion)(
+                    request, sub, workspace=pass_dir / f"window-{index}", config=config,
+                )
             staging = root / f".{key}.{os.getpid()}.tmp.mov"
             shutil.move(str(produced), staging)
             os.replace(staging, cached)
@@ -447,6 +535,10 @@ def resolve_element_clips(
 __all__ = [
     "ElementWindow",
     "cache_root",
+    "PYTHON_ADAPTER",
+    "REMOTION_ADAPTER",
+    "clip_adapter",
+    "element_adapter_id",
     "element_source_digest",
     "element_windows",
     "referenced_asset_digests",

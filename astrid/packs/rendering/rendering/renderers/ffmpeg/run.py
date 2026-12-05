@@ -10,7 +10,7 @@ CHECKOUT_ROOT = checkout_root()
 import argparse
 import json
 import subprocess
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, replace
 from fractions import Fraction
 from pathlib import Path
@@ -31,6 +31,7 @@ from astrid.core.rendering.errors import (
 )
 from astrid.packs.rendering.rendering.renderers.ffmpeg import audio_reactive_colour
 from astrid.packs.rendering.rendering.renderers.ffmpeg import elements as element_pass
+from astrid.packs.rendering.rendering.renderers.ffmpeg import python_adapter
 from astrid.packs.rendering.rendering.renderers.ffmpeg.command import (
     TextOverlaySpec,
     build_render_command,
@@ -163,7 +164,15 @@ def _support_with_probe(request: RenderRequest, *, workspace: Path, probe) -> Su
         assets,
         probe=probe,
         element_runtime_problem=_element_runtime_problem,
+        element_adapter=_element_adapter_of(),
+        python_runtime_problem=python_adapter.runtime_problem,
     )
+
+
+def _element_adapter_of() -> Callable[[Mapping[str, Any]], str]:
+    """A clip's element adapter, resolving the element registry once per support check."""
+    lookup = element_pass._ElementLookup(None)
+    return lambda clip: element_pass.clip_adapter(clip, lookup=lookup)
 
 
 def _element_runtime_problem() -> str | None:
