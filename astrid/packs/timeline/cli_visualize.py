@@ -251,38 +251,18 @@ def _id_span(ids: list[str]) -> str:
 
 
 def _resolve_view(parsed: argparse.Namespace) -> None:
-    """Fill ``parsed.view``/``parsed.preset`` from what was asked: presets first, then the window given.
-
-    No window → overview; ``--range`` → scan; ``--at``/``--frame`` → frame; ``--cut`` → cut;
-    filmstrip-only flags (``--show``, ``--sample`` …) keep the paired filmstrip.
-    """
+    """Resolve the single page design from the requested preset and window."""
     preset = getattr(parsed, "preset", None)
     if preset == "overview":
         parsed.view = "contact"
-        return
-    if preset and parsed.view in (None, "motion"):
+    elif preset:
         parsed.view = "motion"
-        return
-    if preset:
-        return  # an explicitly chosen view keeps its place; the preset is forwarded as an option
-    if parsed.view == "motion" and not getattr(parsed, "cut", None):
-        parsed.preset = "frame" if (parsed.at is not None or parsed.frame is not None) and not parsed.range else "scan"
-        return
-    if parsed.view == "motion":
-        parsed.preset = "cut"
-        return
-    if parsed.view is not None:
-        return
-    if any(getattr(parsed, name, None) not in (None, "", [], False) for name in _FILMSTRIP_ONLY):
-        parsed.view = "filmstrip"
     elif getattr(parsed, "cut", None):
         parsed.view, parsed.preset = "motion", "cut"
-    elif parsed.range:
+    elif any(getattr(parsed, n, None) for n in ("range", "shot", "clip", "asset", "occurrence")):
         parsed.view, parsed.preset = "motion", "scan"
-    elif parsed.at is not None or parsed.frame is not None:
-        parsed.view, parsed.preset = "motion", ("motion" if getattr(parsed, "window_s", None) else "frame")
-    elif parsed.every is not None or parsed.every_frames is not None:
-        parsed.view = "filmstrip"
+    elif getattr(parsed, "at", None) is not None or getattr(parsed, "frame", None) is not None:
+        parsed.view, parsed.preset = "motion", "frame"
     else:
         parsed.view = "contact"
 
@@ -762,12 +742,20 @@ def _lenient_json_or_path(value: str) -> Any:
 
 
 def _layer_names(parsed: argparse.Namespace) -> list[str]:
-    names = [
-        part.strip()
-        for value in (getattr(parsed, "layers", None) or []) + (getattr(parsed, "overlay", None) or [])
-        for part in str(value).split(",") if part.strip()
-    ]
-    return list(dict.fromkeys(names))
+    def split(values):
+        return [part.strip().lower() for value in (values or [])
+                for part in str(value).split(",") if part.strip()]
+    shown = split(getattr(parsed, "show", None))
+    hidden = split(getattr(parsed, "hide", None))
+    invalid = (set(shown) | set(hidden)) - {"audio", "words", "tracks"}
+    if invalid:
+        raise ValueError("--show/--hide accept audio, words, tracks; use --show tracks for inputs")
+    names = split(getattr(parsed, "layers", None))
+    if not names and (shown or hidden) and getattr(parsed, "view", None) == "motion":
+        from astrid.packs.rendering.actions.timeline_visualize.motion.window import preset_settings
+        names = list(preset_settings(getattr(parsed, "preset", None)).get("layers") or ())
+    names += shown
+    return [name for name in dict.fromkeys(names) if name not in hidden]
 
 
 @_pack_discovery_scoped
@@ -826,7 +814,7 @@ def cmd_visualize(parsed: argparse.Namespace) -> int:
     for name in (
         "shot", "view", "sample", "every", "every_frames", "render_every", "include_cuts",
         "render_run", "columns", "page_size", "resolution", "include_media",
-        "range", "at", "frame", "clip", "asset", "context", "neighbors", "show", "hide",
+        "range", "at", "frame", "clip", "asset", "context", "neighbors",
         "track", "detail", "occurrence", "revision_id", "before_revision_id", "after_revision_id", "edited",
     ):
         value = getattr(parsed, name, None)
@@ -857,7 +845,11 @@ def cmd_visualize(parsed: argparse.Namespace) -> int:
                 inputs["every_frames"] = 1
     elif getattr(parsed, "preset", None) and inputs.get("view") != "motion":
         inputs["preset"] = parsed.preset
-    layers = _layer_names(parsed)
+    try:
+        layers = _layer_names(parsed)
+    except ValueError as exc:
+        print(f"error validation_error: {exc}", file=sys.stderr)
+        return 2
     from astrid.packs.timeline.cli_verify import with_labels_layer
 
     layers = with_labels_layer(layers, bool(getattr(parsed, "labels", False))) or []
@@ -898,19 +890,7 @@ def cmd_visualize(parsed: argparse.Namespace) -> int:
     inputs["occurrence"] = inspection_options({"occurrence": getattr(parsed, "occurrence", None)})["occurrence"]
     if inputs["occurrence"] is None:
         inputs.pop("occurrence")
-    shown_components = inputs.get("show") or []
-    hidden_components = inputs.get("hide") or []
-    if "output" in hidden_components or (shown_components and "output" not in shown_components):
-        mode = "inputs"
-    else:
-        mode = getattr(parsed, "mode", "auto")
-    if mode == "inputs" and not view_was_explicit:
-        # Native input inspection only admits the filmstrip view.  Keep the
-        # ordinary contact default for composed/auto requests, but do not let
-        # it leak into an inputs request assembled from --show/--hide either.
-        inputs["view"] = "filmstrip"
-        if not getattr(parsed, "resolution", None) and not getattr(parsed, "size", None):
-            inputs.pop("resolution", None)
+    mode = "composed"
 
     region_request = None if clip_request is not None else _region_request(parsed)
     if clip_request is not None:
