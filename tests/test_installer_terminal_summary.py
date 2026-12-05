@@ -251,6 +251,19 @@ def test_summary_explains_all_off_choices_and_recovery_paths(tmp_path, capsys):
             "--autostart off --command off --skills off --skill-copies off") in output
 
 
+def test_way_back_names_the_root_and_manifest_the_run_was_given(monkeypatch):
+    monkeypatch.setattr(cli.sys, "platform", "linux")
+    plain = cli._way_back_command(RECOMMENDED_CHOICES, mode="install")
+    assert "--root" not in plain and "--manifest" not in plain
+    line = cli._way_back_command(RECOMMENDED_CHOICES, mode="update", root=Path("/opt/My Astrid"),
+                                 manifest=Path("/srv/app/public/install-manifest.json"))
+    assert line.startswith("curl -fsSL https://astrid.haus/install | sh -s -- --yes --update ")
+    assert line.endswith(" --root '/opt/My Astrid' --manifest /srv/app/public/install-manifest.json")
+    monkeypatch.setattr(cli.sys, "platform", "win32")
+    windows = cli._way_back_command(RECOMMENDED_CHOICES, mode="install", root=Path("C:/Astrid's root"))
+    assert windows.endswith(" --root 'C:/Astrid''s root'")
+
+
 def test_summary_uses_absolute_windows_cli_path_when_command_is_off(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli.sys, "platform", "win32")
     install_root = tmp_path / "Astrid"
