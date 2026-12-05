@@ -274,7 +274,7 @@ jobs:
         id: runtime-origins
         run: |
           python - <<'PY'
-          import hashlib, importlib, importlib.metadata, json, os, subprocess
+          import hashlib, importlib, importlib.metadata, json, os, subprocess, sysconfig
           from pathlib import Path
           agent = Path.cwd().resolve()
           runtime = Path(os.environ["ASTRID_RUNTIME_CHECKOUT"]).resolve()
@@ -288,9 +288,20 @@ jobs:
               subprocess.run(["git", "-C", entry["path"], "diff", "--exit-code", "HEAD"], check=True)
           explicit = record["mode"] == "explicit"
           record["distributions"] = {}
+          def installed_distribution(name):
+              # Local builds leave source egg-info on the peer import path.
+              # Installation receipts belong to the interpreter's install paths.
+              paths = list(dict.fromkeys(sysconfig.get_path(key) for key in ("purelib", "platlib")))
+              matches = list(importlib.metadata.Distribution.discover(name=name, path=paths))
+              if len(matches) != 1:
+                  raise SystemExit(f"expected one installed {name} distribution, found {len(matches)}")
+              return matches[0]
           for name, root in (("astrid-runtime", runtime), ("astrid-runtime-client", runtime / "packages/python")):
-              dist = importlib.metadata.distribution(name)
-              direct = json.loads(dist.read_text("direct_url.json"))
+              dist = installed_distribution(name)
+              provenance = dist.read_text("direct_url.json")
+              if not provenance:
+                  raise SystemExit(f"missing {name} installation provenance")
+              direct = json.loads(provenance)
               expected_url = root.as_uri() if explicit else (
                   f"https://github.com/banodoco/astrid-runtime/archive/{record['stock_runtime']}.tar.gz")
               if direct["url"] != expected_url:
@@ -314,7 +325,7 @@ jobs:
               elif name.startswith("astrid_runtime_client"):
                   expected = agent / relative.removeprefix("packages/python/")
               else:
-                  expected = Path(importlib.metadata.distribution("astrid-runtime").locate_file(relative)).resolve()
+                  expected = Path(installed_distribution("astrid-runtime").locate_file(relative)).resolve()
               entry = {"origin": str(actual), "expected": str(expected),
                        "sha256": hashlib.sha256(actual.read_bytes()).hexdigest(),
                        "checkout_source": str(source), "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest()}

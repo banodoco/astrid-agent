@@ -20,6 +20,7 @@ import sysconfig
 import tempfile
 import textwrap
 import unittest
+from unittest.mock import patch
 
 import yaml
 
@@ -210,6 +211,85 @@ class SourceBindingTests(unittest.TestCase):
         self.assertIn("modified runtime checkout", result.stderr)
 
 
+class InstallationProvenanceTests(unittest.TestCase):
+    """Source build metadata must not shadow the installed provenance receipt."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.runtime = self.root / "runtime"
+        self.installed = self.root / "site-packages"
+        self.installed.mkdir()
+        self.records = {}
+        for name, version, source in (
+            ("astrid-runtime", "0.1.0", self.runtime),
+            ("astrid-runtime-client", "0.2.15", self.runtime / "packages/python"),
+        ):
+            normalized = name.replace("-", "_")
+            metadata = f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n"
+            shadow = source / f"{normalized}.egg-info"
+            shadow.mkdir(parents=True)
+            (shadow / "PKG-INFO").write_text(metadata)
+            installed = self.installed / f"{normalized}-{version}.dist-info"
+            installed.mkdir()
+            (installed / "METADATA").write_text(metadata)
+            (installed / "direct_url.json").write_text(json.dumps({"url": source.as_uri(), "dir_info": {}}))
+            self.records[name] = installed
+
+    def read_workflow_provenance(self, *, explicit=True):
+        script = step("runtime-origins")["run"].split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+        start = script.index('record["distributions"] = {}')
+        end = script.index('record["modules"] = {}', start)
+        namespace = {"record": {"stock_runtime": "a" * 40}, "runtime": self.runtime,
+                     "explicit": explicit, "importlib": importlib, "sysconfig": sysconfig, "json": json}
+        paths = [str(self.runtime / "packages/python"), str(self.runtime), str(self.installed), *sys.path]
+        with patch.object(sys, "path", paths), patch.object(sysconfig, "get_path", return_value=str(self.installed)):
+            # Reproduce the failed hosted lookup before executing the actual
+            # workflow's provenance block, including every URL/refusal check.
+            self.assertIsNone(importlib.metadata.distribution("astrid-runtime").read_text("direct_url.json"))
+            exec(compile(script[start:end], "workflow installation provenance", "exec"), namespace)
+        return namespace["record"]["distributions"]
+
+    def test_source_egg_info_does_not_shadow_installed_peer_provenance(self):
+        actual = self.read_workflow_provenance()
+        self.assertEqual(actual["astrid-runtime"]["url"], self.runtime.as_uri())
+        self.assertEqual(actual["astrid-runtime-client"]["url"], (self.runtime / "packages/python").as_uri())
+
+    def test_locked_archive_provenance_is_preserved(self):
+        url = f"https://github.com/banodoco/astrid-runtime/archive/{'a' * 40}.tar.gz"
+        for name, directory in self.records.items():
+            direct = {"url": url, "archive_info": {}}
+            if name == "astrid-runtime-client":
+                direct["subdirectory"] = "packages/python"
+            (directory / "direct_url.json").write_text(json.dumps(direct))
+        actual = self.read_workflow_provenance(explicit=False)
+        self.assertEqual(actual["astrid-runtime"]["url"], url)
+        self.assertEqual(actual["astrid-runtime-client"]["subdirectory"], "packages/python")
+
+    def test_missing_installed_distribution_refuses_despite_source_metadata(self):
+        shutil.rmtree(self.records["astrid-runtime"])
+        with self.assertRaisesRegex(SystemExit, "expected one installed astrid-runtime distribution"):
+            self.read_workflow_provenance()
+
+    def test_missing_installed_provenance_refuses(self):
+        (self.records["astrid-runtime"] / "direct_url.json").unlink()
+        with self.assertRaisesRegex(SystemExit, "missing astrid-runtime installation provenance"):
+            self.read_workflow_provenance()
+
+    def test_wrong_installed_provenance_refuses(self):
+        (self.records["astrid-runtime"] / "direct_url.json").write_text(json.dumps({"url": "file:///wrong-runtime"}))
+        with self.assertRaisesRegex(SystemExit, "wrong astrid-runtime installation origin"):
+            self.read_workflow_provenance()
+
+    def test_ambiguous_installed_distribution_refuses(self):
+        duplicate = self.installed / "astrid_runtime-9.9.9.dist-info"
+        duplicate.mkdir()
+        (duplicate / "METADATA").write_text("Metadata-Version: 2.1\nName: astrid-runtime\nVersion: 9.9.9\n")
+        with self.assertRaisesRegex(SystemExit, "expected one installed astrid-runtime distribution"):
+            self.read_workflow_provenance()
+
+
 class HostedBindingTests(unittest.TestCase):
     def test_actual_checkout_and_import_identities(self):
         """The same default/peer selector reports facts from the hosted interpreter."""
@@ -263,7 +343,12 @@ class HostedBindingTests(unittest.TestCase):
             else:
                 self.assertTrue(origin.is_relative_to(purelib), str(origin))
         for name in ("astrid-runtime", "astrid-runtime-client"):
-            direct = json.loads(importlib.metadata.distribution(name).read_text("direct_url.json"))
+            paths = list(dict.fromkeys(sysconfig.get_path(key) for key in ("purelib", "platlib")))
+            installed = list(importlib.metadata.Distribution.discover(name=name, path=paths))
+            self.assertEqual(len(installed), 1, f"expected one installed {name} distribution")
+            provenance = installed[0].read_text("direct_url.json")
+            self.assertIsNotNone(provenance, f"missing {name} installation provenance")
+            direct = json.loads(provenance)
             record["distributions"][name] = direct
             if not requested:
                 self.assertEqual(direct["url"],
