@@ -215,7 +215,7 @@ def _attach_input_navigation(index: dict, projection: dict, *, track_meta=None) 
             argv += ['--timeline-slug', str(provenance['timeline_id'])]
         if provenance.get('render_run_id'):
             argv += ['--render-run', str(provenance['render_run_id'])]
-        argv += ['--view', 'filmstrip', '--show', 'inputs', '--hide', 'output', '--detail']
+        argv += ['--show', 'tracks']
         if track_id:
             argv += ['--track', str(track_id)]
         if clip_id:
@@ -511,7 +511,6 @@ def _navigation_usage(snapshot: Mapping[str, object], options: Mapping[str, obje
         'python3', '-m', 'astrid', 'timelines', 'visualize',
         '--project', str(snapshot.get('project_slug') or '<project>'),
         '--timeline-slug', str(snapshot.get('timeline_id') or '<timeline>'),
-        '--view', 'filmstrip',
     ]
     metadata = snapshot.get('metadata') if isinstance(snapshot.get('metadata'), Mapping) else {}
     if metadata.get('selection') == 'composed_frame_capture':
@@ -531,7 +530,7 @@ def _navigation_usage(snapshot: Mapping[str, object], options: Mapping[str, obje
         'python3', '-m', 'astrid', 'timelines', 'visualize',
         '--project', str(snapshot.get('project_slug') or '<project>'),
         '--timeline-slug', str(snapshot.get('timeline_id') or '<timeline>'),
-        '--view', 'filmstrip', '--show', 'inputs', '--hide', 'output',
+        '--show', 'tracks',
     ]
     if metadata.get('selection') == 'composed_frame_capture':
         input_only += ['--revision-id', str(metadata.get('requested_revision_id') or '<revision-id>')]
