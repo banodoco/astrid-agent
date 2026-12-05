@@ -698,3 +698,16 @@ def test_the_fallback_mirror_still_matches_the_element_on_v6_pushes():
             assert own["zoom"] == pytest.approx(mirror["zoom"]), (element.id, f)
             if "pan_x" in mirror:
                 assert own["pan_x"] == pytest.approx(mirror["pan_x"]), (element.id, f)
+
+
+def test_scan_explicit_layout_controls_capture_and_page(tmp_path, monkeypatch):
+    result = _execute(tmp_path, layered_snapshot(), {
+        "view": "motion", "preset": "scan", "range_value": "0..1",
+        "columns": 2, "resolution": "320x180",
+    }, monkeypatch)
+    pack = Path(result["outputs"]["pack_root"])
+    timing = json.loads((pack / "timing.json").read_text())
+    assert timing["resolution"] == [320, 180]
+    with Image.open(result["outputs"]["primary_page"]) as page:
+        assert page.width >= 640
+        assert page.width < 960
