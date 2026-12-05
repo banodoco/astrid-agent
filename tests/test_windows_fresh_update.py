@@ -1,7 +1,10 @@
+from contextlib import contextmanager
 import copy
+import ctypes
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -127,6 +130,10 @@ def test_update_success_and_failure_exercise_assertions(tmp_path, monkeypatch):
     monkeypatch.setattr(update, "assert_no_boundary", lambda *args: None)
     monkeypatch.setattr(update.windows, "wait_for", lambda *a, **kw: None)
     calls = []
+    monkeypatch.setattr(update, "run_locked_file_refusal",
+                        lambda *a: (calls.append("locked-refusal") or {"status": "pass", "pointer_write_mtime_ns": 1}))
+    monkeypatch.setattr(update, "record_service_stop_order",
+                        lambda *a: (calls.append("stop-order") or {"status": "observed"}))
     monkeypatch.setattr(update.process_capture, "host_pid", lambda data: 42)
     monkeypatch.setattr(update.process_capture, "observe", lambda: (calls.append("observe-processes") or {}))
     def process_failure(*args):
@@ -155,6 +162,7 @@ def test_update_success_and_failure_exercise_assertions(tmp_path, monkeypatch):
         verify=verify, wait_ready=lambda *a, **kw: calls.append("ready"), assert_content=lambda *a: calls.append("content"),
         sentinel_observation=lambda *a: {"alive": True}, read_json=lambda p: json.loads(p.read_text()))
     def hosted_update(**kwargs):
+        calls.append("hosted-update")
         posts.append(kwargs)
         new.parent.mkdir()
         new.write_text("{}")
@@ -167,6 +175,8 @@ def test_update_success_and_failure_exercise_assertions(tmp_path, monkeypatch):
     assert result["outcome"] == "updated" and not gate._windows_fresh_update_errors(result, "direct-windows")
     assert {"verify-observe", "verify-update", "task", "content", "ready"} <= set(calls)
     assert result["hosted"] == HOSTED
+    assert result["locked_file"]["status"] == "pass" and result["service_stop_order"]["status"] == "observed"
+    assert calls.index("locked-refusal") < calls.index("hosted-update") < calls.index("stop-order")
     assert len(posts) == 1
     assert "capture" not in calls and "capture-processes" not in calls
     post = posts[0]
@@ -205,3 +215,216 @@ def test_update_follows_the_candidate_release_and_waits_for_the_worker_task_to_g
     monkeypatch.setattr(update, "task_labels", lambda: [("\\", "Astrid Runtime"), ("\\", "other")])
     with pytest.raises(RuntimeError, match="changed Astrid task or service labels"):
         update.wait_for_labels([("\\", "Astrid Runtime")], [])
+
+
+@pytest.mark.parametrize("probe_succeeds", [False, True])
+def test_locked_current_pointer_native_handle_lifetime(tmp_path, monkeypatch, probe_succeeds):
+    pointer = tmp_path / "current"
+    pointer.write_bytes(b"old\n")
+    opened, closed = [], []
+    invalid = ctypes.c_void_p(-1).value
+
+    def create(*args):
+        opened.append(args)
+        return 17 if len(opened) == 1 else (18 if probe_succeeds else invalid)
+
+    def close(handle):
+        closed.append(handle)
+        return True
+
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *a, **kw: SimpleNamespace(CreateFileW=create, CloseHandle=close),
+                        raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 32, raising=False)
+    if probe_succeeds:
+        with pytest.raises(RuntimeError, match="did not exclude"):
+            with update.hold_current_pointer(pointer):
+                pytest.fail("A shared handle is not proof of a lock")
+        assert closed == [18, 17]
+    else:
+        with pytest.raises(RuntimeError, match="request failed"):
+            with update.hold_current_pointer(pointer) as error:
+                assert error == 32 and not closed
+                raise RuntimeError("request failed")
+        assert closed == [17]
+    assert [row[2] for row in opened] == [0, 7]
+    assert all(row[1] == 0x80000000 and row[4] == 3 and row[5] == 0x00200000 for row in opened)
+    assert pointer.read_bytes() == b"old\n"
+
+
+@pytest.mark.parametrize("defect", [None, "accepted", "untyped", "changed-pointer",
+                                    "changed-data", "new-version", "restarted", "download", "label",
+                                    "unavailable-before", "unavailable-after", "not-reverted"])
+def test_locked_file_refusal_requires_preserved_working_selection(tmp_path, monkeypatch, defect):
+    root, data, evidence = (tmp_path / name for name in ("program", "data", "evidence"))
+    old_path = root / "versions" / "old" / "version.json"
+    old_path.parent.mkdir(parents=True)
+    (data / "runtime").mkdir(parents=True)
+    evidence.mkdir()
+    selection = tmp_path / "astrid-install.json"
+    marker = data / "workspace-marker.txt"
+    for path in (old_path, old_path.parent / "manifest.json", root / "install.json",
+                 selection, data / "runtime" / "catalog.json"):
+        path.write_text("{}", encoding="utf-8")
+    (root / "current").write_bytes(b"old\n")
+    marker.write_bytes(b"workspace")
+    digest = hashlib.sha256(marker.read_bytes()).hexdigest()
+    old = {"identity": {"release": 1, "managed_by": None}, "python": "installed.exe"}
+    before_health = {"identity": old["identity"], "runtime_instance_id": "old-runtime"}
+    labels, services = [("\\", "Astrid Runtime")], []
+    calls, held, hits = [], [], []
+    update.capture_stop_task_state(evidence, "before", "Running")
+
+    @contextmanager
+    def lock(path):
+        assert path == root / "current"
+        held.append(True)
+        try:
+            yield 32
+        finally:
+            held.pop()
+            calls.append("released")
+
+    class Intercept:
+        def __init__(self, routes, *, python):
+            assert routes == {"/install-manifest.json": b"next"} and python == old["python"]
+            self.reverted = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.reverted = {"clean": defect != "not-reverted"}
+
+        def hits(self):
+            return hits
+
+    def request(url, method, path, *, timeout):
+        assert url == "http://127.0.0.1:17340"
+        calls.append(method)
+        if method == "GET":
+            assert not held and path == update.hosted.STATUS_PATH
+            unavailable = (defect == "unavailable-before" and calls.count("GET") == 1
+                           or defect == "unavailable-after" and calls.count("GET") == 2)
+            return 200, {"available": not unavailable}
+        assert held and path == update.hosted.UPDATE_PATH
+        if defect == "accepted":
+            return 202, {"accepted": True, "operation_id": "a" * 32}
+        if defect == "changed-pointer":
+            (root / "current").write_bytes(b"new\n")
+        if defect == "changed-data":
+            marker.write_bytes(b"mutated")
+        if defect == "new-version":
+            (root / "versions" / "unexpected").mkdir()
+        if defect == "download":
+            hits.append({"path": "/install-manifest.json"})
+        return 409, {"code": "conflict", "details": {
+            "reason": "busy" if defect == "untyped" else "selection-or-inputs-invalid"}}
+
+    def assert_content(version, evidence_path, project, marker_path, expected_digest):
+        assert version == old and evidence_path == evidence and project == "project"
+        assert hashlib.sha256(marker_path.read_bytes()).hexdigest() == expected_digest
+        calls.append("content")
+
+    journey = SimpleNamespace(HEALTH_URL="http://127.0.0.1:17340", selection_path=lambda: selection,
+        installation=lambda *a: (old_path, data, old),
+        healthy=lambda *a: dict(before_health, runtime_instance_id="new-runtime" if defect == "restarted" else "old-runtime"),
+        assert_direct_service_ownership=lambda *a, **kw: calls.append("owner"),
+        assert_content=assert_content, sentinel_observation=lambda *a: {"alive": True})
+    monkeypatch.setattr(update, "hold_current_pointer", lock)
+    monkeypatch.setattr(update.hosted, "Intercept", Intercept)
+    monkeypatch.setattr(update.hosted, "release_routes", lambda app, raw: {"/install-manifest.json": raw})
+    monkeypatch.setattr(update.hosted, "door_request", request)
+    monkeypatch.setattr(update, "assert_running_task", lambda: "Running")
+    monkeypatch.setattr(update, "task_labels", lambda: [] if defect == "label" else labels)
+    monkeypatch.setattr(update, "service_names", lambda: services)
+    monkeypatch.setattr(update, "assert_no_boundary", lambda *a: calls.append("boundary"))
+    args = (journey, tmp_path, b"next", root, data, evidence, old_path, old, before_health,
+            labels, services, [], None, "birth", "project", marker, digest)
+    if defect:
+        with pytest.raises(RuntimeError):
+            update.run_locked_file_refusal(*args)
+        assert not held
+        assert json.loads((evidence / update.STOP_TASK_STATE).read_text())["locked_file"]["status"] == "not_proven"
+    else:
+        result = update.run_locked_file_refusal(*args)
+        assert result["status"] == "pass" and result["before"] == result["after"]
+        assert result["http_status"] == 409 and result["sharing_error"] == 32
+        assert result["runtime_instance_id"] == "old-runtime" and result["no_update_inputs"]
+        assert calls == ["GET", "POST", "released", "GET", "boundary", "owner", "content"]
+        record = json.loads((evidence / update.STOP_TASK_STATE).read_text())
+        assert record["locked_file"] == result
+        assert record["stop_outcome"] == {"status": "not_observed", "value": None}
+
+
+def _scheduler_order_fixture():
+    started = "2026-11-05T03:10:00.0000000Z"
+    old_id = "6b3040e8-a34e-43d9-b42b-96e4be464612"
+    new_id = "2ae01e86-86cd-47ab-8f46-81b75453e584"
+    stop = {"id": 102, "time": "2026-11-05T03:10:01.1234567Z", "instance_id": old_id}
+    start = {"id": 100, "time": "2026-11-05T03:10:03.1234567Z", "instance_id": new_id}
+    return {"status": "observed", "started_at_utc": started, "event_limit_reached": False,
+            "events": [start, stop]}, update._utc_ns(started) - 1, update._utc_ns("2026-11-05T03:10:02.0000000Z")
+
+
+@pytest.mark.parametrize("defect", [None, "disabled", "truncated", "no-stop", "late-stop",
+                                    "same-instance", "extra-start", "stale-event", "no-write"])
+def test_service_stop_order_requires_distinct_incarnations_and_pointer_write(defect):
+    record, before, after = _scheduler_order_fixture()
+    start, stop = record["events"]
+    if defect == "disabled":
+        record["status"] = "disabled"
+    elif defect == "truncated":
+        record["event_limit_reached"] = True
+    elif defect == "no-stop":
+        record["events"] = [start]
+    elif defect == "late-stop":
+        stop["time"] = "2026-11-05T03:10:02.1234567Z"
+    elif defect == "same-instance":
+        start["instance_id"] = stop["instance_id"]
+    elif defect == "extra-start":
+        record["events"].append(copy.deepcopy(start))
+    elif defect == "stale-event":
+        stop["time"] = "2026-11-05T03:09:59.1234567Z"
+    elif defect == "no-write":
+        after = before
+    result = update.service_stop_order(record, before, after)
+    if defect:
+        assert result["status"] == "inconclusive" and result["reason"]
+    else:
+        assert result["status"] == "observed"
+        assert result["stop"] == stop and result["start"] == start
+        assert update._utc_ns(stop["time"]) % 1_000_000_000 == 123456700
+
+
+@pytest.mark.parametrize("wrong_operation", [False, True])
+def test_service_stop_order_is_bound_to_the_completed_hosted_transaction(tmp_path, monkeypatch, wrong_operation):
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    root = tmp_path / "program"
+    root.mkdir()
+    pointer = root / "current"
+    pointer.write_bytes(b"new\n")
+    old, new = root / "versions/old/version.json", root / "versions/new/version.json"
+    record, before, after = _scheduler_order_fixture()
+    os.utime(pointer, ns=(after, after))
+    update.capture_stop_task_state(evidence, "before", "Running")
+    operation = HOSTED["request"]["operation_id"]
+    journal = {"format": "astrid-install-update/v1", "step": "complete",
+               "old": {"root": str(old.parent)}, "candidate": {"root": str(new.parent)},
+               "update_job": {"operation_id": "b" * 32 if wrong_operation else operation}}
+    (root / "update-transaction.json").write_text(json.dumps(journal), encoding="utf-8")
+
+    def capture(evidence, started):
+        (evidence / update.SCHEDULER_EVENTS).write_text(json.dumps(record), encoding="utf-8")
+
+    monkeypatch.setattr(update, "capture_update_scheduler_events", capture)
+    args = (evidence, datetime.now(timezone.utc), root, old, new, before, HOSTED)
+    if wrong_operation:
+        with pytest.raises(RuntimeError, match="not bound"):
+            update.record_service_stop_order(*args)
+    else:
+        assert update.record_service_stop_order(*args)["status"] == "observed"
+    saved = json.loads((evidence / update.STOP_TASK_STATE).read_text())
+    assert saved["service_stop_order"]["operation_id"] == operation
+    assert saved["service_stop_order"]["status"] == ("inconclusive" if wrong_operation else "observed")
+    assert saved["stop_outcome"] == {"status": "not_observed", "value": None}

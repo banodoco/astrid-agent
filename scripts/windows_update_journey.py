@@ -1,6 +1,7 @@
 """Same-label Windows fresh-install update qualification."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from copy import deepcopy
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -9,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -117,7 +119,7 @@ try {
   $rows = @($events | ForEach-Object {
     $e = $_; [xml]$xml = $e.ToXml()
     $result = @($xml.Event.EventData.Data | Where-Object { $_.Name -eq 'ResultCode' })
-    $instance = @($xml.Event.EventData.Data | Where-Object { $_.Name -eq 'TaskInstanceId' })
+    $instance = @($xml.Event.EventData.Data | Where-Object { $_.Name -in @('TaskInstanceId', 'InstanceId') })
     [pscustomobject]@{id=$e.Id; time=$e.TimeCreated.ToUniversalTime().ToString('o');
       result=if ($result.Count -eq 1) { $result[0].'#text' } else { $null };
       instance=if ($instance.Count -eq 1) { $instance[0].'#text' } else { $null }}
@@ -255,6 +257,211 @@ def wait_for_labels(labels, services, timeout=120, interval=2):
         time.sleep(interval)
 
 
+@contextmanager
+def hold_current_pointer(path):
+    """Hold the actual selected pointer open with no Windows sharing rights.
+
+    The second native open must report ERROR_SHARING_VIOLATION, not a
+    permission error, missing file, or simulated installer exception.
+    Neither handle requests write or delete access.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise RuntimeError("The selected pointer is not a private regular file")
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                       ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
+    close = kernel.CloseHandle
+    close.argtypes = [wintypes.HANDLE]
+    close.restype = wintypes.BOOL
+    invalid = wintypes.HANDLE(-1).value
+
+    def open_read(share):
+        # GENERIC_READ, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT.
+        return create(str(path), 0x80000000, share, None, 3, 0x00200000, None)
+
+    handle = open_read(0)
+    if handle == invalid:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        probe = open_read(7)  # FILE_SHARE_READ | WRITE | DELETE
+        if probe != invalid:
+            close(probe)
+            raise RuntimeError("The selected pointer did not exclude a second reader")
+        error = ctypes.get_last_error()
+        if error != 32:  # ERROR_SHARING_VIOLATION
+            raise ctypes.WinError(error)
+        yield error
+    finally:
+        if not close(handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+
+def refusal_snapshot(journey, root, data, old_path, marker):
+    """Compare selected durable authority and the lived-in marker, not volatile logs."""
+    files = {
+        "selection": journey.selection_path(), "install": root / "install.json",
+        "pointer": root / "current", "version": old_path,
+        "manifest": old_path.parent / "manifest.json",
+        "catalog": data / "runtime" / "catalog.json", "workspace_marker": marker,
+        "transaction": root / "update-transaction.json",
+    }
+    hashes = {}
+    for name, path in files.items():
+        if name == "transaction" and not os.path.lexists(path):
+            hashes[name] = None
+            continue
+        if path.is_symlink() or not path.is_file():
+            raise RuntimeError(f"Missing or linked locked-file witness: {name}")
+        hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return {"sha256": hashes, "versions": sorted(p.name for p in (root / "versions").iterdir())}
+
+
+def record_update_case(evidence, name, value):
+    """Use the existing staged receipt; do not promote task-state samples to stop outcomes."""
+    path = evidence / STOP_TASK_STATE
+    record = json.loads(path.read_text(encoding="utf-8"))
+    if record.get("schema_version") != 1 or not isinstance(record.get("task_states"), dict):
+        raise RuntimeError("Windows update task-state receipt is unavailable")
+    record[name] = value
+    path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+
+
+def run_locked_file_refusal(journey, app, raw, root, data, evidence, old_path, old,
+                            before_health, labels_before, services_before, boundary,
+                            sentinel, birth, project, marker, digest):
+    """A distinct negative leg before the normal update; never accept an arbitrary failure."""
+    pointer = root / "current"
+    before = refusal_snapshot(journey, root, data, old_path, marker)
+    pointer_mtime = pointer.stat().st_mtime_ns
+    receipt = {"status": "not_proven", "file": "current",
+               "before": before, "pointer_write_mtime_ns": pointer_mtime}
+    record_update_case(evidence, "locked_file", receipt)
+    standin = hosted.Intercept(hosted.release_routes(app, raw), python=old["python"])
+    with standin:
+        def available():
+            status, body = hosted.door_request(journey.HEALTH_URL, "GET", hosted.STATUS_PATH, timeout=30)
+            return status == 200 and isinstance(body, dict) and body.get("available") is True
+
+        if not available():
+            raise RuntimeError("Locked-file control: update was not available before the lock")
+        mark = len(standin.hits())
+        with hold_current_pointer(pointer) as sharing_error:
+            status, body = hosted.door_request(journey.HEALTH_URL, "POST", hosted.UPDATE_PATH, timeout=400)
+        details = body.get("details") if isinstance(body, dict) else None
+        reason = details.get("reason") if isinstance(details, dict) else None
+        receipt.update(sharing_error=sharing_error, http_status=status, reason=reason)
+        record_update_case(evidence, "locked_file", receipt)
+        if (sharing_error != 32 or status != 409 or not isinstance(body, dict)
+                or body.get("code") != "conflict" or reason != "selection-or-inputs-invalid"
+                or body.get("accepted") is True or body.get("operation_id") is not None
+                or details.get("operation_id") is not None):
+            raise RuntimeError("Locked selected file did not produce the expected pre-admission refusal")
+        if not available():
+            raise RuntimeError("Locked-file control: update was not available after releasing the lock")
+        if any(hit.get("path") in {"/install-manifest.json", "/install.ps1", "/install"}
+               for hit in standin.hits()[mark:]):
+            raise RuntimeError("Locked-file refusal fetched update inputs")
+    if standin.reverted.get("clean") is not True:
+        raise RuntimeError("Locked-file refusal did not restore the intercepted host")
+    after = refusal_snapshot(journey, root, data, old_path, marker)
+    receipt["after"] = after
+    record_update_case(evidence, "locked_file", receipt)
+    if after != before or pointer.stat().st_mtime_ns != pointer_mtime:
+        raise RuntimeError("Locked-file refusal mutated the selected installation or workspace")
+    selected_path, selected_data, selected = journey.installation(root, data)
+    health = journey.healthy(data)
+    if (selected_path != old_path or selected_data != data or selected.get("identity") != old["identity"]
+            or health.get("identity") != before_health["identity"]
+            or health.get("runtime_instance_id") != before_health["runtime_instance_id"]):
+        raise RuntimeError("Locked-file refusal did not preserve the old working Runtime")
+    if (assert_running_task() != "Running" or task_labels() != labels_before
+            or service_names() != services_before):
+        raise RuntimeError("Locked-file refusal changed the owned task or service")
+    assert_no_boundary(journey, root, data, boundary)
+    journey.assert_direct_service_ownership(root, data, release=0)
+    journey.assert_content(selected, evidence, project, marker, digest)
+    if not journey.sentinel_observation(sentinel, birth)["alive"]:
+        raise RuntimeError("Unrelated sentinel did not survive locked-file refusal")
+    receipt.update(status="pass", runtime_instance_id=health["runtime_instance_id"],
+                   same_labels=True, same_selection=True, workspace=True, sentinel=True,
+                   no_update_inputs=True, intercept_reverted=True)
+    record_update_case(evidence, "locked_file", receipt)
+    return receipt
+
+
+def _utc_ns(stamp):
+    """Windows event XML has up to seven fractional digits; retain its 100 ns precision."""
+    if not isinstance(stamp, str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{1,7}Z", stamp):
+        raise ValueError("Invalid event timestamp")
+    parsed = datetime.fromisoformat(stamp)
+    delta = parsed - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    fraction = stamp.split(".")[1][:-1].ljust(7, "0")
+    return (delta.days * 86400 + delta.seconds) * 1_000_000_000 + int(fraction) * 100
+
+
+def service_stop_order(record, before_mtime, after_mtime):
+    """Record only an unambiguous owned-task stop / pointer-write / new-start order.
+
+    This is native Task Scheduler evidence, not an inference from Running
+    before and after. The pointer's mtime is the write of current.tmp, which
+    the installer flushes before replacing current; it is not the rename time.
+    """
+    result = {"status": "inconclusive", "pointer_before_mtime_ns": before_mtime,
+              "pointer_write_mtime_ns": after_mtime}
+    if (record.get("status") != "observed" or record.get("event_limit_reached") is not False
+            or not isinstance(record.get("events"), list) or before_mtime >= after_mtime):
+        return dict(result, reason="scheduler evidence or pointer write unavailable")
+    try:
+        started = _utc_ns(record["started_at_utc"])
+        starts, stops = [], []
+        for event in record["events"]:
+            if event["id"] not in {100, 102, 111}:
+                continue
+            stamp = _utc_ns(event["time"])
+            instance = str(uuid.UUID(event["instance_id"]))
+            if stamp < started:
+                return dict(result, reason="event predates this update")
+            (starts if event["id"] == 100 else stops).append((stamp, instance, event))
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return dict(result, reason="malformed scheduler lifecycle event")
+    if (len(starts) != 1 or not stops or len({row[1] for row in stops}) != 1
+            or starts[0][1] == stops[0][1]):
+        return dict(result, reason="missing or ambiguous task incarnations")
+    last_stop = max(stops, key=lambda row: row[0])
+    new_start = starts[0]
+    if not last_stop[0] < after_mtime < new_start[0]:
+        return dict(result, reason="stop/write/start order not established")
+    return dict(result, status="observed", stop=last_stop[2], start=new_start[2])
+
+
+def record_service_stop_order(evidence, started, root, old_path, version_path,
+                              before_mtime, hosted_record):
+    """Bind the native ordering witness to the successful, exact hosted transaction."""
+    capture_update_scheduler_events(evidence, started)
+    record = json.loads((evidence / SCHEDULER_EVENTS).read_text(encoding="utf-8"))
+    result = service_stop_order(record, before_mtime, (root / "current").stat().st_mtime_ns)
+    journal = json.loads((root / "update-transaction.json").read_text(encoding="utf-8"))
+    operation = hosted_record["request"]["operation_id"]
+    binding = journal.get("update_job")
+    if (journal.get("format") != "astrid-install-update/v1" or journal.get("step") != "complete"
+            or not isinstance(binding, dict) or binding.get("operation_id") != operation
+            or journal.get("old", {}).get("root") != str(old_path.parent)
+            or journal.get("candidate", {}).get("root") != str(version_path.parent)):
+        result.update(status="inconclusive", reason="scheduler evidence is not bound to the completed update")
+    result["operation_id"] = operation
+    record_update_case(evidence, "service_stop_order", result)
+    if result["status"] != "observed":
+        raise RuntimeError("Windows service-stop ordering was not proven: " + result["reason"])
+    return result
+
+
 def run_update(journey, args, app, manifest, root, data, evidence, sentinel, birth, project, marker, digest):
     baseline = manifest.get("release")
     if isinstance(baseline, bool) or not isinstance(baseline, int) or baseline < 0:
@@ -283,6 +490,9 @@ def run_update(journey, args, app, manifest, root, data, evidence, sentinel, bir
     manifest_path.write_bytes(raw)
     sha = hashlib.sha256(raw).hexdigest()
     (evidence / "windows-update-SHA256SUMS").write_text(f"{sha}  {manifest_path.name}\n", encoding="utf-8")
+    locked_record = run_locked_file_refusal(
+        journey, app, raw, root, data, evidence, old_path, old, before_health,
+        labels_before, services_before, boundary, sentinel, birth, project, marker, digest)
     try:
         capture_pid = process_capture.host_pid(data)
         capture_before = process_capture.observe()
@@ -353,7 +563,9 @@ def run_update(journey, args, app, manifest, root, data, evidence, sentinel, bir
     if not journey.sentinel_observation(sentinel, birth)["alive"]:
         raise RuntimeError("Unrelated sentinel did not survive the updated task")
     checks.update(verify_update="pass", task_settled="pass")
-    return {"outcome": "updated", "from_release": baseline, "to_release": baseline + 1, "hosted": hosted_record,
+    stop_order = record_service_stop_order(evidence, started, root, old_path, version_path,
+                                           locked_record["pointer_write_mtime_ns"], hosted_record)
+    return {"outcome": "updated", "locked_file": locked_record, "service_stop_order": stop_order, "from_release": baseline, "to_release": baseline + 1, "hosted": hosted_record,
             "marker": MARKER, "manifest_sha256": sha, "old_version": old_id, "current_version": new_id,
             "task_labels": [{"path": path, "name": name} for path, name in labels_before],
             "service_names": services_before,
