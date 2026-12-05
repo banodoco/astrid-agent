@@ -649,3 +649,49 @@ def test_skill_length_leaves_room_for_later_sections():
     actual = len(SKILL.read_text().splitlines())
     allowed = 120
     assert actual <= allowed, f'H3 skill has {actual} lines; allowed {allowed}'
+
+
+@pytest.mark.parametrize(("name", "frames", "holds"), [
+    ("exact-first-last", [0, 71], [[0, 1], [69, 72]]),
+    ("exact-mid-shot-still", [37], [[35, 39]]),
+])
+def test_exact_chunk_still_recipes_compile(name, frames, holds, tmp_path, monkeypatch):
+    from astrid.core.generation.templates import fill, find
+    from astrid.packs.h3_av.shared.generation import describe_capabilities
+
+    template = find(f"h3:{name}")
+    assets = {}
+    values = {"prompt": "The scene changes gradually, with quiet room tone."}
+    for index, hole in enumerate(template["template"]["holes"]):
+        key = hole["name"]
+        if key == "prompt":
+            continue
+        image = tmp_path / f"{key}.png"
+        Image.new("RGB", (1024, 576), (30 + index * 50, 90, 180)).save(image)
+        assets[key] = str(image)
+        values[key] = key
+    document = fill(template, [key + "=" + json.dumps(value) for key, value in values.items()])
+    observed = {}
+    real_build = entries.build_entry
+
+    def capture(*args, **kwargs):
+        built = real_build(*args, **kwargs)
+        observed["graph"] = built["workflow"].compile("api", run_inputs=built["bindings"])
+        observed["view"] = built["plan"]["resolved_job_view"]
+        return built
+
+    monkeypatch.setattr(entries, "build_entry", capture)
+    result = generate.video(entry="h3", placement="runpod", dry_run=True,
+                            request=_request_file(tmp_path, document), asset_map=assets)
+    assert result["status"] == "ready" and result["issues"] == [] and result["fixes"] == [], result
+    view = observed["view"]
+    assert view["delivered_frame_count"] == 72
+    assert not view.get("guides")
+    assert [row["requested_frame"] for row in view["stills"]] == frames
+    assert [row["delivered_hold"] for row in view["stills"]] == holds
+    assert all(row["hold"] == "chunk" for row in view["stills"])
+    assert view["delivered_ownership"]["audio_samples"] == {"protected": [], "generated": [[0, 144000]]}
+    graph = observed["graph"]
+    assert not any(node["class_type"] == "MiniMaxH3AddGuide" for node in graph.values())
+    assert any(node["class_type"] == "SamplerCustomAdvanced" for node in graph.values())
+    assert describe_capabilities()["place"]["limits"]["timeline_image_frame"]["status"] == "compiles"
