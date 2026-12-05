@@ -89,6 +89,7 @@ class _ProjectMedia:
 
 def test_h3_digest_handle_reaches_real_build_state_and_composition(tmp_path: Path, monkeypatch) -> None:
     from astrid.core.generation import entries
+    from astrid.core.generation.local_job import _admit_local_build
 
     source = tmp_path / "source-markers.mp4"
     _source_markers_and_pulse(source)
@@ -148,6 +149,10 @@ def test_h3_digest_handle_reaches_real_build_state_and_composition(tmp_path: Pat
         assert hashlib.sha256(graph_source.read_bytes()).hexdigest() == conform["output"]["sha256"]
         admission["build_state"] = state
 
+        job["execution_context"] = _admit_local_build(
+            built["transport"].build_commitment,
+            task="h3-handle-task", attempt="h3-handle-attempt",
+        )
         finished = engine.finish(job, [str(generated)])
         assert finished and Path(finished[0]).is_file()
         verify_path = job_dir / "h3" / "verify.json"

@@ -493,6 +493,24 @@ def contribution_receipt_labels(snapshot: Any, receipt: Mapping[str, Any] | None
     return labels
 
 
+def _socket_receipt_labels(snapshot: Any) -> dict[str, Any]:
+    """Read proof indexed by snapshot digest in the host's h3_av.testkit_proofs fact.
+
+    Each record supplies a receipt and an independently recorded expected
+    identity. Missing or invalid evidence leaves the combination untested.
+    """
+    extensions = getattr(facts(), 'extension_facts', {})
+    proofs = extensions.get('h3_av.testkit_proofs') if isinstance(extensions, Mapping) else None
+    proof = proofs.get(snapshot.digest) if isinstance(proofs, Mapping) else None
+    if isinstance(proof, Mapping):
+        try:
+            return contribution_receipt_labels(snapshot, proof.get('receipt'), expected=proof.get('expected'))
+        except (ValueError, TypeError):
+            # Proof labels are advisory. A bad receipt must not change admission.
+            pass
+    return contribution_receipt_labels(snapshot)
+
+
 IMAGE_REFERENCE_CAPACITY = _BUILDER_SLOT_VALUES["image"]
 VIDEO_REFERENCE_CAPACITY = _BUILDER_SLOT_VALUES["video"]
 CHARACTER_SWAP_REPOSITORY = "akatz-ai/MiniMax-H3-Character-Swap-LoRA"
@@ -1002,7 +1020,7 @@ def prepare_socket_assembly(snapshot: Any, job: Mapping[str, Any], *,
     parameters_by_owner: dict[str, Any] = {}
     assembly = {'arrangement': arrangement, 'frame_map': list(frame_map),
                 'lowerings': lowerings, 'mask_claims': mask_claims, 'parameters': parameters_by_owner,
-                'receipt_labels': contribution_receipt_labels(snapshot)}
+                'receipt_labels': _socket_receipt_labels(snapshot)}
     branches = _branch_specs(job.get('branches', ()))
     branch_ids = {row.get('id', f'branch-{index}') for index, row in enumerate(branches)}
     if any(row['encoder'] == 'FirstFrame' for row in branches):
