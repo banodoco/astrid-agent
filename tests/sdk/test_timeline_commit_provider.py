@@ -500,7 +500,7 @@ def test_bad_original_guard_with_distinct_head_stays_untyped():
     }) == 'unknown'
 
 
-def test_rebased_value_conflict_is_not_typed_as_dependency_movement():
+def test_rebased_value_conflict_is_typed_as_verified_movement():
     realm = DetachedRealm()
     base = copy.deepcopy(realm.head)
     command = realm.move()
@@ -520,7 +520,7 @@ def test_rebased_value_conflict_is_not_typed_as_dependency_movement():
     assert details['status'] == 'conflict'
     assert details['base'] == base and details['current'] == current
     assert details['conflicts'][0]['kind'] == 'value_conflict'
-    assert 'outcome' not in details
+    assert details['outcome'] == 'moved'
     assert realm.head == current and realm.accepted == before
 
 

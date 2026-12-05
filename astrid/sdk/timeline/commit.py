@@ -1480,10 +1480,10 @@ class RuntimeCommitService:
                             bindings = ({} if undo_of else rebase_patch(
                                 original, entries, head_bundle, load_boundary=patch_boundary))
                         except CommandError as exc:
-                            if exc.kind != 'dependency_changed':
+                            if exc.kind not in ('dependency_changed', 'value_conflict'):
                                 raise
-                            # Original execution succeeded at its base. This guard
-                            # failed against authenticated intervening publications.
+                            # Original execution succeeded at its base. The authenticated
+                            # intervening history proves that this rebase/field guard moved.
                             failure = _failure(exc.kind, str(exc), base, current,
                                                conflicts=[exc.to_json()],
                                                path=getattr(exc, 'path', ()), invalid=None)
@@ -1506,12 +1506,23 @@ class RuntimeCommitService:
                                             else 'dependency_changed')
                             raise
                     else:
-                        plan = replay(original, head_bundle, inverse_records=inverse_records,
-                                  intervening_records=[] if undo_of else _records(
-                                      entries, CommitRejected, base, current), closures=closures,
-                                  verified_media=verified_media, realm_id=context['realm_id'],
-                                  resolve_inputs=resolve_inputs, verified_producer=verified_producer,
-                                  commit_request=request, evaluated_head=current)
+                        try:
+                            plan = replay(original, head_bundle, inverse_records=inverse_records,
+                                          intervening_records=[] if undo_of else _records(
+                                              entries, CommitRejected, base, current), closures=closures,
+                                          verified_media=verified_media, realm_id=context['realm_id'],
+                                          resolve_inputs=resolve_inputs, verified_producer=verified_producer,
+                                          commit_request=request, evaluated_head=current)
+                        except CommandError as exc:
+                            if exc.kind != 'dependency_changed':
+                                raise
+                            # Original execution succeeded; the distinct current head and
+                            # authenticated intervening history prove this replay guard moved.
+                            failure = _failure(exc.kind, str(exc), base, current,
+                                               conflicts=[exc.to_json()],
+                                               path=getattr(exc, 'path', ()), invalid=None)
+                            failure['details']['outcome'] = 'moved'
+                            raise CommitRejected(failure) from exc
                 for record in plan.records:
                     if record['command']['op'] == 'timeline.inverse' and undo_steps is not None:
                         record['command']['args']['steps'] = copy.deepcopy(undo_steps)
