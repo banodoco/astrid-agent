@@ -1438,6 +1438,10 @@ class TimelineSession:
         external_close = None
         with _retry_outbox_locks(self.outbox, flight.get("pending_path")):
             state = self._state()
+            if dry_run and flight.get("pending_id") is not None and state["flight"] != flight:
+                # Returning a late saved preview would let its caller replace
+                # the completed lease result during presentation enrichment.
+                raise _OutboxChanged("saved preview changed during this send; inspect or retry the saved record")
             # A duplicate send may finish after another send acknowledged this
             # prefix and even started the next flight. Its response is read-only.
             if state["flight"] == flight:
