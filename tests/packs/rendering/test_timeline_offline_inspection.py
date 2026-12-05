@@ -273,3 +273,12 @@ def test_cli_does_not_bootstrap_runtime_and_errors_stay_small(tmp_path, monkeypa
     assert json.loads(output)["data"]["records"][0]["frame"] == 4
     assert dispatch._dispatch_timelines(["inspect", "--manifest", str(manifest), "--bogus", "x" * 10000]) == 2
     assert len(capsys.readouterr().out.encode()) < 1024
+
+
+def test_inspect_old_paired_surface_bundle(tmp_path):
+    manifest, _ = make_bundle(tmp_path, legacy=True, extra={"static_surface": {
+        "schema": "astrid.timeline-static-surface.v2", "mode": "paired_rows",
+        "rows": [{"index": 1, "card_ids": ["frame-000000000"], "input_tracks": ["picture"]}],
+    }})
+    result = inspect_filmstrip(manifest, section="summary")
+    assert result["ok"]
