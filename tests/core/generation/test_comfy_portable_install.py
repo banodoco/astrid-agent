@@ -196,6 +196,36 @@ def test_refused_offer_writes_nothing(tmp_path, case, reason):
         assert (destination / "notes.txt").read_text(encoding="utf-8") == "My personal notes.\n"
 
 
+def test_changed_destination_needs_fresh_consent_before_any_write(tmp_path, case):
+    other = case.destination.parent / "Another Portable"
+    before = snapshot(tmp_path)
+    offer = portable.build_offer(other, **case.kwargs)
+    assert offer["status"] == "offered"
+    assert offer["offer_sha256"] != case.consent
+    with pytest.raises(portable.PortableError) as error:
+        portable.install_portable(other, case.consent, steps=case.fake.steps, **case.kwargs)
+    assert error.value.code == "consent_mismatch"
+    assert snapshot(tmp_path) == before
+    assert case.fake.work_calls == (0, 0)
+
+
+def test_missing_release_refusal_independent_of_production_pin(tmp_path, case):
+    # This negative must remain executable after a real production pin lands.
+    missing = {**case.pin, "release": None}
+    before = snapshot(tmp_path)
+    offer = portable.build_offer(case.destination, **{**case.kwargs, "pin": missing})
+    assert offer["status"] == "refused"
+    assert offer["refusal"]["code"] == "no_verified_release"
+    with pytest.raises(portable.PortableError) as error:
+        portable.install_portable(
+            case.destination, offer["offer_sha256"], steps=case.fake.steps,
+            **{**case.kwargs, "pin": missing},
+        )
+    assert error.value.code == "no_verified_release"
+    assert snapshot(tmp_path) == before
+    assert case.fake.work_calls == (0, 0)
+
+
 def test_full_install_has_receipt_correct_paths_and_no_archive(case):
     progress = []
     result = apply(case, progress=lambda *event: progress.append(event))
