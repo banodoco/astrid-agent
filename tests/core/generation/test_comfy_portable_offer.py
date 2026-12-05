@@ -84,19 +84,47 @@ def offer_for(tmp_path, machine, pin):
     return offer_for
 
 
-def test_shipped_pin_refuses(machine, offer_for):
+def test_shipped_pin_matches_hosted_receipt(machine, offer_for):
+    # Actual official archive receipt: GitHub Actions 47575105467 (windows-2025).
+    # All offer/consent checks below still use the CPU-only fake host.
     shipped = load_pin()
     assert shipped == {
         "schema": "astrid.comfy-portable-pin.v1",
         "platform": "win32",
         "supported_gpu_patterns": [r"RTX (20|30|40|50)\d\d"],
-        "release": None,
-        "note": (
-            "No release is pinned until its URL, size and SHA-256 are taken from the official "
-            "release page (plan 94, ER-L0). Until then the install refuses."
-        ),
+        "release": {
+            "tag": "v0.46.0",
+            "url": "https://github.com/Comfy-Org/ComfyUI/releases/download/v0.46.0/ComfyUI_windows_portable_nvidia.7z",
+            "archive_name": "ComfyUI_windows_portable_nvidia.7z",
+            "archive_format": "7z",
+            "archive_bytes": 2085169944,
+            "archive_sha256": "6a5255c7ec01fdc54bdbd8e4507073cf6acda2fbeea74ae1829a50681af5fac6",
+            "extracted_bytes": 4568135813,
+            "estimated_minutes": 2,
+            "inner_directory": "ComfyUI_windows_portable",
+            "required_files": ["python_embeded/python.exe","ComfyUI/main.py","run_nvidia_gpu.bat"],
+            "start_script": "run_nvidia_gpu.bat",
+            "launch_args": ["--windows-standalone-build"],
+        },
+        "note": "Official ComfyUI x64 NVIDIA Portable archive verified and unpacked without launching on hosted windows-2025 CPU, Actions run 47575105467. Estimated minutes are rounded up from the observed hosted download and unpack receipt; actual desktop time varies. Real Windows 11 desktop install remains unqualified.",
     }
     offer = offer_for(pin=shipped)
+    assert offer["status"] == "offered"
+    assert offer["release"] == "v0.46.0"
+    assert offer["download_bytes"] == 2085169944
+    assert offer["installed_bytes"] == 4568135813
+    assert offer["peak_bytes"] == 7727047581
+    assert offer["minutes"] == 2
+    assert not machine.destination.exists()
+
+
+def test_missing_release_pin_refuses(tmp_path, machine, offer_for):
+    # Preserve the original unpinned refusal independently of the shipped release.
+    unpinned = {**load_pin(), "release": None}
+    path = tmp_path / "unpinned.json"
+    path.write_text(json.dumps(unpinned), encoding="utf-8")
+    assert load_pin(path) == unpinned
+    offer = offer_for(pin=unpinned)
     assert offer["refusal"]["code"] == "no_verified_release"
     assert offer["release"] is None
     assert offer["download_bytes"] is None
@@ -149,19 +177,25 @@ def test_load_valid_pin_and_peak(tmp_path, pin):
 @pytest.mark.parametrize("kind", ["rtx5070ti", "rtx4090"])
 def test_offered_exact_consent(machine, pin, offer_for, kind):
     gpu = fake_gpu(kind)
-    offer = offer_for(gpu=gpu)
-    expected_peak = 13_000_000_000 + MARGIN_BYTES
+    expected_margin = 1 << 30
+    expected_peak = 13_000_000_000 + expected_margin
     identity = {
+        "schema": "astrid.comfy-install-consent.v2",
         "destination": str(machine.destination),
-        "release": "test-release",
-        "archive_sha256": "a" * 64,
+        "release": copy.deepcopy(pin["release"]),
         "platform": "win32",
+        "gpu_devices": list(gpu["devices"]),
+        "download_bytes": 4_000_000_000,
+        "installed_bytes": 9_000_000_000,
         "peak_bytes": expected_peak,
-        "gpu_devices": gpu["devices"],
+        "margin_bytes": expected_margin,
+        "minutes": 15,
+        "cost_usd": 0,
     }
     digest = hashlib.sha256(
         json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
+    offer = offer_for(gpu=gpu)
     assert offer == {
         "schema": "astrid.comfy-install-offer.v1",
         "status": "offered",
