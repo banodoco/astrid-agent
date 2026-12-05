@@ -252,7 +252,7 @@ def test_check_labels_parser_and_helper_preserve_existing_layer_order() -> None:
     assert check.labels is True
 
     visualize = parser.parse_args([
-        "visualize", "--view", "motion", "--layer", "motion,labels",
+        "visualize", "--preset", "motion", "--layer", "motion,labels",
         "--layer", "contact", "--labels",
     ])
     assert visualize.labels is True
