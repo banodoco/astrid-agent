@@ -824,6 +824,7 @@ def test_generated_audio_rejects_truncation_beyond_40hz_rounding():
 def test_silent_character_swap_source_delivers_implicit_and_explicit_audio(tmp_path, explicit_fixed):
     import subprocess
     from PIL import Image
+    from astrid.core.execution.build_commitment import retain_context
     from astrid.packs.h3_av.shared.compose import compose_candidate, _decode_exact_pcm
     from astrid.packs.h3_av.shared.prepare import prepare_request
     from tests.packs.h3_av.test_moving_masks import _fixtures
@@ -895,7 +896,10 @@ def test_silent_character_swap_source_delivers_implicit_and_explicit_audio(tmp_p
         stride = channels * 2
         expected = expected[:24000 * stride] + fixed_pcm[:10000 * stride] + expected[34000 * stride:]
     assert delivered == expected
-    settled = hooks.after_outputs(tmp_path / "hook", {}, {}, [str(generated)], engine=comfyui_facts())
+    admitted = retain_context({"build_commitment": built["transport"].build_commitment},
+                              task_id="task", attempt_id="attempt")
+    settled = hooks.after_outputs(tmp_path / "hook", {}, {}, [str(generated)], engine=comfyui_facts(),
+                                  execution_context=admitted.for_role("vibecomfy_run:0"))
     settled_pcm, settled_channels = _decode_exact_pcm(Path(settled[0]))
     assert settled_channels == channels
     assert settled_pcm == expected
