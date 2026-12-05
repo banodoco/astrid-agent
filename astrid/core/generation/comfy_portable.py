@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -32,6 +33,7 @@ MARGIN_BYTES = 1 << 30
 _PIN_SCHEMA = "astrid.comfy-portable-pin.v1"
 _OFFER_SCHEMA = "astrid.comfy-install-offer.v1"
 _JOURNAL_SCHEMA = "astrid.comfy-install-journal.v1"
+_ATTACHMENT_SCHEMA = "astrid.comfy-attachment.v1"
 _REQUIRED = {"python_embeded/python.exe", "ComfyUI/main.py"}
 _SUPPORTED = "a computer with an NVIDIA RTX 20, 30, 40 or 50 series card, or your own running ComfyUI"
 
@@ -270,9 +272,22 @@ def destination_state(destination):
     return "foreign"
 
 
+def _digest(identity):
+    return hashlib.sha256(
+        json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
 def build_offer(destination, *, pin=None, platform=None, gpu=None,
                 disk_usage=shutil.disk_usage, environ=None):
     """Construct a consent offer or the first applicable refusal. Never write."""
+    offer, _ = _build_offer(destination, pin=pin, platform=platform, gpu=gpu,
+                            disk_usage=disk_usage, environ=environ)
+    return offer
+
+
+def _build_offer(destination, *, pin, platform, gpu, disk_usage, environ, consent=None):
+    """Return the current offer and the historical journal identity, never consent."""
     pin = load_pin() if pin is None else _validate_pin(pin)
     platform = sys.platform if platform is None else platform
     environ = os.environ if environ is None else environ
@@ -299,22 +314,39 @@ def build_offer(destination, *, pin=None, platform=None, gpu=None,
 
         gpu = gpu_environment.detect_nvidia()
     devices = list(gpu.get("devices", [])) if gpu is not None else []
-    identity = {
+    # The v1 digest is useful solely to recognize a historical journal whose
+    # separately recorded full release still matches. It cannot authorize apply.
+    legacy_digest = _digest({
         "destination": str(destination),
         "release": offer["release"],
         "archive_sha256": release["archive_sha256"] if release is not None else None,
         "platform": platform,
         "peak_bytes": peak,
         "gpu_devices": devices,
-    }
-    offer["offer_sha256"] = hashlib.sha256(
-        json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
+    })
+    offer["offer_sha256"] = _digest({
+        "schema": "astrid.comfy-install-consent.v2",
+        "destination": str(destination),
+        "release": release,
+        "platform": platform,
+        "gpu_devices": devices,
+        "download_bytes": offer["download_bytes"],
+        "installed_bytes": offer["installed_bytes"],
+        "peak_bytes": peak,
+        "margin_bytes": MARGIN_BYTES,
+        "minutes": offer["minutes"],
+        "cost_usd": offer["cost_usd"],
+    })
+    # Compare the stable scope before consulting destination state, measuring
+    # free space, verifying a completed tree or invoking any install step.
+    # The selected GPU observation above is required to compute that scope.
+    if consent is not None and consent != offer["offer_sha256"]:
+        raise PortableError("consent_mismatch")
 
     def refuse(code, message, works):
         offer["status"] = "refused"
         offer["refusal"] = {"code": code, "message": message, "works": works}
-        return offer
+        return offer, legacy_digest
 
     if platform != "win32":
         works = (
@@ -340,7 +372,7 @@ def build_offer(destination, *, pin=None, platform=None, gpu=None,
             "No verified official ComfyUI Portable release is pinned.",
             "Use your own running ComfyUI, or wait for a verified official Portable release.",
         )
-    if not destination.is_absolute() or destination.is_file():
+    if not destination.is_absolute() or ".." in destination.parts or destination.is_file():
         return refuse(
             "destination_invalid",
             f"The destination must be an absolute folder path, not a file: {destination}",
@@ -361,15 +393,17 @@ def build_offer(destination, *, pin=None, platform=None, gpu=None,
             return refuse(exc.code, str(exc), "Keep the existing folder and choose another destination.")
         if journal is None:
             return refuse("destination_changed", "The install journal disappeared.", "Retry the offer.")
+        try:
+            _validate_journal(journal, offer, release, legacy_digest)
+        except PortableError as exc:
+            return refuse(exc.code, str(exc), "Keep the existing folder and choose another destination.")
         done = _work_bytes(destination)
         offer["resume"] = {"phase": journal.get("phase"), "done_bytes": done}
-        # Space already occupied by this attempt is not required a second time.
-        # The consent identity above continues to use the original full peak.
+        # Only matching, journal-owned work may reduce remaining free space.
+        # Neither remaining space nor progress changes the original consent.
         offer["peak_bytes"] = max(0, peak - done)
         if (
             journal.get("phase") == "complete"
-            and journal.get("offer_sha256") == offer["offer_sha256"]
-            and journal.get("release") == release
             and not _required_missing(destination / release["inner_directory"], pin)
         ):
             offer["state"] = "complete"
@@ -386,24 +420,30 @@ def build_offer(destination, *, pin=None, platform=None, gpu=None,
             f"Only {offer['free_bytes']} bytes are free; {offer['peak_bytes']} bytes are needed at the peak.",
             "Free enough disk space or choose a folder on a drive with enough space.",
         )
-    return offer
+    return offer, legacy_digest
 
 
-def _validate_journal(journal, offer, release):
+def _validate_journal(journal, offer, release, legacy_digest):
+    """Validate custody; return whether a recognized v1 journal needs renewal."""
     if journal is None:
-        return
-    if journal.get("offer_sha256") != offer["offer_sha256"]:
-        raise PortableError("consent_mismatch")
+        return False
+    # A different descriptor cannot redirect repair/cleanup, even when the
+    # person freshly confirms that new offer. Preserve the old installation.
     if (
-        # The offer identity predates this installer and does not include these
-        # layout details. The journal's release descriptor binds custody so a
-        # changed pin cannot redirect repair or cleanup onto someone else's data.
         journal.get("release") != release
         or journal.get("phase") not in ("started", "downloaded", "extracted", "complete")
         or type(journal.get("renaming")) is not bool
         or (journal["renaming"] and journal["phase"] != "downloaded")
     ):
         raise PortableError("destination_changed", "The install journal has changed.")
+    digest = journal.get("offer_sha256")
+    if digest == offer["offer_sha256"]:
+        return False
+    if digest == legacy_digest:
+        # This is historical custody only, not approval: install_portable has
+        # already required the current full-scope digest before reaching here.
+        return True
+    raise PortableError("consent_mismatch", "The install journal belongs to a different offer.")
 
 
 def _check_final_root(journal, root, staged_root, pin, steps):
@@ -443,11 +483,13 @@ def install_portable(destination, consent, *, pin=None, steps, platform=None, gp
     """Apply one exact offer, resuming only work owned by its destination journal."""
     if consent is None:
         raise PortableError("consent_required")
-    pin = load_pin() if pin is None else _validate_pin(pin)
-    offer = build_offer(destination, pin=pin, platform=platform, gpu=gpu,
-                        disk_usage=disk_usage, environ=environ)
-    if not isinstance(consent, str) or consent != offer["offer_sha256"]:
+    if not isinstance(consent, str):
         raise PortableError("consent_mismatch")
+    pin = load_pin() if pin is None else _validate_pin(pin)
+    offer, legacy_digest = _build_offer(
+        destination, pin=pin, platform=platform, gpu=gpu,
+        disk_usage=disk_usage, environ=environ, consent=consent,
+    )
     if offer["status"] == "refused":
         raise PortableError(offer["refusal"]["code"], offer["refusal"]["message"])
 
@@ -462,7 +504,7 @@ def install_portable(destination, consent, *, pin=None, steps, platform=None, gp
     staged_root = staging / release["inner_directory"]
     _check_layout(destination, release)
     journal = _read_journal(destination)
-    _validate_journal(journal, offer, release)
+    _validate_journal(journal, offer, release, legacy_digest)
     _check_final_root(journal, root, staged_root, pin, steps)
     resumed_from = journal["phase"] if journal is not None else None
     kept_previous = None
@@ -492,7 +534,7 @@ def install_portable(destination, consent, *, pin=None, steps, platform=None, gp
     try:
         _check_layout(destination, release)
         locked_journal = _read_journal(destination)
-        _validate_journal(locked_journal, offer, release)
+        renew_journal = _validate_journal(locked_journal, offer, release, legacy_digest)
         _check_final_root(locked_journal, root, staged_root, pin, steps)
         if journal is not None and locked_journal is None:
             raise PortableError("destination_changed", "The install journal disappeared.")
@@ -513,6 +555,15 @@ def install_portable(destination, consent, *, pin=None, steps, platform=None, gp
         if journal["phase"] == "complete":
             if not _required_missing(root, pin) and not steps.missing(root, pin):
                 return result("already_installed")
+
+        if renew_journal:
+            # Fresh v2 consent and matching historical custody were checked
+            # before the lock and again under it. Keep all journal fields and
+            # verified progress, changing only the authorization identity.
+            journal = {**journal, "offer_sha256": consent}
+            _write_journal(journal_path, journal)
+
+        if journal["phase"] == "complete":
             kept_previous = _preserve_broken(root)
             advance("started")
 
@@ -565,6 +616,150 @@ def install_portable(destination, consent, *, pin=None, steps, platform=None, gp
 
 
 
+def _attachment_path(destination):
+    destination = Path(destination)
+    metadata = destination / ".astrid-install"
+    path = metadata / "attachment.json"
+    for directory in (destination, metadata):
+        if not directory.is_absolute() or _redirected(directory) or (directory.exists() and not directory.is_dir()):
+            raise PortableError("attachment_changed", "The attachment folder changed.")
+    for file in (path, metadata / "lock"):
+        if _redirected(file) or (file.exists() and (not file.is_file() or file.stat().st_nlink != 1)):
+            raise PortableError("attachment_changed", "The attachment record changed.")
+    return path
+
+
+def _attachment_digest(receipt):
+    content = {key: value for key, value in receipt.items() if key not in ("phase", "sha256")}
+    return hashlib.sha256(json.dumps(content, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def _read_attachment(destination):
+    from astrid.core.contracts.errors import AstridError
+    from astrid.core.generation import settings, targets
+
+    path = _attachment_path(destination)
+    try:
+        receipt = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise PortableError("attachment_changed", "The attachment record cannot be read.") from exc
+    try:
+        if (
+            receipt["schema"] != _ATTACHMENT_SCHEMA
+            or receipt["phase"] not in ("prepared", "attached", "restoring", "restored")
+            or receipt["destination"] != str(destination)
+            or receipt["config_path"] != str(targets.config_path().absolute())
+            or receipt["sha256"] != _attachment_digest(receipt)
+        ):
+            raise ValueError("attachment identity changed")
+        for name in ("previous", "replacement"):
+            pair = receipt[name]
+            if set(pair) != {"target", "placement"}:
+                raise ValueError("invalid attachment pair")
+            targets.target_from_snapshot(pair["target"])
+            settings.validate_document({"placement": pair["placement"]})
+    except (KeyError, TypeError, ValueError, AstridError) as exc:
+        raise PortableError("attachment_changed", "The attachment record does not match this user and install.") from exc
+    return receipt
+
+
+def _write_attachment(destination, receipt, phase):
+    # The existing durable writer also syncs the containing directory. Keep
+    # this receipt separate from C1's install/consent journal and its phases.
+    from astrid.core.foundation.atomic_io import write_json_atomic
+
+    record = {**receipt, "phase": phase}
+    write_json_atomic(_attachment_path(destination), record)
+    return record
+
+
+def _attachment_pair(client=None):
+    from astrid.core.generation import settings, targets
+
+    # Observing prior absence must neither import legacy defaults nor mistake
+    # an unavailable Runtime for an empty setting.
+    try:
+        snapshot = settings.read_snapshot(client)
+    except Exception as exc:
+        raise PortableError("attachment_unavailable", "The Runtime placement could not be read; your choices were kept.") from exc
+    if snapshot.source != "runtime":
+        raise PortableError("attachment_unavailable", "The Runtime must be reachable to preserve your previous choice.")
+    return {"target": targets.target_snapshot(), "placement": copy.deepcopy(snapshot.content["placement"])}
+
+
+def _require_attachment_pair(receipt, pair, *, exact=None):
+    if exact is not None:
+        matches = pair == receipt[exact]
+    else:
+        matches = all(pair[key] in (receipt["previous"][key], receipt["replacement"][key])
+                      for key in ("target", "placement"))
+    if not matches:
+        raise PortableError("attachment_choice_changed", "Your target or placement changed after this attachment; that later choice was kept.")
+
+
+def _undo_command(destination, receipt):
+    argv = ["astrid", "generate", "install-comfyui", "--destination", str(destination),
+            "--restore", receipt["sha256"]]
+    if os.name == "nt":
+        # PowerShell literal paths also handle spaces and apostrophes.
+        argv[4] = "'" + argv[4].replace("'", "''") + "'"
+        return " ".join(argv)
+    return shlex.join(argv)
+
+
+def _restore_attachment_pair(destination, receipt, client=None, *, keep_later=False):
+    from astrid.core.generation import settings, targets
+
+    current = _attachment_pair(client)
+    if not keep_later:
+        _require_attachment_pair(receipt, current)
+    receipt = _write_attachment(destination, receipt, "restoring")
+    before, after = receipt["previous"], receipt["replacement"]
+    # Reverse the two writes. Each owner rechecks its component at commit;
+    # a crash or a transport failure leaves this same receipt for retry.
+    if current["placement"] == after["placement"] and current["placement"] != before["placement"]:
+        settings.restore_placement(before["placement"], after["placement"], client)
+    current = _attachment_pair(client)
+    if not keep_later:
+        _require_attachment_pair(receipt, current)
+    if current["target"] == after["target"] and current["target"] != before["target"]:
+        targets.restore_target_snapshot(before["target"], after["target"])
+    _require_attachment_pair(receipt, _attachment_pair(client), exact="previous")
+    return _write_attachment(destination, receipt, "restored")
+
+
+def restore_attachment(destination, token, *, client=None):
+    """Run the printed undo after process exit, restoring only this saved pair."""
+    destination = Path(destination).expanduser().absolute()
+    receipt = _read_attachment(destination)
+    if receipt is None or token != receipt["sha256"]:
+        raise PortableError("attachment_changed", "The saved attachment does not match this restore command.")
+    current = _attachment_pair(client)
+    recovering = receipt["phase"] in ("prepared", "restoring")
+    if not recovering:
+        _require_attachment_pair(receipt, current, exact="previous" if receipt["phase"] == "restored" else None)
+    if receipt["phase"] != "restored":
+        try:
+            with FileLock(str(_attachment_path(destination).parent / "lock"), timeout=0):
+                receipt = _read_attachment(destination)
+                if receipt is None or token != receipt["sha256"]:
+                    raise PortableError("attachment_changed")
+                receipt = _restore_attachment_pair(destination, receipt, client, keep_later=recovering)
+        except Timeout as exc:
+            raise PortableError("install_in_progress") from exc
+        except PortableError:
+            raise
+        except Exception as exc:
+            raise PortableError("attachment_recovery_required", f"Restore was interrupted; retry {_undo_command(destination, receipt)}") from exc
+    from astrid.core.generation import targets
+
+    previous = targets.target_from_snapshot(receipt["previous"]["target"])
+    return {"status": "restored", "target": previous.as_dict() if previous else None,
+            "placement": receipt["previous"]["placement"]}
+
+
 def attach_installation(result: InstallResult, *, pin=None, port=8188, client=None):
     """Select a finished Portable install without starting it or probing it."""
     from astrid.core.generation import settings, targets
@@ -586,9 +781,16 @@ def attach_installation(result: InstallResult, *, pin=None, port=8188, client=No
     if release["tag"] != result["release"]:
         raise PortableError("pin_invalid", "The pin does not describe the installed release.")
 
-    previous = targets.read_target()
-    previous_target = previous.as_dict() if previous is not None else None
-    previous_placement = settings.placement_default(client)
+    root = Path(result["root"]).absolute()
+    destination = root.parents[len(PurePosixPath(release["inner_directory"]).parts) - 1]
+    if (root != destination / release["inner_directory"] or comfy_dir != root / "ComfyUI"
+            or python != root / "python_embeded" / "python.exe"):
+        raise PortableError("not_installed", "The installed paths do not match the Portable layout.")
+    path = _attachment_path(destination)
+    receipt = _read_attachment(destination)
+    current = _attachment_pair(client)
+    previous_pair = receipt["previous"] if receipt is not None else current
+    previous = targets.target_from_snapshot(previous_pair["target"])
     endpoint = f"http://127.0.0.1:{port}"
     script = str(Path(result["root"]) / release["start_script"])
     record = targets.TargetRecord(
@@ -607,15 +809,56 @@ def attach_installation(result: InstallResult, *, pin=None, port=8188, client=No
         prefer="attached" if previous is not None and previous.prefer is not None else None,
     )
     record = targets.normalize_target(record)
-    if previous != record:
-        targets.save_target(record)
-    placement = settings.set_placement(endpoint, client)["placement"]
+    replacement = {"target": targets.target_snapshot_after_save(record, previous_pair["target"]),
+                   "placement": settings.attached_placement(endpoint, previous_pair["placement"])}
+    if receipt is not None:
+        if replacement != receipt["replacement"]:
+            raise PortableError("attachment_changed", "This install already has a different attachment receipt.")
+        if receipt["phase"] in ("attached", "restored"):
+            _require_attachment_pair(receipt, current,
+                                     exact="replacement" if receipt["phase"] == "attached" else "previous")
+    if receipt is None or receipt["phase"] != "attached":
+        path.parent.mkdir(exist_ok=True)
+        try:
+            with FileLock(str(path.parent / "lock"), timeout=0):
+                locked = _read_attachment(destination)
+                if locked != receipt:
+                    raise PortableError("attachment_changed", "The attachment record changed; retry.")
+                if receipt is None:
+                    if _attachment_pair(client) != previous_pair:
+                        raise PortableError("attachment_choice_changed", "Your previous choice changed; retry attachment.")
+                    receipt = {"schema": _ATTACHMENT_SCHEMA, "destination": str(destination),
+                               "config_path": str(targets.config_path().absolute()),
+                               "previous": previous_pair, "replacement": replacement}
+                    receipt["sha256"] = _attachment_digest(receipt)
+                    receipt = _write_attachment(destination, receipt, "prepared")
+                else:
+                    # Recover a process exit/failed undo first. Never recapture
+                    # a partly written pair as the user's original choice.
+                    receipt = _restore_attachment_pair(destination, receipt, client, keep_later=True)
+                    receipt = _write_attachment(destination, receipt, "prepared")
+                try:
+                    if previous_pair["target"] != replacement["target"]:
+                        targets.save_target(record, expected_snapshot=previous_pair["target"])
+                    with settings.expect_placement(previous_pair["placement"]):
+                        settings.set_placement(endpoint, client)
+                    _require_attachment_pair(receipt, _attachment_pair(client), exact="replacement")
+                    receipt = _write_attachment(destination, receipt, "attached")
+                except Exception as exc:
+                    try:
+                        _restore_attachment_pair(destination, receipt, client, keep_later=True)
+                    except Exception as recovery:
+                        raise PortableError("attachment_recovery_required",
+                                            f"Attachment stopped; recover with {_undo_command(destination, receipt)}") from recovery
+                    raise PortableError("attachment_failed", "Attachment stopped and your previous choice was restored. Retry the confirmed install to attach it.") from exc
+        except Timeout as exc:
+            raise PortableError("install_in_progress") from exc
     return {
         "target": record.as_dict(),
-        "placement": placement,
-        "previous_target": previous_target,
-        "previous_placement": previous_placement,
-        "undo": "astrid generate settings unset placement",
+        "placement": replacement["placement"],
+        "previous_target": previous.as_dict() if previous is not None else None,
+        "previous_placement": previous_pair["placement"],
+        "undo": _undo_command(destination, receipt),
         "start": {
             "who": "person",
             "script": script,
@@ -808,13 +1051,21 @@ def main(parsed, *, steps=None, stderr=None):
     stderr = sys.stderr if stderr is None else stderr
     destination = parsed.destination
     try:
+        if getattr(parsed, "restore", None) is not None:
+            restored = restore_attachment(destination, parsed.restore)
+            print(json.dumps(restored) if parsed.json else "Your previous target and placement are restored. The Portable install was kept.")
+            return 0
         # Keep the offer, installer and attachment on the same release pin.
         pin = load_pin()
         options = {"pin": pin, "disk_usage": shutil.disk_usage}
-        offer = build_offer(destination, **options)
         if parsed.apply is None:
+            offer = build_offer(destination, **options)
             print(json.dumps(offer) if parsed.json else render_offer(offer))
             return 0 if offer["status"] == "offered" else 2
+        # Use the same consent gate as the installer before inspecting the
+        # destination for progress/display (C1's validated offer producer).
+        offer, _ = _build_offer(destination, **options, platform=None, gpu=None,
+                                environ=None, consent=parsed.apply)
 
         def progress(stage, done, total):
             if stage == "download":
@@ -863,7 +1114,7 @@ def main(parsed, *, steps=None, stderr=None):
         print(f"Endpoint: {payload['endpoint']}.")
         print(f"Previous install kept: {payload['kept_previous'] or 'none'}.")
         print(f"Previous target: {json.dumps(payload['previous_target'])}.")
-        print(f"Undo: {payload['undo']}.")
+        print(f"Undo: {payload['undo']}")
         print(payload["next_action"]["text"])
         print(f"Then: {payload['then']}")
     return 0
