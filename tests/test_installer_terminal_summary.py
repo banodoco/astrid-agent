@@ -198,7 +198,7 @@ def test_activation_observes_registration_without_failing_on_observation_error(t
         service=SimpleNamespace(login_service_exists=observe),
         register=lambda *_: calls.append("register"),
         start=lambda *_: calls.append("start"),
-        verify=lambda *_: calls.append("verify"),
+        verify=lambda *_, **_kwargs: calls.append("verify"),
     )
     installer = Installer(tmp_path / "root", tmp_path / "data", backend)
     installer._activate(object(), "realm")

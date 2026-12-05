@@ -15,7 +15,7 @@ def managed_runtime_lifecycle(*, action: str, source_checkout: Path, data_root: 
 
     from .app_update import locked
     from .backend import Backend
-    from .core import absolute, current, pending_transaction, read_json
+    from .core import RUNTIME_READY_TIMEOUT, absolute, current, pending_transaction, read_json
     from .installation import adopt_if_handed_off
     from .service import LABEL, install_selection, installer_lock_path
 
@@ -94,7 +94,7 @@ def managed_runtime_lifecycle(*, action: str, source_checkout: Path, data_root: 
             if observed is not None and observed.get("birth_id") == birth:
                 # Never replace a live owner as a side effect of `up`.
                 try:
-                    backend.verify(version, data, realm_id, timeout=180)
+                    backend.verify(version, data, realm_id, timeout=RUNTIME_READY_TIMEOUT)
                 except Exception as exc:
                     from .core import VerificationError
                     if not isinstance(exc, VerificationError):
@@ -128,7 +128,7 @@ def managed_runtime_lifecycle(*, action: str, source_checkout: Path, data_root: 
             log_offset = 0
         backend.start(version, data)
         try:
-            backend.verify(version, data, realm_id, timeout=180,
+            backend.verify(version, data, realm_id, timeout=RUNTIME_READY_TIMEOUT,
                            pre_update_instance_id=old_id if action == "restart" else None,
                            log_offset=log_offset)
         except Exception as exc:

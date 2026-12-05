@@ -224,7 +224,7 @@ def test_reinstall_without_sandbox_rewrites_setting_after_sandbox_install(tmp_pa
         backend.runtime = runtime
         backend.register = lambda *_args: None
         backend.start = lambda *_args: None
-        backend.verify = lambda *_args: None
+        backend.verify = lambda *_args, **_kwargs: None
         backend.sync_skills = lambda *_args: None
         backend.finish = lambda *_args: None
         backend.open = lambda: None
@@ -254,6 +254,36 @@ def test_upgrade_runs_skills_sync_after_verify(tmp_path):
     assert names.index("stage") < names.index("validate_candidate") < names.index("stop")
     assert names.index("stop") < names.index("backup") < names.index("upgrade")
     assert names.index("upgrade") < names.index("verify") < names.index("sync_skills") < names.index("finish")
+
+
+@pytest.mark.parametrize("operation", ["fresh", "update", "repair-restart"])
+def test_starting_a_version_waits_as_long_as_runtime_up_for_readiness(tmp_path, operation):
+    from astrid.installer.core import RUNTIME_READY_TIMEOUT
+
+    if operation == "fresh":
+        root, data = tmp_path / "program", tmp_path / "data"
+        backend = LifecycleBackend(root, data)
+    else:
+        root, data, _old, backend = _installed_lifecycle_backend(tmp_path, release=10)
+    timeouts = []
+
+    def verify(version, workspace, realm_id, *, timeout=90, **_kwargs):
+        backend.calls.append(("verify", version, workspace, realm_id))
+        timeouts.append(timeout)
+        if operation == "repair-restart" and len(timeouts) == 1:
+            raise VerificationError("restart required")
+
+    backend.verify = verify
+    if operation == "update":
+        Installer(root, data, backend, say=lambda _line: None).run("update", {"release": 11})
+    else:
+        Installer(root, data, backend, say=lambda _line: None).run("install", {"release": 10})
+
+    assert RUNTIME_READY_TIMEOUT == 180
+    # A repair first probes the running version briefly; every verify after a
+    # start waits as long as `astrid-runtime up/restart` does.
+    started = timeouts[1:] if operation == "repair-restart" else timeouts
+    assert started and set(started) == {RUNTIME_READY_TIMEOUT}
 
 
 def test_staged_journal_publication_failure_keeps_old_owner_running(tmp_path):
@@ -725,7 +755,7 @@ def test_newer_release_keeps_shared_transaction_safety(tmp_path, failure):
     else:
         verification_attempts = []
 
-        def fail_candidate_once(_version, _data, _realm_id):
+        def fail_candidate_once(_version, _data, _realm_id, **_kwargs):
             verification_attempts.append(True)
             if len(verification_attempts) == 1:
                 raise VerificationError("candidate did not become ready")
@@ -1924,7 +1954,7 @@ def test_installer_cli_recovers_realm_restore_gap_through_real_c1(tmp_path, monk
     ready = []
     fresh_backend.register = lambda version, _data: ready.append(("register", version.root.name))
     fresh_backend.start = lambda version, _data: ready.append(("start", version.root.name))
-    fresh_backend.verify = lambda version, _data, realm_id: ready.append(("verify", realm_id))
+    fresh_backend.verify = lambda version, _data, realm_id, **_kwargs: ready.append(("verify", realm_id))
     pending = {
         "format": "astrid-install-update/v1", "operation_id": "a" * 32,
         "transaction_kind": "migration", "step": "recovering", "data_root": str(data),
@@ -2170,7 +2200,7 @@ def test_real_c1_post_stop_failure_retries_fence_before_old_activation(tmp_path,
     backend.backup = lambda *_: pytest.fail("failed stop cannot start backup")
     backend.register = lambda previous, _: activated.append(("register", previous))
     backend.start = lambda previous, _: activated.append(("start", previous))
-    backend.verify = lambda previous, *_: activated.append(("verify", previous))
+    backend.verify = lambda previous, *_, **_kwargs: activated.append(("verify", previous))
     backend.finish = lambda *_: pytest.fail("failed update cannot finish")
     with pytest.raises(RuntimeOperationError) as raised:
         Installer(root, data, backend, say=lambda _: None).run("update", {})
@@ -2573,7 +2603,7 @@ def test_ordinary_update_applies_saved_skill_policy(tmp_path, monkeypatch, reque
     monkeypatch.setattr(env.backend, "stop", lambda *_: None)
     monkeypatch.setattr(env.backend, "register", lambda version, _data: env.backend.persist_identity(version))
     monkeypatch.setattr(env.backend, "start", lambda *_: None)
-    monkeypatch.setattr(env.backend, "verify", lambda *_: None)
+    monkeypatch.setattr(env.backend, "verify", lambda *_, **_kwargs: None)
     monkeypatch.setattr(env.backend, "open", lambda: None)
     installer = Installer(env.root, env.data, env.backend, say=lambda _: None)
     installer.run("update", {"release": 12})
