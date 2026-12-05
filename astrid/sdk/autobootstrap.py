@@ -23,6 +23,8 @@ from astrid.sdk.lock_wait import thread_lock
 PROFILE = "astrid"
 RECONFIGURE_ACTION = "run the Astrid install line again"
 INSTALL_RUNTIME_ACTION = "run the Astrid install line again"
+# A busy acquisition lock means a peer is mid-start; reinstalling cannot help.
+RUNTIME_BUSY_ACTION = "retry in a moment, and run `astrid doctor` only if it keeps timing out"
 
 
 class AutoBootstrapError(RuntimeError):
@@ -214,7 +216,9 @@ def _acquisition_file_lock(
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise AutoBootstrapError(
-                        f"neutral runtime acquisition lock timed out; {RECONFIGURE_ACTION}",
+                        "Runtime acquisition lock timed out: another Astrid process is "
+                        f"starting or holding the Runtime; {RUNTIME_BUSY_ACTION}",
+                        next_action=RUNTIME_BUSY_ACTION,
                         code="runtime_acquisition_lock_timeout",
                     )
                 time.sleep(min(0.05, remaining))
@@ -486,7 +490,8 @@ def ensure_runtime(*, start_pack_host: bool = True, data_root: str | Path | None
                 locks.enter_context(thread_lock(_ACQUISITION_LOCK, "in-process Runtime acquisition lock"))
             except TimeoutError as exc:
                 raise AutoBootstrapError(
-                    f"{exc}; {RECONFIGURE_ACTION}",
+                    f"{exc}; {RUNTIME_BUSY_ACTION}",
+                    next_action=RUNTIME_BUSY_ACTION,
                     code="runtime_acquisition_lock_timeout",
                 ) from exc
             locks.enter_context(_acquisition_file_lock(Path(data_root)))
