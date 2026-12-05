@@ -328,7 +328,8 @@ def test_retry_recovers_accepted_legacy_flight_without_pending_part_for_assembly
     failures = []
 
     def fail_owner_close_once(outbox, state):
-        if outbox.path.resolve() == owner_path.resolve() and not failures:
+        if (outbox.path.resolve() == owner_path.resolve() and not failures
+                and state.get("pending_changes", {}).get(pending_id, {}).get("state") == "landed"):
             failures.append(True)
             raise OSError("simulated owner outbox write failure")
         return original_write(outbox, state)
