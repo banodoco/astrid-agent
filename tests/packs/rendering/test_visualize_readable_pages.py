@@ -103,6 +103,25 @@ def test_default_contact_caption_adds_a_real_shot_label(tmp_path, monkeypatch):
     assert "audio:" not in drawn
 
 
+def test_default_contact_tiles_inside_one_cut_show_their_own_time(tmp_path, monkeypatch):
+    (tmp_path / "frames").mkdir()
+    cards = []
+    for index, seconds in enumerate((27.33, 30.13)):
+        Image.new("RGB", (480, 270), (20, 60, 90)).save(tmp_path / f"frames/f{index}.png")
+        cards.append({"id": f"f{index}", "frame": index, "image": f"frames/f{index}.png", "time_seconds": seconds,
+                      "cut": {"index": 7, "start": 27.33, "end": 33.0}, "clips": [],
+                      "captions": [], "timed_words": []})
+    drawn = []
+    original = contact_sheet._png_draw_text
+    monkeypatch.setattr(contact_sheet, "_png_draw_text",
+                        lambda draw, xy, text, font, fill=None: (drawn.append(text), original(draw, xy, text, font, fill=fill))[1])
+
+    static_contact_png(cards, tmp_path, columns=10, timeline_name="Film", render_run_id="r",
+                       render_selection="composed", duration_seconds=33.0, cut_count=1, occurrences=[])
+
+    assert "cut 7 · 27.33 s" in drawn and "cut 7 · 30.13 s" in drawn  # one merged cut, each tile at its own time
+
+
 def test_short_revision_and_plain_provenance_findings():
     full = "authoring-parent-revision-08dee21c156b3da1816a656e4c155803edb880b6bb7f3c215b8a2acd1523ae3e"
     assert short_revision_id(full) == "08dee21c"

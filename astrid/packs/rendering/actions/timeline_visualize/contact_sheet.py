@@ -165,6 +165,12 @@ def cut_name(cut: Mapping[str, Any]) -> str:
     return str(cut_id) if cut_id else f"cut {int(cut['index'])}"
 
 
+def _tile_seconds(card: Mapping[str, Any], cut: Mapping[str, Any]) -> float:
+    """The tile's own time; a merged cut can hold several tiles, so the cut start is only the fallback."""
+    seconds = card.get('time_seconds')
+    return float(seconds) if isinstance(seconds, (int, float)) else float(cut['start'])
+
+
 def _card_chapter(card: Mapping[str, Any], index_by_occurrence: Mapping[str, int]) -> int:
     for clip in card.get('clips') or []:
         if isinstance(clip, Mapping):
@@ -275,7 +281,7 @@ def static_contact_png(cards, out_root: Path, *, columns: int, timeline_name: st
         if cut:
             # one numbering everywhere: the cut id timelines show prints (c05); the shot is named below
             time_text = (f"{cut_name(cut)}  {float(cut['start']):.2f}–{float(cut['end']):.2f} s" if detail
-                         else f"cut {int(cut['index'])} · {float(cut['start']):.2f} s")
+                         else f"cut {int(cut['index'])} · {_tile_seconds(card, cut):.2f} s")
         else:
             time_text = f"{card.get('time_label', '')} · f{card.get('frame', '')}"
         label = (_png_shot_label(card) if detail else ' · '.join(dict.fromkeys(
