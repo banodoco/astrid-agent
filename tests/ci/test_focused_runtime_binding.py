@@ -13,9 +13,12 @@ import importlib.metadata
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 import sysconfig
 import tempfile
+import textwrap
 import unittest
 
 import yaml
@@ -81,6 +84,131 @@ class SelectionTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertNotIn("commit", values)
 
+    def test_existing_workflow_guards_and_selector_runner_are_preserved(self):
+        data = workflow()
+        dispatch = data.get("on", data.get(True))["workflow_dispatch"]["inputs"]
+        self.assertFalse(dispatch["runtime_ref"]["required"])
+        self.assertEqual(dispatch["runtime_ref"]["type"], "string")
+        self.assertEqual(data["permissions"], {"contents": "read"})
+        job = data["jobs"]["proof"]
+        self.assertEqual(job["runs-on"], "ubuntu-latest")
+        self.assertEqual(job["env"]["ASTRID_CI_JOB"], "unit-shard-ubuntu-latest")
+        self.assertEqual(job["env"]["ASTRID_PYTEST_HARD_EXIT_ON_LEAKED_THREADS"], 1)
+        self.assertEqual(job["env"]["PYTEST_ADDOPTS"], "-rA")
+        checkout = next(row for row in job["steps"] if row.get("with", {}).get("path") == "astrid-runtime")
+        self.assertEqual(checkout["with"]["repository"], "banodoco/astrid-runtime")
+        self.assertEqual(checkout["with"]["ref"], "${{ steps.runtime-pin.outputs.commit }}")
+        self.assertFalse(checkout["with"]["persist-credentials"])
+        runner = next(row for row in job["steps"] if row.get("name") == "Run focused proof")
+        self.assertEqual(runner["run"], "python3 .github/focused-proof.py")
+        result = subprocess.run([sys.executable, str(ROOT / ".github/focused-proof.py"), "--self-test"],
+                                text=True, capture_output=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class SourceBindingTests(unittest.TestCase):
+    """Run the actual checkout guard on disposable, local Git fixture objects."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.agent = self.root / "agent"
+        self.runtime = self.root / "runtime"
+        for name, root in (("agent", self.agent), ("runtime", self.runtime)):
+            root.mkdir()
+            git(root, "init", "-q")
+            git(root, "remote", "add", "origin", f"https://github.com/banodoco/astrid-{name}.git")
+        (self.runtime / "source.txt").write_text("stock\n")
+        self.locked = self.commit(self.runtime)
+        (self.runtime / "source.txt").write_text("peer\n")
+        self.peer = self.commit(self.runtime)
+        for relative in ("runtime.lock.json", "astrid/resources/runtime.lock.json"):
+            path = self.agent / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"source_commit": self.locked}) + "\n")
+        self.agent_sha = self.commit(self.agent)
+
+    def commit(self, root):
+        git(root, "add", ".")
+        git(root, "-c", "user.name=SW-1a fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "-qm", "fixture")
+        return git(root, "rev-parse", "HEAD")
+
+    def bind(self, **overrides):
+        output = self.root / "github-env"
+        output.write_text("")
+        env = {**os.environ, "EXPECTED_AGENT_REF": self.agent_sha,
+               "EXPECTED_RUNTIME_SHA": self.peer, "LOCKED_RUNTIME_SHA": self.locked,
+               "FOCUSED_RUNTIME_REF": self.peer, "BINDING_MODE": "explicit",
+               "ASTRID_RUNTIME_CHECKOUT": str(self.runtime), "RUNNER_TEMP": str(self.root / "reports"),
+               "GITHUB_ENV": str(output), "PYTEST_ADDOPTS": "-rA", **overrides}
+        result = subprocess.run(
+            ["bash", "-e", "-o", "pipefail", "-c", step("source-binding")["run"]],
+            cwd=self.agent, env=env, text=True, capture_output=True, check=False,
+        )
+        values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        return result, values
+
+    def test_explicit_binding_exports_exact_sources_without_changing_locks(self):
+        before = (self.agent / "runtime.lock.json").read_bytes()
+        result, values = self.bind()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotEqual(self.peer, self.locked)
+        self.assertEqual(values["FOCUSED_AGENT_SHA"], self.agent_sha)
+        self.assertEqual(values["FOCUSED_RUNTIME_SHA"], self.peer)
+        self.assertEqual(values["ASTRID_TEST_RUNTIME_COMMIT"], self.peer)
+        self.assertEqual(values["PYTHONPATH"].split(os.pathsep),
+                         [str(self.runtime / "packages/python"), str(self.runtime), str(self.agent)])
+        self.assertEqual(values["PYTHONSAFEPATH"], "1")
+        self.assertEqual(values["PYTEST_ADDOPTS"], "-rA --import-mode=importlib")
+        self.assertEqual((self.agent / "runtime.lock.json").read_bytes(), before)
+        self.assertEqual(git(self.agent, "status", "--porcelain"), "")
+
+    def test_default_binding_keeps_stock_import_configuration(self):
+        git(self.runtime, "checkout", "-q", self.locked)
+        result, values = self.bind(EXPECTED_RUNTIME_SHA=self.locked,
+                                   FOCUSED_RUNTIME_REF="", BINDING_MODE="locked")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(values["FOCUSED_RUNTIME_SHA"], self.locked)
+        for key in ("PYTHONPATH", "PYTHONSAFEPATH", "PYTEST_ADDOPTS", "ASTRID_TEST_RUNTIME_COMMIT"):
+            self.assertNotIn(key, values)
+
+    def test_mismatched_selection_refuses_before_export(self):
+        for overrides in ({"FOCUSED_RUNTIME_REF": "f" * 40},
+                          {"BINDING_MODE": "locked"}, {"BINDING_MODE": "other"}):
+            with self.subTest(overrides=overrides):
+                result, values = self.bind(**overrides)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(values, {})
+
+    def test_wrong_head_refuses_before_export(self):
+        for overrides in ({"EXPECTED_AGENT_REF": "0" * 40},
+                          {"EXPECTED_RUNTIME_SHA": self.locked, "FOCUSED_RUNTIME_REF": self.locked}):
+            with self.subTest(overrides=overrides):
+                result, values = self.bind(**overrides)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(values, {})
+                self.assertIn("checkout", result.stderr)
+
+    def test_wrong_repository_refuses_before_export(self):
+        for root in (self.agent, self.runtime):
+            with self.subTest(root=root.name):
+                original = git(root, "remote", "get-url", "origin")
+                git(root, "remote", "set-url", "origin", "https://github.com/other/astrid-runtime.git")
+                result, values = self.bind()
+                git(root, "remote", "set-url", "origin", original)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(values, {})
+                self.assertIn("origin", result.stderr)
+
+    def test_modified_source_refuses_before_export(self):
+        (self.runtime / "source.txt").write_text("changed after checkout\n")
+        result, values = self.bind()
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(values, {})
+        self.assertIn("modified runtime checkout", result.stderr)
+
 
 class HostedBindingTests(unittest.TestCase):
     def test_actual_checkout_and_import_identities(self):
@@ -140,7 +268,106 @@ class HostedBindingTests(unittest.TestCase):
             if not requested:
                 self.assertEqual(direct["url"],
                                  f"https://github.com/banodoco/astrid-runtime/archive/{locked}.tar.gz")
+            else:
+                source = runtime if name == "astrid-runtime" else runtime / "packages/python"
+                self.assertEqual(direct["url"], source.as_uri())
         print("SW-1a actual binding: " + json.dumps(record, sort_keys=True), flush=True)
+
+    def test_wrong_import_origin_refuses_before_tests(self):
+        """Matching bytes at an unbound location must not satisfy the import guard."""
+        runtime = Path(os.environ["ASTRID_RUNTIME_CHECKOUT"]).resolve()
+        with tempfile.TemporaryDirectory() as temporary:
+            private = Path(temporary)
+            reports = private / "focused-proof"
+            reports.mkdir()
+            shutil.copy2(Path(os.environ["RUNNER_TEMP"]) / "focused-proof/source-binding.json",
+                         reports / "source-binding.json")
+            shadow = private / "shadow"
+            shutil.copytree(runtime / "packages/python/astrid_runtime_client", shadow / "astrid_runtime_client")
+            roots = [shadow]
+            if os.environ.get("FOCUSED_RUNTIME_REF"):
+                roots.extend((runtime / "packages/python", runtime))
+            roots.append(ROOT)
+            env = {**os.environ, "RUNNER_TEMP": str(private), "PYTHONSAFEPATH": "1",
+                   "PYTHONPATH": os.pathsep.join(map(str, roots))}
+            result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", step("runtime-origins")["run"]],
+                                    cwd=ROOT, env=env, text=True, capture_output=True, check=False)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            # Default Runtime remains installed; peer Runtime comes from source.
+            # Keep its origin correct so the negative is specifically the client.
+            self.assertIn("wrong astrid_runtime_client imported source", result.stderr)
+            self.assertFalse((reports / "runtime-imports.json").exists())
+
+
+class FixtureBindingTests(unittest.TestCase):
+    """Exercise the existing acceptance fixture's guards without a live daemon."""
+
+    def probe(self, scenario):
+        code = textwrap.dedent('''
+            import importlib, json, os, subprocess, sys
+            from pathlib import Path
+            scenario = sys.argv[1]
+            runtime = Path(os.environ["ASTRID_RUNTIME_CHECKOUT"]).resolve()
+            actual = subprocess.check_output(["git", "-C", str(runtime), "rev-parse", "HEAD"], text=True).strip()
+            stock = json.loads(Path("runtime.lock.json").read_text())["source_commit"]
+            if scenario == "wrong-head":
+                os.environ["ASTRID_TEST_RUNTIME_COMMIT"] = "0" * 40
+            elif scenario == "invalid":
+                os.environ["ASTRID_TEST_RUNTIME_COMMIT"] = "invalid"
+            try:
+                fixture = importlib.import_module("tests.sdk.test_timeline_editing_acceptance_runtime")
+            except ValueError as exc:
+                assert scenario == "invalid" and "exact Runtime commit" in str(exc), str(exc)
+                print("SW-1a fixture: invalid explicit identity refused before setup")
+                raise SystemExit(0)
+            assert scenario != "invalid", "invalid identity was accepted"
+            assert fixture.STOCK_RUNTIME_COMMIT == stock
+            if scenario == "wrong-head":
+                assert fixture.RUNTIME_COMMIT == "0" * 40
+            else:
+                assert fixture.RUNTIME_COMMIT == actual
+            if scenario == "wrong-origin":
+                from tests.helpers.runtime import use_runtime
+                use_runtime()
+                from runtime_protocol import timeline_commit_store
+                timeline_commit_store.__file__ = str(runtime / "wrong-source.py")
+            called = []
+            class ReachedDaemon(Exception):
+                pass
+            def no_daemon(**kwargs):
+                called.append(kwargs)
+                raise ReachedDaemon
+            class Environment:
+                def setenv(self, key, value):
+                    os.environ[key] = value
+            try:
+                fixture.editing_case.__wrapped__(None, Environment(), no_daemon)
+            except ReachedDaemon:
+                assert scenario == "matched" and len(called) == 1, (scenario, called)
+                print("SW-1a fixture: original HEAD and import-origin assertions passed; daemon not started")
+            except AssertionError:
+                assert scenario in {"wrong-head", "wrong-origin"} and not called, (scenario, called)
+                print("SW-1a fixture: " + scenario + " refused by original assertion before daemon")
+            else:
+                raise AssertionError("fixture guard did not execute")
+            print(json.dumps({"stock": stock, "expected": fixture.RUNTIME_COMMIT, "actual": actual}))
+        ''')
+        result = subprocess.run([sys.executable, "-c", code, scenario], cwd=ROOT,
+                                env=os.environ.copy(), text=True, capture_output=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        print(result.stdout, end="")
+
+    def test_matching_source_executes_original_head_and_origin_assertions(self):
+        self.probe("matched")
+
+    def test_wrong_head_refused_by_original_fixture_assertion(self):
+        self.probe("wrong-head")
+
+    def test_wrong_origin_refused_by_original_fixture_assertion(self):
+        self.probe("wrong-origin")
+
+    def test_invalid_fixture_binding_never_falls_back(self):
+        self.probe("invalid")
 
 
 if __name__ == "__main__":

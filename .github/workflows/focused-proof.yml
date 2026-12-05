@@ -3,6 +3,7 @@
 # Separate selectors with spaces; no commands, options, quoting, or shell syntax.
 # Dispatch: choose the workflow ref, optionally supply ref (refs/heads/...) and
 # selectors; nonempty selectors override the selected commit's trailer.
+# runtime_ref accepts an exact official Runtime commit; empty retains the lock.
 # Each selector runs separately; a missing match or zero executed cases fails.
 name: Focused proof
 on:
@@ -16,6 +17,10 @@ on:
         type: string
       selectors:
         description: "Space-separated test selectors; default is the head commit Proof trailer"
+        required: false
+        type: string
+      runtime_ref:
+        description: "Optional full lowercase 40-hex commit from banodoco/astrid-runtime; empty uses runtime.lock.json"
         required: false
         type: string
 permissions:
@@ -33,6 +38,7 @@ jobs:
       PYTEST_ADDOPTS: -rA
       PYTHONUNBUFFERED: 1
       ASTRID_PYTEST_HARD_EXIT_ON_LEAKED_THREADS: 1
+      FOCUSED_RUNTIME_REF: ${{ inputs.runtime_ref }}
     steps:
       - name: Validate requested ref
         id: ref
@@ -65,9 +71,25 @@ jobs:
           git archive --format=tar "$release0_agent" astrid >/dev/null
           echo "- Release-0 Agent archive: $release0_agent (tree and archive available)" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Read the pinned Runtime commit
+      - name: Select the exact Runtime commit
         id: runtime-pin
-        run: echo "commit=$(python -c 'import json; print(json.load(open("runtime.lock.json"))["source_commit"])')" >> "$GITHUB_OUTPUT"
+        env:
+          REQUESTED_RUNTIME_REF: ${{ inputs.runtime_ref }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          locked = json.loads(Path("runtime.lock.json").read_text())["source_commit"]
+          requested = os.environ.get("REQUESTED_RUNTIME_REF", "")
+          print(json.dumps({"stock_runtime": locked, "requested_runtime": requested}))
+          if not isinstance(locked, str) or not re.fullmatch(r"[0-9a-f]{40}", locked):
+              raise SystemExit("invalid locked Runtime commit")
+          if requested and not re.fullmatch(r"[0-9a-f]{40}", requested):
+              raise SystemExit("runtime_ref must be a full lowercase 40-hex official Runtime commit")
+          selected = requested or locked
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"commit={selected}\nlocked={locked}\nmode={'explicit' if requested else 'locked'}\n")
+          PY
 
       - name: Check out the Runtime (test fixtures)
         uses: actions/checkout@v4
@@ -76,6 +98,78 @@ jobs:
           ref: ${{ steps.runtime-pin.outputs.commit }}
           path: astrid-runtime
           persist-credentials: false
+
+      - name: Verify and record exact source checkouts
+        id: source-binding
+        env:
+          EXPECTED_AGENT_REF: ${{ steps.ref.outputs.ref }}
+          EXPECTED_RUNTIME_SHA: ${{ steps.runtime-pin.outputs.commit }}
+          LOCKED_RUNTIME_SHA: ${{ steps.runtime-pin.outputs.locked }}
+          BINDING_MODE: ${{ steps.runtime-pin.outputs.mode }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, re, subprocess
+          from pathlib import Path
+          agent = Path.cwd().resolve()
+          runtime = Path(os.environ["ASTRID_RUNTIME_CHECKOUT"]).resolve()
+          def git(root, *args):
+              return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
+          expected_agent = os.environ["EXPECTED_AGENT_REF"]
+          if expected_agent.startswith("refs/heads/"):
+              remote = subprocess.check_output(
+                  ["git", "ls-remote", "--exit-code", "--refs",
+                   "https://github.com/banodoco/astrid-agent.git", expected_agent], text=True).split()
+              if len(remote) != 2 or remote[1] != expected_agent:
+                  raise SystemExit("Agent ref did not resolve unambiguously")
+              expected_agent = remote[0]
+          if not re.fullmatch(r"[0-9a-f]{40}", expected_agent):
+              raise SystemExit("invalid resolved Agent commit")
+          record = {"mode": os.environ["BINDING_MODE"],
+                    "requested_runtime": os.environ.get("FOCUSED_RUNTIME_REF", ""),
+                    "stock_runtime": os.environ["LOCKED_RUNTIME_SHA"], "checkouts": {}}
+          requested = record["requested_runtime"]
+          mode = "explicit" if requested else "locked"
+          if (record["mode"] != mode
+                  or not re.fullmatch(r"[0-9a-f]{40}", requested or record["stock_runtime"])
+                  or os.environ["EXPECTED_RUNTIME_SHA"] != (requested or record["stock_runtime"])):
+              raise SystemExit("inconsistent requested Runtime binding")
+          for name, root, expected in (
+              ("agent", agent, expected_agent),
+              ("runtime", runtime, os.environ["EXPECTED_RUNTIME_SHA"]),
+          ):
+              actual = {"path": str(root), "expected": expected, "head": git(root, "rev-parse", "HEAD"),
+                        "tree": git(root, "rev-parse", "HEAD^{tree}"),
+                        "origin": git(root, "remote", "get-url", "origin"),
+                        "tracked_status": git(root, "status", "--porcelain", "--untracked-files=no")}
+              print(json.dumps({name: actual}, sort_keys=True), flush=True)
+              if actual["origin"].removesuffix(".git") != f"https://github.com/banodoco/astrid-{name}":
+                  raise SystemExit(f"wrong {name} origin")
+              if actual["head"] != expected or actual["tracked_status"]:
+                  raise SystemExit(f"wrong or modified {name} checkout")
+              record["checkouts"][name] = actual
+          record["locks"] = {}
+          for relative in ("runtime.lock.json", "astrid/resources/runtime.lock.json"):
+              path = agent / relative
+              committed = subprocess.check_output(["git", "show", f"{expected_agent}:{relative}"])
+              if path.read_bytes() != committed:
+                  raise SystemExit(f"modified {relative}")
+              record["locks"][relative] = hashlib.sha256(committed).hexdigest()
+          if json.loads((agent / "runtime.lock.json").read_text())["source_commit"] != record["stock_runtime"]:
+              raise SystemExit("stock Runtime lock changed during binding")
+          reports = Path(os.environ["RUNNER_TEMP"]) / "focused-proof"
+          reports.mkdir(parents=True, exist_ok=True)
+          (reports / "source-binding.json").write_text(json.dumps(record, indent=2) + "\n")
+          with open(os.environ["GITHUB_ENV"], "a") as output:
+              output.write(f"FOCUSED_AGENT_SHA={expected_agent}\n")
+              output.write(f"FOCUSED_RUNTIME_SHA={os.environ['EXPECTED_RUNTIME_SHA']}\n")
+              if record["mode"] == "explicit":
+                  # -P prevents cwd from preceding these roots. importlib keeps
+                  # pytest from prepending Agent and shadowing the peer client.
+                  output.write(f"PYTHONPATH={runtime / 'packages/python'}{os.pathsep}{runtime}{os.pathsep}{agent}\n")
+                  output.write("PYTHONSAFEPATH=1\n")
+                  output.write(f"PYTEST_ADDOPTS={os.environ['PYTEST_ADDOPTS']} --import-mode=importlib\n")
+                  output.write(f"ASTRID_TEST_RUNTIME_COMMIT={os.environ['EXPECTED_RUNTIME_SHA']}\n")
+          PY
 
       - name: Read the pinned RunPod lifecycle revision
         id: lifecycle-pin
@@ -136,7 +230,14 @@ jobs:
         run: python -m pip install -e '.[dev]'
 
       - name: Install the pinned Runtime and client
+        if: steps.runtime-pin.outputs.mode == 'locked'
         run: python scripts/ci_install_runtime.py
+
+      - name: Install the explicitly bound Runtime and client
+        if: steps.runtime-pin.outputs.mode == 'explicit'
+        run: >-
+          python -m pip install --disable-pip-version-check --no-input --no-deps --force-reinstall
+          "$ASTRID_RUNTIME_CHECKOUT" "$ASTRID_RUNTIME_CHECKOUT/packages/python"
 
       - name: Read the pinned VibeComfy revision
         id: vibecomfy-pin
@@ -169,6 +270,62 @@ jobs:
       - name: Install VibeComfy
         run: python -m pip install -e ./vibecomfy-checkout
 
+      - name: Verify Runtime and client imports before tests
+        id: runtime-origins
+        run: |
+          python - <<'PY'
+          import hashlib, importlib, importlib.metadata, json, os, subprocess
+          from pathlib import Path
+          agent = Path.cwd().resolve()
+          runtime = Path(os.environ["ASTRID_RUNTIME_CHECKOUT"]).resolve()
+          reports = Path(os.environ["RUNNER_TEMP"]) / "focused-proof"
+          record = json.loads((reports / "source-binding.json").read_text())
+          for name in ("agent", "runtime"):
+              entry = record["checkouts"][name]
+              head = subprocess.check_output(["git", "-C", entry["path"], "rev-parse", "HEAD"], text=True).strip()
+              if head != entry["expected"]:
+                  raise SystemExit(f"{name} HEAD changed before imports")
+              subprocess.run(["git", "-C", entry["path"], "diff", "--exit-code", "HEAD"], check=True)
+          explicit = record["mode"] == "explicit"
+          record["distributions"] = {}
+          for name, root in (("astrid-runtime", runtime), ("astrid-runtime-client", runtime / "packages/python")):
+              dist = importlib.metadata.distribution(name)
+              direct = json.loads(dist.read_text("direct_url.json"))
+              expected_url = root.as_uri() if explicit else (
+                  f"https://github.com/banodoco/astrid-runtime/archive/{record['stock_runtime']}.tar.gz")
+              if direct["url"] != expected_url:
+                  raise SystemExit(f"wrong {name} installation origin: {direct}")
+              if not explicit and name == "astrid-runtime-client" and direct.get("subdirectory") != "packages/python":
+                  raise SystemExit("wrong installed client archive subdirectory")
+              record["distributions"][name] = direct
+          record["modules"] = {}
+          for name, relative in (
+              ("runtime_protocol", "runtime_protocol/__init__.py"),
+              ("runtime_protocol.platform", "runtime_protocol/platform.py"),
+              ("astrid_runtime", "astrid_runtime/__init__.py"),
+              ("astrid_runtime_client", "packages/python/astrid_runtime_client/__init__.py"),
+              ("astrid_runtime_client.generated", "packages/python/astrid_runtime_client/generated.py"),
+          ):
+              module = importlib.import_module(name)
+              actual = Path(module.__file__).resolve()
+              source = runtime / relative
+              if explicit:
+                  expected = source
+              elif name.startswith("astrid_runtime_client"):
+                  expected = agent / relative.removeprefix("packages/python/")
+              else:
+                  expected = Path(importlib.metadata.distribution("astrid-runtime").locate_file(relative)).resolve()
+              entry = {"origin": str(actual), "expected": str(expected),
+                       "sha256": hashlib.sha256(actual.read_bytes()).hexdigest(),
+                       "checkout_source": str(source), "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest()}
+              print(json.dumps({name: entry}, sort_keys=True), flush=True)
+              if actual != expected or entry["sha256"] != entry["source_sha256"]:
+                  raise SystemExit(f"wrong {name} imported source")
+              record["modules"][name] = entry
+          (reports / "runtime-imports.json").write_text(json.dumps(record, indent=2) + "\n")
+          print(json.dumps(record, sort_keys=True), flush=True)
+          PY
+
       - name: Run focused proof
         env:
           PROOF_SELECTORS: ${{ inputs.selectors }}
@@ -179,5 +336,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: focused-proof-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/focused-proof/*.xml
+          path: |
+            ${{ runner.temp }}/focused-proof/*.xml
+            ${{ runner.temp }}/focused-proof/*.json
           if-no-files-found: warn
