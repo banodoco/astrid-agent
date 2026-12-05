@@ -743,6 +743,12 @@ class Timeline(Checkout):
                     raise TimelineEditError(
                         f"media ends {float(overrun) * 1000:.3f} ms after its shot")
 
+        if shot is None and track is not None and kind != "audio":
+            tracks = self._parent_track_list() or []
+            top = next((str(row.get("id")) for row in tracks if row.get("kind") == "visual"), None)
+            if top is not None and not any(str(row.get("id")) == track for row in tracks):
+                # A new track is created at the bottom; media added to it would hide under the picture.
+                self.track(track, above=top)
         self._capture_free_edits()
         if shot is None:
             commands = _placement_commands(self.bundle, pin, verified, on=on, duration=length,
