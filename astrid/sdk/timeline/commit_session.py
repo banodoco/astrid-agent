@@ -411,6 +411,21 @@ class _AddedShot:
         return self
 
 
+
+def _decimal(value):
+    """The decimal value Runtime validation reads for a JSON number."""
+    from decimal import Decimal
+    return Decimal(repr(float(value)))
+
+
+def _fit_within(on, limit):
+    """Largest float length with on + length <= limit, as Runtime validation reads them."""
+    length = float(_decimal(limit) - _decimal(on))
+    while _decimal(on) + _decimal(length) > _decimal(limit):
+        length = math.nextafter(length, 0.0)
+    return length
+
+
 class Timeline(Checkout):
     """A local edit session whose only publication boundary is ``commit``.
 
@@ -687,10 +702,30 @@ class Timeline(Checkout):
             asset_alias = self._identity_cache.setdefault(identity_key, "media-" + uuid.uuid4().hex)
         length = requested_duration if requested_duration is not None else number(
             verified.get("duration_seconds") or 1.0, "hold", positive=True)
-        if shot is not None and requested_duration is None:
+        shot_limit = None
+        if shot is not None:
             occurrence = next(row for row in self.bundle['placements'] if row['occurrence_id'] == shot.occurrence_id)
-            length = min(length, occurrence['duration_ms'] / 1000 - on)
-            number(length, "hold", positive=True)
+            shot_limit = occurrence['duration_ms'] / 1000
+            if kind == 'image':
+                # placement.create snaps a still to the parent frame grid and stores
+                # frame/fps - occurrence start; size the hold against that exact value.
+                from fractions import Fraction
+                from astrid.core.timeline.duration import clip_start_frame
+                from .capture import occurrence_start, rate
+                fps = rate(self.bundle.get('parent', {}).get('config', {}).get('output', {}).get('fps'))
+                origin = occurrence_start(occurrence)
+                frame = clip_start_frame({'at': origin + on, 'hold': 1}, float(fps))
+                on = float(Fraction(frame, 1) / fps) - origin
+            if requested_duration is None:
+                length = min(length, _fit_within(on, shot_limit))
+                number(length, "hold", positive=True)
+            overrun = _decimal(on) + _decimal(length) - _decimal(shot_limit)
+            if overrun > 0:
+                if overrun <= _decimal(0.5 / self.fps) + _decimal(1e-12):
+                    length = _fit_within(on, shot_limit)
+                else:
+                    raise TimelineEditError(
+                        f"media ends {float(overrun) * 1000:.3f} ms after its shot")
 
         self._capture_free_edits()
         if shot is None:
@@ -708,7 +743,11 @@ class Timeline(Checkout):
                 self._append([{'schema_version': 1, 'op': 'track.create', 'version': '1',
                                'select': owner, 'args': {'row': {'id': lane, 'kind': 'audio' if kind == 'audio' else 'visual', 'label': lane}}}],
                              label="Create shot media track", capture=True)
-            media_inputs = [*self._verified_media, verified]
+            verified = {**copy.deepcopy(verified), "object_id": pin["object_id"],
+                        "pin": {"media_id": pin["object_id"], "content_digest": pin["object_id"]}}
+            media_inputs = [*self._verified_media]
+            if verified not in media_inputs:
+                media_inputs.append(verified)
             if kind == 'image':
                 occurrence = State(self.bundle).occurrence(owner)
                 from .capture import occurrence_start
@@ -723,7 +762,9 @@ class Timeline(Checkout):
             commands = [command]
         verified = {**copy.deepcopy(verified), "object_id": pin["object_id"],
                     "pin": {"media_id": pin["object_id"], "content_digest": pin["object_id"]}}
-        verified_media = [*self._verified_media, copy.deepcopy(verified)]
+        verified_media = [*self._verified_media]
+        if verified not in verified_media:
+            verified_media.append(copy.deepcopy(verified))
         before_birth = copy.deepcopy(self._command_bundle) if shot is not None else None
         self._append(commands, label="Add media", verified_media=verified_media, capture=True)
         self._verified_media = verified_media
@@ -821,8 +862,26 @@ class Timeline(Checkout):
         return self._accepted(self.session.undo(publications, steps=None if steps == 1 else steps, **options))
 
     def _capture_free_edits(self):
+        # A ripple marks its own edits for capture; the mark lasts for this capture only.
+        try:
+            self._capture_free_edits_once()
+        finally:
+            self._ripple_capture = False
+
+    def _capture_free_edits_once(self):
         if self.bundle != self._command_bundle:
             before, after = copy.deepcopy(self._command_bundle), copy.deepcopy(self.bundle)
+            # Native deletes preserve the occurrence closure and its inverse.
+            old_rows, new_rows = before.get("placements"), after.get("placements")
+            if getattr(self, "_ripple_capture", False) and isinstance(old_rows, list) and isinstance(new_rows, list):
+                new_ids = [row.get("occurrence_id") for row in new_rows]
+                removed = [row for row in old_rows if row.get("occurrence_id") not in new_ids]
+                if removed and [row.get("occurrence_id") for row in old_rows if row not in removed] == new_ids:
+                    from .native_occurrence_delete import capture_occurrence_delete
+                    for row in removed:
+                        command = capture_occurrence_delete(self._execution_bundle(self._command_bundle), "occurrence:" + row["occurrence_id"])
+                        self._append([command], label="Delete occurrence")
+                    before = copy.deepcopy(self._command_bundle)
             desired, occurrence_writes = _occurrence_timing_candidate(before, after)
             if desired is not None or self._runtime_document is not None or before.get("shots") != after.get("shots"):
                 before, after = self._execution_bundle(before), self._execution_bundle(after)
@@ -845,7 +904,25 @@ class Timeline(Checkout):
                     raise
                 if any(not _ripple_payload_change(change)
                        for call in payload for change in call["args"]["changes"]):
-                    raise DocumentPatchError(_OCCURRENCE_CLOSURE_ERROR)
+                    def ripple_child(change):
+                        path = change["path"]
+                        return (change["ref"].startswith("internal-revision:")
+                                and path[:1] == ["clips"]
+                                and ((len(path) == 1 and change["op"] == "list.remove")
+                                     or (len(path) == 3 and path[1].startswith("id:")
+                                         and path[2] in {"at", "from", "to", "hold"}
+                                         and change["op"] in {"set", "remove"})))
+                    if (not getattr(self, "_ripple_capture", False)
+                            or any(not (_ripple_payload_change(change) or ripple_child(change))
+                                   for call in payload for change in call["args"]["changes"])):
+                        raise DocumentPatchError(_OCCURRENCE_CLOSURE_ERROR)
+                    # Capture shot content through the ordinary media-aware path,
+                    # then capture timing against the resulting staged bundle.
+                    self.bundle = {**after, "placements": copy.deepcopy(before["placements"])}
+                    self._capture_free_edits_once()
+                    self.bundle["placements"] = copy.deepcopy(after["placements"])
+                    self._capture_free_edits_once()
+                    return
                 # This interim path cannot swap or admit media. Do not invoke
                 # media discovery for placement edits, even if a payload is invalid.
                 self._append(placement_commands + payload, label="Edit document")

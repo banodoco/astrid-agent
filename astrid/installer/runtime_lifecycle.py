@@ -93,7 +93,15 @@ def managed_runtime_lifecycle(*, action: str, source_checkout: Path, data_root: 
             observed = platform.process_identity(pid)
             if observed is not None and observed.get("birth_id") == birth:
                 # Never replace a live owner as a side effect of `up`.
-                backend.verify(version, data, realm_id)
+                try:
+                    backend.verify(version, data, realm_id, timeout=180)
+                except Exception as exc:
+                    from .core import VerificationError
+                    if not isinstance(exc, VerificationError):
+                        raise
+                    return {"ok": True, "status": "starting", "realm_id": realm_id,
+                            "runtime_instance_id": old_id, "endpoint": discovery.get("endpoint"),
+                            "door_endpoint": discovery.get("door_endpoint")}
                 return {"ok": True, "status": "reconnected", "realm_id": realm_id,
                         "runtime_instance_id": old_id, "endpoint": discovery.get("endpoint"),
                         "door_endpoint": discovery.get("door_endpoint")}
@@ -113,8 +121,28 @@ def managed_runtime_lifecycle(*, action: str, source_checkout: Path, data_root: 
                 register = True
         if register:
             backend.register(version, data)
+        try:
+            log = getattr(backend.service, "log", None)
+            log_offset = log.stat().st_size if log is not None else 0
+        except OSError:
+            log_offset = 0
         backend.start(version, data)
-        backend.verify(version, data, realm_id, pre_update_instance_id=old_id if action == "restart" else None)
+        try:
+            backend.verify(version, data, realm_id, timeout=180,
+                           pre_update_instance_id=old_id if action == "restart" else None,
+                           log_offset=log_offset)
+        except Exception as exc:
+            from .core import VerificationError
+            if not isinstance(exc, VerificationError):
+                raise
+            started = read_json(data / "runtime" / "discovery.json")
+            pid, birth = started.get("pid"), started.get("process_birth_id")
+            observed = platform.process_identity(pid) if type(pid) is int and pid > 0 else None
+            if observed is not None and (not birth or observed.get("birth_id") == birth):
+                return {"ok": True, "status": "starting", "realm_id": realm_id,
+                        "runtime_instance_id": started.get("runtime_instance_id"),
+                        "endpoint": started.get("endpoint"), "door_endpoint": started.get("door_endpoint")}
+            raise
         new = read_json(data / "runtime" / "discovery.json")
         if action == "restart" and (not new.get("runtime_instance_id") or new.get("runtime_instance_id") == old_id):
             raise ValueError("Managed Runtime restart did not establish a new owner.")
