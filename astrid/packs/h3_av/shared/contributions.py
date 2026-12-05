@@ -509,11 +509,10 @@ def host_provider_inputs(engine: Any) -> ProviderInputs:
     metadata = getattr(engine, 'extension_metadata', {})
     if not isinstance(metadata, Mapping):
         raise ValueError('engine extension_metadata must be a mapping')
-    facts = injected.get('h3_av.provider')
-    if facts is None:
-        return ProviderInputs()
-    if not isinstance(facts, Mapping):
-        raise ValueError('h3_av.provider facts must be a mapping of admitted contribution ids')
+    # Generic extension facts are indexed by contribution id, with the point
+    # carried beside each row in extension_metadata. Select this point from the
+    # paired metadata instead of treating the point id as a top-level key.
+    facts = injected
 
     providers = []
     actions = set()

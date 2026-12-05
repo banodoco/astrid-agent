@@ -30,7 +30,10 @@ def user_entries() -> list[dict[str, Any]]:
     try:
         from vibecomfy.entries import discover_entries
     except ImportError:
-        return []
+        # Workflow contributions are still discoverable as metadata when the
+        # optional VibeComfy runtime is not installed. Their public declaration
+        # and capability hooks do not require loading a workflow graph.
+        return contributed_entries()
     from astrid.sdk.generation import _explicit_workflow_needs
     rows = discover_entries()
     # A raw audio manifest deliberately has no catalog slot. Project the

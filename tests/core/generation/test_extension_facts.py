@@ -1,13 +1,18 @@
 """116-P1-B: paired generic metadata comes from the current group admission."""
 from __future__ import annotations
 
+import shutil
 from collections.abc import Mapping
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+import yaml
 
 from astrid.core.extensions.registry import ExtensionRegistry
 from astrid.core.generation.engine_facts import comfyui_facts
+from astrid.core.pack.identity import pack_digest, read_pin
+from astrid.core.pack.transaction import read_group
 from tests.core.pack.test_transaction import (
     Repository,
     _provider_contribution,
@@ -15,6 +20,47 @@ from tests.core.pack.test_transaction import (
     accepted_refresh,
     install,
 )
+
+
+@pytest.fixture
+def installed_provider(tmp_path, monkeypatch):
+    """Publish the maintained provider fixture as an exact real Git group."""
+    source = Path(__file__).resolve().parents[2] / "fixtures/h3_provider/fixture"
+    repository = Repository(tmp_path / "provider-repository")
+    candidate = repository.work / "packs/fixture"
+    shutil.copytree(source, candidate)
+    manifest_path = candidate / "pack.yaml"
+    manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+    manifest["dependencies"] = {"packs": ["h3_av"]}
+    manifest_path.write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
+    repository.publish()
+    digest = pack_digest(candidate)
+    collection = Path.home() / "Astrid/packs"
+    monkeypatch.delenv("ASTRID_PACKS_PATH", raising=False)
+    consent = []
+    result = install(
+        repository, collection, packs={"fixture": "packs/fixture"},
+        expected_digests={"fixture": digest},
+        consent=lambda preview: consent.append(preview) or True,
+        refresh=accepted_refresh,
+    )
+    assert consent, "the group must pass through ordinary consent"
+    assert set(result.paths) == {"fixture"}
+    installed = result.paths["fixture"]
+    pin = read_pin(installed / "PIN")
+    assert pin["commit"] == repository.commit
+    assert pin["digest"] == digest == pack_digest(installed)
+    snapshot = read_group(collection)
+    assert snapshot.paths["fixture"] == installed
+    assert snapshot.transaction_id and snapshot.revision >= 1
+    registry = ExtensionRegistry().load()
+    contribution = registry.resolve("h3_av.provider", "fixture.palette")
+    assert contribution.path == installed / "extensions/h3_av.provider/palette.yaml"
+    assert contribution.pack == "fixture"
+    return SimpleNamespace(
+        root=installed, collection=collection, pin=pin, digest=digest,
+        registry=registry, contribution=contribution,
+    )
 
 
 def _plain(value):
