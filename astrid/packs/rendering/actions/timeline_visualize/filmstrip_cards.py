@@ -2017,6 +2017,8 @@ def build_filmstrip_pack(*, out_root: Path, video_path: Path | None = None, snap
         from .motion.window import preset_settings
         settings = preset_settings(window['preset'])
         context.shared['columns'] = int(options.get('columns') or settings['columns'])
+        context.shared['columns_explicit'] = bool(options.get('columns_explicit'))
+        context.shared['size_explicit'] = bool(options.get('size_explicit'))
         # shown width: the preset's, or the asked --size (capture width) when one was given
         context.shared['tile_w'] = int((options.get('resolution') or [0])[0]) if options.get('size_explicit') else int(settings['tile_w'])
         context.shared['audio'] = _audio_envelope(snapshot, asset_files, context.window[0], context.window[1],
