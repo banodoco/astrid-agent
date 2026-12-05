@@ -58,6 +58,28 @@ def test_existing_catalog_image_and_cached_reuse_have_resolution(realm, tmp_path
     assert imports == []
 
 
+def test_media_on_a_new_visual_track_lands_above_the_picture(realm, tmp_path):  # noqa: F811
+    service, writer, candidate = realm
+    session = session_for(service, writer, candidate, tmp_path / 'outbox.json')
+    overlay, voice = tmp_path / 'overlay.png', wav(tmp_path / 'voice.wav')
+    Image.new('RGBA', (16, 12), (255, 0, 0, 128)).save(overlay)
+    tl = opened(session)
+    before = [row['id'] for row in tl.bundle['parent']['config']['tracks']]
+    assert before == ['V1', 'A1']
+
+    def place(t):
+        t.add(overlay, at=0, hold=1, track='OV', id='overlay')
+        t.add(voice, at=0, hold=1, track='A2', id='voice')
+
+    result = tl.commit(place, idempotency_key='overlay-track')
+    parent = result['data']['canonical_document']['parent_revision']['payload']
+    assert [row['id'] for row in parent['config']['tracks']] == ['OV', 'V1', 'A1', 'A2']
+    assert {row['id']: row['track'] for row in parent['clips']} == {'overlay': 'OV', 'voice': 'A2'}
+    undone = tl.undo(publications=[result['receipt']['receipt_id']])
+    assert [row['id'] for row in undone['data']['canonical_document']['parent_revision']['payload']
+            ['config']['tracks']] == before
+
+
 def test_function_content_imports_one_commit_and_exact_undo(realm, tmp_path, monkeypatch):  # noqa: F811
     service, writer, candidate = realm
     session = session_for(service, writer, candidate, tmp_path / 'outbox.json')

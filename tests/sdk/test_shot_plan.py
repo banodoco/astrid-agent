@@ -578,6 +578,51 @@ def test_shot_first_single_still_commit(tmp_path, realm):
     assert (clip['at'], clip['hold']) == (0, 2)
 
 
+def test_reused_shot_id_on_another_timeline_names_the_id(tmp_path, realm):
+    from astrid.sdk.timeline import Timeline
+    from astrid.sdk.timeline.sync import CommitRefused
+    from tests.timeline.test_audio_import_runtime import session_for
+
+    service, writer, candidate = realm
+    project = candidate['project_id']
+    service.create_timeline(project, 'second', idempotency_key='second')
+    session = session_for(service, writer, candidate, tmp_path / 'outbox.json')
+    tl = Timeline.open(project, candidate['timeline_id'], client=session.client, outbox_path=tmp_path / 'outbox.json')
+    assert tl.commit(lambda t: t.add_shot('A', at=0, duration=2, id='s01'), label='A')['status'] == 'accepted'
+    other = session_for(service, writer, {'project_id': project, 'timeline_id': 'second'}, tmp_path / 'second.json')
+    second = Timeline.open(project, 'second', client=other.client, outbox_path=tmp_path / 'second.json')
+
+    def reuse(t):
+        t.add_shot('B', at=0, duration=2, id='s01')
+        t.add_shot('C', at=2, duration=2)
+
+    with pytest.raises(CommitRefused, match=r"shot id\(s\) 's01' already exist; shot ids are unique across all "
+                                            r"projects in this Runtime: use new ids or omit id=") as refused:
+        second.commit(reuse, label='Reuse')
+    assert isinstance(refused.value.__cause__, CommitRefused)
+    assert refused.value.details['reason'] == 'destination_occupied'
+    assert refused.value.pending_id == refused.value.__cause__.pending_id
+
+
+def test_shot_still_trim_names_hold(tmp_path, realm):
+    from PIL import Image
+    from astrid.sdk.timeline import Timeline
+    from astrid.sdk.timeline._common import TimelineEditError
+    from tests.timeline.test_audio_import_runtime import session_for
+
+    service, writer, candidate = realm
+    session = session_for(service, writer, candidate, tmp_path / 'outbox.json')
+    still = tmp_path / 'still.png'
+    Image.new('RGB', (32, 32), 'blue').save(still)
+    tl = Timeline.open(candidate['project_id'], candidate['timeline_id'], client=session.client,
+                       outbox_path=tmp_path / 'outbox.json')
+    with pytest.raises(TimelineEditError, match='still images have no source duration to trim; set its length with'):
+        tl.commit(lambda t: t.add_shot('Still', at=0, duration=2, id='still-shot').add(
+            still, at=0, hold=2, id='still-clip').trim(0, 1), label='Still trim')
+    with pytest.raises(TimelineEditError, match=r'still images have no source duration to trim; .*hold_for'):
+        tl.commit(lambda t: t.add(still, at=3, hold=2).trim(0, 1), label='Parent still trim')
+
+
 def test_shot_media_rounds_only_sub_half_frame_boundary_overruns(tmp_path, realm):
     import subprocess
     from PIL import Image
