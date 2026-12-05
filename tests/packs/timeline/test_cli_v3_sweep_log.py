@@ -324,7 +324,7 @@ def test_visualize_labels_adds_layer_without_reordering_other_layers(monkeypatch
     client = SimpleNamespace(timelines=Timelines())
     parser = timeline_cli.build_parser(client)
     parsed = parser.parse_args([
-        "visualize", "--project", "project-1", "--view", "motion",
+        "visualize", "--project", "project-1", "--preset", "motion",
         "--layer", "motion,labels", "--layer", "contact", "--labels", "--json",
     ])
     monkeypatch.setattr(timeline_cli, "print_result", lambda *_args, **_kwargs: 0)
