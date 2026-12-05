@@ -122,6 +122,24 @@ def test_default_contact_tiles_inside_one_cut_show_their_own_time(tmp_path, monk
     assert "cut 7 · 27.33 s" in drawn and "cut 7 · 30.13 s" in drawn  # one merged cut, each tile at its own time
 
 
+def test_detail_contact_tile_without_a_shot_name_says_nothing_about_it(tmp_path, monkeypatch):
+    (tmp_path / "frames").mkdir()
+    Image.new("RGB", (480, 270), (20, 60, 90)).save(tmp_path / "frames/f0.png")
+    cards = [{"id": "f0", "frame": 0, "image": "frames/f0.png", "time_seconds": 0.5,
+              "cut": {"index": 1, "start": 0.5, "end": 2.0}, "clips": [{"occurrence_id": "o1"}],
+              "captions": [], "timed_words": []}]
+    drawn = []
+    original = contact_sheet._png_draw_text
+    monkeypatch.setattr(contact_sheet, "_png_draw_text",
+                        lambda draw, xy, text, font, fill=None: (drawn.append(text), original(draw, xy, text, font, fill=fill))[1])
+
+    static_contact_png(cards, tmp_path, columns=10, timeline_name="Film", render_run_id="r",
+                       render_selection="composed", duration_seconds=2.0, cut_count=1, occurrences=[], detail=True)
+
+    assert "cut 1  0.50–2.00 s" in drawn
+    assert not any("unlabelled" in text.lower() for text in drawn)
+
+
 def test_short_revision_and_plain_provenance_findings():
     full = "authoring-parent-revision-08dee21c156b3da1816a656e4c155803edb880b6bb7f3c215b8a2acd1523ae3e"
     assert short_revision_id(full) == "08dee21c"
