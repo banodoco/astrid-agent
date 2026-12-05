@@ -32,7 +32,7 @@ part of the prompt contract.
 
 ## Lessons from the reference-keyframe revisions
 
-- **Review mode is the default during feedback.** Use `--review` on every revision and inspect the actual exported labels. The filmstrip complements the video; it does not replace those labels.
+- **Review mode is the default during feedback.** Use `--review` on every revision and inspect the actual exported labels. Visualized frames complement the video; they do not replace those labels.
 - **Review exports are lightweight by design.** Remotion uses its backend `--scale` option to fit the authored canvas inside 640x360 while preserving aspect ratio. The canonical canvas and authored positions stay unchanged, the output profile matches the dimensions actually emitted, and the video carries `Low Res Render` at top left. Explicit profiles and clean exports keep their existing resolution.
 - **Find the real character in the referenced timeline.** The useful Astrid-intro references were later registered anchors, not its first opening image or the initially empty saved-reference list. `anchor_shot_v02.png` established the mink-on-logo design, `anchor_shot_v03.png` the upright mink and slogan, and `anchor_shot_v06.png` the side profile. These names describe the inspected exports; recover the managed media through the source timeline rather than treating a filename as identity.
 - **Use those images as generation inputs every time.** The mink is flat orange pixel art with a long low body, short legs and dark pixel details. Earlier furry, rounded or glowing-outline substitutes did not match. Reflections must preserve the same character design.
@@ -60,7 +60,7 @@ The remainder records the earlier 9 September timing pass and its evidence. Its 
 ## What we used
 
 - **Astrid CLI/SDK:** inspect canonical timelines, save version-checked edits, render, inspect run evidence and retrieve verified media. The parent timeline arranges child shots; child clips control source trims, speed and audio placement.
-- **Timeline visualizer:** rendered filmstrips and contact sheets show actual output at regular intervals and around cuts. Structural views explain track and clip arrangement.
+- **Timeline visualizer:** overview tiles show each cut; scans and optional audio, word, and track strips help inspect a time window. `timelines show` explains clip and track arrangement.
 - **macOS Daniel voice, rate 135:** temporary narration. The creature sentence was generated as one continuous WAV and split at an exact audio sample across child shots, preserving its delivery.
 - **Local faster-whisper:** estimated phrase/word timing, checked against the intended script and actual audio. These diagnostic estimates were not treated as canonical transcripts. The public transcription route lacked provider readiness at the time.
 - **FFmpeg:** source-frame inspection, rendered-audio analysis, silence measurement and adjacent-frame verification.
@@ -89,33 +89,29 @@ Run from the Astrid checkout with a compatible workspace runtime. For a broad re
 
 ```bash
 python3 -m astrid timelines visualize rough-cut --project matrix-minkhole \
-  --view filmstrip --render-run e3aaf311c17b450198d1c2d6f1582887 \
-  --every 0.5 --columns 5 --page-size 50 --include-media --json
+  --show audio,words,tracks --columns 5 --json
 ```
 
 For closer inspection around the creature-to-face cut:
 
 ```bash
 python3 -m astrid timelines visualize rough-cut --project matrix-minkhole \
-  --view filmstrip --render-run e3aaf311c17b450198d1c2d6f1582887 \
-  --at 17.583333 --context 2 --every-frames 6 --include-media --json
+  --range 16.5..18.5 --show audio,words --columns 5 --json
 ```
 
-Use `--sample cuts` for cut boundaries, `--sample clips` for picture clips, or `--sample shots` for authored story beats. Interval sampling also retains adjacent cut frames. Use `--range 14..20` to restrict a review. Density controls hide/show captured samples; rerun at a finer interval to obtain additional frames.
+Use `--range 14..20` to inspect a time window. Use `--at 17.583333` for one large frame or `--cut N` for a cut's motion sheet. Add or remove aligned strips with `--show audio,words,tracks` and `--hide`.
 
-The inspector shares an absolute time ruler across picture and declared tracks. Select a frame or interval to inspect details and copy its time, target or pinned focus command. `--include-media` bundles verified video for playback. Open the returned HTML for interactive inspection or the PNG contact sheet for a single-image overview.
-
-Use `--view structure` when the question is how clips and tracks are arranged. Its legacy navigation targets differ from rendered-inspector targets; use the commands supplied by each view.
+The frame grid and its optional strips share the selected time window. Use `timelines show` to inspect clip and track structure.
 
 ## Audio visualization status
 
-The [audio integration document](../docs/plans/timeline-inspector-audio-integration.md) now records implementation and focused test evidence in the current checkout. It adds waveform, measured quiet gaps, explicitly admitted speech annotations and optional playback to the existing filmstrip inspector. Missing transcription does not block waveform inspection, and opening a view does not start a transcription provider call.
+The [audio integration document](../docs/plans/timeline-inspector-audio-integration.md) records the waveform and speech work behind the optional audio and word strips. Missing transcription does not block waveform inspection, and opening a view does not start a transcription provider call.
 
 The earlier [audio-v11 diagnostic](../runs/matrix-minkhole/audio-v11/sentence-review.html) and [waveform sheet](../runs/matrix-minkhole/audio-v11/auditory-timeline.png) show the **old v11 edit**, including the long pause. They are reference evidence, not current v13 views. Integrated playback still needs a fresh Matrix/browser-backed check; implementation tests do not replace that review.
 
 ## Historical next steps after v13
 
-1. **Review v13 in the integrated inspector.** Confirm runtime/client compatibility, generate the pinned filmstrip with media, and check waveform, phrase coverage, seeking and cut navigation against the actual video. Admit verified speech annotations if phrase rows are missing.
+1. **Review v13.** Confirm runtime/client compatibility, inspect the needed ranges with audio and word strips, and check waveform and phrase coverage against the actual video. Admit verified speech annotations if word timing is missing.
 2. **Finish the picture timing before effects.** Use phrase boundaries and cut-neighbor frames to review the reveal, face return and pickup. Keep any new changes tied to a new render and its own evidence.
 3. **Test the creature replacement on the short hand reveal.** Select and validate a video-editing workflow using the source shot and concept still. Match lighting, palm contact, scale and motion before processing other shots.
 4. **Carry the creature consistently through reflections and pickup.** Nothing should appear before the reveal. Preserve the blue pill and end before any eating action.
