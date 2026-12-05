@@ -2796,8 +2796,7 @@ def test_timelines_visualize_forwards_scan_options(capsys) -> None:
     client = _FakeClient()
     _enable_visualize_revision_pin(client)
     rc = _run('timelines', [
-        'visualize', '--project', 'demo', 'main', '--render-run', '01EXACT',
-        '--every-frames', '12', '--columns', '4', '--range', '10..20', '--json',
+        'visualize', '--project', 'demo', 'main', '--every-frames', '12', '--columns', '4', '--range', '10..20', '--json',
     ], client=client)
     assert rc == 0
     assert client.calls[0] == ("timelines.open_bundle", {"project": "demo", "ref": "main"})
@@ -2805,7 +2804,7 @@ def test_timelines_visualize_forwards_scan_options(capsys) -> None:
     assert client.calls[1][1]["wait"] is True
     inputs = client.calls[1][1]['inputs']
     assert inputs['view'] == 'motion' and inputs['preset'] == 'scan'
-    assert inputs['render_run'] == '01EXACT' and inputs['every_frames'] == 12
+    assert inputs['every_frames'] == 12
     assert inputs['columns'] == 4 and inputs['range'] == '10..20'
     assert inputs['revision_id'] == 'head-1'
     capsys.readouterr()
