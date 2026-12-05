@@ -122,16 +122,19 @@ def _run_job(entry: str, job: dict[str, Any], out: str | Path, *, mode: str | No
     if job.get("entry") not in (None, entry) and entry != "workflow":
         raise JobFileError(f"job entry {job.get('entry')!r} differs from the requested {entry!r}")
     local_admission = {}
-    if entry == "h3" and (execution is None or execution.get("build_execution_context") is None):
-        # A controller-prepared worker job already has its own admission. The
-        # unclaimed legacy job-file route may be admitted in this process.
-        if execution is not None and ("task_identity" in job or "attempt_identity" in job):
-            raise JobInputError("H3 requires a complete trusted build execution context")
-        from uuid import uuid4
+    if entry != "workflow" and (execution is None or (
+            execution.get("build_execution_context") is None
+            and "task_identity" not in job and "attempt_identity" not in job)):
+        # A prepared claim must carry its existing admission. Eligible local
+        # builds may request host authority; the pack decides whether it needs it.
+        def admit_build(proposal):
+            from uuid import uuid4
 
-        task = job.get("task_identity") or f"local-job-{uuid4().hex}"
-        attempt = f"local-attempt-{uuid4().hex}"
-        local_admission = {"admit_build": _admit_local_build}
+            return _admit_local_build(proposal,
+                task=job.get("task_identity") or f"local-job-{uuid4().hex}",
+                attempt=f"local-attempt-{uuid4().hex}")
+
+        local_admission = {"admit_build": admit_build}
     if execution is not None:
         bindings = job.get("bindings", json.loads(execution.get("workflow_inputs") or "{}"))
         if not isinstance(bindings, dict):

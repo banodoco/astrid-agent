@@ -317,13 +317,15 @@ def run_prepared_job(entry: str, inputs: dict[str, Any], execution: dict[str, An
     """Execute a controller-prepared bundle; public inputs never include transport controls."""
     from astrid.core.generation import entries
 
+    execution_context = execution.get("build_execution_context")
+    if entry == "h3" and execution_context is None and admit_build is None:
+        raise JobInputError("H3 requires a complete trusted build execution context")
     if discovery is None:
         discovery = entries._EntryDiscovery()
     workflow = execution.get("python") or execution.get("workflow") or execution.get("source")
     if not isinstance(workflow, str):
         raise JobFileError("a prepared job must ship its workflow")
     files = {name: str(execution[name]) for name in ("managed_assets", "source_video") if execution.get(name)}
-    execution_context = execution.get("build_execution_context")
     if entry == "workflow":
         named = None
     else:
@@ -346,7 +348,7 @@ def run_prepared_job(entry: str, inputs: dict[str, Any], execution: dict[str, An
             described = discovery.find_entry(named)
         if described is None:
             raise JobFileError(f"entry {entry!r} is not available on this machine")
-        if entries.entry_hooks(described).get("build"):
+        if entry == "h3" or entries.entry_hooks(described).get("build"):
             return run_named_entry(described, entry, inputs, files if entry == "h3" else {}, out,
                                     task=task, attempt=attempt, mode=mode, align=align, bindings=bindings,
                                     discovery=discovery, resolved=(description, inputs),
@@ -397,6 +399,9 @@ def run_named_entry(described: dict[str, Any], named: str, inputs: dict[str, Any
                 or execution_context.get("attempt_id") != attempt):
             raise JobInputError("build execution context differs from the current task or attempt")
         execution_context = dict(execution_context)
+    local_admission = named == "h3" and execution_context is None
+    if local_admission and admit_build is None:
+        raise JobInputError("H3 requires a complete trusted build execution context")
     try:
         if resolved is None:
             if discovery is None:
@@ -418,12 +423,10 @@ def run_named_entry(described: dict[str, Any], named: str, inputs: dict[str, Any
     require_generation_target_readiness(prerequisite, mode, None)
     # A contribution's build and after_outputs come from its vibecomfy.workflows entry.
     hooks = entries.entry_hooks(described)
-    if (execution_context is not None or admit_build is not None) and not {"build", "after_outputs"}.issubset(hooks):
+    if (execution_context is not None or local_admission) and not {"build", "after_outputs"}.issubset(hooks):
         raise JobInputError("build execution context requires build and after_outputs hooks")
     build_entry = described
-    if admit_build is not None:
-        if named != "h3" or execution_context is not None:
-            raise JobInputError("local build admission requires an H3 job without an existing admission")
+    if local_admission:
         from functools import partial
 
         build_entry = {**described, "hooks": {**hooks, "build": partial(
@@ -444,9 +447,10 @@ def run_named_entry(described: dict[str, Any], named: str, inputs: dict[str, Any
                 **({"execution_context": execution_context} if execution_context is not None else {}))
             if built is None:
                 raise JobFileError(f"entry {named!r} build returned no workflow")
-            if admit_build is not None:
+            if local_admission:
                 proposal = getattr(built.get("transport"), "build_commitment", None)
-                execution_context = admit_build(proposal, task=task, attempt=attempt)
+                execution_context = admit_build(proposal)
+                task, attempt = execution_context["task_id"], execution_context["attempt_id"]
             workflow, workflow_inputs = Path(built["bundle"]) / "workflow.py", dict(built["bindings"])
             if named == "h3" and execution_context is not None:
                 # The selected bundle is writable. Fix its expectation from
