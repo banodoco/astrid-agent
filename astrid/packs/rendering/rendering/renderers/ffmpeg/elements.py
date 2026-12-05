@@ -335,7 +335,7 @@ def resolve_element_clips(
     timeline_data: Mapping[str, Any],
     assets: Mapping[str, Any],
     config: Mapping[str, Any],
-    render_window: RenderWindow = _render_with_remotion,
+    render_window: RenderWindow | None = None,
 ) -> tuple[RenderRequest, list[dict[str, Any]]]:
     """Run the element pass and return the media-only request FFmpeg composes.
 
@@ -363,6 +363,11 @@ def resolve_element_clips(
     pass_dir.mkdir(parents=True, exist_ok=True)
     resolved_assets = copy.deepcopy(dict(assets))
     table = resolved_assets.setdefault("assets", {})
+    # The resolved registry is written elsewhere; keep relative files anchored.
+    for entry in table.values():
+        file_value = entry.get("file") if isinstance(entry, dict) else None
+        if isinstance(file_value, str) and file_value and not Path(file_value).expanduser().is_absolute():
+            entry["file"] = str((assets_path.parent / file_value).resolve())
     replacements: dict[int, dict[str, Any]] = {}
     replaced: set[int] = set()
     records: list[dict[str, Any]] = []
@@ -378,7 +383,7 @@ def resolve_element_clips(
         cached = root / f"{key}.mov"
         hit = cached.is_file()
         if not hit:
-            produced = render_window(request, sub, workspace=pass_dir / f"window-{index}", config=config)
+            produced = (render_window or _render_with_remotion)(request, sub, workspace=pass_dir / f"window-{index}", config=config)
             staging = root / f".{key}.{os.getpid()}.tmp.mov"
             shutil.move(str(produced), staging)
             os.replace(staging, cached)

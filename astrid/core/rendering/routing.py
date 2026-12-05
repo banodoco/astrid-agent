@@ -51,7 +51,9 @@ def choose_renderer(config: Mapping[str, Any], *, remotion_ok: bool) -> tuple[st
     is still returned so the backend fails with its own reasons (for element
     clips, naming each clip that needs Remotion).
     """
-    reasons = remotion_routing_reasons(config)
-    if reasons and remotion_ok and element_pass_reasons(config):
-        return REMOTION_RENDERER_ID, reasons[0]
+    if remotion_ok and remotion_routing_reasons(config):
+        # Name what forces the whole timeline to Remotion, not an element clip.
+        whole_timeline_reasons = element_pass_reasons(config)
+        if whole_timeline_reasons:
+            return REMOTION_RENDERER_ID, whole_timeline_reasons[0]
     return FFMPEG_RENDERER_ID, None

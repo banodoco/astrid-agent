@@ -212,6 +212,44 @@ def test_media_timeline_selects_ffmpeg_without_remotion_configuration(
     }
 
 
+def test_media_with_element_clip_takes_the_ffmpeg_element_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the element clip needs Remotion: FFmpeg renders, with the Remotion project configured."""
+
+    (tmp_path / "render-project").mkdir(parents=True, exist_ok=True)
+    task = _task(root=tmp_path)
+    snapshot = dict(task.spec["timeline_snapshot"])
+    config = dict(snapshot["config"])
+    config["tracks"] = [{"id": "titles", "kind": "visual", "label": "Titles"}, *config["tracks"]]
+    config["clips"] = [*config["clips"], {"id": "card", "track": "titles", "clipType": "chapter-card",
+                                          "at": 0.5, "hold": 1}]
+    snapshot["config"] = config
+    task.spec = {**task.spec, "timeline_snapshot": snapshot}
+    project = tmp_path / "remotion-project"
+    captured: dict[str, Any] = {}
+
+    def fake_run_executor(request: Any, _registry: Any) -> Any:
+        captured.update(request.inputs)
+        captured["env_project"] = os.environ.get("ASTRID_REMOTION_PROJECT_DIR")
+        output = Path(request.out) / request.inputs["output_name"]
+        output.write_bytes(b"\x00\x00\x00\x18ftyp")
+        return SimpleNamespace(ok=True, error=None, payload={}, outputs={"video": output})
+
+    monkeypatch.setattr(remotion_runtime, "remotion_runtime_status",
+                        lambda **_kwargs: SimpleNamespace(available=True, project_dir=project, reason=None))
+    monkeypatch.setattr(task_adapter_module, "run_executor", fake_run_executor)
+    monkeypatch.setattr(task_adapter_module, "load_default_registry", lambda: object())
+
+    manifest = execute_render_export_task(task=task, staging_dir=tmp_path / "staging")
+
+    assert captured["selector"] == "rendering.ffmpeg"
+    assert captured["backend_config"] == {"rendering.remotion": {"project_dir": str(project)}}
+    assert captured["env_project"] == str(project)
+    assert manifest["inputs"]["selector"] == "rendering.ffmpeg"
+    assert "'card'" in manifest["inputs"]["selector_reason"]
+
+
 def test_editor_pack_revisions_reach_executor_and_invalid_maps_fail(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
