@@ -364,6 +364,22 @@ def _changed_ranges(before, after):
 from .model import Clip as _Clip
 
 
+def _shot_id_clash(exc, working):
+    """Name the explicit add_shot ids when Runtime refuses a birth as destination_occupied."""
+    ids = [spec[3] for spec, _shot in working._added_shots.values() if spec[3] is not None]
+    if not ids or exc.details.get("reason") != "destination_occupied":
+        return None
+    # Shot ids are Runtime-wide, so a reused id fails the whole commit with only this reason.
+    text = (f"shot id(s) {', '.join(repr(shot_id) for shot_id in ids)} already exist; shot ids are unique "
+            "across all projects in this Runtime: use new ids or omit id=")
+    error = CommitRefused.__new__(CommitRefused)
+    error.__dict__.update(vars(exc))
+    error.presentation = dict(exc.presentation, detail=text)
+    error.detail = text
+    error.args = (f"{error.headline.rstrip('.')}. {text}. {error.fix}",)
+    return error
+
+
 class _AddedShotClip(_Clip):
     def __init__(self, timeline, shot_id, data, before, command_index):
         super().__init__(timeline, shot_id, data)
@@ -1385,6 +1401,9 @@ class Timeline(Checkout):
                 if function:
                     exc.retry_fn = function
                     self._retry_functions[exc.pending_id] = function
+                clash = _shot_id_clash(exc, working)
+                if clash is not None:
+                    raise clash from exc
                 raise
             except CommitConflict as exc:
                 if exc.pending_id is not None and working is self:
