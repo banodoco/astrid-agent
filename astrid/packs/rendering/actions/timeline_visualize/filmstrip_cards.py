@@ -1937,14 +1937,21 @@ def build_filmstrip_pack(*, out_root: Path, video_path: Path | None = None, snap
     # Frame acquisition is the expensive step (Remotion capture or ffmpeg
     # extraction).  Its wall-clock window is reported as timing so an agent can
     # tell a slow capture from a slow composition or a queued task.
+    capture_resolution = options.get('resolution')
+    if (options.get('view') == 'motion' and options.get('preset') == 'scan'
+            and not options.get('size_explicit') and not options.get('columns_explicit')):
+        from .motion.window import scan_layout
+        tile_width = scan_layout(len(cards))[1]
+        capture_resolution = [max(tile_width, capture_resolution[0]),
+                              max(tile_width * 9 // 16, capture_resolution[1])]
     capture_started_at = time.time()
     if frame_provider is None:
         if video_path is None:
             raise ValueError('filmstrip requires either an admitted video or a frame provider')
         from .render_clock import RenderClock
-        _extract(video_path, cards, out_root, options.get('resolution'), clock=RenderClock(snapshot))
+        _extract(video_path, cards, out_root, capture_resolution, clock=RenderClock(snapshot))
     else:
-        capture_info = frame_provider.capture(cards, out_root, options.get('resolution'))
+        capture_info = frame_provider.capture(cards, out_root, capture_resolution)
         index['frame_capture'] = capture_info
         index['provenance']['frame_capture'] = capture_info
     capture_ended_at = time.time()
