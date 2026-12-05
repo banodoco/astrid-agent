@@ -1,0 +1,96 @@
+{
+  "template": {
+    "namespace": "h3",
+    "name": "continuation-guide",
+    "purpose": "Keep a video prefix, extend it and use a soft image guide inside the sampled span.",
+    "holes": [
+      {
+        "name": "duration",
+        "type": "number",
+        "help": "Total output duration in seconds, including the placed prefix.",
+        "source": {
+          "set": "duration"
+        }
+      },
+      {
+        "name": "prompt",
+        "type": "string",
+        "help": "Describe the new action and sound.",
+        "source": {
+          "set": "prompt"
+        }
+      },
+      {
+        "name": "source",
+        "type": "string",
+        "help": "Asset-map key for the source video.",
+        "source": {
+          "set": "source"
+        }
+      },
+      {
+        "name": "source_range",
+        "type": "array",
+        "help": "Bounded source range starting at its origin, shorter than the output. The native path requires source audio and at least 39 usable frames.",
+        "source": {
+          "set": "source_range"
+        }
+      },
+      {
+        "name": "guide",
+        "type": "string",
+        "help": "Asset-map key for the guiding image; it is soft conditioning, not an exact placed still.",
+        "source": {
+          "set": "guide"
+        }
+      },
+      {
+        "name": "guide_frame",
+        "type": "integer",
+        "help": "Absolute delivered output frame for the guide. Choose a frame in the sampled portion, such as a frame in the generated suffix; a guide outside it is refused.",
+        "source": {
+          "set": "guide_frame"
+        }
+      }
+    ]
+  },
+  "request": {
+    "version": 2,
+    "duration": {
+      "$hole": "duration"
+    },
+    "prompt": {
+      "$hole": "prompt"
+    },
+    "media": [
+      {
+        "id": "prefix",
+        "asset": {
+          "$hole": "source"
+        },
+        "role": "timeline",
+        "modality": "video",
+        "at": {
+          "frame": 0
+        },
+        "range": {
+          "$hole": "source_range"
+        }
+      },
+      {
+        "id": "continuation-guide",
+        "asset": {
+          "$hole": "guide"
+        },
+        "role": "guide",
+        "modality": "image",
+        "at": {
+          "frame": {
+            "$hole": "guide_frame"
+          }
+        }
+      }
+    ],
+    "settings": {}
+  }
+}

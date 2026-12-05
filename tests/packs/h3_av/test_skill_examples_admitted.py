@@ -411,7 +411,8 @@ def test_blocked_joint_plan_retains_inspection_pass_count(conflict, assets, tmp_
                for index, item in enumerate(plan["passes"]))
 
 
-@pytest.mark.parametrize('name', ['source-free', 'references', 'character-swap', 'continuation', 'fixed-audio-redub'])
+@pytest.mark.parametrize('name', ['source-free', 'references', 'character-swap', 'continuation', 'fixed-audio-redub',
+                                 'bridge', 'insert', 'continuation-guide'])
 def test_installed_base_recipes_compile(name, tmp_path, monkeypatch):
     from astrid.core.generation.templates import fill, find
 
@@ -435,6 +436,32 @@ def test_installed_base_recipes_compile(name, tmp_path, monkeypatch):
     # A continuation has a shorter retained prefix than its output.
     if name == 'continuation':
         values['source_range'] = [0, 2]
+    asset_map = {'video': str(video), 'image': str(image), 'voice': str(voice)}
+    if name in ('bridge', 'insert'):
+        from tests.packs.h3_av.test_handle_build_compose import _bridge_media_fixture
+
+        left = tmp_path / 'left.mkv'
+        _bridge_media_fixture(left, 72, 7)
+        asset_map['left'] = str(left)
+        values.update(duration='141/24', size=[64, 32])
+        if name == 'bridge':
+            right = tmp_path / 'right.mkv'
+            _bridge_media_fixture(right, 72, 23)
+            asset_map['right'] = str(right)
+            values.update(left='left', right='right', right_frame=102,
+                          left_range=[{'frame': 0}, {'frame': 39}],
+                          right_range=[{'frame': 0}, {'frame': 39}])
+        else:
+            values.update(source='left', insert_frame=51,
+                          source_range=[{'frame': 7}, {'frame': 46}])
+    elif name == 'continuation-guide':
+        from tests.packs.h3_av.test_native_v2_contract import _av
+
+        prefix = tmp_path / 'prefix.mkv'
+        _av(prefix, frames=48, color='blue', frequency=440)
+        asset_map['prefix'] = str(prefix)
+        values.update(duration=5, source='prefix', source_range=[0, 2],
+                      guide='image', guide_frame=119)
     assignments = [hole['name'] + '=' + json.dumps(values[hole['name']]) for hole in document['template']['holes']]
     request = fill(document, assignments)
     path = tmp_path / 'request.json'
@@ -449,7 +476,7 @@ def test_installed_base_recipes_compile(name, tmp_path, monkeypatch):
 
     monkeypatch.setattr(entries, 'build_entry', capture)
     result = generate.video(entry='h3', placement='runpod', dry_run=True, request=str(path),
-                            asset_map={'video': str(video), 'image': str(image), 'voice': str(voice)})
+                            asset_map=asset_map)
     assert result['status'] == 'ready', result
     assert observed['graph']
 
