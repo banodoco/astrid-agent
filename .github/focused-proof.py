@@ -42,7 +42,26 @@ def run():
         report = reports / f'proof-{index + 1}.xml'
         if KIND == 'python':
             command = [sys.executable, '-m', 'pytest', '-q', '-rA', selector, f'--junitxml={report}']
+            # Proof-only route for the four existing DS-4 intents. The stock
+            # pytest config deselects integration markers; exact node selection
+            # must actually execute each original body without touching tests.
+            if selector in {
+                'tests/sdk/test_timeline_sync.py::test_record_saved_before_enrichment_failure',
+                'tests/sdk/test_timeline_sync.py::test_conflict_packet_enrichment_runs_after_pending_record_is_saved',
+                'tests/sdk/test_timeline_sync.py::test_final_conflict_saves_flight_and_dependent_suffix_as_separate_parts',
+                'tests/sdk/test_timeline_open_commit_v2.py::test_fixed_list_does_not_recompute_after_conflict',
+            }:
+                command.extend(['-m', ''])
             env = os.environ.copy()
+            # Proof-only source binding for the two DS-4 retry controls.
+            # The stock checkout is already pinned and installed by the
+            # workflow. Prioritize its module origins over site-packages.
+            if selector in {
+                'tests/sdk/test_timeline_retry.py::test_function_retry_saves_explicit_read_conflicts_in_record_and_packet',
+                'tests/sdk/test_timeline_retry.py::test_explicit_read_change_after_refusal_requires_fresh_preview_before_commit',
+            }:
+                runtime = env['ASTRID_RUNTIME_CHECKOUT']
+                env['PYTHONPATH'] = runtime + os.pathsep + env.get('PYTHONPATH', '')
         else:
             env = dict(os.environ, FOCUSED_PROOF_FILE=selector)
             command = ['./node_modules/.bin/vitest', 'run', '--config', '.github/focused-proof.config.ts', '--reporter=default', '--reporter=junit', f'--outputFile.junit={report}']
