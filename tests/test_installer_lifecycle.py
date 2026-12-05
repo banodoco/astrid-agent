@@ -970,6 +970,26 @@ def test_backend_skill_sync_logs_output_and_failure_result(tmp_path, monkeypatch
     assert messages == ["Couldn't add Astrid's skill to your agents; see the log."]
 
 
+def test_backend_skill_sync_names_the_program_root_so_views_advertise_run_astrid(tmp_path, monkeypatch):
+    from astrid.installer.backend import Backend
+
+    backend = Backend(tmp_path / "program", tmp_path / "install.log", Path(sys.executable))
+    calls = []
+
+    def run(argv, *, extra_env, timeout, separate_stderr=False):
+        calls.append(extra_env)
+        return json.dumps({"actions": []})
+
+    monkeypatch.setattr(backend, "run", run)
+    version = Version(tmp_path / "version", Path(sys.executable), tmp_path / "profile.json",
+                      {"ASTRID_RUNTIME_DATA_ROOT": str(tmp_path / "data")})
+    assert backend.sync_skills(version)["ok"] is True
+
+    # astrid.skills.view writes "Run SDK scripts with `run-astrid python`" only when this is set.
+    assert calls[0]["ASTRID_INSTALL_PROGRAM_ROOT"] == str(tmp_path / "program")
+    assert calls[0]["ASTRID_RUNTIME_DATA_ROOT"] == str(tmp_path / "data")
+
+
 @pytest.mark.parametrize("failure", [RuntimeError("Runtime realm creation failed"), KeyboardInterrupt()])
 @pytest.mark.parametrize("cleanup", [None, RuntimeError("Task Scheduler unavailable"), KeyboardInterrupt()])
 def test_fresh_install_cleanup_preserves_primary_failure(tmp_path, monkeypatch, failure, cleanup):

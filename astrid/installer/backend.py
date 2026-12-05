@@ -2084,17 +2084,20 @@ print(json.dumps({'prefix':sys.prefix,'purelib':sysconfig.get_path('purelib'),'o
         argv = [version.python, "-X", "utf8", "-I", "-m", "astrid.skills", "sync", "--json",
                 "--skills", "on" if skills_on else "off",
                 "--skill-copies", "on" if copies_on else "off"]
-        return self._run_skills(version, argv)
+        # The composed skill views advertise `run-astrid python` only for an installed program root.
+        return self._run_skills(version, argv, extra_env={"ASTRID_INSTALL_PROGRAM_ROOT": str(self.root)})
 
     def remove_skills(self, version: Version) -> dict:
         """Clean proven owned targets without changing the saved install policy."""
         script = "import json; from astrid.skills import disable_owned; print(json.dumps(disable_owned()))"
         return self._run_skills(version, [version.python, "-X", "utf8", "-I", "-c", script], action="cleanup")
 
-    def _run_skills(self, version: Version, argv: list, *, action: str = "sync") -> dict:
+    def _run_skills(self, version: Version, argv: list, *, action: str = "sync",
+                    extra_env: dict[str, str] | None = None) -> dict:
         failed = False
         try:
-            output = self.run(argv, extra_env=version.env, timeout=60, separate_stderr=True)
+            output = self.run(argv, extra_env={**version.env, **(extra_env or {})}, timeout=60,
+                              separate_stderr=True)
             report = json.loads(output)
             actions = report.get("actions", [])
             destinations = sorted({
