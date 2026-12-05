@@ -442,9 +442,10 @@ agent route edits exact text spans, and readable `EVENTS`, `SHOTS` and
 The prepared handoff is JSON with the exact manifest, entry
 `{digest, media_type: "text/html", size, filename}` (SHA-256 `digest` and
 UTF-8 byte `size` of the HTML), `"assets": []` and the `html` text. Do not
-add an object ID or revision; Runtime assigns both during admission. Two
+add an object ID or revision; Runtime assigns both during admission. Three
 public routes take it:
 
+- **Terminal:** `astrid timelines import-scene prepared.json --project P [--timeline T] [--at S] [--track V1] [--json]` validates and ingests the handoff, then commits one live-scene clip. Omitted timing and track default to `0` and `V1`.
 - **World Explorer → Import world…** adds the world to the project's library
   without placing it on the timeline.
 - **The `Import prepared scene` command** calls

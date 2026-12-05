@@ -290,11 +290,13 @@ def _secure_installed_schema_inputs(folder: Path, product_root: Path) -> None:
             os.close(descriptor)
 
 
-def _last_logged_error(log: Path, *, tail: int = 65536) -> str | None:
+def _last_logged_error(log: Path, *, tail: int = 65536, after: int = 0) -> str | None:
     """The last ``error`` field the Runtime wrote to its service log, if any."""
     try:
         with log.open("rb") as stream:
-            stream.seek(max(0, log.stat().st_size - tail))
+            size = log.stat().st_size
+            start = max(after, size - tail)
+            stream.seek(start)
             text = stream.read().decode("utf-8", "replace")
     except OSError:
         return None
@@ -1906,7 +1908,8 @@ print(json.dumps({'prefix':sys.prefix,'purelib':sysconfig.get_path('purelib'),'o
         return self.service.restart_required()
 
     def verify(self, version: Version, data: Path, realm_id: str, *, timeout: float = 90,
-               hosted: bool = True, pre_update_instance_id: str | None = None) -> None:
+               hosted: bool = True, pre_update_instance_id: str | None = None,
+               log_offset: int = 0) -> None:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         port = int(version.env.get("ASTRID_RUNTIME_DOOR_PORT", str(DEFAULT_DOOR_PORT))) if hosted else None
         deadline = time.monotonic() + timeout
@@ -1986,7 +1989,7 @@ print(json.dumps({'prefix':sys.prefix,'purelib':sysconfig.get_path('purelib'),'o
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                 time.sleep(0.25)
         if not identity_ok:
-            cause = _last_logged_error(self.service.log)
+            cause = _last_logged_error(self.service.log, after=log_offset)
             if cause:
                 raise VerificationError(
                     "Astrid Runtime did not start; "

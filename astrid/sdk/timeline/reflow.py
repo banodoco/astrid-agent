@@ -698,12 +698,13 @@ class _ReflowMixin:
 
     def _place_on(self, clip: "Clip", moment: Any) -> None:
         if isinstance(moment, (int, float)) and not isinstance(moment, bool):
+            nearest = _r(math.floor(float(moment) * self.fps + 0.5) / self.fps)
             span = self._own_cut_span(clip)
             if span is not None:
-                moment = mo.offset_text(self._frame(float(moment)) - span[0], self.fps) or None
+                moment = mo.offset_text(nearest - span[0], self.fps) or None
             else:
                 intent.set_on(clip.data, None)
-                clip._set_start(self._frame(float(moment)))
+                clip._set_start(nearest)
                 return
         if moment is None:
             intent.set_on(clip.data, None)
@@ -1043,6 +1044,26 @@ class _ReflowMixin:
                 return _r(delta)
             a, b = cut_window or (t, t)
             return _r(b - a)
+        # Check shared content before changing any rows or children.
+        for row in rows:
+            s = _row_start(row) / 1000.0
+            e = s + _num(row.get("duration_ms")) / 1000.0
+            a, b = cut_window or (t, t)
+            partial = (s < t < e) if delta > 0 else (s < b and e > a and not (a <= s and b >= e))
+            if partial:
+                sid = str(row.get("shot_id"))
+                mapping = self.bundle.get("source_mapping", {}).get("shots", {})
+                source_id = mapping.get(sid, {}).get("shot_id", sid)
+                owners = sum(mapping.get(str(other.get("shot_id")), {}).get("shot_id", str(other.get("shot_id"))) == source_id
+                             for other in rows)
+                if owners > 1:
+                    shot = self.bundle.get("shots", {}).get(sid, {})
+                    name = shot.get("payload", {}).get("name", source_id)
+                    action = f"insert_time({t}, {delta})" if delta > 0 else f"ripple_delete({a}, {b})"
+                    raise TimelineEditError(f"{action} would trim shot occurrence {row.get('occurrence_id')} "
+                                            f"(shot {name}), which is shared by {owners} occurrences; "
+                                            "edit a non-shared shot or remove whole occurrences")
+        self._ripple_capture = True
         if delta > 0:
             self._record_change(t, t, delta, skip_ids)
             for row in rows:
@@ -1065,8 +1086,11 @@ class _ReflowMixin:
                 continue
             ra, rb = max(a - s, 0.0), min(b - s, e - s)
             d = rb - ra
-            self._close_in_shot(str(row.get("shot_id")), ra, rb, skip_ids)
-            row["duration_ms"] = int(round((e - s - d) * 1000))
+            if d >= e - s - 1e-6:
+                self.bundle["placements"].remove(row)
+            else:
+                self._close_in_shot(str(row.get("shot_id")), ra, rb, skip_ids)
+                row["duration_ms"] = int(round((e - s - d) * 1000))
             for later in rows:
                 if _row_start(later) / 1000.0 >= e - 1e-6 and later is not row:
                     _set_row_start(later, _row_start(later) / 1000.0 - d)

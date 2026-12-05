@@ -8654,6 +8654,14 @@ class GenericPackHost:
                 candidate = values.get(name)
                 if candidate is None:
                     continue
+                if name == "extra_refs":
+                    if not isinstance(candidate, list) or any(
+                        not isinstance(item, Mapping)
+                        or not isinstance(item.get("digest") or item.get("object_id"), str)
+                        for item in candidate
+                    ):
+                        raise HostError("CAS parameter 'extra_refs' must be a list of digest descriptors")
+                    continue
                 if not isinstance(candidate, Mapping) or not isinstance(candidate.get("digest"), str):
                     raise HostError(
                         f"CAS parameter {name!r} must be an object containing a digest"
@@ -8842,12 +8850,24 @@ class GenericPackHost:
             for name in declared_cas_ports
             if name not in optional_cas or values.get(name) is not None
         )
+        # Codex admits its additional image references as one ordered list
+        # port. Preserve that order while treating every member as an
+        # individually authorized CAS object.
+        cas_entries: list[tuple[str, int | None, Any]] = []
+        for name in ordered_cas_ports:
+            candidate = values.get(name)
+            if name == "extra_refs":
+                if not isinstance(candidate, list) or len(candidate) > 4:
+                    raise HostError("CAS parameter 'extra_refs' must be a list of at most four references")
+                cas_entries.extend((name, index, item) for index, item in enumerate(candidate))
+            else:
+                cas_entries.append((name, None, candidate))
         # Multi-source capabilities use the Runtime input-object sequence as
         # the role/order contract.  Do this before fetching bytes so a caller
         # cannot swap (for example) a driving video into the reference-image
         # port while both objects remain individually authorized.
-        if ordered_cas_ports:
-            if len(authorized_digests) != len(ordered_cas_ports):
+        if cas_entries:
+            if len(authorized_digests) != len(cas_entries):
                 raise HostError(
                     "ordered CAS inputs must match the capability's CAS port count"
                 )
@@ -8855,11 +8875,14 @@ class GenericPackHost:
                 str(object_id).removeprefix("sha256:")
                 for object_id in raw_authorized
             )
-            for index, name in enumerate(ordered_cas_ports):
-                candidate = values.get(name)
-                if not isinstance(candidate, Mapping) or not isinstance(candidate.get("digest"), str):
+            for index, (name, _item_index, candidate) in enumerate(cas_entries):
+                candidate_digest = (
+                    candidate.get("digest") or candidate.get("object_id")
+                    if isinstance(candidate, Mapping) else None
+                )
+                if not isinstance(candidate_digest, str):
                     raise HostError(f"ordered CAS parameter {name!r} is missing a digest")
-                normalized = require_authorized(str(candidate["digest"]), name)
+                normalized = require_authorized(candidate_digest, name)
                 if normalized != ordered_authorized[index]:
                     raise HostError(
                         f"CAS parameter {name!r} does not match ordered input_object_ids[{index}]"
@@ -8939,6 +8962,21 @@ class GenericPackHost:
             "assets",
             "hype_assets",
         }
+        if "extra_refs" in cas_names:
+            references = values.get("extra_refs")
+            if not isinstance(references, list):
+                raise HostError("CAS parameter 'extra_refs' must be a list")
+            materialized_refs = []
+            for index, reference in enumerate(references):
+                if not isinstance(reference, Mapping):
+                    raise HostError(f"CAS parameter 'extra_refs[{index}]' must be an object")
+                digest = reference.get("digest") or reference.get("object_id")
+                filename = reference.get("filename") or f"reference-{index + 1}.png"
+                if not isinstance(digest, str) or not isinstance(filename, str) or Path(filename).name != filename:
+                    raise HostError(f"CAS parameter 'extra_refs[{index}]' requires a digest and safe filename")
+                local_path = fetch_object(digest, digest, "extra_refs", filename=filename)
+                materialized_refs.append({**dict(reference), "materialized_path": str(local_path)})
+            values["extra_refs"] = materialized_refs
         for name, value in list(values.items()):
             digest = (
                 (value.get("digest") or value.get("object_id"))
@@ -10114,7 +10152,7 @@ class GenericPackHost:
                     "kind": "object", "path": str(path), "role": "log", "output_port": "logs",
                     "variant_key": name, "name": name,
                     "media_type": "application/json" if path.suffix == ".json" else "text/plain",
-                    "durability": "durable",
+                    "durability": row.get("durability", "durable"),
                 })
             return outputs
         except Exception as exc:  # noqa: BLE001 - optional log evidence must not block settlement

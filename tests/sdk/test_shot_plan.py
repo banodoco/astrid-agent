@@ -19,6 +19,7 @@ from astrid.sdk.shot_plan import (
     validate_plan,
 )
 from tests.sdk.test_timeline_restructure import restructure_runtime  # noqa: F401
+from tests.timeline.test_audio_import_runtime import realm  # noqa: F401
 
 FULL = {
     "version": 1, "on_screen": ["Morpheus"], "line": "You have two options.", "intent": "new line, real face",
@@ -104,6 +105,29 @@ def test_set_assignments_parse_by_field():
         apply_assignments(["owner=me"])
     with pytest.raises(ShotPlanError, match="START,END"):
         apply_assignments(["inputs.voice.range=a,b"])
+
+
+def test_plan_set_cli_accepts_json_keyed_by_shot_without_positional_shot(tmp_path, capsys, monkeypatch):
+    from astrid.core.cli.domain_shots import build_parser
+
+    path = tmp_path / "plans.json"
+    plans = {"film": {"method": ["K"]}, "another-shot": {"method": ["V"]}}
+    path.write_text(json.dumps(plans), encoding="utf-8")
+    observed = {}
+
+    def batch(client, project, timeline, values, **kwargs):
+        observed.update(client=client, project=project, timeline=timeline, values=values, kwargs=kwargs)
+        return DomainResult.success({"plans": values})
+
+    from astrid.sdk import shot_plan
+    monkeypatch.setattr(shot_plan, "set_plans", batch)
+    parser = build_parser(object())
+    parsed = parser.parse_args(["plan", "set", "--project", "project", "--timeline", "t",
+                                "--json-file", str(path), "--json"])
+    assert parsed.handler(parsed) == 0
+    assert observed["values"] == plans
+    assert observed["project"] == "project" and observed["timeline"] == "t"
+    assert json.loads(capsys.readouterr().out)["data"]["plans"] == plans
 
 
 def test_rows_resolve_and_label_read_the_shot_payload_only():
@@ -455,3 +479,172 @@ def test_unexpected_key_error_is_not_reported_as_conflict(monkeypatch):
     monkeypatch.setattr(Timeline, "open", classmethod(lambda cls, *a, **k: Session()))
     with pytest.raises(KeyError, match="unrelated"):
         shot_plan.set_plan(client, "p", "t", "s1", patch={"method": ["V"]})
+
+
+@pytest.mark.parametrize('separate', [False, True])
+def test_shot_first_sdk_builds_plannable_media_timeline(tmp_path, realm, separate):
+    import subprocess
+    from PIL import Image
+    from astrid.sdk.timeline import Timeline
+    from astrid.sdk import shot_plan
+    from astrid.sdk.shot_plan import ShotPlanError
+    from astrid.sdk.timeline._common import TimelineEditError
+    from tests.timeline.test_audio_import_runtime import session_for
+
+    service, writer, candidate = realm
+    project, timeline = candidate['project_id'], candidate['timeline_id']
+    session = session_for(service, writer, candidate, tmp_path / 'outbox.json')
+    client = session.client
+    video, range_video, still = tmp_path / 'video.mp4', tmp_path / 'range-video.mp4', tmp_path / 'still.png'
+    subprocess.run(['ffmpeg', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=red:s=32x32:r=30:d=4',
+                    '-pix_fmt', 'yuv420p', str(video)], check=True)
+    subprocess.run(['ffmpeg', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=blue:s=32x32:r=30:d=4',
+                    '-pix_fmt', 'yuv420p', str(range_video)], check=True)
+    Image.new('RGB', (32, 32), 'blue').save(still)
+    outbox = tmp_path / 'outbox.json'
+    tl = Timeline.open(project, timeline, client=client, outbox_path=outbox)
+
+    def build(t):
+        first = t.add_shot('Opening', at=0, duration=3, id='opening', plan={'method': ['V']})
+        assert first is t.add_shot('Opening', at=0, duration=3, id='opening')
+        first.add(video, at=0, id='video').trim(1, 3)
+        first.add(range_video, at=2, range=(1, 2), id='range-video')
+
+    def closing(t):
+        shot = t.add_shot('Closing', at=3, duration=2, id='closing')
+        shot.plan({'method': ['K'], 'status': 'approved'})
+        shot.add(still, at=0, hold=2, id='still')
+
+    if separate:
+        assert tl.commit(build, label='Build opening')['status'] == 'accepted'
+        result = tl.commit(closing, label='Build closing')
+    else:
+        def both(t):
+            build(t)
+            closing(t)
+        result = tl.commit(both, label='Build shots')
+    assert result['status'] == 'accepted'
+    bundle = Timeline.open(project, timeline, client=client, outbox_path=outbox).bundle
+    first = bundle['shots']['opening']['internal_timeline']['clips'][0]
+    ranged = bundle['shots']['opening']['internal_timeline']['clips'][1]
+    second = bundle['shots']['closing']['internal_timeline']['clips'][0]
+    assert (first['at'], first['from'], first['to'], first['hold']) == (0, 1, 3, 2)
+    assert (ranged['at'], ranged['from'], ranged['to'], ranged['hold']) == (2, 1, 2, 1)
+    assert (second['at'], second['hold']) == (0, 2)
+    assert shot_plan.read_plan(bundle['shots']['opening'])['method'] == ['V']
+    assert shot_plan.read_plan(bundle['shots']['closing']) == {'version': 1, 'method': ['K'], 'status': 'approved'}
+    batch = shot_plan.set_plans(client, project, timeline, {
+        'Opening': {'line': 'A voice calls from the doorway.'},
+        'closing': {'line': 'Hold on the empty room.'},
+    }, outbox_path=outbox)
+    assert batch.ok, batch.as_dict()
+    updated = Timeline.open(project, timeline, client=client, outbox_path=outbox).bundle
+    assert shot_plan.read_plan(updated['shots']['opening'])['line'] == 'A voice calls from the doorway.'
+    assert shot_plan.read_plan(updated['shots']['closing'])['line'] == 'Hold on the empty room.'
+    written = shot_plan.set_plan(client, project, timeline, 'Opening', patch={'method': ['V']}, outbox_path=outbox)
+    assert written.ok, written.as_dict()
+    listed = shot_plan.list_plans(client, project, timeline)
+    assert listed.ok
+    assert next(row for row in listed.data['shots'] if row['name'] == 'Opening')['plan']['method'] == ['V']
+    tl = Timeline.open(project, timeline, client=client, outbox_path=outbox)
+    with pytest.raises(TimelineEditError, match='overlaps existing occurrence'):
+        tl.commit(lambda t: t.add_shot('Overlap', at=1, duration=1), label='Overlap')
+    with pytest.raises(TimelineEditError, match='media ends 1000.000 ms after its shot'):
+        tl.commit(lambda t: t.add_shot('Range overflow', at=5, duration=1).add(
+            range_video, at=0, range=(0, 2), id='too-long'), label='Range overflow')
+    with pytest.raises(ShotPlanError, match=r'unknown code\(s\) LX'):
+        tl.commit(lambda t: t.add_shot('Invalid add plan', at=5, duration=1, plan={'method': ['LX']}),
+                  label='Invalid plan')
+    with pytest.raises(ShotPlanError, match=r'unknown code\(s\) LX'):
+        tl.commit(lambda t: t.add_shot('Invalid method plan', at=5, duration=1).plan({'method': ['LX']}),
+                  label='Invalid plan')
+
+
+def test_shot_first_single_still_commit(tmp_path, realm):
+    from PIL import Image
+    from astrid.sdk.timeline import Timeline
+    from tests.timeline.test_audio_import_runtime import session_for
+
+    service, writer, candidate = realm
+    session = session_for(service, writer, candidate, tmp_path / 'outbox.json')
+    still = tmp_path / 'still.png'
+    Image.new('RGB', (32, 32), 'blue').save(still)
+    tl = Timeline.open(candidate['project_id'], candidate['timeline_id'], client=session.client,
+                       outbox_path=tmp_path / 'outbox.json')
+    result = tl.commit(lambda t: t.add_shot('Still', at=0, duration=2, id='still-shot').add(
+        still, at=0, hold=2, id='still-clip'), label='Still')
+    assert result['status'] == 'accepted'
+    clip = tl.bundle['shots']['still-shot']['internal_timeline']['clips'][0]
+    assert (clip['at'], clip['hold']) == (0, 2)
+
+
+def test_shot_media_rounds_only_sub_half_frame_boundary_overruns(tmp_path, realm):
+    import subprocess
+    from PIL import Image
+    from astrid.sdk.timeline import Timeline
+    from astrid.sdk.timeline._common import TimelineEditError
+    from tests.timeline.test_audio_import_runtime import session_for
+
+    service, writer, candidate = realm
+    session = session_for(service, writer, candidate, tmp_path / 'outbox.json')
+    video, still = tmp_path / 'video.mp4', tmp_path / 'still.png'
+    subprocess.run(['ffmpeg', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=red:s=32x32:r=30:d=4',
+                    '-pix_fmt', 'yuv420p', str(video)], check=True)
+    Image.new('RGB', (32, 32), 'blue').save(still)
+    tl = Timeline.open(candidate['project_id'], candidate['timeline_id'], client=session.client,
+                       outbox_path=tmp_path / 'outbox.json')
+
+    def accepted(t):
+        # Realm timelines use 30 fps: 61 frames is rounded upward to 2033 ms.
+        shot = t.add_shot('Rounded video', at=0, duration=61 / 30, id='rounded-video')
+        shot.add(video, at=0, range=(0, 61 / 30), id='fills-shot')
+        still_shot = t.add_shot('Rounded still', at=3, duration=2, id='rounded-still')
+        still_shot.add(still, at=0.09, hold=2 - 0.09, id='snapped-still')
+
+    result = tl.commit(accepted, label='Shot boundary rounding')
+    assert result['status'] == 'accepted'
+    video_clip = tl.bundle['shots']['rounded-video']['internal_timeline']['clips'][0]
+    still_clip = tl.bundle['shots']['rounded-still']['internal_timeline']['clips'][0]
+    assert video_clip['to'] == pytest.approx(2033 / 1000)
+    assert still_clip['at'] == pytest.approx(0.1)
+    assert still_clip['at'] + still_clip['hold'] <= 2
+
+    with pytest.raises(TimelineEditError, match=r'media ends .* ms after its shot'):
+        tl.commit(lambda t: t.add_shot('One frame over', at=6, duration=1).add(
+            video, at=0, range=(0, 1 + 1 / 30), id='overrun'), label='One frame over')
+
+
+@pytest.mark.parametrize('kind', ['audio', 'image'])
+def test_same_local_media_can_be_placed_twice_in_one_commit(tmp_path, realm, kind):
+    import subprocess
+    from PIL import Image
+    from astrid.sdk.timeline import Timeline
+    from tests.timeline.test_audio_import_runtime import session_for
+
+    service, writer, candidate = realm
+    session = session_for(service, writer, candidate, tmp_path / 'outbox.json')
+    media = tmp_path / ('same.wav' if kind == 'audio' else 'same.png')
+    if kind == 'audio':
+        subprocess.run(['ffmpeg', '-loglevel', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1',
+                        str(media)], check=True)
+    else:
+        Image.new('RGB', (24, 24), 'green').save(media)
+    tl = Timeline.open(candidate['project_id'], candidate['timeline_id'], client=session.client,
+                       outbox_path=tmp_path / 'outbox.json')
+
+    def build(t):
+        first = t.add_shot('First', at=0, duration=2, id='first')
+        second = t.add_shot('Second', at=2, duration=2, id='second')
+        first.add(media, at=0, hold=1, id='one')
+        first.add(media, at=1, hold=1, id='two')
+        second.add(media, at=0, hold=1, id='three')
+
+    assert tl.commit(build, label='Reuse media')['status'] == 'accepted'
+    updated = Timeline.open(candidate['project_id'], candidate['timeline_id'], client=session.client,
+                            outbox_path=tmp_path / 'outbox.json').bundle
+    clips = [clip for shot in updated['shots'].values()
+             for clip in shot['internal_timeline']['clips']]
+    assert len(clips) == 3
+    media = {shot['internal_timeline']['registry']['assets'][clip['asset']]['media_id']
+             for shot in updated['shots'].values() for clip in shot['internal_timeline']['clips']}
+    assert len(media) == 1

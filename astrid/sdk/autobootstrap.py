@@ -259,6 +259,18 @@ def _lifecycle_result(
             raw_details = {}
             reason = str(raw_error or "launcher rejected the request")
         if raw_details.get("code") == "identity_mismatch":
+            release = _configured("ASTRID_INSTALL_RELEASE")
+            managed_by = _configured("ASTRID_INSTALL_MANAGED_BY")
+            prefix = Path(sys.prefix).resolve()
+            running_from_version = prefix.parent.parent.name == "versions"
+            correctly_managed = (release.isdigit() and (release == "0" or not release.startswith("0"))
+                                 and managed_by in ("", "pinokio"))
+            if running_from_version and not correctly_managed:
+                command = "run-astrid python"
+                raise AutoBootstrapError(
+                    f"This SDK script was started outside the Astrid launcher. Run it with `{command}`.",
+                    next_action=command, code="runtime_identity_mismatch", details=raw_details,
+                )
             stuck = raw_details.get('stuck_tasks')
             hints = [marker['hint'] for marker in stuck.values()
                      if isinstance(marker, Mapping) and isinstance(marker.get('hint'), str)] if isinstance(stuck, Mapping) else []
