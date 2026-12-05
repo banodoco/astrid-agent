@@ -420,8 +420,9 @@ def test_mixed_remotion_python_and_media_timeline(pack, workspace, monkeypatch) 
     monkeypatch.setattr(elements, "_render_with_remotion", fake_remotion)
     monkeypatch.setattr(elements, "renderer_digest", lambda *a, **k: "remotion")
     monkeypatch.setattr(elements, "_element_digests",
-                        lambda clips, theme_path: real_digests(
-                            [c for c in clips if c["clipType"] == "py-square"], theme_path=theme_path)
+                        lambda clips, theme_path, registry=None: real_digests(
+                            [c for c in clips if c["clipType"] == "py-square"], theme_path=theme_path,
+                            registry=registry)
                         if clips[0]["clipType"] == "py-square" else {"chapter-card": "src"})
     real_clip_adapter = elements.clip_adapter
     monkeypatch.setattr(elements, "clip_adapter", lambda clip, **kw: (

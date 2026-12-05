@@ -295,16 +295,22 @@ def build_filter_graph(
                 inp = asset_index[str(clip["asset"])]
                 start = float(clip.get("from", 0) or 0)
                 frames = clip_end_frame(clip, fps) - clip_start_frame(clip, fps)
-                at = clip_start_frame(clip, fps) / fps
-                end = clip_end_frame(clip, fps) / fps
+                start_frame = clip_start_frame(clip, fps)
+                # Frame boundaries are rationals (7/24 s): rounding them to six decimals
+                # can land a clip's first frame just before its own window, and its last
+                # frame just after the next clip's, which paints black. The clip is placed
+                # by the exact frame position, and its window is bounded half a frame
+                # early on both sides, so every frame time falls well inside one window.
+                at = (start_frame - 0.5) / fps
+                end = (clip_end_frame(clip, fps) - 0.5) / fps
                 filters.append(
                     f"[{inp}:v]trim=start={start:.6f}:duration={clip_source_duration(clip):.6f},"
                     f"setpts=PTS-STARTPTS,format=rgba,scale={width}:{height}:force_original_aspect_ratio=decrease,"
                     f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black@0,"
                     f"fps={fps},tpad=stop_mode=clone:stop_duration=1,trim=end_frame={frames},"
-                    f"setpts=PTS-STARTPTS+{at:.6f}/TB[clip{layer}]"
+                    f"setpts=PTS-STARTPTS+{start_frame}/{fps}/TB[clip{layer}]"
                 )
-                filters.append(f"[{spine}][clip{layer}]overlay=0:0:eof_action=pass:enable='gte(t,{at:.6f})*lt(t,{end:.6f})':format=auto[layer{layer + 1}]")
+                filters.append(f"[{spine}][clip{layer}]overlay=0:0:eof_action=pass:enable='gte(t,{max(at, 0.0):.6f})*lt(t,{end:.6f})':format=auto[layer{layer + 1}]")
                 layer += 1
                 spine = f"layer{layer}"
         if not inputs.text_overlays:

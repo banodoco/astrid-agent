@@ -286,11 +286,12 @@ def remotion_config(ffmpeg_config: Mapping[str, Any]) -> dict[str, Any]:
 class _ElementLookup:
     """Resolve element clips to their definitions through the render registry (loaded once)."""
 
-    def __init__(self, theme_path: Path | None) -> None:
+    def __init__(self, theme_path: Path | None, *, registry: Any | None = None) -> None:
         self._theme_path = theme_path
         self._effects: Mapping[str, Any] | None = None
         self._aliases: Mapping[str, str] = {}
-        self._registry: Any = None
+        # A registry with the timeline's pinned project element snapshots staged in.
+        self._registry: Any = registry
 
     def find(self, clip: Mapping[str, Any]) -> tuple[Any, str]:
         """``(element definition, label)``; raises ``ValueError`` for an unregistered element."""
@@ -337,8 +338,14 @@ def _element_digests(
     clips: Sequence[Mapping[str, Any]],
     *,
     theme_path: Path | None,
+    registry: Any | None = None,
 ) -> dict[str, str]:
-    lookup = _ElementLookup(theme_path)
+    """Source digest of each element the clips use.
+
+    ``registry`` is the render registry with the timeline's pinned project
+    element snapshots staged into it; without it only installed packs resolve.
+    """
+    lookup = _ElementLookup(theme_path, registry=registry)
     digests: dict[str, str] = {}
     for clip in clips:
         element, label = lookup.find(clip)
@@ -418,7 +425,20 @@ def resolve_element_clips(
     theme_digest = _file_digest(theme_path) if theme_path is not None and theme_path.is_file() else None
     project_dir = Path(str(config.get("project_dir") or os.environ.get("ASTRID_REMOTION_PROJECT_DIR") or ""))
     composition_id = str(config.get("composition_id") or "TimelineComposition")
-    lookup = _ElementLookup(theme_path)
+    # Project-pack elements are pinned snapshots carried by the timeline; stage
+    # them first, exactly as the Remotion window render stages them, so the
+    # adapter grouping and the digests resolve them.
+    registry = None
+    from astrid.core.rendering.project_elements import selections, stage_project_elements
+    if selections(timeline_data):
+        from astrid.packs.rendering.rendering.renderers.remotion import run as remotion_backend
+
+        staging = workspace / "element-pass" / "project-elements"
+        staging.parent.mkdir(parents=True, exist_ok=True)
+        registry, _ = stage_project_elements(
+            timeline_data, staging, registry=remotion_backend._load_render_element_registry(),
+        )
+    lookup = _ElementLookup(theme_path, registry=registry)
     windows = element_windows(timeline_data, lambda clip: clip_adapter(clip, lookup=lookup))
     digests_by_adapter: dict[str, str] = {}
 
@@ -457,7 +477,7 @@ def resolve_element_clips(
         key = window_cache_key(
             sub,
             asset_digests=referenced_asset_digests(window.clips, assets, assets_path=assets_path),
-            element_digests=_element_digests(window.clips, theme_path=theme_path),
+            element_digests=_element_digests(window.clips, theme_path=theme_path, registry=registry),
             theme_digest=theme_digest,
             renderer_digest=rendered_by_adapter(window.adapter),
         )
