@@ -42,6 +42,16 @@ def run():
         report = reports / f'proof-{index + 1}.xml'
         if KIND == 'python':
             command = [sys.executable, '-m', 'pytest', '-q', '-rA', selector, f'--junitxml={report}']
+            # Proof-only route for the four existing DS-4 intents. The stock
+            # pytest config deselects integration markers; exact node selection
+            # must actually execute each original body without touching tests.
+            if selector in {
+                'tests/sdk/test_timeline_sync.py::test_record_saved_before_enrichment_failure',
+                'tests/sdk/test_timeline_sync.py::test_conflict_packet_enrichment_runs_after_pending_record_is_saved',
+                'tests/sdk/test_timeline_sync.py::test_final_conflict_saves_flight_and_dependent_suffix_as_separate_parts',
+                'tests/sdk/test_timeline_open_commit_v2.py::test_fixed_list_does_not_recompute_after_conflict',
+            }:
+                command.extend(['-m', ''])
             env = os.environ.copy()
         else:
             env = dict(os.environ, FOCUSED_PROOF_FILE=selector)
