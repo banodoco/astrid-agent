@@ -5,6 +5,25 @@ description: Retake materials workstream.
 
 # Retake materials
 
+## Start from the asset list
+
+Before making anything, work backwards from the shot plans to one asset list. Split every shot with several beats into its units first (see [shot types](../shots/shot-types.md#4-model-limits-that-split-shots)), so each unit has its own first frame and inputs. Then, for each unit, in scene order:
+
+- show its current first frame in the cut;
+- say what it shows now and what it should show;
+- read its method and recipe off [shot types](../shots/shot-types.md#3-assets-each-method-needs);
+- list each input that recipe needs, marked **have** or **make**.
+
+An existing take or still (a draft generation, a held still) may guide its unit's anchor. It is still **make** until it is approved beside its previs and the look plate. Show the list to the creator as the S4.1 review.
+
+Make the inputs in dependency order, not shot order:
+
+1. Shared references that most units need: the look plate, then the character sheets and any per-world or per-style sheets.
+2. Masks and reflected frames for region replaces.
+3. Anchors in scene order: each one references the previous approved anchor.
+4. Motion takes, then the voice once consent is recorded, picture lock, and sound.
+
+## Make the assets
 
 Make exactly the assets the shot plans call for (see [shot types](../shots/shot-types.md): one anchor per segment, a speaker frame for lip sync, a reference still for region replaces). Create one approved **look plate**: a hero still of the location in its final
 style. Make character sheets with the views and expressions the shots require,

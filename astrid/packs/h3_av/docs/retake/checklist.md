@@ -118,7 +118,7 @@ Guide: Retake skill S4 — Source material.
 
 | ID | Task | Done when | Progress |
 | --- | --- | --- | --- |
-| S4.1 | List the source material this scene needs | Each needed image, edit, mask, voice reference, or shared reference has a source and destination | [ ] |
+| S4.1 | List the source material this scene needs, backwards from the shot plans (see [Start from the asset list](materials/SKILL.md#start-from-the-asset-list)) | Every unit shows its current first frame and each input its recipe needs, marked have or make, with a source and destination; the creator has seen the list | [ ] |
 | S4.2 | Prepare and check the source material | Placement is recorded in S0.6; the media is attached to its shot plan or marked as shared scene material here | [ ] |
 | S4.3 | Optional default — make a continuity sheet | Wardrobe, props, lighting, and eyeline are captured in a shared reference | [ ] |
 | S4.4 | Approve look plate | Approved hero still is recorded | [ ] |
