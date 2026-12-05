@@ -215,8 +215,7 @@ accessors, evaluation order and messages remain unchanged.
 
 ## Placed audiovisual continuations, bridges and inserts
 
-The installed `continuation`, `bridge`, `insert` and `continuation-guide`
-recipes describe timeline placements, not a new job mode. H3's arrangement
+The installed `continuation`, `bridge` and `insert` recipes describe timeline placements, not a new job mode. H3's arrangement
 selection uses the placed occurrences and their measured coverage. All examples
 use bounded media ranges; the uncovered time is generated. Source audio must
 cover the native kept video intervals on the prepared 24 fps / 48 kHz clocks.
@@ -226,19 +225,18 @@ cover the native kept video intervals on the prepared 24 fps / 48 kHz clocks.
 | `continuation` | ExistingVideoMaskedContext at frame zero, then AssembleExtension | Prefix at zero, source trim starting at its origin, then a generated suffix; context 39 + 51k frames. |
 | `bridge` | MaskedAVBridge and AssembleBridgeAudio | Two kept owners at the output endpoints; one shared 39 + 51k frame context count and a nonempty gap; sampled length 5 + 17k. |
 | `insert` | ExistingVideoMaskedContext at a nonzero offset, then AssembleInterior | Positive interior offset on the 51-frame lattice; generated time on both sides; no implicit snapping. |
-| `continuation-guide` | Native prefix plus AddGuide on the target latent | Image guide at an absolute delivered frame within the sampled span; it is soft conditioning, not ownership. |
 
 For example, a 141-frame bridge can keep frames [0, 39) and [102, 141),
 generating 63 frames between them. A 141-frame insert can keep [51, 90),
-generating on both sides. A 48-frame prefix in a 120-frame output can use an
-image guide at delivered frame 119; the sampler sees local frame 110. Guides
-outside the sampled segment are refused, not silently moved. The existing
+generating on both sides. The existing
 `continuation` recipe retains its explicit compatibility flag so existing
 callers can still request the three captured cases retained by the Release 17
 Lead: silent sources, whole-timeline all-channel audio regeneration without
 guides, and a nonzero source-origin offset. Native-only requests use placement
-selection; the captured flag is not a new arrangement selector. A guide recipe
-uses native placement without that flag.
+selection; the captured flag is not a new arrangement selector.
+
+The continuation-guide recipe and its capability documentation remain pending
+until the Agent VibeComfy pin admits `MiniMaxH3AddGuide`.
 
 The native arrangement proofs cover CPU graph construction, clock mapping and
 exact source restoration in composition using stand-in generated media. A

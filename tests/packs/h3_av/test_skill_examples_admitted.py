@@ -412,7 +412,7 @@ def test_blocked_joint_plan_retains_inspection_pass_count(conflict, assets, tmp_
 
 
 @pytest.mark.parametrize('name', ['source-free', 'references', 'character-swap', 'continuation', 'fixed-audio-redub',
-                                 'bridge', 'insert', 'continuation-guide'])
+                                 'bridge', 'insert'])
 def test_installed_base_recipes_compile(name, tmp_path, monkeypatch):
     from astrid.core.generation.templates import fill, find
 
@@ -454,14 +454,6 @@ def test_installed_base_recipes_compile(name, tmp_path, monkeypatch):
         else:
             values.update(source='left', insert_frame=51,
                           source_range=[{'frame': 7}, {'frame': 46}])
-    elif name == 'continuation-guide':
-        from tests.packs.h3_av.test_native_v2_contract import _av
-
-        prefix = tmp_path / 'prefix.mkv'
-        _av(prefix, frames=48, color='blue', frequency=440)
-        asset_map['prefix'] = str(prefix)
-        values.update(duration=5, source='prefix', source_range=[0, 2],
-                      guide='image', guide_frame=119)
     assignments = [hole['name'] + '=' + json.dumps(values[hole['name']]) for hole in document['template']['holes']]
     request = fill(document, assignments)
     path = tmp_path / 'request.json'
