@@ -6,7 +6,11 @@ description: Retake takes workstream.
 # Retake takes
 
 
-Own approval of every changed-shot take in its shot plan. Return story changes
+Own approval of every changed-shot take in its shot plan. A take answers one
+question: does it match what was agreed? Check it against its anchor, the
+[staging sheet](../previs/staging.md) (sides, hands, facing, who is visible) and
+its words; anything that needs a new story, staging or look decision goes back
+to the stage that owns it. Return story changes
 to [story](../story/SKILL.md), rather than silently changing the approved cut.
 
 ## S6 — Takes
@@ -72,7 +76,7 @@ The compiled plan binds `source-with-fixed-audio.wav`. Two routes do not work: a
 - Start with the riskiest method on its best shot. Make one take per approach. Sweep seeds only when asked.
 - Dry-run each request to check validity. Judge the picture on the returned take. Claim one machine with a spend cap and deadline. Admit jobs with `--no-wait`, follow their IDs with `astrid tasks show`, fetch each take with `astrid media open --materialize`, then release the machine. For a lossless Matroska/FFV1 take, make a browser viewing copy ([astrid-dev#864](https://github.com/banodoco/astrid-dev/issues/864)).
 - Reference images with black letterbox bars baked into the pixels are cleaned before generation: `astrid media crop <media> --project P --remove-bars` (dry run first, see [media crop](../../../../_core/docs/SKILL.md#crop-still-images-and-video)); use the cleaned item as the reference, never the barred original.
-- Check every take with `visualize` (region zoom on the changed area, a strip across the shot) and with timed words for speech. The owner judges look, voice and lip sync.
+- Check every take with `visualize` (region zoom on the changed area, a strip across the shot), against the staging sheet's row for its camera family, and with timed words for speech. The owner judges look, voice and lip sync.
 - Plan: read the shot's inputs from its plan (`timelines shots plan show <shot> --project P --timeline T`: references, masks, voice slice), never from memory or another file. Set `status=in_progress` when the pass starts. After checking the take in visualize, record the methods it satisfies: `timelines shots plan set <shot> --project P --timeline T --add-take '{"generation": "<run id>", "media": "<media id>", "note": "...", "covers": ["LC"]}'`. Keep the shot in progress until one take covers every planned method, then set `status=take_ready`.
 - When the owner approves a take, run `timelines shots plan set <shot> --project P --timeline T --set status=approved` (and say in a take's `note` which take was approved, if there are several).
 

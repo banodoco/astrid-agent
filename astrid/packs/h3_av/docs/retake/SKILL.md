@@ -13,17 +13,64 @@ The existing document kind `h3_av.recast-checklist` remains the accepted kind.
 
 ## Stages
 
-| Stage | Goal | Workstreams | Ends with |
+| Stage | The question it answers | Workstreams | Ends with |
 | --- | --- | --- | --- |
-| 1. Creative alignment | Agree the story and how every new beat is covered | [setup](setup/SKILL.md), [story](story/SKILL.md), [previs](previs/SKILL.md) | The creator approves the full cut (previs + scratch voice) |
-| 2. Guidance assets | Make everything the video model needs | [shots](shots/SKILL.md), [materials](materials/SKILL.md), [voice](voice/SKILL.md) | Shot plans complete; look plate, sheets, anchors and main words approved |
-| 3. Generation | Make the takes | [takes](takes/SKILL.md) | Each changed shot has an approved take |
+| 1. Creative alignment | What will it look and sound like? Agreed between the creator and you | [setup](setup/SKILL.md), [story](story/SKILL.md), [previs](previs/SKILL.md) | The creator approves the full cut (previs + scratch sound) |
+| 2. Guidance assets | What exactly does the model need to make each shot like that? | [shots](shots/SKILL.md), [materials](materials/SKILL.md), [voice](voice/SKILL.md) | Shot plans complete; look plate, sheets, anchors and main words approved |
+| 3. Generation | Does each take match what was agreed? | [takes](takes/SKILL.md) | Each changed shot has an approved take |
 | 4. Edit | First-pass edit, then picture lock | [finish](finish/SKILL.md) | Picture lock with the main words |
 | 5. Audio finish and delivery | SAM Audio clean-up, sound design, music, mix; deliver | [finish](finish/SKILL.md) | Delivery approved |
 
-In stage 2, start from each shot's answers and [shot types](shots/shot-types.md):
-they give the method, the assets and any splitting. Materials and voice then run
-in parallel.
+Each stage answers one question. Spend only what that question needs: work that
+does not change the answer belongs to a later stage, and an error the answer
+depends on must be fixed now, however small. Each stage hands the next a
+definition, not just media, and the next stage checks its output against it.
+
+### Stage requirements
+
+**1. Creative alignment: what will it look and sound like.**
+
+- *Decides:* the order and timing of every beat; what each shot shows (framing,
+  who is in it, that the subject can be seen); where everything is (which hand
+  holds what, screen direction, eyelines); where each line and sound lands.
+- *Make:* one 3D world of the scene, a staging sheet, previs shots rendered from
+  that world, scratch voice and sound cues, all in the full cut. See [previs](previs/SKILL.md).
+- *Enough:* stand-ins, sprites, flat light, a plain scale-down for a shrink, a
+  reflection rendered from the world inside a lens-shaped mask. If the creator
+  can tell what happens, where, when and to what sound, it is enough.
+- *Do not spend on:* final look, compositing, particle or light effects,
+  mattes, generated images. If an effect's timing or staging is the question,
+  block it simply; its design is stage 2.
+- *Must pass before each review:* no frame pops (no shot shorter than 3
+  frames), every camera on the agreed side of the line, every subject visible
+  and readable in its shot, every sound cue on its event. These are checked by
+  machine, not by the creator.
+- *Hands on:* the approved cut, the world (versioned), the staging sheet, and for
+  each new shot its name, world-time range, a frame and its sound cues.
+
+**2. Guidance assets: what the model needs.**
+
+- *Decides:* the final look and every input to each take: method, anchors,
+  references, masks, voice slices.
+- *Make:* start from each shot's answers and [shot types](shots/shot-types.md),
+  which give the method, the assets and any splitting; then, with materials and
+  voice in parallel, the look plate, character sheets, one anchor per segment,
+  masks, reflection composites and main words. The previs frame from the same world is the first
+  reference for every new-picture anchor; do not re-stage a shot here.
+- *Enough:* model-ready inputs; this is where fidelity belongs.
+- *Must pass:* each anchor matches its previs frame and the staging sheet (same
+  sides, hands, facing, scale); the strip of anchors in scene order is continuous.
+  A disagreement is fixed in the anchor, or returns to stage 1, never left in.
+- *Hands on:* complete shot plans that a session can run without asking.
+
+**3. Generation: does each take match.**
+
+- *Decides:* which take is used for each changed shot.
+- *Make:* takes from the shot plans only. A take that needs a new decision
+  about story, staging or look goes back to the stage that owns it.
+- *Must pass:* the take against its anchor and staging sheet (sides, hands,
+  facing, who is visible), the words and sync where it speaks, and the cut
+  boundaries. Judge picture, not the model's invented background sound.
 
 ## Non-negotiables
 

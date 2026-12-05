@@ -16,7 +16,15 @@ including changes discovered during later work.
 Describe the story, intended changes and what must stay exact with the creator.
 Work out the script, speakers and what is shown at each moment. Build a cheap
 cut on the source timeline with temporary voice and source footage or stills.
-Watch and revise the order and timing together. Ask the creator to approve the
+Make scratch lines with the system voice (`espeak-ng`), one voice per character
+(for example `espeak-ng -v en-us+m3 -s 165 -w line.wav "…"`), and record the
+voice and speed for each character in the checklist. A changed line is simply
+re-rendered with the same settings, so a script change never waits for a
+recording at this stage; the real performance is made in [voice](../voice/SKILL.md).
+Keep each scratch line and sound effect as its own clip placed on its event,
+not one mixed track, so re-timing a shot keeps them in sync. Trim footage on exact
+frame boundaries. Watch and revise the order and timing together; each pass says
+what changed and asks one specific question. Ask the creator to approve the
 script and full low-fidelity timeline revision including previs before mapping the cut. Record the
 S1 decision in the feedback log; keep open choices in the scene questions.
 

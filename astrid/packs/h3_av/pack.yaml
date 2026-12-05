@@ -75,6 +75,8 @@ resources:
 - kind: documentation
   path: docs/retake/previs/playbook.md
 - kind: documentation
+  path: docs/retake/previs/staging.md
+- kind: documentation
   path: docs/retake/shots/shot-types.md
 - kind: documentation
   path: docs/reference.md

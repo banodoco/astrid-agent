@@ -16,6 +16,25 @@ four references, in order:
 3. The character sheet: approved design and needed views and expressions.
 4. The previous approved anchor, when one exists: continuity of hands, props and light.
 
+The previs frame comes from the scene's one world and is checked against the
+[staging sheet](../previs/staging.md); do not re-stage here. Check every anchor
+against both: same sides, hands, facing, scale and who is visible. A mismatch is
+fixed in the anchor, or returns to [previs](../previs/SKILL.md) if the staging
+itself must change. Fidelity belongs here: this is where the final look, effect
+design and composites are made.
+
+**Scale across a sequence.** Give the generator the previous frame as the reference and
+say explicitly that camera, framing, ground line and character sizes stay the same. In
+a flat, side-on style (pixel art, cut-out) there is no perspective, so "further back"
+reads as a character shrinking. Check the agreed size relationship in every frame
+before review.
+
+**Reflections.** Generate the reflected frame from the previs lens view, the look
+plate and the character sheet, then composite it mirrored and fitted to each lens
+or mirror shape, with the appropriate offset, curvature, tone and sheen. Check its
+screen sides against the staging sheet's reflection row and review it before the
+take.
+
 Write the prompt naming each reference’s role and only the characters present
 in this frame, their action and facing. Use verbatim prompt mode and the exact
 project frame size. Approve each anchor before making the next. Give characters

@@ -85,8 +85,11 @@ Guide: Retake skill S1 — Sequencing.
 
 | ID | Task | Done when | Progress |
 | --- | --- | --- | --- |
-| P.1 | Build previs | Real-scale world and new beats are recorded, or previs is marked unnecessary | [ ] |
-| P.2 | Splice previs into full cut | Full cut includes previs and scratch audio and has been reviewed | [ ] |
+| P.0 | Write the staging sheet | Positions, hands, the line and camera side are agreed with the creator | [ ] |
+| P.1 | Build previs | One real-scale world renders every new shot, POVs and reflections included, or previs is marked unnecessary | [ ] |
+| P.2 | Run the previs checks | Camera side, screen order, subject visible, no shot under 3 frames, cues on events: all pass | [ ] |
+| P.3 | Splice previs into full cut | The working cut is one Astrid timeline; this version is a labelled commit on it with previs, scratch voice and sound cues on exact frames, rendered and reviewed | [ ] |
+| P.4 | Hand on each new shot | Name, world-time range, frame and sound cues are recorded for shots and materials | [ ] |
 
 ## Shots — map the cut
 Guide: Retake skill S2 — Map the cut and structure.
@@ -120,7 +123,8 @@ Guide: Retake skill S4 — Source material.
 | S4.3 | Optional default — make a continuity sheet | Wardrobe, props, lighting, and eyeline are captured in a shared reference | [ ] |
 | S4.4 | Approve look plate | Approved hero still is recorded | [ ] |
 | S4.5 | Approve character sheets | Needed views and expressions are approved and recorded | [ ] |
-| S4.6 | Approve anchors per shot | Each anchor is approved beside previs and references are in its shot plan | [ ] |
+| S4.6 | Approve anchors per shot | Each anchor matches its previs frame and the staging sheet, is approved, and references are in its shot plan | [ ] |
+| S4.7 | Composite reflections | Each reflection composite matches the staging sheet's reflection row and is approved | [ ] |
 
 **S4 gate:** See the source-material decision in the feedback log.
 
