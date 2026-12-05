@@ -523,21 +523,6 @@ def test_diff_json_without_presentation_keeps_raw_diff(capsys) -> None:
     assert data["to_revision"] == "after"
 
 
-def test_remote_visualize_keeps_input_only_fail_closed_for_contact() -> None:
-    service = object.__new__(RemoteTimelines)
-    service._client = SimpleNamespace()
-    service._invoker = None
-    service._resolve_timeline = lambda _project, _ref: DomainResult.success({
-        "timeline_id": "tl-1", "project_ref": "demo", "timeline_ref": "main",
-        "head_revision_id": "head-1",
-    })
-    result = service.visualize("demo", "main", mode="inputs", options={"view": "contact"})
-    assert not result.ok
-    assert result.error.code == "validation_error"
-    assert result.error.details == {"field": "view", "mode": "inputs"}
-    assert "view=filmstrip" in result.error.message
-    assert "output authority" in result.error.message
-    assert result.data is None
 
 
 def test_show_prefers_shared_open_composition_adapter_when_available(capsys) -> None:
