@@ -498,79 +498,28 @@ def structural_reasons(
             except ValueError:
                 continue
 
-    static_holds = [
-        clip for track_clips in visual_clips_by_track.values()
-        for clip in track_clips if _is_static_hold_clip(clip)
-    ]
     base_ranges: list[_ClipRange] = []
-    overlay_range: _ClipRange | None = None
-    if static_holds:
-        if len(visual_track_ids) != 2:
-            reasons.append("rendering.ffmpeg static overlay requires exactly two visual tracks")
-        if len(static_holds) != 1:
-            reasons.append("rendering.ffmpeg static overlay requires exactly one held image clip")
-        if len(static_holds) == 1:
-            overlay = static_holds[0]
-            overlay_track_id = str(overlay.get("track"))
-            if list(visual_track_ids)[0] != overlay_track_id:
-                reasons.append("rendering.ffmpeg static overlay track must be the first visual track (top layer)")
-            if len(visual_clips_by_track.get(overlay_track_id, [])) != 1:
-                reasons.append("rendering.ffmpeg static overlay track must contain only the held image clip")
+    for track_clips in visual_clips_by_track.values():
+        ranges: list[_ClipRange] = []
+        for clip in track_clips:
             try:
-                overlay_range = _clip_range(overlay, fps)
+                ranges.append(_clip_range(clip, fps))
             except ValueError:
-                pass
-        base_tracks = [track_id for track_id in visual_track_ids if track_id != str(static_holds[0].get("track"))]
-        if len(base_tracks) != 1:
-            reasons.append("rendering.ffmpeg static overlay requires one ordinary picture track")
-        else:
-            for clip in visual_clips_by_track.get(base_tracks[0], []):
-                try:
-                    base_ranges.append(_clip_range(clip, fps))
-                except ValueError:
-                    continue
-    else:
-        media_visual_track_ids = {
-            track_id for track_id, track_clips in visual_clips_by_track.items()
-            if track_clips
-        }
-        if len(media_visual_track_ids) != 1:
-            reasons.append(
-                "rendering.ffmpeg requires exactly one visual track carrying media clips"
-            )
-        # A visual track with no clips and default semantics draws nothing:
-        # _validate_track_semantics already refuses any opacity or transform
-        # that could make an empty track visible, so it is absent here.
-        for track_clips in visual_clips_by_track.values():
-            for clip in track_clips:
-                try:
-                    base_ranges.append(_clip_range(clip, fps))
-                except ValueError:
-                    continue
+                continue
+        ranges.sort(key=lambda item: item.start)
+        cursor = 0
+        for bounds in ranges:
+            if bounds.start < cursor:
+                reasons.append(
+                    f"Visual overlap at clip {bounds.clip.get('id')!r}: starts at frame {bounds.start}, previous visual ends at frame {cursor}"
+                )
+            cursor = max(cursor, bounds.end)
+        base_ranges.extend(ranges)
 
-    base_ranges.sort(key=lambda item: item.start)
     if not base_ranges:
         reasons.append("rendering.ffmpeg needs at least one visual media clip")
     else:
-        cursor = 0
-        for bounds in base_ranges:
-            clip_id = bounds.clip.get("id")
-            if bounds.start > cursor:
-                reasons.append(
-                    f"Visual gap before clip {clip_id!r}: starts at frame {bounds.start}, expected frame {cursor}"
-                )
-            elif bounds.start < cursor:
-                reasons.append(
-                    f"Visual overlap at clip {clip_id!r}: starts at frame {bounds.start}, previous visual ends at frame {cursor}"
-                )
-            cursor = max(cursor, bounds.end)
-
-        if overlay_range is not None:
-            if overlay_range.start != 0:
-                reasons.append("rendering.ffmpeg static overlay must start at timeline zero")
-            if overlay_range.end != cursor:
-                reasons.append("rendering.ffmpeg static overlay hold must equal the ordinary picture duration")
-
+        cursor = max(bounds.end for bounds in base_ranges)
         audio_ranges.sort(key=lambda item: item.start)
         audio_cursor = 0
         for bounds in audio_ranges:
@@ -1202,23 +1151,6 @@ def support(
                 reasons.append(
                     f"Visual clip {clip_id!r} requests embedded audio that rendering.ffmpeg would discard"
                 )
-        if kind == "visual" and _is_static_hold_clip(clip):
-            media_type = str(entry.get("type", "")).lower()
-            if media_type not in {"image", "still", "image/png"}:
-                reasons.append(f"Static overlay clip {clip_id!r} requires an image asset")
-            if media_probe.video_codec != "png":
-                reasons.append(f"Static overlay clip {clip_id!r} requires a probed PNG image")
-            try:
-                canvas_width, canvas_height, _fps = _canvas(timeline_data)
-            except ValueError:
-                canvas_width = canvas_height = None
-            if (canvas_width is not None and canvas_height is not None and
-                    (media_probe.width, media_probe.height) != (canvas_width, canvas_height)):
-                reasons.append(
-                    f"Static overlay clip {clip_id!r} must match the {canvas_width}x{canvas_height} canvas"
-                )
-            if not _png_has_transparency(path):
-                reasons.append(f"Static overlay clip {clip_id!r} PNG has no transparency")
         if _is_static_hold_clip(clip):
             continue
         try:
