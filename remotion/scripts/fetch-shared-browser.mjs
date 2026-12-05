@@ -22,18 +22,14 @@ if (!relative) {
 }
 const version = remotionRendererVersion(projectRoot);
 const existing = sharedBrowserExecutable({projectRoot});
+const downloaded = path.join(projectRoot, 'node_modules', '.remotion', 'chrome-headless-shell');
+const target = path.join(sharedBrowserRoot(), version, 'chrome-headless-shell');
 if (existing) {
-  const downloaded = path.join(projectRoot, 'node_modules', '.remotion', 'chrome-headless-shell');
-  if (fs.lstatSync(downloaded, {throwIfNoEntry: false})?.isSymbolicLink()) {
-    fs.rmSync(downloaded, {recursive: true, force: true});
-    fs.cpSync(path.join(sharedBrowserRoot(), version, 'chrome-headless-shell'), downloaded, {recursive: true});
-  }
+  ensureProjectBrowserCopy(target, downloaded, relative);
   console.log(`shared browser already present: ${existing}`);
   process.exit(0);
 }
 const status = await ensureBrowser({logLevel: 'info'});
-const downloaded = path.join(projectRoot, 'node_modules', '.remotion', 'chrome-headless-shell');
-const target = path.join(sharedBrowserRoot(), version, 'chrome-headless-shell');
 if (!fs.existsSync(path.join(downloaded, relative.replace(/^chrome-headless-shell[/\\]/, '')))) {
   throw new Error(`Remotion reported ${status.path} but ${downloaded} has no browser to share`);
 }
@@ -49,9 +45,19 @@ try {
   fs.cpSync(downloaded, target, {recursive: true, errorOnExist: true});
   fs.rmSync(downloaded, {recursive: true, force: true});
 }
-// Directory symlinks require Developer Mode or elevation on Windows. A copy
-// keeps Remotion's project-local lookup working for ordinary user installs.
-fs.cpSync(target, downloaded, {recursive: true, errorOnExist: true});
+ensureProjectBrowserCopy(target, downloaded, relative);
 const shared = sharedBrowserExecutable({projectRoot});
 if (!shared) throw new Error(`shared browser did not resolve after move: ${target}`);
 console.log(`shared browser ready: ${shared}`);
+
+function ensureProjectBrowserCopy(source, destination, browserRelativePath) {
+  const executable = path.join(destination, browserRelativePath.replace(/^chrome-headless-shell[/\\]/, ''));
+  const entry = fs.lstatSync(destination, {throwIfNoEntry: false});
+  if (entry?.isSymbolicLink()) fs.rmSync(destination, {recursive: true, force: true});
+  else if (entry && fs.existsSync(executable)) return;
+  // Remove missing or dangling entries before copying the usable shared tree.
+  else if (entry) fs.rmSync(destination, {recursive: true, force: true});
+  // Directory symlinks require Developer Mode or elevation on Windows. A copy
+  // keeps Remotion's project-local lookup working for ordinary user installs.
+  fs.cpSync(source, destination, {recursive: true});
+}

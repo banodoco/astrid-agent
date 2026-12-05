@@ -36,11 +36,11 @@ def test_compile_job_assembles_same_executable_contributions(tmp_path, monkeypat
     executed = []
     resolved = []
     resolve = vibecomfy.model_assets.resolve_referenced_assets
-    def resolve_once(graph):
+    def resolve_once(graph, *, registry=None, models_root=None):
         import inspect
         caller = inspect.currentframe().f_back
         resolved.append(Path(caller.f_code.co_filename))
-        return resolve(graph)
+        return resolve(graph, registry=registry, models_root=models_root)
     monkeypatch.setattr(vibecomfy.model_assets, "resolve_referenced_assets", resolve_once)
     original = generation._generation_lowerings
     def traced(callbacks):

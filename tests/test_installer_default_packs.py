@@ -173,3 +173,70 @@ def test_conflicting_user_pin_and_newer_group_are_preserved(venue):
         delivery.apply()
     assert (root / ".group.json").read_bytes() == before
     assert read_pin(root / "default_one/PIN")["origin"] == "user"
+
+def test_h3_nkd_candidate_reconcile_and_explicit_readd(venue):
+    """Adapter unit control with exact NKD metadata; real staged venv proof is separate."""
+    import shutil
+    from tests.core.pack.test_transaction import tree_snapshot
+
+    repo, root, candidate = venue
+    repo.write_pack("astrid_motion", "synthetic retained motion\n")
+    repo.publish()
+    old_manifest = repo.defaults_manifest(("astrid_motion",))
+    old = candidate("old-h3", old_manifest)
+    delivery.prepare()
+    delivery.apply()
+    install_group(source=repo.bare.as_uri(), revision=repo.commit, packs={"user_owned": "user_owned"},
+                  packs_root=root, python_packages={}, origin="user")
+    old_motion = read_pin(root / "astrid_motion/PIN")
+    user_before = tree_snapshot(root / "user_owned")
+    checkout = Path(__file__).resolve().parents[1]
+    shutil.copytree(checkout / "tests/fixtures/h3_nkd_package/h3_nkd_steering",
+                    repo.work / "h3_nkd_steering")
+    repo.publish()
+    data = repo.defaults_manifest(("astrid_motion", "h3_nkd_steering"))
+    bad = {**data, "packs": {**data["packs"], "h3_nkd_steering": {
+        **data["packs"]["h3_nkd_steering"], "digest": "0" * 64}}}
+    candidate("bad-h3", bad)
+    before = tree_snapshot(root)
+    with pytest.raises(PackInstallError) as failure:
+        delivery.prepare()
+    assert failure.value.code == "pin_mismatch"
+    assert tree_snapshot(root) == before
+
+    new = candidate("new-h3", data)
+    prepared = delivery.prepare()
+    assert tree_snapshot(root) == before
+    assert prepared["proofs"]["h3_nkd_steering"]["permissions"]["permissions"] == []
+    applied = delivery.apply(previous=old)
+    assert applied["status"] == "applied"
+    assert set(applied["publication"]["pack_ids"]) == set(data["packs"])
+    assert applied["proofs"]["h3_nkd_steering"]["permissions"]["digest"] == data["packs"]["h3_nkd_steering"]["digest"]
+    assert verify_release_default(root / "h3_nkd_steering", data["packs"]["h3_nkd_steering"])["origin"] == "default"
+    assert read_pin(root / "astrid_motion/PIN")["digest"] == old_motion["digest"]
+    assert tree_snapshot(root / "user_owned") == user_before
+    delivery.rollback(previous=old)
+    assert not (root / "h3_nkd_steering").exists()
+    assert read_pin(root / "astrid_motion/PIN") == old_motion
+    assert tree_snapshot(root / "user_owned") == user_before
+
+    delivery.apply(previous=old)
+    install_group(source="", packs={}, packs_root=root, python_packages={},
+                  remove=("h3_nkd_steering",))
+    assert delivery.needs_repair() == {"needed": False}
+    before = tree_snapshot(root)
+    assert delivery.apply(previous=new)["status"] == "unchanged"
+    assert tree_snapshot(root) == before
+    assert read_group(root).removals == ("h3_nkd_steering",)
+    install_group(source=repo.bare.as_uri(), revision=repo.commit, packs={"h3_nkd_steering": "h3_nkd_steering"},
+                  packs_root=root, python_packages={}, origin="user")
+    assert read_group(root).removals == ()
+    assert read_pin(root / "h3_nkd_steering/PIN")["origin"] == "user"
+    # Same-ID explicit user ownership is not permission for defaults to take
+    # it over; the existing frozen-list policy safely refuses reconciliation.
+    before = tree_snapshot(root)
+    with pytest.raises(PackInstallError) as failure:
+        delivery.apply(previous=new)
+    assert failure.value.code == "default_pin_conflict"
+    assert tree_snapshot(root) == before
+    assert tree_snapshot(root / "user_owned") == user_before

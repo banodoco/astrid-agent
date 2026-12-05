@@ -12,7 +12,7 @@
     },
     "vibecomfy": {
       "repository": "https://github.com/banodoco/VibeComfy.git",
-      "revision": "55c3948212d23cf037fae8a4c6faad77d33e7279"
+      "revision": "c6c897c24556cadf6b36b0ec2e8235bcfad3600c"
     },
     "h3-motion-context": {
       "repository": "https://github.com/seitanism/ComfyUI-H3-Motion-Context-MultiRef.git",
