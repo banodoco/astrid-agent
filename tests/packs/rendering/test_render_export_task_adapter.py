@@ -578,10 +578,12 @@ def test_forced_caption_fails_before_renderer_without_server_runtime(
     config["clips"] = [{"id": "caption", "clipType": "text-card", "at": 0, "hold": 1}]
     snapshot["config"] = config
     task.spec = {**task.spec, "timeline_snapshot": snapshot}
-    with pytest.raises(RenderExportRefused, match="server-owned Remotion runtime unavailable"):
+    with pytest.raises(RenderExportRefused, match="server-owned Remotion runtime unavailable") as exc:
         RenderExportTaskAdapter().execute(
             task=task, staging_dir=tmp_path / "staging"
         )
+    assert "caption" in str(exc.value)
+    assert "text-card" in str(exc.value)
 
 
 @pytest.mark.parametrize(

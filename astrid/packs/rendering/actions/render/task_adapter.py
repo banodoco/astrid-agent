@@ -347,6 +347,8 @@ class RenderExportTaskAdapter:
             raise RenderExportRefused(
                 "server-owned Remotion runtime unavailable: "
                 + (remotion_status.reason or "unknown reason")
+                + "; timeline requires Remotion because: "
+                + "; ".join(remotion_reasons)
             )
         staging_dir = Path(staging_dir).resolve()
         staging_dir.mkdir(parents=True, exist_ok=True)
