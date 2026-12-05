@@ -47,8 +47,11 @@ def test_fresh_install_custody_uses_receipt_models_root(tmp_path, monkeypatch, f
     client.stop_owned(deadline=time.monotonic() + 15)
     receipt_path.unlink()
     default_models = root / "runtime/ComfyUI/models"
+    # The CPU inventory seeds diffusion_models/cpu.bin. Move only this test's
+    # temporary model tree aside so the fresh install sees an absent directory.
     if default_models.exists():
-        default_models.rmdir()
+        default_models.rename(tmp_path / "previous-models")
+    assert not default_models.exists()
 
     models_path = (tmp_path / "volume/astrid/engines/comfyui/models" if external_models
                    else default_models)
