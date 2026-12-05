@@ -20,6 +20,7 @@ from astrid.sdk.timeline.commit_session import _changed_ranges
 from astrid.sdk.timeline._common import TimelineEditError
 from astrid.sdk.timeline.commands import execute
 from astrid.sdk.timeline.commit import bundle_from_document
+from astrid.sdk.timeline.outbox import request_bytes
 from astrid.sdk.timeline.sync import CommitConflict, CommitOutcomeUnknown, CommitRefused
 from astrid.sdk.workspace_client import WorkspaceClientError
 from astrid_runtime_client import ApiError
@@ -54,6 +55,14 @@ def conflict(generated, *, status="conflict", current=True):
         "path": ["clips", "id:a", "at"], "hint": "read the head", "suggested_command": "timeline show",
         "current": copy.deepcopy(generated.head) if current else None,
     })
+
+
+def moved_conflict(generated, body):
+    error = conflict(generated)
+    base = {"revision_id": body["base_revision_id"], "publication_id": body["base_publication_id"]}
+    assert base != generated.head
+    error.details.update(base=base, outcome="moved")
+    return error
 
 
 def test_open_exports_and_default_connection(connected, monkeypatch):
@@ -207,7 +216,8 @@ def test_retry_recovers_owner_close_after_local_ack_write_failure(connected, mon
     failures = []
 
     def fail_owner_close_once(outbox, state):
-        if outbox.path.resolve() == owner_path.resolve() and not failures:
+        if (outbox.path.resolve() == owner_path.resolve() and not failures
+                and state.get("pending_changes", {}).get(pending_id, {}).get("state") == "landed"):
             failures.append(True)
             raise OSError("simulated owner outbox write failure")
         return original_write(outbox, state)
@@ -426,7 +436,7 @@ def test_function_reads_each_returned_head_and_recomputes_with_new_keys(connecte
         sent.append((copy.deepcopy(args[2]), kwargs["idempotency_key"]))
         if len(sent) < 3:
             advance(generated, len(sent) * 10)
-            raise conflict(generated)
+            raise moved_conflict(generated, args[2])
         return original(*args, **kwargs)
 
     monkeypatch.setattr(generated, "commit_timeline", reply)
@@ -450,6 +460,36 @@ def test_function_reads_each_returned_head_and_recomputes_with_new_keys(connecte
     assert "after re-reading the timeline (3 attempts)" in result["summary"]
 
 
+@pytest.mark.parametrize("shape", ["helper", "guard"])
+def test_legacy_distinct_head_conflict_retains_original_function_flight(connected, shape):
+    tl = opened(connected)
+    _, generated, path = connected
+    advance(generated, 10, clip="b")
+    refusal = (conflict(generated) if shape == "helper" else
+               ApiError(409, "conflict", "peer changed the timeline", details={
+                   "status": "conflict", "reason": "value_conflict", "current": copy.deepcopy(generated.head)}))
+    assert refusal.details["current"] == generated.head
+    assert "outcome" not in refusal.details and "base" not in refusal.details
+    generated.refusal = refusal
+    evaluations = []
+    def edit(working):
+        evaluations.append(1)
+        working.move("parent/clip:a", 6)
+    with pytest.raises(CommitOutcomeUnknown) as caught:
+        tl.commit(edit, idempotency_key="legacy-moved-key")
+    state = json.loads(path.read_bytes())
+    first = generated.calls[-1]
+    assert caught.value.failure["details"] == refusal.details
+    assert state["flight"]["key"] == first[1] == "legacy-moved-key"
+    assert state["flight"]["body"].encode() == first[0]
+    assert not state.get("pending_changes") and evaluations == [1]
+    generated.refusal = None
+    opened(connected).commit(edit, idempotency_key="legacy-moved-key")
+    assert generated.calls[-1] == first
+    assert evaluations == [1]
+    assert json.loads(path.read_bytes())["flight"] is None
+
+
 def test_declared_function_reads_allow_fields(connected):
     tl = opened(connected)
     _, generated, _ = connected
@@ -462,12 +502,18 @@ def test_declared_function_reads_allow_fields(connected):
 def test_function_admission_refusal_does_not_rerun_or_save(connected, monkeypatch):
     tl = opened(connected)
     _, generated, path = connected
-    evaluations = []
+    evaluations, sent = [], []
 
     def refuse(*args, **kwargs):
+        sent.append((request_bytes(args[2]), kwargs["idempotency_key"]))
         raise ApiError(409, "conflict", "admission refused", details={
             "status": "conflict", "code": "dependency_changed", "reason": "dependency_changed",
+            "outcome": "refused", "base": copy.deepcopy(generated.head),
             "current": copy.deepcopy(generated.head),
+            "conflicts": [{"kind": "dependency_changed", "ref": "parent/clip:a", "path": ["at"],
+                           "base": {"state": "present", "value": 99},
+                           "theirs": {"state": "present", "value": 0},
+                           "ours": {"state": "absent"}, "choices": []}],
         })
 
     monkeypatch.setattr(generated, "commit_timeline", refuse)
@@ -476,11 +522,16 @@ def test_function_admission_refusal_does_not_rerun_or_save(connected, monkeypatc
         evaluations.append(1)
         working.move("parent/clip:a", 1)
 
-    with pytest.raises(CommitRefused) as caught:
-        tl.commit(edit)
-    assert caught.value.details["code"] == "dependency_changed"
+    with pytest.raises(CommitOutcomeUnknown) as caught:
+        tl.commit(edit, idempotency_key="same-key")
+    state = json.loads(path.read_text())
+    assert caught.value.failure["details"]["code"] == "dependency_changed"
     assert evaluations == [1]
-    assert not json.loads(path.read_text()).get("pending_changes")
+    assert len(sent) == 1
+    assert state["flight"]["key"] == sent[0][1] == "same-key"
+    assert state["flight"]["body"].encode() == sent[0][0]
+    assert state["pending"] == json.loads(sent[0][0])["commands"]
+    assert not state.get("pending_changes")
 
 
 def test_three_evaluation_bound_saves_function_record(connected, monkeypatch):
@@ -494,7 +545,7 @@ def test_three_evaluation_bound_saves_function_record(connected, monkeypatch):
     def refuse(*args, **kwargs):
         sent.append(kwargs["idempotency_key"])
         advance(generated, len(sent))
-        raise conflict(generated)
+        raise moved_conflict(generated, args[2])
 
     monkeypatch.setattr(generated, "commit_timeline", refuse)
 
@@ -580,7 +631,11 @@ def test_definitive_nonconflicts_never_rerun(connected, monkeypatch, status):
     tl = opened(connected)
     _, generated, _ = connected
     evaluations = []
-    monkeypatch.setattr(generated, "commit_timeline", lambda *args, **kwargs: (_ for _ in ()).throw(conflict(generated, status=status)))
+    def refuse(*args, **kwargs):
+        error = conflict(generated, status=status)
+        error.details["outcome"] = "refused"
+        raise error
+    monkeypatch.setattr(generated, "commit_timeline", refuse)
 
     def edit(working):
         evaluations.append(1)
@@ -597,6 +652,31 @@ def test_definitive_nonconflicts_never_rerun(connected, monkeypatch, status):
     assert saved["origin"] == "function"
     assert saved["failure"] == caught.value.failure
     assert saved["parts"][0]["commands"]
+
+
+@pytest.mark.parametrize("status", ["refused", "invalid"])
+def test_legacy_nonconflict_reply_keeps_function_flight(connected, status):
+    tl = opened(connected)
+    _, generated, path = connected
+    evaluations = []
+    def edit(working):
+        evaluations.append(1)
+        working.move("parent/clip:a", 3)
+    refusal = conflict(generated, status=status)
+    generated.refusal = refusal
+    with pytest.raises(CommitOutcomeUnknown) as caught:
+        tl.commit(edit, idempotency_key="legacy-key")
+    state = json.loads(path.read_bytes())
+    first = generated.calls[-1]
+    assert caught.value.failure["details"] == refusal.details
+    assert state["flight"]["key"] == first[1] == "legacy-key"
+    assert state["flight"]["body"].encode() == first[0]
+    assert not state.get("pending_changes") and evaluations == [1]
+    generated.refusal = None
+    opened(connected).commit(edit, idempotency_key="legacy-key")
+    assert generated.calls[-1] == first
+    assert evaluations == [1]
+    assert json.loads(path.read_bytes())["flight"] is None
 
 
 @pytest.mark.parametrize("lost_ack", [False, True])
@@ -728,8 +808,11 @@ def test_function_rerun_guard_saves_flight_and_dependent_suffix_in_order(connect
         first_request.append((copy.deepcopy(body), idempotency_key))
         entered.set()
         assert release.wait(10)
+        base = {"revision_id": body["base_revision_id"], "publication_id": body["base_publication_id"]}
+        if base == generated.head:
+            raise AssertionError("moved fixture requires a distinct head")
         raise ApiError(409, "conflict", "peer changed the timeline", details={
-            "status": "conflict", "reason": "value_conflict",
+            "status": "conflict", "reason": "value_conflict", "base": base, "outcome": "moved",
             "current": copy.deepcopy(generated.head),
         })
 
@@ -873,21 +956,58 @@ def test_dry_run_has_no_history_or_key_reservation_and_returns_commands_and_diff
     assert generated.bundles[generated.head["revision_id"]]["parent"] == before["parent"]
 
 
-def test_fixed_list_does_not_recompute_after_conflict(connected, monkeypatch):
-    tl = opened(connected)
-    _, generated, path = connected
-    preview = tl.commit(lambda working: working.move("parent/clip:a", 6), dry_run=True)
-    commands = copy.deepcopy(preview["data"]["commands"])
-    sent = []
-
-    def refuse(*args, **kwargs):
-        sent.append(copy.deepcopy(args[2]))
+def test_original_fixed_same_head_stays_durable_without_reauthoring(connected,monkeypatch):
+    from astrid.sdk.timeline.outbox import request_bytes
+    tl=opened(connected); _,generated,path=connected
+    evaluations=[]
+    def edit(w):
+        evaluations.append(1); w.move('parent/clip:a',6)
+    commands=tl.commit(edit,dry_run=True)['data']['commands']
+    original=generated.commit_timeline; sent=[]
+    def refuse(*args,**kwargs):
+        sent.append((request_bytes(args[2]),kwargs['idempotency_key']))
         raise conflict(generated)
+    monkeypatch.setattr(generated,'commit_timeline',refuse)
+    with pytest.raises(CommitOutcomeUnknown) as caught:
+        tl.commit(commands,label='Fixed',idempotency_key='same')
+    state=json.loads(path.read_bytes())
+    assert caught.value.failure['details']==conflict(generated).details
+    assert len(sent)==1 and state['flight']['key']==sent[0][1]=='same'
+    assert state['flight']['body'].encode()==sent[0][0]
+    assert state['pending']==commands and not state.get('pending_changes') and evaluations==[1]
+    monkeypatch.setattr(generated,'commit_timeline',original)
+    opened(connected).commit(commands,label='Fixed',idempotency_key='same')
+    assert generated.calls[-1]==sent[0] and evaluations==[1]
 
-    monkeypatch.setattr(generated, "commit_timeline", refuse)
+
+@pytest.mark.integration
+def test_fixed_list_does_not_recompute_after_conflict(real_runtime, tmp_path, monkeypatch):
+    from tests.sdk.timeline_moved_fixture import moved_case, move_peer
+
+    _, client, project, path, tl = moved_case(real_runtime, tmp_path)
+    evaluations = []
+    def edit(working):
+        evaluations.append(1)
+        working.move("parent/clip:a", 6)
+    preview = tl.commit(edit, dry_run=True)
+    commands = copy.deepcopy(preview["data"]["commands"])
+    base = tl.session._state()["base"]
+    current = move_peer(real_runtime, client, project, tmp_path, base)
+    sent, wire = [], []
+    send = client.timelines.commit
+    def observe(*args, **kwargs):
+        result = send(*args, **kwargs)
+        sent.append(copy.deepcopy(args[2]))
+        wire.append((kwargs["idempotency_key"], result))
+        return result
+    monkeypatch.setattr(client.timelines, "commit", observe)
     with pytest.raises(CommitConflict):
-        tl.commit(commands, label="Fixed")
+        tl.commit(commands, label="Fixed", idempotency_key="fixed")
     assert len(sent) == 1 and sent[0]["commands"] == commands
+    assert wire[0][0] == "fixed" and evaluations == [1]
+    assert (sent[0]["base_revision_id"], sent[0]["base_publication_id"]) == (base["revision_id"], base["publication_id"])
+    assert wire[0][1].error.details["outcome"] == "moved"
+    assert wire[0][1].error.details["base"] == base and wire[0][1].error.details["current"] == current
     state = json.loads(path.read_text())
     assert state["pending"] == [] and state["flight"] is None
     record = next(iter(state["pending_changes"].values()))
@@ -955,7 +1075,7 @@ def test_preview_then_function_call_evaluates_fresh_intent(connected):
 def test_preview_refusal_saves_edit_without_commit_or_key_reservation(connected):
     tl = opened(connected)
     _, generated, path = connected
-    generated.refusal = ApiError(409, "conflict", "preview refused", details={"status": "refused"})
+    generated.refusal = ApiError(409, "conflict", "preview refused", details={"status": "refused", "outcome": "refused"})
     with pytest.raises(CommitRefused) as caught:
         tl.commit(lambda working: working.move("parent/clip:a", 6), dry_run=True,
                   idempotency_key="caller-key")
@@ -974,6 +1094,38 @@ def test_preview_refusal_saves_edit_without_commit_or_key_reservation(connected)
     sent_body = json.loads(generated.calls[0][0])
     assert sent_body["dry_run"] is True
     assert generated.accepted == {}
+
+
+def test_legacy_preview_refusal_without_outcome_retries_exact_request(connected):
+    tl = opened(connected)
+    _, generated, path = connected
+    evaluations = []
+
+    def edit(working):
+        evaluations.append(1)
+        working.move("parent/clip:a", 6)
+
+    generated.refusal = ApiError(409, "conflict", "preview refused", details={"status": "refused"})
+    with pytest.raises(CommitOutcomeUnknown) as caught:
+        tl.commit(edit, dry_run=True, idempotency_key="caller-key")
+    assert caught.value.failure["details"] == {"status": "refused"}
+    state = json.loads(path.read_text())
+    first_body, first_key = generated.calls[-1]
+    assert state["flight"] is not None
+    assert state["flight"]["body"].encode() == first_body
+    assert state["flight"]["key"] == first_key
+    assert json.loads(first_body)["dry_run"] is True
+    assert not state.get("pending_changes")
+    assert evaluations == [1] and len(generated.calls) == 1
+
+    generated.refusal = None
+    preview = opened(connected).commit(dry_run=True)
+    assert preview["receipt"] is None and preview["data"]["status"] == "preview"
+    assert generated.calls[-1] == (first_body, first_key)
+    assert evaluations == [1]
+    final = json.loads(path.read_text())
+    assert final["flight"] is None and not final.get("pending_changes")
+    assert not generated.accepted
 
 
 def test_callback_exception_and_nested_commit_publish_nothing(connected):
@@ -1090,12 +1242,12 @@ def test_unknown_retry_then_conflict_continues_with_persisted_evaluation_count(c
         sent.append((copy.deepcopy(args[2]), kwargs["idempotency_key"]))
         if len(sent) == 1:
             advance(generated, 10)
-            raise conflict(generated)
+            raise moved_conflict(generated, args[2])
         if len(sent) == 2:
             raise ApiError(503, "not_ready", "unknown")
         if len(sent) == 3:
             advance(generated, 20)
-            raise conflict(generated)
+            raise moved_conflict(generated, args[2])
         return original(*args, **kwargs)
 
     monkeypatch.setattr(generated, "commit_timeline", send)
@@ -1133,10 +1285,11 @@ def test_unknown_payload_cannot_change_key_or_preview_mode(connected):
 
 def test_conflict_without_verified_current_pair_does_not_rerun(connected, monkeypatch):
     tl = opened(connected)
-    _, generated, _ = connected
-    evaluations = []
+    _, generated, path = connected
+    evaluations, sent = [], []
 
     def refuse(*args, **kwargs):
+        sent.append((copy.deepcopy(args[2]), kwargs["idempotency_key"]))
         raise conflict(generated, current=False)
 
     monkeypatch.setattr(generated, "commit_timeline", refuse)
@@ -1145,9 +1298,16 @@ def test_conflict_without_verified_current_pair_does_not_rerun(connected, monkey
         evaluations.append(1)
         working.move("parent/clip:a", 4)
 
-    with pytest.raises(TimelineEditError, match="verified publication"):
+    with pytest.raises(TimelineEditError, match="No reply could be verified") as caught:
         tl.commit(edit)
     assert len(evaluations) == 1
+    assert isinstance(caught.value, CommitOutcomeUnknown)
+    state = json.loads(path.read_bytes())
+    assert len(sent) == 1
+    assert state["flight"]["key"] == sent[0][1]
+    assert json.loads(state["flight"]["body"]) == sent[0][0]
+    assert state["pending"] == sent[0][0]["commands"]
+    assert not state.get("pending_changes")
 
 
 def test_label_commit_does_not_reauthor_after_conflict(connected, monkeypatch):
@@ -1158,7 +1318,7 @@ def test_label_commit_does_not_reauthor_after_conflict(connected, monkeypatch):
     def refuse(*args, **kwargs):
         sent.append(kwargs["idempotency_key"])
         advance(generated, 10)
-        raise conflict(generated)
+        raise moved_conflict(generated, args[2])
 
     monkeypatch.setattr(generated, "commit_timeline", refuse)
     tl.move("parent/clip:a", 4)
@@ -1177,7 +1337,7 @@ def test_conflict_replacement_preserves_later_pending_dependents(connected, monk
 
     def refuse(*args, **kwargs):
         advance(generated, 10)
-        raise conflict(generated)
+        raise moved_conflict(generated, args[2])
 
     monkeypatch.setattr(generated, "commit_timeline", refuse)
     tl.move("parent/clip:a", 4)

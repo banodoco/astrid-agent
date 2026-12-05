@@ -14,7 +14,9 @@ from . import clash
 from ._command_state import ABSENT, equal, present
 from ._commit_patch import canonical_site
 from ._doc_patch import value_at
-from .sync import _legacy_request_matches, _native_command, _part_identity, _response, _settle_pending, _settled_part
+from .sync import (_legacy_request_matches, _native_command, _part_identity, _release_preview, _response,
+                   _retry_outbox_locks, _settle_pending, _settled_part, _uncertain_wire_failure)
+from ._common import TimelineEditError
 from .outbox import Outbox
 
 
@@ -23,8 +25,276 @@ def _pin(value):
 
 
 def _record_digest(record):
-    encoded = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    # The lease binds every saved-record field except itself. Enrichment is
+    # frozen while leased, so it cannot silently invalidate a returned preview.
+    value = {key: value for key, value in record.items() if key != "retry_probe"}
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
     return hashlib.sha256(encoded).hexdigest()
+
+
+class SavedRetryOutcomeUnknown(TimelineEditError):
+    """The saved part is still owned by an unresolved retry."""
+
+    outcome = "unknown"
+
+    def __init__(self, cause=None):
+        self.failure = {"code": getattr(cause, "code", "saved_retry_unknown"),
+                        "message": str(cause) if cause is not None else "saved retry is unresolved",
+                        "details": copy.deepcopy(getattr(cause, "details", {}))}
+        super().__init__("Saved retry outcome is unknown or owned by another caller; "
+                         "the original edit remains pending. Resolve its saved request first.")
+
+
+def _lease_context(session, path, pending_id, caller=None):
+    """Read both identities and the live owner record under ordered locks."""
+    caller = session._state() if caller is None else caller
+    same = Path(path).resolve() == session.outbox.path.resolve()
+    owner = session.outbox if same else Outbox(Path(path))
+    state = caller if same else owner.read()
+    if not isinstance(state, dict):
+        raise SavedRetryOutcomeUnknown()
+    scope, caller_scope = state.get("scope"), caller.get("scope")
+    if scope is not None or caller_scope is not None:
+        if (not isinstance(scope, dict) or not isinstance(caller_scope, dict)
+                or any(scope.get(key) != caller_scope.get(key)
+                       for key in ("realm_id", "project_id", "timeline_id"))):
+            raise SavedRetryOutcomeUnknown()
+    record = state.get("pending_changes", {}).get(pending_id)
+    if not isinstance(record, dict):
+        raise SavedRetryOutcomeUnknown()
+    return owner, state, record
+
+
+def _checked_lease(session, path, state, record, *, token=None, phases=None, settlement=False):
+    marker = record.get("retry_probe")
+    if (not isinstance(marker, dict)
+            or not isinstance(marker.get("token"), str) or not marker["token"]
+            or marker.get("owner") != str(Path(path).resolve())
+            or marker.get("caller") != str(session.outbox.path.resolve())
+            or marker.get("identity") != session.identity
+            or marker.get("owner_scope") != state.get("scope")
+            or marker.get("part") != record.get("part", 0)
+            or marker.get("part_identity") != _part_identity(record)
+            or (not settlement and marker.get("record_digest") != _record_digest(record))
+            or (token is not None and marker["token"] != token)
+            or (phases is not None and marker.get("phase") not in phases)):
+        raise SavedRetryOutcomeUnknown()
+    return marker
+
+
+def _new_lease(session, path, state, record, phase):
+    return {"token": uuid.uuid4().hex, "phase": phase,
+            "owner": str(Path(path).resolve()), "caller": str(session.outbox.path.resolve()),
+            "identity": copy.deepcopy(session.identity), "owner_scope": copy.deepcopy(state.get("scope")),
+            "part": record.get("part", 0), "part_identity": _part_identity(record),
+            "record_digest": _record_digest(record)}
+
+
+def _completed_result(record, marker):
+    result = copy.deepcopy(marker.get("result"))
+    if (not isinstance(result, dict)
+            or marker.get("result_digest") != hashlib.sha256(canonical_json(result).encode()).hexdigest()):
+        raise SavedRetryOutcomeUnknown()
+    if marker.get("result_kind") == "retry_preview":
+        part = _part(record)
+        result["_retry_request"] = _request(record, part)
+        result["data"]["commands"] = copy.deepcopy(part["commands"])
+    return result
+
+
+def _saved_lease(timeline, path, record, *, function=False):
+    """Recover a completed result, or refuse an outstanding lease before work."""
+    session = timeline.session
+    with _retry_outbox_locks(session.outbox, path):
+        owner, state, saved = _lease_context(session, path, record["id"])
+        if "retry_probe" not in saved:
+            return None
+        marker = _checked_lease(session, path, state, saved)
+        if marker.get("phase") == "completed":
+            result = _completed_result(saved, marker)
+            caller = state if owner is session.outbox else session._state()
+            _recover_completed_preview(session, path, caller, saved, marker)
+            return None if function else result
+        caller = session._state()
+        if marker.get("phase") == "commit" and any(
+                isinstance(ack, dict) and ack.get("fence") == marker.get("fence")
+                and ack.get("pending_id") == saved["id"]
+                and Path(ack.get("pending_path") or session.outbox.path).resolve() == Path(path).resolve()
+                and isinstance(ack.get("pending_ack"), dict)
+                for ack in caller.get("acknowledged", {}).values()):
+            return None  # _landed must verify and close the durable acknowledgement.
+        flight = caller.get("flight")
+        if (function and marker.get("phase") == "commit" and isinstance(flight, dict)
+                and marker.get("fence") == flight.get("fence")
+                and flight.get("pending_id") == saved["id"]):
+            return None  # commit() must reconcile the exact durable flight first.
+        raise SavedRetryOutcomeUnknown()
+
+
+def _acquire_saved_lease(session, path, record, phase):
+    with _retry_outbox_locks(session.outbox, path):
+        owner, state, saved = _lease_context(session, path, record["id"])
+        if saved.get("state") != "pending" or _record_digest(saved) != _record_digest(record):
+            raise SavedRetryOutcomeUnknown()
+        if "retry_probe" in saved:
+            marker = _checked_lease(session, path, state, saved)
+            if phase == "function" and marker.get("phase") == "commit":
+                caller = session._state()
+                flight = caller.get("flight")
+                conflict = caller.get("conflict") or {}
+                if (isinstance(flight, dict) and marker.get("fence") == flight.get("fence")
+                        and flight.get("pending_id") == saved["id"]
+                        and (conflict.get("details") or {}).get("outcome") == "moved"):
+                    return copy.deepcopy(saved), marker["token"]
+            if phase not in {"function", "commit"} or marker.get("phase") != "completed":
+                raise SavedRetryOutcomeUnknown()
+            _completed_result(saved, marker)
+        marker = _new_lease(session, path, state, saved, phase)
+        saved["retry_probe"] = marker
+        owner.write(state)
+        return copy.deepcopy(saved), marker["token"]
+
+
+def _store_completed_lease(marker, result):
+    # Persist only the result. The request and commands are reconstructed from
+    # the bound saved part; no probe body or idempotency key is stored here.
+    stored = copy.deepcopy(result)
+    kind = "result"
+    if "_retry_request" in stored:
+        kind = "retry_preview"
+        stored.pop("_retry_request")
+        stored["data"].pop("commands", None)
+    marker.update(phase="completed", result_kind=kind, result=stored,
+                  result_digest=hashlib.sha256(canonical_json(stored).encode()).hexdigest())
+
+
+def _complete_saved_lease(session, path, record, token, result, *, phases=("probe",)):
+    with _retry_outbox_locks(session.outbox, path):
+        owner, state, saved = _lease_context(session, path, record["id"])
+        marker = _checked_lease(session, path, state, saved, token=token, phases=phases)
+        _store_completed_lease(marker, result)
+        owner.write(state)
+    return result
+
+
+def _recover_completed_preview(session, path, caller, saved, marker):
+    """Finish caller cleanup after the owner's completed result was durable first."""
+    flight = caller.get("flight")
+    if not isinstance(flight, dict) or flight.get("pending_id") != saved["id"]:
+        return
+    if (marker.get("phase") != "completed" or not marker.get("fence")
+            or marker["fence"] != flight.get("fence")
+            or Path(flight.get("pending_path") or session.outbox.path).resolve() != Path(path).resolve()
+            or flight.get("pending_part") != saved.get("part", 0)
+            or flight.get("pending_identity") != _part_identity(saved)):
+        raise SavedRetryOutcomeUnknown()
+    session._flight_body(caller, flight, None, True)
+    _release_preview(caller, flight, refused=True)
+    session.outbox.write(caller)
+
+
+def _validate_saved_flight(session, path, state, saved, flight):
+    """Legacy unmarked flights remain recoverable; a new lease cannot be bypassed."""
+    if "retry_probe" in saved:
+        marker = _checked_lease(session, path, state, saved, phases={"commit"})
+        if (marker.get("fence") != flight.get("fence")
+                or saved.get("id") != flight.get("pending_id")
+                or saved.get("part", 0) != flight.get("pending_part")
+                or _part_identity(saved) != flight.get("pending_identity")):
+            raise SavedRetryOutcomeUnknown()
+
+
+def _stage_saved_lease(session, path, caller, flight, *, token=None, new=False):
+    """Validate and fence a staged flight while both owner and caller are locked."""
+    owner, state, saved = _lease_context(session, path, flight["pending_id"], caller)
+    if not new:
+        if "retry_probe" not in saved and json.loads(flight["body"]).get("dry_run", False):
+            # Adopt a pre-lease preview only for its exact still-pending part.
+            # Legacy commit/refusal replay keeps its existing receipt guards.
+            if (saved.get("state") != "pending" or saved.get("part", 0) != flight.get("pending_part")
+                    or _part_identity(saved) != flight.get("pending_identity")):
+                raise SavedRetryOutcomeUnknown()
+            marker = _new_lease(session, path, state, saved, "commit")
+            marker["fence"] = flight["fence"]
+            saved["retry_probe"] = marker
+            owner.write(state)
+        _validate_saved_flight(session, path, state, saved, flight)
+        return
+    if (saved.get("state") != "pending" or saved.get("part", 0) != flight.get("pending_part")
+            or _part_identity(saved) != flight.get("pending_identity")):
+        raise SavedRetryOutcomeUnknown()
+    if "retry_probe" in saved:
+        marker = _checked_lease(session, path, state, saved, token=token)
+        if marker.get("phase") == "completed":
+            _completed_result(saved, marker)
+        elif token is None or marker.get("phase") not in {"function", "commit"}:
+            raise SavedRetryOutcomeUnknown()
+    else:
+        if token is not None:
+            raise SavedRetryOutcomeUnknown()
+        marker = _new_lease(session, path, state, saved, "commit")
+        saved["retry_probe"] = marker
+    marker.update(phase="commit", fence=flight["fence"])
+    for field in ("result", "result_kind", "result_digest"):
+        marker.pop(field, None)
+    if owner is not session.outbox:
+        owner.write(state)
+
+
+def _recover_saved_winner(timeline, path, record):
+    """Retire a legacy losing flight only against its exact durable winning part."""
+    session = timeline.session
+    with _retry_outbox_locks(session.outbox, path):
+        caller = session._state()
+        _, _, saved = _lease_context(session, path, record["id"], caller)
+        flight = caller.get("flight")
+        if (not isinstance(flight, dict) or flight.get("pending_id") != saved["id"]
+                or not flight.get("pending_path")
+                or Path(flight["pending_path"]).resolve() != Path(path).resolve()
+                or not flight.get("pending_identity")):
+            return None
+        index = flight.get("pending_part")
+        settled = _settled_part(saved, index, flight["pending_identity"])
+        parts = saved.get("parts", [])
+        if not settled or type(index) is not int or not 0 <= index < len(parts):
+            return None
+        receipt = settled.get("receipt")
+        result = receipt.get("result") if isinstance(receipt, dict) else None
+        if (not isinstance(result, dict) or result.get("status") not in {"accepted", "merged", "rebased"}
+                or receipt.get("receipt_id") != settled.get("publication_id")
+                or receipt.get("receipt_id") != settled.get("receipt_id")
+                or receipt.get("project_id") != session.project_id
+                or receipt.get("command_kind") != "timeline.commit"
+                or not result.get("accepted_revision_id")):
+            return None
+        request = _request(saved, parts[index])
+        expected = {key: copy.deepcopy(value) for key, value in request.items() if key != "imports"}
+        expected.update(api_version=1, project_id=session.project_id, timeline_id=session.timeline_id,
+                        dry_run=False, steps=request.get("steps", []),
+                        group_id=request.get("group_id", saved["id"]))
+        invocation = {"operation": "commitTimeline", "path": session.path,
+                      "publisher": result.get("publisher"), "request": expected}
+        if (not isinstance(result.get("publisher"), str) or not result["publisher"]
+                or not receipt.get("idempotency_key")
+                or receipt.get("request_hash") != hashlib.sha256(canonical_json(invocation).encode()).hexdigest()):
+            return None
+        try:
+            if flight.get("path") != session.path or canonical_json(json.loads(flight["body"])) != canonical_json(expected):
+                return None
+            session._flight_body(caller, flight, None, False)
+        except (KeyError, TypeError, ValueError):
+            return None
+        del caller["pending"][:flight["count"]]
+        caller["flight"] = None
+        caller["base"] = {"revision_id": result["accepted_revision_id"],
+                          "publication_id": settled["publication_id"]}
+        for field in ("conflict", "commit_options", "evaluation", "rationale", "group_id",
+                      "media_input", "media_imports", "pending_close", "pending_close_path",
+                      "pending_how", "pending_part", "pending_identity"):
+            caller.pop(field, None)
+        session.outbox.write(caller)
+        return _part_result(saved, {"publication_id": settled["publication_id"], "receipt": receipt,
+                                    "publisher": result.get("publisher"), "part": index}, already=True)
 
 
 def _record(timeline, ref):
@@ -48,11 +318,14 @@ def _close(path, record, session, entry, how):
     actor = entry.get("publisher")
     base = _pin(entry)
     outbox = session.outbox if Path(path) == Path(session.outbox.path) else Outbox(Path(path))
-    with outbox.locked():
-        state = outbox.read()
-        saved = state.get("pending_changes", {}).get(record["id"]) if isinstance(state, dict) else None
-        if saved is None:
-            return record
+    with _retry_outbox_locks(session.outbox, path):
+        outbox, state, saved = _lease_context(session, path, record["id"])
+        if "retry_probe" in saved:
+            token = (record.get("retry_probe") or {}).get("token")
+            if token is None:
+                raise SavedRetryOutcomeUnknown()
+            _checked_lease(session, path, state, saved, token=token,
+                           phases={"probe", "commit", "completed"}, settlement=True)
         if "parts" not in record:
             try:
                 if "parts" in saved or _request(saved, saved) != _request(record, record):
@@ -188,6 +461,15 @@ def _legacy_flight_entry(session, record, flights, entries):
 
 
 def _landed(timeline, path, record):
+    if "retry_probe" in record:
+        with _retry_outbox_locks(timeline.session.outbox, path):
+            _, state, saved = _lease_context(timeline.session, path, record["id"])
+            _checked_lease(timeline.session, path, state, saved,
+                           token=record["retry_probe"].get("token"),
+                           phases={"probe", "commit", "completed"}, settlement=True)
+    recovered = _recover_saved_winner(timeline, path, record)
+    if recovered is not None:
+        return recovered
     if record.get("state") == "landed":
         closed = record.get("closed_by") or {}
         receipts = record.get("receipts") or []
@@ -286,17 +568,26 @@ def _part(record):
     return parts[index]
 
 
-def _refresh_function_base(timeline, record):
+def _refresh_function_base(timeline, record, path=None):
     """Move an exhausted function retry's empty outbox to a verified head."""
     session = timeline.session
-    with session.outbox.locked():
-        state = session._state()
+    path = path or session.outbox.path
+    _saved_lease(timeline, path, record, function=True)
+    with _retry_outbox_locks(session.outbox, path):
+        _, owner_state, saved = _lease_context(session, path, record["id"])
+        if saved != record:
+            raise SavedRetryOutcomeUnknown()
+        state = copy.deepcopy(session._state())
         # A flight may have an unknown outcome. Let commit() reconcile it; never
         # replace it with a fresh evaluation. Likewise, don't move a queued tail.
         if state.get("flight") is not None or state.get("pending"):
             return False
         base = _pin(_part(record)["base"])
-        head, _ = clash._history(session, base)
+    head, _ = clash._history(session, base)
+    with _retry_outbox_locks(session.outbox, path):
+        _, current_owner, saved = _lease_context(session, path, record["id"])
+        if saved != record or current_owner.get("scope") != owner_state.get("scope") or session._state() != state:
+            raise SavedRetryOutcomeUnknown()
         state["base"] = _pin(head)
         state.pop("conflict", None)
         state.pop("evaluation", None)
@@ -349,15 +640,21 @@ def _probe(session, request):
                 body=json.dumps(body, separators=(",", ":"), allow_nan=False).encode(),
                 headers={"Content-Type": "application/json",
                          "Idempotency-Key": "clash-probe-" + uuid.uuid4().hex})
-            return generated._json(payload)["data"]
-        return _response(session.client.timelines.commit(
-            session.project_id, session.timeline_id, body,
-            idempotency_key="clash-probe-" + uuid.uuid4().hex))["data"]
-    except Exception as exc:  # noqa: BLE001 - retain Runtime refusal details
+            data = generated._json(payload)["data"]
+        else:
+            data = _response(session.client.timelines.commit(
+                session.project_id, session.timeline_id, body,
+                idempotency_key="clash-probe-" + uuid.uuid4().hex))["data"]
+    except Exception as exc:  # noqa: BLE001 - unattributable probes retain their lease
         details = getattr(exc, "details", None)
-        if isinstance(details, dict) and details:
+        if _uncertain_wire_failure(exc, body) is None and isinstance(details, dict) and details:
             return exc.details
-        raise
+        raise SavedRetryOutcomeUnknown(exc) from exc
+    if (not isinstance(data, dict)
+            or (data.get("would_status", data.get("status")) in {"accepted", "merged"}
+                and not isinstance(data.get("canonical_document"), dict))):
+        raise SavedRetryOutcomeUnknown()
+    return data
 
 
 def _preview_diff(timeline, data, evaluated_head):
@@ -513,6 +810,9 @@ def retry(timeline, ref, fn=None, *, overwrite=False):
         return {"status": "refused", "pending_id": record.get("id"),
                 "summary": f'Cannot retry a pending change in state {record.get("state")!r}.',
                 "next": None}
+    recovered = _saved_lease(timeline, path, record, function=fn is not None)
+    if recovered is not None:
+        return recovered
     landed = _landed(timeline, path, record)
     if landed is not None:
         return landed
@@ -528,7 +828,7 @@ def retry(timeline, ref, fn=None, *, overwrite=False):
         return result
     captured_function_list = record.get("origin") == "function" and fn is None
     if fn is not None:
-        refreshed = _refresh_function_base(timeline, record)
+        refreshed = _refresh_function_base(timeline, record, path)
         options = {"_overwrite": True} if overwrite else {}
         result = timeline.commit(fn, label=record.get("label"), key=record.get("key"),
                                  pending=record["id"], **options)
@@ -579,13 +879,20 @@ def retry(timeline, ref, fn=None, *, overwrite=False):
 
     part = _part(record)
     request = _request(record, part)
+    record, lease_token = _acquire_saved_lease(timeline.session, path, record, "probe")
     data = _probe(timeline.session, request)
+    if not isinstance(data, dict):
+        raise SavedRetryOutcomeUnknown()
     details = data.get("details", data) if isinstance(data, dict) else {}
+    if not isinstance(details, dict):
+        raise SavedRetryOutcomeUnknown()
     status = data.get("would_status", data.get("status", details.get("status")))
     if status in {"accepted", "merged"}:
         head = data.get("evaluated_head")
-        if not isinstance(head, dict) or not head.get("revision_id") or not head.get("publication_id"):
-            raise ValueError("retry preview did not include an evaluated_head")
+        if (not isinstance(head, dict)
+                or not all(isinstance(head.get(key), str) and head[key]
+                           for key in ("revision_id", "publication_id"))):
+            raise SavedRetryOutcomeUnknown()
         head = _pin(head)
         token_data = json.dumps([record["id"], record.get("attempts", 1), head],
                                 sort_keys=True, separators=(",", ":")).encode()
@@ -607,7 +914,7 @@ def retry(timeline, ref, fn=None, *, overwrite=False):
                 f'"{label}" is available as its saved captured command list. Review this diff '
                 "and explicitly commit the preview to approve it; the edit function was not rerun."
             )
-        return result
+        return _complete_saved_lease(timeline.session, path, record, lease_token, result)
     if status == "conflict":
         packet = clash.explain(timeline.session, record)
         already_applied = _already_applied(timeline, path, record, packet)
@@ -634,9 +941,12 @@ def retry(timeline, ref, fn=None, *, overwrite=False):
                 f'function on the newest timeline.\n'
                 f'tl.retry({record["id"]!r}, your_function)'
             )
-        return result
+        return _complete_saved_lease(timeline.session, path, record, lease_token, result)
+    if status not in {"refused", "invalid"}:
+        raise SavedRetryOutcomeUnknown()
     failure = {"message": data.get("message") or details.get("message"), "details": details}
-    return _refused(record, failure, data)
+    return _complete_saved_lease(timeline.session, path, record, lease_token,
+                                 _refused(record, failure, data))
 
 
 def commit_preview(timeline, result):
@@ -670,6 +980,14 @@ def commit_preview(timeline, result):
     expected_request = _request(current, part)
     if request != expected_request:
         raise ValueError("retry preview request no longer matches its saved part; preview it again")
+    lease_token = None
+    with _retry_outbox_locks(timeline.session.outbox, path):
+        _, state, saved = _lease_context(timeline.session, path, pending_id)
+        if "retry_probe" in saved:
+            marker = _checked_lease(timeline.session, path, state, saved, phases={"completed"})
+            if _completed_result(saved, marker) != result:
+                raise ValueError("retry preview differs from its completed result")
+            lease_token = marker["token"]
     options = {key: copy.deepcopy(request[key]) for key in ("merge", "reads") if key in request}
     group_id = request.get("group_id", current["id"])
     try:
@@ -683,7 +1001,8 @@ def commit_preview(timeline, result):
             expected_state=expected, base={"revision_id": request["base_revision_id"],
                                             "publication_id": request["base_publication_id"]},
             pending_id=pending_id, pending_path=path, pending_part=current.get("part", 0), pending_how="retry",
-            pending_identity=_part_identity(current))
+            pending_identity=_part_identity(current),
+            **({"_retry_lease": lease_token} if lease_token is not None else {}))
         accepted = timeline._accepted(submitted)
         saved = next((record for record_path, record in timeline._pending_records_with_paths("all")
                       if record.get("id") == pending_id and str(record_path) == path), None)
