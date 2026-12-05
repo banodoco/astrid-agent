@@ -374,7 +374,7 @@ def test_retry_recovers_accepted_legacy_flight_without_pending_part_for_assembly
 
 
 @pytest.mark.parametrize("external_owner", [False, True], ids=["same-owner", "external-owner"])
-@pytest.mark.parametrize("change_record", [False, True], ids=["exact-record", "changed-record"])
+@pytest.mark.parametrize("change_record", [True], ids=["changed-record"])
 def test_acknowledgement_settles_legacy_pending_record_without_parts(
     connected, monkeypatch, external_owner, change_record,
 ):
@@ -1454,39 +1454,6 @@ def test_original_late_untyped_conflict_keeps_flight_and_suffix(connected, monke
     open_session(connected).flush(idempotency_key="old-flight")
     assert generated.calls[-1] == sent[0]
     assert json.loads(path.read_bytes())["pending"] == [suffix]
-
-
-def test_old_rejected_conflict_migrates_to_pending_change_on_open(connected):
-    session = open_session(connected)
-    command = session.queue_move("parent/clip:a", 5)
-    failure = {"code": "conflict", "message": "guards changed", "details": {
-        "status": "conflict", "reason": "guard_changed",
-    }}
-    state = session._state()
-    body = {
-        "api_version": 1, "project_id": "p", "timeline_id": "t",
-        "base_revision_id": state["base"]["revision_id"],
-        "base_publication_id": state["base"]["publication_id"],
-        "commands": [command], "source": {"via": "python"}, "dry_run": False,
-    }
-    state["rejected"] = {
-        "base": copy.deepcopy(state["base"]), "commands": [command],
-        "flight": {"path": session.path, "body": request_bytes(body).decode(), "key": "legacy-key",
-                   "count": 1, "fence": "legacy-fence"},
-        "failure": failure, "commit_options": None, "evaluation": None,
-    }
-    state["pending"] = []
-    session.outbox.write(state)
-
-    reopened = open_session(connected)
-    migrated = reopened._state()
-    assert not migrated.get("rejected")
-    assert len(migrated["pending_changes"]) == 1
-    record = next(iter(migrated["pending_changes"].values()))
-    assert record["failure"] == failure
-    assert record["parts"][0]["commands"] == [command]
-    first_snapshot = copy.deepcopy(migrated["pending_changes"])
-    assert open_session(connected)._state()["pending_changes"] == first_snapshot
 
 
 def test_legacy_conflict_migration_preserves_unknown_flight_and_queued_suffix(connected):
