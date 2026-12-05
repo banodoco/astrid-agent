@@ -1,0 +1,191 @@
+# 38-08U disposable proof-only artifact. One first push, no workflow_dispatch.
+# Source pair is immutable; this workflow event commit is NOT product source.
+name: 38-08U exact paired focused proof
+on:
+  push:
+    branches:
+      - 'proof/38/08u-exact-pair-20261205'
+permissions:
+  contents: read
+jobs:
+  exact-pair:
+    if: github.repository == 'banodoco/astrid-agent' && github.event.created == true && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      AGENT_SHA: eaf4d4b6a2760a2fd720745e680ead9c0a5a4b11
+      RUNTIME_SHA: 1be04f09a676099205e2163e427e11c5bfb9b4bc
+      ASTRID_CI_JOB: unit-shard-ubuntu-latest
+      ASTRID_RUNTIME_CHECKOUT: ${{ github.workspace }}/runtime-source
+      ASTRID_TEST_LIFECYCLE_CHECKOUT: ${{ github.workspace }}/runpod-lifecycle-checkout
+      ASTRID_VIBECOMFY_CHECKOUT: ${{ github.workspace }}/vibecomfy-checkout
+      PYTHONUNBUFFERED: '1'
+      PYTEST_ADDOPTS: '-rA'
+      ASTRID_PYTEST_HARD_EXIT_ON_LEAKED_THREADS: '1'
+    steps:
+      - name: Record proof event and exact intended source refs
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "EVENT_SHA=${GITHUB_SHA}"
+          echo "EVENT_REF=${GITHUB_REF}"
+          echo "EVENT_NAME=${GITHUB_EVENT_NAME}"
+          echo "EVENT_CREATED=${{ github.event.created }}"
+          echo "RUN_ATTEMPT=${GITHUB_RUN_ATTEMPT}"
+          echo "AGENT_SOURCE_SHA=${AGENT_SHA}"
+          echo "RUNTIME_SOURCE_SHA=${RUNTIME_SHA}"
+          test "${GITHUB_REF}" = "refs/heads/proof/38/08u-exact-pair-20261205"
+          test "${GITHUB_EVENT_NAME}" = push
+          test "${GITHUB_RUN_ATTEMPT}" = 1
+      - name: Checkout exact Agent product source
+        uses: actions/checkout@v4
+        with:
+          repository: banodoco/astrid-agent
+          ref: eaf4d4b6a2760a2fd720745e680ead9c0a5a4b11
+          path: agent-source
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Checkout exact Runtime product source
+        uses: actions/checkout@v4
+        with:
+          repository: banodoco/astrid-runtime
+          ref: 1be04f09a676099205e2163e427e11c5bfb9b4bc
+          path: runtime-source
+          persist-credentials: false
+      - name: Verify actual product checkouts and source distinction
+        shell: bash
+        run: |
+          set -euo pipefail
+          a="$(git -C agent-source rev-parse HEAD)"
+          r="$(git -C runtime-source rev-parse HEAD)"
+          test "$a" = "$AGENT_SHA"
+          test "$r" = "$RUNTIME_SHA"
+          test "$GITHUB_SHA" != "$AGENT_SHA"
+          test "$GITHUB_SHA" != "$RUNTIME_SHA"
+          echo "CHECKED_OUT_AGENT_SHA=$a"
+          echo "CHECKED_OUT_RUNTIME_SHA=$r"
+          echo "CHECKED_OUT_AGENT_TREE=$(git -C agent-source rev-parse HEAD^{tree})"
+          echo "CHECKED_OUT_RUNTIME_TREE=$(git -C runtime-source rev-parse HEAD^{tree})"
+          echo "CHECKED_OUT_AGENT_STATUS=$(git -C agent-source status --porcelain --untracked-files=no | wc -l)"
+          echo "CHECKED_OUT_RUNTIME_STATUS=$(git -C runtime-source status --porcelain --untracked-files=no | wc -l)"
+          test -z "$(git -C agent-source status --porcelain --untracked-files=no)"
+          test -z "$(git -C runtime-source status --porcelain --untracked-files=no)"
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Set up Node from exact Agent source
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: agent-source/.node-version
+      - name: Install source test and package dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check -e './runtime-source[test]'
+          python -m pip install --disable-pip-version-check -e ./runtime-source/packages/python
+          python -m pip install --disable-pip-version-check -e './agent-source[dev]'
+          npm ci --prefix agent-source/remotion
+      - name: Prepare historical rollback archive and pinned VibeComfy
+        shell: bash
+        run: |
+          set -euo pipefail
+          historical=3204bb00135bec8ee2d2d3fb21eed5abfceca649
+          git -C agent-source fetch --no-tags --depth=1 origin "$historical"
+          test "$(git -C agent-source rev-parse "$historical^{commit}")" = "$historical"
+          git -C agent-source cat-file -e "$historical:astrid/installer/core.py"
+          rev="$(cd agent-source && python scripts/vibecomfy_pin.py)"
+          [[ "$rev" =~ ^[0-9a-f]{40}$ ]]
+          git clone -q https://github.com/banodoco/VibeComfy.git vibecomfy-checkout
+          git -C vibecomfy-checkout checkout -q --detach "$rev"
+          test "$(git -C vibecomfy-checkout rev-parse HEAD)" = "$rev"
+          python -m pip install --disable-pip-version-check -e ./vibecomfy-checkout
+          echo "CHECKED_OUT_VIBECOMFY_SHA=$rev"
+      - name: Record effective import origins and installed source metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import importlib.util
+          import pathlib
+          import sys
+          import importlib.metadata as md
+          workspace=pathlib.Path.cwd().resolve()
+          print("PROOF_PYTHON="+sys.executable)
+          for module, home in (("astrid","agent-source"),("astrid.installer.core","agent-source"),("astrid.installer.systemd_stop","agent-source"),("astrid_runtime","runtime-source"),("astrid_runtime.bootstrap","runtime-source"),("runtime_protocol","runtime-source"),("runtime_protocol.process_binding","runtime-source")):
+              spec=importlib.util.find_spec(module)
+              assert spec is not None, f"module not found: {module}"
+              origin=spec.origin
+              if not origin or origin in ("namespace", "built-in"):
+                  locations=list(spec.submodule_search_locations or ())
+                  assert locations, f"no import locations: {module}"
+                  origin=locations[0]
+              actual=pathlib.Path(origin).resolve()
+              expected=(workspace/home).resolve()
+              assert actual.is_relative_to(expected), f"wrong source: {module} {actual} expected {expected}"
+              print(f"IMPORT_ORIGIN {module}={actual}")
+          for dist in ("astrid","astrid-runtime","astrid-runtime-client","pytest"):
+              print(f"INSTALLED_DIST {dist}={md.version(dist)}")
+          PY
+      - name: Run exact card selectors separately and preserve each exit
+        shell: bash
+        run: |
+          set -uo pipefail
+          mkdir -p "$RUNNER_TEMP/p38-08u-reports"
+          reports="$RUNNER_TEMP/p38-08u-reports"
+          rc_total=0
+          echo "PAIR_AGENT=$AGENT_SHA PAIR_RUNTIME=$RUNTIME_SHA EVENT=$GITHUB_SHA"
+          (
+            cd runtime-source
+            python -m pytest -q -rA tests/test_supervised_upgrade_stop.py --junitxml="$reports/runtime.xml"
+          ) 2>&1 | tee "$reports/runtime.log"
+          rc=${PIPESTATUS[0]}
+          echo "RESULT runtime EXIT=$rc SELECTORS=tests/test_supervised_upgrade_stop.py"
+          if [ "$rc" -ne 0 ]; then rc_total=1; fi
+          (
+            cd agent-source
+            python -m pytest -q -rA \
+              tests/test_installer_systemd_protocol.py \
+              tests/test_installer_systemd_upgrade.py \
+              tests/test_installer_deferred_upgrade.py \
+              tests/test_installer_lifecycle.py::test_installer_cli_recovers_realm_restore_gap_through_real_c1 \
+              tests/test_installer_transaction_authority.py::test_public_installer_update_refuses_readable_restore_gap_without_mutations \
+              tests/test_installer_transaction_authority.py::test_active_restore_refuses_missing_or_linked_disk_journal_before_legacy_fallback \
+              --junitxml="$reports/agent-card.xml"
+          ) 2>&1 | tee "$reports/agent-card.log"
+          rc=${PIPESTATUS[0]}
+          echo "RESULT agent-card EXIT=$rc SELECTORS=original-38-08U-agent-six"
+          if [ "$rc" -ne 0 ]; then rc_total=1; fi
+          (
+            cd agent-source
+            python -m pytest -q -rA tests/test_update_from_field_states.py --junitxml="$reports/agent-field-states.xml"
+          ) 2>&1 | tee "$reports/agent-field-states.log"
+          rc=${PIPESTATUS[0]}
+          echo "RESULT agent-field-states EXIT=$rc SELECTORS=tests/test_update_from_field_states.py"
+          if [ "$rc" -ne 0 ]; then rc_total=1; fi
+          python - "$reports" <<'PY'
+          import pathlib,sys,xml.etree.ElementTree as ET
+          root=pathlib.Path(sys.argv[1])
+          for name in ("runtime","agent-card","agent-field-states"):
+              p=root/f"{name}.xml"
+              if not p.is_file():
+                  print("MISSING_JUNIT",p)
+                  continue
+              tree=ET.parse(p)
+              nodes=tree.findall(".//testcase")
+              print(f"JUNIT {name} total={len(nodes)}")
+              for node in nodes:
+                  state="PASS"
+                  for tag in ("failure","error","skipped"):
+                      if node.find(tag) is not None: state=tag.upper()
+                  print(f"NODE {name} {state} {node.get('classname')}::{node.get('name')}")
+          PY
+          echo "FINAL_EXITS_OK=$((1-rc_total))"
+          exit "$rc_total"
+      - name: Upload exact raw proof receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: p38-08u-pair-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/p38-08u-reports/
+          if-no-files-found: warn
