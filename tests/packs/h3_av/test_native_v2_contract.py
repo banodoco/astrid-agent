@@ -56,6 +56,85 @@ def _av(path: Path, *, frames: int, color: str, frequency: int) -> None:
     )
 
 
+def _continuation_refusal_document(control: str, value: object) -> tuple[dict, str]:
+    # CC-2.3 / RS1b: the explicit default strength must remain authored in the
+    # sealed job; it must not become an omitted control during preparation.
+    raw = {
+        "version": 2, "prompt": "Continue", "duration": 2, "continuation": True,
+        "media": [{"id": "source", "asset": "source", "role": "timeline",
+                   "modality": "video", "at": {"frame": 0}, "range": [0, 1.75]}],
+    }
+    if control == "turbo":
+        raw["settings"] = {"turbo": {"enabled": value}}
+        message = "continuation=true requires settings.turbo.enabled=true; enable Turbo or use a separate job."
+    else:
+        raw["media"][0]["edit"] = [{"stream": "video" if control == "seed" else "audio",
+                                   "during": [1.75, 2], control: value}]
+        message = (
+            "continuation=true does not support media[].edit[].strength or media[].edit[].seed; "
+            "remove those controls or use separate jobs."
+        )
+    return raw, message
+
+
+@pytest.mark.ffmpeg
+@pytest.mark.parametrize("control,value", [
+    ("strength", 0.5), ("strength", 1), ("seed", 0), ("seed", 17), ("turbo", False),
+])
+def test_continuation_refusals_name_public_fields(tmp_path: Path, control: str, value: object) -> None:
+    from astrid.packs.h3_av.shared.compile import compile_job
+
+    source = tmp_path / "source.mkv"
+    _av(source, frames=42, color="blue", frequency=440)
+    raw, message = _continuation_refusal_document(control, value)
+    preparation = prepare_request(normalize_request(raw), asset_map={"source": str(source)})
+    if control != "turbo":
+        grant = preparation["job"]["grants"][0]
+        assert grant[f"{control}_authored"] is True
+        assert grant[control] == value
+    bindings = {key: preparation[key] for key in ("assets", "occurrence_bindings", "request_digest")}
+    with pytest.raises(CompilationError) as sealed:
+        compile_job(preparation["job"], bindings, tmp_path / "sealed")
+    assert str(sealed.value) == message
+    with pytest.raises(CompilationError) as public:
+        compile_preparation(preparation, out_dir=tmp_path / "public")
+    assert str(public.value) == message
+    assert all(name not in message.lower() for name in ("native-v2", "lanpaint", "spec-min"))
+    if control == "strength" and value == 1:
+        del raw["media"][0]["edit"][0]["strength"]
+        ordinary = prepare_request(normalize_request(raw), asset_map={"source": str(source)})
+        assert ordinary["job"]["grants"][0]["strength_authored"] is False
+        assert ordinary["job"] != preparation["job"]
+        ordinary_bindings = {key: ordinary[key] for key in bindings}
+        result = compile_job(ordinary["job"], ordinary_bindings, tmp_path / "ordinary")
+        assert result["status"] == "compiled"
+        assert result["capabilities"]["source_binding"] == "source_video"
+
+
+def test_compile_and_plan_refusal_literals_do_not_name_retired_routes() -> None:
+    import ast
+
+    # Search refusal text, including f-string fragments and table messages,
+    # without treating workflow provenance, comments or function names as UI.
+    forbidden = ("native-v2", "lanpaint", "spec-min", "extension_context", "source_backed_v2v")
+    violations = []
+    for filename in ("compile.py", "planner.py", "generation.py"):
+        source = PACK / "shared" / filename
+        for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):
+            expressions = []
+            if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call):
+                expressions = node.exc.args[:1]
+            elif isinstance(node, ast.Dict):
+                expressions = [value for key, value in zip(node.keys, node.values)
+                               if isinstance(key, ast.Constant) and key.value == "message"]
+            for expression in expressions:
+                text = " ".join(part.value for part in ast.walk(expression)
+                                if isinstance(part, ast.Constant) and isinstance(part.value, str)).lower()
+                if any(name in text for name in forbidden):
+                    violations.append(f"{filename}:{node.lineno}: {text}")
+    assert violations == []
+
+
 @pytest.mark.integration
 def test_native_v2_schema_profile_and_supported_branch_bindings(tmp_path: Path) -> None:
     from vibecomfy.cli_loader import load_workflow_any
