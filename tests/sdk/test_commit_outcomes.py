@@ -1267,3 +1267,92 @@ def test_legacy_saved_preview_flight_acquires_lease_before_exact_replay(
     assert reopened.session.outbox.read()['pending_changes'][pending_id]['retry_probe']['phase'] == 'completed'
     assert reopened.retry(pending_id) == result
     assert len(generated.calls) == 1 and generated.accepted == {}
+
+
+def test_late_saved_preview_cannot_replace_completed_result(real_runtime, tmp_path, monkeypatch):
+    import copy
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event, Lock
+    from astrid.sdk.timeline import Timeline
+    from astrid.sdk.timeline._common import TimelineEditError
+    from astrid.sdk.timeline.capture import capture_move
+    from astrid.sdk.timeline.outbox import request_bytes
+    from tests.editing_conformance.test_commit_runtime_m1 import open_client
+    from tests.sdk.timeline_moved_fixture import moved_case
+
+    daemon, client, project, path, owner = moved_case(real_runtime, tmp_path)
+    owner.commit(lambda working: working.add_text("Peer", at=0, hold=1, track="titles", id="b"),
+                 label="Seed peer", idempotency_key="seed-peer")
+    base = copy.deepcopy(owner.head)
+    commands = [capture_move(owner.bundle, "parent/clip:a", 5)]
+    interrupted = owner.session.save_interrupted(
+        commands, base=base, label="Saved duplicate preview", key="saved-duplicate-preview",
+        steps=[{"id": "saved-part", "label": "Saved duplicate preview", "intent": "", "tags": [],
+                "command_ordinals": [0], "patch": []}],
+        merge="fields", reads=[], evaluation={"kind": "list"},
+    )
+    pending_id = interrupted.pending_id
+    assert pending_id
+    original_record = copy.deepcopy(owner.session.outbox.read()["pending_changes"][pending_id])
+    peer = Timeline.open(project, "film", client=open_client(daemon),
+                         outbox_path=tmp_path / "disjoint-peer.json")
+    replay = Timeline.open(project, "film", client=client, outbox_path=path)
+    first_received, release_first = Event(), Event()
+    request_lock = Lock()
+    requests, replies = [], {}
+    send = client.timelines.commit
+
+    def delay_first_real_response(*args, **kwargs):
+        with request_lock:
+            index = len(requests)
+            requests.append((request_bytes(args[2]).decode(), kwargs["idempotency_key"]))
+        result = send(*args, **kwargs)
+        raw = copy.deepcopy(result.as_dict())
+        assert result.ok and raw["data"]["status"] == "preview", raw
+        with request_lock:
+            replies[index] = raw
+        if index == 0:
+            first_received.set()
+            assert release_first.wait(30)
+        return result
+
+    monkeypatch.setattr(client.timelines, "commit", delay_first_real_response)
+    late_error = None
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(owner.commit, commands, label="Saved duplicate preview",
+                            pending=pending_id, dry_run=True)
+        try:
+            assert first_received.wait(30)
+            flight = copy.deepcopy(owner.session.outbox.read()["flight"])
+            peer_result = peer.commit(lambda working: working.move("parent/clip:b", 8),
+                                      label="Disjoint peer", idempotency_key="disjoint-peer")
+            peer_head = copy.deepcopy(peer.head)
+            assert peer_result["receipt"]["receipt_id"] == peer_head["publication_id"]
+            assert peer_head != base
+            preview = replay.commit(dry_run=True)
+            completed = copy.deepcopy(owner.session.outbox.read()["pending_changes"][pending_id]["retry_probe"])
+            frozen = path.read_bytes()
+            assert completed["phase"] == "completed" and completed["fence"] == flight["fence"]
+            assert owner.session.outbox.read()["flight"] is None
+            assert len(requests) == 2 and requests[0] == requests[1] == (flight["body"], flight["key"])
+        finally:
+            release_first.set()
+        try:
+            first.result(timeout=30)
+        except TimelineEditError as exc:
+            late_error = exc
+
+    # Both replies are genuine previews of the same request, evaluated on
+    # different real heads. Only the response that completed the flight wins.
+    assert replies[0]["data"]["evaluated_head"] == base
+    assert replies[1]["data"]["evaluated_head"] == peer_head
+    assert path.read_bytes() == frozen
+    assert late_error is not None
+    saved = owner.session.outbox.read()["pending_changes"][pending_id]
+    assert saved["retry_probe"] == completed
+    assert saved["state"] == "pending" and saved["parts"] == original_record["parts"]
+    assert preview["receipt"] is None and preview["data"]["evaluated_head"] == peer_head
+    reopened = Timeline.open(project, "film", client=client, outbox_path=path)
+    assert reopened.retry(pending_id) == preview
+    assert reopened.retry(pending_id) == preview
+    assert len(requests) == 2 and path.read_bytes() == frozen
