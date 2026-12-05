@@ -110,6 +110,15 @@ class _Once(argparse.Action):
         setattr(namespace, self.dest, value)
 
 
+class _NonEmptyRef(_Once):
+    """Reject an empty reference before it reaches the SDK's resolvers."""
+
+    def __call__(self, parser, namespace, value, option_string=None):
+        if not str(value).strip():
+            parser.error(f"{option_string} needs a non-empty file path or media id")
+        super().__call__(parser, namespace, value, option_string)
+
+
 class _GenerationParser(argparse.ArgumentParser):
     json_errors = False
     requirements_errors = False
@@ -297,7 +306,7 @@ def _parser(
         command.add_argument("--project", help="Project ID or slug; otherwise use the selected project.")
         command.add_argument("--out", help="Caller-local output file or directory (default: ./outputs/<task-id>/).")
         command.add_argument("--dry-run", action="store_true", help="Show the generation plan without running it.")
-        command.add_argument("--edit", "--image-ref", dest="image_ref", action=_Once, help="Reference image for an edit or image-to-video request.")
+        command.add_argument("--edit", "--image-ref", dest="image_ref", action=_NonEmptyRef, help="Reference image for an edit or image-to-video request.")
         if modality == "image":
             command.add_argument("--ref", action="append", default=[], metavar="DIGEST_OR_PATH",
                                  help='Additional ordered Codex reference; optionally quote as "PATH role=TEXT".')
@@ -350,7 +359,7 @@ def _parser(
     command.add_argument("--out")
     command.add_argument("--prompt", action=_Once)
     command.add_argument("--negative-prompt", action=_Once)
-    command.add_argument("--edit", "--image-ref", dest="image_ref", action=_Once)
+    command.add_argument("--edit", "--image-ref", dest="image_ref", action=_NonEmptyRef)
     command.add_argument("--width", action=_Once, type=int)
     command.add_argument("--height", action=_Once, type=int)
     command.add_argument("--seed", action=_Once, type=int)
