@@ -47,6 +47,7 @@ from .outcome import (
     Request,
     clear_record,
     journal_before_stop,
+    receipt_refreshed,
     receipt_warnings,
     settle,
     write_record,
@@ -502,7 +503,8 @@ class _Run:
                                   Installation.resolve(self.home, system=self.system, root=self.root)),
                          failure=failure, rolled_back=rolled_back,
                          warnings=receipt_warnings(_receipt_outcomes(self.installer, rolled_back=rolled_back)),
-                         details=None if self.log is None else str(self.log), before_stop=before_stop)
+                         details=None if self.log is None else str(self.log), before_stop=before_stop,
+                         refreshed=receipt_refreshed(_receipt_outcomes(self.installer, rolled_back=rolled_back)))
         from dataclasses import replace
 
         # Every non-zero outcome ends with Next and Details (outcome.next_steps).
