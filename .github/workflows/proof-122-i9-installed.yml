@@ -14,7 +14,7 @@ jobs:
       P: /var/tmp/i9p
       NS: i9proof
       U: i9proof
-      REPORT: ${{ runner.temp }}/i9-installed-receipt
+      REPORT: /var/tmp/i9-installed-receipt
       AGENT: c185e96f6cb369faaa85e8e21f0c8f8f2d2330a6
       RUNTIME: d4274c6be12eda6662d64c164490edc742fdda34
       APP: 3fa332aceb546bbae3a71a951b899c724e66c014
@@ -41,6 +41,7 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
+          test ! -e "$REPORT"
           mkdir -p "$REPORT"
           {
             echo "event=$GITHUB_SHA run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT"
@@ -124,11 +125,11 @@ jobs:
           fi
           test "$rc" = 0
           test -z "$(pgrep -u "$U" || true)"
-          test -x "$P/program/run"
-          test -x "$P/program/run-astrid"
+          sudo test -x "$P/program/run"
+          sudo test -x "$P/program/run-astrid"
           echo "Installer exited; no process under dedicated UID before launch" | tee "$REPORT/stopped-boundary.txt"
-          version="$P/program/versions/$(cat "$P/program/current")"
-          cp "$version/manifest.json" "$REPORT/installed-manifest.json"
+          version="$P/program/versions/$(sudo cat "$P/program/current")"
+          sudo cat "$version/manifest.json" > "$REPORT/installed-manifest.json"
           # Selected version's identity and relevant non-secret settings only.
           sudo -u "$U" "$version/py/bin/python" -I - "$P" "$version" <<'PY' | tee "$REPORT/install-identity.json"
           import hashlib,importlib,importlib.metadata as md,json,sys
@@ -288,7 +289,7 @@ jobs:
           ip -6 route show table all > "$REPORT/launch-routes6.txt"
           python3 "$OBSERVER" "$(id -u "$U")" "$P" "$REPORT/process-observations.jsonl" &
           observer=$!
-          trap 'kill "$observer" 2>/dev/null || true' EXIT
+          trap 'kill "$observer" 2>/dev/null || true; pkill -TERM -u "$U" 2>/dev/null || true' EXIT
           as_user "$P/program/run" > "$REPORT/runtime-console.log" 2>&1 &
           launcher=$!
           as_user python3 "$P/tls.py" "$P" > "$REPORT/tls-server.log" 2>&1 &
@@ -427,7 +428,7 @@ jobs:
         run: |
           set -e
           mkdir -p "$REPORT"
-          if test -e "$P/state/astrid-runtime/logs/install.log" && ! test -s "$REPORT/install.log"; then
+          if sudo test -e "$P/state/astrid-runtime/logs/install.log" && ! test -s "$REPORT/install.log"; then
             sudo cat "$P/state/astrid-runtime/logs/install.log" > "$REPORT/install.log"
           fi
           sudo chown -R "$(id -u):$(id -g)" "$REPORT"
