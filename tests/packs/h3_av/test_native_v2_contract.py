@@ -77,6 +77,16 @@ def _continuation_refusal_document(control: str, value: object) -> tuple[dict, s
     return raw, message
 
 
+def _silent_continuation_source(path: Path, *, frames: int = 42) -> None:
+    # CC-7d keeps the Turbo-only captured continuation graph for positively
+    # silent sources; ordinary sources continue natively, where Turbo is optional.
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=blue:s=1024x576:r=24:d=2",
+         "-frames:v", str(frames), "-an", "-c:v", "ffv1", str(path)],
+        check=True, capture_output=True,
+    )
+
+
 @pytest.mark.ffmpeg
 @pytest.mark.parametrize("control,value", [
     ("strength", 0.5), ("strength", 1), ("seed", 0), ("seed", 17), ("turbo", False),
@@ -85,7 +95,10 @@ def test_continuation_refusals_name_public_fields(tmp_path: Path, control: str, 
     from astrid.packs.h3_av.shared.compile import compile_job
 
     source = tmp_path / "source.mkv"
-    _av(source, frames=42, color="blue", frequency=440)
+    if control == "turbo":
+        _silent_continuation_source(source)
+    else:
+        _av(source, frames=42, color="blue", frequency=440)
     raw, message = _continuation_refusal_document(control, value)
     preparation = prepare_request(normalize_request(raw), asset_map={"source": str(source)})
     if control != "turbo":

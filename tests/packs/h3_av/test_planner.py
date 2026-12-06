@@ -240,13 +240,17 @@ def test_plan_continuation_edit_refusal_has_no_internal_route(
 
 @pytest.mark.ffmpeg
 def test_plan_continuation_turbo_refusal_names_public_fields(
-    tmp_path: Path, valid_h3_av_source: Path,
+    tmp_path: Path,
 ) -> None:
-    from tests.packs.h3_av.test_native_v2_contract import _continuation_refusal_document
+    from tests.packs.h3_av.test_native_v2_contract import (
+        _continuation_refusal_document, _silent_continuation_source,
+    )
 
+    source = tmp_path / "silent.mkv"
+    _silent_continuation_source(source)
     raw, message = _continuation_refusal_document("turbo", False)
     plan = plan_request(
-        normalize_request(raw), asset_map={"source": str(valid_h3_av_source)}, out_dir=tmp_path / "plan",
+        normalize_request(raw), asset_map={"source": str(source)}, out_dir=tmp_path / "plan",
     )
     assert plan["runtime_submission"] == "blocked_until_compilation"
     assert plan["compilation"]["status"] == "blocked"
