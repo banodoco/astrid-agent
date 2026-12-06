@@ -185,7 +185,7 @@ def build_filter_graph(
         track.get("id"): track for track in timeline_data.get("tracks", [])
     }
     video_clips, overlay_clips, audio_clips = _media_clip_groups(timeline_data)
-    if not video_clips:
+    if not video_clips and not overlay_clips:
         raise ValueError("ffmpeg engine needs at least one visual media clip")
 
     concat_copy = inputs.concat_list_path is not None
@@ -265,7 +265,57 @@ def build_filter_graph(
             and no_visual_adjustments
         ):
             copy_video_input = asset_index[asset_key]
-    if copy_video_input is None:
+    # Preserve the established single-spine graph (including its stream-copy
+    # fast path) when it already represents the authored timeline exactly.
+    all_visual = [*video_clips, *overlay_clips]
+    visual_tracks = [t.get("id") for t in timeline_data.get("tracks", []) if t.get("kind") == "visual"]
+    ordered = sorted(video_clips, key=lambda c: clip_start_frame(c, fps))
+    cursor = 0
+    contiguous = True
+    for clip in ordered:
+        if clip_start_frame(clip, fps) != cursor:
+            contiguous = False
+        cursor = clip_end_frame(clip, fps)
+    legacy = (len({c.get("track") for c in video_clips}) == 1 and contiguous
+              and (not overlay_clips or (len(overlay_clips) == 1
+                   and clip_start_frame(overlay_clips[0], fps) == 0
+                   and clip_end_frame(overlay_clips[0], fps) == cursor
+                   and visual_tracks and overlay_clips[0].get("track") == visual_tracks[0]
+                   and registry["assets"][str(overlay_clips[0]["asset"])].get("resolution") == f"{width}x{height}")))
+    if not legacy:
+        copy_video_input = None
+    if copy_video_input is None and not legacy:
+        duration = max(clip_end_frame(c, fps) for c in all_visual) / fps
+        filters.append(f"color=c=black:s={width}x{height}:r={fps}:d={duration:.6f},format=rgba[layer0]")
+        spine = "layer0"
+        layer = 0
+        # The first authored track is topmost, matching Remotion.
+        for track_id in reversed(visual_tracks):
+            for clip in sorted((c for c in all_visual if c.get("track") == track_id), key=lambda c: clip_start_frame(c, fps)):
+                inp = asset_index[str(clip["asset"])]
+                start = float(clip.get("from", 0) or 0)
+                frames = clip_end_frame(clip, fps) - clip_start_frame(clip, fps)
+                start_frame = clip_start_frame(clip, fps)
+                # Frame boundaries are rationals (7/24 s): rounding them to six decimals
+                # can land a clip's first frame just before its own window, and its last
+                # frame just after the next clip's, which paints black. The clip is placed
+                # by the exact frame position, and its window is bounded half a frame
+                # early on both sides, so every frame time falls well inside one window.
+                at = (start_frame - 0.5) / fps
+                end = (clip_end_frame(clip, fps) - 0.5) / fps
+                filters.append(
+                    f"[{inp}:v]trim=start={start:.6f}:duration={clip_source_duration(clip):.6f},"
+                    f"setpts=PTS-STARTPTS,format=rgba,scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                    f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black@0,"
+                    f"fps={fps},tpad=stop_mode=clone:stop_duration=1,trim=end_frame={frames},"
+                    f"setpts=PTS-STARTPTS+{start_frame}/{fps}/TB[clip{layer}]"
+                )
+                filters.append(f"[{spine}][clip{layer}]overlay=0:0:eof_action=pass:enable='gte(t,{max(at, 0.0):.6f})*lt(t,{end:.6f})':format=auto[layer{layer + 1}]")
+                layer += 1
+                spine = f"layer{layer}"
+        if not inputs.text_overlays:
+            filters.append(f"[{spine}]format=yuv420p,{_COLOUR_FRAMES}[vout]")
+    elif copy_video_input is None:
         for index, clip in enumerate(video_clips):
             inp = asset_index[str(clip["asset"])]
             start = float(clip.get("from", 0) or 0)
@@ -299,6 +349,7 @@ def build_filter_graph(
             )
             filters.append("[vbase][voverlay]overlay=0:0:format=auto[vout]")
             spine = "vout"
+    if copy_video_input is None:
         for k, overlay in enumerate(inputs.text_overlays):
             # ffmpeg's fade filter treats duration=0 as nb_frames (default
             # 25), so each side is emitted only when its duration is
@@ -358,7 +409,7 @@ def build_filter_graph(
         audio_index += 1
 
     if audio_clips:
-        visual_end = max(clip_end_frame(clip, fps) for clip in video_clips)
+        visual_end = max(clip_end_frame(clip, fps) for clip in all_visual)
         if visual_end > cursor:
             duration = (visual_end - cursor) / fps
             label = f"a{audio_index}"

@@ -30,6 +30,7 @@ from astrid.core.rendering.errors import (
     raise_unsupported_error,
 )
 from astrid.packs.rendering.rendering.renderers.ffmpeg import audio_reactive_colour
+from astrid.packs.rendering.rendering.renderers.ffmpeg import elements as element_pass
 from astrid.packs.rendering.rendering.renderers.ffmpeg.command import (
     TextOverlaySpec,
     build_render_command,
@@ -148,14 +149,29 @@ def _support_with_probe(request: RenderRequest, *, workspace: Path, probe) -> Su
     config = dict(request.backend_config.get(BACKEND_ID, {}))
     config.pop("input_probes_json", None)
     config.pop("active_pack_order", None)  # Service-supplied provenance, not a render option.
+    try:
+        remotion = element_pass.remotion_config(config)
+    except (TypeError, ValueError) as exc:
+        return _support_load_failure(str(exc))
+    config.pop("remotion", None)  # Host-supplied settings for the element pass.
     localized = replace(request, timeline_path=str(timeline_path), assets_registry_path=str(assets_path),
-                        backend_config={**request.backend_config, BACKEND_ID: config})
+                        backend_config={**request.backend_config, BACKEND_ID: config,
+                                        **({remotion_backend.BACKEND_ID: remotion} if remotion else {})})
     return strict_support(
         localized,
         timeline_data,
         assets,
         probe=probe,
+        element_runtime_problem=_element_runtime_problem,
     )
+
+
+def _element_runtime_problem() -> str | None:
+    """Why the element pass cannot start Remotion here; ``None`` when it can."""
+    from astrid.core.rendering.remotion_runtime import remotion_runtime_status
+
+    status = remotion_runtime_status()
+    return None if status.available else (status.reason or "the Remotion runtime is unavailable")
 
 
 def _support_load_failure(reason: str) -> SupportReport:
@@ -176,6 +192,7 @@ def _support_load_failure(reason: str) -> SupportReport:
             "stream_copy": False,
             "concat_copy": False,
             "static_image_overlay": False,
+            "element_pass": False,
             "audio_ownership": AudioOwnership.NONE.value,
         },
         alternatives=list(ALTERNATIVE_BACKENDS),
@@ -297,6 +314,28 @@ def _render_in_discovery_scope(
             recovery_command="resolve the reported support reasons and retry",
             details={"reasons": report.reasons, "features": report.features},
         )
+    element_windows: list[dict[str, Any]] = []
+    if report.features.get("element_pass") is True:
+        # Remotion renders the element clips into alpha intermediates; the
+        # rest of this render composes a media-only timeline that uses them.
+        timeline_data = json.loads(_input_path(request.timeline_path, workspace).read_text(encoding="utf-8"))
+        assets_file = _input_path(str(request.assets_registry_path), workspace)
+        request, element_windows = element_pass.resolve_element_clips(
+            replace(request, timeline_path=str(_input_path(request.timeline_path, workspace)),
+                    assets_registry_path=str(assets_file)),
+            workspace=workspace,
+            timeline_data=timeline_data,
+            assets=load_registry(assets_file),
+            config=element_pass.remotion_config(request.backend_config.get(BACKEND_ID, {})),
+        )
+        report = _support_with_probe(request, workspace=workspace, probe=probe_once)
+        if not report.supported:
+            raise_unsupported_error(
+                backend=BACKEND_ID,
+                message="FFmpeg does not support the timeline after its element pass",
+                recovery_command="resolve the reported support reasons and retry",
+                details={"reasons": report.reasons, "features": report.features},
+            )
 
     ownership = AudioOwnership(str(report.features["audio_ownership"]))
     timeline_path = _input_path(request.timeline_path, workspace)
@@ -364,7 +403,9 @@ def _render_in_discovery_scope(
             composition_id="TimelineComposition",
             theme_path=None,
             active_theme=None,
-            registry_state={"hash": None, "reason": "rendering.ffmpeg uses no Remotion elements"},
+            registry_state={"hash": None, "reason": (
+                "element clips were rendered by rendering.remotion; see element_windows"
+                if element_windows else "rendering.ffmpeg uses no Remotion elements")},
             active_pack_order=request.backend_config.get(BACKEND_ID, {}).get("active_pack_order"),
             stage_summary={"root": None, "effects": []},
         )
@@ -375,6 +416,8 @@ def _render_in_discovery_scope(
             "render_path": render_path,
             **backend_provenance,
         }
+        if element_windows:
+            fragment["element_windows"] = element_windows
         if specialization_spec is not None:
             markers = [
                 {

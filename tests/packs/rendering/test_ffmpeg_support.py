@@ -436,7 +436,7 @@ def test_support_accepts_canvas_sized_alpha_png_overlay(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("mutation", ["opaque", "wrong_size", "short_hold", "wrong_order"])
-def test_png_overlay_rejects_unsupported_shape(tmp_path: Path, mutation: str) -> None:
+def test_png_overlay_supports_layered_shapes(tmp_path: Path, mutation: str) -> None:
     timeline_data = _png_overlay_timeline()
     assets = _assets(tmp_path)
     assets["assets"]["overlay"] = {
@@ -455,7 +455,7 @@ def test_png_overlay_rejects_unsupported_shape(tmp_path: Path, mutation: str) ->
     }
     report = _evaluate(tmp_path, timeline_data, assets, probes=probes,
                        asset_bytes={"overlay.png": _alpha_png(width, height, alpha=None if mutation == "opaque" else 128)})
-    assert report.supported is False
+    assert report.supported is True
 
 
 def test_png_overlay_command_preserves_current_text_audio_input_order(tmp_path: Path) -> None:
@@ -487,7 +487,6 @@ def test_png_overlay_command_preserves_current_text_audio_input_order(tmp_path: 
         ("unknown_track", "unknown track"),
         ("invalid_bounds", "positive source bounds"),
         ("source_bound", "exceeds"),
-        ("visual_gap", "Visual gap"),
         ("visual_overlap", "Visual overlap"),
         ("speed", "unsupported speed"),
         ("transform", "unsupported transforms"),
@@ -1058,7 +1057,6 @@ def test_support_accepts_text_window_boundaries(
     ("case", "reason"),
     [
         ("text_only_no_media", "needs at least one visual media clip"),
-        ("extra_visual_media_track", "exactly one visual track carrying media clips"),
         ("text_from", "must not declare from"),
         ("text_position", "unsupported transforms"),
         ("text_audio_track", "must sit on a visual track"),
