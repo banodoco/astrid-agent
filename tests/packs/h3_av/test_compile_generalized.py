@@ -485,12 +485,17 @@ def _prepared(
     return prepare_request(request, asset_map=asset_map)
 
 
-def _prepared_v2(tmp_path: Path, document):
+def _prepared_v2(tmp_path: Path, document, *, audio=True):
     from PIL import Image
     from tests.packs.h3_av.test_native_v2_contract import _av
 
     source = tmp_path / "source.mkv"
-    _av(source, frames=96, color="blue", frequency=440)
+    if audio:
+        _av(source, frames=96, color="blue", frequency=440)
+    else:
+        from tests.packs.h3_av.test_real_media_preflight import _ffmpeg
+        _ffmpeg("-f", "lavfi", "-i", "color=c=blue:s=1024x576:r=24",
+                "-frames:v", "96", "-c:v", "ffv1", "-an", str(source))
     mask = tmp_path / "mask.png"
     Image.new("L", (1024, 576), 255).save(mask)
     reference = tmp_path / "reference.png"
@@ -519,7 +524,7 @@ def test_captured_compatibility_route_is_sealed(tmp_path, captured):
                            "modality": "video", "at": {"frame": 0}, "range": [0, 4]}]}
     if captured:
         document["continuation"] = True
-    prepared = _prepared_v2(tmp_path, document)
+    prepared = _prepared_v2(tmp_path, document, audio=not captured)
     job = prepared["job"]
     bindings = {key: prepared[key] for key in ("assets", "occurrence_bindings", "request_digest")}
     sealed = deepcopy(job)

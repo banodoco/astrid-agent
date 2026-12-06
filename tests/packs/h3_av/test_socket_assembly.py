@@ -427,11 +427,12 @@ def test_continuation_mask_claim_has_named_refusal_before_artifacts(tmp_path, mo
 
 
 def test_captured_continuation_mask_claim_has_named_refusal_before_artifacts(tmp_path, monkeypatch):
-    from tests.packs.h3_av.test_native_v2_contract import _av
+    from tests.packs.h3_av.test_real_media_preflight import _ffmpeg
 
     injected = _socket_inputs(monkeypatch, _mask_provider())
     source = tmp_path / 'source.mkv'
-    _av(source, frames=120, color='blue', frequency=440)
+    _ffmpeg('-f', 'lavfi', '-i', 'color=c=blue:s=1024x576:r=24',
+            '-frames:v', '120', '-c:v', 'ffv1', '-an', str(source))
     prepared = prepare_request(normalize_request({
         'version': 2, 'duration': 6, 'prompt': 'Continue the captured source.', 'continuation': True,
         'media': [{'id': 'prefix', 'asset': 'source', 'role': 'timeline', 'modality': 'video',

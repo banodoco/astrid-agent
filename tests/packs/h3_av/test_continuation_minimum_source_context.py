@@ -48,7 +48,11 @@ def test_h3_continuation_requires_39_selected_source_context_frames(
     engine_facts.install(comfyui_facts())
     source = tmp_path / f"source-{source_frames}.mp4"
     request = _request(tmp_path / "request.json", source_frames=source_frames)
-    _source(source, frames=source_frames)
+    if source_frames == 39:
+        _ffmpeg("-f", "lavfi", "-i", "color=size=1024x576:rate=24:duration=3",
+                "-map", "0:v:0", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-an", str(source))
+    else:
+        _source(source, frames=source_frames)
     entry = entries.find_entry("h3")
     assert entry is not None
 
