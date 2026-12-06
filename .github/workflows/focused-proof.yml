@@ -23,7 +23,7 @@ jobs:
       PYTEST_ADDOPTS: -rA
       PYTHONUNBUFFERED: 1
       ASTRID_PYTEST_HARD_EXIT_ON_LEAKED_THREADS: 1
-      CC7_CANDIDATE: d4a3c2768291413c465fad438ae8e61ff0df9dca
+      CC7_CANDIDATE: 774555d5a191eceeee1328754860abb3b1e999a9
       RATCHET_BASE: bcff02cd1776de2433da5a9f2d1ea9bc3e149c8b
     steps:
       - uses: actions/checkout@v4
