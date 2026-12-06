@@ -16,7 +16,7 @@ The existing document kind `h3_av.recast-checklist` remains the accepted kind.
 | Stage | The question it answers | Workstreams | Ends with |
 | --- | --- | --- | --- |
 | 1. Creative alignment | What will it look and sound like? Agreed between the creator and you | [setup](setup/SKILL.md), [story](story/SKILL.md), [previs](previs/SKILL.md) | The creator approves the full cut (previs + scratch sound) |
-| 2. Guidance assets | What exactly does the model need to make each shot like that? | [shots](shots/SKILL.md), [materials](materials/SKILL.md), [voice](voice/SKILL.md) | Shot plans complete; look plate, sheets, anchors and main words approved |
+| 2. Guidance assets | What exactly does the model need to make each shot like that? | [shots](shots/SKILL.md), [materials](materials/SKILL.md), [edit](edit/SKILL.md), [voice](voice/SKILL.md) | Shot plans complete; look plate, sheets, anchors and main words approved |
 | 3. Generation | Does each take match what was agreed? | [takes](takes/SKILL.md) | Each changed shot has an approved take |
 | 4. Edit | First-pass edit, then picture lock | [finish](finish/SKILL.md) | Picture lock with the main words |
 | 5. Audio finish and delivery | SAM Audio clean-up, sound design, music, mix; deliver | [finish](finish/SKILL.md) | Delivery approved |

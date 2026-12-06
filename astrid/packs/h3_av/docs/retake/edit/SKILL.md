@@ -1,0 +1,60 @@
+---
+name: retake-edit
+description: Retake edit workstream. Edit stills (anchors, reflections, expressions, a character placed into a plate) with Ideogram V4.6 Edit.
+---
+
+# Retake edit: stills with Ideogram
+
+Use this workstream when [materials](../materials/SKILL.md) needs an existing frame changed: a character added to or replaced in a plate, an expression changed, a reflection fixed, an object removed. Ideogram V4.6 Edit keeps everything outside a mask exactly as it was, and follows reference images closely, so most edits land in one or two tries when they are set up as below.
+
+## Rules of thumb
+
+1. **Always use a mask.** Without one, the change spreads to anything that looks related; for example, a character asked for in one lens also appears in the other. Outside a mask the picture is unchanged pixel for pixel.
+2. **The mask sets the size.** The model fills the white area, so draw the mask the size and shape the result should be, not the space around it.
+3. **One change per pass.** Change faces in one pass, then add the character in the next, using the first result as the source. One prompt asking for several changes gets each of them worse.
+4. **Mask only the features that change.** For an expression, mask the eyes and brows, and the mouth, not the whole head. A whole-face mask redraws the person: younger, smoother, a different nose.
+5. **Keep a person's identity with their own face.** Pass crops of the person's face from the source frame as reference images, and say to keep their identity, skin, grain and lighting, and not to smooth or brighten.
+6. **Never describe a character in words alone.** Pass the approved character sheet and a clean cut-out of the exact view needed (side, front, back three-quarter) as references. Name the view in the prompt ("seen from behind, its back-three-quarter view").
+7. **Clean references only.** A halo, a stray outline or a cream fringe on a reference comes back in the result. Cut views out on plain transparent or dark ground, at whole-number scale.
+8. **Every word can appear in the mask.** "Sunglasses" in a prompt about eyes put glasses on the man. Describe only what belongs inside the mask, and say plainly what must not be added: "no circle, frame, glow or new background".
+9. **Direction comes from the staging sheet.** Write facing and eyelines relative to the camera and to the other characters: "back to the camera, facing the man", "eyes down and to his left". Check the [staging sheet](../previs/staging.md) first; do not decide it here.
+10. **Same subject, same pass.** A face seen twice (two lenses, a mirror) is edited in one pass with both regions masked, and the prompt says both are identical.
+11. **Say how much.** Give the strength: "faint", "subtle, not wide-eyed", "slightly lowered brows". Without it, expressions come out too strong.
+12. **Know when to paste instead.** A tiny or flat graphic (a pixel sprite a few dozen pixels high in a reflection) is more accurate pasted from the approved sheet than generated. Generate when the character must take light, cast a shadow or sit behind something: a hand, fingers, a table edge.
+
+## Make one edit
+
+1. **Write the change.** Say in one line what changes and what stays, taken from the shot plan's `intent` and `check`. Read facing and eyelines off the staging sheet.
+2. **Prepare references.** Use the character sheet plus a clean cut-out of the needed view, and face crops of any person whose expression changes. Use at most 3 references with a mask, 4 without.
+3. **Draw the mask.** The mask is the same size as the source; white is edited and black is kept. Draw one region per change, sized to the result. Check it over the source before spending a try.
+4. **Write the prompt** in this order:
+   1. what the picture is;
+   2. what changes in the mask, with view, facing and strength;
+   3. what stays (identity, texture, light, background);
+   4. what must not be added.
+5. **Run the edit.** Use resolution `2k`, quality `medium`, about $0.06 a try.
+6. **Look at the result at full size,** beside the source, and with the edited regions enlarged. Check:
+   - identity;
+   - facing;
+   - scale;
+   - nothing added outside the change;
+   - matching regions agree.
+7. **Import and record it.** Import the result with `astrid media import FILE --project P --json`. Record it in the shot plan's `inputs.references` with `timelines shots plan set`, and write the prompt, mask, references and cost into the shot plan's notes, so the next try starts from what was learned.
+
+## The request
+
+Ideogram V4.6 Edit is a hosted WaveSpeed model. It needs `WAVESPEED_API_KEY`.
+
+```text
+POST https://api.wavespeed.ai/api/v3/ideogram-ai/ideogram-v4.6/edit
+Authorization: Bearer $WAVESPEED_API_KEY
+{"image": URL, "prompt": TEXT, "mask_url": URL, "reference_images": [URL, ...],
+ "resolution": "2k", "quality": "medium"}
+```
+
+- **Image inputs** take a public URL. Upload a local file with `POST /api/v3/media/upload/binary` (multipart field `file`) and use the returned `data.download_url`.
+- **Polling:** poll `GET /api/v3/predictions/{id}/result` every few seconds, until `data.status` is `completed`, `failed`, `cancelled`, `timeout` or `deleted`. Download `data.outputs[0]`.
+- **Don't retry the submit:** each submit is billed.
+- **Output size:** with a mask, the output keeps the source's size.
+
+**Checklist:** record each approved edit under S4 with the rest of the materials. Then go to [Look, report, get feedback](../SKILL.md#look-report-get-feedback).

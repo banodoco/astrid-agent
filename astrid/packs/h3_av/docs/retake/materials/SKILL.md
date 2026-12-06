@@ -74,7 +74,7 @@ sheet, capture wardrobe, props, lighting, and eyeline as a shared reference.
 | Need | Tool | Output | Destination |
 | --- | --- | --- | --- |
 | Reference still, anchor, look plate, character sheet | `astrid generate image --execution codex` with `--input prompt_mode=verbatim`, ordered references (`--edit` + `--ref`), the strongest `codex_model`, and the project's exact `--width/--height` | Generated image file, imported as media | Shot plan `inputs.references`, or shared scene material in the checklist |
-| Edited or composited still | the same Codex route with the source image as the first reference | Edited image file, imported as media | Shot plan `inputs.references`, or shared scene material in the checklist |
+| Edited or composited still | Ideogram V4.6 Edit, following [edit](../edit/SKILL.md) | Edited image file, imported as media | Shot plan `inputs.references`, or shared scene material in the checklist |
 | Region to change | `astrid media mask` | Mask media | Shot plan `inputs.masks` |
 | Remove baked-in letterbox bars | `astrid media crop --remove-bars` on the source media | Cropped project media | Use as the shot source or attach as `inputs.references` |
 | Voice reference | Choose and listen to a clean reference clip | Imported audio media | Record the reference as shared scene material, or in the shot plan `inputs.references` |
