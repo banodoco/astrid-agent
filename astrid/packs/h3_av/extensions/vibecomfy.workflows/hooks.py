@@ -422,7 +422,7 @@ def after_outputs(job_dir, inputs, files, outputs, *, engine=None, execution_con
         raise ValueError("H3 settled resolved-job view differs from its authenticated preparation and compilation")
     composition = compose_candidate(preparation=preparation, generated=outputs[0], source=source,
                                     out_dir=work / "compose")
-    verification_source = source
+    verification_source = source if source is not None else (composition.get("source") or {}).get("path")
     still = next((row for row in preparation.get("job", {}).get("placed", [])
                   if row.get("modality") == "image"), None)
     if still is not None:
