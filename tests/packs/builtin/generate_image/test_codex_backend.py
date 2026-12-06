@@ -298,6 +298,18 @@ def test_codex_runs_without_the_login_shell_snapshot(tmp_path):
     assert ("--enable", "image_generation") in pairs
 
 
+def test_codex_skips_bundled_skills_so_imagegen_skill_cannot_intercept(tmp_path):
+    # Codex's bundled imagegen skill makes the model read SKILL.md first instead of
+    # calling the built-in image_generation tool directly.
+    seen = []
+    def runner(cmd, **kwargs):
+        seen.extend(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout=f"session id: {SESSION_ID}")
+    CodexBackend(runner=runner)._run_codex_once({"prompt": "test"})
+    pairs = list(zip(seen, seen[1:]))
+    assert ("-c", "skills.bundled.enabled=false") in pairs
+
+
 def test_managed_attempt_home_restores_nested_override_after_exception(tmp_path, monkeypatch):
     import os
     import pytest

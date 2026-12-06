@@ -177,6 +177,10 @@ class CodexBackend(BackendAdapter):
             "danger-full-access" if host_sandboxed else "read-only",
             "-c",
             f"model_reasoning_effort={reasoning}",
+            # Skip bundled system skills (e.g. imagegen): the model otherwise
+            # detours through them before calling the built-in tool.
+            "-c",
+            "skills.bundled.enabled=false",
         ]
         # shell_snapshot runs a login shell at start that exits while its children
         # (sed, wc, tr, a nested zsh) still run; the host's process-custody census
