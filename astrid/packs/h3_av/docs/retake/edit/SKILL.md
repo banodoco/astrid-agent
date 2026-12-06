@@ -16,8 +16,13 @@ Ideogram's text-to-image model takes no reference images, so do not use it for c
 
 ## Rules of thumb
 
-0. **Start from the original source.** Before every edit, find the shot's original clip in the timeline or project media and take the frame from it. A frame from a render, a previs composite or an earlier edit carries its mistakes into the new still, and fixing them one by one leads further off. When a still keeps going wrong, stop and go back to the source.
-1. **Always mask a change to a source plate.** Without a mask, the change spreads to anything that looks related; for example, a character asked for in one lens also appears in the other. Outside a mask the picture is unchanged pixel for pixel.
+0. **Go back to the source material.** When a still is wrong, do not reword the prompt. Find which input caused it and fix that input, then make the still again from it:
+   - **The source frame.** Take it from the shot's original clip in the timeline or project media, never from a render, a previs composite or an earlier edit, which carry their mistakes into the new still.
+   - **The previs.** If the layout is wrong, fix the previs world and render the frame again. In the Minkhole recast the tiny man looked as if he floated beside the palm; the previs had landed him on the edge of the hand, so the fix was his landing spot in the previs, not the prompt.
+   - **The references and the mask.** A wrong framing or a copied picture usually comes from a reference (rule 14); a wrong size from the mask (rule 2).
+
+   Fixing a still one try at a time leads further off. When a still keeps going wrong, stop and go back to the material it came from.
+1. **Always mask a change to a source plate.** Without a mask, the change spreads to anything that looks related; for example, a character asked for in one lens also appears in the other. Outside a mask the picture is mostly unchanged, but not exactly: a face outside the mask can still be redrawn. Paste the result back only inside a softened copy of the mask.
 2. **The mask sets the size.** The model fills the white area, so draw the mask the size and shape the result should be, not the space around it.
 3. **One change per pass.** Change faces in one pass, then add the character in the next, using the first result as the source. One prompt asking for several changes gets each of them worse.
 4. **Mask only the features that change.** For an expression, mask the eyes and brows, and the mouth, not the whole head. A whole-face mask redraws the person: younger, smoother, a different nose.
@@ -30,8 +35,12 @@ Ideogram's text-to-image model takes no reference images, so do not use it for c
 11. **Say how much.** Give the strength: "faint", "subtle, not wide-eyed", "slightly lowered brows". Without it, expressions come out too strong.
 12. **Know when to paste instead.** A tiny or flat graphic (a pixel sprite a few dozen pixels high in a reflection) is more accurate pasted from the approved sheet than generated. Generate when the character must take light, cast a shadow or sit behind something: a hand, fingers, a table edge.
 13. **Words do not stage a picture.** Ideogram cannot place hands, arms or facing from a description; it draws a plausible hand, often the wrong one. Take the layout from the source or the previs frame, and use Ideogram only to change what is inside it.
-14. **A small mask copies a whole-frame reference.** With a small mask, a reference that is a full frame (an earlier anchor, a look plate) is pasted into the mask as a little picture. Pass only the character cut-out, or paste the character (rule 12).
+14. **A reference carries its framing.** With a small mask, a reference that is a full frame (an earlier anchor, a look plate) is pasted into the mask as a little picture. Without a mask, a full-frame reference pulls the new picture back to its framing: close-ups made with the wide anchor as a reference came back wide. For a new framing, pass only cut-outs of the characters and a crop of the surface or skin, or paste the character (rule 12).
 15. **A box mask on a dark ground draws a box.** For a small subject on a near-black area, the model draws a frame around the mask's shape. Remove the old subject in one pass, then paste the new one.
+16. **A close-up is a new picture, not a zoom.** Enlarging a crop of a wide still looks soft. Use the crop as the layout (the image), give Ideogram the skin or surface crop and the character cut-outs as references, and edit the whole frame so it redraws at full resolution. A camera tilt also comes from the layout or the previs: asked for in words, it changed the hand into a different one.
+17. **Ground every character.** Look at the feet at full size before review: they must stand on the surface (not on the background behind it), with a dark line where they meet it, a soft contact shadow and light bounced from the surface. A still that looks fine small can show a character standing on nothing when enlarged.
+18. **Check the sheet's Do and Don't list, and count limbs.** Before showing a character still, compare it with the approved sheet, including its mistakes to avoid (too upright, tail tip too light), and count paws, hands and legs; a redrawn pose can gain an extra one.
+19. **Generate, then touch up.** Make characters, shadows and light with Ideogram; pasted sprites and painted shadows look stuck on. Edit pixels by hand only for one-pixel fixes in pixel art (an eye, a mouth, a stray leg), and say so in the shot plan's notes.
 
 ## Make one edit
 
