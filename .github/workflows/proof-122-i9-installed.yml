@@ -19,6 +19,20 @@ jobs:
       RUNTIME: d4274c6be12eda6662d64c164490edc742fdda34
       APP: 3fa332aceb546bbae3a71a951b899c724e66c014
     steps:
+      - name: Check out proof-only diagnostic observer (not installed product)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: diagnostic-harness
+          persist-credentials: false
+      - name: Validate proof-only safety gate before any product output
+        shell: bash
+        run: |
+          set -euo pipefail
+          install -m 644 diagnostic-harness/.github/proof-only/i9-diagnostic.py "$RUNNER_TEMP/i9_diagnostic.py"
+          install -m 644 diagnostic-harness/.github/proof-only/i9_inspector_safety.py "$RUNNER_TEMP/i9_inspector_safety.py"
+          python3 -m py_compile "$RUNNER_TEMP/i9_diagnostic.py" "$RUNNER_TEMP/i9_inspector_safety.py"
+          python3 "$RUNNER_TEMP/i9_inspector_safety.py" selftest
       - name: Bind exact official product source (not harness HEAD)
         uses: actions/checkout@v4
         with:
@@ -40,6 +54,11 @@ jobs:
       - name: Establish source identities and prove hosted kernel isolation/audit before provisioning
         shell: bash
         run: |
+          # Buffer the complete step output before any runtime bytes reach Actions logs.
+          stream_state="$RUNNER_TEMP/i9-source-stream.state"
+          printf 'pending\n' > "$stream_state"
+          set +e
+          (
           set -euxo pipefail
           test ! -e "$REPORT"
           mkdir -p "$REPORT"
@@ -81,9 +100,18 @@ jobs:
           grep -i 'saddr=020001BBC6336401' "$REPORT/preflight-audit.txt"
           sudo auditctl -d always,exit -F arch=b64 -S connect -F uid="$uid" -k i9sentinel
           echo "PRECONDITION: actual hosted network denial and syscall audit observed" | tee "$REPORT/precondition.txt"
+          ) 2>&1 | python3 "$RUNNER_TEMP/i9_inspector_safety.py" stream "$stream_state"
+          statuses=("${PIPESTATUS[@]}")
+          if test "${statuses[0]}" != 0; then exit "${statuses[0]}"; fi
+          test "${statuses[1]}" = 0
       - name: Install exact local manifest derivation (public provisioning only, no live provider)
         shell: bash
         run: |
+          # Buffer the complete step output before any runtime bytes reach Actions logs.
+          stream_state="$RUNNER_TEMP/i9-install-stream.state"
+          printf 'pending\n' > "$stream_state"
+          set +e
+          (
           set -euo pipefail
           cp app/public/install "$REPORT/pinned-install.sh"
           cp app/public/install-manifest.json "$REPORT/original-manifest.json"
@@ -171,20 +199,21 @@ jobs:
           PY
           sha256sum "$P/plate.png" | tee "$REPORT/seed.sha256"
           cp "$P/plate.png" "$REPORT/plate.png"
-      - name: Check out proof-only diagnostic observer (not installed product)
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          path: diagnostic-harness
-          persist-credentials: false
+          ) 2>&1 | python3 "$RUNNER_TEMP/i9_inspector_safety.py" stream "$stream_state"
+          statuses=("${PIPESTATUS[@]}")
+          if test "${statuses[0]}" != 0; then exit "${statuses[0]}"; fi
+          test "${statuses[1]}" = 0
       - name: One installed Remotion render with retained local fallback and strict audit
         shell: bash
         run: |
+          # Buffer the complete step output before any runtime bytes reach Actions logs.
+          stream_state="$RUNNER_TEMP/i9-isolated-stream.state"
+          printf 'pending\n' > "$stream_state"
+          set +e
+          (
           set -euo pipefail
           uid=$(id -u "$U")
           test "$GITHUB_RUN_ATTEMPT" = 1
-          install -m 644 diagnostic-harness/.github/proof-only/i9-diagnostic.py "$RUNNER_TEMP/i9_diagnostic.py"
-          python3 -m py_compile "$RUNNER_TEMP/i9_diagnostic.py"
           sudo auditctl -s > "$REPORT/audit-before.txt"
           sudo auditctl -a always,exit -F arch=b64 -S connect -S sendto -S sendmsg -S sendmmsg -F uid="$uid" -k i9net
           sudo auditctl -a always,exit -F arch=b64 -S execve -S execveat -F uid="$uid" -k i9exec
@@ -622,8 +651,6 @@ jobs:
           kill "$diagnostic" 2>/dev/null || true
           wait "$diagnostic" 2>/dev/null || true
           diagnostic=""
-          # Omit only the additional local debugger endpoint from retained text.
-          python3 "$DIAG" redact-file "$REPORT/render.json"
           test "$render_rc" = 0
           check_json "$REPORT/render.json"
           runid=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["data"]; assert d["kernel_task_id"] and d["kernel_run_id"]; print(d["kernel_run_id"])' "$REPORT/render.json")
@@ -695,10 +722,8 @@ jobs:
           echo "Dedicated UID process tree absent after foreground stop" > "$REPORT/stopped-after-render.txt"
           SH
           set +e
-          sudo ip netns exec "$NS" unshare --mount --propagation private bash "$RUNNER_TEMP/i9-isolated.sh" "$P" "$U" "$REPORT" "$RUNNER_TEMP/i9-observe.py" "$RUNNER_TEMP/i9_diagnostic.py" 2>&1 | python3 "$RUNNER_TEMP/i9_diagnostic.py" redact-stream | tee "$REPORT/isolated-console.log"
-          statuses=("${PIPESTATUS[@]}")
-          rc=${statuses[0]}
-          if test "${statuses[1]}" != 0 || test "${statuses[2]}" != 0; then test "$rc" != 0 || rc=1; fi
+          sudo ip netns exec "$NS" unshare --mount --propagation private bash "$RUNNER_TEMP/i9-isolated.sh" "$P" "$U" "$REPORT" "$RUNNER_TEMP/i9-observe.py" "$RUNNER_TEMP/i9_diagnostic.py" 2>&1 | tee "$REPORT/isolated-console.log"
+          rc=${PIPESTATUS[0]}
           set -e
           echo "$rc" > "$REPORT/isolated.exit"
           sleep 3
@@ -847,20 +872,40 @@ jobs:
           test -s "$REPORT/decoded-result.json"
           test -s "$REPORT/ca-probe.log"
           echo "Diagnostic only: original bounded render guards passed; no I9 requalification claim" | tee "$REPORT/terminal.txt"
+          ) 2>&1 | python3 "$RUNNER_TEMP/i9_inspector_safety.py" stream "$stream_state"
+          statuses=("${PIPESTATUS[@]}")
+          if test "${statuses[0]}" != 0; then exit "${statuses[0]}"; fi
+          test "${statuses[1]}" = 0
       - name: Retain evidence even when a prerequisite fails (no retry)
         id: retain
         if: always()
         shell: bash
         run: |
-          set -e
+          # Buffer the complete step output before any runtime bytes reach Actions logs.
+          stream_state="$RUNNER_TEMP/i9-retention-stream.state"
+          printf 'pending\n' > "$stream_state"
+          set +e
+          (
+          set -euo pipefail
           mkdir -p "$REPORT"
           if sudo test -e "$P/state/astrid-runtime/logs/install.log" && ! test -s "$REPORT/install.log"; then
             sudo cat "$P/state/astrid-runtime/logs/install.log" > "$REPORT/install.log"
           fi
           sudo chown -R "$(id -u):$(id -g)" "$REPORT"
-          if test -f "$RUNNER_TEMP/i9_diagnostic.py"; then python3 "$RUNNER_TEMP/i9_diagnostic.py" redact "$REPORT"; fi
+          test -f "$RUNNER_TEMP/i9_inspector_safety.py"
+          test -f "$RUNNER_TEMP/i9-source-stream.state"
+          for phase in source install isolated; do
+            state="$RUNNER_TEMP/i9-$phase-stream.state"
+            if test -e "$state"; then test "$(cat "$state")" = clean; fi
+          done
+          python3 "$RUNNER_TEMP/i9_inspector_safety.py" tree "$REPORT"
           find "$REPORT" -type f -print0 | sort -z | xargs -0 -r sha256sum > "$RUNNER_TEMP/i9-receipt-digests.txt"
           cp "$RUNNER_TEMP/i9-receipt-digests.txt" "$REPORT/"
+          python3 "$RUNNER_TEMP/i9_inspector_safety.py" verify "$REPORT"
+          ) 2>&1 | python3 "$RUNNER_TEMP/i9_inspector_safety.py" stream "$stream_state"
+          statuses=("${PIPESTATUS[@]}")
+          if test "${statuses[0]}" != 0; then exit "${statuses[0]}"; fi
+          test "${statuses[1]}" = 0
       - uses: actions/upload-artifact@v4
         if: always() && steps.retain.outcome == 'success'
         with:

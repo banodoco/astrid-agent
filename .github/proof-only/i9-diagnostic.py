@@ -14,6 +14,7 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
+from i9_inspector_safety import refusal_location, require_location, require_pause
 
 MARKER = "Unexpected Remotion PCM/AAC stitch command; refusing an uncorrected MP4"
 FLAGS = ("disable-background-networking", "disable-component-update",
@@ -26,7 +27,6 @@ FEATURES = ("DnsOverHttps", "AsyncDns", "UseDnsHttpsSvcb", "NetworkService",
             "OptimizationHints", "MediaRouter", "AutofillServerCommunication")
 ROLES = {"utility": "utility", "renderer": "renderer", "gpu-process": "gpu",
          "zygote": "zygote", "broker": "broker"}
-ENDPOINT = re.compile(rb"ws://127\.0\.0\.1:9229/[0-9a-fA-F-]+")
 
 def policy_projection(argv):
     # No option value is retained except exact pre-reviewed categories.
@@ -292,15 +292,17 @@ def attach(p,report,node,remotion,private):
             source=cdp.call("Debugger.getScriptSource",{"scriptId":script["scriptId"]}).get("scriptSource","")
             if source.count(MARKER)!=1:
                 continue
-            end=source.index(MARKER)
-            start=source.rfind("throw",0,end)
-            assert start>=0 and end-start<100
-            line=source.count("\n",0,start)
-            column=start-(source.rfind("\n",0,start)+1)
-            location={"scriptId":script["scriptId"],"lineNumber":line,"columnNumber":column}
+            # Match the full unique throw statement, not an arbitrary earlier
+            # 'throw' or an adjacent executable position on the compiled line.
+            location,statement_sha=refusal_location(source,MARKER,script["scriptId"])
+            script_sha=hashlib.sha256(source.encode("utf-8")).hexdigest()
             bp=cdp.call("Debugger.setBreakpoint",{"location":location})
-            assert bp["actualLocation"]["scriptId"]==location["scriptId"] and bp["actualLocation"]["lineNumber"]==line
             breakpoint_id=bp["breakpointId"]
+            try:
+                require_location(location,bp["actualLocation"])
+            except Exception:
+                cdp.call("Debugger.removeBreakpoint",{"breakpointId":breakpoint_id})
+                raise
             break
         while True:
             event=cdp.event()
@@ -310,14 +312,21 @@ def attach(p,report,node,remotion,private):
                 params=event["params"]
                 if breakpoint_id not in params.get("hitBreakpoints",[]):
                     continue
+                # V8's resolved breakpoint AND the actual top frame must
+                # equal the exact requested script/line/UTF-16 column.
+                frame_id=require_pause(location,breakpoint_id,params)
                 assert identity(proc)==ident
-                result=cdp.call("Debugger.evaluateOnCallFrame",{"callFrameId":params["callFrames"][0]["callFrameId"],"expression":EXPRESSION,"returnByValue":True,"silent":True})
+                result=cdp.call("Debugger.evaluateOnCallFrame",{"callFrameId":frame_id,"expression":EXPRESSION,"returnByValue":True,"silent":True})
                 assert "exceptionDetails" not in result
                 projection=validated_projection(result["result"]["value"])
                 state={"status":"observed","projection":projection,"pid":ident["pid"],
                        "start":ident["start"],"ppid":ident["ppid"],"observed_ns":time.time_ns(),
                        "exe_dev":ident["exe_dev"],"exe_inode":ident["exe_inode"],
-                       "renderer_version":"4.0.509","stitch_sha256":source_sha,"builder_sha256":builder_sha}
+                       "renderer_version":"4.0.509","stitch_sha256":source_sha,"builder_sha256":builder_sha,
+                       "statement_binding":{"statement_sha256":statement_sha,"script_sha256":script_sha,
+                                            "requested":[location["lineNumber"],location["columnNumber"]],
+                                            "resolved":[bp["actualLocation"]["lineNumber"],bp["actualLocation"]["columnNumber"]],
+                                            "paused":[params["callFrames"][0]["location"]["lineNumber"],params["callFrames"][0]["location"]["columnNumber"]]}}
                 # Store only this projected receipt, before resuming the original throw.
                 private.write_text(json.dumps(state,sort_keys=True)+"\n")
                 cdp.call("Debugger.removeBreakpoint",{"breakpointId":breakpoint_id})
@@ -419,6 +428,11 @@ def correlate(report,private,policy_file):
                 s=json.loads(private.read_text())
                 if s.get("status")=="observed":
                     validated_projection(s["projection"])
+                    statement=s["statement_binding"]
+                    assert set(statement)=={"statement_sha256","script_sha256","requested","resolved","paused"}
+                    assert all(isinstance(statement[k],str) and re.fullmatch(r"[0-9a-f]{64}",statement[k]) for k in ("statement_sha256","script_sha256"))
+                    assert statement["requested"]==statement["resolved"]==statement["paused"]
+                    assert isinstance(statement["requested"],list) and len(statement["requested"])==2 and all(type(v) is int and v>=0 for v in statement["requested"])
                     assert all(s[k]==node[k] for k in ("pid","ppid","start","exe_dev","exe_inode"))
                     assert matches(n,node,node_id,s["observed_ns"])
                     assert (report/"render.exit").read_text().strip()!="0" and render.get("ok") is False
@@ -476,33 +490,12 @@ def correlate(report,private,policy_file):
     for name,value in (("stitch-diagnostic.json",stitch),("chromium-diagnostic.json",result)):
         (report/name).write_text(json.dumps(value,sort_keys=True,indent=2)+"\n")
 
-def redact_file(path):
-    if path.is_file():
-        data=path.read_bytes()
-        clean=ENDPOINT.sub(b"[local inspector endpoint omitted]",data)
-        if clean!=data:
-            path.write_bytes(clean)
-
-def redact(report):
-    # Node prints an ephemeral local inspector URL when SIGUSR1 is delivered.
-    # Do not publish that additional endpoint in any retained textual artifact.
-    for path in report.iterdir():
-        if path.suffix in (".log",".json",".txt",".jsonl"):
-            redact_file(path)
-
-def redact_stream():
-    for line in sys.stdin.buffer:
-        sys.stdout.buffer.write(ENDPOINT.sub(b"[local inspector endpoint omitted]",line))
-        sys.stdout.buffer.flush()
 
 if __name__=="__main__":
     try:
         mode,*a=sys.argv[1:]
         if mode=="attach": attach(*(Path(x) for x in a))
         elif mode=="correlate": correlate(*(Path(x) for x in a))
-        elif mode=="redact": redact(Path(a[0]))
-        elif mode=="redact-file": redact_file(Path(a[0]))
-        elif mode=="redact-stream": redact_stream()
         else: raise ValueError
     except Exception:
         # Never echo arbitrary native diagnostic data, even on malformed input.
