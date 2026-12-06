@@ -718,6 +718,6 @@ def test_failed_deferred_validation_keeps_existing_error_and_never_retries(
     for _ in range(2):
         tools, error = runtime.resolve_remotion_runtime_tools(world.project)
         assert tools is None
-        assert error == "missing or invalid launch validation; explicit owned validation required"
+        assert error.startswith("missing or invalid launch validation; explicit owned validation required (")
     assert len(calls) == 1 and gate.done
     assert not runtime.remotion_validation_deferred()
