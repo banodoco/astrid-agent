@@ -58,7 +58,8 @@ LIMITS = {
             "continuation_references": {"value": {"image": 2, "video": 0, "audio": 0}, "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"},
             "continuation_canvas": {"value": list(DEFAULT_SIZE), "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"},
             "timeline_image_frame": {"value": {"min": 0, "max_exclusive": "delivered_frame_count"},
-                                     "source_kind": "astrid_rule", "source_ref": "Plan 68 CC-8"},
+                                     "status": "compiles", "source_kind": "astrid_rule", "source_ref": "Plan 68 CC-8 and CC-11",
+                                     "description": "Exact chunk holds at any delivered frame; single-frame holds require timed guide admission."},
         },
     },
     "edit": {
