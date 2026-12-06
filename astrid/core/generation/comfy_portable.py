@@ -556,6 +556,25 @@ def install_portable(destination, consent, *, pin=None, steps, platform=None, gp
                 # The rename completed, but its following journal write did not.
                 advance("extracted")
             else:
+                # A downloaded journal records past verification, not the
+                # current contents of the retained archive.
+                try:
+                    with archive.open("rb") as stream:
+                        matches_pin = (
+                            os.fstat(stream.fileno()).st_size == release["archive_bytes"]
+                            and hashlib.file_digest(stream, "sha256").hexdigest()
+                            == release["archive_sha256"].lower()
+                        )
+                except OSError as exc:
+                    raise PortableError(
+                        "archive_incomplete", "The retained archive cannot be read; extraction was refused."
+                    ) from exc
+                if not matches_pin:
+                    raise PortableError(
+                        "archive_mismatch",
+                        f"{release['archive_name']} no longer matches its pinned size or hash; "
+                        "extraction was refused and the archive was kept.",
+                    )
                 if staging.exists():
                     shutil.rmtree(staging)
                 if progress is not None:
