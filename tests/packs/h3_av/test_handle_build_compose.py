@@ -475,6 +475,7 @@ def test_cc8_digest_stills_reach_actual_build_finish_and_exact_av(tmp_path, monk
     from PIL import Image
 
     from astrid.core.generation import entries
+    from astrid.core.generation.local_job import _admit_local_build
     from astrid.packs.h3_av.shared.compose import _decode_exact_pcm, _decoded_rgb
     from tests.packs.h3_av.test_native_masked_edit import _cc8_public_media
 
@@ -539,6 +540,10 @@ def test_cc8_digest_stills_reach_actual_build_finish_and_exact_av(tmp_path, monk
         assert state["preparation"]["occurrence_bindings"][1]["conform_transform"] == "resize_lanczos"
         assert state["preparation"]["occurrence_bindings"][1]["sha256"] == digests[1][7:]
         engine = entries.engine_table()["comfyui"]
+        job["execution_context"] = _admit_local_build(
+            built["transport"].build_commitment,
+            task="h3-stills-task", attempt="h3-stills-attempt",
+        )
         finished = engine.finish(job, [str(generated)])
         assert finished and Path(finished[0]).is_file()
         captured["candidate"] = Path(finished[0])

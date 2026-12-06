@@ -521,6 +521,7 @@ def test_installed_release_manifest_enforces_complete_requested_pins(
         assert caught.value.code == "invalid_release_manifest"
         assert "must request every approved pack" in str(caught.value.__cause__)
     assert {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()} == before
+
 def test_h3_nkd_frozen_release_pin_group(tmp_path):
     """Real group transaction, local Git fixture (not the published source or installed venue)."""
     from astrid.core.pack.release_manifest import verify_release_default
