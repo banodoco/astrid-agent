@@ -77,6 +77,8 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Read the pinned Runtime commit
         id: runtime-pin
@@ -219,6 +221,12 @@ jobs:
       - name: Collection errors gate
         if: ${{ !cancelled() }}
         run: make collection
+
+      - name: Check Agent ratchets against event base
+        if: ${{ !cancelled() }}
+        env:
+          RATCHET_BASE: ${{ github.event.pull_request.base.sha || github.event.before || 'HEAD^' }}
+        run: python scripts/check_ratchets.py
 
       - name: Save pip cache on main or int branches (C-08)
         if: ${{ always() && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/int/') || (startsWith(github.ref, 'refs/heads/release/') && endsWith(github.ref, '/main'))) && steps.c08-agent-ci-4.outputs.cache-hit != 'true' }}
