@@ -25,13 +25,14 @@ def _source(path: Path, *, frames: int) -> None:
 
 
 def _request(path: Path, *, source_frames: int) -> Path:
-    end = f"{source_frames}/24"
+    start = 1 if source_frames == 39 else 0
+    end = f"{source_frames + start * 24}/24"
     output = f"{source_frames + 1}/24"
     document = {
         "version": 2, "duration": output, "prompt": "Continue the selected audiovisual context.",
         "continuation": True,
         "media": [{"id": "source", "asset": "source", "role": "timeline", "modality": "video",
-                   "at": {"frame": 0}, "range": [0, end]}],
+                   "at": {"frame": 0}, "range": [start, end]}],
         "settings": {"seed": 7, "steps": 8},
     }
     path.write_text(json.dumps(document), encoding="utf-8")
@@ -48,11 +49,7 @@ def test_h3_continuation_requires_39_selected_source_context_frames(
     engine_facts.install(comfyui_facts())
     source = tmp_path / f"source-{source_frames}.mp4"
     request = _request(tmp_path / "request.json", source_frames=source_frames)
-    if source_frames == 39:
-        _ffmpeg("-f", "lavfi", "-i", "color=size=1024x576:rate=24:duration=3",
-                "-map", "0:v:0", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-an", str(source))
-    else:
-        _source(source, frames=source_frames)
+    _source(source, frames=source_frames)
     entry = entries.find_entry("h3")
     assert entry is not None
 
