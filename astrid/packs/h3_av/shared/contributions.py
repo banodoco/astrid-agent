@@ -532,9 +532,18 @@ def job_snapshot_facts(job: Mapping[str, Any]) -> tuple[dict[str, Any], list[str
     prefix = (len(video) == 1 and video[0].get('modality') == 'video'
               and video[0]['interval'][0] == 0 and video[0]['interval'][1] < job['canvas']['frames'])
     continuation = prefix and not video_grants
+    from .generation import _is_bridge_job
+    bridge = _is_bridge_job(job)
     regional = any(not (row.get('region') or {}).get('full_frame') for row in video_grants)
-    source_latent = bool(video and (not job['model'].get('adapters') or regional or audio_grants)) and not continuation
-    conditions = ['continuation'] if continuation else ['generated_builder']
+    source_latent = bool(video and (not job['model'].get('adapters') or regional or audio_grants)) and not continuation and not bridge
+    captured = continuation and any(row.get('id') == 'captured-continuation' for row in job.get('passes', ()))
+    conditions = (['captured_continuation'] if captured else ['continuation']) if continuation else ['generated_builder']
+    if bridge:
+        conditions.append('bridge')
+    from .generation import _is_insert_job
+    if _is_insert_job(job):
+        source_latent = False
+        conditions.append('insert')
     if source_latent:
         conditions.append('masked_edit')
         from .prepare import _remaining_ownership, _subtract_owned_interval

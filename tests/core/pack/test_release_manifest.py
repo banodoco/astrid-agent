@@ -458,6 +458,7 @@ def test_release_companions_can_select_from_builtin_host_without_external_roots(
     assert result.default_addons.skipped == ()
     assert read_pin(result.paths["toolkit"] / "PIN")["digest"] == data["packs"]["toolkit"]["digest"]
 
+
 @pytest.mark.parametrize("selected", [True, False], ids=["selected", "candidate"])
 @pytest.mark.parametrize("requested,accepted", [
     (None, True), (["shared", "alpha"], True), (["alpha"], False), ([], False),

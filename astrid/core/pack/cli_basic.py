@@ -471,6 +471,16 @@ def cmd_validate(argv: list[str]) -> int:
     return 0
 
 
+def _declared_pack_id(pack_root: Path) -> str | None:
+    manifest = pack_root / "pack.yaml"
+    try:
+        data = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return None
+    pack_id = data.get("id") if isinstance(data, dict) else None
+    return pack_id if isinstance(pack_id, str) and pack_id else None
+
+
 def _validation_errors(pack_root: Path, schema_errors: list[str]) -> list[str]:
     """Combine structural validation with the shared pack compatibility result."""
     errors = list(schema_errors)
@@ -485,7 +495,14 @@ def _validation_errors(pack_root: Path, schema_errors: list[str]) -> list[str]:
     # authoring directory keeps the existing sibling dependency context.
     # (g2 c3c6680cd; scan_configured_packs also covers g4's default roots.)
     candidate = pack_root if pack_root.resolve() in managed_roots else pack_root.parent
-    compatibility_scan = scan_configured_packs((candidate,), include_hidden=True)
+    named_roots: dict[Path, str] = {}
+    declared_id = _declared_pack_id(pack_root)
+    if candidate != pack_root and declared_id is not None and pack_root.resolve().name != declared_id:
+        # A pack kept in a folder not named after it (resources/video holding
+        # astrid_video) is checked as itself, not as one of its siblings.
+        candidate = pack_root
+        named_roots = {pack_root.resolve(): declared_id}
+    compatibility_scan = scan_configured_packs((candidate,), include_hidden=True, named_roots=named_roots)
     incompatible = next(
         (record for record in compatibility_scan.quarantined if record.pack_dir.resolve() == pack_root.resolve()),
         None,
