@@ -2,11 +2,13 @@
 
 Each rule judges only what a change introduces or touches. What the baseline already had, on entities
 the change leaves alone, is reported as a warning and does not block; a new or touched violation still does.
-Fixtures are small and inline.
+Individual rule fixtures are small and inline; the long-lived invariant uses the shared corpus.
 """
 from __future__ import annotations
 
 import copy
+import json
+from pathlib import Path
 
 import pytest
 
@@ -277,36 +279,20 @@ def test_introduced_or_touched_overrun_still_blocks(touch):
 
 # --- the invariant ---------------------------------------------------------------------------------------------
 
-def _head_unsupported_declaration():
-    return with_formulas(candidate())
+CORPUS = Path(__file__).resolve().parents[1] / "fixtures" / "long_lived"
+HEADS = {row["id"]: row["path"] for row in json.loads((CORPUS / "manifest.json").read_text())["documents"]}
 
 
-def _head_unknown_asset():
-    return with_unknown_asset(candidate())
+def corpus_head(name):
+    from astrid.sdk.timeline.commit import bundle_from_document
 
-
-def _head_mismatched_fps():
-    head = candidate()
-    head["shots"][SHOT]["internal_timeline"]["output"] = {"fps": 24}
-    return head
-
-
-def _head_half_association():
-    head = candidate()
-    head["parent"]["registry"].setdefault("assets", {})["half"] = {
-        "media_id": "sha256:" + "4a" * 32, "generationId": "gen-1", "variantId": None}
-    return head
-
-
-HEADS = {"unsupported-declaration": _head_unsupported_declaration, "unknown-asset": _head_unknown_asset,
-         "mismatched-fps": _head_mismatched_fps, "gap-after-s": _head_gap_after,
-         "half-association": _head_half_association}
+    return bundle_from_document(json.loads((CORPUS / HEADS[name]).read_text()))
 
 
 @pytest.mark.parametrize("name", sorted(HEADS))
 def test_invariant_every_long_lived_head_accepts_an_unrelated_commit_and_a_duplicate(name):
     """A new validation rule that breaks this needs a migration or a baseline exemption."""
-    head = HEADS[name]()
+    head = corpus_head(name)
     edited = copy.deepcopy(head)
     unrelated_change(edited)
     validate_final_candidate(edited, baseline=head)
