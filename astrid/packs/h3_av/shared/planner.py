@@ -104,17 +104,70 @@ def plan_request(
     intent_digest = request.digest
     preparation = None
     preparation_error = None
+    native_stills = request.value.get("version") == 2 and any(
+        item.get("role") == "timeline" and item.get("modality") == "image"
+        for item in request.value["media"])
     if request.value.get("version") == 2:
         # The planner expands ordered passes above compilation, after the
         # job's measured clocks have resolved the author's time expressions.
         try:
-            preparation = prepare_request(request, asset_map=asset_map)
+            preparation = prepare_request(request, asset_map=asset_map,
+                                          **({"out_dir": root / "prepare"} if native_stills else {}))
         except CompilationError as exc:
             preparation = getattr(exc, "preparation", None)
             if not isinstance(preparation, Mapping):
                 raise
             preparation_error = exc
         request = H3Request(value=preparation["request"], digest=preparation["request_digest"])
+    if native_stills:
+        from .stages import _resolved_job_view
+        if preparation["unresolved_assets"]:
+            raise H3RequestError(f"Plan assets are unresolved: {preparation['unresolved_assets']}",
+                code="h3.plan.unresolved_assets", field="asset_map",
+                fix="Map every declared asset to an existing local file")
+        warnings = [{"code": "h3.plan.gpu_unqualified",
+                     "message": "CPU planning does not establish GPU compatibility or model quality"}]
+        warnings.extend({"code": "h3.plan.preparation_warning", **row}
+                        for row in preparation.get("warnings", []))
+        compiled = {}
+        try:
+            if preparation_error is not None:
+                raise preparation_error
+            compiled = compile_preparation(preparation, out_dir=root / "compilation")
+        except CompilationError as exc:
+            error = H3RequestError(str(exc), code="h3.plan.compile_unavailable", field="request",
+                                  fix="Use inputs supported by the existing compiler before execution")
+            compilation = {"status": "blocked", "error": error.to_envelope()}
+            warnings.append({"code": "h3.plan.compile_unavailable", "message": str(exc)})
+        else:
+            compilation = {"status": "compiled", **{key: compiled[key] for key in (
+                "profile", "compilation_digest", "manifest_path", "workflow_inputs", "capabilities", "limitations", "size")},
+                "effective_settings": compiled["effective_settings"]}
+        details = compiled.get("capabilities", {}).get("generation_timing") or generation_timing(request.value["duration"])
+        frames, raw, fps = details["requested_frames"], details["raw_frames"], details["fps"]
+        timing = {"fps": fps, "requested": {"frames": frames, "duration": frames / fps},
+                  "raw": {"frames": raw, "duration": raw / fps, "context_frames": 0,
+                          "output_frames": raw, "output_duration": raw / fps},
+                  "trim": {"tail_frames": raw - frames, "duration": (raw - frames) / fps}, "details": details}
+        if raw > frames:
+            warnings.append({"code": "h3.plan.tail_trim", "message": f"Composition removes {raw - frames} excess H3 tail frames"})
+        preparation_path = write_preparation(root / "preparation.json", preparation)
+        plan = {"schema_version": 1, "kind": "h3_av_plan", "status": "planned",
+                "request_digest": intent_digest, "resolved_job": preparation["job"],
+                "job_digest": preparation["job_digest"],
+                "bindings": {"assets": preparation["assets"], "regions": [], "runtime": _runtime_bindings(compiled)},
+                "timing": timing, "previews": [], "pass_count": 1,
+                "passes": [{"id": "pass-1", "reads": "exact occurrence context", "streams": ["video", "audio"]}],
+                "mask_schedule": preparation["mask_schedule"], "warnings": warnings,
+                "ignored_fields": _ignored_fields(request, None, compiled) if compiled else [],
+                "compilation": compilation, "preparation_path": str(preparation_path),
+                "runtime_submission": "eligible" if compiled else "blocked_until_compilation",
+                "capabilities": compiled.get("capabilities", {}), "plan_path": str(plan_path)}
+        if compiled:
+            plan["resolved_job_view"] = _resolved_job_view(preparation, compiled)
+        plan = json_times(plan)
+        facts().write_json_atomic(plan_path, plan)
+        return plan
     spec = canonical_spec(request)
     passes = spec.sampling_passes()
     if not passes:
