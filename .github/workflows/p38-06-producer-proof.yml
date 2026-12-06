@@ -1,0 +1,354 @@
+# Sole-holder producer candidate proof; Lead #2693/7456754294. No product or lock changes in Agent.
+name: 38-06 exact Runtime producer and Agent acceptance
+on:
+  push:
+    branches:
+      - 'proof/38/06-runtime-3e8b4156'
+permissions:
+  contents: read
+jobs:
+  exact-linux:
+    if: github.repository == 'banodoco/astrid-agent' && github.event.created == true && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      AGENT_SHA: ceb30a909fe2a2cf9603851164b54c15634d4d8f
+      RUNTIME_BASE: f4fc471473db9c80c6cad6f53415e85a7e7a0cca
+      RUNTIME_SHA: 3e8b4156d4a4c00fc3688c05284124d345fe228c
+      AGENT_TREE: 01be3413efc1cf74f89ac880a8b5ed00c83efb9d
+      RUNTIME_TREE: 038db0730adee7cbaba679fcd71db7e49e7d63ab
+      ASTRID_RUNTIME_CHECKOUT: ${{ github.workspace }}/runtime-source
+      ASTRID_CHECKOUT: ${{ github.workspace }}/agent-source
+      ASTRID_TEST_LIFECYCLE_CHECKOUT: ${{ github.workspace }}/runpod-lifecycle-checkout
+      ASTRID_VIBECOMFY_CHECKOUT: ${{ github.workspace }}/vibecomfy-checkout
+      ASTRID_CI_JOB: unit-shard-ubuntu-latest
+      PYTHONUNBUFFERED: '1'
+      PYTEST_ADDOPTS: '-rA'
+      ASTRID_PYTEST_HARD_EXIT_ON_LEAKED_THREADS: '1'
+    steps:
+      - name: Record proof event and exact source tuple
+        shell: bash
+        run: |
+          set -euo pipefail
+          export REPORT_DIR="$RUNNER_TEMP/p38-06-producer-reports"
+          printf 'REPORT_DIR=%s\n' "$REPORT_DIR" >> "$GITHUB_ENV"
+          mkdir -p "$REPORT_DIR"
+          test "$GITHUB_REF" = refs/heads/proof/38/06-runtime-3e8b4156
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$GITHUB_SHA" != "$AGENT_SHA"
+          test "$GITHUB_SHA" != "$RUNTIME_SHA"
+          printf 'EVENT_SHA=%s\nEVENT_REF=%s\nAGENT_SHA=%s\nRUNTIME_SHA=%s\n' "$GITHUB_SHA" "$GITHUB_REF" "$AGENT_SHA" "$RUNTIME_SHA" | tee "$REPORT_DIR/tuple.txt"
+      - name: Checkout exact Agent product source
+        uses: actions/checkout@v4
+        with:
+          repository: banodoco/astrid-agent
+          ref: ceb30a909fe2a2cf9603851164b54c15634d4d8f
+          path: agent-source
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Checkout exact Runtime producer source
+        uses: actions/checkout@v4
+        with:
+          repository: banodoco/astrid-runtime
+          ref: 3e8b4156d4a4c00fc3688c05284124d345fe228c
+          path: runtime-source
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify actual checkouts, clean trees, proof parent and lock
+        shell: bash
+        working-directory: agent-source
+        run: |
+          set -euo pipefail
+          {
+            test "$(git rev-parse HEAD)" = "$AGENT_SHA"
+            test "$(git rev-parse HEAD^{tree})" = "$AGENT_TREE"
+            test "$(git -C "$ASTRID_RUNTIME_CHECKOUT" rev-parse HEAD)" = "$RUNTIME_SHA"
+            test "$(git -C "$ASTRID_RUNTIME_CHECKOUT" rev-parse HEAD^{tree})" = "$RUNTIME_TREE"
+            test "$(git rev-parse "$GITHUB_SHA^")" = "$AGENT_SHA"
+            test "$(git diff --name-only "$AGENT_SHA" "$GITHUB_SHA")" = '.github/workflows/p38-06-producer-proof.yml'
+            test -z "$(git status --porcelain --untracked-files=no)"
+            test -z "$(git -C "$ASTRID_RUNTIME_CHECKOUT" status --porcelain --untracked-files=no)"
+            test "$(git ls-remote origin refs/heads/task/38/38-06 | cut -f1)" = "$AGENT_SHA"
+            test "$(git ls-remote origin refs/heads/task/38/38-07-r17-projection | cut -f1)" = "$AGENT_SHA"
+            test "$(git -C "$ASTRID_RUNTIME_CHECKOUT" ls-remote origin refs/heads/task/38/38-06 | cut -f1)" = "$RUNTIME_SHA"
+            test "$(git -C "$ASTRID_RUNTIME_CHECKOUT" rev-parse HEAD^)" = "97b5fab82c6e7daf92169e9234a65342efd88f18"
+            test "$(git -C "$ASTRID_RUNTIME_CHECKOUT" rev-parse HEAD^^)" = "$RUNTIME_BASE"
+            test "$(git -C "$ASTRID_RUNTIME_CHECKOUT" rev-list --count "$RUNTIME_BASE"..HEAD)" = 2
+            test "$(git -C "$ASTRID_RUNTIME_CHECKOUT" diff --name-only "$RUNTIME_BASE" HEAD)" = "$(printf '%s\n' runtime_protocol/linux_process_binding.py tests/test_linux_census.py)"
+            echo "CHECKED_OUT_AGENT=$(git rev-parse HEAD) TREE=$(git rev-parse HEAD^{tree})"
+            echo "CHECKED_OUT_RUNTIME=$(git -C "$ASTRID_RUNTIME_CHECKOUT" rev-parse HEAD) TREE=$(git -C "$ASTRID_RUNTIME_CHECKOUT" rev-parse HEAD^{tree})"
+            python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          root = Path("runtime.lock.json").read_bytes()
+          assert json.loads(root)["source_commit"] == os.environ["RUNTIME_BASE"]
+          assert os.environ["RUNTIME_BASE"] != os.environ["RUNTIME_SHA"]
+          assert root == Path("astrid/resources/runtime.lock.json").read_bytes()
+          assert hashlib.sha256(root).hexdigest() == "9fb2ecfeec4be0eee8ddce680bc3374f1a32e36031a4f71d5f6a6d0e1907c238"
+          print("ROOT_RESOURCE_LOCK_SHA256=" + hashlib.sha256(root).hexdigest())
+          print("UNCHANGED_AGENT_PIN=" + os.environ["RUNTIME_BASE"] + " EXPLICIT_TEST_RUNTIME=" + os.environ["RUNTIME_SHA"])
+          PY
+          } 2>&1 | tee "$REPORT_DIR/source.txt"
+      - name: Verify unchanged Agent vendor artifacts against producer candidate without repinning
+        shell: bash
+        working-directory: agent-source
+        run: |
+          set -euo pipefail
+          {
+            python3 scripts/vendor_lock.py check runtime.lock.json
+            python3 - <<'PY'
+          import hashlib, json, os, subprocess
+          from pathlib import Path
+          runtime = Path(os.environ["ASTRID_RUNTIME_CHECKOUT"])
+          lock = json.loads(Path("runtime.lock.json").read_bytes())
+          manifest = (runtime / lock["manifest"]).read_bytes()
+          original_manifest = subprocess.check_output(["git", "-C", str(runtime), "show", os.environ["RUNTIME_BASE"] + ":" + lock["manifest"]])
+          assert manifest == original_manifest
+          meta = json.loads(manifest)
+          assert meta["producer"] == lock["producer"] and meta["version"] == lock["producer_version"]
+          for target, info in lock["files"].items():
+              actual = (runtime / info["from"]).read_bytes()
+              original = subprocess.check_output(["git", "-C", str(runtime), "show", os.environ["RUNTIME_BASE"] + ":" + info["from"]])
+              assert actual == original == Path(target).read_bytes(), target
+              assert "sha256:" + hashlib.sha256(actual).hexdigest() == info["sha256"], target
+          print("ALL_VENDOR_BYTES_MATCH_OLD_PIN_AND_CANDIDATE; no lock change; candidate source import is intentional")
+          PY
+            git diff --exit-code
+            git -C "$ASTRID_RUNTIME_CHECKOUT" diff --exit-code
+          } 2>&1 | tee "$REPORT_DIR/vendor.txt"
+      - name: Fetch historical rollback archive
+        shell: bash
+        working-directory: agent-source
+        run: |
+          set -euo pipefail
+          historical=3204bb00135bec8ee2d2d3fb21eed5abfceca649
+          git fetch --no-tags --depth=1 origin "$historical"
+          test "$(git rev-parse "$historical^{commit}")" = "$historical"
+          git cat-file -e "$historical:astrid/installer/core.py"
+          git archive --format=tar "$historical" astrid >/dev/null
+      - name: Read lifecycle pin
+        id: lifecycle
+        working-directory: agent-source
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          from pathlib import Path
+          source = json.loads(Path("astrid/packs/runpod/pins.json").read_text())["sources"]["lifecycle"]
+          print(f"repository={source['repository'].removeprefix('https://github.com/').removesuffix('.git')}")
+          print(f"revision={source['revision']}")
+          PY
+      - name: Checkout pinned lifecycle fixture source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.lifecycle.outputs.repository }}
+          ref: ${{ steps.lifecycle.outputs.revision }}
+          path: runpod-lifecycle-checkout
+          persist-credentials: false
+      - name: Verify lifecycle checkout
+        shell: bash
+        env:
+          LIFECYCLE_REVISION: ${{ steps.lifecycle.outputs.revision }}
+        run: |
+          set -euo pipefail
+          test "$(git -C "$ASTRID_TEST_LIFECYCLE_CHECKOUT" rev-parse HEAD)" = "$LIFECYCLE_REVISION"
+          echo "LIFECYCLE_CHECKOUT=$LIFECYCLE_REVISION" | tee -a "$REPORT_DIR/source.txt"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: '0.11.32'
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: agent-source/.node-version
+      - name: Install pinned Remotion dependencies
+        run: npm ci --prefix agent-source/remotion
+      - name: Install system media tools and font
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
+      - name: Install exact local Agent and Runtime sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install -e './agent-source[dev]'
+          python -m pip install -e './runtime-source[test]' -e ./runtime-source/packages/python
+      - name: Read pinned VibeComfy revision
+        id: vc
+        shell: bash
+        working-directory: agent-source
+        run: |
+          set -euo pipefail
+          rev="$(python scripts/vibecomfy_pin.py)"
+          [[ "$rev" =~ ^[0-9a-f]{40}$ ]]
+          echo "revision=$rev" >> "$GITHUB_OUTPUT"
+      - name: Checkout pinned VibeComfy fixture source
+        uses: actions/checkout@v4
+        with:
+          repository: banodoco/VibeComfy
+          ref: ${{ steps.vc.outputs.revision }}
+          path: vibecomfy-checkout
+          persist-credentials: false
+      - name: Verify and install pinned VibeComfy
+        shell: bash
+        env:
+          VC_REVISION: ${{ steps.vc.outputs.revision }}
+        run: |
+          set -euo pipefail
+          test "$(git -C "$ASTRID_VIBECOMFY_CHECKOUT" rev-parse HEAD)" = "$VC_REVISION"
+          echo "VIBECOMFY_CHECKOUT=$VC_REVISION" | tee -a "$REPORT_DIR/source.txt"
+          python -m pip install -e ./vibecomfy-checkout
+      - name: Verify effective imported sources and Runtime locator
+        shell: bash
+        working-directory: agent-source
+        run: |
+          set -euo pipefail
+          python - <<'PY' 2>&1 | tee "$REPORT_DIR/imports.txt"
+          import importlib
+          import importlib.metadata as md
+          import os, sys
+          from pathlib import Path
+          agent = Path.cwd().resolve()
+          runtime = Path(os.environ["ASTRID_RUNTIME_CHECKOUT"]).resolve()
+          from tests.helpers import runtime as helper
+          assert helper.locate_runtime() == runtime
+          assert helper.vendored_runtime_commit() == os.environ["RUNTIME_BASE"]
+          for name, roots in (
+              ("astrid", (agent,)),
+              ("astrid.core.execution.generic_host", (agent,)),
+              ("astrid.core.execution.custody_broker", (agent,)),
+              ("astrid.core.execution.process_group", (agent,)),
+              ("astrid.core.execution.platform_helpers", (agent,)),
+              ("astrid.sdk.host_bootstrap", (agent,)),
+              ("astrid_runtime", (runtime,)),
+              ("runtime_protocol", (runtime,)),
+              ("runtime_protocol.platform", (runtime,)),
+              ("runtime_protocol.process_binding", (runtime,)),
+              ("runtime_protocol.linux_process_binding", (runtime,)),
+              ("runtime_protocol.remote_worker_activation", (runtime,)),
+              ("astrid_runtime_client", (agent, runtime / "packages/python")),
+          ):
+              module = importlib.import_module(name)
+              origins = [module.__file__] if getattr(module, "__file__", None) else list(module.__path__)
+              assert origins and all(any(Path(origin).resolve().is_relative_to(root) for root in roots) for origin in origins), (name, origins, roots)
+              print(f"IMPORT_ORIGIN {name}={origins}")
+          for dist in ("astrid", "astrid-runtime", "astrid-runtime-client", "pytest"):
+              print(f"INSTALLED_DIST {dist}={md.version(dist)}")
+          print(f"PYTHON={sys.executable}")
+          print(f"RUNTIME_LOCATOR={helper.locate_runtime()} PIN={helper.vendored_runtime_commit()}")
+          PY
+      - name: Run exact producer census and unchanged Agent acceptance once
+        shell: bash
+        working-directory: agent-source
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import collections, json, os, subprocess, sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          report = Path(os.environ["REPORT_DIR"])
+          agent = Path.cwd().resolve()
+          runtime = Path(os.environ["ASTRID_RUNTIME_CHECKOUT"]).resolve()
+          env = os.environ.copy()
+          for key in ("RUNPOD_API_KEY", "RUNPOD_AI_API_KEY", "RUNPOD_HTTPS_TOKEN",
+                      "ASTRID_TESTS_ALLOW_LIVE_RUNPOD", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
+                      "GOOGLE_API_KEY", "GEMINI_API_KEY", "FAL_KEY"):
+              env.pop(key, None)
+          # One ordinary pytest invocation per authorized selector, on the actual
+          # working-tree imports. Read-only collection and import receipts; no wrapper
+          # around custody logic, no test changes, no retry, no pin rewrite.
+          runner = """
+          import json, os, sys
+          from pathlib import Path
+          import pytest
+          from runtime_protocol import process_binding, linux_process_binding
+          runtime = Path(os.environ["ASTRID_RUNTIME_CHECKOUT"]).resolve()
+          for mod in (process_binding, linux_process_binding):
+              assert Path(mod.__file__).resolve().is_relative_to(runtime), mod.__file__
+              print("IN_PROCESS_ORIGIN", mod.__name__, mod.__file__, flush=True)
+          if sys.argv[1] == "agent":
+              from astrid.core.execution import process_group, platform_helpers
+              from tests.helpers import runtime as helper
+              assert helper.locate_runtime() == runtime
+              assert helper.vendored_runtime_commit() == os.environ["RUNTIME_BASE"]
+              for mod in (process_group, platform_helpers):
+                  assert Path(mod.__file__).resolve().is_relative_to(Path.cwd()), mod.__file__
+                  print("IN_PROCESS_ORIGIN", mod.__name__, mod.__file__, flush=True)
+          selector = sys.argv[2]
+          class Receipt:
+              def pytest_collection_finish(self, session):
+                  ids = [item.nodeid for item in session.items]
+                  print("ACTUAL_COLLECTED " + json.dumps(ids), flush=True)
+                  Path(sys.argv[4]).write_text(json.dumps(ids, indent=2) + "\\n")
+                  if not ids or len(ids) != len(set(ids)) or any(not item.startswith(selector) for item in ids):
+                      pytest.exit("Unexpected collection", returncode=4)
+                  if sys.argv[1] == "agent" and ids != [selector]:
+                      pytest.exit("Unexpected Agent collection", returncode=4)
+          sys.exit(pytest.main(["-q", "-rA", selector, "--junitxml=" + sys.argv[3]], plugins=[Receipt()]))
+          """
+          groups = (
+              ("runtime", runtime, "tests/test_linux_census.py"),
+              ("agent", agent, "tests/core/execution/test_process_group.py::test_instantly_exiting_launches_are_a_known_outcome_not_a_custody_error"),
+          )
+          results = []
+          for name, cwd, selector in groups:
+              junit = report / (name + ".xml")
+              collection = report / (name + "-collection.json")
+              log = report / (name + ".log")
+              print("FOCUSED_SELECTOR", name, selector, "CWD", cwd, flush=True)
+              with log.open("w", encoding="utf-8") as out:
+                  p = subprocess.Popen([sys.executable, "-c", runner, name, selector, str(junit), str(collection)],
+                                       cwd=cwd, env=env, stdout=subprocess.PIPE,
+                                       stderr=subprocess.STDOUT, text=True, errors="replace")
+                  for line in p.stdout:
+                      out.write(line)
+                      print(line, end="", flush=True)
+                  rc = p.wait()
+              summary = {"repo": name, "selector": selector, "exit": rc, "ids": [], "counts": {}, "proof_failure": True}
+              try:
+                  cases = ET.parse(junit).getroot().findall(".//testcase")
+                  ids = json.loads(collection.read_text())
+                  for case in cases:
+                      status = ("error" if case.find("error") is not None else "failed" if case.find("failure") is not None
+                                else "skipped" if case.find("skipped") is not None else "passed")
+                      row = {"class": case.get("classname"), "name": case.get("name"), "status": status}
+                      summary["ids"].append(row)
+                      print("RAW_ID " + name + " " + json.dumps(row), flush=True)
+                  counts = collections.Counter(row["status"] for row in summary["ids"])
+                  summary["counts"] = dict(counts)
+                  expected = collections.Counter(node.split("::")[-1] for node in ids)
+                  actual = collections.Counter(row["name"] for row in summary["ids"])
+                  summary["proof_failure"] = bool(rc or not cases or counts["failed"] or counts["error"] or counts["skipped"] or expected != actual)
+                  summary["collection_count"] = len(ids)
+                  summary["id_match"] = expected == actual
+              except (OSError, ET.ParseError, ValueError) as e:
+                  summary["receipt_error"] = type(e).__name__
+              print("FOCUSED_RESULT " + json.dumps({k:v for k,v in summary.items() if k != "ids"}), flush=True)
+              results.append(summary)
+              (report / "results.json").write_text(json.dumps(results, indent=2) + "\n")
+          sys.exit(int(any(row["proof_failure"] for row in results)))
+          PY
+      - name: Verify post-proof source and unchanged lock
+        if: always()
+        shell: bash
+        working-directory: agent-source
+        run: |
+          set -euo pipefail
+          {
+            test "$(git rev-parse HEAD)" = "$AGENT_SHA"
+            test "$(git -C "$ASTRID_RUNTIME_CHECKOUT" rev-parse HEAD)" = "$RUNTIME_SHA"
+            test -z "$(git status --porcelain --untracked-files=no)"
+            test -z "$(git -C "$ASTRID_RUNTIME_CHECKOUT" status --porcelain --untracked-files=no)"
+            cmp runtime.lock.json astrid/resources/runtime.lock.json
+            test "$(sha256sum runtime.lock.json | cut -d' ' -f1)" = 9fb2ecfeec4be0eee8ddce680bc3374f1a32e36031a4f71d5f6a6d0e1907c238
+            echo 'TRACKED_SOURCE_AND_LOCK_UNCHANGED'
+          } 2>&1 | tee "$REPORT_DIR/cleanup.txt"
+      - name: Retain checkout, collection, raw logs and per-ID JUnit evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: p38-06-producer-proof-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/p38-06-producer-reports/
+          if-no-files-found: error
