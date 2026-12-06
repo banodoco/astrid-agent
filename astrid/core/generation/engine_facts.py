@@ -58,7 +58,7 @@ def _freeze_extension_metadata(value: Any) -> Any:
 
 
 # Once-per-process cache of the admitted extension facts. ``registry.load()`` re-validates every
-# extension manifest (~0.65 s per call), which the autouse ``_h3_engine_facts`` fixture paid per test.
+# extension manifest (~0.65 s per call), which the autouse engine-facts test fixture paid per test.
 # The admission result only changes when a file under a registry root (or the group receipt beside
 # it) changes, so it is keyed on a cheap stat marker of exactly those inputs.
 _FACTS_CACHE: dict[Any, tuple[Any, Any]] = {}
