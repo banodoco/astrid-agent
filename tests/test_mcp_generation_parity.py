@@ -218,6 +218,8 @@ def test_generate_schema_and_argv_for_all_leaves():
             "input": "array", "engine": "string", "no_wait": "boolean", "consent": "array",
             "recovery_path": "string", "align": "string", "inputs": "object",
         }
+        if name == "generate_image":
+            expected_types["ref"] = "array"  # Retake: ordered extra Codex references
         if name == "generate_video":
             expected_types["video_ref"] = "string"  # r13/compose: --video-ref on video (and audio)
             expected_types.update({

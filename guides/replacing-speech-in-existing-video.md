@@ -71,7 +71,7 @@ The current short Morpheus pilot is preparation-only and remains **blocked befor
 
 ### Astrid assembly and review
 
-Use **Astrid timeline editing → review-mode render → integrated filmstrip inspection → version-checked edit → review-mode re-render** for this work. The integrated inspector is the current review tool; the project-specific sentence/waveform scripts are historical diagnostics, not required workflow steps.
+Use **Astrid timeline editing → review-mode render → visualize the relevant window → version-checked edit → review-mode re-render** for this work. The timeline visualizer is the current review tool; project-specific sentence/waveform scripts are not required workflow steps.
 
 | Operation | Authoritative reference |
 | --- | --- |
@@ -91,7 +91,7 @@ behavior.
 
 Render through the canonical Astrid timeline/runtime, then open the successful run. Generated assets must be imported and placed on that timeline before rendering; a separately assembled movie is not a substitute. Diagnostic frame extraction or audio analysis can use external tools without changing this ownership.
 
-Start with the timeline skill and current CLI help. Save through the public CLI/SDK, render successfully, then inspect that exact run with `--view filmstrip --include-media`. Expand **Speech and audio** for waveform, measured gaps and available speech annotations; use **Show tracks** to trace placements. Inspect, edit and repeat using the same time references.
+Start with the timeline skill and current CLI help. Save through the public CLI/SDK, then inspect the same time window with `--range` and `--show audio,words,tracks`. Use `--at` for one large frame and `--cut` for a cut's motion sheet. Inspect, edit and repeat using the same time references.
 
 Transcription and generation are explicit operations with their own input and provider requirements. Do not assume transcription output is automatically admitted as inspector speech annotations; follow the current visualization contract and check reported coverage. If speech annotations are unavailable, waveform and video review remain usable. The [audio integration record](../docs/plans/timeline-inspector-audio-integration.md) documents implementation evidence and remaining verification limits; the skill and capability contracts above are the operational references.
 
@@ -133,7 +133,7 @@ Use complementary views of the same exact render:
 
 | Review question | Evidence to inspect |
 | --- | --- |
-| Does the sequence make visual sense? | Regularly sampled filmstrip with time labels. |
+| Does the sequence make visual sense? | Overview tiles or a scan with time labels. |
 | Is there a flash or discontinuity? | Frames immediately before and after every cut. |
 | Does the picture support the delivery? | Phrase start/end times, corresponding frames, and playback across the transition. |
 | Is a pause too long? | Actual waveform, measured quiet intervals and listening with context. |
@@ -141,7 +141,7 @@ Use complementary views of the same exact render:
 
 One frame per authored shot is insufficient for continuity checks. Missing transcript text is not proof of silence. A waveform shows amplitude, not whether dialogue makes sense. Still images cannot establish the rhythm of playback.
 
-Astrid’s rendered inspector provides frame sampling, track details, measured audio and optional playback. Speech rows require admitted timing annotations; opening the view does not transcribe automatically. Use the returned pinned focus commands to inspect a specific interval.
+Astrid’s visualizer provides frame sampling and optional audio, word, and track strips. Word rows require admitted timing annotations; opening the view does not transcribe automatically. Use the same time window to inspect picture and sound together.
 
 ```bash
 # Replace the placeholders; run from a compatible Astrid checkout/runtime.
@@ -150,15 +150,13 @@ python3 -m astrid timelines render <timeline> --project <project> \
 
 # Use the successful render ID returned above.
 python3 -m astrid timelines visualize <timeline> --project <project> \
-  --view filmstrip --render-run <exact-run-id> \
-  --every 0.5 --include-media --json
+  --show audio,words,tracks --columns 6 --json
 
 python3 -m astrid timelines visualize <timeline> --project <project> \
-  --view filmstrip --render-run <exact-run-id> \
-  --sample cuts --include-media --json
+  --range 16..20 --show audio,words --columns 6 --json
 ```
 
-Use `--at <seconds> --context 2 --every-frames 1` for a bounded frame-by-frame inspection. The HTML supports interactive review; the PNG sheet gives a shareable overview. `--view structure` explains arrangement across tracks. Its navigation targets are separate from rendered-inspector targets.
+Use `--at <seconds> --size 1920x1080` for a large frame, or `--cut <number>` for motion around a cut. Use `timelines show` to inspect clip and track arrangement.
 
 ## 5. Run the back-and-forth as concrete editorial changes
 

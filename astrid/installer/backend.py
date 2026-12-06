@@ -290,11 +290,13 @@ def _secure_installed_schema_inputs(folder: Path, product_root: Path) -> None:
             os.close(descriptor)
 
 
-def _last_logged_error(log: Path, *, tail: int = 65536) -> str | None:
+def _last_logged_error(log: Path, *, tail: int = 65536, after: int = 0) -> str | None:
     """The last ``error`` field the Runtime wrote to its service log, if any."""
     try:
         with log.open("rb") as stream:
-            stream.seek(max(0, log.stat().st_size - tail))
+            size = log.stat().st_size
+            start = max(after, size - tail)
+            stream.seek(start)
             text = stream.read().decode("utf-8", "replace")
     except OSError:
         return None
@@ -1270,6 +1272,10 @@ print(json.dumps({'prefix':sys.prefix,'purelib':sysconfig.get_path('purelib'),'o
                     write_json(self.service.selection, selected)
                     self.service._foreground_process = None
                     self._foreground_stop_retired = True
+                    stale = getattr(self.service, "stale_foreground", None)
+                    if stale:
+                        self.diagnostic(stale)
+                        self.service.stale_foreground = None
         except Exception as exc:
             raise self._downstream_stop_failure(exc) from exc
         return result
@@ -1906,7 +1912,8 @@ print(json.dumps({'prefix':sys.prefix,'purelib':sysconfig.get_path('purelib'),'o
         return self.service.restart_required()
 
     def verify(self, version: Version, data: Path, realm_id: str, *, timeout: float = 90,
-               hosted: bool = True, pre_update_instance_id: str | None = None) -> None:
+               hosted: bool = True, pre_update_instance_id: str | None = None,
+               log_offset: int = 0) -> None:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         port = int(version.env.get("ASTRID_RUNTIME_DOOR_PORT", str(DEFAULT_DOOR_PORT))) if hosted else None
         deadline = time.monotonic() + timeout
@@ -1986,7 +1993,7 @@ print(json.dumps({'prefix':sys.prefix,'purelib':sysconfig.get_path('purelib'),'o
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                 time.sleep(0.25)
         if not identity_ok:
-            cause = _last_logged_error(self.service.log)
+            cause = _last_logged_error(self.service.log, after=log_offset)
             if cause:
                 raise VerificationError(
                     "Astrid Runtime did not start; "
@@ -2077,17 +2084,20 @@ print(json.dumps({'prefix':sys.prefix,'purelib':sysconfig.get_path('purelib'),'o
         argv = [version.python, "-X", "utf8", "-I", "-m", "astrid.skills", "sync", "--json",
                 "--skills", "on" if skills_on else "off",
                 "--skill-copies", "on" if copies_on else "off"]
-        return self._run_skills(version, argv)
+        # The composed skill views advertise `run-astrid python` only for an installed program root.
+        return self._run_skills(version, argv, extra_env={"ASTRID_INSTALL_PROGRAM_ROOT": str(self.root)})
 
     def remove_skills(self, version: Version) -> dict:
         """Clean proven owned targets without changing the saved install policy."""
         script = "import json; from astrid.skills import disable_owned; print(json.dumps(disable_owned()))"
         return self._run_skills(version, [version.python, "-X", "utf8", "-I", "-c", script], action="cleanup")
 
-    def _run_skills(self, version: Version, argv: list, *, action: str = "sync") -> dict:
+    def _run_skills(self, version: Version, argv: list, *, action: str = "sync",
+                    extra_env: dict[str, str] | None = None) -> dict:
         failed = False
         try:
-            output = self.run(argv, extra_env=version.env, timeout=60, separate_stderr=True)
+            output = self.run(argv, extra_env={**version.env, **(extra_env or {})}, timeout=60,
+                              separate_stderr=True)
             report = json.loads(output)
             actions = report.get("actions", [])
             destinations = sorted({

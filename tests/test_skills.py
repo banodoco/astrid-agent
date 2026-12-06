@@ -989,6 +989,11 @@ def test_timeline_main_skill_code_blocks_run_with_scratch_runtime(real_runtime, 
         replacements["<timeline>"] = "intro" if block.startswith("from astrid.sdk") else "new-opening"
         for marker, value in replacements.items():
             block = block.replace(marker, value)
+        if " timelines visualize " in block:
+            # Capturing frames needs the renderer, which a scratch runtime does not
+            # register (the render-free --mode inputs route is retired); --plan
+            # resolves the same command's view, window and layout without capturing.
+            block = f"{block.rstrip()} --plan"
         if block.startswith("from astrid.sdk"):
             exec(compile(block, str(skill), "exec"), {"__name__": "__main__"})
         else:

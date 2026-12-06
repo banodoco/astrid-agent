@@ -1,11 +1,14 @@
 """Modular API over the timeline working-copy implementation."""
 __all__ = ["Checkout", "Clip", "Cut", "Word", "Voice", "TimelineEditError", "EDITABLE_NOTE",
-           "draft_path", "drafts_root", "find_draft", "resolve_ids", "build_producer_batch",
+           "import_prepared_scene", "draft_path", "drafts_root", "find_draft", "resolve_ids", "build_producer_batch",
            "capture_assembled_media", "capture_clip_add_media", "capture_clip_replace_media",
            "capture_parent_completion", "open", "Timeline", "CommitConflict", "CommitRefused"]
 
 
 def __getattr__(name):
+    if name == "import_prepared_scene":
+        from .prepared_scene import import_prepared_scene
+        return import_prepared_scene
     if name in ("open", "Timeline"):
         from . import commit_session
         return getattr(commit_session, name)
