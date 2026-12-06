@@ -1,0 +1,263 @@
+# I11 / #746 only. Orchestrator approval: astrid-dev#2690 comment 7448397850.
+# Disposable proof branch; NEVER MERGE. Product checkout is not the wrapper commit.
+name: P122 I11 exact integration proof
+on:
+  push:
+    branches: ['proof/122/i11-integration-c185e96f']
+permissions:
+  contents: read
+jobs:
+  i11:
+    if: github.repository == 'banodoco/astrid-agent'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ASTRID_CI_JOB: lanes-integration
+      ASTRID_RUNTIME_CHECKOUT: ${{ github.workspace }}/astrid-runtime
+      ASTRID_VIBECOMFY_CHECKOUT: ${{ github.workspace }}/vibecomfy-checkout
+      ASTRID_TEST_LIFECYCLE_CHECKOUT: ${{ github.workspace }}/runpod-lifecycle-checkout
+      ASTRID_PYTEST_HARD_EXIT_ON_LEAKED_THREADS: '1'
+      PYTHONUNBUFFERED: '1'
+      PYTEST_ADDOPTS: -rA
+      I11_RECEIPT: ${{ runner.temp }}/i11-proof
+      I11_AGENT: c185e96f6cb369faaa85e8e21f0c8f8f2d2330a6
+      I11_AGENT_TREE: a65de5a54d1d3500b7d36d397255bf2fa58d69e6
+      I11_RUNTIME: d4274c6be12eda6662d64c164490edc742fdda34
+      I11_RUNTIME_TREE: ee246b0737e914c8110dae63e4d9fcabdc8d9e97
+      I11_LOCK_HASH: 95c538794ca227489ab8c42ee0d46006da14c910995f86b01731daf65e9e0509
+      I11_VIBECOMFY: c6c897c24556cadf6b36b0ec2e8235bcfad3600c
+      I11_LIFECYCLE: 9f88ef7640bc664f697112d966ecefa123d44340
+    steps:
+      - name: Initialize receipt
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$I11_RECEIPT"
+          {
+            printf 'run=%s attempt=%s job=%s wrapper=%s ref=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_JOB" "$GITHUB_SHA" "$GITHUB_REF"
+            printf 'runner=%s arch=%s image=%s image_version=%s\n' "$RUNNER_OS" "$RUNNER_ARCH" "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+            uname -a
+            cat /etc/os-release
+          } | tee "$I11_RECEIPT/runner.txt"
+
+      - name: Check out immutable Agent product source
+        uses: actions/checkout@v4
+        with:
+          ref: c185e96f6cb369faaa85e8e21f0c8f8f2d2330a6
+          persist-credentials: false
+
+      - name: Verify stock locks and read actual peer pins
+        id: pins
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$I11_AGENT"
+          test "$(git rev-parse HEAD^{tree})" = "$I11_AGENT_TREE"
+          python3 - <<'PY' | tee "$I11_RECEIPT/lock-pins.json"
+          import hashlib, json, os
+          from pathlib import Path
+          env = os.environ
+          locks = {}
+          for name in ("runtime.lock.json", "astrid/resources/runtime.lock.json"):
+              data = Path(name).read_bytes()
+              digest = hashlib.sha256(data).hexdigest()
+              assert digest == env["I11_LOCK_HASH"], (name, digest)
+              assert json.loads(data)["source_commit"] == env["I11_RUNTIME"]
+              locks[name] = digest
+          lifecycle = json.loads(Path("astrid/packs/runpod/pins.json").read_text())["sources"]["lifecycle"]
+          assert lifecycle["revision"] == env["I11_LIFECYCLE"]
+          assert lifecycle["repository"].removesuffix(".git") == "https://github.com/banodoco/runpod-lifecycle"
+          print(json.dumps({"locks": locks, "runtime": env["I11_RUNTIME"], "lifecycle": lifecycle}, indent=2))
+          with open(env["GITHUB_OUTPUT"], "a") as out:
+              print("runtime=" + env["I11_RUNTIME"], file=out)
+              print("lifecycle=" + lifecycle["revision"], file=out)
+          PY
+
+      - name: Check out locked Runtime
+        uses: actions/checkout@v4
+        with:
+          repository: banodoco/astrid-runtime
+          ref: ${{ steps.pins.outputs.runtime }}
+          path: astrid-runtime
+          persist-credentials: false
+
+      - name: Check out pinned lifecycle fixture source
+        uses: actions/checkout@v4
+        with:
+          repository: banodoco/runpod-lifecycle
+          ref: ${{ steps.pins.outputs.lifecycle }}
+          path: runpod-lifecycle-checkout
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Set up pinned uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: '0.11.32'
+
+      - name: Set up product Node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+
+      - name: Install system media tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
+
+      - name: Install locked Remotion dependencies
+        run: npm ci --prefix remotion
+
+      - name: Install Agent dev dependencies and locked Runtime source
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install -e '.[dev]'
+          python -m pip install --no-deps -e ./astrid-runtime -e ./astrid-runtime/packages/python
+
+      - name: Resolve the VibeComfy engine pin from candidate
+        id: vibe
+        shell: bash
+        run: |
+          set -euo pipefail
+          rev="$(python scripts/vibecomfy_pin.py)"
+          test "$rev" = "$I11_VIBECOMFY"
+          echo "revision=$rev" >> "$GITHUB_OUTPUT"
+          echo "$rev" | tee "$I11_RECEIPT/vibecomfy-pin.txt"
+
+      - name: Check out pinned VibeComfy
+        uses: actions/checkout@v4
+        with:
+          repository: banodoco/VibeComfy
+          ref: ${{ steps.vibe.outputs.revision }}
+          path: vibecomfy-checkout
+          persist-credentials: false
+
+      - name: Install pinned VibeComfy
+        run: python -m pip install -e ./vibecomfy-checkout
+
+      - name: Verify source bindings and imported bytes
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            python --version
+            uv --version
+            node --version
+            ffmpeg -version | head -n 1
+            python -m pip --version
+          } | tee "$I11_RECEIPT/toolchain.txt"
+          python -m pip list --format=json > "$I11_RECEIPT/packages.json"
+          python - <<'PY' | tee "$I11_RECEIPT/source-binding.json"
+          import hashlib, importlib, json, os, subprocess
+          from pathlib import Path
+          env = os.environ
+          agent = Path.cwd().resolve()
+          runtime = Path(env["ASTRID_RUNTIME_CHECKOUT"]).resolve()
+          vibe = Path(env["ASTRID_VIBECOMFY_CHECKOUT"]).resolve()
+          lifecycle = Path(env["ASTRID_TEST_LIFECYCLE_CHECKOUT"]).resolve()
+          def git(root, *args):
+              return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
+          def digest(data):
+              return hashlib.sha256(data).hexdigest()
+          def tracked_bytes(root, relative):
+              return subprocess.check_output(["git", "-C", str(root), "show", "HEAD:" + str(relative)])
+          report = {"checkouts": {}, "imports": {}, "binding_mode": "stock-lock; source/editable Lanes setup"}
+          for name, root, expected, tree, origin in (
+              ("agent", agent, env["I11_AGENT"], env["I11_AGENT_TREE"], "https://github.com/banodoco/astrid-agent"),
+              ("runtime", runtime, env["I11_RUNTIME"], env["I11_RUNTIME_TREE"], "https://github.com/banodoco/astrid-runtime"),
+              ("vibecomfy", vibe, env["I11_VIBECOMFY"], None, "https://github.com/banodoco/VibeComfy"),
+              ("lifecycle", lifecycle, env["I11_LIFECYCLE"], None, "https://github.com/banodoco/runpod-lifecycle"),
+          ):
+              row = {"path": str(root), "head": git(root, "rev-parse", "HEAD"), "tree": git(root, "rev-parse", "HEAD^{tree}"), "origin": git(root, "remote", "get-url", "origin"), "tracked_status": git(root, "status", "--porcelain", "--untracked-files=no")}
+              assert row["head"] == expected and (tree is None or row["tree"] == tree), (name, row)
+              assert row["origin"].removesuffix(".git").lower() == origin.lower(), (name, row)
+              assert not row["tracked_status"], (name, row)
+              report["checkouts"][name] = row
+          for name in ("runtime.lock.json", "astrid/resources/runtime.lock.json"):
+              assert digest((agent / name).read_bytes()) == digest(tracked_bytes(agent, name)) == env["I11_LOCK_HASH"]
+          for name, root in (
+              ("astrid", agent),
+              ("astrid.packs.vibecomfy.production_engine", agent),
+              ("astrid.packs.vibecomfy.local_server_engine", agent),
+              ("runtime_protocol.service", runtime),
+              ("runtime_protocol.store", runtime),
+              ("vibecomfy.workflow_bundle", vibe),
+          ):
+              module = importlib.import_module(name)
+              path = Path(module.__file__).resolve()
+              rel = path.relative_to(root)
+              actual = digest(path.read_bytes())
+              expected = digest(tracked_bytes(root, rel))
+              assert actual == expected, (name, path, actual, expected)
+              report["imports"][name] = {"origin": str(path), "sha256": actual, "tracked_sha256": expected}
+          for name, rel in (
+              ("astrid_runtime_client", "astrid_runtime_client/__init__.py"),
+              ("astrid_runtime_client.generated", "astrid_runtime_client/generated.py"),
+          ):
+              path = Path(importlib.import_module(name).__file__).resolve()
+              assert path in (agent / rel, runtime / "packages/python" / rel), (name, path)
+              actual = digest(path.read_bytes())
+              expected = digest(tracked_bytes(runtime, "packages/python/" + rel))
+              assert actual == expected, (name, path, actual, expected)
+              report["imports"][name] = {"origin": str(path), "sha256": actual, "locked_runtime_sha256": expected}
+          print(json.dumps(report, indent=2, sort_keys=True))
+          PY
+
+      - name: Execute only the four I11 selectors once
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          python -m pytest -v -rA -m 'integration and not opt_in and not app_checkout' \
+            --junitxml="$I11_RECEIPT/i11-integration.xml" \
+            tests/timeline/test_authoring_media.py::test_real_runtime_import_and_parent_publication_roundtrip \
+            tests/packs/vibecomfy/test_local_server_run.py::test_real_server_url_writes_managed_result_and_records_fresh_seed \
+            tests/packs/vibecomfy/test_local_server_run.py::test_missing_live_node_fails_before_queueing \
+            tests/packs/vibecomfy/test_local_server_run.py::test_explicit_save_prefix_keeps_attempt_namespace_and_user_evidence \
+            2>&1 | tee "$I11_RECEIPT/pytest.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          echo "$rc" | tee "$I11_RECEIPT/pytest.exit"
+          python - <<'PY' | tee "$I11_RECEIPT/outcomes.json"
+          import collections, json, os, sys, xml.etree.ElementTree as ET
+          from pathlib import Path
+          root = Path(os.environ["I11_RECEIPT"])
+          expected = {
+              ("tests.timeline.test_authoring_media", "test_real_runtime_import_and_parent_publication_roundtrip"),
+              ("tests.packs.vibecomfy.test_local_server_run", "test_real_server_url_writes_managed_result_and_records_fresh_seed"),
+              ("tests.packs.vibecomfy.test_local_server_run", "test_missing_live_node_fails_before_queueing"),
+              ("tests.packs.vibecomfy.test_local_server_run", "test_explicit_save_prefix_keeps_attempt_namespace_and_user_evidence[custom/name]"),
+              ("tests.packs.vibecomfy.test_local_server_run", "test_explicit_save_prefix_keeps_attempt_namespace_and_user_evidence[]"),
+          }
+          path = root / "i11-integration.xml"
+          rows = []
+          parse_error = None
+          try:
+              for case in ET.parse(path).iter("testcase"):
+                  outcome = next((k for k in ("error", "failure", "skipped") if case.find(k) is not None), "passed")
+                  rows.append({"classname": case.attrib.get("classname"), "name": case.attrib.get("name"), "outcome": outcome, "time": case.attrib.get("time")})
+          except (OSError, ET.ParseError) as exc:
+              parse_error = str(exc)
+          actual = collections.Counter((row["classname"], row["name"]) for row in rows)
+          rc = int((root / "pytest.exit").read_text())
+          exact = actual == collections.Counter(expected)
+          green = rc == 0 and parse_error is None and exact and all(row["outcome"] == "passed" for row in rows)
+          print(json.dumps({"pytest_exit": rc, "parse_error": parse_error, "exact_five_ids": exact, "missing": sorted(expected - set(actual)), "unexpected": sorted(set(actual) - expected), "cases": rows, "green": green}, indent=2))
+          sys.exit(0 if green else 1)
+          PY
+          test "$rc" = 0
+
+      - name: Upload distinct I11 receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: p122-i11-integration-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/i11-proof/
+          if-no-files-found: warn
