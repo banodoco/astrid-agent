@@ -67,15 +67,30 @@ does not read OpenAI API key files. It uses the Codex CLI's own ChatGPT auth at
 1. `codex` binary is on `PATH`
 2. `~/.codex/auth.json` exists
 
-If `--execution codex` is requested and either check fails, the executor falls
-back to `--execution cloud` when the selected model/mode has a cloud backend,
-and prints a warning naming the reason. This is a preflight fallback only; a
-real Codex generation failure does not silently switch backends.
+If `--execution codex` is requested and either check fails, the executor reports
+that Codex is unavailable. A caller can explicitly request the cloud backend.
 
-`--size`, `--quality`, and `--background` are hints for Codex, not structured
-API parameters. The adapter folds them into natural language (for example,
-wide 3:2, high fidelity, transparent background). Aspect ratio is often
-honored, but exact pixels and true alpha are not guaranteed.
+`--size`, `--quality`, and `--background` are folded into natural-language
+Codex hints. For an explicit `WxH` size, Astrid also center-crops each result
+to that aspect ratio and resizes it to exactly those dimensions with Lanczos.
+The output manifest records the source and delivered sizes and the conform
+operation. True alpha remains dependent on the generated image.
+
+Codex image calls accept `prompt_mode` (`agent`, the default, or `verbatim`):
+
+```sh
+astrid generate image --model flux-dev --mode t2i --execution codex \
+  --input prompt_mode=verbatim --prompt 'A red bicycle, side view.'
+```
+
+In `verbatim` mode Codex is instructed to call the image tool once, pass the
+prompt text unchanged, and make no other tool calls. Add up to four total
+ordered references with `--edit`/`--image-ref`, the declared `style_ref` and
+`brand_ref` inputs, or repeat `--ref`. An extra reference may include a role:
+`--ref 'look.png role=painted color palette'`. In verbatim mode the role lines
+precede the prompt as a short preamble, and the prompt text itself remains
+unchanged. Managed runs record the image tool's actual prompt and arguments in
+the result metadata and temporary `codex-session.json` receipt.
 
 ## Escape hatch
 

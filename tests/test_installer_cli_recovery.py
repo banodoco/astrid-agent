@@ -117,6 +117,10 @@ def test_regular_cli_recovers_pending_migration_before_preflight_or_fresh_inputs
     assert lines[-1] == f"Details: {(tmp_path / 'logs' / 'install.log').absolute()}"
     assert not any(line.startswith("  Way back: ") for line in lines)
     assert "  Way back: " in (tmp_path / "logs" / "install.log").read_text(encoding="utf-8")
+    # Following the Way back line reinstalls this run's build at this run's root.
+    way_back = next(line for line in (tmp_path / "logs" / "install.log").read_text(encoding="utf-8").splitlines()
+                    if line.startswith("  Way back: "))
+    assert f" --root {root} " in f"{way_back} " and f" --manifest {manifest} " in f"{way_back} "
 
 
 @pytest.mark.parametrize("update_flag", [False, True], ids=["install", "update"])

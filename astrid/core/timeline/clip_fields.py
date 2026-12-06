@@ -331,6 +331,8 @@ def _visual_fade_value(spec: FieldSpec, raw: Any, fps: float) -> Any:
         if raw.get("type", kind) != kind:
             raise ClipFieldError(f"{spec.name} is a {kind} only; {raw.get('type')!r} belongs in {spec.stored_at}")
         return _animation_value(spec, {**raw, "type": kind}, fps)
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return {"type": kind, "duration": _seconds(raw, fps, f"{spec.name} duration")}
     if isinstance(raw, str):
         tokens, easing = _take_ease(spec, raw.split())
         if tokens and tokens[0] == kind:
