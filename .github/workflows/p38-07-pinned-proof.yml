@@ -1,0 +1,414 @@
+# Sole-holder 07 pinned projection proof; manager #2693/7461385571. No 06 suite or release change.
+name: '38-07 pinned projection: exact own-card proof'
+on:
+  push:
+    branches:
+      - 'proof/38/07-pinned-d0dcd681'
+permissions:
+  contents: read
+jobs:
+  exact-linux:
+    if: github.repository == 'banodoco/astrid-agent' && github.event.created == true && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      AGENT_BASE: 7ebced125dcfcd3238a61c43e1731e86edf01c3a
+      AGENT_SHA: d0dcd68185066213703bc54ce2d0147f2daeea44
+      RUNTIME_SHA: 3e8b4156d4a4c00fc3688c05284124d345fe228c
+      AGENT_TREE: 97f2ddb1fc52de08c6d3f2f8dd34ee726c269974
+      RUNTIME_TREE: 038db0730adee7cbaba679fcd71db7e49e7d63ab
+      ASTRID_RUNTIME_CHECKOUT: ${{ github.workspace }}/runtime-source
+      ASTRID_TEST_LIFECYCLE_CHECKOUT: ${{ github.workspace }}/runpod-lifecycle-checkout
+      ASTRID_VIBECOMFY_CHECKOUT: ${{ github.workspace }}/vibecomfy-checkout
+      ASTRID_CI_JOB: unit-shard-ubuntu-latest
+      PYTHONUNBUFFERED: '1'
+      PYTEST_ADDOPTS: '-rA'
+      ASTRID_PYTEST_HARD_EXIT_ON_LEAKED_THREADS: '1'
+    steps:
+      - name: Record proof event and exact source tuple
+        shell: bash
+        run: |
+          set -euo pipefail
+          export REPORT_DIR="$RUNNER_TEMP/p38-07-pinned-reports"
+          printf 'REPORT_DIR=%s\n' "$REPORT_DIR" >> "$GITHUB_ENV"
+          mkdir -p "$REPORT_DIR"
+          test "$GITHUB_REF" = refs/heads/proof/38/07-pinned-d0dcd681
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$GITHUB_SHA" != "$AGENT_SHA"
+          test "$GITHUB_SHA" != "$RUNTIME_SHA"
+          printf 'EVENT_SHA=%s\nEVENT_REF=%s\nAGENT_SHA=%s\nRUNTIME_SHA=%s\n' "$GITHUB_SHA" "$GITHUB_REF" "$AGENT_SHA" "$RUNTIME_SHA" | tee "$REPORT_DIR/tuple.txt"
+      - name: Checkout exact Agent product source
+        uses: actions/checkout@v4
+        with:
+          repository: banodoco/astrid-agent
+          ref: d0dcd68185066213703bc54ce2d0147f2daeea44
+          path: agent-source
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Checkout exact Runtime producer source
+        uses: actions/checkout@v4
+        with:
+          repository: banodoco/astrid-runtime
+          ref: 3e8b4156d4a4c00fc3688c05284124d345fe228c
+          path: runtime-source
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify actual checkouts, clean trees, proof parent and lock
+        shell: bash
+        working-directory: agent-source
+        run: |
+          set -euo pipefail
+          {
+            test "$(git rev-parse HEAD)" = "$AGENT_SHA"
+            test "$(git rev-parse HEAD^{tree})" = "$AGENT_TREE"
+            test "$(git -C "$ASTRID_RUNTIME_CHECKOUT" rev-parse HEAD)" = "$RUNTIME_SHA"
+            test "$(git -C "$ASTRID_RUNTIME_CHECKOUT" rev-parse HEAD^{tree})" = "$RUNTIME_TREE"
+            test "$(git rev-parse "$GITHUB_SHA^")" = "$AGENT_SHA"
+            test "$(git diff --name-only "$AGENT_SHA" "$GITHUB_SHA")" = '.github/workflows/p38-07-pinned-proof.yml'
+            test -z "$(git status --porcelain --untracked-files=no)"
+            test -z "$(git -C "$ASTRID_RUNTIME_CHECKOUT" status --porcelain --untracked-files=no)"
+            test "$(git rev-list --parents -n 1 "$GITHUB_SHA")" = "$GITHUB_SHA $AGENT_SHA"
+            test "$(git rev-list --parents -n 1 "$AGENT_SHA")" = "$AGENT_SHA $AGENT_BASE"
+            test "$(git rev-parse "$AGENT_BASE^{tree}")" = "914136b7dcdfff286c1e376eab6839bdffd08731"
+            test "$(git ls-remote origin refs/heads/task/38/38-07-r17-pinned-projection | cut -f1)" = "$AGENT_SHA"
+            test "$(git ls-remote origin refs/heads/task/38/38-06-r17-pinned-projection | cut -f1)" = "$AGENT_BASE"
+            test "$(git ls-remote origin refs/heads/release/17/plan-38 | cut -f1)" = "$AGENT_BASE"
+            test "$(git ls-remote origin refs/heads/task/38/38-06 | cut -f1)" = "ceb30a909fe2a2cf9603851164b54c15634d4d8f"
+            test "$(git ls-remote origin refs/heads/task/38/38-07-r17-projection | cut -f1)" = "ceb30a909fe2a2cf9603851164b54c15634d4d8f"
+            test "$(git -C "$ASTRID_RUNTIME_CHECKOUT" ls-remote origin refs/heads/release/17/plan-38 | cut -f1)" = "$RUNTIME_SHA"
+            test "$(git diff --name-only "$AGENT_BASE" HEAD)" = "$(printf '%s\n' astrid/core/execution/custody_broker.py astrid/core/execution/generic_host.py tests/core/execution/test_custody_provider.py tests/integrations/test_generic_host_activation_acceptance.py)"
+            test "$(git diff --numstat "$AGENT_BASE" HEAD | awk '{a+=$1;d+=$2} END {print a,d}')" = "453 28"
+            test "$(git hash-object astrid/core/execution/custody_broker.py)" = "54a7e9824222143469ab9609dbc6b3b442844b64"
+            test "$(git hash-object astrid/core/execution/generic_host.py)" = "97289f2e21f4a632ef4d9a6b2038bc421361e94e"
+            test "$(git hash-object tests/core/execution/test_custody_provider.py)" = "7bd98a3ac1282460bb8ad26c5096882c4ea8a82a"
+            test "$(git hash-object tests/integrations/test_generic_host_activation_acceptance.py)" = "9d167ab1d8eafbf82755128418c2ce0b8fc2b0ba"
+            test "$(git hash-object runtime.lock.json)" = "1b1fa3abf5a317be439f308557d65a19ecc4fb05"
+            test "$(git hash-object astrid/resources/runtime.lock.json)" = "1b1fa3abf5a317be439f308557d65a19ecc4fb05"
+            test "$(git hash-object tests/test_vendor_lock.py)" = "0dbbbd15293bb142cafbe51a7b31d725343556d1"
+            echo "VERIFIED_PROJECTED_SCOPE=4 paths +453/-28; locks and joined 06 preserved"
+            echo "CHECKED_OUT_AGENT=$(git rev-parse HEAD) TREE=$(git rev-parse HEAD^{tree})"
+            echo "CHECKED_OUT_RUNTIME=$(git -C "$ASTRID_RUNTIME_CHECKOUT" rev-parse HEAD) TREE=$(git -C "$ASTRID_RUNTIME_CHECKOUT" rev-parse HEAD^{tree})"
+            python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          root = Path("runtime.lock.json").read_bytes()
+          assert json.loads(root)["source_commit"] == os.environ["RUNTIME_SHA"]
+          assert root == Path("astrid/resources/runtime.lock.json").read_bytes()
+          assert hashlib.sha256(root).hexdigest() == "262aa1f1ad65cff23ef1d49f91000f97275328fd0e4ed9a00cca15a8060510bb"
+          print("ROOT_RESOURCE_LOCK_SHA256=" + hashlib.sha256(root).hexdigest())
+          PY
+          } 2>&1 | tee "$REPORT_DIR/source.txt"
+      - name: Verify generator update and check without tracked changes
+        shell: bash
+        working-directory: agent-source
+        run: |
+          set -euo pipefail
+          {
+            python3 scripts/vendor_lock.py update runtime.lock.json --producer "$ASTRID_RUNTIME_CHECKOUT"
+            python3 scripts/vendor_lock.py check runtime.lock.json --producer "$ASTRID_RUNTIME_CHECKOUT"
+            cmp runtime.lock.json astrid/resources/runtime.lock.json
+            sha256sum runtime.lock.json astrid/resources/runtime.lock.json
+            git diff --exit-code
+            git -C "$ASTRID_RUNTIME_CHECKOUT" diff --exit-code
+            test -z "$(git status --porcelain --untracked-files=no)"
+            test -z "$(git -C "$ASTRID_RUNTIME_CHECKOUT" status --porcelain --untracked-files=no)"
+          } 2>&1 | tee "$REPORT_DIR/generator.txt"
+      - name: Fetch historical rollback archive
+        shell: bash
+        working-directory: agent-source
+        run: |
+          set -euo pipefail
+          historical=3204bb00135bec8ee2d2d3fb21eed5abfceca649
+          git fetch --no-tags --depth=1 origin "$historical"
+          test "$(git rev-parse "$historical^{commit}")" = "$historical"
+          git cat-file -e "$historical:astrid/installer/core.py"
+          git archive --format=tar "$historical" astrid >/dev/null
+      - name: Read lifecycle pin
+        id: lifecycle
+        working-directory: agent-source
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          from pathlib import Path
+          source = json.loads(Path("astrid/packs/runpod/pins.json").read_text())["sources"]["lifecycle"]
+          print(f"repository={source['repository'].removeprefix('https://github.com/').removesuffix('.git')}")
+          print(f"revision={source['revision']}")
+          PY
+      - name: Checkout pinned lifecycle fixture source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.lifecycle.outputs.repository }}
+          ref: ${{ steps.lifecycle.outputs.revision }}
+          path: runpod-lifecycle-checkout
+          persist-credentials: false
+      - name: Verify lifecycle checkout
+        shell: bash
+        env:
+          LIFECYCLE_REVISION: ${{ steps.lifecycle.outputs.revision }}
+        run: |
+          set -euo pipefail
+          test "$(git -C "$ASTRID_TEST_LIFECYCLE_CHECKOUT" rev-parse HEAD)" = "$LIFECYCLE_REVISION"
+          echo "LIFECYCLE_CHECKOUT=$LIFECYCLE_REVISION" | tee -a "$REPORT_DIR/source.txt"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: '0.11.32'
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: agent-source/.node-version
+      - name: Install pinned Remotion dependencies
+        run: npm ci --prefix agent-source/remotion
+      - name: Install system media tools and font
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
+      - name: Install exact local Agent and Runtime sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install -e './agent-source[dev]'
+          python -m pip install --no-deps -e ./runtime-source -e ./runtime-source/packages/python
+      - name: Read pinned VibeComfy revision
+        id: vc
+        shell: bash
+        working-directory: agent-source
+        run: |
+          set -euo pipefail
+          rev="$(python scripts/vibecomfy_pin.py)"
+          [[ "$rev" =~ ^[0-9a-f]{40}$ ]]
+          echo "revision=$rev" >> "$GITHUB_OUTPUT"
+      - name: Checkout pinned VibeComfy fixture source
+        uses: actions/checkout@v4
+        with:
+          repository: banodoco/VibeComfy
+          ref: ${{ steps.vc.outputs.revision }}
+          path: vibecomfy-checkout
+          persist-credentials: false
+      - name: Verify and install pinned VibeComfy
+        shell: bash
+        env:
+          VC_REVISION: ${{ steps.vc.outputs.revision }}
+        run: |
+          set -euo pipefail
+          test "$(git -C "$ASTRID_VIBECOMFY_CHECKOUT" rev-parse HEAD)" = "$VC_REVISION"
+          echo "VIBECOMFY_CHECKOUT=$VC_REVISION" | tee -a "$REPORT_DIR/source.txt"
+          python -m pip install -e ./vibecomfy-checkout
+      - name: Verify effective imported sources and Runtime locator
+        shell: bash
+        working-directory: agent-source
+        run: |
+          set -euo pipefail
+          python - <<'PY' 2>&1 | tee "$REPORT_DIR/imports.txt"
+          import importlib
+          import importlib.metadata as md
+          import os, sys
+          from pathlib import Path
+          agent = Path.cwd().resolve()
+          runtime = Path(os.environ["ASTRID_RUNTIME_CHECKOUT"]).resolve()
+          from tests.helpers import runtime as helper
+          assert helper.locate_runtime() == runtime
+          assert helper.vendored_runtime_commit() == os.environ["RUNTIME_SHA"]
+          for name, roots in (
+              ("astrid", (agent,)),
+              ("astrid.core.execution.generic_host", (agent,)),
+              ("astrid.core.execution.custody_broker", (agent,)),
+              ("astrid.core.execution.process_group", (agent,)),
+              ("astrid.core.execution.platform_helpers", (agent,)),
+              ("astrid.core.execution.vibecomfy_engine_adapter", (agent,)),
+              ("astrid.core.generation.engine_custody", (agent,)),
+              ("astrid.core.generation.target_launch", (agent,)),
+              ("astrid.sdk.host_bootstrap", (agent,)),
+              ("astrid_runtime", (runtime,)),
+              ("runtime_protocol", (runtime,)),
+              ("runtime_protocol.platform", (runtime,)),
+              ("runtime_protocol.process_binding", (runtime,)),
+              ("runtime_protocol.linux_process_binding", (runtime,)),
+              ("runtime_protocol.remote_worker_activation", (runtime,)),
+              ("astrid_runtime_client", (agent, runtime / "packages/python")),
+          ):
+              module = importlib.import_module(name)
+              origins = [module.__file__] if getattr(module, "__file__", None) else list(module.__path__)
+              assert origins and all(any(Path(origin).resolve().is_relative_to(root) for root in roots) for origin in origins), (name, origins, roots)
+              print(f"IMPORT_ORIGIN {name}={origins}")
+          for dist in ("astrid", "astrid-runtime", "astrid-runtime-client", "pytest"):
+              print(f"INSTALLED_DIST {dist}={md.version(dist)}")
+          print(f"PYTHON={sys.executable}")
+          print(f"RUNTIME_LOCATOR={helper.locate_runtime()} PIN={helper.vendored_runtime_commit()}")
+          from astrid.core.execution.platform_helpers import _read_linux_clock
+          clock = _read_linux_clock()
+          assert clock is not None and clock["boottime_offset_ns"] == 0
+          print("ELIGIBLE_NATIVE_CLOCK ticks_per_second=" + str(clock["clock_ticks_per_second"]) + " zero_boottime_offset=true")
+          from runtime_protocol import process_binding
+          print("NATIVE_PROVIDER_BACKEND=" + process_binding.backend() + " SUPPORTED=" + str(process_binding.supported()))
+          assert sys.platform.startswith("linux") and process_binding.supported()
+          PY
+      - name: Run exact 07 own-card and pin consistency groups with actual collection and JUnit
+        shell: bash
+        working-directory: agent-source
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import collections, json, os, shlex, subprocess, sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          report = Path(os.environ["REPORT_DIR"])
+          env = os.environ.copy()
+          for name in ("RUNPOD_API_KEY", "RUNPOD_AI_API_KEY", "RUNPOD_HTTPS_TOKEN",
+                       "ASTRID_TESTS_ALLOW_LIVE_RUNPOD", "OPENAI_API_KEY",
+                       "ANTHROPIC_API_KEY", "GOOGLE_API_KEY", "GEMINI_API_KEY", "FAL_KEY"):
+              env.pop(name, None)
+          groups = json.loads('[{"label":"38-07/01","selector":"tests/core/execution/test_custody_provider.py","count":5,"deselected":0,"sha256":"f23c3e8062db56ec92320026c2aa0db1277e18a91a543cb76d152f4817bfa990"},{"label":"38-07/02","selector":"tests/core/execution/test_custody_broker.py","count":690,"deselected":12,"sha256":"6dd5028c9d9a8b0a2fabfb649f14521ff9c1b945258da70dab9030a67e03eb2e"},{"label":"38-07/generic-host","selector":"tests/integrations/test_generic_host_activation_acceptance.py","count":20,"deselected":1,"sha256":"d64db80208d37eb4df853a8f044854785e4e0202a4376d026a29f10991034bd8"},{"label":"consistency/01","selector":"tests/test_vendor_lock.py","count":16,"deselected":0,"sha256":"db217d80e37d0c73954b4ac6315257c59b530c86a6993e849c21080e10afc107"},{"label":"consistency/02","selector":"tests/test_product_resources.py","count":3,"deselected":0,"sha256":"f9b6bcbe7bf15cd17079fcb7c66fa608f11bf9904ecd50578fe61ec084e35c36"}]')
+          selectors = [g["selector"] for g in groups]
+          trailer = subprocess.check_output(["git", "log", "-1", "--format=%B"], text=True).splitlines()
+          assert [line[7:].split() for line in trailer if line.startswith("Proof: ")] == [selectors]
+          marker = "integration and not darwin_native and not windows_native and not opt_in and not installed and not gpu and not workstation and not app_checkout"
+          # Passive collection hook observes all eligible IDs and their exact old set.
+          # It changes no fixture, marker, test body or assertion; no retry.
+          runner = """
+          import hashlib, json, os, sys
+          from pathlib import Path
+          import pytest
+          from astrid.core.execution import process_group, platform_helpers, custody_broker, generic_host
+          from runtime_protocol import process_binding, linux_process_binding
+          from tests.helpers import runtime as helper
+          agent = Path.cwd().resolve()
+          runtime = Path(os.environ["ASTRID_RUNTIME_CHECKOUT"]).resolve()
+          assert helper.locate_runtime() == runtime
+          assert helper.vendored_runtime_commit() == os.environ["RUNTIME_SHA"]
+          root = (agent / "runtime.lock.json").read_bytes()
+          assert root == (agent / "astrid/resources/runtime.lock.json").read_bytes()
+          assert json.loads(root)["source_commit"] == os.environ["RUNTIME_SHA"]
+          for module, origin in ((process_group, agent), (platform_helpers, agent), (custody_broker, agent),
+                                 (generic_host, agent), (process_binding, runtime), (linux_process_binding, runtime)):
+              assert Path(module.__file__).resolve().is_relative_to(origin), module.__name__
+          print("IN_PROCESS_SOURCE_AND_PIN_VERIFIED", flush=True)
+          selector, junit, collection, expected, marks = sys.argv[1:6]
+          spec = json.loads(expected)
+          class Receipt:
+              def __init__(self):
+                  self.deselected = []
+              def pytest_deselected(self, items):
+                  self.deselected.extend(item.nodeid for item in items)
+              def pytest_collection_finish(self, session):
+                  ids = [item.nodeid for item in session.items]
+                  fingerprint = hashlib.sha256(("\\n".join(sorted(ids)) + "\\n").encode("utf-8")).hexdigest()
+                  result = {"selected": ids, "deselected": self.deselected, "sha256": fingerprint}
+                  Path(collection).write_text(json.dumps(result, indent=2) + "\\n")
+                  for node in ids:
+                      print("ACTUAL_COLLECTED " + node, flush=True)
+                  for node in self.deselected:
+                      print("ACTUAL_DESELECTED " + node, flush=True)
+                  print("ACTUAL_SELECTED_SET_SHA256 " + fingerprint, flush=True)
+                  if not ids or len(ids) != len(set(ids)) or not all(node.startswith(selector + "::") for node in ids):
+                      pytest.exit("Exact focused collection mismatch", returncode=4)
+                  if len(self.deselected) != len(set(self.deselected)) or set(ids) & set(self.deselected):
+                      pytest.exit("Duplicate or overlapping deselected ID", returncode=4)
+                  if len(ids) != spec["count"] or fingerprint != spec["sha256"] or len(self.deselected) != spec["deselected"]:
+                      pytest.exit("Historical selected-set or deselection count mismatch", returncode=4)
+                  if marks and self.deselected != [selector + "::test_local_host_control_is_separate_and_survives_multiple_bounded_requests"]:
+                      pytest.exit("Unexpected native held ID", returncode=4)
+          args = ["-q", "-rA", selector, "--junitxml=" + junit]
+          if marks:
+              args += ["-m", marks]
+          sys.exit(pytest.main(args, plugins=[Receipt()]))
+          """
+          results = []
+          for i, spec in enumerate(groups, 1):
+              selector, label = spec["selector"], spec["label"]
+              filename = label.replace("/", "-")
+              junit = report / f"{filename}.xml"
+              collection = report / f"{filename}-collection.json"
+              raw_log = report / f"{filename}.log"
+              marks = marker if label == "38-07/generic-host" else ""
+              group_env = dict(env, ASTRID_CI_JOB="lanes-integration" if marks else "unit-shard-ubuntu-latest")
+              command = [sys.executable, "-c", runner, selector, str(junit), str(collection), json.dumps(spec), marks]
+              print("FOCUSED_SELECTOR " + label + " " + selector, flush=True)
+              with raw_log.open("w", encoding="utf-8") as out:
+                  p = subprocess.Popen(command, env=group_env, stdout=subprocess.PIPE,
+                                       stderr=subprocess.STDOUT, text=True, errors="replace")
+                  assert p.stdout is not None
+                  for line in p.stdout:
+                      out.write(line)
+                      print(line, end="", flush=True)
+                  rc = p.wait()
+                  out.write(f"\nEXIT={rc}\n")
+              row = {"group": label, "selector": selector, "exit": rc, "cases": [], "counts": {},
+                     "proof_failure": True, "collected": [], "deselected": []}
+              try:
+                  record = json.loads(collection.read_text())
+                  row["collected"] = record["selected"]
+                  row["deselected"] = record["deselected"]
+                  row["selected_sha256"] = record["sha256"]
+                  row["historical_set_match"] = (record["sha256"] == spec["sha256"] and
+                                                  len(row["collected"]) == spec["count"] and
+                                                  len(row["deselected"]) == spec["deselected"])
+                  cases = ET.parse(junit).getroot().findall(".//testcase")
+                  expected_class = selector[:-3].replace("/", ".")
+                  for case in cases:
+                      status = ("error" if case.find("error") is not None else "failed" if case.find("failure") is not None
+                                else "skipped" if case.find("skipped") is not None else "passed")
+                      entry = {"classname": case.get("classname"), "name": case.get("name"), "status": status}
+                      row["cases"].append(entry)
+                      print(f"RAW_ID {label} {entry['classname']}::{entry['name']} {status}", flush=True)
+                  counts = collections.Counter(entry["status"] for entry in row["cases"])
+                  expected = collections.Counter(node.split("::", 1)[1] for node in row["collected"])
+                  actual = collections.Counter(entry["name"] for entry in row["cases"])
+                  row["counts"] = dict(counts)
+                  row["collection_count"] = len(row["collected"])
+                  row["deselected_count"] = len(row["deselected"])
+                  row["exact_id_match"] = expected == actual and all(e["classname"] == expected_class for e in row["cases"])
+                  row["proof_failure"] = bool(rc or not cases or not row["exact_id_match"] or not row["historical_set_match"] or counts["failed"] or counts["error"] or counts["skipped"])
+              except (OSError, ET.ParseError, ValueError, KeyError) as exc:
+                  row["receipt_error"] = type(exc).__name__
+              print("GROUP_RESULT " + json.dumps({k:v for k,v in row.items() if k not in ("cases","collected","deselected")}, sort_keys=True), flush=True)
+              results.append(row)
+              (report / "results.json").write_text(json.dumps(results, indent=2) + "\n")
+              if row["proof_failure"]:
+                  print("STOP_AFTER_RED_OR_COLLECTION_MISMATCH " + label, flush=True)
+                  break
+          totals = {}
+          for card in ("38-07", "consistency"):
+              planned = [g for g in groups if g["label"].startswith(card + "/")]
+              actual = [r for r in results if r["group"].startswith(card + "/")]
+              counts = collections.Counter()
+              for row in actual:
+                  counts.update(row["counts"])
+              totals[card] = {"groups": len(actual), "planned_groups": len(planned), "invocation_counts": dict(counts),
+                              "collected": sum(len(r["collected"]) for r in actual),
+                              "deselected": sum(len(r["deselected"]) for r in actual),
+                              "proof_failure": len(actual) != len(planned) or any(r["proof_failure"] for r in actual)}
+              print("CARD_TOTAL " + card + " " + json.dumps(totals[card], sort_keys=True), flush=True)
+          (report / "totals.json").write_text(json.dumps(totals, indent=2) + "\n")
+          sys.exit(int(any(t["proof_failure"] for t in totals.values())))
+          PY
+      - name: Verify tracked sources and pins unchanged after proof
+        if: always()
+        shell: bash
+        working-directory: agent-source
+        run: |
+          set -euo pipefail
+          {
+            test "$(git rev-parse HEAD)" = "$AGENT_SHA"
+            test "$(git rev-parse HEAD^{tree})" = "$AGENT_TREE"
+            test "$(git -C "$ASTRID_RUNTIME_CHECKOUT" rev-parse HEAD)" = "$RUNTIME_SHA"
+            test "$(git -C "$ASTRID_RUNTIME_CHECKOUT" rev-parse HEAD^{tree})" = "$RUNTIME_TREE"
+            git diff --exit-code
+            git -C "$ASTRID_RUNTIME_CHECKOUT" diff --exit-code
+            test -z "$(git status --porcelain --untracked-files=no)"
+            test -z "$(git -C "$ASTRID_RUNTIME_CHECKOUT" status --porcelain --untracked-files=no)"
+            cmp runtime.lock.json astrid/resources/runtime.lock.json
+            test "$(git hash-object runtime.lock.json)" = "1b1fa3abf5a317be439f308557d65a19ecc4fb05"
+            test "$(git hash-object astrid/resources/runtime.lock.json)" = "1b1fa3abf5a317be439f308557d65a19ecc4fb05"
+            echo TRACKED_SOURCE_AND_LOCK_UNCHANGED
+          } 2>&1 | tee "$REPORT_DIR/post-proof.txt"
+      - name: Retain checkout, imports, generator, collection, raw logs and per-ID JUnit
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: p38-07-pinned-proof-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/p38-07-pinned-reports/
+          if-no-files-found: error
