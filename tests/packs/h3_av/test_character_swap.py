@@ -782,10 +782,10 @@ def test_resolved_job_seals_lowering_discriminators_and_reloads(field):
         {"stream": "audio", "duration": 1, "index": 1, "channels": 2},
     ]}}
     if field == "modality":
-        raw["duration"] = "1/24"
+        raw["duration"] = "5/24"
         raw["media"] = [{"id": "clip", "asset": "clip", "role": "timeline",
                          "modality": "video", "at": {"frame": 0}}]
-        measurements["a" * 64]["tracks"] = [{"stream": "video", "duration": "1/24", "index": 0}]
+        measurements["a" * 64]["tracks"] = [{"stream": "video", "duration": "5/24", "index": 0}]
 
     changed = copy.deepcopy(raw)
     if field == "channels":

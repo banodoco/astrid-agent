@@ -10,7 +10,7 @@ import re
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Mapping, TypedDict, cast
+from typing import Any, Mapping, TypedDict
 
 from .engine_facts import facts
 from .timing import frame_index, smallest_h3_run_at_least
@@ -40,7 +40,10 @@ LIMITS = {
     "place": {
         "family": "Output",
         "shared_fields": {"asset": {"required": True}, "at": {"required": True}, "range": {"default": None}},
-        "params": {"modality": {"default": "inferred"}, "hard": {"default": False}},
+        "params": {"modality": {"default": "inferred"}, "hard": {"default": False},
+                   "hold": {"default": "chunk", "values": ["chunk", "frame"], "when": "timeline image",
+                            "source_kind": "astrid_rule", "source_ref": "Plan 68 CC-8",
+                            "frame_warning": "A single exact frame uses soft guidance; a small jump is possible."}},
         "conflicts": [{"pair_kind": "arrangement_limit", "features": ["continuation=true", "media[].edit"], "reason": "a video edit overlaps the continuation prefix", "fix": "Edit the prefix in one job, then continue the result in a second job.", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-2"}],
         "node_requirements": [{'when': 'continuation', 'source': 'ComfyUI-H3-Motion-Context-MultiRef', 'repository': 'https://github.com/seitanism/ComfyUI-H3-Motion-Context-MultiRef.git', 'commit': '361624fb406b63eb6694442eac6c895fc1533a70', 'classes': ['MiniMaxH3AVExtensionController', 'MiniMaxH3AVSourceAudioModeParam', 'MiniMaxH3AVStartModeParam', 'MiniMaxH3AudioVAECompatibility', 'MiniMaxH3CropTo32', 'MiniMaxH3CustomKeyframes', 'MiniMaxH3FinalizeVHSOutput', 'MiniMaxH3GeneratedAVMaskedContext', 'MiniMaxH3LastActiveVHSPreviewBarrier', 'MiniMaxH3ReferenceToVideo', 'MiniMaxH3SigmaShift', 'MiniMaxH3SourceAudioPolicy', 'MiniMaxH3SourceAudioRegenLength', 'MiniMaxH3SourceAudioRegenMask', 'MiniMaxH3StartCanvasSelector', 'MiniMaxH3StartMaskedContext', 'MiniMaxH3StreamLiveExtensionAVToVHS', 'MiniMaxH3Validate24FPSVideo'], 'source_kind': 'astrid_rule', 'source_ref': 'Plan 66 CC-2'}, {'when': 'continuation', 'source': 'ComfyUI-VideoHelperSuite', 'repository': 'https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git', 'commit': '4ee72c065db22c9d96c2427954dc69e7b908444b', 'classes': ['VHS_LoadVideoFFmpeg', 'VHS_VideoCombine'], 'source_kind': 'astrid_rule', 'source_ref': 'Plan 66 CC-2'}],
         "source_kind": "astrid_rule",
@@ -53,7 +56,8 @@ LIMITS = {
         "limits": {
             "continuation_references": {"value": {"image": 2, "video": 0, "audio": 0}, "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"},
             "continuation_canvas": {"value": list(DEFAULT_SIZE), "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"},
-            "timeline_image_frame": {"value": 0, "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"},
+            "timeline_image_frame": {"value": {"min": 0, "max_exclusive": "delivered_frame_count"},
+                                     "source_kind": "astrid_rule", "source_ref": "Plan 68 CC-8"},
         },
     },
     "edit": {
@@ -76,20 +80,31 @@ LIMITS = {
     },
     "guide": {
         "family": "Context",
-        "shared_fields": {},
-        "params": {"guides": {"default": "all conditioning references for generated video; otherwise none"}},
+        "shared_fields": {"asset": {"required": True}, "at": {"required": True}, "range": {"default": None}},
+        "params": {"guides": {"default": "all conditioning references for generated video; otherwise none"},
+                   "role": {"value": "guide", "status": "unavailable",
+                            "fix": "Timed guides are awaiting their compiled proof and recipes."},
+                   "modality": {"default": "inferred"}},
         "conflicts": [],
-        "node_requirements": [],
+        "node_requirements": [{"when": "video_guide", "source_kind": "astrid_rule", "source_ref": "Plan 68 CC-4",
+                               "source": "ComfyUI-VideoHelperSuite", "repository": "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git",
+                               "commit": "4ee72c065db22c9d96c2427954dc69e7b908444b", "classes": ["VHS_LoadVideoFFmpeg"]}],
         "source_kind": "astrid_rule",
         "source_ref": "Plan 66 CC-2",
         "status": "compiles",
         "limits": {
+            "picture_clip_frames": {"value": {"single": [1, 4], "first": 5, "stride": 17},
+                                    "source_kind": "node_schema", "source_ref": "ComfyUI@6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy_extras/nodes_minimax_h3.py#MiniMaxH3AddGuide"},
+            "audio_ticks_per_second": {"value": 40, "source_kind": "node_schema",
+                                       "source_ref": "ComfyUI@6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy_extras/nodes_minimax_h3.py#MiniMaxH3AddGuide"},
         },
     },
     "reference": {
         "family": "Context",
         "shared_fields": {"asset": {"required": True}, "range": {"default": None}},
-        "params": {"modality": {"default": "inferred"}, "audio": {"default": True, "when": "video"}},
+        "params": {"modality": {"default": "inferred"}, "audio": {"default": True, "when": "video"},
+                   "for": {"status": "soft", "description": "Reports the intended character for an occurrence and its soundtrack; write the binding in the prompt. No character routing.",
+                           "source_kind": "astrid_rule", "source_ref": "Plan 116 CS-6"}},
         "conflicts": [],
         "node_requirements": [{"when": "video_reference", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-2", "source": "ComfyUI-VideoHelperSuite", "repository": "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git", "commit": "4ee72c065db22c9d96c2427954dc69e7b908444b", "classes": ["VHS_LoadVideoFFmpeg"]}],
         "source_kind": "astrid_rule",
@@ -117,7 +132,9 @@ LIMITS = {
     "prompt": {
         "family": "Context",
         "shared_fields": {},
-        "params": {"prompt": {"required": True}},
+        "params": {"prompt": {"required": True},
+                   "during": {"status": "soft", "description": "Shot start times are serialized into prompt text; resolved end frames are report evidence, not hard isolation.",
+                              "source_kind": "model_card", "source_ref": "MiniMax-AI/MiniMax-H3@1ce88e916de7c15b63cbaf347642503f9bc21d3d/.agents/skills/h3-prompt-writing/references/ref-en.txt; Plan 116 CS-2 / decision 220"}},
         "conflicts": [],
         "node_requirements": [],
         "source_kind": "astrid_rule",
@@ -128,7 +145,26 @@ LIMITS = {
     },
     "LoRA": {
         "family": "Process",
-        "shared_fields": {"strength": {"default": 1.0}, "phase": {"status": "unavailable", "fix": "Remove settings.adapter.phase.", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-2"}},
+        "shared_fields": {
+            "strength": {"default": 1.0},
+            "phase": {
+                "status": "compiles",
+                "reason": "CPU-proven H3 graph attaches scheduled model-only LoRA hooks through positive CONDITIONING; the shifted MODEL remains the sampler model. Native execution and per-step weights are unverified.",
+                "fix": "Remove settings.adapter.phase to use the static adapter.",
+                "source_kind": "astrid_rule",
+                "source_ref": (
+                    "Plan 116 CS-7, decision 219; CPU graph probe 46526355507; "
+                    "https://github.com/Comfy-Org/ComfyUI/blob/6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy_extras/nodes_hooks.py#L90-L114; "
+                    "https://github.com/Comfy-Org/ComfyUI/blob/6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy_extras/nodes_hooks.py#L338-L359; "
+                    "https://github.com/Comfy-Org/ComfyUI/blob/6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy_extras/nodes_hooks.py#L446-L499; "
+                    "https://github.com/Comfy-Org/ComfyUI/blob/6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy_extras/nodes_hooks.py#L602-L618; "
+                    "https://github.com/Comfy-Org/ComfyUI/blob/6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy/model_base.py#L2141-L2176; "
+                    "https://github.com/Comfy-Org/ComfyUI/blob/6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy/hooks.py#L426-L435; "
+                    "https://github.com/Comfy-Org/ComfyUI/blob/6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy/hooks.py#L501-L533; "
+                    "https://github.com/Comfy-Org/ComfyUI/blob/6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy/sampler_helpers.py#L215-L241"
+                ),
+            },
+        },
         "params": {"id": {"required": True}},
         "conflicts": [{"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "continuation=true"], "reason": "character_swap_v1 does not support continuation", "fix": "Remove settings.adapter or continue the result in a separate job.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "settings.model"], "reason": "settings.adapter requires its supported base model", "fix": "Select the supported settings.model or remove settings.adapter.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "media[].role=timeline with modality=audio"], "reason": "character_swap_v1 does not support an audio-only timeline", "fix": "Remove the adapter or use a supported video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "media[].role=timeline with modality other than video"], "reason": "character_swap_v1 supports at most one video timeline source; separate timeline audio or image anchors are unsupported", "fix": "Remove the adapter or use a single video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "multiple media[].role=timeline videos"], "reason": "character_swap_v1 supports at most one timeline video source", "fix": "Remove the adapter or use a single video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}],
         "node_requirements": [],
@@ -149,13 +185,42 @@ LIMITS = {
     },
     "control": {
         "family": "Process",
-        "shared_fields": {"asset": {"required": True}},
-        "params": {},
+        "shared_fields": {
+            "asset": {"required": True, "description": "Control video covering the whole job after its range trim."},
+            "strength": {"default": 1.0},
+            "phase": {"default": [0, 1], "clock": "denoising_progress"},
+            "mask": {"description": "An edit grant to H3, never a direct noise-mask write."},
+        },
+        "params": {
+            "type": {"required": True, "description": "A supported control type and its pinned patch weights."},
+            "source": {"description": "Optional source video behind the control mask."},
+        },
+        "types": {},
         "conflicts": [],
         "node_requirements": [],
         "source_kind": "astrid_rule",
-        "source_ref": "Plan 66 CC-2",
+        "source_ref": (
+            "Plan 116 CS-5; "
+            "https://github.com/banodoco/astrid-agent/blob/32f2986a93fa79a8fcb1d5655f23770fe60e100c/astrid/packs/runpod/models.lock.json; "
+            "https://huggingface.co/Comfy-Org/MiniMax-H3/blob/e5eb578a89295337b8ff433a035929ce0279e0b6/model_patches/minimax_h3_fun_controlnet_union_pruned_int8_convrot.safetensors; "
+            "https://github.com/Comfy-Org/docs/blob/43e689bd2b390f1fbd0b58dbbf272f7baad82679/tutorials/video/minimax/minimax-h3-fun-controlnet.mdx#L7-L40; "
+            "https://github.com/Comfy-Org/ComfyUI/blob/6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy_extras/nodes_model_patch.py#L272-L312; "
+            "https://github.com/Comfy-Org/ComfyUI/blob/6bfaacc67c2103481e5f0c84d75257cd0581d86a/comfy/ldm/minimax/controlnet.py#L44-L50"
+        ),
         "status": "unavailable",
+        "reason": (
+            "The effective H3 recipe has no Fun ControlNet asset, and loading the published patch "
+            "with the pinned Ref2VA model has not been verified on CPU. Upstream Ref2VA support is documented."
+        ),
+        # Published file metadata is evidence only, not a selected ModelAsset.
+        "weight_candidates": [{
+            "repository": "Comfy-Org/MiniMax-H3",
+            "revision": "e5eb578a89295337b8ff433a035929ce0279e0b6",
+            "path": "model_patches/minimax_h3_fun_controlnet_union_pruned_int8_convrot.safetensors",
+            "sha256": "9c645c0a308c8af361efd43b409710f6f8fec0db297c29503e141a84991fed0c",
+            "size_bytes": 2296635360,
+            "status": "unavailable",
+        }],
         "fix": "Remove the control media item or use a supported reference.",
         "limits": {
         },
@@ -610,19 +675,87 @@ def generation_timing(duration: Fraction | int | float) -> dict[str, Any]:
             "trim_tail_frames": raw - frames, "duration": frames / 24}
 
 
+def still_chunk(frame: int) -> list[int]:
+    """Return the complete H3 1,4,4,4,4 time chunk containing a frame."""
+    if type(frame) is not int or frame < 0:
+        raise ValueError("a still frame must be a non-negative integer")
+    cycle, offset = divmod(frame, 17)
+    first = cycle * 17 if offset == 0 else cycle * 17 + 1 + (offset - 1) // 4 * 4
+    return [first, first + (1 if offset == 0 else 4)]
+
+
+def still_frame_mask(stills: list[Mapping[str, Any]], *, raw_frames: int) -> list[float]:
+    """Keep whole chunk holds, including padding, without freezing frame holds."""
+    if type(raw_frames) is not int or raw_frames < 1:
+        raise ValueError("still mask requires a positive sampled frame count")
+    values = [1.0] * raw_frames
+    for row in stills:
+        frame = row["requested_frame"]
+        chunk = still_chunk(frame)
+        if row.get("snapped_chunk") != chunk or chunk[1] > raw_frames:
+            raise ValueError(f"{row['id']}: still chunk differs from the sampled canvas")
+        if row["hold"] == "chunk":
+            values[chunk[0]:chunk[1]] = [0.0] * (chunk[1] - chunk[0])
+        elif row["hold"] != "frame":
+            raise ValueError(f"{row['id']}: hold must be chunk or frame")
+    return values
+
+
+def bind_still_guides(stills: list[Mapping[str, Any]], bindings: Mapping[str, str]
+                      ) -> tuple[Mapping[str, Any], ...]:
+    """Give frame holds soft context through CC-4's existing ordered guide chain.
+
+    These are builder inputs derived from exact occurrences. They are never
+    additional authored guide occurrences or additional reference slots.
+    """
+    return tuple({"occurrence": row["occurrence"], "id": row["id"],
+                  "modality": "image", "status": "soft", "binding": bindings[row["occurrence"]],
+                  "requested_at": row["requested_at"], "resolved_frame": row["requested_frame"],
+                  "source_range": [row["source_offset"], row["source_offset"] + 1],
+                  "retained_image_frames": 1, "audio_crop": None}
+                 for row in stills if row["hold"] == "frame")
+
+
+def serialize_prompt(prompt: str | list[Mapping[str, Any]]) -> str:
+    """Lower resolved 24-fps shot spans once, following the pinned H3 prompt guide.
+
+    The opening shot has no timestamp; later start times strictly increase.
+    End frames stay in the sealed job, not in the model's soft prompt syntax.
+    """
+    if isinstance(prompt, str):
+        return prompt
+    groups: dict[int, list[str]] = {}
+    for segment in sorted(prompt, key=lambda row: row["interval"][0]):
+        groups.setdefault(segment["interval"][0], []).append(segment["text"])
+    shots: list[str] = []
+    if 0 not in groups:
+        shots.append("[Shot 1] No opening is specified.")
+    for frame, texts in groups.items():
+        prefix = f"[Shot {len(shots) + 1}]"
+        if frame:
+            # Convert exact frame ticks to nearest millisecond without floats.
+            milliseconds = (frame * 1000 + 12) // 24
+            minutes, remainder = divmod(milliseconds, 60_000)
+            seconds, millis = divmod(remainder, 1000)
+            prefix += f" At {minutes:02d}:{seconds:02d}.{millis:03d},"
+        shots.append(prefix + " " + "; ".join(texts))
+    return "\n".join(shots)
+
+
 @dataclass(frozen=True)
 class GenerationInputs:
     canvas: Mapping[str, Any]
     placed: tuple[Mapping[str, Any], ...]
     grants: tuple[Mapping[str, Any], ...]
     conditioning: tuple[Mapping[str, Any], ...]
-    prompt: str
+    prompt: str | list[Mapping[str, Any]]
     model: Mapping[str, Any]
     sampling: Mapping[str, Any]
     passes: tuple[Mapping[str, Any], ...] = ()
     branches: tuple[Mapping[str, Any], ...] = ()
     contribution_snapshot: Mapping[str, Any] | None = None
     socket_assembly: Mapping[str, Any] | None = None
+    guides: tuple[Mapping[str, Any], ...] = ()
 
 
 
@@ -833,8 +966,11 @@ def prepare_socket_assembly(snapshot: Any, job: Mapping[str, Any], *,
     from .timing import convert_clock_parameter, validate_loop_time_map
 
     document = snapshot.as_dict()
+    lowerings: list[dict[str, Any]] = []
+    mask_claims: list[dict[str, Any]] = []
+    parameters_by_owner: dict[str, Any] = {}
     assembly = {'arrangement': arrangement, 'frame_map': list(frame_map),
-                'lowerings': [], 'mask_claims': [], 'parameters': {},
+                'lowerings': lowerings, 'mask_claims': mask_claims, 'parameters': parameters_by_owner,
                 'receipt_labels': _socket_receipt_labels(snapshot)}
     branches = _branch_specs(job.get('branches', ()))
     branch_ids = {row.get('id', f'branch-{index}') for index, row in enumerate(branches)}
@@ -866,7 +1002,7 @@ def prepare_socket_assembly(snapshot: Any, job: Mapping[str, Any], *,
                     canvas_frames=job['canvas']['frames'], frame_map=frame_map,
                     kept_frames=kept_frames, kept_audio_samples=kept_audio_samples,
                     path=f'{owner}.parameters.{name}')
-        assembly['parameters'][owner] = parameters
+        parameters_by_owner[owner] = parameters
         for record in fields.get('lowerings', ()):
             if record.get('branch') is not None and record['branch'] not in branch_ids:
                 raise ValueError(f"{owner}.{record['id']}: selected branch is absent")
@@ -888,7 +1024,7 @@ def prepare_socket_assembly(snapshot: Any, job: Mapping[str, Any], *,
                     resolved[port] = {'value': value}
                 else:
                     resolved[port] = dict(binding)
-            cast(list, assembly['lowerings']).append({**record, 'provider': owner,
+            lowerings.append({**record, 'provider': owner,
                 'node_id': f"socket_{owner.replace('_', '__').replace('.', '_')}_{record['id']}",
                 'inputs': resolved, 'ports': dict(fields['ports'])})
         for claim in fields.get('mask_claims', ()):
@@ -901,7 +1037,7 @@ def prepare_socket_assembly(snapshot: Any, job: Mapping[str, Any], *,
                 strength = parameters[strength]
             if isinstance(strength, bool) or not isinstance(strength, (int, float)) or not 0 <= strength <= 1:
                 raise ValueError(f'{owner}: mask strength must be between zero and one')
-            cast(list, assembly['mask_claims']).append({'provider': owner, 'stream': claim['stream'],
+            mask_claims.append({'provider': owner, 'stream': claim['stream'],
                 'interval': parameters[claim['during']], 'strength': strength})
     return assembly
 
@@ -971,6 +1107,93 @@ def _socket_mask(assembly: Mapping[str, Any], stream: str, *, frames: int,
                 channel='red', _id=f'socket_mask_{stream}').out('MASK')
 
 
+def guide_crop(modality: str, frame: int, source_range: list[int], delivered_frames: int,
+               *, label: str) -> dict[str, Any]:
+    """Measure a guide against the delivered canvas, not the rounded sample tail.
+
+    Source ranges are half-open native picture frames or 48 kHz PCM samples.
+    A PCM trim is bounded to whole 40 Hz audio-latent ticks; no decoded
+    adherence or exact output is claimed by this calculation.
+    """
+    if (type(frame) is not int or not 0 <= frame < delivered_frames):
+        if modality == "audio":
+            raise ValueError(f"{label}: guide starts past the delivered audio track or before zero")
+        raise ValueError(f"{label}: guide frame is outside the delivered canvas")
+    if (not isinstance(source_range, list) or len(source_range) != 2
+            or any(type(t) is not int for t in source_range)
+            or not 0 <= source_range[0] < source_range[1]):
+        raise ValueError(f"{label}: guide requires a measured source interval")
+    count = source_range[1] - source_range[0]
+    if modality == "audio":
+        ticks = LIMITS["guide"]["limits"]["audio_ticks_per_second"]["value"]
+        remaining = round(Fraction(delivered_frames * ticks, 24)) - Fraction(frame * ticks, 24)
+        available_ticks = remaining.numerator // remaining.denominator
+        if available_ticks < 1:
+            raise ValueError(f"{label}: guide starts past the delivered audio track")
+        samples_per_tick = 48000 // ticks
+        retained_samples = min(count, available_ticks * samples_per_tick)
+        return {"retained_image_frames": None,
+                "audio_crop": {"source_samples": count, "retained_samples": retained_samples,
+                               "remaining_ticks": available_ticks,
+                               "max_retained_ticks": min(available_ticks, (count + samples_per_tick - 1) // samples_per_tick),
+                               "cropped": retained_samples < count}}
+    if modality not in {"image", "video"}:
+        raise ValueError(f"{label}: guide modality must be image, video or audio")
+    if modality == "image" and count != 1:
+        raise ValueError(f"{label}: image guide must be a single still")
+    lattice = LIMITS["guide"]["limits"]["picture_clip_frames"]["value"]
+    retained = 1 if count < lattice["first"] else lattice["first"] + ((count - lattice["first"]) // lattice["stride"]) * lattice["stride"]
+    if frame + retained > delivered_frames:
+        raise ValueError(f"{label}: {retained}-frame guide clip at frame {frame} would overrun the delivered canvas")
+    return {"retained_image_frames": retained, "audio_crop": None}
+
+
+def chain_guides(wf, guides, positive, latent, video_vae, audio_vae):
+    """Lower ordered timed soft guides, sharing the same target latent."""
+    from vibecomfy.nodes.core import LoadAudio, LoadImage, TrimAudioDuration
+    from vibecomfy.nodes.videohelpersuite import VHS_LoadVideoFFmpeg
+    from vibecomfy.templates import node
+
+    for index, guide in enumerate(guides):
+        binding = guide["binding"]
+        modality = guide["modality"]
+        if modality == "image":
+            loader = LoadImage(image="", _id=binding)
+            field = "image"
+            media = loader.out("IMAGE")
+        elif modality == "video":
+            field = "video"
+            loader = VHS_LoadVideoFFmpeg(
+                custom_height=0, custom_width=0, force_rate=24, format="AnimateDiff",
+                frame_load_cap=guide["retained_image_frames"],
+                start_time=guide["source_range"][0] / 24, video="",
+                videopreview={"hidden": False, "paused": False, "params": {}, "muted": False},
+                _id=binding)
+            media = loader.out("IMAGE")
+        elif modality == "audio":
+            field = "audio"
+            loader = LoadAudio(audio="", _id=binding)
+            media = TrimAudioDuration(audio=loader.out("audio"),
+                                      start_index=guide["source_range"][0] / 48000,
+                                      duration=guide["audio_crop"]["retained_samples"] / 48000).out("AUDIO")
+        else:
+            raise ValueError(f"unsupported timed guide modality {modality!r}")
+        wf.register_input(binding, binding, field, "", type="CHOICE", default="", required=True, media_semantics=modality)
+        if modality == "audio":
+            guide_inputs = {"audio": media, "audio_vae": audio_vae}
+            names, types = ["audio", "audio_vae"], ["AUDIO", "VAE"]
+        else:
+            guide_inputs = {"image": media, "vae": video_vae}
+            names, types = ["image", "vae"], ["IMAGE", "VAE"]
+        positive = node("MiniMaxH3AddGuide", _id=f"timed_guide_{index}", _outputs=("positive",),
+                        _native_ports={"native_input_names": ["positive", "latent", "frame_idx", *names],
+                                       "native_input_types": ["CONDITIONING", "LATENT", "INT", *types],
+                                       "native_output_names": ["positive"], "native_output_types": ["CONDITIONING"]},
+                        positive=positive, latent=latent, frame_idx=guide["resolved_frame"],
+                        **guide_inputs).out("positive")
+    return positive
+
+
 def build_generation_workflow(inputs: GenerationInputs):
     """Build ordinary H3 nodes and one muxed sink, ready for canonical emission.
 
@@ -992,11 +1215,37 @@ def build_generation_workflow(inputs: GenerationInputs):
     sockets = inputs.socket_assembly or {}
     if any(branch["encoder"] == "FirstFrame" for branch in branches) and (len(references) != 1 or video_references or audio_references):
         raise ValueError("FirstFrame requires exactly one image and no video or audio references")
-    prompt = inputs.prompt
+    prompt = serialize_prompt(inputs.prompt)
     frames = inputs.canvas["frames"]
     model = inputs.model["base"]
     adapter = inputs.model.get("adapter")
+    # Do not silently flatten a phased adapter to a full-pass MODEL patch if
+    # an internal caller bypasses public request admission.
+    phase = LIMITS["LoRA"]["shared_fields"]["phase"]
+    adapter_phase = None
+    if adapter is not None and "phase" in adapter:
+        if phase["status"] != "compiles":
+            raise ValueError("settings.adapter.phase is unavailable; " + phase["fix"])
+        adapter_phase = adapter["phase"]
+        if (not isinstance(adapter_phase, list) or len(adapter_phase) != 2
+                or any(type(endpoint) not in (int, float) for endpoint in adapter_phase)
+                or not 0 <= adapter_phase[0] < adapter_phase[1] <= 1):
+            raise ValueError("settings.adapter.phase is unavailable; expected a numeric [start, end] with 0 <= start < end <= 1")
+        try:
+            from vibecomfy.nodes.core import (
+                ConditioningSetProperties,
+                CreateHookKeyframe,
+                CreateHookLoraModelOnly,
+                SetHookKeyframes,
+            )
+        except ImportError as exc:
+            raise ValueError("settings.adapter.phase is unavailable; pinned hook route is absent. " + phase["fix"]) from exc
+        if not all(callable(kind) for kind in (ConditioningSetProperties, CreateHookKeyframe, CreateHookLoraModelOnly, SetHookKeyframes)):
+            raise ValueError("settings.adapter.phase is unavailable; pinned hook route is absent. " + phase["fix"])
     adapter_strength = adapter["strength"] if adapter else None
+    if adapter:
+        # Preserve the mapping access; model selection owns the digest value.
+        adapter.get("sha256", CHARACTER_SWAP_SHA256)
     steps = inputs.sampling["steps"]
     seed = inputs.sampling["seed"]
     sampler = inputs.sampling.get("sampler", "res_multistep")
@@ -1084,7 +1333,7 @@ def build_generation_workflow(inputs: GenerationInputs):
                 {"slug": "ComfyUI-VideoHelperSuite", "source": "git",
                  "url": video_helper.repository,
                  "commit": video_helper.revision,
-                 "classes": (["VHS_LoadVideoFFmpeg"] if video_references or masked_edit else []) + ["VHS_VideoCombine"]},
+                 "classes": (["VHS_LoadVideoFFmpeg"] if video_references or masked_edit or any(row["modality"] == "video" for row in inputs.guides) else []) + ["VHS_VideoCombine"]},
             ],
         },
     )
@@ -1110,7 +1359,7 @@ def build_generation_workflow(inputs: GenerationInputs):
             loaded = _apply_socket_lowerings(sockets, 'model', {'model': unet.out('MODEL')}, anchor='loaded')['model']
             attention = node("ModelAttentionBackend", _outputs=("MODEL",), model=loaded, attention="comfy kitchen attention")
             upstream = attention.out("MODEL")
-            if adapter_strength is not None:
+            if adapter_strength is not None and adapter_phase is None:
                 character_swap = LoraLoaderModelOnly(
                     model=upstream, lora_name=CHARACTER_SWAP_FILENAME,
                     strength_model=adapter_strength, _id="character_swap",
@@ -1341,10 +1590,34 @@ def build_generation_workflow(inputs: GenerationInputs):
             schedule = BasicScheduler(model=sampling_model, scheduler=scheduler, steps=steps, denoise=1.0, _id="schedule")
             selected = KSamplerSelect(sampler_name=sampler, _id="sampler")
             noise = RandomNoise(noise_seed=seed, _id="noise")
-            guider = BasicGuider(model=sampling_model, conditioning=state["positive"])
+            positive = chain_guides(wf, inputs.guides, state["positive"], state["target"].out("LATENT"),
+                                    state["video_vae"].out("VAE"), state["audio"].out("audio_vae"))
+            if adapter_phase is not None:
+                start, end = adapter_phase
+                hook = CreateHookLoraModelOnly(
+                    lora_name=CHARACTER_SWAP_FILENAME, strength_model=adapter_strength, _id="character_swap_hook",
+                )
+                # Native keyframes are on the model's denoising-percent clock.
+                # At zero the hook is off unless the requested interval starts there.
+                # The end keyframe switches off; actual sampling steps follow
+                # ComfyUI's native guaranteed-step semantics.
+                initial = {}
+                if start > 0:
+                    off = CreateHookKeyframe(start_percent=0.0, strength_mult=0.0, _id="character_swap_phase_initial")
+                    initial["prev_hook_kf"] = off.out("HOOK_KF")
+                on = CreateHookKeyframe(start_percent=start, strength_mult=1.0, _id="character_swap_phase_start", **initial)
+                end_key = CreateHookKeyframe(start_percent=end, strength_mult=0.0, prev_hook_kf=on.out("HOOK_KF"),
+                                             _id="character_swap_phase_end")
+                scheduled = SetHookKeyframes(hooks=hook.out("HOOKS"), hook_kf=end_key.out("HOOK_KF"),
+                                            _id="character_swap_phase_schedule")
+                conditioned = ConditioningSetProperties(cond_NEW=positive, hooks=scheduled.out("HOOKS"),
+                                                        strength=1.0, set_cond_area="default",
+                                                        _id="character_swap_phase_conditioning")
+                positive = conditioned.out("CONDITIONING")
+            guider = BasicGuider(model=sampling_model, conditioning=positive)
             sampler_output = _apply_socket_lowerings(sockets, 'sampler_wrap', {'sampler': selected.out('SAMPLER')})['sampler']
             guider_output = _apply_socket_lowerings(sockets, 'guider',
-                {'model': sampling_model, 'conditioning': state['positive'], 'guider': guider.out('GUIDER')})['guider']
+                {'model': sampling_model, 'conditioning': positive, 'guider': guider.out('GUIDER')})['guider']
             if any(row['socket'] == 'loop' for row in sockets.get('lowerings', ())):
                 sampled = _apply_socket_lowerings(sockets, 'loop', {'guider': guider_output,
                     'sampler': sampler_output, 'latent': sampling_latent,
