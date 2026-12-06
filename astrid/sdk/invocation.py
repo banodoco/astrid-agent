@@ -752,15 +752,9 @@ def _validate_timeline_visualize_inputs(
         inspection_options(values)
     except ValueError as exc:
         raise CapabilityValidationError(str(exc)) from exc
-    # The paired rendered filmstrip is the only public timeline visualization
-    # surface.  The former structural diagram and frozen-object navigation
-    # route were removed; all review navigation is render-scoped (range,
-    # timestamp, shot, clip, asset, track, and density).
-    view = values.get("view", "filmstrip")
-    if view not in {"filmstrip", "contact", "motion"}:
-        raise CapabilityValidationError(
-            "view must be filmstrip, contact or motion; the structural timeline view was removed"
-        )
+    view = values.get("view") or "contact"
+    if view not in {"contact", "motion"}:
+        raise CapabilityValidationError("view must be contact or motion")
     removed = [
         name for name in ("all", "from_view", "focus", "refresh_root", "layout", "filmstrip", "scope")
         if values.get(name) not in (None, "", False, [])

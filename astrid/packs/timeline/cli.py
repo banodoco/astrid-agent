@@ -41,7 +41,7 @@ parallel product store):
 - ``diff`` — exact canonical revision comparisons or explicit legacy version diffs (read).
 - ``visualize`` — the single public native timeline visualization operation
   (the default captures composed frames from the saved revision with
-  synchronized input lanes; ``--mode inputs`` is the render-free declared-input view).
+  optional time-aligned information strips).
 - ``render`` — version-pinned kernel timeline render through the explicit
   ``rendering.render`` `timeline_ref` mode.
 
@@ -2071,7 +2071,7 @@ def _visualization_navigation_help(
         return [str(value)] if value not in (None, "") else []
 
     def base(*, components: bool = True, sampling: bool = True, resolution: bool = True) -> list[str]:
-        argv = identity + ["--view", str(inputs.get("view") or "filmstrip")]
+        argv = identity.copy()
         if components:
             shown = tokens(inputs.get("show"))
             hidden = tokens(inputs.get("hide"))
@@ -2118,28 +2118,13 @@ def _visualization_navigation_help(
 
     # Build replacement commands from a clean base so mutually-exclusive
     # selectors (show/hide, every/every-frames, range/at) never duplicate.
-    input_only = base(components=False, sampling=True, resolution=False) + [
-        "--show", "inputs", "--hide", "output"
-    ]
     clean = base(sampling=False, resolution=False)
     zoom_detail = [] if inputs.get("detail") else ["--detail"]
     pages = outputs.get("pages")
     primary_page = pages[0] if isinstance(pages, list) and pages else outputs.get("png")
     manifest_ref = outputs.get("manifest_path") or "MANIFEST"
     inspect_base = [*astrid_command, "timelines", "inspect", "--manifest", str(manifest_ref)]
-    output_components = outputs.get("components")
-    if not isinstance(output_components, (list, tuple)):
-        surface = outputs.get("static_surface")
-        output_components = surface.get("components") if isinstance(surface, Mapping) else None
-    effective_components = tokens(output_components)
-    paired = (
-        "output" in effective_components and "inputs" in effective_components
-    ) or (
-        not inputs.get("show") and not inputs.get("hide")
-    )
     page_status = None
-    if paired and isinstance(pages, list) and len(pages) > 1:
-        page_status = f"Paired view generated {len(pages)} bite-sized pages; open them in numbered order."
     show_range = _visualization_show_range(inputs=inputs, outputs=outputs)
     show_selectors = [
         [flag, str(inputs[name])]
@@ -2181,7 +2166,7 @@ def _visualization_navigation_help(
         "status": page_status,
         "keyboard": [
             "Open the primary PNG page for visual inspection; use the bounded inspect command for exact card, placement, lane, or timing lookup.",
-            "Use the rerun commands below to zoom, change sampling intervals, or narrow to input lanes.",
+            "Use the rerun commands below to zoom, change sampling intervals, or add information strips.",
         ],
         "filters": [
             "Use Shot, Track, From/To, Samples, and Density by rerunning with the matching flags.",
@@ -2197,7 +2182,6 @@ def _visualization_navigation_help(
             "interval_frames": shlex.join(clean + ["--every-frames", "12"]),
             "exact_frame": shlex.join(clean + ["--frame", "FRAME"]),
             "resolution": shlex.join(base(resolution=False) + ["--resolution", "960x540"]),
-            "inputs_only": shlex.join(input_only),
             "pages": shlex.join(clean + ["--columns", "5", "--page-size", "10"]),
             "inspect_summary": shlex.join(inspect_base + ["--section", "summary"]),
             "inspect_cards": shlex.join(inspect_base + ["--section", "cards"]),
@@ -2209,7 +2193,6 @@ def _visualization_navigation_help(
             "--range uses a half-open START..END seconds window.",
             "--every and --every-frames are mutually exclusive.",
             "--columns/--page-size change static layout; --track narrows input lanes.",
-            "paired output+inputs pages show one row by default (five cards across); use --columns 6 for six across, or pass --page-size N explicitly for a denser two-row page.",
         ],
     }
 

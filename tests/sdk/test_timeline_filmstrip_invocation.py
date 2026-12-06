@@ -18,7 +18,7 @@ def test_filmstrip_preflight_supports_intersecting_filters(monkeypatch):
         return {'mode': 'filmstrip'}
     monkeypatch.setattr('astrid.sdk.timeline_filmstrip.prepare_filmstrip', prepare)
     result = invocation._validate_timeline_visualize_inputs(
-        {'view': 'filmstrip', 'shot': 'shot1', 'clip': 'clip1', 'asset': 'a'},
+        {'view': 'contact', 'shot': 'shot1', 'clip': 'clip1', 'asset': 'a'},
         project='p', _client='runtime')
     assert result['mode'] == 'filmstrip'
     assert received['shot'] == 'shot1'
@@ -42,7 +42,7 @@ def test_visualize_preflight_defaults_to_filmstrip(monkeypatch):
 def test_caller_cannot_supply_authority():
     with pytest.raises(CapabilityValidationError, match='host-owned'):
         invocation._validate_timeline_visualize_inputs(
-            {'view': 'filmstrip', 'filmstrip_authority': '{}'}, project='p')
+            {'view': 'contact', 'filmstrip_authority': '{}'}, project='p')
 
 
 def test_filmstrip_cache_parent_is_project_namespaced(tmp_path, monkeypatch):
@@ -175,9 +175,10 @@ def test_bundle_rehydration_exposes_verified_audio_and_media(tmp_path):
         shutil.rmtree(Path(manifest).parent)
 
 
-def test_structural_view_is_removed():
-    with pytest.raises(CapabilityValidationError, match='structural timeline view was removed'):
-        invocation._validate_timeline_visualize_inputs({'view': 'structure'}, project='p')
+@pytest.mark.parametrize('view', ['structure', 'filmstrip'])
+def test_structural_and_paired_filmstrip_views_are_removed(view):
+    with pytest.raises(CapabilityValidationError, match='view must be contact or motion'):
+        invocation._validate_timeline_visualize_inputs({'view': view}, project='p')
 
 
 def test_structural_navigation_options_are_removed():
@@ -187,7 +188,7 @@ def test_structural_navigation_options_are_removed():
 
 def test_invalid_sampling_rejected_before_runtime():
     with pytest.raises(CapabilityValidationError, match='positive'):
-        invocation._validate_timeline_visualize_inputs({'view': 'filmstrip', 'every_frames': 0}, project='p')
+        invocation._validate_timeline_visualize_inputs({'view': 'contact', 'every_frames': 0}, project='p')
 
 
 @pytest.mark.parametrize("address", [{"frame": 29}, {"at": 0.5}, {"range": "0.5..1.5"}])
@@ -209,7 +210,7 @@ def test_out_of_range_render_frame_is_a_sdk_validation_error_before_admission(mo
 
     with pytest.raises(CapabilityValidationError, match=r'render that range, or ask for a time inside it'):
         invocation._validate_timeline_visualize_inputs(
-            {'view': 'filmstrip', 'render_run': 'run-1', **address}, project='p')
+            {'view': 'motion', 'render_run': 'run-1', **address}, project='p')
 
 
 @pytest.mark.parametrize("address", [
@@ -233,7 +234,7 @@ def test_sdk_preflight_accepts_decimal_values_at_render_boundaries(monkeypatch, 
     )
 
     invocation._validate_timeline_visualize_inputs(
-        {'view': 'filmstrip', 'render_run': 'run-1', **address}, project='p')
+        {'view': 'motion', 'render_run': 'run-1', **address}, project='p')
 
 
 def test_sdk_preflight_rejects_decimal_timestamp_at_exclusive_render_end(monkeypatch):
@@ -254,4 +255,4 @@ def test_sdk_preflight_rejects_decimal_timestamp_at_exclusive_render_end(monkeyp
 
     with pytest.raises(CapabilityValidationError, match='outside the rendered range'):
         invocation._validate_timeline_visualize_inputs(
-            {'view': 'filmstrip', 'render_run': 'run-1', 'at': 6.6}, project='p')
+            {'view': 'motion', 'render_run': 'run-1', 'at': 6.6}, project='p')
