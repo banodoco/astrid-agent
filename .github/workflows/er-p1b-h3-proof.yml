@@ -150,8 +150,63 @@ jobs:
             echo "ComfyUI: $(git -C "$ASTRID_TEST_COMFY_SOURCE" rev-parse HEAD)"
           } | tee "$RUNNER_TEMP/er-p1b-receipt/source-revisions.txt" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Apply the exact reviewed venue helper patch
+        id: venue-patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          candidate="e6f995b30ea03cb70675a940cc22e8f3d16d5302"
+          helper_commit="f39d9f5cb5616a3a4db2718b49c6af6c8d3b87b7"
+          helper_blob="97e0f3336ae3f7af1065de6dbc6d0ad9764a2e23"
+          git fetch --no-tags --depth=1 origin "$helper_commit"
+          test "$(git rev-parse HEAD)" = "$candidate"
+          test "$(git show -s --format=%P "$helper_commit")" = "$candidate"
+          test "$(git diff-tree --no-commit-id --name-only -r "$helper_commit")" = "tests/helpers/h3_native_engine.py"
+          test "$(git rev-parse "$helper_commit:tests/helpers/h3_native_engine.py")" = "$helper_blob"
+          git show "$helper_commit:tests/helpers/h3_native_engine.py" > tests/helpers/h3_native_engine.py
+          test "$(git hash-object tests/helpers/h3_native_engine.py)" = "$helper_blob"
+          test "$(git diff --name-only HEAD)" = "tests/helpers/h3_native_engine.py"
+          git diff --exit-code HEAD -- astrid
+          printf '%s\n' "$helper_commit" > "$RUNNER_TEMP/er-p1b-receipt/venue-helper.commit"
+          printf '%s\n' "$helper_blob" > "$RUNNER_TEMP/er-p1b-receipt/venue-helper.blob"
+          {
+            echo "Venue helper commit: $helper_commit"
+            echo "Venue helper blob: $helper_blob"
+            echo "Venue helper diff path: tests/helpers/h3_native_engine.py"
+          } | tee "$RUNNER_TEMP/er-p1b-receipt/venue-helper.txt" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run the focused CPU venue helper regression
+        id: venue-fix
+        if: success() && steps.venue-patch.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset RUNPOD_API_KEY RUNPOD_AI_API_KEY RUNPOD_HTTPS_TOKEN ASTRID_TESTS_ALLOW_LIVE_RUNPOD
+          receipt="$RUNNER_TEMP/er-p1b-receipt"
+          set +e
+          python -m pytest -vv -rA tests/helpers/h3_native_engine.py::test_prepare_outer_service_preserves_profile_launch_flags \
+            --basetemp "$RUNNER_TEMP/er-p1b-venue-fix" --junitxml="$receipt/venue-helper.junit.xml" 2>&1 | tee "$receipt/venue-helper.log"
+          statuses=("${PIPESTATUS[@]}")
+          set -e
+          printf '%s\n' "${statuses[0]}" > "$receipt/venue-helper.exit"
+          test "$(git diff --name-only HEAD)" = "tests/helpers/h3_native_engine.py"
+          git diff --exit-code HEAD -- astrid
+          test "$(git hash-object tests/helpers/h3_native_engine.py)" = "97e0f3336ae3f7af1065de6dbc6d0ad9764a2e23"
+          test "${statuses[1]}" -eq 0
+          test "${statuses[0]}" -eq 0
+          python - "$receipt/venue-helper.junit.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          cases = ET.parse(sys.argv[1]).getroot().findall(".//testcase")
+          assert len(cases) == 1
+          case = cases[0]
+          assert case.get("name") == "test_prepare_outer_service_preserves_profile_launch_flags"
+          assert all(case.find(tag) is None for tag in ("skipped", "failure", "error"))
+          PY
+
       - name: Run the source-only patch regression with provider access disabled
         id: preflight
+        if: success() && steps.venue-fix.outcome == 'success'
         shell: bash
         env:
           ASTRID_CI_JOB: unit-shard-ubuntu-latest
@@ -176,7 +231,9 @@ jobs:
           statuses=("${PIPESTATUS[@]}")
           set -e
           printf '%s\n' "${statuses[0]}" > "$receipt/preflight.exit"
-          git diff --exit-code HEAD -- astrid tests
+          test "$(git diff --name-only HEAD)" = "tests/helpers/h3_native_engine.py"
+          git diff --exit-code HEAD -- astrid
+          test "$(git hash-object tests/helpers/h3_native_engine.py)" = "97e0f3336ae3f7af1065de6dbc6d0ad9764a2e23"
           test "${statuses[1]}" -eq 0
           test "${statuses[0]}" -eq 0
           python - "$receipt/preflight.junit.xml" <<'PY'
@@ -190,7 +247,7 @@ jobs:
           PY
 
       - name: Run only the video/h3 selector with provider access disabled
-        if: success() && steps.preflight.outcome == 'success'
+        if: success() && steps.venue-fix.outcome == 'success' && steps.preflight.outcome == 'success'
         shell: bash
         run: |
           set -euo pipefail
@@ -203,13 +260,15 @@ jobs:
           rc=${PIPESTATUS[0]}
           set -e
           printf '%s\n' "$rc" > "$receipt/selector.exit"
-          git diff --exit-code HEAD -- astrid tests
+          test "$(git diff --name-only HEAD)" = "tests/helpers/h3_native_engine.py"
+          git diff --exit-code HEAD -- astrid
+          test "$(git hash-object tests/helpers/h3_native_engine.py)" = "97e0f3336ae3f7af1065de6dbc6d0ad9764a2e23"
           exit "$rc"
       - name: Retain the exact source and selector receipt
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: er-p1b-patches-e6f995b3-${{ github.run_id }}
+          name: er-p1b-corrected-wrapper-e6f995b3-${{ github.run_id }}
           path: ${{ runner.temp }}/er-p1b-receipt/
           if-no-files-found: warn
           retention-days: 7
