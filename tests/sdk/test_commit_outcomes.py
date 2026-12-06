@@ -128,6 +128,97 @@ def test_typed_movement_requires_distinct_complete_head_pair():
             WorkspaceClientError(503, 'protocol_error', 'unavailable', details), body) == 'unknown'
 
 
+@pytest.mark.parametrize("outcome", ["refused", "moved"])
+def test_generated_503_terminal_claim_keeps_exact_flight(connected, monkeypatch, outcome):
+    import copy
+    from tests.sdk.test_timeline_open_commit_v2 import opened
+
+    tl = opened(connected)
+    _, generated, path = connected
+    evaluations, snapshots = [], []
+    original = generated.commit_timeline
+
+    def send(*args, **kwargs):
+        snapshots.append(path.read_bytes())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(generated, 'commit_timeline', send)
+    details = {'outcome': outcome}
+    if outcome == 'moved':
+        details.update(status='conflict', base=copy.deepcopy(generated.head),
+                       current={'revision_id': 'other', 'publication_id': 'pub-other'})
+    generated.refusal = ApiError(503, 'internal_error', 'unavailable', details=details)
+
+    def edit(working):
+        evaluations.append(1)
+        working.move('parent/clip:a', 6)
+
+    with pytest.raises(CommitOutcomeUnknown):
+        tl.commit(edit, idempotency_key='same-key')
+    first = generated.calls[-1]
+    frozen = snapshots[0]
+    state = json.loads(frozen)
+    assert path.read_bytes() == frozen and evaluations == [1]
+    assert state['flight']['body'].encode() == first[0]
+    assert state['flight']['key'] == first[1] == 'same-key' and state['flight']['fence']
+    assert not state.get('pending_changes') and not generated.accepted
+    generated.refusal = None
+    opened(connected).commit(edit, idempotency_key='same-key')
+    assert generated.calls == [first, first] and evaluations == [1]
+    assert len(generated.accepted) == 1
+
+
+@pytest.mark.parametrize("claim", ["fabricated_current", "foreign_base", "missing_base",
+                                  "same_head", "lookup_failed"])
+def test_unverified_movement_keeps_exact_flight(connected, monkeypatch, claim):
+    import copy
+    from tests.sdk.test_timeline_open_commit_v2 import opened
+
+    tl = opened(connected)
+    _, generated, path = connected
+    evaluations, snapshots = [], []
+    original = generated.commit_timeline
+
+    def send(*args, **kwargs):
+        snapshots.append(path.read_bytes())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(generated, 'commit_timeline', send)
+    base = copy.deepcopy(generated.head)
+    raw = {'outcome': 'moved', 'status': 'conflict', 'base': base,
+           'current': {'revision_id': 'forged', 'publication_id': 'pub-forged'}}
+    if claim == 'foreign_base':
+        raw['base'] = {'revision_id': 'foreign', 'publication_id': 'pub-foreign'}
+    elif claim == 'missing_base':
+        raw.pop('base')
+    elif claim == 'same_head':
+        raw['current'] = copy.deepcopy(base)
+    # This is the corrected producer's diagnostic shape; the actual producer
+    # and consumer classification boundary is exercised in Runtime's HTTP test.
+    details = {key: copy.deepcopy(value) for key, value in raw.items() if key != 'outcome'}
+    details['provider_details'] = copy.deepcopy(raw)
+    generated.refusal = ApiError(409, 'conflict', 'unverified movement', details=details)
+
+    def edit(working):
+        evaluations.append(1)
+        working.move('parent/clip:a', 6)
+
+    with pytest.raises(CommitOutcomeUnknown) as caught:
+        tl.commit(edit, idempotency_key='same-key')
+    first = generated.calls[-1]
+    frozen = snapshots[0]
+    state = json.loads(frozen)
+    assert caught.value.failure['details'] == details
+    assert path.read_bytes() == frozen and evaluations == [1]
+    assert state['flight']['body'].encode() == first[0]
+    assert state['flight']['key'] == first[1] == 'same-key' and state['flight']['fence']
+    assert not state.get('pending_changes') and not generated.accepted
+    generated.refusal = None
+    opened(connected).commit(edit, idempotency_key='same-key')
+    assert generated.calls == [first, first] and evaluations == [1]
+    assert len(generated.accepted) == 1
+
+
 def test_function_head_busy_replays_without_reevaluation(connected):
     from tests.sdk.test_timeline_open_commit_v2 import opened
     tl = opened(connected)

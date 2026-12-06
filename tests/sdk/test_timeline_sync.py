@@ -472,22 +472,28 @@ def test_function_replay_refuses_key_acknowledged_for_literal_edit(connected):
 def test_conflict_reevaluation_keeps_logical_key_and_uses_fresh_wire_key(connected):
     session = open_session(connected)
     _, generated, path = connected
-    prior = capture_move(initial_bundle(), "parent/clip:a", 2)
-    next_command = capture_move(initial_bundle(), "parent/clip:a", 4)
-    with session.outbox.locked():
-        state = session._state()
-        state["pending"] = [prior]
-        state["flight"] = {"path": session.path, "body": "{}", "key": "logical-key",
-                            "logical_key": "logical-key", "count": 1, "fence": "old-fence",
-                            "explicit_key": True}
-        state["conflict"] = {"details": {"status": "conflict"}}
-        session.outbox.write(state)
+    from tests.sdk.test_timeline_open_commit_v2 import advance
+
+    prior = session.queue_move("parent/clip:a", 2)
+    base = copy.deepcopy(session._state()["base"])
+    advance(generated, 10, clip="b")
+    current = copy.deepcopy(generated.head)
+    generated.refusal = ApiError(409, "conflict", "head moved", details={
+        "status": "conflict", "outcome": "moved", "base": base, "current": current,
+    })
+    with pytest.raises(CommitConflict):
+        session.flush(idempotency_key="logical-key", release_conflict=False)
+    generated.refusal = None
     state = session._state()
+    assert state["flight"]["body"].encode() == generated.calls[-1][0]
+    assert state["flight"]["key"] == "logical-key"
+    assert state["pending"] == [prior] and state["conflict"]["details"]["current"] == current
+    next_command = capture_move(generated.bundles[current["revision_id"]], "parent/clip:a", 4)
 
     result = session.submit(
         [next_command], label="Move clip", steps=[{"id": "step-1", "label": "Move clip",
         "intent": "", "tags": [], "command_ordinals": [0], "patch": []}],
-        idempotency_key="logical-key", expected_state=state,
+        idempotency_key="logical-key", expected_state=state, base=current,
         evaluation={"kind": "function", "count": 2, "media_cache": {}},
     )
 
@@ -527,24 +533,30 @@ def test_fresh_timeline_open_after_clash_observes_runtime_head(connected, tmp_pa
 def test_conflict_attempt_unknown_outcome_replays_exact_wire_request_after_reopen(connected):
     session = open_session(connected)
     _, generated, path = connected
-    prior = capture_move(initial_bundle(), "parent/clip:a", 2)
-    next_command = capture_move(initial_bundle(), "parent/clip:a", 4)
-    with session.outbox.locked():
-        state = session._state()
-        state["pending"] = [prior]
-        state["flight"] = {"path": session.path, "body": "{}", "key": "logical-key",
-                            "logical_key": "logical-key", "count": 1, "fence": "old-fence",
-                            "explicit_key": True}
-        state["conflict"] = {"details": {"status": "conflict"}}
-        session.outbox.write(state)
+    from tests.sdk.test_timeline_open_commit_v2 import advance
+
+    prior = session.queue_move("parent/clip:a", 2)
+    base = copy.deepcopy(session._state()["base"])
+    advance(generated, 10, clip="b")
+    current = copy.deepcopy(generated.head)
+    generated.refusal = ApiError(409, "conflict", "head moved", details={
+        "status": "conflict", "outcome": "moved", "base": base, "current": current,
+    })
+    with pytest.raises(CommitConflict):
+        session.flush(idempotency_key="logical-key", release_conflict=False)
+    generated.refusal = None
     state = session._state()
+    assert state["flight"]["body"].encode() == generated.calls[-1][0]
+    assert state["flight"]["key"] == "logical-key"
+    assert state["pending"] == [prior] and state["conflict"]["details"]["current"] == current
+    next_command = capture_move(generated.bundles[current["revision_id"]], "parent/clip:a", 4)
     generated.lose_ack = True
 
     with pytest.raises(WorkspaceClientError) as unknown:
         session.submit(
             [next_command], label="Move clip", steps=[{"id": "step-1", "label": "Move clip",
             "intent": "", "tags": [], "command_ordinals": [0], "patch": []}],
-            idempotency_key="logical-key", expected_state=state,
+            idempotency_key="logical-key", expected_state=state, base=current,
             evaluation={"kind": "function", "count": 2, "media_cache": {}},
         )
     assert unknown.value.outcome == "unknown"
