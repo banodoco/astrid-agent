@@ -342,7 +342,7 @@ class ExtensionRegistry:
         for e in self._winners:
             if e.point != point or e.contribution is None or e.quarantine is not None:
                 continue
-            if e.id in self._disabled:
+            if e.id in self._disabled or e.contribution.ref in self._runtime_failed:
                 continue
             if e.contribution.status == "experimental" and not include_experimental:
                 continue
@@ -412,14 +412,21 @@ class ExtensionRegistry:
             )
         return c
 
+    def _require_current(self, c: Contribution) -> Contribution:
+        """Refresh metadata and require the same admitted contribution before activation."""
+        self.load()
+        current = self.resolve(c.point, c.id)
+        if current != c:
+            raise ExtensionUnavailable(
+                f"{c.id} changed since it was resolved",
+                reason="custody",
+                fix=f"resolve {c.id!r} under {c.point} again before using it",
+            )
+        return current
+
     def entry(self, c: Contribution) -> Any:
         """Import the contribution's code (lazily) and run the point's protocol check. Data-only: None."""
-        self._ensure()
-        failed = self._runtime_failed.get(c.ref)
-        if failed is not None:
-            raise ExtensionUnavailable(
-                f"{c.id} is quarantined: {failed.error}", reason="quarantined", fix=failed.fix
-            )
+        c = self._require_current(c)
         if c.entry is None:
             return None
         if c.ref in self._loaded:
