@@ -16,6 +16,7 @@ Ideogram's text-to-image model takes no reference images, so do not use it for c
 
 ## Rules of thumb
 
+0. **Start from the original source.** Before every edit, find the shot's original clip in the timeline or project media and take the frame from it. A frame from a render, a previs composite or an earlier edit carries its mistakes into the new still, and fixing them one by one leads further off. When a still keeps going wrong, stop and go back to the source.
 1. **Always mask a change to a source plate.** Without a mask, the change spreads to anything that looks related; for example, a character asked for in one lens also appears in the other. Outside a mask the picture is unchanged pixel for pixel.
 2. **The mask sets the size.** The model fills the white area, so draw the mask the size and shape the result should be, not the space around it.
 3. **One change per pass.** Change faces in one pass, then add the character in the next, using the first result as the source. One prompt asking for several changes gets each of them worse.
@@ -28,25 +29,29 @@ Ideogram's text-to-image model takes no reference images, so do not use it for c
 10. **Same subject, same pass.** A face seen twice (two lenses, a mirror) is edited in one pass with both regions masked, and the prompt says both are identical.
 11. **Say how much.** Give the strength: "faint", "subtle, not wide-eyed", "slightly lowered brows". Without it, expressions come out too strong.
 12. **Know when to paste instead.** A tiny or flat graphic (a pixel sprite a few dozen pixels high in a reflection) is more accurate pasted from the approved sheet than generated. Generate when the character must take light, cast a shadow or sit behind something: a hand, fingers, a table edge.
+13. **Words do not stage a picture.** Ideogram cannot place hands, arms or facing from a description; it draws a plausible hand, often the wrong one. Take the layout from the source or the previs frame, and use Ideogram only to change what is inside it.
+14. **A small mask copies a whole-frame reference.** With a small mask, a reference that is a full frame (an earlier anchor, a look plate) is pasted into the mask as a little picture. Pass only the character cut-out, or paste the character (rule 12).
+15. **A box mask on a dark ground draws a box.** For a small subject on a near-black area, the model draws a frame around the mask's shape. Remove the old subject in one pass, then paste the new one.
 
 ## Make one edit
 
-1. **Write the change.** Say in one line what the still shows, or what changes and what stays, taken from the shot plan's `intent` and `check`. Read facing and eyelines off the staging sheet. For a new picture, the image is the previs frame; for a change, it is the clean source frame.
-2. **Prepare references.** Use the look plate when there is one, plus a clean cut-out of the needed character view from the base references, and face crops of any person whose expression changes. Use at most 3 references with a mask, 4 without.
-3. **Draw the mask** (changes only). The mask is the same size as the source; white is edited and black is kept. Draw one region per change, sized to the result. Check it over the source before spending a try. A new picture from a previs frame needs no mask; say instead that camera, framing, positions and sizes stay as in the image.
-4. **Write the prompt** in this order:
+1. **Find the source frame.** Take it from the shot's original clip, not from a render or an earlier edit (rule 0).
+2. **Write the change.** Say in one line what the still shows, or what changes and what stays, taken from the shot plan's `intent` and `check`. Read facing and eyelines off the staging sheet. For a new picture, the image is the previs frame; for a change, it is the clean source frame.
+3. **Prepare references.** Use the look plate when there is one, plus a clean cut-out of the needed character view from the base references, and face crops of any person whose expression changes. Use at most 3 references with a mask, 4 without.
+4. **Draw the mask** (changes only). The mask is the same size as the source; white is edited and black is kept. Draw one region per change, sized to the result. Check it over the source before spending a try. A new picture from a previs frame needs no mask; say instead that camera, framing, positions and sizes stay as in the image.
+5. **Write the prompt** in this order:
    1. what the picture is;
    2. what changes in the mask, with view, facing and strength;
    3. what stays (identity, texture, light, background);
    4. what must not be added.
-5. **Run the edit.** Use resolution `2k`, quality `medium`, about $0.06 a try.
-6. **Look at the result at full size,** beside the source, and with the edited regions enlarged. Check:
+6. **Run the edit.** Use resolution `2k`, quality `medium`, about $0.06 a try.
+7. **Look at the result at full size,** beside the source, and with the edited regions enlarged. Check:
    - identity;
    - facing;
    - scale;
    - nothing added outside the change;
    - matching regions agree.
-7. **Import and record it.** Import the result with `astrid media import FILE --project P --json`. Record it in the shot plan's `inputs.references` with `timelines shots plan set`, and write the prompt, mask, references and cost into the shot plan's notes, so the next try starts from what was learned.
+8. **Import and record it.** Import the result with `astrid media import FILE --project P --json`. Record it in the shot plan's `inputs.references` with `timelines shots plan set`, and write the prompt, mask, references and cost into the shot plan's notes, so the next try starts from what was learned.
 
 ## The request
 
