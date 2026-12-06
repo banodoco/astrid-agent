@@ -584,10 +584,11 @@ def structural_reasons(
     if element_ranges:
         reasons.extend(_text_below_element_reasons(clips, tracks, visual_track_ids, element_ranges, fps))
 
-    if not base_ranges:
+    if not base_ranges and not element_ranges:
         reasons.append("rendering.ffmpeg needs at least one visual media clip")
     else:
-        # Element windows become media clips, so they extend the picture.
+        # Element windows become media clips, so they extend the picture, and a
+        # timeline made of elements alone gets its picture from them.
         cursor = max([bounds.end for bounds in base_ranges] + [end for _, end, _ in element_ranges])
         audio_ranges.sort(key=lambda item: item.start)
         audio_cursor = 0
@@ -1137,6 +1138,7 @@ def support(
     which: BinaryResolver | None = None,
     element_runtime_problem: Callable[[], str | None] | None = None,
     element_adapter: Callable[[Mapping[str, Any]], str] | None = None,
+    element_resolution_problem: Callable[[Mapping[str, Any]], str | None] | None = None,
     python_runtime_problem: Callable[[], str | None] | None = None,
 ) -> SupportReport:
     """Return strict support evidence for one already-decoded request.
@@ -1145,7 +1147,9 @@ def support(
     element pass is usable: ``element_runtime_problem`` reports on Remotion
     (the default adapter) and ``python_runtime_problem`` on the ``python``
     adapter, each returning ``None`` when usable.  ``element_adapter`` names
-    a clip's adapter (``remotion`` when omitted).
+    a clip's adapter (``remotion`` when omitted); ``element_resolution_problem``
+    says why a clip's pinned element reference does not resolve, which is
+    reported instead of letting the clip pass for a Remotion element.
     """
 
     reasons: list[str] = []
@@ -1178,9 +1182,16 @@ def support(
     reasons.extend(structural_reasons(timeline_data, allow_elements=True))
     elements = element_clips(timeline_data)
     if elements:
-        python_clips = [clip for clip in elements
+        unresolved = {}
+        for clip in elements:
+            why = element_resolution_problem(clip) if element_resolution_problem is not None else None
+            if why:
+                unresolved[id(clip)] = why
+                reasons.append(f"Clip {clip.get('id')!r}: {why}")
+        resolved = [clip for clip in elements if id(clip) not in unresolved]
+        python_clips = [clip for clip in resolved
                         if element_adapter is not None and element_adapter(clip) == "python"]
-        remotion_clips = [clip for clip in elements if clip not in python_clips]
+        remotion_clips = [clip for clip in resolved if clip not in python_clips]
         problem = (
             None if not remotion_clips
             else "rendering.ffmpeg was given no Remotion runtime for its element pass"

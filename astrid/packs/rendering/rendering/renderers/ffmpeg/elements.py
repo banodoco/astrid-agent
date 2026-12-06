@@ -334,6 +334,27 @@ def clip_adapter(clip: Mapping[str, Any], *, theme_path: Path | None = None,
     return element_adapter_id(element)
 
 
+def clip_resolution_problem(clip: Mapping[str, Any], *, lookup: _ElementLookup) -> str | None:
+    """Why a clip's pinned ``elementRef`` does not resolve in the render registry.
+
+    ``clip_adapter`` treats an unresolved clip as Remotion so that the Remotion
+    path reports unregistered legacy elements as before; that silent fallback
+    hid a real failure for pinned references (the element absent from the
+    registry the render worker loads).  Only clips carrying a pinned reference
+    report a problem here; ``None`` means it resolves or has no reference.
+    """
+
+    ref = clip.get("elementRef")
+    if not (isinstance(ref, Mapping) and ref.get("packId")):
+        return None
+    try:
+        lookup.find(clip)
+    except Exception as exc:  # noqa: BLE001
+        return (f"element {ref.get('id')!r} of pack {ref.get('packId')!r} at revision "
+                f"{ref.get('revision')!r} is not in the render registry ({type(exc).__name__}: {exc})")
+    return None
+
+
 def _element_digests(
     clips: Sequence[Mapping[str, Any]],
     *,
@@ -558,6 +579,7 @@ __all__ = [
     "PYTHON_ADAPTER",
     "REMOTION_ADAPTER",
     "clip_adapter",
+    "clip_resolution_problem",
     "element_adapter_id",
     "element_source_digest",
     "element_windows",

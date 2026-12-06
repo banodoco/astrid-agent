@@ -158,21 +158,24 @@ def _support_with_probe(request: RenderRequest, *, workspace: Path, probe) -> Su
     localized = replace(request, timeline_path=str(timeline_path), assets_registry_path=str(assets_path),
                         backend_config={**request.backend_config, BACKEND_ID: config,
                                         **({remotion_backend.BACKEND_ID: remotion} if remotion else {})})
+    element_adapter, element_resolution_problem = _element_adapter_of()
     return strict_support(
         localized,
         timeline_data,
         assets,
         probe=probe,
         element_runtime_problem=_element_runtime_problem,
-        element_adapter=_element_adapter_of(),
+        element_adapter=element_adapter,
+        element_resolution_problem=element_resolution_problem,
         python_runtime_problem=python_adapter.runtime_problem,
     )
 
 
-def _element_adapter_of() -> Callable[[Mapping[str, Any]], str]:
-    """A clip's element adapter, resolving the element registry once per support check."""
+def _element_adapter_of() -> tuple[Callable[[Mapping[str, Any]], str], Callable[[Mapping[str, Any]], str | None]]:
+    """A clip's element adapter and resolution problem, resolving the registry once per support check."""
     lookup = element_pass._ElementLookup(None)
-    return lambda clip: element_pass.clip_adapter(clip, lookup=lookup)
+    return (lambda clip: element_pass.clip_adapter(clip, lookup=lookup),
+            lambda clip: element_pass.clip_resolution_problem(clip, lookup=lookup))
 
 
 def _element_runtime_problem() -> str | None:
