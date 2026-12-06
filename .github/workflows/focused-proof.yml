@@ -7,17 +7,7 @@
 name: Focused proof
 on:
   push:
-    branches: ["task/**"]
-  workflow_dispatch:
-    inputs:
-      ref:
-        description: "Optional branch ref (refs/heads/...); default is the selected workflow ref"
-        required: false
-        type: string
-      selectors:
-        description: "Space-separated test selectors; default is the head commit Proof trailer"
-        required: false
-        type: string
+    branches: ["proof/63/CC-7-history"]
 permissions:
   contents: read
 jobs:
@@ -33,25 +23,25 @@ jobs:
       PYTEST_ADDOPTS: -rA
       PYTHONUNBUFFERED: 1
       ASTRID_PYTEST_HARD_EXIT_ON_LEAKED_THREADS: 1
+      CC7_CANDIDATE: d4a3c2768291413c465fad438ae8e61ff0df9dca
+      RATCHET_BASE: bcff02cd1776de2433da5a9f2d1ea9bc3e149c8b
     steps:
-      - name: Validate requested ref
-        id: ref
-        env:
-          REQUESTED_REF: ${{ inputs.ref }}
-          EVENT_SHA: ${{ github.sha }}
-        run: |
-          if [ -n "$REQUESTED_REF" ]; then
-            case "$REQUESTED_REF" in refs/heads/*) ;; *) exit 1 ;; esac
-            git check-ref-format "$REQUESTED_REF"
-            echo "ref=$REQUESTED_REF" >> "$GITHUB_OUTPUT"
-          else
-            echo "ref=$EVENT_SHA" >> "$GITHUB_OUTPUT"
-          fi
       - uses: actions/checkout@v4
         with:
-          ref: ${{ steps.ref.outputs.ref }}
+          ref: ${{ env.CC7_CANDIDATE }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Record exact candidate and required base before archive fetch
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "candidate=$(git rev-parse HEAD)"
+          echo "base=$(git rev-parse --verify "$RATCHET_BASE^{commit}")"
+          echo "shallow=$(git rev-parse --is-shallow-repository)"
+          test "$(git rev-parse HEAD)" = "$CC7_CANDIDATE"
+          test "$(git rev-parse HEAD^)" = "$RATCHET_BASE"
+          test "$(git merge-base --all HEAD "$RATCHET_BASE")" = "$RATCHET_BASE"
+          test "$(git rev-parse --is-shallow-repository)" = false
       # These release-0 rollback and launcher tests archive a pinned historical
       # Agent source tree; the default shallow checkout does not contain it.
       - name: Fetch release-0 Agent archive for installer rollback tests
@@ -59,7 +49,7 @@ jobs:
         run: |
           set -euo pipefail
           release0_agent=3204bb00135bec8ee2d2d3fb21eed5abfceca649
-          git fetch --no-tags --depth=1 origin "$release0_agent"
+          git fetch --no-tags origin "$release0_agent"
           test "$(git rev-parse "${release0_agent}^{commit}")" = "$release0_agent"
           git cat-file -e "${release0_agent}:astrid/installer/core.py"
           git archive --format=tar "$release0_agent" astrid >/dev/null
@@ -169,9 +159,35 @@ jobs:
       - name: Install VibeComfy
         run: python -m pip install -e ./vibecomfy-checkout
 
+      - name: Verify exact candidate and merge-base immediately before collection
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "candidate=$(git rev-parse HEAD)"
+          echo "base=$(git rev-parse --verify "$RATCHET_BASE^{commit}")"
+          echo "merge-base=$(git merge-base --all HEAD "$RATCHET_BASE")"
+          echo "shallow=$(git rev-parse --is-shallow-repository)"
+          test "$(git rev-parse HEAD)" = "$CC7_CANDIDATE"
+          test "$(git rev-parse HEAD^)" = "$RATCHET_BASE"
+          test "$(git merge-base --all HEAD "$RATCHET_BASE")" = "$RATCHET_BASE"
+          test "$(git rev-parse --is-shallow-repository)" = false
+          test "$(git ls-remote origin refs/heads/task/63/CC-7 | cut -f1)" = "$CC7_CANDIDATE"
+          git diff --exit-code HEAD --
+          python - <<'PY'
+          from pathlib import Path
+          from astrid.sdk.timeline import validation
+          from scripts import check_ratchets, gen_long_lived_corpus
+          root = Path.cwd().resolve()
+          for module in (validation, check_ratchets, gen_long_lived_corpus):
+              path = Path(module.__file__).resolve()
+              print(f"{module.__name__}: {path}")
+              assert path.is_relative_to(root), path
+          PY
+      - name: Collect exact CC-7 selector
+        run: python -m pytest --collect-only -q tests/editing_conformance/test_long_lived_corpus_manifest.py
       - name: Run focused proof
         env:
-          PROOF_SELECTORS: ${{ inputs.selectors }}
+          PROOF_SELECTORS: tests/editing_conformance/test_long_lived_corpus_manifest.py
           REPORT_DIR: ${{ runner.temp }}/focused-proof
         run: python3 .github/focused-proof.py
       - name: Upload per-test reports
