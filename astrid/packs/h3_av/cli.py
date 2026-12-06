@@ -86,7 +86,17 @@ def main(argv: list[str] | None = None) -> int:
     try:
         document = _document(args, parser)
         request = normalize_request(document)
-        spec = canonical_spec(request)
+        native_stills = request.value.get("version") == 2 and any(
+            item.get("role") == "timeline" and item.get("modality") == "image"
+            for item in request.value["media"])
+        if native_stills:
+            from .shared.request_v2 import timeline_image_limit_error
+            refusal = timeline_image_limit_error(request.value)
+            if refusal:
+                raise H3RequestError(refusal)
+            spec = None
+        else:
+            spec = canonical_spec(request)
         if args.command == "edit":
             args.out.parent.mkdir(parents=True, exist_ok=True)
             args.out.write_text(json.dumps(document, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -102,7 +112,8 @@ def main(argv: list[str] | None = None) -> int:
             plan = plan_request(request, asset_map=assets, out_dir=args.out)
             print(json.dumps(plan, indent=2, sort_keys=True))
             return 0
-        unavailable = sorted({op.op for op in spec.ops if not spec.capabilities[op.op]["available"]})
+        unavailable = (["place"] if native_stills else
+                       sorted({op.op for op in spec.ops if not spec.capabilities[op.op]["available"]}))
         if unavailable:
             raise H3RequestError(
                 "H3 capabilities unavailable: " + ", ".join(unavailable),
