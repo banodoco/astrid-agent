@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import wave
 from pathlib import Path
@@ -181,7 +182,10 @@ def test_runpod_dry_live_shipped_t2i(cell, tmp_path, monkeypatch, live_machine, 
 
     if transcribe:
         from tests.integrations._pinned_source import _sparse_model_inventory
-        _sparse_model_inventory(provider, pinned_managed_install, monkeypatch)
+        _sparse_model_inventory(
+            provider, pinned_managed_install, monkeypatch,
+            transcript_checkpoint=os.environ.get('ASTRID_TEST_TRANSCRIPT_CHECKPOINT'),
+        )
     files = [value for ref in _referenced_model_values(workflow)
              for value in (ref['value'], ref['subdir'] + '/' + ref['value'])]
     root = pinned_managed_install[3]
