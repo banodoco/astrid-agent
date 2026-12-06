@@ -171,7 +171,7 @@ jobs:
           PY
           sha256sum "$P/plate.png" | tee "$REPORT/seed.sha256"
           cp "$P/plate.png" "$REPORT/plate.png"
-      - name: Actual installed stock-cache render under audited loopback-only process tree
+      - name: Stopped-interval diagnostic under unchanged audited loopback-only boundary
         shell: bash
         run: |
           set -euo pipefail
@@ -270,19 +270,53 @@ jobs:
           browser=$(as_user "$node" --input-type=module -e 'const m=await import(process.argv[1]);console.log(m.sharedBrowserExecutable({projectRoot:process.argv[2]}))' "$remotion/shared-browser.mjs" "$remotion")
           test -x "$browser"
           case "$(realpath "$browser")" in "$P/cache/astrid-remotion-browser/"*) ;; *) exit 20;; esac
+          # Approved one-shot stopped-interval diagnostic (#2690/7449882302).
+          # Trace only this non-secret path/version/fallback/inventory boundary.
+          set -E
+          trap 'printf "I9 diagnostic error: rc=%s pipeline=%s line=%s command=%s\n" "$?" "${PIPESTATUS[*]}" "$LINENO" "$BASH_COMMAND" >&2' ERR
+          set -x
           printf '%s\n' "$(realpath "$browser")" > "$REPORT/selected-stock-browser.txt"
+          printf 'I9 checkpoint selected-stock-browser exit=0\n'
           as_user "$browser" --version > "$REPORT/stock-browser-version.txt"
+          printf 'I9 checkpoint stock-browser-version exit=0\n'
           sha256sum "$browser" > "$REPORT/stock-browser.sha256"
+          printf 'I9 checkpoint stock-browser-hash exit=0\n'
           inventory() {
             find "$P/cache/astrid-remotion-browser" -type f -print0 | sort -z | xargs -0 sha256sum
             if test -d "$remotion/node_modules/.remotion"; then
               find "$remotion/node_modules/.remotion" -type f -print0 | sort -z | xargs -0 -r sha256sum
             fi
           }
+          ls -ld -- "$remotion/node_modules"
           if test -d "$remotion/node_modules/.remotion"; then
-            test -z "$(find "$remotion/node_modules/.remotion" -type f \( -name chrome-headless-shell -o -name headless_shell -o -name chrome \) -print)"
+            printf 'I9 checkpoint fallback-directory test -d exit=0\n'
+            ls -ld -- "$remotion/node_modules/.remotion"
+            # Same find expression and empty-output predicate; persist actual
+            # stdout first and fail closed on a nonzero find exit.
+            find "$remotion/node_modules/.remotion" -type f \( -name chrome-headless-shell -o -name headless_shell -o -name chrome \) -print > "$REPORT/fallback-find.txt"
+            printf 'I9 checkpoint fallback-find exit=0\n'
+            fallback_paths=$(cat "$REPORT/fallback-find.txt")
+            printf 'I9 fallback-find stdout follows:\n%s\n' "$fallback_paths"
+            printf 'I9 checkpoint original no-fallback assertion start\n'
+            test -z "$fallback_paths"
+            printf 'I9 checkpoint original no-fallback assertion exit=0\n'
+          else
+            fallback_dir_rc=$?
+            printf 'I9 checkpoint fallback-directory test -d exit=%s\n' "$fallback_dir_rc"
+            test "$fallback_dir_rc" = 1
+            if test -e "$remotion/node_modules/.remotion" || test -L "$remotion/node_modules/.remotion"; then
+              ls -ld -- "$remotion/node_modules/.remotion"
+            else
+              printf 'I9 fallback path absent: %s\n' "$remotion/node_modules/.remotion"
+            fi
+            printf 'I9 checkpoint fallback-find and original assertion not entered (original directory predicate false)\n'
           fi
+          printf 'I9 checkpoint cache-before inventory start\n'
           inventory > "$REPORT/cache-before.sha256"
+          printf 'I9 checkpoint cache-before inventory exit=0\n'
+          set +x
+          printf 'I9 diagnostic completed; intentionally stopped before Runtime launch, isolated exit=78; no render/audit proof\n' | tee "$REPORT/diagnostic-stop.txt"
+          exit 78
           test -z "$(pgrep -u "$U" || true)"
           ip -br address > "$REPORT/launch-links.txt"
           ip route show table all > "$REPORT/launch-routes.txt"
