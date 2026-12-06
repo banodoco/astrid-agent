@@ -1,15 +1,22 @@
 ---
 name: retake-edit
-description: Retake edit workstream. Edit stills (anchors, reflections, expressions, a character placed into a plate) with Ideogram V4.6 Edit.
+description: Retake edit workstream. Make every still with Ideogram V4.6 Edit - new anchors from previs frames, and masked changes to source plates.
 ---
 
 # Retake edit: stills with Ideogram
 
-Use this workstream when [materials](../materials/SKILL.md) needs an existing frame changed: a character added to or replaced in a plate, an expression changed, a reflection fixed, an object removed. Ideogram V4.6 Edit keeps everything outside a mask exactly as it was, and follows reference images closely, so most edits land in one or two tries when they are set up as below.
+Every still in a Retake is made with Ideogram V4.6 Edit: anchors, look plates, character placements, reflections, expression changes and removals. It follows reference images closely, and with a mask it keeps everything outside the mask exactly as it was. Most stills land in one or two tries when they are set up as below. [Materials](../materials/SKILL.md) decides which stills are needed; this workstream makes them.
+
+There are two kinds of still:
+
+- **A new picture** (a new shot's anchor, a look plate). The image is the shot's previs frame, edited whole with no mask, so camera, framing, positions and scale come from the previs. The references are the look plate, the character cut-out, the previous anchor and any face crop.
+- **A change to a source plate** (a character added to the original footage, an expression, a reflection, a removal). The image is the clean source frame, and a mask covers only what changes.
+
+Ideogram's text-to-image model takes no reference images, so do not use it for characters. Use it only for something with no design to match, such as a prop on a transparent background.
 
 ## Rules of thumb
 
-1. **Always use a mask.** Without one, the change spreads to anything that looks related; for example, a character asked for in one lens also appears in the other. Outside a mask the picture is unchanged pixel for pixel.
+1. **Always mask a change to a source plate.** Without a mask, the change spreads to anything that looks related; for example, a character asked for in one lens also appears in the other. Outside a mask the picture is unchanged pixel for pixel.
 2. **The mask sets the size.** The model fills the white area, so draw the mask the size and shape the result should be, not the space around it.
 3. **One change per pass.** Change faces in one pass, then add the character in the next, using the first result as the source. One prompt asking for several changes gets each of them worse.
 4. **Mask only the features that change.** For an expression, mask the eyes and brows, and the mouth, not the whole head. A whole-face mask redraws the person: younger, smoother, a different nose.
@@ -24,9 +31,9 @@ Use this workstream when [materials](../materials/SKILL.md) needs an existing fr
 
 ## Make one edit
 
-1. **Write the change.** Say in one line what changes and what stays, taken from the shot plan's `intent` and `check`. Read facing and eyelines off the staging sheet.
-2. **Prepare references.** Use the character sheet plus a clean cut-out of the needed view, and face crops of any person whose expression changes. Use at most 3 references with a mask, 4 without.
-3. **Draw the mask.** The mask is the same size as the source; white is edited and black is kept. Draw one region per change, sized to the result. Check it over the source before spending a try.
+1. **Write the change.** Say in one line what the still shows, or what changes and what stays, taken from the shot plan's `intent` and `check`. Read facing and eyelines off the staging sheet. For a new picture, the image is the previs frame; for a change, it is the clean source frame.
+2. **Prepare references.** Use the look plate when there is one, plus a clean cut-out of the needed character view from the base references, and face crops of any person whose expression changes. Use at most 3 references with a mask, 4 without.
+3. **Draw the mask** (changes only). The mask is the same size as the source; white is edited and black is kept. Draw one region per change, sized to the result. Check it over the source before spending a try. A new picture from a previs frame needs no mask; say instead that camera, framing, positions and sizes stay as in the image.
 4. **Write the prompt** in this order:
    1. what the picture is;
    2. what changes in the mask, with view, facing and strength;
