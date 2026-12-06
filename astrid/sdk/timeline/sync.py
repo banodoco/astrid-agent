@@ -543,6 +543,18 @@ def _retry_conflict(record, replacement, *, expected_part=None, expected_identit
     record["updated_at"] = datetime.now(timezone.utc).isoformat()
 
 
+def _default_outbox_path(scope, *, caller_session, data_root):
+    """Select a path without touching storage or changing authenticated scope.
+
+    ASTRID_SESSION is an opaque caller-owned logical writer identifier, not
+    Runtime authority. Keep it stable on restart and distinct for siblings.
+    Unconfigured callers retain the actor-wide default.
+    """
+    path_scope = {**scope, "caller_session": caller_session} if caller_session else scope
+    name = hashlib.sha256(request_bytes(path_scope)).hexdigest() + ".json"
+    return Path(data_root) / "timeline-outbox" / name
+
+
 class TimelineSession:
     def __init__(self, client, outbox, identity, project_id, timeline_id):
         self.client, self.outbox, self.identity = client, outbox, identity
@@ -552,6 +564,8 @@ class TimelineSession:
     @classmethod
     def open(cls, project, timeline, *, client, outbox_path=None,
              base_revision_id=None, base_publication_id=None):
+        import os
+
         from astrid.sdk.storage_root import resolve_runtime_data_root
         from astrid.sdk.timeline.store import resolve_ids
 
@@ -561,11 +575,13 @@ class TimelineSession:
         project_id, timeline_id, _ = resolve_ids(project, timeline, client=client)
         scope = {**identity, "project_id": project_id, "timeline_id": timeline_id}
         explicit_outbox = outbox_path is not None
+        caller_session = os.environ.get("ASTRID_SESSION")
         if outbox_path is None:
-            name = hashlib.sha256(request_bytes(scope)).hexdigest() + ".json"
-            outbox_path = resolve_runtime_data_root() / "timeline-outbox" / name
+            outbox_path = _default_outbox_path(
+                scope, caller_session=caller_session, data_root=resolve_runtime_data_root())
         session = cls(client, Outbox(outbox_path), identity, project_id, timeline_id)
         session._explicit_outbox = explicit_outbox
+        session._writer_bound = not explicit_outbox and bool(caller_session)
         while True:
             with session.outbox.locked():
                 state = session.outbox.read()

@@ -1271,8 +1271,9 @@ class Timeline(Checkout):
         return record["id"], str(path), record.get("part", 0), _part_identity(record)
 
     def _resolve_pending_key(self, key):
-        """Find a pending edit created with this commit key, if it is unique."""
-        actors = "self" if getattr(self.session, "_explicit_outbox", False) else "all"
+        """Find a pending edit by key within the caller's automatic lookup scope."""
+        actors = ("self" if (getattr(self.session, "_explicit_outbox", False)
+                             or getattr(self.session, "_writer_bound", False)) else "all")
         matches = [(path, record) for path, record in self._pending_records_with_paths(actors)
                    if record.get("state") == "pending" and record.get("key") == key]
         if len(matches) > 1:

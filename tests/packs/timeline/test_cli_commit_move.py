@@ -74,8 +74,12 @@ def command(sync_connection, monkeypatch):  # noqa: F811 - imported pytest fixtu
     client, generated, path = sync_connection
     _install_history(generated)
     monkeypatch.setattr(storage_root, "resolve_runtime_data_root", lambda: path.parent)
+    monkeypatch.setenv("ASTRID_SESSION", "cli-test-writer")
     scope = {"realm_id": "realm", "actor_id": "actor", "project_id": "p", "timeline_id": "t"}
-    generated.path = path.parent / "timeline-outbox" / (hashlib.sha256(request_bytes(scope)).hexdigest() + ".json")
+    path_scope = {**scope, "caller_session": "cli-test-writer"}
+    generated.path = path.parent / "timeline-outbox" / (
+        hashlib.sha256(request_bytes(path_scope)).hexdigest() + ".json"
+    )
     monkeypatch.setattr(cli, "_edit_checkout", lambda *a, **kw: pytest.fail("legacy draft editor called"))
     parser = cli.build_parser(client)
 
