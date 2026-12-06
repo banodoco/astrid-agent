@@ -171,7 +171,7 @@ jobs:
           PY
           sha256sum "$P/plate.png" | tee "$REPORT/seed.sha256"
           cp "$P/plate.png" "$REPORT/plate.png"
-      - name: Stopped-interval diagnostic under unchanged audited loopback-only boundary
+      - name: One installed shared-cache render with retained local fallback and strict audit
         shell: bash
         run: |
           set -euo pipefail
@@ -179,6 +179,10 @@ jobs:
           sudo auditctl -s > "$REPORT/audit-before.txt"
           sudo auditctl -a always,exit -F arch=b64 -S connect -S sendto -S sendmsg -S sendmmsg -F uid="$uid" -k i9net
           sudo auditctl -a always,exit -F arch=b64 -S execve -S execveat -F uid="$uid" -k i9exec
+          # Include compatible 32-bit callers in the negative execution witness.
+          sudo auditctl -a always,exit -F arch=b32 -S execve -S execveat -F uid="$uid" -k i9exec
+          printf '%s\n' "$uid" > "$REPORT/proof-uid.txt"
+          sudo auditctl -l > "$REPORT/installed-audit-rules.txt"
           # Root observer logs only selected environment keys, no credentials or arbitrary argv.
           cat > "$RUNNER_TEMP/i9-observe.py" <<'PY'
           import json,os,sys,time
@@ -208,7 +212,7 @@ jobs:
                           ident=(proc.name,stat[19],exe,role)
                           if ident in seen: continue
                           seen.add(ident)
-                          record={"pid":int(proc.name),"ppid":int(stat[1]),"start":stat[19],"exe":exe,"role":role,"netns":net,"expected_netns":ns,"env":{k:os.fsdecode(env[k.encode()]) if k.encode() in env else None for k in keys}}
+                          record={"pid":int(proc.name),"ppid":int(stat[1]),"start":stat[19],"observed_ns":time.time_ns(),"exe":exe,"role":role,"netns":net,"expected_netns":ns,"env":{k:os.fsdecode(env[k.encode()]) if k.encode() in env else None for k in keys}}
                           out.write(json.dumps(record)+"\n")
                           if role=="render-node":
                               target=p/"render-child.env"
@@ -270,53 +274,46 @@ jobs:
           browser=$(as_user "$node" --input-type=module -e 'const m=await import(process.argv[1]);console.log(m.sharedBrowserExecutable({projectRoot:process.argv[2]}))' "$remotion/shared-browser.mjs" "$remotion")
           test -x "$browser"
           case "$(realpath "$browser")" in "$P/cache/astrid-remotion-browser/"*) ;; *) exit 20;; esac
-          # Approved one-shot stopped-interval diagnostic (#2690/7449882302).
-          # Trace only this non-secret path/version/fallback/inventory boundary.
-          set -E
-          trap 'printf "I9 diagnostic error: rc=%s pipeline=%s line=%s command=%s\n" "$?" "${PIPESTATUS[*]}" "$LINENO" "$BASH_COMMAND" >&2' ERR
-          set -x
+          # Core #2690/7450716820: retained actual provisioned fallback;
+          # prove actual render-time selection and nonexecution, not file absence.
           printf '%s\n' "$(realpath "$browser")" > "$REPORT/selected-stock-browser.txt"
-          printf 'I9 checkpoint selected-stock-browser exit=0\n'
           as_user "$browser" --version > "$REPORT/stock-browser-version.txt"
-          printf 'I9 checkpoint stock-browser-version exit=0\n'
           sha256sum "$browser" > "$REPORT/stock-browser.sha256"
-          printf 'I9 checkpoint stock-browser-hash exit=0\n'
           inventory() {
             find "$P/cache/astrid-remotion-browser" -type f -print0 | sort -z | xargs -0 sha256sum
             if test -d "$remotion/node_modules/.remotion"; then
               find "$remotion/node_modules/.remotion" -type f -print0 | sort -z | xargs -0 -r sha256sum
             fi
           }
-          ls -ld -- "$remotion/node_modules"
-          if test -d "$remotion/node_modules/.remotion"; then
-            printf 'I9 checkpoint fallback-directory test -d exit=0\n'
-            ls -ld -- "$remotion/node_modules/.remotion"
-            # Same find expression and empty-output predicate; persist actual
-            # stdout first and fail closed on a nonzero find exit.
-            find "$remotion/node_modules/.remotion" -type f \( -name chrome-headless-shell -o -name headless_shell -o -name chrome \) -print > "$REPORT/fallback-find.txt"
-            printf 'I9 checkpoint fallback-find exit=0\n'
-            fallback_paths=$(cat "$REPORT/fallback-find.txt")
-            printf 'I9 fallback-find stdout follows:\n%s\n' "$fallback_paths"
-            printf 'I9 checkpoint original no-fallback assertion start\n'
-            test -z "$fallback_paths"
-            printf 'I9 checkpoint original no-fallback assertion exit=0\n'
-          else
-            fallback_dir_rc=$?
-            printf 'I9 checkpoint fallback-directory test -d exit=%s\n' "$fallback_dir_rc"
-            test "$fallback_dir_rc" = 1
-            if test -e "$remotion/node_modules/.remotion" || test -L "$remotion/node_modules/.remotion"; then
-              ls -ld -- "$remotion/node_modules/.remotion"
-            else
-              printf 'I9 fallback path absent: %s\n' "$remotion/node_modules/.remotion"
-            fi
-            printf 'I9 checkpoint fallback-find and original assertion not entered (original directory predicate false)\n'
-          fi
-          printf 'I9 checkpoint cache-before inventory start\n'
+          fallback_root="$remotion/node_modules/.remotion"
+          test -d "$fallback_root"
+          fallback_inventory() {
+            find "$fallback_root" -type f \( -name chrome-headless-shell -o -name headless_shell -o -name chrome \) -print | sort
+          }
+          browser_identities() {
+            python3 - "$REPORT/selected-stock-browser.txt" "$1" "$fallback_root" <<'PY'
+          import hashlib,json,os,stat,sys
+          from pathlib import Path
+          selected=Path(Path(sys.argv[1]).read_text().strip())
+          fallback_root=Path(sys.argv[3])
+          paths=[Path(line) for line in Path(sys.argv[2]).read_text().splitlines()]
+          expected=fallback_root/"chrome-headless-shell/linux64/chrome-headless-shell-linux64/chrome-headless-shell"
+          assert paths==[expected], ("unexpected installed fallback inventory",paths)
+          def identity(path):
+              s=path.lstat()
+              assert stat.S_ISREG(s.st_mode) and s.st_mode & 0o111 and path.resolve(strict=True)==path,(path,s.st_mode)
+              with path.open("rb") as f: digest=hashlib.file_digest(f,"sha256").hexdigest()
+              return {"path":str(path),"inode":s.st_ino,"dev":[os.major(s.st_dev),os.minor(s.st_dev)],"size":s.st_size,"mode":s.st_mode,"sha256":digest}
+          shared=identity(selected)
+          fallback=[identity(path) for path in paths]
+          assert all((x["dev"],x["inode"])!=(shared["dev"],shared["inode"]) for x in fallback),"fallback is not a distinct provisioned file"
+          print(json.dumps({"shared":shared,"fallback_root":str(fallback_root),"fallback":fallback},sort_keys=True))
+          PY
+          }
+          fallback_inventory > "$REPORT/fallback-find.txt"
+          cat "$REPORT/fallback-find.txt"
+          browser_identities "$REPORT/fallback-find.txt" | tee "$REPORT/browser-identities-before.json"
           inventory > "$REPORT/cache-before.sha256"
-          printf 'I9 checkpoint cache-before inventory exit=0\n'
-          set +x
-          printf 'I9 diagnostic completed; intentionally stopped before Runtime launch, isolated exit=78; no render/audit proof\n' | tee "$REPORT/diagnostic-stop.txt"
-          exit 78
           test -z "$(pgrep -u "$U" || true)"
           ip -br address > "$REPORT/launch-links.txt"
           ip route show table all > "$REPORT/launch-routes.txt"
@@ -363,7 +360,15 @@ jobs:
           check_json "$REPORT/timeline-show.json"
           cli media list --project sweep-fixture --json > "$REPORT/media-registry.json"
           check_json "$REPORT/media-registry.json"
-          cli timelines render main --project sweep-fixture --output-name i9-stock.mp4 --backend rendering.remotion --wait --timeout-seconds 300 --idempotency-key i9-stock-render --json > "$REPORT/render.json"
+          date +%s%N > "$REPORT/render-start.ns"
+          if cli timelines render main --project sweep-fixture --output-name i9-stock.mp4 --backend rendering.remotion --wait --timeout-seconds 300 --idempotency-key i9-stock-render --json > "$REPORT/render.json"; then
+            render_rc=0
+          else
+            render_rc=$?
+          fi
+          date +%s%N > "$REPORT/render-end.ns"
+          printf '%s\n' "$render_rc" > "$REPORT/render.exit"
+          test "$render_rc" = 0
           check_json "$REPORT/render.json"
           runid=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["data"]; assert d["kernel_task_id"] and d["kernel_run_id"]; print(d["kernel_run_id"])' "$REPORT/render.json")
           cli runs show "$runid" --project sweep-fixture --evidence --json > "$REPORT/run-evidence.json"
@@ -396,6 +401,10 @@ jobs:
           test -s "$P/render-child.env"
           as_user python3 "$P/ca-probe.py" "$P" "$node" | tee "$REPORT/ca-probe.log"
           inventory > "$REPORT/cache-after.sha256"
+          fallback_inventory > "$REPORT/fallback-after.txt"
+          browser_identities "$REPORT/fallback-after.txt" | tee "$REPORT/browser-identities-after.json"
+          diff -u "$REPORT/fallback-find.txt" "$REPORT/fallback-after.txt" > "$REPORT/fallback-diff.txt"
+          diff -u "$REPORT/browser-identities-before.json" "$REPORT/browser-identities-after.json" > "$REPORT/browser-identities-diff.txt"
           diff -u "$REPORT/cache-before.sha256" "$REPORT/cache-after.sha256" > "$REPORT/cache-diff.txt"
           python3 - "$REPORT" "$P" <<'PY' | tee "$REPORT/process-check.json"
           import json,sys
@@ -434,6 +443,7 @@ jobs:
           sudo auditctl -s > "$REPORT/audit-after.txt"
           sudo auditctl -d always,exit -F arch=b64 -S connect -S sendto -S sendmsg -S sendmmsg -F uid="$uid" -k i9net
           sudo auditctl -d always,exit -F arch=b64 -S execve -S execveat -F uid="$uid" -k i9exec
+          sudo auditctl -d always,exit -F arch=b32 -S execve -S execveat -F uid="$uid" -k i9exec
           python3 - "$REPORT" <<'PY' | tee "$REPORT/network-check.json"
           import ipaddress,json,re,sys
           from pathlib import Path
@@ -453,6 +463,79 @@ jobs:
           assert not external,"nonloopback attempt observed; no no-download claim"
           selected=(p/"selected-stock-browser.txt").read_text().strip()
           assert selected in (p/"exec-audit.txt").read_text(),"selected browser exec not recorded in kernel audit"
+          PY
+          # An exact execution witness, separate from the preflight --version receipt.
+          # Use the complete dedicated-UID exec audit, not just sampled /proc state.
+          python3 - "$REPORT" <<'PY' | tee "$REPORT/browser-exec-check.json"
+          import collections,decimal,json,re,sys
+          from pathlib import Path
+          p=Path(sys.argv[1]); uid=int((p/"proof-uid.txt").read_text())
+          ident=json.loads((p/"browser-identities-before.json").read_text())
+          assert ident==json.loads((p/"browser-identities-after.json").read_text()),"browser file identity changed"
+          shared=ident["shared"]; fallback=ident["fallback"]
+          fallback_ids={(tuple(x["dev"]),x["inode"]) for x in fallback}
+          shared_id=(tuple(shared["dev"]),shared["inode"])
+          begin=int((p/"render-start.ns").read_text()); end=int((p/"render-end.ns").read_text())
+          assert begin<end and (p/"render.exit").read_text().strip()=="0"
+          def field(line,name):
+              m=re.search(r'(?:^| )'+name+r'=(?:"([^"]*)"|([^ ]+))',line.split("\x1d")[0])
+              return (m.group(1) if m.group(1) is not None else m.group(2)) if m else None
+          def pathname(line,name):
+              value=field(line,name)
+              if value and re.fullmatch(r"[0-9A-Fa-f]+",value) and len(value)%2==0:
+                  return bytes.fromhex(value).decode(errors="surrogateescape")
+              return value
+          def file_id(line):
+              dev=field(line,"dev"); inode=field(line,"inode")
+              return (tuple(int(x,16) for x in dev.split(":")),int(inode)) if dev and inode else None
+          def local(path):
+              return bool(path and ("/node_modules/.remotion/" in path or path==ident["fallback_root"] or path.startswith(ident["fallback_root"]+"/")))
+          groups=collections.defaultdict(list)
+          for line in (p/"exec-audit.txt").read_text().split("\n"):
+              m=re.match(r"^type=(SYSCALL|PATH) msg=audit\((\d+\.\d+):(\d+)\):",line)
+              if m: groups[(m[2],m[3])].append((m[1],line))
+          events=[]; forbidden=[]; selected_events=[]; preflight=[]
+          for (stamp,serial),records in groups.items():
+              calls=[l for typ,l in records if typ=="SYSCALL" and field(l,"uid")==str(uid) and field(l,"key")=="i9exec"]
+              if not calls: continue
+              assert len(calls)==1,("duplicate syscall",stamp,serial)
+              call=calls[0]
+              assert (field(call,"arch"),field(call,"syscall")) in {("c000003e","59"),("c000003e","322"),("40000003","11"),("40000003","358")},call
+              paths=[l for typ,l in records if typ=="PATH"]
+              assert len(paths)==int(field(call,"items")),("incomplete exec PATH records",stamp,serial)
+              names=[pathname(l,"name") for l in paths]; ids={file_id(l) for l in paths}
+              exe=pathname(call,"exe")
+              ev={"event":stamp+":"+serial,"ns":int(decimal.Decimal(stamp)*10**9),"pid":int(field(call,"pid")),"ppid":int(field(call,"ppid")),"exe":exe,"success":field(call,"success")=="yes","paths":names}
+              events.append(ev)
+              if local(exe) or any(local(x) for x in names) or ids&fallback_ids:
+                  forbidden.append(ev)
+              if ev["success"] and exe==shared["path"] and shared_id in ids:
+                  if ev["ns"]<begin: preflight.append(ev)
+                  elif begin<=ev["ns"]<=end: selected_events.append(ev)
+          # Emit negative evidence before asserting. Never mistake the --version probe for a render.
+          print(json.dumps({"dedicated_uid":uid,"exec_events":len(events),"fallback_exec_attempts":forbidden,"preflight_shared_execs":preflight,"render_shared_execs":selected_events},sort_keys=True),flush=True)
+          assert events and preflight,"missing dedicated-UID exec audit or preflight control"
+          assert not forbidden,"project-local browser exec/attempt observed"
+          assert selected_events,"no admitted shared-cache exec within the actual render interval"
+          observations=[json.loads(line) for line in (p/"process-observations.jsonl").read_text().splitlines()]
+          assert not any(local(x["exe"]) for x in observations),"observed project-local browser process"
+          render_nodes={x["pid"] for x in observations if x["role"]=="render-node" and begin<=x["observed_ns"]<=end}
+          browser_observed={x["pid"] for x in observations if x["role"]=="browser" and x["exe"]==shared["path"] and begin<=x["observed_ns"]<=end}
+          # Trace the kernel parent chain (latest preceding successful exec for each PID)
+          # to an actually observed render-node, allowing intervening launcher processes.
+          successful=sorted((x for x in events if x["success"]),key=lambda x:x["ns"])
+          def ancestry(ev):
+              chain=[ev["pid"]]; parent=ev["ppid"]
+              while parent>1 and parent not in chain and len(chain)<64:
+                  chain.append(parent)
+                  if parent in render_nodes: return chain
+                  prior=[x for x in successful if x["pid"]==parent and x["ns"]<=ev["ns"]]
+                  if not prior: break
+                  parent=prior[-1]["ppid"]
+              return None
+          witnesses=[{"event":ev["event"],"pid":ev["pid"],"ancestry":ancestry(ev)} for ev in selected_events if ev["pid"] in browser_observed and ancestry(ev)]
+          assert witnesses,("no audit/observer join from actual render-node to shared browser",render_nodes,browser_observed,selected_events)
+          print(json.dumps({"passed":True,"fallback_exec_attempts":0,"render_nodes":sorted(render_nodes),"shared_browser_witnesses":witnesses,"fallback_identity_preserved":True},sort_keys=True))
           PY
           test "$rc" = 0
           echo "Actual stock-cache installed leg completed and all strict gates passed" | tee "$REPORT/terminal.txt"
