@@ -1,0 +1,336 @@
+# Sole-holder proof-only workflow; core #2686/7452231945. No product ref changes.
+name: 38-06-07 exact Linux successor proof
+on:
+  push:
+    branches:
+      - 'proof/38/0607-linux-4ae9ad03-r2'
+permissions:
+  contents: read
+jobs:
+  exact-linux:
+    if: github.repository == 'banodoco/astrid-agent' && github.event.created == true && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      AGENT_SHA: 4ae9ad03bddb9f339a027c18271320065e790b0f
+      RUNTIME_SHA: f4fc471473db9c80c6cad6f53415e85a7e7a0cca
+      AGENT_TREE: 873bdd170797cf1e40b1159b7d4ae2a98cf1b22b
+      RUNTIME_TREE: 5d7a0de77eb94780f0d2dca5b3a4f3a4c1d4598a
+      ASTRID_RUNTIME_CHECKOUT: ${{ github.workspace }}/runtime-source
+      ASTRID_TEST_LIFECYCLE_CHECKOUT: ${{ github.workspace }}/runpod-lifecycle-checkout
+      ASTRID_VIBECOMFY_CHECKOUT: ${{ github.workspace }}/vibecomfy-checkout
+      ASTRID_CI_JOB: unit-shard-ubuntu-latest
+      PYTHONUNBUFFERED: '1'
+      PYTEST_ADDOPTS: '-rA'
+      ASTRID_PYTEST_HARD_EXIT_ON_LEAKED_THREADS: '1'
+    steps:
+      - name: Record proof event and exact source tuple
+        shell: bash
+        run: |
+          set -euo pipefail
+          export REPORT_DIR="$RUNNER_TEMP/p38-0607-reports"
+          printf 'REPORT_DIR=%s\n' "$REPORT_DIR" >> "$GITHUB_ENV"
+          mkdir -p "$REPORT_DIR"
+          test "$GITHUB_REF" = refs/heads/proof/38/0607-linux-4ae9ad03-r2
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$GITHUB_SHA" != "$AGENT_SHA"
+          test "$GITHUB_SHA" != "$RUNTIME_SHA"
+          printf 'EVENT_SHA=%s\nEVENT_REF=%s\nAGENT_SHA=%s\nRUNTIME_SHA=%s\n' "$GITHUB_SHA" "$GITHUB_REF" "$AGENT_SHA" "$RUNTIME_SHA" | tee "$REPORT_DIR/tuple.txt"
+      - name: Checkout exact Agent product source
+        uses: actions/checkout@v4
+        with:
+          repository: banodoco/astrid-agent
+          ref: 4ae9ad03bddb9f339a027c18271320065e790b0f
+          path: agent-source
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Checkout exact Runtime producer source
+        uses: actions/checkout@v4
+        with:
+          repository: banodoco/astrid-runtime
+          ref: f4fc471473db9c80c6cad6f53415e85a7e7a0cca
+          path: runtime-source
+          persist-credentials: false
+      - name: Verify actual checkouts, clean trees, proof parent and lock
+        shell: bash
+        working-directory: agent-source
+        run: |
+          set -euo pipefail
+          {
+            test "$(git rev-parse HEAD)" = "$AGENT_SHA"
+            test "$(git rev-parse HEAD^{tree})" = "$AGENT_TREE"
+            test "$(git -C "$ASTRID_RUNTIME_CHECKOUT" rev-parse HEAD)" = "$RUNTIME_SHA"
+            test "$(git -C "$ASTRID_RUNTIME_CHECKOUT" rev-parse HEAD^{tree})" = "$RUNTIME_TREE"
+            test "$(git rev-parse "$GITHUB_SHA^")" = "$AGENT_SHA"
+            test "$(git diff --name-only "$AGENT_SHA" "$GITHUB_SHA")" = '.github/workflows/p38-0607-linux-proof.yml'
+            test -z "$(git status --porcelain --untracked-files=no)"
+            test -z "$(git -C "$ASTRID_RUNTIME_CHECKOUT" status --porcelain --untracked-files=no)"
+            test "$(git ls-remote origin refs/heads/task/38/38-07-r17-projection | cut -f1)" = "$AGENT_SHA"
+            echo "CHECKED_OUT_AGENT=$(git rev-parse HEAD) TREE=$(git rev-parse HEAD^{tree})"
+            echo "CHECKED_OUT_RUNTIME=$(git -C "$ASTRID_RUNTIME_CHECKOUT" rev-parse HEAD) TREE=$(git -C "$ASTRID_RUNTIME_CHECKOUT" rev-parse HEAD^{tree})"
+            python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          root = Path("runtime.lock.json").read_bytes()
+          assert json.loads(root)["source_commit"] == os.environ["RUNTIME_SHA"]
+          assert root == Path("astrid/resources/runtime.lock.json").read_bytes()
+          assert hashlib.sha256(root).hexdigest() == "9fb2ecfeec4be0eee8ddce680bc3374f1a32e36031a4f71d5f6a6d0e1907c238"
+          print("ROOT_RESOURCE_LOCK_SHA256=" + hashlib.sha256(root).hexdigest())
+          PY
+          } 2>&1 | tee "$REPORT_DIR/source.txt"
+      - name: Verify generator update and check without tracked changes
+        shell: bash
+        working-directory: agent-source
+        run: |
+          set -euo pipefail
+          {
+            python3 scripts/vendor_lock.py update runtime.lock.json --producer "$ASTRID_RUNTIME_CHECKOUT"
+            python3 scripts/vendor_lock.py check runtime.lock.json --producer "$ASTRID_RUNTIME_CHECKOUT"
+            cmp runtime.lock.json astrid/resources/runtime.lock.json
+            sha256sum runtime.lock.json astrid/resources/runtime.lock.json
+            git diff --exit-code
+            git -C "$ASTRID_RUNTIME_CHECKOUT" diff --exit-code
+            test -z "$(git status --porcelain --untracked-files=no)"
+            test -z "$(git -C "$ASTRID_RUNTIME_CHECKOUT" status --porcelain --untracked-files=no)"
+          } 2>&1 | tee "$REPORT_DIR/generator.txt"
+      - name: Fetch historical rollback archive
+        shell: bash
+        working-directory: agent-source
+        run: |
+          set -euo pipefail
+          historical=3204bb00135bec8ee2d2d3fb21eed5abfceca649
+          git fetch --no-tags --depth=1 origin "$historical"
+          test "$(git rev-parse "$historical^{commit}")" = "$historical"
+          git cat-file -e "$historical:astrid/installer/core.py"
+          git archive --format=tar "$historical" astrid >/dev/null
+      - name: Read lifecycle pin
+        id: lifecycle
+        working-directory: agent-source
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          from pathlib import Path
+          source = json.loads(Path("astrid/packs/runpod/pins.json").read_text())["sources"]["lifecycle"]
+          print(f"repository={source['repository'].removeprefix('https://github.com/').removesuffix('.git')}")
+          print(f"revision={source['revision']}")
+          PY
+      - name: Checkout pinned lifecycle fixture source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.lifecycle.outputs.repository }}
+          ref: ${{ steps.lifecycle.outputs.revision }}
+          path: runpod-lifecycle-checkout
+          persist-credentials: false
+      - name: Verify lifecycle checkout
+        shell: bash
+        env:
+          LIFECYCLE_REVISION: ${{ steps.lifecycle.outputs.revision }}
+        run: |
+          set -euo pipefail
+          test "$(git -C "$ASTRID_TEST_LIFECYCLE_CHECKOUT" rev-parse HEAD)" = "$LIFECYCLE_REVISION"
+          echo "LIFECYCLE_CHECKOUT=$LIFECYCLE_REVISION" | tee -a "$REPORT_DIR/source.txt"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: '0.11.32'
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: agent-source/.node-version
+      - name: Install pinned Remotion dependencies
+        run: npm ci --prefix agent-source/remotion
+      - name: Install system media tools and font
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
+      - name: Install exact local Agent and Runtime sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install -e './agent-source[dev]'
+          python -m pip install --no-deps -e ./runtime-source -e ./runtime-source/packages/python
+      - name: Read pinned VibeComfy revision
+        id: vc
+        shell: bash
+        working-directory: agent-source
+        run: |
+          set -euo pipefail
+          rev="$(python scripts/vibecomfy_pin.py)"
+          [[ "$rev" =~ ^[0-9a-f]{40}$ ]]
+          echo "revision=$rev" >> "$GITHUB_OUTPUT"
+      - name: Checkout pinned VibeComfy fixture source
+        uses: actions/checkout@v4
+        with:
+          repository: banodoco/VibeComfy
+          ref: ${{ steps.vc.outputs.revision }}
+          path: vibecomfy-checkout
+          persist-credentials: false
+      - name: Verify and install pinned VibeComfy
+        shell: bash
+        env:
+          VC_REVISION: ${{ steps.vc.outputs.revision }}
+        run: |
+          set -euo pipefail
+          test "$(git -C "$ASTRID_VIBECOMFY_CHECKOUT" rev-parse HEAD)" = "$VC_REVISION"
+          echo "VIBECOMFY_CHECKOUT=$VC_REVISION" | tee -a "$REPORT_DIR/source.txt"
+          python -m pip install -e ./vibecomfy-checkout
+      - name: Verify effective imported sources and Runtime locator
+        shell: bash
+        working-directory: agent-source
+        run: |
+          set -euo pipefail
+          python - <<'PY' 2>&1 | tee "$REPORT_DIR/imports.txt"
+          import importlib
+          import importlib.metadata as md
+          import os, sys
+          from pathlib import Path
+          agent = Path.cwd().resolve()
+          runtime = Path(os.environ["ASTRID_RUNTIME_CHECKOUT"]).resolve()
+          from tests.helpers import runtime as helper
+          assert helper.locate_runtime() == runtime
+          assert helper.vendored_runtime_commit() == os.environ["RUNTIME_SHA"]
+          for name, roots in (
+              ("astrid", (agent,)),
+              ("astrid.core.execution.generic_host", (agent,)),
+              ("astrid.core.execution.custody_broker", (agent,)),
+              ("astrid.sdk.host_bootstrap", (agent,)),
+              ("astrid_runtime", (runtime,)),
+              ("runtime_protocol", (runtime,)),
+              ("runtime_protocol.platform", (runtime,)),
+              ("runtime_protocol.process_binding", (runtime,)),
+              ("runtime_protocol.remote_worker_activation", (runtime,)),
+              ("astrid_runtime_client", (agent, runtime / "packages/python")),
+          ):
+              module = importlib.import_module(name)
+              origins = [module.__file__] if getattr(module, "__file__", None) else list(module.__path__)
+              assert origins and all(any(Path(origin).resolve().is_relative_to(root) for root in roots) for origin in origins), (name, origins, roots)
+              print(f"IMPORT_ORIGIN {name}={origins}")
+          for dist in ("astrid", "astrid-runtime", "astrid-runtime-client", "pytest"):
+              print(f"INSTALLED_DIST {dist}={md.version(dist)}")
+          print(f"PYTHON={sys.executable}")
+          print(f"RUNTIME_LOCATOR={helper.locate_runtime()} PIN={helper.vendored_runtime_commit()}")
+          PY
+      - name: Collect exact Linux generic-host IDs, then run all approved selector groups
+        shell: bash
+        working-directory: agent-source
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import collections, json, os, re, shlex, subprocess, sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          report = Path(os.environ["REPORT_DIR"])
+          base_env = os.environ.copy()
+          for name in ("RUNPOD_API_KEY", "RUNPOD_AI_API_KEY", "RUNPOD_HTTPS_TOKEN",
+                       "ASTRID_TESTS_ALLOW_LIVE_RUNPOD", "OPENAI_API_KEY",
+                       "ANTHROPIC_API_KEY", "GOOGLE_API_KEY", "GEMINI_API_KEY", "FAL_KEY"):
+              base_env.pop(name, None)
+          print("CPU hosted only; no provider credentials or live RunPod opt-in passed; existing test guard unchanged.")
+          generic = "tests/integrations/test_generic_host_activation_acceptance.py"
+          marker = "integration and not darwin_native and not windows_native and not opt_in and not installed and not gpu and not workstation and not app_checkout"
+          integration_env = dict(base_env, ASTRID_CI_JOB="lanes-integration")
+          unit_env = dict(base_env, ASTRID_CI_JOB="unit-shard-ubuntu-latest")
+          groups06 = ["tests/core/execution/test_rn15_pid_reuse.py","tests/core/execution/test_rn15_proc_census.py","tests/core/execution/test_pidfd_callers.py","tests/core/execution/test_process_group.py","tests/core/generation/test_engine_owner_evidence.py","tests/sdk/test_host_bootstrap_source_identity.py","tests/core/execution/test_custody_broker.py::test_observed_census_does_not_change_linux_pidfd_admission","tests/core/execution/test_custody_broker.py::test_linux_descendant_gone_before_registration_is_absent_not_a_violation","tests/core/execution/test_custody_broker.py::test_linux_descendant_pid_reused_before_registration_is_absent","tests/core/execution/test_custody_broker.py::test_linux_descendant_exiting_during_pidfd_bind_is_absent","tests/core/execution/test_custody_broker.py::test_linux_terminal_candidate_ambiguity_never_grants_authority","tests/core/execution/test_custody_broker.py::test_linux_terminal_reconciliation_preserves_canonical_zombie_ancestry","tests/core/execution/test_custody_broker.py::test_linux_terminal_exact_zombie_with_scoped_ancestry_keeps_no_admission","tests/core/execution/test_custody_broker.py::test_public_tree_reconciles_declined_child_without_admission","tests/core/execution/test_custody_broker.py::test_terminal_replacement_requires_same_clock_and_private_ancestry","tests/core/generation/test_target_launch.py","tests/core/execution/test_vibecomfy_engine_adapter.py"]
+          groups07 = ["tests/core/execution/test_custody_provider.py","tests/core/execution/test_custody_broker.py"]
+          consistency = ["tests/test_vendor_lock.py","tests/test_product_resources.py"]
+          assert len(groups06) == 17 and len(groups07) == 2 and len(consistency) == 2
+          darwin = generic + "::test_local_host_control_is_separate_and_survives_multiple_bounded_requests"
+          def run_logged(command, env, target):
+              print("COMMAND " + shlex.join(command), flush=True)
+              with target.open("w", encoding="utf-8") as stream:
+                  stream.write("COMMAND " + shlex.join(command) + "\n")
+                  process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE,
+                                             stderr=subprocess.STDOUT, text=True, errors="replace")
+                  assert process.stdout is not None
+                  for line in process.stdout:
+                      stream.write(line)
+                      print(line, end="", flush=True)
+                  rc = process.wait()
+                  stream.write(f"\nEXIT={rc}\n")
+              print(f"EXIT={rc} LOG={target.name}", flush=True)
+              return rc
+          collect_log = report / "generic-host-collection.log"
+          collect_rc = run_logged([sys.executable, "-m", "pytest", "--collect-only", "-q",
+                                   "-m", marker, generic], integration_env, collect_log)
+          ids = [line.strip() for line in collect_log.read_text().splitlines()
+                 if line.startswith(generic + "::")]
+          (report / "generic-host-collected-ids.txt").write_text("\n".join(ids) + "\n")
+          (report / "generic-host-native-held.txt").write_text(darwin + "\n")
+          print(f"GENERIC_HOST_COLLECTED={len(ids)} COLLECTION_EXIT={collect_rc}")
+          for nodeid in ids:
+              print("COLLECTED " + nodeid)
+          print("NATIVE_HELD " + darwin)
+          if collect_rc != 0 or not ids or len(ids) != len(set(ids)) or darwin in ids:
+              raise SystemExit("Required Linux own-card collection gate failed")
+          all_results = []
+          def run_group(card, label, selectors, env, marks=None, expected_ids=None):
+              junit = report / f"{card}-{label}.xml"
+              raw_log = report / f"{card}-{label}.log"
+              command = [sys.executable, "-m", "pytest", "-q", "-rA"]
+              if marks:
+                  command += ["-m", marks]
+              command += selectors + [f"--junitxml={junit}"]
+              rc = run_logged(command, env, raw_log)
+              row = {"card": card, "group": label, "selectors": selectors, "exit": rc,
+                     "cases": [], "counts": {}, "proof_failure": False}
+              try:
+                  cases = ET.parse(junit).getroot().findall(".//testcase")
+                  for case in cases:
+                      status = ("error" if case.find("error") is not None else
+                                "failed" if case.find("failure") is not None else
+                                "skipped" if case.find("skipped") is not None else "passed")
+                      entry = {"classname": case.get("classname"), "name": case.get("name"), "status": status}
+                      row["cases"].append(entry)
+                      print(f"RAW_ID {card}/{label} {entry['classname']}::{entry['name']} {status}")
+                  counts = collections.Counter(entry["status"] for entry in row["cases"])
+                  row["counts"] = dict(counts)
+                  row["proof_failure"] = bool(rc or not cases or len(cases) == counts["skipped"] or
+                                              counts["failed"] or counts["error"])
+                  if expected_ids is not None:
+                      expected = collections.Counter(node.split("::", 1)[1] for node in expected_ids)
+                      actual = collections.Counter(entry["name"] for entry in row["cases"])
+                      if expected != actual or counts["skipped"] or any(
+                          entry["classname"] != "tests.integrations.test_generic_host_activation_acceptance"
+                          for entry in row["cases"]
+                      ):
+                          row["proof_failure"] = True
+                          print(f"GENERIC_HOST_EXECUTION_MISMATCH expected={expected} actual={actual} counts={counts}")
+              except (OSError, ET.ParseError) as exc:
+                  row["proof_failure"] = True
+                  row["junit_error"] = str(exc)
+              raw = raw_log.read_text()
+              row["raw_deselected"] = [line for line in raw.splitlines() if line.startswith("DESELECTED ")]
+              row["deselected_count"] = sum(int(value) for value in re.findall(r"(?m)^(?:\d+ (?:passed|failed|skipped|errors?), )*(\d+) deselected(?:,| in )", raw))
+              all_results.append(row)
+              (report / "results.json").write_text(json.dumps(all_results, indent=2) + "\n")
+              print("GROUP_RESULT " + json.dumps({key: value for key, value in row.items() if key != "cases"}, sort_keys=True))
+          for i, selector in enumerate(groups06, 1):
+              run_group("38-06", f"{i:02d}", [selector], unit_env)
+          for i, selector in enumerate(groups07, 1):
+              run_group("38-07", f"{i:02d}", [selector], unit_env)
+          run_group("38-07", "generic-host", ids, integration_env, marker, ids)
+          for i, selector in enumerate(consistency, 1):
+              run_group("consistency", f"{i:02d}", [selector], unit_env)
+          totals = {}
+          for card in ("38-06", "38-07", "consistency"):
+              rows = [row for row in all_results if row["card"] == card]
+              counts = collections.Counter()
+              for row in rows:
+                  counts.update(row["counts"])
+              totals[card] = {"groups": len(rows), "invocation_counts": dict(counts),
+                              "deselected": sum(row["deselected_count"] for row in rows),
+                              "proof_failure": any(row["proof_failure"] for row in rows)}
+              print("CARD_TOTAL " + card + " " + json.dumps(totals[card], sort_keys=True))
+          (report / "totals.json").write_text(json.dumps(totals, indent=2) + "\n")
+          sys.exit(int(any(row["proof_failure"] for row in all_results)))
+          PY
+      - name: Retain checkout evidence, collection, raw logs and per-selector JUnit
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: p38-0607-proof-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/p38-0607-reports/
+          if-no-files-found: error
