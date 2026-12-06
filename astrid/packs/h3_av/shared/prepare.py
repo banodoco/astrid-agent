@@ -344,7 +344,7 @@ def _select_captured_continuation(
     value: Mapping[str, Any], assets: list[dict[str, Any]],
     measurements: Mapping[str, Any], source_conform: Any,
 ) -> bool:
-    """Keep the old envelope only for positively evidenced S/O/A cases."""
+    """Keep the old envelope only for positively evidenced retained cases."""
     if not _captured_continuation_request(value):
         return False
     source = next(item for item in value["media"] if item["role"] == "timeline")
@@ -408,7 +408,22 @@ def _select_captured_continuation(
         and edit["resolved"].get("range") == [0, int(Fraction(value["duration"]) * 48000)]
         for edit in source.get("edit", ())
     )
-    return silent or offset or whole_audio
+    # The original measured track clock survives the frozen-source handoff.
+    # Neither the 48000 missing/invalid fallback nor the 24 zero fallback
+    # is positive evidence of a non-48000 sample rate.
+    audio_rate = next(
+        (row.get("clock") for row in tracks
+         if audio is not None and row.get("stream") == "audio"
+         and row.get("index") == streams["audio"]["track"]),
+        None,
+    )
+    non_48000_audio = (
+        picture[0] == 0 and audio is not None and audio[0] == 0
+        and type(audio_rate) in (int, Fraction)
+        and audio_rate > 0 and Fraction(audio_rate).denominator == 1
+        and audio_rate not in (24, 48000)
+    )
+    return silent or offset or whole_audio or non_48000_audio
 
 def _native_model_pins(job: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Read existing host/native bundle data before the one snapshot is sealed."""
