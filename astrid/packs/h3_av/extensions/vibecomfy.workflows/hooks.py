@@ -422,7 +422,14 @@ def after_outputs(job_dir, inputs, files, outputs, *, engine=None, execution_con
         raise ValueError("H3 settled resolved-job view differs from its authenticated preparation and compilation")
     composition = compose_candidate(preparation=preparation, generated=outputs[0], source=source,
                                     out_dir=work / "compose")
-    verification = verify_candidate(preparation=preparation, composition=composition, source=source,
+    verification_source = source
+    still = next((row for row in preparation.get("job", {}).get("placed", [])
+                  if row.get("modality") == "image"), None)
+    if still is not None:
+        # The sampler canvas is context, while delivery is bound to the sealed
+        # occurrence. The verifier authenticates that occurrence and its baseline.
+        verification_source, _ = importlib.import_module(f"{_PACK}.shared.compose")._occurrence_source(preparation, still)
+    verification = verify_candidate(preparation=preparation, composition=composition, source=verification_source,
                                     candidate=composition["candidate"]["path"])
     # Keep the path-free sealed view with settled verification. The separate
     # CPU re-decode derives the VHS frame count from the exact managed bytes and
