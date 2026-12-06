@@ -124,6 +124,30 @@ def _pack_discovery_scope(extra_pack_roots: Sequence[str]) -> Any:
             os.environ[ASTRID_PACKS_PATH] = previous
 
 
+RENDERER_TIMEOUT_ENV = "ASTRID_RENDERER_TIMEOUT_SECONDS"
+
+
+def _renderer_timeout(manifest_timeout: int | None) -> float | None:
+    """A renderer's time allowance: its manifest value, raised by the operator.
+
+    A manifest timeout is a fixed allowance (rendering.threejs: 600 s), but a
+    software-GL world render runs at roughly 0.5 s per frame, so anything over
+    about 40 s of 30 fps video cannot finish. ``ASTRID_RENDERER_TIMEOUT_SECONDS``
+    raises the allowance; it never lowers it and never adds one where the
+    manifest has none.
+    """
+    if manifest_timeout is None:
+        return None
+    raw = os.environ.get(RENDERER_TIMEOUT_ENV, "").strip()
+    if not raw:
+        return manifest_timeout
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(f"{RENDERER_TIMEOUT_ENV} must be a number of seconds, got {raw!r}") from None
+    return max(float(manifest_timeout), value) if value > 0 else manifest_timeout
+
+
 @dataclass(frozen=True)
 class _SelectionPolicy:
     requested: str
@@ -1996,7 +2020,7 @@ class RenderService:
             request_path=request_path,
             result_path=result_path,
             cwd=candidate.pack_root,
-            timeout=candidate.manifest.timeout_seconds,
+            timeout=_renderer_timeout(candidate.manifest.timeout_seconds),
             required_binaries=(
                 candidate.manifest.required_binaries
                 if required_binaries is None

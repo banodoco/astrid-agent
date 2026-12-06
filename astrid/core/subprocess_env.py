@@ -121,6 +121,7 @@ _ASTRID_PROPAGATED_ENV = frozenset(
         ASTRID_REMOTION_PROJECT_DIR,
         "ASTRID_REMOTION_BROWSER_EXECUTABLE",
         "ASTRID_RENDER_INHERIT_PROCESS_GROUP",
+        "ASTRID_RENDERER_TIMEOUT_SECONDS",
         # RunPod executor manifests explicitly declare this host-owned path.
         # It must survive the supervised host -> executor -> SSH child
         # boundary; unlike a private key value, the path itself is not secret.
