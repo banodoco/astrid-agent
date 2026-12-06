@@ -133,6 +133,23 @@ def test_runpod_dry_live_shipped_t2i(cell, tmp_path, monkeypatch, live_machine, 
     args = dict(placement='runpod', align='trust', client=client, project='demo', **values)
     dry = method(**args, dry_run=True)
     dry_graph, dry_bindings, workflow = _built(recorder.take())
+    if h3:
+        # Freeze the independent dry preparation identity before live publication.
+        conform = dry['entry']['build_plan']['source_conform']
+        original_bytes = source.read_bytes()
+        assert source_digest == 'sha256:' + hashlib.sha256(original_bytes).hexdigest()
+        assert client.members[source_digest][1] == original_bytes
+        assert conform['source']['sha256'] == source_digest.removeprefix('sha256:')
+        assert conform['source']['range_seconds'] == h3_request['media'][0]['range'] == ['0', '19/8']
+        prepared_sha256 = conform['output']['sha256']
+        prepared_digest = 'sha256:' + prepared_sha256
+        assert prepared_digest != source_digest and prepared_digest not in client.members
+        expected_lineage = {
+            'kind': 'h3_source_conform', 'sha256': prepared_digest,
+            'source_sha256': source_digest,
+            'source_range_seconds': list(conform['source']['range_seconds']),
+            'fit': conform['output']['fit'],
+        }
     seed = dry['entry']['bindings'].get('seed')
     if not h3 and seed is not None:
         args['seed'] = seed
@@ -172,15 +189,39 @@ def test_runpod_dry_live_shipped_t2i(cell, tmp_path, monkeypatch, live_machine, 
     shipped = json.loads(job_path.read_bytes())
     dry_values = json.loads(dry_bindings)
     media_bindings = {}
+    if h3:
+        assert 'managed_assets' in shipped['execution']
     if 'managed_assets' in shipped['execution']:
         from astrid.packs.vibecomfy.asset_manifest import read_archive
         archive = read_archive(shipped['execution']['managed_assets'])
         media_bindings = archive.bindings
+        if h3:
+            # This fixed request has one source and no other media bindings.
+            assert [row['binding'] for row in archive.manifest['assets']] == ['source_video']
         for row in archive.manifest['assets']:
             dry_value = dry_values[row['binding']]
             if h3:
                 assert Path(dry_value).name == dry_value
-                assert archive.members[row['member']] == source.read_bytes()
+                assert dry_value == archive.bindings['source_video'] == Path(row['member']).name
+                assert row['sha256'] == prepared_sha256
+                assert row['lineage'] == expected_lineage
+                prepared_name, prepared_bytes = client.members[prepared_digest]
+                member_bytes = archive.members[row['member']]
+                descriptor = call['inputs']['source_video']
+                assert descriptor == {'digest': prepared_digest, 'sha256': prepared_sha256,
+                                      'bytes': len(prepared_bytes), 'filename': prepared_name}
+                assert member_bytes == prepared_bytes
+                assert len(member_bytes) == row['size'] == descriptor['bytes']
+                assert hashlib.sha256(member_bytes).hexdigest() == hashlib.sha256(prepared_bytes).hexdigest() == prepared_sha256
+                assert Path(shipped['execution']['source_video']).read_bytes() == prepared_bytes
+                shipped_map = shipped['inputs']['asset_map']
+                handoff = json.loads(Path(shipped_map['__astrid_h3_prepared__']).read_text())
+                assert handoff['managed_source'] == descriptor and handoff['asset'] == source_digest
+                assert handoff['conform']['source']['sha256'] == expected_lineage['source_sha256'].removeprefix('sha256:')
+                assert handoff['conform']['source']['range_seconds'] == expected_lineage['source_range_seconds']
+                assert handoff['conform']['output']['sha256'] == prepared_sha256
+                assert handoff['conform']['output']['fit'] == expected_lineage['fit']
+                assert Path(shipped_map[source_digest]).read_bytes() == prepared_bytes
             else:
                 assert archive.members[row['member']] == Path(dry_value).read_bytes()
     assert shipped['bindings'] == {name: value for name, value in dry_values.items() if name not in media_bindings}
