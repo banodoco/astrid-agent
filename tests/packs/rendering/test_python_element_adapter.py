@@ -550,6 +550,19 @@ def test_timeout_kills_a_hanging_entry(pack, workspace, monkeypatch) -> None:
         _resolve(workspace, _timeline(_clip("a", 1)))
 
 
+def test_remotion_registry_discovery_skips_python_elements(pack) -> None:
+    """A pack that mixes Python and Remotion elements must still generate the Remotion registry.
+
+    A Python element has no component.tsx; discovery used to refuse the pack ("refusing to hide a
+    broken custom component"), which failed the launch's Remotion validation for the whole host.
+    """
+    from astrid.core.rendering._effect_registry import discover_plugins
+
+    plugins = discover_plugins("effects")
+    assert "py-square" not in plugins
+    assert not [key for key, record in plugins.items() if getattr(record, "element_id", None) == "py-square"]
+
+
 def test_python_runtime_problem_is_none_here() -> None:
     assert python_adapter.runtime_problem() is None
     assert copy.deepcopy(python_adapter.CONTRACT_VERSION) == "1"
