@@ -41,6 +41,20 @@ def test_collect_child_relative_path(tmp_path):
     assert (tmp_path / "logs/child.log").read_bytes() == b"child"
 
 
+def test_temporary_log_durability_is_preserved_in_collected_index(tmp_path):
+    source = tmp_path / "codex-session.json"
+    source.write_text('{"events": []}', encoding="utf-8")
+    run_logs.declare(tmp_path, run_logs.LogDecl(
+        "codex-session", "run", str(source), durability="temporary",
+    ))
+
+    rows = run_logs.collect(tmp_path)
+
+    assert rows[0]["durability"] == "temporary"
+    assert run_logs.read_index(tmp_path)[0]["durability"] == "temporary"
+    assert (tmp_path / "logs/codex-session.json").read_text() == source.read_text()
+
+
 def test_collect_refuses_name_in_transported_index(tmp_path):
     source = tmp_path / "remote.log"
     source.write_text("remote")

@@ -221,12 +221,12 @@ python3 -m astrid projects current --json
 python3 -m astrid timelines list --project <project> --json
 python3 -m astrid timelines show <timeline> --project <project> --json
 python3 -m astrid timelines visualize <timeline> --project <project> \
-  --mode inputs --format md --format png --json
+  --format md --format png --json
 python3 -m astrid timelines render <timeline> --project <project> \
   --backend rendering.remotion --wait --json
 ```
 
-`--mode inputs` is the render-free placement check. Inspect the managed render
+`timelines visualize` captures frames from the saved revision. Inspect the managed render
 receipt/output after rendering. Only after a video is explicitly materialized
 for validation, run the existing black-frame checker:
 

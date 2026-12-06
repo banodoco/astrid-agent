@@ -409,35 +409,73 @@ def effective_settings(request: H3Request) -> dict[str, Any]:
     if "adapter" in settings:
         if not isinstance(media, list):
             raise H3RequestError("character_swap_v1 requires normalized v2 media")
-        _validate_character_swap_media(settings, media, request.value.get("continuation", False))
+        _validate_character_swap_media(settings, media, request.value.get("continuation", False),
+                                       duration=request.value.get("duration"))
     return settings
 
 
-def _validate_character_swap_media(settings: Mapping[str, Any], media: list[dict[str, Any]], continuation: bool) -> None:
+def _validate_character_swap_media(settings: Mapping[str, Any], media: list[dict[str, Any]], continuation: bool,
+                                   *, duration: Any = None) -> None:
     if "adapter" not in settings:
         return
     if not isinstance(media, list) or any(not isinstance(item, Mapping) for item in media):
         raise H3RequestError("character_swap_v1 requires normalized v2 media")
     references = [item for item in media if item.get("role") == "reference"]
     modalities = [str(item.get("modality")) for item in references]
+    timeline = [item for item in media if item.get("role") == "timeline"]
+    videos = [item for item in timeline if item.get("modality") == "video"]
+    native_prefix = (len(timeline) == len(videos) == 1 and duration is not None
+                     and videos[0].get("resolved_at", {}).get("value") == 0
+                     and isinstance(videos[0].get("resolved_range"), list)
+                     and len(videos[0]["resolved_range"]) == 2
+                     and 0 < videos[0]["resolved_range"][1] - videos[0]["resolved_range"][0] < Fraction(duration) * FPS)
     from .generation import LIMITS
+    # This is only the bounded two-owner geometry. Preparation subsequently
+    # proves both measured AV trims and compilation validates the sealed plan.
+    native_bridge = False
+    if len(timeline) == len(videos) == 2 and not continuation:
+        spans = []
+        for item in videos:
+            first = item.get("resolved_at", {}).get("value")
+            selected = item.get("resolved_range")
+            authored = item.get("range")
+            if (selected is None and isinstance(authored, list) and len(authored) == 2
+                    and all(isinstance(point, Mapping) and set(point) == {"frame"}
+                            and type(point["frame"]) is int for point in authored)):
+                # Frame-authored source ranges become measured in prepare;
+                # native bridge admission still requires both sources at 24 fps.
+                selected = [point["frame"] for point in authored]
+            if (type(first) is not int or not isinstance(selected, list) or len(selected) != 2
+                    or any(type(point) is not int for point in selected)
+                    or selected[0] < 0 or selected[1] - selected[0] < 39
+                    or any(edit.get("action", "generate") == "generate" and edit.get("strength", 1) > 0
+                           for edit in item.get("edit", []))):
+                break
+            spans.append((first, first + selected[1] - selected[0]))
+        if len(spans) == 2:
+            left, right = sorted(spans)
+            gap = right[0] - left[1]
+            raw_frames = 78 + gap
+            native_bridge = (left[0] == 0 and (duration is None or right[1] == Fraction(duration) * FPS) and gap > 0
+                             and (raw_frames - 5) % 17 == 0
+                             and raw_frames <= LIMITS["settings"]["limits"]["job_length_frames"]["value"]["max"])
     minimum = LIMITS["LoRA"]["limits"]["character_swap_references"]["value"]
     if (
         modalities.count("image") < minimum["image"]
-        or modalities.count("video") < minimum["video"]
+        or (not native_prefix and not native_bridge and modalities.count("video") < minimum["video"])
     ):
         raise H3RequestError("character_swap_v1 references: lowering requires at least one video (<Video 1>) and one image (<Picture 1>); further references are allowed but untested")
-    if continuation:
+    if continuation and not native_prefix:
         conflict = LIMITS["LoRA"]["conflicts"][0]
         raise H3RequestError(f"{conflict['features'][0]} and {conflict['features'][1]}: {conflict['reason']}; {conflict['fix']}")
-    timeline = [item for item in media if item.get("role") == "timeline"]
     if any(item.get("modality") == "audio" for item in timeline) and not any(item.get("modality") == "video" for item in timeline):
         conflict = LIMITS["LoRA"]["conflicts"][2]
         raise H3RequestError(f"{conflict['features'][0]} and {conflict['features'][1]}: {conflict['reason']}; {conflict['fix']}")
-    videos = [item for item in timeline if item.get("modality") == "video"]
     if any(item.get("modality") != "video" for item in timeline):
         conflict = LIMITS["LoRA"]["conflicts"][3]
         raise H3RequestError(f"{conflict['features'][0]} and {conflict['features'][1]}: {conflict['reason']}; {conflict['fix']}")
+    if native_bridge:
+        return
     if len(videos) > 1:
         conflict = LIMITS["LoRA"]["conflicts"][4]
         raise H3RequestError(f"{conflict['features'][0]} and {conflict['features'][1]}: {conflict['reason']}; {conflict['fix']}")
@@ -449,9 +487,9 @@ def _validate_character_swap_media(settings: Mapping[str, Any], media: list[dict
         if not isinstance(source.get("resolved_range"), list) or len(source["resolved_range"]) != 2:
             raise H3RequestError("character_swap_v1 requires a bounded timeline video range")
         edits = source.get("edit", [])
-        if not isinstance(edits, list) or not any(
+        if not native_prefix and (not isinstance(edits, list) or not any(
             isinstance(edit, Mapping) and edit.get("stream") == "video" for edit in edits
-        ):
+        )):
             raise H3RequestError("character_swap_v1 does not support the implicit continuation route; declare the timeline's video edit permissions")
 
 
@@ -555,10 +593,6 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
            or dimension % size_limits["multiple"] for dimension in (width, height)):
         raise H3RequestError(
             "output.size width and height must each be 32–16384 inclusive and divisible by 32"
-        )
-    if continuation and tuple(size) != tuple(LIMITS["place"]["limits"]["continuation_canvas"]["value"]):
-        raise H3RequestError(
-            f"output.size is limited by continuation_canvas: {LIMITS['place']['limits']['continuation_canvas']['value']}"
         )
     duration_fraction = (
         None if raw.get("duration") is None else _fraction(raw["duration"], "duration")
@@ -755,7 +789,37 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
                         for i, t in enumerate(segment["during"])]
                 if span[1] <= span[0]:
                     raise H3RequestError(f"{path} must have end > start")
-    _validate_character_swap_media(settings, occurrences, continuation)
+    if continuation and tuple(size) != tuple(LIMITS["place"]["limits"]["continuation_canvas"]["value"]):
+        native_prefix = False
+        for item in occurrences:
+            if (item["role"] != "timeline" or item.get("modality") not in (None, "video")
+                    or duration_fraction is None):
+                continue
+            try:
+                first = resolve_time(item["at"], clock=FPS, end=end_frame, point=True,
+                                     path=f"{item.get('id', item['occurrence_id'])}.at")
+            except H3RequestError:
+                continue
+            if first != 0:
+                continue
+            selected = item.get("resolved_range")
+            if selected is None and "range" in item:
+                try:
+                    selected = [resolve_time(point, clock=FPS, end=None, source=True,
+                        path=f"{item.get('id', item['occurrence_id'])}.range[{index}]")
+                        for index, point in enumerate(item["range"])]
+                except H3RequestError:
+                    pass  # End-relative source bounds still require measurement.
+            # Refuse only geometry that rules out a prefix. Preparation owns
+            # the measured range and all native context admission checks.
+            if selected is None or 0 < selected[1] - selected[0] < end_frame:
+                native_prefix = True
+                break
+        if not native_prefix:
+            raise H3RequestError(
+                f"output.size is limited by continuation_canvas: {LIMITS['place']['limits']['continuation_canvas']['value']}"
+            )
+    _validate_character_swap_media(settings, occurrences, continuation, duration=duration)
     prefix_conflict = continuation_prefix_conflict(occurrences, continuation, duration)
     if prefix_conflict:
         raise H3RequestError(prefix_conflict)

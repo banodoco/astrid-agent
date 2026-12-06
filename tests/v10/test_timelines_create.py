@@ -139,7 +139,7 @@ class _RecordingTimelines:
     def __init__(self, owner: "_FakeClient") -> None:
         self._owner = owner
 
-    def create_empty(self, *, project, timeline_id=None, name=None, config=None, idempotency_key=None):
+    def create_empty(self, *, project, timeline_id=None, name=None, config=None, fps=None, idempotency_key=None):
         self._owner.calls.append(
             (
                 "timelines.create_empty",
@@ -148,6 +148,7 @@ class _RecordingTimelines:
                     "timeline_id": timeline_id,
                     **({"name": name} if name is not None else {}),
                     "config": config,
+                    "fps": fps,
                     "idempotency_key": idempotency_key,
                 },
             )
@@ -182,6 +183,7 @@ def test_timelines_create_is_one_sdk_call_with_default_canvas(capsys) -> None:
                 "project": "render-smoke",
                 "timeline_id": None,
                 "config": DEFAULT_CONFIG,
+                "fps": 30,
                 "idempotency_key": None,
             },
         )
@@ -235,6 +237,7 @@ def test_timelines_create_forwards_id_canvas_fps_and_key(capsys) -> None:
     _, kwargs = client.calls[0]
     assert kwargs["timeline_id"] == "01ARZ3NDEKTSV4RRFFQ69G5FAV"
     assert kwargs["idempotency_key"] == "caller-key-1"
+    assert kwargs["fps"] == 24
     assert kwargs["config"] == {
         "tracks": [],
         "theme_overrides": {"visual": {"canvas": {"width": 640, "height": 360, "fps": 24}}},
@@ -384,6 +387,26 @@ def test_remote_create_empty_generates_ulid_when_no_id_given(runtime_create_case
         result.data["canonical_document"]["parent_revision"]["payload"]["config"]["tracks"]
         == RUNTIME_BOOTSTRAP_TRACKS
     )
+
+
+def test_remote_create_empty_fps_sets_parent_output_used_for_shot_snapping(runtime_create_case) -> None:
+    from types import SimpleNamespace
+    from astrid.sdk.timeline import Timeline
+
+    result = runtime_create_case.timelines.create_empty(
+        project="render-smoke", timeline_id="film-24", fps=24,
+    )
+    assert result.ok, result.error
+    config = result.data["canonical_document"]["parent_revision"]["payload"]["config"]
+    assert config["output"]["fps"] == 24
+    client = SimpleNamespace(
+        timelines=runtime_create_case.timelines,
+        _remote=SimpleNamespace(_transport=runtime_create_case.timelines._client),
+    )
+    tl = Timeline.open(runtime_create_case.project, "film-24", client=client)
+    committed = tl.commit(lambda t: t.add_shot("Snapped", at=0.03, duration=1), label="Snap at 24")
+    assert committed["status"] == "accepted"
+    assert tl.bundle["placements"][0]["placement"]["start_ms"] == 42
 
 
 def test_remote_create_empty_emits_guarded_raw_config_and_replays_exact_receipt(runtime_create_case) -> None:

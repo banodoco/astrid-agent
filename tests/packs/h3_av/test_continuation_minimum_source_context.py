@@ -25,13 +25,14 @@ def _source(path: Path, *, frames: int) -> None:
 
 
 def _request(path: Path, *, source_frames: int) -> Path:
-    end = f"{source_frames}/24"
+    start = 1 if source_frames == 39 else 0
+    end = f"{source_frames + start * 24}/24"
     output = f"{source_frames + 1}/24"
     document = {
         "version": 2, "duration": output, "prompt": "Continue the selected audiovisual context.",
         "continuation": True,
         "media": [{"id": "source", "asset": "source", "role": "timeline", "modality": "video",
-                   "at": {"frame": 0}, "range": [0, end]}],
+                   "at": {"frame": 0}, "range": [start, end]}],
         "settings": {"seed": 7, "steps": 8},
     }
     path.write_text(json.dumps(document), encoding="utf-8")

@@ -134,3 +134,29 @@ def test_visualize_parser_takes_region_and_zoom():
     parsed = cli.build_parser(object()).parse_args(
         ["visualize", "T1", "--project", "demo", "--at", "14", "--region", "300,0,1200,450"])
     assert parsed.region == "300,0,1200,450" and parsed.zoom is None
+
+
+def test_default_window_and_component_routing():
+    parser = cli.build_parser(object())
+    for args, view, preset in [([], "contact", None), (["--at", "1"], "motion", "frame"),
+                               (["--range", "1..2", "--show", "audio"], "motion", "scan")]:
+        parsed = parser.parse_args(["visualize", "T1", *args])
+        cv._resolve_view(parsed)
+        assert (parsed.view, parsed.preset) == (view, preset)
+        if parsed.show:
+            assert cv._layer_names(parsed) == ["strip", "audio"]
+
+
+@pytest.mark.parametrize("option", ["--view", "--page-size"])
+def test_removed_page_options_are_rejected(option):
+    with pytest.raises(SystemExit):
+        cli.build_parser(object()).parse_args(["visualize", "T1", option, "1"])
+
+
+def test_scan_show_components_stack_as_layers():
+    parsed = cli.build_parser(object()).parse_args(
+        ["visualize", "T1", "--range", "1..2", "--show", "audio,words,tracks"]
+    )
+    cv._resolve_view(parsed)
+    assert (parsed.view, parsed.preset) == ("motion", "scan")
+    assert cv._layer_names(parsed) == ["strip", "audio", "words", "tracks"]

@@ -251,7 +251,7 @@ def test_sdk_capture_reference_admission_keeps_exact_source_and_dependencies(tmp
 
         runtime.tasks = Tasks()
         runtime.snapshot(working_copy)
-        inputs = {"view": "filmstrip", "timeline_ref": runtime.timeline_id,
+        inputs = {"view": "contact", "timeline_ref": runtime.timeline_id,
                   "composed_capture": True, "revision_id": runtime.parent_revision_id}
         if working_copy:
             inputs["authoring_preview"] = runtime.authoring_preview
@@ -314,7 +314,7 @@ def test_sdk_capture_reaches_runtime_before_any_snapshot_write(client, monkeypat
         prepared.update(mode='filmstrip', video_digest=ASSET_DIGEST, video_object_id=ASSET_DIGEST)
     monkeypatch.setattr('astrid.sdk.timeline_filmstrip.prepare_filmstrip', lambda *args, **kwargs: deepcopy(prepared))
     before = deepcopy(runtime.objects)
-    inputs = {'view': 'filmstrip', 'composed_capture': True}
+    inputs = {'view': 'contact', 'composed_capture': True}
     if preview is not None:
         inputs['authoring_preview'] = preview
     result = _invoke_internal_result('rendering.timeline_visualize', kind='executor', project='demo',
@@ -379,7 +379,7 @@ def test_candidate_task_data_is_frozen_before_preflight_reads(client, monkeypatc
         setattr(runtime._remote._transport, name, getattr(client, name))
     runtime._remote._transport.get_project_shot_revision = read
     result = _invoke_internal_result('rendering.timeline_visualize', kind='executor', project='demo',
-                                    client=runtime, inputs={'view': 'filmstrip', 'composed_capture': True,
+                                    client=runtime, inputs={'view': 'contact', 'composed_capture': True,
                                     'timeline_ref': 'main', 'revision_id': 'parent-1', 'authoring_preview': preview})
     assert runtime.created, result.error
     assert preview != expected
@@ -397,7 +397,7 @@ def test_candidate_shape_or_label_cannot_replace_authored_data(client, preview):
         setattr(runtime._remote._transport, name, getattr(client, name))
     before = deepcopy(runtime.objects)
     result = _invoke_internal_result('rendering.timeline_visualize', kind='executor', project='demo',
-                                    client=runtime, inputs={'view': 'filmstrip', 'composed_capture': True,
+                                    client=runtime, inputs={'view': 'contact', 'composed_capture': True,
                                     'timeline_ref': 'main', 'revision_id': 'parent-1', 'authoring_preview': preview})
     assert not result.ok
     assert runtime.created == [] and runtime.objects == before
@@ -416,6 +416,6 @@ def test_sdk_capture_invocation_refuses_source_before_admission(key):
 
     runtime = Runtime()
     result = _invoke_internal_result('rendering.timeline_visualize', kind='executor', project='demo',
-                                     client=runtime, inputs={'view': 'filmstrip', key: {'canonical': True}})
+                                     client=runtime, inputs={'view': 'contact', key: {'canonical': True}})
     assert not result.ok and 'host-owned' in result.error['message']
     assert runtime.created == []
