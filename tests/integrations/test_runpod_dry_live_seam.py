@@ -22,6 +22,7 @@ from tests.integrations._pinned_source import (  # noqa: F401
 )
 from tests.integrations.test_runpod_slot_path_cpu import (
     H3_REQUEST, PROMPTS, SLOTS, SlotPod, _h3_built_classes, _slot_classes, _video_source,
+    pinned_h3_managed_install,  # noqa: F401
 )
 from tests.integrations.test_dry_run_equals_live_run import H3_CLASSES
 
@@ -61,7 +62,11 @@ def _spy_host_align(monkeypatch):
 @pytest.mark.parametrize('cell', [*SLOTS, ('video', 'h3')], ids=lambda cell: '/'.join(cell))
 # Slow on purpose: the video/h3 case measured about 165 s on hosted Lanes; the suite default is 120 s.
 @pytest.mark.timeout(300)
-def test_runpod_dry_live_shipped_t2i(cell, tmp_path, monkeypatch, live_machine, pinned_managed_install):  # noqa: F811
+def test_runpod_dry_live_shipped_t2i(cell, tmp_path, monkeypatch, live_machine, request):  # noqa: F811
+    # H3 needs the real canonical custom-node source inventory; other cells
+    # retain the generic pinned CPU installation.
+    pinned_managed_install = request.getfixturevalue(
+        'pinned_h3_managed_install' if cell == ('video', 'h3') else 'pinned_managed_install')
     recorder = Recorder(monkeypatch)
     client = CaptureClient()
     facade = GenerationFacade()
@@ -87,9 +92,9 @@ def test_runpod_dry_live_shipped_t2i(cell, tmp_path, monkeypatch, live_machine, 
                         'color=c=blue:s=1024x576:r=24', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=3',
                         '-frames:v', '57', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest',
                         str(source)], check=True, timeout=120)
-        request = json.loads(H3_REQUEST.read_text())
+        h3_request = json.loads(H3_REQUEST.read_text())
         assets = tmp_path / 'assets.json'
-        assets.write_text(json.dumps({request['media'][0]['asset']['id']: str(source), 'source': str(source)}))
+        assets.write_text(json.dumps({h3_request['media'][0]['asset']['id']: str(source), 'source': str(source)}))
         values = dict(entry='h3', request=str(H3_REQUEST), asset_map=str(assets))
         extra_classes = set(json.loads(H3_CLASSES.read_text())) | _h3_built_classes(
             H3_REQUEST, json.loads(assets.read_text()), tmp_path, registry_cache)
