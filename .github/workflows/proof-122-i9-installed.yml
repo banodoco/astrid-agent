@@ -116,7 +116,7 @@ jobs:
           sudo -u "$U" mkdir -p "$P/cache" "$P/state" "$P/share" "$P/config"
           set +e
           sudo runuser -u "$U" -- env -i HOME="$P/home" USER="$U" LOGNAME="$U" PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 XDG_CACHE_HOME="$P/cache" XDG_STATE_HOME="$P/state" XDG_DATA_HOME="$P/share" XDG_CONFIG_HOME="$P/config" NODE_EXTRA_CA_CERTS="$P/ca.pem" CUDA_VISIBLE_DEVICES= ASTRID_RUNTIME_DOOR_PORT=17609 \
-            sh "$P/install.sh" --manifest "$P/derived-manifest.json" --root "$P/program" --data-root "$P/data" --managed-by pinokio --no-browser --yes --autostart off --command off --skills off --skill-copies off 2>&1 | tee "$REPORT/install-console.log"
+            sh -c 'cd "$HOME" && test "$(pwd -P)" = "$HOME" && printf "I9 installer cwd: %s\n" "$(pwd -P)" && exec sh "$@"' sh "$P/install.sh" --manifest "$P/derived-manifest.json" --root "$P/program" --data-root "$P/data" --managed-by pinokio --no-browser --yes --autostart off --command off --skills off --skill-copies off 2>&1 | tee "$REPORT/install-console.log"
           rc=${PIPESTATUS[0]}
           set -e
           echo "$rc" > "$REPORT/install.exit"
