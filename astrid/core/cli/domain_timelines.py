@@ -1042,7 +1042,7 @@ def _configure_update_element(subparser: argparse.ArgumentParser) -> None:
 
 
 _verify_VISUALIZE_LABELS_HELP = (
-    "With --view motion or --view contact, include the labels overlay without changing the selected view."
+    "On motion and overview pages, include the labels overlay."
 )
 
 
@@ -1064,7 +1064,7 @@ def _visualize_add_visualize_flags(subparser: argparse.ArgumentParser) -> None:
                            help="Outline one layer over the frames (c41.tool-16; implies --layer bounds); "
                                 "with no window, the frames are taken inside it.")
     subparser.add_argument("--size", default=None, metavar="WIDTHxHEIGHT",
-                           help="Frame size for the window presets, e.g. 960x540 (alias of --resolution).")
+                           help="Frame size for the window presets, e.g. 960x540.")
     subparser.add_argument("--plan", action="store_true",
                            help="Resolve the view, window, frame count and page layout without capturing (about a second).")
     subparser.add_argument("--list-layers", dest="list_layers", action="store_true",
@@ -1095,7 +1095,7 @@ def _visualize_add_visualize_flags(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument("--no-rules", dest="no_rules", action="store_true",
                            help="motion view: ignore astrid-lint.toml.")
     subparser.add_argument("--render-every", dest="render_every", type=float, default=None,
-                           help="With --view contact --render-run RUN: sample the rendered file every N seconds "
+                           help="Render review: sample the rendered file every N seconds "
                                 "(default 5). The review also prints the render's loudness (LUFS, LRA, true peak) and "
                                 "its silences (render-review.json).")
     subparser.add_argument("--edited", default=None, metavar="N[,M]",
@@ -1179,14 +1179,13 @@ def _configure_visualize(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument(
         "--show", action="append", default=None, metavar="COMPONENT[,COMPONENT...]",
         help=(
-            "Add synchronized components: inputs, output, text, or audio "
-            "(default composed view: output with synchronized inputs, text, and audio; "
-            "use --hide inputs for output-only)."
+            "Add time-aligned information strips: audio, words, or tracks "
+            "(the page shows frames only by default)."
         ),
     )
     subparser.add_argument(
         "--hide", action="append", default=None, metavar="COMPONENT[,COMPONENT...]",
-        help="Hide components from the resolved surface.",
+        help="Hide information strips: audio, words, or tracks.",
     )
     subparser.add_argument(
         "--format", dest="formats", action="append", default=None,
@@ -1244,7 +1243,7 @@ def _configure_visualize(subparser: argparse.ArgumentParser) -> None:
     sampling.add_argument("--every-frames", type=int, default=None,
                           help="Filmstrip interval in exact rendered frames; replaces --every (rerun for finer samples).")
     subparser.add_argument("--columns", type=int, default=None,
-                           help="Filmstrip contact sheet columns (default: 5; paired pages use one row by default).")
+                           help="Frames per row of a contact sheet.")
     subparser.add_argument(
         "--out", default=None, metavar="DIR",
         help=(
