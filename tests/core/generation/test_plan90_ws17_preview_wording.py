@@ -102,7 +102,9 @@ def test_requirements_conflicting_pin_copy(code):
         assert [retry[i + 1] for i, part in enumerate(retry) if part == "--add"] == args.add
     else:
         assert issue["message"] == "The selected target has a node pack conflict."
-        assert "Keep the existing checkout." in step
+        assert "Leave the conflicting destination intact." in step
+        assert "Check whether it is a checkout" in step
+        assert "Keep the existing checkout." not in step
         assert "choose a separate suitable target" in step
 
 
@@ -135,13 +137,40 @@ def test_requirements_protected_change_copy():
     value["gaps"] = [gap]
     issue, fix = _project(value, args, source, gap["code"])
     assert issue["code"] == "protected_change"
-    assert issue["message"] == "A change to the user's existing environment is blocked."
+    assert issue["message"] == "A potential change to a protected or unverified environment is blocked."
     assert issue["details"]["gap"] == gap and fix["who"] == "human"
     step = fix["instruction"]["step"]
-    assert "Keep the existing node pack and dependencies intact." in step
+    assert "Verify the target and its ownership." in step
+    assert "Leave any existing node pack and dependencies intact." in step
     assert "choose a separate suitable target, then preview again" in step
     assert "This is not permission to override protection." in step
     assert "rolled back" not in step and "nothing changed" not in step
+    assert "--consent" not in fix["instruction"]["then_argv"]
+
+
+@pytest.mark.parametrize("owner", ["human", None], ids=["human", "unknown"])
+def test_requirements_observed_checkout_protection_copy(owner):
+    _, value, args, source = _case()
+    node, = [item for item in value["requirements"] if item["kind"] == "node"]
+    value["target"]["owner"] = owner
+    node["observed"].update(state="present", repo=node["node"]["repo"],
+                            commit=node["node"]["commit"], dirty=False)
+    gap = {"code": "human_environment_change", "state": "blocked",
+           "who": "human", "requirement": node["id"]}
+    value["gaps"] = [gap]
+    issue, fix = _project(value, args, source, gap["code"])
+    assert issue["code"] == "protected_change"
+    assert issue["details"]["gap"] == gap and fix["who"] == "human"
+    step = fix["instruction"]["step"]
+    if owner == "human":
+        assert issue["message"] == "A potential change affecting the observed checkout on the user-owned target is blocked."
+        assert "Keep the observed checkout intact and leave any existing dependencies unchanged." in step
+    else:
+        assert issue["message"] == "A potential change to a protected or unverified environment is blocked."
+        assert "Verify the target and its ownership." in step
+        assert "Leave any existing node pack and dependencies intact." in step
+        assert "user-owned target" not in issue["message"]
+    assert "This is not permission to override protection." in step
     assert "--consent" not in fix["instruction"]["then_argv"]
 
 
