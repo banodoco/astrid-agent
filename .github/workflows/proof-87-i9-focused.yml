@@ -1,0 +1,78 @@
+name: Plan 87 I9 corrected focused fixture only (non-merging)
+on:
+  push:
+    branches: ['proof/87/i9-focused-fixture-0a0cfcbe']
+    paths: ['.github/workflows/proof-87-i9-focused.yml']
+permissions:
+  contents: read
+jobs:
+  focused:
+    if: github.repository == 'banodoco/astrid-agent' && github.ref == 'refs/heads/proof/87/i9-focused-fixture-0a0cfcbe' && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      BASE: f4d87631764423674024143c4a9dfc90c761e201
+      CUDA_VISIBLE_DEVICES: ''
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: f4d87631764423674024143c4a9dfc90c761e201
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+      - name: Bind exact test-only candidate and provision unchanged locked dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/i9-focused-receipt"
+          mkdir -p "$report"
+          test "$(git rev-parse HEAD)" = "$BASE"
+          test "$(git rev-parse HEAD^{tree})" = e65c8cca63b88d493a4a18cf00e2602315bd29b4
+          test "$(node --version)" = v20.19.4
+          test "$(npm --version)" = 10.8.2
+          test "$(git hash-object remotion/package-lock.json)" = 3d2c07bf447994de3b2b6021feb54e507b4b6dad
+          test "$(git hash-object remotion/pcm-aac-stitch.ts)" = 723bfb72b79212b0e985f89fb4e126c6f3be93da
+          test "$(git hash-object remotion/tests/pcm-aac-stitch.test.cjs)" = a01fbc34a72f293f107d7a589b4f1832ff834ccd
+          test "$(git hash-object remotion/tests/shared-browser.test.cjs)" = f45c9941b6c3b87366370925aa448745c8bc2007
+          {
+            git rev-parse HEAD HEAD^{tree}
+            node --version
+            npm --version
+            git hash-object remotion/package-lock.json remotion/pcm-aac-stitch.ts remotion/tests/pcm-aac-stitch.test.cjs remotion/tests/shared-browser.test.cjs
+          } > "$report/source-binding.txt"
+          git diff --exit-code HEAD
+          npm ci --prefix remotion
+          git diff --exit-code HEAD
+          node -e 'const p=require("./remotion/node_modules/@remotion/renderer/package.json");if(p.version!=="4.0.509")process.exit(1);console.log(p.version)' > "$report/renderer-version.txt"
+      - name: Exact two Agent-root selectors with corrected cwd fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/i9-focused-receipt"
+          # Actual tests have no live browser/provider. Also remove all external
+          # routes during each test command. No external sentinel/probe.
+          run_isolated() {
+            sudo unshare --net -- bash -c '
+              set -euo pipefail
+              ip link set lo up
+              ip -j link show | python3 -c "import json,sys; assert [x[\"ifname\"] for x in json.load(sys.stdin)] == [\"lo\"]"
+              uid=$1; gid=$2; home=$3; node_path=$4; shift 4
+              exec setpriv --reuid="$uid" --regid="$gid" --init-groups -- env -i HOME="$home" PATH="$node_path" LANG=C.UTF-8 CUDA_VISIBLE_DEVICES= "$@"
+            ' bash "$(id -u)" "$(id -g)" "$HOME" "$PATH" "$@"
+          }
+          set +e
+          run_isolated node --test remotion/tests/pcm-aac-stitch.test.cjs remotion/tests/shared-browser.test.cjs 2>&1 | tee "$report/focused.tap"
+          focused=("${PIPESTATUS[@]}")
+          set -e
+          printf '%s\n' "${focused[0]}" > "$report/focused.exit"
+          test "${focused[1]}" = 0
+          git diff --exit-code HEAD
+          test "${focused[0]}" = 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: i9-focused-fixture-corrected
+          path: ${{ runner.temp }}/i9-focused-receipt
+          if-no-files-found: warn
+          retention-days: 14
