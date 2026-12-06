@@ -320,7 +320,7 @@ def _invoke_video(client: Any, project: str, timeline: str, run_id: str, frame: 
         raise FastLaneError("the connected SDK client has no canonical timeline visualization route")
     result = visualize(
         project, timeline, mode="composed", formats=("png",),
-        options={"render_run": run_id, "view": "filmstrip",
+        options={"render_run": run_id, "view": "motion", "preset": "frame",
                  "show": ["output"], "frame": int(frame), "include_media": True},
     )
     if getattr(result, "ok", None) is not True:

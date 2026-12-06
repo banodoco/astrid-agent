@@ -982,37 +982,6 @@ def _sampling_projection(value: Any) -> dict[str, Any]:
     return result
 
 
-def _surface_projection(value: Any, *, include_rows: bool = True) -> dict[str, Any] | None:
-    """Persist bounded paired-surface metadata for offline inspection."""
-    if not isinstance(value, Mapping):
-        return None
-    result = _projection(value, (
-        "schema", "mode", "columns", "page_size", "page_count",
-        "page_size_policy", "row_count", "axis",
-    ))
-    for key in ("components", "canonical_input_tracks", "standalone_input_pages"):
-        values = value.get(key)
-        if isinstance(values, (list, tuple)):
-            bounded = [item for item in values if isinstance(item, str) and len(item) <= 256]
-            result[key] = bounded[:128]
-    rows = value.get("rows")
-    if include_rows and isinstance(rows, list):
-        compact_rows: list[dict[str, Any]] = []
-        for row in rows[:500]:
-            if not isinstance(row, Mapping):
-                continue
-            projected = _projection(row, (
-                "index", "start_seconds", "end_seconds", "output_card_count",
-            ))
-            for key in ("card_ids", "input_tracks"):
-                values = row.get(key)
-                if isinstance(values, (list, tuple)):
-                    projected[key] = [item for item in values if isinstance(item, str) and len(item) <= 256][:64]
-            compact_rows.append(projected)
-        result["rows"] = compact_rows
-    return result or None
-
-
 def _capture_projection(value: Any) -> dict[str, Any] | None:
     """Persist bounded fresh/cache and renderer identity evidence."""
     if not isinstance(value, Mapping):
@@ -1127,9 +1096,6 @@ def compact_render_receipt(index: Mapping, snapshot: Mapping, root: Path) -> dic
     component_request = _component_request_projection(index.get("component_request"))
     if component_request is not None:
         receipt["component_request"] = component_request
-    surface = _surface_projection(index.get("static_surface"))
-    if surface is not None:
-        receipt["static_surface"] = surface
     capture = _capture_projection(index.get("frame_capture"))
     if capture is not None:
         receipt["provenance"]["frame_capture"] = capture
@@ -1310,12 +1276,6 @@ def inspect_filmstrip(manifest: str | Path, *, section: str = "summary", limit: 
             sampling = _sampling_projection(index.get("sampling"))
             if sampling:
                 summary["sampling"] = sampling
-            # The bounded summary reports the surface contract, while the
-            # receipt retains row-level timing/track metadata for offline
-            # consumers that need to inspect the paired layout in detail.
-            surface = _surface_projection(index.get("static_surface"), include_rows=False)
-            if surface is not None:
-                summary["static_surface"] = surface
             records = [summary]
         elif section == "pages":
             for name in sorted(members):

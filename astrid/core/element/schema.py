@@ -296,6 +296,8 @@ def validate_element_definition(
         raise ElementValidationError("element.runtime must be an object")
     _validate_assets(definition.assets, element_root=definition.root, path="element.assets", files=files)
     _validate_runtime_adapter(definition.runtime, f"{definition.kind}/{definition.id}")
+    if definition.runtime.get("adapter") == "python" and files is None:
+        python_entry_path(definition)
     _validate_capability_text(
         definition.description,
         definition.short_description,
@@ -569,12 +571,68 @@ def _parse_runtime(raw: Any, *, path: str) -> dict[str, Any]:
     return dict(raw)
 
 
+PYTHON_ADAPTER_MODES = frozenset({"sequence", "frame"})
+_PYTHON_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
 def _validate_runtime_adapter(runtime: dict[str, Any], path: str) -> None:
-    """Validate that ``runtime.adapter``, when present, is a non-empty string."""
+    """Validate that ``runtime.adapter``, when present, is a non-empty string.
+
+    The ``python`` adapter additionally needs ``entry`` (a pack-relative
+    ``.py`` file), ``function`` (a Python identifier) and, optionally,
+    ``mode`` (``sequence`` or ``frame``).
+    """
     adapter = runtime.get("adapter")
     if adapter is not None:
         if not isinstance(adapter, str) or not adapter.strip():
             raise ElementValidationError(f"{path}.adapter must be a non-empty string")
+    if adapter == "python":
+        _validate_python_runtime(runtime, path)
+
+
+def _validate_python_runtime(runtime: dict[str, Any], path: str) -> None:
+    entry = runtime.get("entry")
+    if not isinstance(entry, str) or not entry.strip():
+        raise ElementValidationError(f"{path}.entry must name a pack-relative Python file")
+    portable = PurePosixPath(entry)
+    normalized = PurePosixPath(posixpath.normpath(portable.as_posix()))
+    if ("\\" in entry or portable.is_absolute() or ".." in portable.parts
+            or normalized.as_posix() != portable.as_posix()):
+        raise ElementValidationError(f"{path}.entry must be a normalized path inside the pack")
+    if normalized.suffix != ".py":
+        raise ElementValidationError(f"{path}.entry must be a .py file")
+    function = runtime.get("function")
+    if not isinstance(function, str) or not _PYTHON_IDENTIFIER.match(function):
+        raise ElementValidationError(f"{path}.function must be a Python function name")
+    mode = runtime.get("mode", "sequence")
+    if mode not in PYTHON_ADAPTER_MODES:
+        raise ElementValidationError(
+            f"{path}.mode must be one of {sorted(PYTHON_ADAPTER_MODES)}"
+        )
+
+
+def element_pack_root(element_root: Path) -> Path | None:
+    """The pack directory (holding ``pack.yaml``) that contains an element."""
+    element_root = Path(element_root)
+    return next(
+        (parent for parent in (element_root, *element_root.parents) if (parent / "pack.yaml").is_file()),
+        None,
+    )
+
+
+def python_entry_path(definition: "ElementDefinition", *, check: bool = True) -> Path:
+    """Absolute entry file of a ``python`` element, refused when it leaves the pack."""
+    entry = str(definition.runtime.get("entry"))
+    pack_root = element_pack_root(definition.root)
+    if pack_root is None:
+        raise ElementValidationError(f"element {definition.id!r}: no pack.yaml contains {definition.root}")
+    pack_root = pack_root.resolve()
+    target = (pack_root / entry).resolve()
+    if not target.is_relative_to(pack_root):
+        raise ElementValidationError(f"element {definition.id!r}: runtime.entry {entry!r} escapes its pack")
+    if check and not target.is_file():
+        raise ElementValidationError(f"element {definition.id!r}: runtime.entry {entry!r} is not a file in its pack")
+    return target
 
 
 def _validate_id(value: str, path: str) -> None:

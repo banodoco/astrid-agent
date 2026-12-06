@@ -23,6 +23,13 @@ def structural_reasons(*args, **kwargs):
     return implementation(*args, **kwargs)
 
 
+def element_clips(timeline_data):
+    """Return the timeline's element clips, which need the Remotion element pass."""
+    from .support import element_clips as implementation
+
+    return implementation(timeline_data)
+
+
 def frame_grab_canvas(config):
     """Return the canvas used by the FFmpeg still-frame path."""
     from .support import _canvas
@@ -64,6 +71,7 @@ __all__ = [
     "build_render_command",
     "support",
     "structural_reasons",
+    "element_clips",
     "frame_grab_canvas",
     "frame_grab_is_media_clip",
     "frame_grab_asset_path",
