@@ -152,7 +152,11 @@ test('a drifted command in the selected invocation fails before producing an unc
 
 test('Astrid config registers the hook only for an explicitly scoped capture output', () => {
   const prior = process.env.ASTRID_REMOTION_PCM_AAC_OUTPUT;
+  const priorCwd = process.cwd();
   try {
+    // Match the real CLI config loader, even when node --test starts at Agent root.
+    process.chdir(project);
+    assert.equal(process.cwd(), fs.realpathSync(project));
     for (const selected of [undefined, output]) {
       if (selected) process.env.ASTRID_REMOTION_PCM_AAC_OUTPUT = selected;
       else delete process.env.ASTRID_REMOTION_PCM_AAC_OUTPUT;
@@ -166,5 +170,6 @@ test('Astrid config registers the hook only for an explicitly scoped capture out
   } finally {
     if (prior === undefined) delete process.env.ASTRID_REMOTION_PCM_AAC_OUTPUT;
     else process.env.ASTRID_REMOTION_PCM_AAC_OUTPUT = prior;
+    process.chdir(priorCwd);
   }
 });
