@@ -2,9 +2,9 @@
 
 Use this page for the complete closure's read/validation shape, media
 inventory, and migration notes. A checkout is a detached snapshot, not a lock.
-The write path is `tl.commit` from the [timeline skill](../../../timeline/docs/SKILL.md), a guarded
-command commit through `TimelineSession`'s outbox; the broad
-checkout publication described below remains held on this base.
+For writes, follow [Editing a timeline](../../../timeline/docs/SKILL.md#editing-a-timeline): guarded
+native commands pass through `TimelineSession`'s outbox. Broad detached
+checkout publication remains held; do not use it as an edit path.
 
 The complete executable example is
 [`../scripts/timeline_document.py`](../scripts/timeline_document.py). It defines
@@ -32,15 +32,15 @@ python3 -m astrid timelines edit track-label <timeline> --project <project> \
 
 `show` reads the bounded canonical projection. The native commands open a
 session, capture original guards, persist the exact request and retry identity
-in its real outbox, and commit through Runtime. Use a fresh idempotency key for
-each new intent; repeat the original request/key only to retry an ambiguous
-flight. `--dry-run` validates without publishing.
+in its real outbox, and commit through Runtime. Follow the canonical guidance
+above for keys and retry outcomes. `--dry-run` validates without publishing.
 
-The script's `checkout`/`check`/`publish` flow is retained for migration and
-read-only closure inspection. Its broad parent-CAS writer, local prepared
-document, and whole-candidate merge are not the current general write path.
+The script's `checkout` and `check` are retained for migration preparation and
+read-only closure inspection. Its legacy `publish` operation is held: the broad
+parent-CAS writer, local prepared document, and whole-candidate merge are not
+the current general write path. Do not execute detached publication.
 
-After publication, report the returned `update`: it counts selected clips by
+For an existing legacy publication receipt, report the returned `update`: it counts selected clips by
 identity, with additions/replacements/removals separate in `summary`, and keeps
 catalog imports/reuse separate from timeline selection changes. Forward the
 summary's `Other properties changed` fallback for crop, volume, effects,
@@ -281,7 +281,9 @@ implicitly moves later placements, overlays, or audio.
 - `move_occurrence_group(...)` — move a parent occurrence together with its
   linked internal structure.
 
-These structural helpers are useful when a visual change spans a parent shot
-and its internal timeline. They still produce one detached candidate; the
-publication boundary remains `check` → `publish`, with the Runtime head
-rechecked before the compare-and-swap.
+These structural helpers are useful for migration preparation when a visual
+change spans a parent shot and its internal timeline. They produce one detached
+candidate; `check` is for inspection or migration preparation, not permission
+to publish it. The held legacy writer rechecks the Runtime head before its
+compare-and-swap. For supported timeline edits use the canonical guarded route
+above.

@@ -24,6 +24,10 @@ with the same Python that runs Astrid.
 Tracks are named like `V1`, `V2`, `A1`, and `titles`. Clip times are timeline
 seconds; video and audio also have source-file seconds. One commit is one undo.
 
+## Editing a timeline
+
+Read the current timeline first and edit only the timeline the person named; use the guarded native command route through `Timeline.commit` (or its direct CLI equivalent), not a detached checkout writer. On a build containing the accepted DS-4 and CC-4b route, use an explicitly configured, stable `ASTRID_SESSION` for each writer and keep it across recovery; do not assume unnamed writers or installed MCP variants are qualified. Use a function for an intent and a reviewed list for an exact decision, with one idempotency key per change. Use the same four outcome names as the editor: **`accepted`** — keep the receipt, read back and report the change; **`moved`** — read the new head, re-evaluate function intent or preview and review a new exact list before submitting a changed-basis attempt; **`refused`** — read the reason, preserve any pending record, correct or drop the edit rather than blindly retrying; **`unavailable`** — no verified result, including when Runtime is unavailable or busy: make the same call again with the same key and writer, retaining the exact saved request and fence; do not build a new request or re-evaluate the function while that attempt is unresolved, and tell the person if it stays unavailable. If the installed route lacks these guarantees, report the limitation; do not assume deferred precise-read tracking or direct/detached bundle publication is enabled. To test timeline behavior, write only to a sandbox or duplicate, never to the timeline the owner is viewing.
+
 ## Open and edit
 
 ```python
@@ -44,8 +48,9 @@ except CommitConflict as err:
 print(r["summary"])
 ```
 
-The function runs on the latest timeline. If it changed first, `tl.retry`
-runs it again on top of that edit.
+The function runs on the latest timeline. For a confirmed moved outcome, `tl.retry`
+can re-evaluate the function on top of that edit. For an unresolved attempt,
+follow [Editing a timeline](#editing-a-timeline) instead.
 
 ## Create a timeline
 

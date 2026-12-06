@@ -3,7 +3,7 @@ name: rendering
 description: Render timelines, inspect render output, author worlds and effects, and add generated visual elements.
 ---
 
-Editing a timeline? Load the `timeline` skill.
+Editing a timeline? Follow [Editing a timeline](../../timeline/docs/SKILL.md#editing-a-timeline) in the `timeline` skill.
 
 # Rendering
 

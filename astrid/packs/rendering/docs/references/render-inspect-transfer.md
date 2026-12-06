@@ -1,6 +1,6 @@
 # Render, inspect, transfer and worlds
 
-Timeline writes belong to the [timeline skill](../../../timeline/docs/SKILL.md).
+Timeline writes belong to the [Editing a timeline](../../../timeline/docs/SKILL.md#editing-a-timeline).
 This page covers reading
 frames, rendering, timeline transfer, worlds and shot narration. Make every
 timeline edit with `tl.commit` or the direct CLI as the timeline skill teaches;

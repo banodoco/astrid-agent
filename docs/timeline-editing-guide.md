@@ -1,7 +1,7 @@
 # Timeline editing guide
 
 For cross-product ownership and the canonical path, see [Timeline architecture](architecture/timeline.md).
-The agent-facing summary is the [timeline editing skill](../astrid/packs/rendering/docs/SKILL.md);
+The agent-facing summary is the [Editing a timeline](../astrid/packs/timeline/docs/SKILL.md#editing-a-timeline);
 this guide is the longer version with worked examples. The two must agree.
 
 ## The model in one paragraph
