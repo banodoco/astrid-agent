@@ -22,11 +22,11 @@ jobs:
       - name: Check out the immutable ER-P1b candidate
         uses: actions/checkout@v4
         with:
-          ref: c09bdb477b6843a50bccd2ddd415b38020d7d474
+          ref: 38dadb0433bcdab76aef0475e73e8630d87a3c79
           persist-credentials: false
       - name: Verify the exact candidate
         run: |
-          test "$(git rev-parse HEAD)" = "c09bdb477b6843a50bccd2ddd415b38020d7d474"
+          test "$(git rev-parse HEAD)" = "38dadb0433bcdab76aef0475e73e8630d87a3c79"
           mkdir -p "$RUNNER_TEMP/er-p1b-receipt"
           git rev-parse HEAD > "$RUNNER_TEMP/er-p1b-receipt/candidate.sha"
 
@@ -136,7 +136,7 @@ jobs:
           LIFECYCLE_REVISION: ${{ steps.lifecycle-pin.outputs.revision }}
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "c09bdb477b6843a50bccd2ddd415b38020d7d474"
+          test "$(git rev-parse HEAD)" = "38dadb0433bcdab76aef0475e73e8630d87a3c79"
           test "$(git -C "$ASTRID_RUNTIME_CHECKOUT" rev-parse HEAD)" = "$RUNTIME_COMMIT"
           test "$(git -C "$ASTRID_VIBECOMFY_CHECKOUT" rev-parse HEAD)" = "$(python3 scripts/vibecomfy_pin.py)"
           test "$(git -C "$ASTRID_TEST_LIFECYCLE_CHECKOUT" rev-parse HEAD)" = "$LIFECYCLE_REVISION"
@@ -168,7 +168,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: er-p1b-video-h3-c09bdb47-${{ github.run_id }}
+          name: er-p1b-video-h3-38dadb04-${{ github.run_id }}
           path: ${{ runner.temp }}/er-p1b-receipt/
           if-no-files-found: warn
           retention-days: 7
