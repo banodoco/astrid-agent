@@ -22,10 +22,13 @@ import tempfile
 import threading
 import uuid
 import zlib
+from collections import Counter  # noqa: E402
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import unquote, urlsplit
+
+from .ffmpeg_frame_grab import FFMPEG_RENDERER_IDENTITY, FrameGrab, grab_frames, plan_frame_grab  # noqa: E402
 
 RENDERER_IDENTITY = "astrid.remotion.frame-capture.v1|backend=1.0.0|remotion=4.0.509|fonts=local-bundle-v1"
 DEFAULT_MAX_ENTRIES = 256
@@ -866,10 +869,36 @@ def materialized_timeline_matches(timeline_path: Path, config: Mapping[str, Any]
     ``Timeline.load`` stores a clip's ``from`` trim under ``from_`` in memory while
     ``from_config`` keeps ``from``, so comparing in-memory configs rejects valid files.
     """
-    from astrid.core.timeline import Timeline
+    # The config was validated at admission and the file was written from it, so
+    # compare the persisted JSON forms directly; validating both again cost ~1 s
+    # per visualize call on a real film (Plan 112 I19g).
+    from astrid.core.timeline.banodoco_composer import (
+        _round_at_for_dump,
+        _swap_from_dump,
+        _swap_from_load,
+    )
 
-    return (Timeline.load(timeline_path).to_json_data()
-            == Timeline.from_config(config).to_json_data())
+    def persisted_data(value: Mapping[str, Any], *, loaded_from_disk: bool) -> dict[str, Any]:
+        payload = copy.deepcopy(dict(value))
+        clips = payload.get("clips")
+        if isinstance(clips, list):
+            normalized = []
+            for clip in clips:
+                if not isinstance(clip, dict):
+                    normalized.append(clip)
+                    continue
+                row = dict(clip)
+                if loaded_from_disk:
+                    row = _swap_from_load(row)
+                normalized.append(_round_at_for_dump(_swap_from_dump(row)))
+            payload["clips"] = normalized
+        return payload
+
+    actual = json.loads(Path(timeline_path).read_text(encoding="utf-8"))
+    if not isinstance(actual, dict):
+        raise ValueError("Timeline must be a JSON object")
+    return (persisted_data(actual, loaded_from_disk=True)
+            == persisted_data(config, loaded_from_disk=False))
 
 
 def visualized_duration_frames(config: Mapping[str, Any], fps: float) -> int:
@@ -1171,10 +1200,21 @@ class RemotionFrameProvider:
         frames_dir = out_root / "frames"
         frames_dir.mkdir(parents=True, exist_ok=True)
         misses: list[tuple[int, str, Path]] = []
+        grab_misses: list[tuple[FrameGrab, str, Path]] = []
         cached = 0
+        cached_grabs = 0
+        fallback_reasons: Counter[str] = Counter()
+        config = _snapshot_config(self.snapshot)
         for card in cards:
             frame = int(card["frame"])
-            key = frame_cache_key(self.snapshot, frame, resolution)
+            # Frames the FFmpeg backend can draw never lease Remotion. Bounds
+            # sidecars and scene labels are Remotion-only facts.
+            grab = None if self.wants_bounds else plan_frame_grab(
+                config, frame, assets_path=self.assets_path, theme_path=self.theme_path,
+                materialized_root=self.materialized_root,
+                materialized_objects=self.materialized_objects,
+                fallback_reasons=fallback_reasons)
+            key = grab.cache_key(resolution) if grab is not None else frame_cache_key(self.snapshot, frame, resolution)
             destination = out_root / str(card["image"])
             # Bounds sidecars still require a fresh capture. PNG-only entries
             # retain their separately qualified legacy label fallback.
@@ -1189,12 +1229,35 @@ class RemotionFrameProvider:
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 destination.write_bytes(data)
                 cached += 1
+                cached_grabs += grab is not None
+            elif grab is not None:
+                grab_misses.append((grab, key, destination))
             else:
                 misses.append((frame, key, destination))
         fresh = 0
+        fresh_grabs = 0
         notes: list[str] = []
         temporary = None
         try:
+            if grab_misses:
+                grab_dir = Path(tempfile.mkdtemp(prefix="astrid-frame-grab-", dir=out_root.parent))
+                try:
+                    grabbed = grab_frames([grab for grab, _key, _dest in grab_misses], grab_dir, resolution)
+                    for grab, key, destination in grab_misses:
+                        if grab.frame not in grabbed:
+                            # The grab failed (e.g. a seek past the source): Remotion still can.
+                            fallback_reasons["grab_failed"] += 1
+                            misses.append((grab.frame, frame_cache_key(self.snapshot, grab.frame, resolution),
+                                           destination))
+                            continue
+                        data = grabbed[grab.frame].read_bytes()
+                        destination.parent.mkdir(parents=True, exist_ok=True)
+                        destination.write_bytes(data)
+                        self.cache.write(key, data)
+                        fresh += 1
+                        fresh_grabs += 1
+                finally:
+                    shutil.rmtree(grab_dir, ignore_errors=True)
             if misses:
                 temporary = Path(tempfile.mkdtemp(prefix="astrid-frame-capture-", dir=out_root.parent))
                 self._fresh_requested = tuple(sorted({frame for frame, _key, _destination in misses}))
@@ -1240,10 +1303,16 @@ class RemotionFrameProvider:
         finally:
             if temporary is not None:
                 shutil.rmtree(temporary, ignore_errors=True)
+        remotion_used = len(cards) > fresh_grabs + cached_grabs
         return {
             "evidence_source": "cache" if fresh == 0 else "fresh_capture" if cached == 0 else "mixed",
-            "renderer": RENDERER_IDENTITY,
-            "renderer_environment": renderer_environment_identity(_snapshot_config(self.snapshot)),
+            "renderer": RENDERER_IDENTITY if remotion_used else FFMPEG_RENDERER_IDENTITY,
+            "renderers": ([RENDERER_IDENTITY] if remotion_used else [])
+                         + ([FFMPEG_RENDERER_IDENTITY] if fresh_grabs + cached_grabs else []),
+            "ffmpeg_frame_grabs": {"fresh": fresh_grabs, "cached": cached_grabs,
+                                    "fallback_reasons": dict(fallback_reasons)},
+            "renderer_environment": (renderer_environment_identity(_snapshot_config(self.snapshot))
+                                     if remotion_used else FFMPEG_RENDERER_IDENTITY),
             "findings": list(getattr(
                 getattr(self.worker.renderer, "session", None)
                 or getattr(getattr(self.worker.renderer, "owner", None), "session", None),

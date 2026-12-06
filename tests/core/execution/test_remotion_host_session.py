@@ -665,6 +665,7 @@ from astrid.core.execution import generic_host_worker
 assert Path(generic_host_worker.__file__).resolve() == Path(sys.argv[3]).resolve()
 c=host_remotion_client()
 assert c is not None
+c.prepare()
 reply=c.request('qualified-renderer-a', json.loads(sys.argv[1]), _read)
 reply['worker_origin']=str(Path(generic_host_worker.__file__).resolve())
 Path(sys.argv[2]).write_text(json.dumps(reply))
@@ -691,7 +692,12 @@ assert reply['ok'] is True, reply
     monkeypatch.setattr(generic_host, "harvest_staged_outputs", lambda *a, **kw: [])
     monkeypatch.setattr(generic_host, "_command_worker_pythonpath", lambda record, path: path)
     monkeypatch.setattr(generic_host, "_network_sandbox_argv", lambda argv, *a: argv)
-    monkeypatch.setattr(running_host, "_child_environment", lambda *a, **kw: ({**os.environ, **env, "PYTHONDONTWRITEBYTECODE":"1", "PYTHONPATH":str(Path(generic_host.__file__).resolve().parents[3])}, {}))
+    def child_environment(*args, **kwargs):
+        child_env = {**os.environ, **env, "PYTHONDONTWRITEBYTECODE":"1", "PYTHONPATH":str(Path(generic_host.__file__).resolve().parents[3])}
+        if kwargs.get("deferred_readiness") is not None:
+            kwargs["deferred_readiness"].append(lambda: child_env)
+        return child_env, {}
+    monkeypatch.setattr(running_host, "_child_environment", child_environment)
     replies, task_pids = [], []
     original = None
     try:
@@ -942,3 +948,35 @@ def test_same_caller_identity_cannot_reuse_changed_host_selected_helper(tmp_path
     finally:
         second.close()
         manager.close()
+
+
+def test_child_death_surfaces_redacted_stderr_tail(tmp_path, monkeypatch):
+    """A real child that writes to stderr and exits: the error names why."""
+    manager, _ = owner(tmp_path)
+    notes = []
+    manager._report = notes.append
+    env = environment(tmp_path)
+    script = ("import sys; sys.stderr.write('x' * 5000 + '\\nchrome crashed: no browser at /nope "
+              "token=sk-abcdefghijklmnop1234\\n'); sys.stderr.flush()")
+
+    def start(argv, **kwargs):
+        return subprocess.Popen([sys.executable, "-c", script], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    monkeypatch.setattr(host, "popen_owned_group", start)
+    monkeypatch.setattr(host, "observe_tree", lambda p: {})
+    lease = manager.lease(env, attempt=tmp_path)
+    try:
+        with pytest.raises(EOFError) as caught:
+            manager.request(lease, request(env))
+        message = str(caught.value)
+        assert "renderer lease channel closed" in message
+        assert "chrome crashed: no browser at /nope" in message
+        assert "sk-abcdefghijklmnop1234" not in message
+        assert len(message) < 2048 + 400
+        assert notes and "chrome crashed" in notes[0]
+        with pytest.raises(RuntimeError, match="cleanup is unresolved") as again:
+            manager.request(lease, request(env))
+        assert "chrome crashed" in str(again.value)
+    finally:
+        lease.close()
+        manager._closed = True

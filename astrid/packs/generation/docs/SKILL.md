@@ -230,6 +230,25 @@ instructions above apply until a subsection supplies a supported next step.
 <!-- Plan 56 WS-6a: one editing slot per source card. Populate each slot
 with its implementation; an empty slot promises no command or behavior. -->
 
+### WS-9 — Exact requirements preview
+
+With the paired public requirements producer installed, use
+`astrid generate requirements FILE --placement TARGET --json` to preview a
+JSON workflow file. This is read-only even without `--dry-run`: it does not
+execute or save the workflow, install a node, download a model, or rent a
+machine. ENTRY and Python or in-memory workflows are not supported here.
+Use repeated `--add URL[@REF]` and `--add-model DEST=URL#sha256` for explicit
+source declarations. Show the exact returned public plan and digest, selected
+target, requirements, package/recipe evidence, and unknown or blocked gaps;
+the public workflow view binds omitted semantics by hashes. A preview is not
+an approval or a grant. Do not copy recognized inline credentials into a file
+or command. A missing public producer is a block, not a reason to fall back to
+a different plan. Show P56 warnings and obtain the person's exact code before
+rechecking; the matching record is transient, not saved authorization. The
+preview has no apply command. Do not substitute an installer or fetch-models
+apply for this plan; if capacity, model placement or dependencies are unknown,
+keep them unknown.
+
 ### WS-0a — Audio workflow readiness
 
 A raw audio graph need not choose a catalog audio mode. Use

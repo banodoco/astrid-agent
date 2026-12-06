@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import mimetypes
@@ -10,7 +11,7 @@ import tempfile
 import uuid
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from astrid.core.receipts.contract import CommandReceipt
 
@@ -29,6 +30,26 @@ from .execution_request import (
 from .media_ids import MediaIdError, canonical_digest, resolve_project_media
 from .pagination import page_pair, paged_rows
 from .workspace_client import WorkspaceClient, WorkspaceClientError
+
+_IMPORT_KEY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._~-]{0,255}")
+
+
+def _import_key(prefix: str, relative: str, *, unique_name: bool = False) -> str:
+    legacy = f"{prefix}-{Path(relative).name}"
+    if unique_name and _IMPORT_KEY_RE.fullmatch(legacy):
+        return legacy
+    safe_prefix = re.sub(r"[^A-Za-z0-9._~-]", "_", prefix)
+    if not safe_prefix or not safe_prefix[0].isalnum():
+        safe_prefix = "import"
+    safe_prefix = safe_prefix[:240]
+    name = Path(relative).name
+    safe_name = re.sub(r"[^A-Za-z0-9._~-]", "_", name)
+    if not safe_name or not safe_name[0].isalnum():
+        safe_name = "_" + safe_name
+    sha8 = hashlib.sha256(relative.encode("utf-8")).hexdigest()[:8]
+    basename = safe_name[: max(1, 256 - len(safe_prefix) - len(sha8) - 2)]
+    key = f"{safe_prefix}-{basename}-{sha8}"
+    return key if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._~-]{0,255}", key) else f"import-{sha8}"
 
 
 def _vibecomfy_invocation_preflight(
@@ -889,14 +910,31 @@ class RemoteTimelines(_RemoteFamily, _RemoteTimelineRevisionMixin):
             return DomainResult.failure(
                 ErrorObject("not_found", "timeline not found", {"project": project_ref, "ref": str(resolved_ref)})
             )
-        match = next(
-            (
+        direct_matches = [
+            item for item in rows
+            if isinstance(item, Mapping)
+            and str(resolved_ref) in {str(item.get("timeline_id", "")), str(item.get("slug", ""))}
+        ]
+        match = direct_matches[0] if direct_matches else None
+        if match is None:
+            # Names are a convenient ref only when they identify exactly one
+            # timeline. Preserve id/slug precedence and never guess between
+            # duplicate display names.
+            name_matches = [
                 item for item in rows
-                if isinstance(item, Mapping)
-                and str(resolved_ref) in {str(item.get("timeline_id", "")), str(item.get("slug", ""))}
-            ),
-            None,
-        )
+                if isinstance(item, Mapping) and item.get("name") == str(resolved_ref)
+            ]
+            if len(name_matches) == 1:
+                match = name_matches[0]
+            elif len(name_matches) > 1:
+                return DomainResult.failure(
+                    ErrorObject(
+                        "conflict",
+                        "timeline name is ambiguous; use its id or slug",
+                        {"project": project_ref, "name": str(resolved_ref),
+                         "timeline_ids": [item.get("timeline_id") or item.get("id") for item in name_matches]},
+                    )
+                )
         if match is None:
             return DomainResult.failure(
                 ErrorObject("not_found", "timeline not found", {"project": project_ref, "ref": str(resolved_ref)})
@@ -1911,13 +1949,47 @@ class RemoteMedia(_RemoteFamily):
             return DomainResult.failure(ErrorObject("validation_error", "import_bytes takes bytes", {"field": "data"}), idempotency_key=idempotency_key or "")
         key = idempotency_key or uuid.uuid4().hex
         return self._typed("ingest_project_object", project, bytes(data), key=key, media_type=media_type, idempotency_key=key, filename=Path(filename).name)
-    def import_directory(self, *, project: str, directory: Path, realm="managed_local", idempotency_key=None):
+    def import_directory(
+        self, *, project: str, directory: Path, realm="managed_local", idempotency_key=None,
+        include: Sequence[str] | None = None, recursive: bool = True, dry_run: bool = False,
+    ):
         realm_error = self._managed_realm_error(realm, idempotency_key=idempotency_key)
         if realm_error is not None:
             return realm_error
+        candidates = directory.rglob("*") if recursive else directory.iterdir()
+        paths = sorted(path for path in candidates if path.is_file())
+        if include is not None:
+            paths = [
+                path for path in paths
+                if any(
+                    fnmatch.fnmatchcase(path.name, pattern)
+                    or fnmatch.fnmatchcase(path.relative_to(directory).as_posix(), pattern)
+                    for pattern in include
+                )
+            ]
+        name_counts: dict[str, int] = {}
+        for path in paths:
+            name_counts[path.name] = name_counts.get(path.name, 0) + 1
+        def key_for(path: Path) -> str:
+            return _import_key(
+                idempotency_key or "import", path.relative_to(directory).as_posix(),
+                unique_name=name_counts[path.name] == 1,
+            )
+        if dry_run:
+            return DomainResult.success(
+                [
+                    {
+                        "path": path.relative_to(directory).as_posix(),
+                        "idempotency_key": key_for(path),
+                        "dry_run": True,
+                    }
+                    for path in paths
+                ],
+                idempotency_key=idempotency_key or "",
+            )
         items = []
-        for path in sorted(p for p in directory.rglob("*") if p.is_file()):
-            result = self.import_file(project=project, path=path, realm=realm, idempotency_key=f"{idempotency_key or 'import'}-{path.name}")
+        for path in paths:
+            result = self.import_file(project=project, path=path, realm=realm, idempotency_key=key_for(path))
             if not result.ok: return result
             items.append(result.data)
         return DomainResult.success(items, idempotency_key=idempotency_key or "")

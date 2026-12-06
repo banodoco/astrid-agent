@@ -11,29 +11,44 @@ import hashlib
 import importlib
 import importlib.util
 import inspect
-import re
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from astrid.pack_validation import (
+    _DEFAULT_SDK_ROOT,
+    SDK_OWNER,
+    _Entry,
+    _Pack,
+    _parse,
+    _Snapshot,
+)
+from astrid.pack_validation import (
+    RESERVED_OWNERS as RESERVED_OWNERS,
+)
+from astrid.pack_validation import (
+    SCOPE_RANK as SCOPE_RANK,
+)
+from astrid.pack_validation import (
+    parse_staged_candidate as parse_staged_candidate,
+)
+
 from .model import (
     Contribution,
     ExtensionPoint,
-    ManifestError,
     Quarantined,
-    parse_contribution,
-    parse_point,
+)
+from .model import (
+    parse_contribution as parse_contribution,
+)
+from .model import (
+    parse_point as parse_point,
 )
 from .refs import Ref, one_line
 from .scopes import Root, contribution_roots, disabled_ids
 from .sidecar import ManifestFile, iter_extension_manifests, iter_sdk_manifests
-
-SCOPE_RANK = {"built-in": 0, "installed": 1, "user": 2, "project": 3}
-RESERVED_OWNERS = ("timeline", "astrid")
-SDK_OWNER = "timeline"
-_DEFAULT_SDK_ROOT = Path(__file__).resolve().parents[2] / "sdk" / "timeline" / "extensions"
 
 
 @dataclass(frozen=True)
@@ -61,67 +76,10 @@ class ExtensionUnavailable(Exception):
         self.fix = fix
 
 
-@dataclass(frozen=True)
-class _Pack:
-    id: str
-    root: Path
-    version: str
-    scope: str
-    sdk: bool = False
-
-
-@dataclass(frozen=True)
-class _Entry:
-    """One contribution manifest after parsing: either a Contribution or a Quarantined (never neither)."""
-
-    point: str
-    key: str
-    id: str
-    scope: str
-    path: Path
-    contribution: Contribution | None
-    quarantine: Quarantined | None
-    reason: str  # for quarantine: "incompatible" (api/compatibility) or "quarantined"
-
-
-@dataclass(frozen=True)
-class _Snapshot:
-    points: Mapping[str, ExtensionPoint]
-    point_problems: tuple[Quarantined, ...]
-    entries: tuple[_Entry, ...]  # best first (scope, then pack id, then path)
-
-
 class _LoadFailure(Exception):
     def __init__(self, what: str, fix: str):
         super().__init__(one_line(what))
         self.fix = one_line(fix)
-
-
-def _split(exc: Exception) -> tuple[str, str]:
-    """A ManifestError is ``<path>: <field>: <what>; <fix>``; split off the one-line fix."""
-    text = one_line(exc)
-    head, sep, fix = text.rpartition("; ")
-    if not sep:
-        return text, "fix the manifest at the path shown"
-    return head, fix
-
-
-def _quarantine(exc: Exception, cid: str, point: str | None, path: Path) -> Quarantined:
-    error, fix = _split(exc)
-    return Quarantined(id=cid, point=point, path=path, error=error, fix=fix)
-
-
-_FIELD_RE = re.compile(r"^.*?: ([A-Za-z_][\w.-]*): ")
-
-
-def _reason(q: Quarantined | None) -> str:
-    """ "incompatible" when the failing field is api or compatibility (the field follows the path)."""
-    if q is None:
-        return ""
-    match = _FIELD_RE.match(q.error)
-    if match and match.group(1) in ("api", "compatibility"):
-        return "incompatible"
-    return "quarantined"
 
 
 def _scope_of(pack_dir: Path, roots: Sequence[Root]) -> str:
@@ -137,120 +95,6 @@ def _scope_of(pack_dir: Path, roots: Sequence[Root]) -> str:
             if best is None or len(base.parts) > len(best[1].parts):
                 best = (root.scope, base)
     return best[0] if best else "installed"
-
-
-def _parse(items: Sequence[tuple[ManifestFile, _Pack]]) -> _Snapshot:
-    """Parse points first, then contributions. Only manifests are read; no contribution code runs."""
-    ordered = sorted(items, key=lambda it: (-SCOPE_RANK[it[1].scope], it[1].id, str(it[0].path)))
-    points: dict[str, ExtensionPoint] = {}
-    point_problems: list[Quarantined] = []
-    failed: set[str] = set()
-    for m, pack in ordered:
-        if m.kind != "point":
-            continue
-        guess = f"{pack.id}.{m.key}"
-        if pack.id in RESERVED_OWNERS and not pack.sdk:
-            point_problems.append(
-                Quarantined(
-                    id=guess,
-                    point=None,
-                    path=m.path,
-                    error=f"{pack.id!r} is a reserved namespace; only the SDK declares its points",
-                    fix="move the point into the pack under its own id, or declare it in the SDK",
-                )
-            )
-            failed.add(guess)
-            continue
-        try:
-            point = parse_point(m.path, owner=pack.id)
-        except ManifestError as exc:
-            point_problems.append(_quarantine(exc, guess, None, m.path))
-            failed.add(guess)
-            continue
-        except Exception as exc:  # noqa: BLE001 - any other failure is still a loud quarantine
-            point_problems.append(
-                Quarantined(
-                    id=guess,
-                    point=None,
-                    path=m.path,
-                    error=one_line(f"{m.path}: {type(exc).__name__}: {exc}"),
-                    fix="fix the point manifest at the path shown",
-                )
-            )
-            failed.add(guess)
-            continue
-        if point.id in points:
-            point_problems.append(
-                Quarantined(
-                    id=point.id,
-                    point=point.id,
-                    path=m.path,
-                    error=f"point {point.id} is already declared at {points[point.id].path}",
-                    fix="remove one of the two declarations, or rename one point",
-                )
-            )
-            continue
-        points[point.id] = point
-
-    entries: list[_Entry] = []
-    known = ", ".join(sorted(points)) or "none"
-    for m, pack in ordered:
-        if m.kind != "contribution":
-            continue
-        cid = f"{pack.id}.{m.key}"
-        point_id = m.point or ""
-        point = points.get(point_id)
-        contribution: Contribution | None = None
-        quarantine: Quarantined | None = None
-        if point_id in failed:
-            quarantine = Quarantined(
-                id=cid,
-                point=point_id,
-                path=m.path,
-                error=f"point {point_id} is quarantined, so this contribution cannot be checked",
-                fix=f"fix the point {point_id} first (see its quarantine)",
-            )
-        elif point is None:
-            quarantine = Quarantined(
-                id=cid,
-                point=point_id,
-                path=m.path,
-                error=f"unknown point {point_id!r}; known points: {known}",
-                fix="move the file into the folder of a known point, or declare that point",
-            )
-        else:
-            try:
-                contribution = parse_contribution(
-                    m.path,
-                    pack=pack.id,
-                    pack_root=pack.root,
-                    scope=pack.scope,
-                    pack_version=pack.version,
-                    point=point,
-                )
-            except ManifestError as exc:
-                quarantine = _quarantine(exc, cid, point_id, m.path)
-            except Exception as exc:  # noqa: BLE001 - a loud quarantine, never a silent skip
-                quarantine = Quarantined(
-                    id=cid,
-                    point=point_id,
-                    path=m.path,
-                    error=one_line(f"{m.path}: {type(exc).__name__}: {exc}"),
-                    fix="fix the manifest at the path shown",
-                )
-        entries.append(
-            _Entry(
-                point=point_id,
-                key=m.key,
-                id=cid,
-                scope=pack.scope,
-                path=m.path,
-                contribution=contribution,
-                quarantine=quarantine,
-                reason=_reason(quarantine),
-            )
-        )
-    return _Snapshot(points, tuple(point_problems), tuple(entries))
 
 
 def _import_ref(ref: Ref) -> Any:

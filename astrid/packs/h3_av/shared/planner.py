@@ -101,6 +101,20 @@ def plan_request(
     # A failed replacement must not leave an older successful plan visible.
     plan_path = root / "plan.json"
     plan_path.unlink(missing_ok=True)
+    intent_digest = request.digest
+    preparation = None
+    preparation_error = None
+    if request.value.get("version") == 2:
+        # The planner expands ordered passes above compilation, after the
+        # job's measured clocks have resolved the author's time expressions.
+        try:
+            preparation = prepare_request(request, asset_map=asset_map)
+        except CompilationError as exc:
+            preparation = getattr(exc, "preparation", None)
+            if not isinstance(preparation, Mapping):
+                raise
+            preparation_error = exc
+        request = H3Request(value=preparation["request"], digest=preparation["request_digest"])
     spec = canonical_spec(request)
     passes = spec.sampling_passes()
     if not passes:
@@ -110,6 +124,8 @@ def plan_request(
         )
     joint_still = spec.source is not None and spec.source.modality == "image"
     if len(passes) > 1 and not joint_still and request.value["version"] == 1:
+        # Retained v1 ordered path: Lead #7253564917; Plan 107 replaces this
+        # with v2 ordering, then removes the v1 planner and its dependencies.
         # Every pass uses the existing single-operation planner/compiler. Later
         # compilation here is an inspectable preview: execution must replace its
         # source binding with the preceding composed and verified candidate.
@@ -153,7 +169,8 @@ def plan_request(
         plan = json_times(plan)
         facts().write_json_atomic(plan_path, plan)
         return plan
-    preparation = prepare_request(request, asset_map=asset_map)
+    if preparation is None:
+        preparation = prepare_request(request, asset_map=asset_map)
     if preparation["unresolved_assets"]:
         raise H3RequestError(
             f"Plan assets are unresolved: {preparation['unresolved_assets']}",
@@ -214,6 +231,8 @@ def plan_request(
     warnings.extend({"code": "h3.plan.preparation_warning", **row} for row in preparation.get("warnings", []))
     compiled: dict[str, Any] = {}
     try:
+        if preparation_error is not None:
+            raise preparation_error
         compiled = compile_preparation(preparation, out_dir=root / "compilation")
     except CompilationError as exc:
         error = H3RequestError(
@@ -228,8 +247,6 @@ def plan_request(
                 "profile", "compilation_digest", "manifest_path", "workflow_inputs", "capabilities", "limitations", "size"
             )
         }}
-        if "branch" in compiled:
-            compilation["branch"] = compiled["branch"]
         if "effective_settings" in compiled:
             compilation["effective_settings"] = compiled["effective_settings"]
     preparation_path = write_preparation(root / "preparation.json", preparation)
@@ -239,12 +256,16 @@ def plan_request(
                          f"Composition removes {timing['trim']['tail_frames']} excess H3 tail frames"})
     plan = {
         "schema_version": 1, "kind": "h3_av_plan", "status": "planned",
-        "request_digest": request.digest, "spec": asdict(spec),
+        "request_digest": intent_digest, "spec": asdict(spec),
+        **({"resolved_job": preparation["job"], "job_digest": preparation["job_digest"]} if "job" in preparation else {}),
         "bindings": {"assets": preparation["assets"], "regions": regions,
                      "runtime": _runtime_bindings(compiled)},
-        "timing": timing, "previews": previews, "pass_count": 1 if joint_still else len(passes),
-        "passes": ([{"operations": [asdict(item.operation) for item in passes], "reads": "source"}]
-                   if joint_still else (pass_views or [asdict(item) for item in passes])),
+        "timing": timing, "previews": previews,
+        "pass_count": 1 if joint_still or (request.value["version"] == 2 and compiled) else len(passes),
+        "passes": ([{"operations": [asdict(item.operation) for item in passes],
+                     "reads": "source" if spec.source else "none"}]
+                   if joint_still or (request.value["version"] == 2 and compiled)
+                   else (pass_views or [asdict(item) for item in passes])),
         "mask_schedule": preparation["mask_schedule"],
         "warnings": warnings, "ignored_fields": _ignored_fields(request, spec, compiled) if compiled else [],
         "compilation": compilation, "preparation_path": str(preparation_path),

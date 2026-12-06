@@ -88,6 +88,7 @@ class _ProjectMedia:
 
 def test_h3_digest_handle_reaches_real_build_state_and_composition(tmp_path: Path, monkeypatch) -> None:
     from astrid.core.generation import entries
+    from astrid.core.generation.local_job import _admit_local_build
 
     source = tmp_path / "source-markers.mp4"
     _source_markers_and_pulse(source)
@@ -95,17 +96,14 @@ def test_h3_digest_handle_reaches_real_build_state_and_composition(tmp_path: Pat
     digest = "sha256:" + hashlib.sha256(source_bytes).hexdigest()
     client = SimpleNamespace(media=_ProjectMedia(digest, source))
     request_document = {
-        "version": 1,
-        "operation": "edit",
-        "source": {"asset": digest, "range": [0.5, 2.5]},
-        "output": {"duration": 2},
-        "content": {"prompt": "Keep the source outside the short generated interval."},
-        "changes": {
-            "video": [{"during": [0.25, 0.5], "area": {"full_frame": True}, "action": "generate"}],
-            "audio": [],
-        },
-        "references": [],
-        "overrides": {},
+        "version": 2,
+        "prompt": "Keep the source outside the short generated interval.",
+        "duration": 2,
+        "media": [{"asset": digest, "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0.5, 2.5],
+                   "edit": [{"stream": "video", "during": [0.25, 0.5],
+                             "mask": {"full_frame": True}}]}],
+        "settings": {},
     }
     request_path = tmp_path / "request.json"
     request_path.write_text(json.dumps(request_document), encoding="utf-8")
@@ -143,13 +141,17 @@ def test_h3_digest_handle_reaches_real_build_state_and_composition(tmp_path: Pat
         assert prepared_source.is_file()
         conform = state["preparation"]["source_conform"]
         assert conform["source"]["sha256"] == digest[7:]
-        assert conform["source"]["range_seconds"] == ["0.5", "2.5"]
+        assert conform["source"]["range_seconds"] == ["1/2", "5/2"]
         assert built["bindings"]["source_video"]
         graph_source = Path(built["assets"]["source_video"])
         assert graph_source.is_file()
         assert hashlib.sha256(graph_source.read_bytes()).hexdigest() == conform["output"]["sha256"]
         admission["build_state"] = state
 
+        job["execution_context"] = _admit_local_build(
+            built["transport"].build_commitment,
+            task="h3-handle-task", attempt="h3-handle-attempt",
+        )
         finished = engine.finish(job, [str(generated)])
         assert finished and Path(finished[0]).is_file()
         verify_path = job_dir / "h3" / "verify.json"

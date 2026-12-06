@@ -46,7 +46,8 @@ def test_h3_evidence_survives_cleanup_and_tasks_logs_lists_it(tmp_path, monkeypa
     conform = prepared["source_conform"]
     digest = conform["output"]["sha256"]
     envelope = {
-        "version": 1,
+        "version": 2,
+        "contribution_snapshot": prepared["job"]["contribution_snapshot"],
         "request_digest": normalized_request.digest,
         "asset": source_id,
         "managed_source": {
@@ -297,7 +298,16 @@ def test_source_backed_generated_video_must_match_canvas(tmp_path):
         "role": "timeline", "modality": "video", "at": {"frame": 0}, "range": [0, 1],
         "edit": [{"stream": "video", "during": [0, 1], "mask": {"full_frame": True}}]}]})
     preparation = prepare_request(request, asset_map={"source.mp4": str(source)})
-    assert preparation["mask_schedule"]["branch"] == "source_backed_v2v"
+    job = preparation["job"]
+    assert job["canvas"] == {"width": 512, "height": 288, "fps": 24, "sample_rate": 48000, "frames": 24}
+    binding = next(row for row in preparation["occurrence_bindings"] if row["asset"] == "source.mp4")
+    assert binding["prepared_asset"] == "source.mp4"
+    assert binding["prepared_sha256"] == binding["sha256"]
+    placed = next(row for row in job["placed"] if row["stream"] == "video")
+    grant = next(row for row in job["grants"] if row["stream"] == "video")
+    assert binding["occurrence"] == placed["occurrence"] == grant["occurrence"] == "occurrence-1"
+    assert (placed["id"], placed["interval"], placed["clock"], placed["source_offset"]) == ("source", [0, 24], 24, 0)
+    assert (grant["action"], grant["interval"], grant["region"]["full_frame"]) == ("generate", [0, 24], True)
     wrong = video(tmp_path / "wrong.mp4", "1024x576", "red")
     with pytest.raises(CompositionError, match="generated video size is 1024x576, requested 512x288"):
         compose_candidate(preparation=preparation, generated=wrong, source=source, out_dir=tmp_path / "bad")

@@ -48,20 +48,17 @@ def _source(
     _ffmpeg(*args)
 
 
-def _request(*, fit: str | None = None):
-    source = {"asset": "source", "range": [0.5, 2.0]}
-    if fit is not None:
-        source["fit"] = fit
-    return normalize_request({
-        "version": 1,
-        "operation": "edit",
-        "source": source,
-        "output": {"duration": 1.5},
-        "content": {"prompt": "Preserve the selected source interval."},
-        "changes": {"video": [], "audio": []},
-        "references": [],
-        "overrides": {"seed": 7, "steps": 8},
-    })
+def _request_document():
+    return {
+        "version": 2, "duration": 1.5, "prompt": "Preserve the selected source interval.",
+        "media": [{"id": "source", "asset": "source", "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0.5, 2.0]}],
+        "settings": {"seed": 7, "steps": 8},
+    }
+
+
+def _request():
+    return normalize_request(_request_document())
 
 
 def _probe(path: Path) -> dict:
@@ -78,14 +75,14 @@ def _probe(path: Path) -> dict:
 
 
 @pytest.mark.ffmpeg
-@pytest.mark.parametrize(("fit", "expected_fit"), [(None, "fill"), ("fit", "fit")])
+@pytest.mark.parametrize(("fit", "expected_fit"), [(None, "fill")])
 def test_prepare_request_conforms_nonzero_source_range_and_records_provenance(
     tmp_path: Path, fit: str | None, expected_fit: str,
 ) -> None:
     _install_facts()
     source = tmp_path / "source-23976.mp4"
     _source(source)
-    request = _request(fit=fit)
+    request = _request()
     out_dir = tmp_path / "prepared"
 
     preparation = prepare_request(
@@ -99,7 +96,7 @@ def test_prepare_request_conforms_nonzero_source_range_and_records_provenance(
     assert derived.is_file()
     assert preparation["original_request_digest"] == request.digest
     assert record["source"]["sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
-    assert record["source"]["range_seconds"] == ["0.5", "2.0"]
+    assert record["source"]["range_seconds"] == (["1/2", "2"] if request.value["version"] == 2 else ["0.5", "2.0"])
     assert record["output"] == {
         "file": "source.mp4",
         "sha256": hashlib.sha256(derived.read_bytes()).hexdigest(),
@@ -116,7 +113,9 @@ def test_prepare_request_conforms_nonzero_source_range_and_records_provenance(
     prepared_asset = next(row for row in preparation["assets"] if row["asset"] == "source")
     assert prepared_asset["path"] == str(derived.resolve())
     assert prepared_asset["sha256"] == record["output"]["sha256"]
-    assert preparation["request"]["source"]["range"] == [0.0, 1.5]
+    source = (preparation["request"]["media"][0] if request.value["version"] == 2
+              else preparation["request"]["source"])
+    assert source["range"] == [0.0, 1.5]
     assert preparation["request_digest"] != request.digest
 
     video = next(row for row in _probe(derived)["streams"] if row["codec_type"] == "video")
@@ -183,7 +182,8 @@ def test_v2_conform_and_frozen_source_follow_requested_canvas(tmp_path: Path) ->
     assert (video["width"], video["height"]) == (512, 512)
     assert (record["output"]["width"], record["output"]["height"]) == (512, 512)
     digest = record["output"]["sha256"]
-    envelope = {"version": 1, "request_digest": request.digest, "asset": "source",
+    envelope = {"version": 2, "request_digest": request.digest, "asset": "source",
+                "contribution_snapshot": prepared["job"]["contribution_snapshot"],
                 "conform": record, "managed_source": {"digest": "sha256:" + digest, "sha256": digest}}
     remote = prepare_request(request, asset_map={"source": str(derivative)},
                              out_dir=tmp_path / "remote", frozen_source=envelope)
@@ -204,3 +204,46 @@ def test_v2_conform_and_frozen_source_follow_requested_canvas(tmp_path: Path) ->
     with pytest.raises(PreparationError, match="video dimensions 640x480 do not match requested 512x512"):
         prepare_request(request, asset_map={"source": str(wrong)},
                         out_dir=tmp_path / "wrong", frozen_source=envelope)
+
+
+def test_public_request_refuses_authored_letterbox_fit():
+    from astrid.packs.h3_av.shared.request import H3RequestError
+
+    document = _request_document()
+    document["media"][0]["fit"] = "fit"
+    with pytest.raises(H3RequestError) as caught:
+        normalize_request(document)
+    assert str(caught.value) == "media[0] contains unsupported field(s): fit"
+
+
+@pytest.mark.ffmpeg
+def test_conform_source_fits_nonzero_source_range_and_records_provenance(tmp_path: Path) -> None:
+    from astrid.packs.h3_av.shared.conform import conform_source
+
+    _install_facts()
+    source = tmp_path / "source-23976.mp4"
+    _source(source)
+    destination = tmp_path / "letterboxed"
+    record = conform_source(source, destination, start="0.5", end="2.0", fit="fit",
+                            validate=comfyui_facts().measure_source_av)
+    derived = destination / record["output"]["file"]
+    assert derived.is_file()
+    assert record["source"]["sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
+    assert record["source"]["range_seconds"] == ["0.5", "2.0"]
+    assert record["output"] == {
+        "file": "source.mp4", "sha256": hashlib.sha256(derived.read_bytes()).hexdigest(),
+        "range_seconds": [0, 1.5], "frames": 36, "fps": 24,
+        "width": 1024, "height": 576, "fit": "fit",
+    }
+    assert json.loads((destination / "manifest.json").read_text()) == record
+    video = next(row for row in _probe(derived)["streams"] if row["codec_type"] == "video")
+    assert (video["width"], video["height"]) == (1024, 576)
+    assert video["r_frame_rate"] == video["avg_frame_rate"] == "24/1"
+    assert int(video["nb_frames"]) == 36
+    measured = record["decoded_av"]
+    assert measured["video_frames"] == 36
+    assert measured["source_frame_rate"] == measured["source_avg_frame_rate"] == "24/1"
+    assert measured["audio_samples"] > 0
+    assert measured["audio_sample_rate"] == 32000
+    assert measured["expected_audio_samples"] == round(36 / 24 * 32000)
+    assert measured["fractional_mismatch"] <= 0.005

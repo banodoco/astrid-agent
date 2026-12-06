@@ -46,15 +46,10 @@ def test_h3_handle_resolution_merges_json_map_with_document_relative_siblings(tm
     map_path = tmp_path / "assets.json"
     map_path.write_text(json.dumps({"mask": "mask.png"}), encoding="utf-8")
     request = {
-        "version": 1,
-        "operation": "edit",
-        "source": {"asset": handle, "range": [0, 1]},
-        "output": {"duration": 1},
-        "content": {"prompt": "Use the project source."},
-        "changes": {"video": [{"during": [0, 1], "area": {"full_frame": True},
-                                  "action": "generate"}], "audio": []},
-        "references": [],
-        "overrides": {},
+        "version": 2, "duration": 1, "prompt": "Use the project source.",
+        "media": [{"id": "source", "asset": handle, "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0, 1],
+                   "edit": [{"stream": "video", "during": [0, 1], "mask": {"full_frame": True}}]}],
     }
     request_path = tmp_path / "request.json"
     request_path.write_text(json.dumps(request), encoding="utf-8")
@@ -150,15 +145,10 @@ def test_run_handle_passes_h3_validation_build_and_state_archive_with_same_asset
     source_digest = "sha256:" + hashlib.sha256(source_bytes).hexdigest()
     handle = "run:middle-run/primary#0"
     request_document = {
-        "version": 1,
-        "operation": "edit",
-        "source": {"asset": handle, "range": [0.5, 2.5]},
-        "output": {"duration": 2},
-        "content": {"prompt": "Preserve the source around the generated interval."},
-        "changes": {"video": [{"during": [0.25, 0.5], "area": {"full_frame": True},
-                                  "action": "generate"}], "audio": []},
-        "references": [],
-        "overrides": {},
+        "version": 2, "duration": 2, "prompt": "Preserve the source around the generated interval.",
+        "media": [{"id": "source", "asset": handle, "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0.5, 2.5],
+                   "edit": [{"stream": "video", "during": [0.25, 0.5], "mask": {"full_frame": True}}]}],
     }
     request_path = tmp_path / "request.json"
     request_path.write_text(json.dumps(request_document), encoding="utf-8")
@@ -219,13 +209,13 @@ def test_run_handle_passes_h3_validation_build_and_state_archive_with_same_asset
         assert state_path.is_file()
         state = json.loads(state_path.read_text(encoding="utf-8"))
         preparation = state["preparation"]
-        assert state["request"]["source"]["asset"] == handle
+        assert state["request"]["media"][0]["asset"] == handle
         input_record = next(row for row in preparation["input_assets"] if row["asset"] == handle)
         assert input_record["member"] == f"assets/{hashlib.sha256(handle.encode()).hexdigest()[:16]}.mp4"
         assert input_record["sha256"] == source_digest[7:]
         source_conform = preparation["source_conform"]
         assert source_conform["source"]["sha256"] == source_digest[7:]
-        assert source_conform["source"]["range_seconds"] == ["0.5", "2.5"]
+        assert source_conform["source"]["range_seconds"] == ["1/2", "5/2"]
         graph_source = Path(built["assets"]["source_video"])
         assert graph_source.is_file()
         assert hashlib.sha256(graph_source.read_bytes()).hexdigest() == source_conform["output"]["sha256"]

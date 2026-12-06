@@ -19,3 +19,12 @@ bytes. This README is new.
 SDK and editing conformance tests, including CLI subprocesses. Tests modeling
 an absent or broken pack override that environment and clear registry caches.
 This keeps motion coverage independent of a developer's installed packs.
+
+## Release 16 K-source refresh
+
+For Plan 67 CS-11, the eight differing source files were refreshed from
+`banodoco/poms_packs` commit `601ae1a2ea19079191c410085f6b4fa1af403a9e`,
+`astrid_motion` tree `9668568025190d0a8b5742cda0aec32ffaf9d5d0`. All other source
+files already matched that tree; this fixture-only README is retained. The
+R10 description above records the original fixture provenance, not the current
+source bytes. The release manifest uses the upstream tree without this README.

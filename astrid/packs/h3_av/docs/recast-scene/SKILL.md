@@ -1,189 +1,403 @@
 ---
-name: h3-av-recast-scene
-description: Plan and make a scene with replaced characters and re-voiced dialogue.
+name: recast-scene
+description: Plan and review a scene with replaced characters or dialogue, shot by shot.
 ---
 
 # Recast and re-voice a scene
 
-Keep the real performance wherever the script allows. Plan the scene in the cut, then choose the smallest edit each shot needs.
+Work a scene with the creator from its checklist: the checklist tracks what is
+done and decided, and this guide says how to do each stage. After every
+meaningful change, look and report, then ask at the chosen cadence (see [Look,
+report, get feedback](#look-report-get-feedback)); [Gates](#gates) need the
+creator's explicit yes.
 
-Astrid commands here run through the launcher; its path on each OS is in the [astrid-setup skill's Launcher paths](../../../setup/docs/SKILL.md#launcher-paths).
+## S0 — Start
 
-Skills this one leans on, by stage:
-- Script and low-fidelity cut: [timeline](../../../timeline/docs/SKILL.md), [narrated timelines](../../../timeline/docs/narrated/SKILL.md), [creative work](../../../_core/docs/creative-work/SKILL.md).
-- Mapping the cut: [timeline-visualize](../../../timeline/docs/visualize/SKILL.md) and [timeline-visualize-advanced](../../../timeline/docs/visualize-advanced/SKILL.md) (`timelines visualize`), [timeline-show](../../../timeline/docs/show/SKILL.md), [shots](../../../timeline/docs/shots/SKILL.md), [transcripts](../../../timeline/docs/transcripts/SKILL.md).
-- The per-shot plan: [shot plans](../../../timeline/docs/shots/SKILL.md#shot-plans) (`timelines shots plan set/show/list`, `visualize --shot-plans`).
-- Methods and requests: [H3](../SKILL.md) ([workflow choice](../SKILL.md#workflow-choice), [mask semantics](../SKILL.md#mask-semantics), [request shape](../SKILL.md#request-shape), [validation and approval](../SKILL.md#validation-and-approval)).
-- Running on a GPU: [RunPod generation machines](../../../runpod/docs/SKILL.md#runpod-generation-machines).
-- Approval and assembly: [review](../../../timeline/docs/review/SKILL.md), [series](../../../timeline/docs/series/SKILL.md), [rendering](../../../rendering/docs/SKILL.md).
+**Find or make the checklist.** Resolve the project and timeline first: use
+`astrid projects list` and
+`astrid timelines list --project P`; ask if more than one fits. Then use
+`astrid documents list --project P --kind h3_av.recast-checklist`. Copy each
+`document_id` exactly from the list or show response; do not retype or
+reconstruct it. Show the listed documents with `astrid documents show ID
+--project P` and reopen the one for this scene; do not create a duplicate. If
+show returns `not_found`, list again and check the exact ID before you create
+anything. Only if the verified list has no checklist for this scene, copy the
+installed `checklist.md` template to a new local file, title it with the scene
+name and fill in the project and timeline. Create it once with
+`astrid documents create --project P --kind h3_av.recast-checklist --file FILE`.
+Record the returned document ID in its header: check it out to a separate,
+new working path with `astrid documents checkout ID --project P --file WORK`,
+edit it, then save with `astrid documents checkin WORK`. Keep the working file
+and its adjacent `.astrid.json` sidecar together until check-in succeeds. On a
+conflict, preserve that copy, check out the current document to another new
+path and reconcile before checking in. At each session start, show the same
+document again and use a fresh checkout for changes.
 
-Each shot's plan lives on the shot itself, as `metadata.plan` on the timeline, and is read and written only with the [shot plan commands](../../../timeline/docs/shots/SKILL.md#shot-plans). Stages 2-6 below say what each one writes there and reads from there; the plan is the shot list, not a separate table or file.
+**Bring in the footage.** Import source footage not already in project media
+with `astrid media import FILE --project P --json`; record its media ID with
+checklist item S0.7.
 
-## When to use it
+**Record the brief.** At creation, record the creator's brief (exact words,
+length, cast, visual requirements and open direction) in the feedback log as
+the checklist describes. When S0.5 is retained, check and record permissions
+for the source footage and consent for each real person's face and voice,
+including any likeness or voice use planned for the recast.
 
-You have source footage (a film scene, an earlier cut), a new script, and new or changed characters. Some lines are spoken on camera, some over other pictures. Some shots exist as real footage, some only as stills or drafts.
+**First report.** Creating the checklist is the first project change. Before
+reporting it, attempt a visual inspection of
+the current source timeline: load
+the [timeline visualization skill](../../../timeline/docs/visualize/SKILL.md),
+run `timelines visualize T --project P --preset overview`, and open the generated
+page. Then report the timeline revision and full time range with the constructed
+editor link. Ask a specific question about an open choice unless the creator
+chose gates-only feedback; in that case, report the change without an S0
+question. If visualization fails, state exactly what failed and what could not
+be checked; still report the change without implying you visually reviewed the
+scene.
 
-## The principle
+**Checklist:** S0.1–S0.8. Then [Look, report, get feedback](#look-report-get-feedback).
 
-**Get the sequence right cheaply, then spend on generation, voice first.**
-- Iterate on timing and picture order with a temporary voice and stills. That costs nothing and is where most creative decisions are made.
-- Generate only once the sequence is approved, and only what each shot needs.
-- Make the whole voice performance first, as one take, so the speaker sounds like one person across every cut. Then the picture follows the voice: cut lengths come from the words, and mouths are made to match the words.
+## S1 — Sequencing
 
-## Stage 1 - Script and low-fidelity cut, with the owner, inside Astrid
+Describe the story, intended changes and what must stay exact with the creator.
+Work out the script, speakers and what is shown at each moment. Build a cheap
+cut on the source timeline with temporary voice and source footage or stills.
+Watch and revise the order and timing together. Ask the creator to approve the
+script and low-fidelity timeline revision before mapping the cut. Record the
+S1 decision in the feedback log; keep open choices in the scene questions.
 
-Work with the owner on the script: every line, every speaker, and what is shown at each moment. Build it as a timeline in Astrid straight away: a temporary system voice for every line, and source footage or stills for the picture. Watch it in the Astrid editor and edit together until the owner approves the order and timing. No GPU. Most creative decisions happen here, because changing them costs nothing.
+For a low-fidelity cut, use the timeline skill's [Open and edit](../../../timeline/docs/SKILL.md#open-and-edit) quick start: `Timeline.open(...)` and `tl.commit(...)` add temporary voice and source footage or stills to the source timeline. Use [timeline editing](../../../timeline/docs/editing/SKILL.md#practical) for edit operations and [visualize](../../../timeline/docs/visualize/SKILL.md) to inspect the cut.
 
-Output: an **approved low-fidelity cut** (a timeline revision) and the **final script**.
+**Checklist:** S1.1–S1.4; ask explicitly for the S1 gate decision before S2,
+even at gates-only cadence. Then [Look, report, get feedback](#look-report-get-feedback).
 
-## Stage 2 - Map the approved cut (look, don't assume)
+## S2 — Map the cut and structure
 
-With `astrid timelines visualize` on that timeline, not on an exported file:
-- `--preset overview`: one tile per cut. Name each: who is on screen, real footage or still, whose mouth is visible.
-- `--cut N` and `--range` around each speaking shot: does the mouth move? What is in reflections, backgrounds, hands?
-- Words under the picture: refresh the transcripts of the temporary voice (`astrid timelines transcripts refresh <timeline> --project P --dry-run`, then `--run-missing --placement runpod`), then look with the word tiles, so each line has a time.
-- Region zoom on details that will change (lenses, mouth). If the tool cannot show what you need, that is a tool gap: fix it or file it. Do not fall back to outside tools.
+Look at the approved timeline with [visualize](../../../timeline/docs/visualize/SKILL.md):
+map each cut's time, picture, who is on screen, whose mouth shows, and the
+words and their times. Inspect speaking cuts and details such as reflections;
+use [transcripts](../../../timeline/docs/transcripts/SKILL.md) for timed words.
+Note which cuts can grow and what still needs the creator's judgment.
 
-Output: the **sequence map**, a table with one row per cut: time, picture, who is visible, line and words with times, source (footage, still, generated).
+Turn the cut into shot occurrences with the [shots skill](../../../timeline/docs/shots/SKILL.md).
+Find reused shots: occurrences share a stored shot and its plan, so decide which
+need independent shots and plans because their intended changes differ. For each
+shot write a [shot plan](../../../timeline/docs/shots/SKILL.md#shot-plans) with
+the on-screen people, line label, intent, check and inputs (references, masks
+and voice slice as available). The `line` is a label; put the actual script in
+the shot's `voiceover_script` text. For a redub, choose its prompt from the
+actual script and intended edit, not the label.
 
-Plan: once the approved cut is stored as shots, record what you saw on each shot: `timelines shots plan set <shot> --project P --timeline T --set on_screen=Morpheus --set line="You have two options."`. The line's text itself stays in the shot's `voiceover_script` binding; `line` is the label.
+Use `timelines visualize T --project P --revision-id A --preset overview`
+to map the approved cut. Keep A as the approved picture being inspected. Write
+each shot plan with `timelines shots plan set SHOT --project P --timeline T
+--json-file PLAN.json --json`; each successful write returns the revision that
+contains that plan. After all writes, use the `data.revision_id` from the last
+successful plan write (B) to read the complete set with
+`timelines shots plan list --project P --timeline T --revision-id B`. Do not
+list at A: plan writes create new revisions, so A does not contain them. The
+[shots skill](../../../timeline/docs/shots/SKILL.md#shot-plans) documents the
+plan fields and commands.
 
-## Stage 3 - Shot list: pick a method for each shot
+**Checklist:** S2.1–S2.4. Then [Look, report, get feedback](#look-report-get-feedback).
 
-For each cut, ask what must change, and pick the least invasive method that does it. A shot can need more than one.
+## S3 — Choose a method
 
-| Method | Use when | H3 task skill |
-|---|---|---|
-| **V. Voice over** | The line is heard, but the speaker's mouth is not on screen | Voice track (stage 4) only |
-| **LC. Lip sync by continuation** | Real footage of the speaker talking exists, and the new line can follow on from it: the shot starts with them saying something real, then continues with them saying the new line | Continuation |
-| **LM. Lip sync by mask** | The speaker must say the new line inside the real shot's own frames (fixed length, fixed pose), often with other masked changes such as reflections | Lower-face mask with fixed replacement audio |
-| **R. Region replace** | Something inside real footage must change: a reflection, a held object, a background figure | Masked region edit with a reference image of what should appear |
-| **M. Still to motion** | The shot exists only as a still or a design frame and must move | For a silent reaction, use the still as a silent video source (Stage 5) |
-| **E. Extend** | The real shot is shorter than its words | Continuation from the real footage (keeps the performance, adds length) |
-| **K. Keep** | Nothing changes | None |
+For each shot choose the smallest change that serves the cut. First ask whether
+anything changes; if not, keep it. If speech is heard but the mouth is unseen,
+use voice over. For a visible speaker, prefer continuation when real talking
+footage exists and the cut can grow; use a mouth mask and fixed audio when the
+filmed frames must stay. Add a region edit for other changes. Extend footage
+when words need more time, or animate a still when that is the available picture.
+Combine methods as needed, except `K` must stand alone. Prefer preserving real
+performance and reuse the same character and voice references across shots.
 
-Rules of thumb:
-- Prefer masks on real footage over regenerating a whole shot: the real eyes, head movement and lighting survive.
-- LC is the safe default when the shot can grow longer; LM when its frames must stay as they are.
-- If a speaking shot has no real footage, start from the nearest real footage of the speaker (E), then edit the mouth or reflections as needed. Avoid animating a still face into speech.
-- Fixed references, declared once: each character's reference images and the speaker's real voice. Every pass uses the same ones.
+| Method | Use when | Why | Risk | Ask the creator | Next action or recipe |
+| --- | --- | --- | --- | --- | --- |
+| **V** — voice over | Speech is heard without the speaker's mouth on screen | Picture can stay while the voice changes | Words or timing may not fit the cut | Does the line belong over this picture? | Make and place the voice in S5. A V-only shot keeps its picture and uses the reviewed voice recording as its take in S6; it needs no picture recipe, mask or generation. |
+| **LC** — lip sync by continuation | Real talking footage exists and the cut can grow | Keeps the filmed lead-in and extends the performance | Extra words, a repeated lead-in or a change in likeness | Can this cut grow, and does the performance feel right? | Inspect `h3:continuation`. |
+| **LM** — lip sync by mask | New speech must fit the real shot's frames | Preserves the rest of the filmed performance | Mask edges, sync or a clipped last word | Does the mouth and voice feel right in this length? | Inspect the resolved prompt in `h3:shot-fixed-audio-redub`; if the shot's `line` label does not itself guide the edit, use `h3:fixed-audio-redub` with an explicit prompt from `voiceover_script`. |
+| **R** — region replace | A reflection, object or other region must change | Protects footage outside the mask | Mask or reference may fail across motion | Is the replacement right throughout the shot? | Inspect `h3:regional-mask`; use separate passes if needed. |
+| **M** — still to motion | A still or design frame must move | Makes a new beat from available picture | Motion or sound may be unwanted | Is the movement appropriate? | For a silent reaction use the [S4 workaround](#s4--source-material); otherwise inspect `h3:first-frame-via-still`. |
+| **E** — extend | Real footage is too short for the words or beat | Adds time while retaining a captured prefix | Continuity and timing may drift | How much can the cut grow? | Inspect `h3:continuation`. |
+| **K** — keep | Nothing in the shot changes | Preserves the original | A needed change may be missed | Is this shot ready as it is? | Record `method=K`; no take is needed. |
 
-Output: the **shot list**, the sequence map plus a method column, inputs (masks, references, voice slice) and a check for each shot.
+For a replacement performance, also consider `h3:character-swap`. Discover and
+inspect recipes with `astrid generate templates list` and `astrid generate templates
+show h3:NAME`; follow the [H3 guide](../SKILL.md#choose-a-recipe) to fill them.
+For a speaking shot without real footage, first consider extending the nearest
+real footage of the speaker, then change the mouth or regions as needed; discuss
+the tradeoff with the creator.
 
-Plan: for every shot, write `method`, `intent`, `check`, the fixed `inputs.references` (and `inputs.masks` once made) and `status=planned`, e.g. `timelines shots plan set <shot> --project P --timeline T --set method=LM,R --set inputs.references=<id>,<id> --set status=planned`. `K` shots get `method=K` too, so nothing is left unplanned. Check with `timelines shots plan list --project P --timeline T` (`unplanned` must be empty) and look with `timelines visualize T --project P --preset overview --shot-plans`.
+Examples: keep an unchanged logo as `K`; put a line over a hand shot as `V`;
+continue a real close-up for a new line and replace its lens reflection as
+`LC,R`. In the last choice, continuation alone leaves the old reflection: run
+the region pass on that result and check both changes. Record methods, intent,
+check, inputs and `status=planned` in each shot plan, including `K`. One candidate
+take must cover **every** planned method before `take_ready` or approval; record
+its verified `covers` in the plan. Review the S3 choices with the creator and
+ask for the gate decision.
 
-## Stage 4 - The voice track
+**Checklist:** S3.1–S3.2; gate S3. Then [Look, report, get feedback](#look-report-get-feedback).
 
-- Reference: the speaker's real voice, a clean clip of their real lines with its transcript.
-- Use an approved continuous performance if available. To make a missing line in the speaker’s voice, use a continuation below.
-- Refresh the transcripts (`astrid timelines transcripts refresh <timeline> --project P --run-missing --placement runpod`, after a `--dry-run`), so the new voice has timed words; replace the temporary voice on the timeline, and re-time the cuts to the words (the refresh report lists any cut that splits a word). Look again (Stage 1 views).
-- Owner listens. This is the gate before any picture generation.
-- Plan: once the voice track is approved, write each speaking shot's slice of it: `timelines shots plan set <shot> --project P --timeline T --set inputs.voice.media=<voice track media id> --set inputs.voice.range=START,END`. The range is seconds into that voice track media (from its timed words), not timeline time, and needs the media.
+## S4 — Source material
 
-### Make someone say a new line
+Decide what each shot needs and where its result belongs. Import output files
+with `astrid media import FILE --project P --json` and use the resulting project
+media ID. Attach shot-specific material with `timelines shots plan set`; mark
+material used across the scene as shared in the checklist. For a continuity
+sheet, capture wardrobe, props, lighting, and eyeline as a shared reference.
 
-| Available shot | Line length | Choose |
-|---|---|---|
-| The cut can grow and you have footage of the speaker talking | Allow time for the whole new line after the source | Continue picture and voice (LC) |
-| The picture must stay as filmed | The complete recorded line fits the footage | Mouth inpaint with fixed audio (LM) |
-| The picture must stay as filmed, but the line exists only in the script | Measure the line once spoken | Make the voice first, then use LM if it fits |
+| Need | Tool | Output | Destination |
+| --- | --- | --- | --- |
+| Reference still | `astrid generate image --entry image/qwen_image_2512` with a prompt | Generated image file, imported as media | Shot plan `inputs.references`, or shared scene material in the checklist |
+| Edited or composited still | `astrid generate image --entry edit/qwen_image_edit` with a prompt and the source image via `--edit FILE` | Edited image file, imported as media | Shot plan `inputs.references`, or shared scene material in the checklist |
+| Region to change | `astrid media mask` | Mask media | Shot plan `inputs.masks` |
+| Remove baked-in letterbox bars | `astrid media crop --remove-bars` on the source media | Cropped project media | Use as the shot source or attach as `inputs.references` |
+| Voice reference | Choose and listen to a clean reference clip | Imported audio media | Record the reference as shared scene material, or in the shot plan `inputs.references` |
+| Continuity across shots | Assemble a continuity sheet of agreed looks and details | Imported image media | Mark as shared scene material in the checklist; use as a reference where needed |
+| Silent reaction | Make a 24 fps source clip from the still with a silent audio track and a matching silent WAV | Source clip and silent WAV, imported as media | Record both as scene material in the checklist |
 
-1. **Continue from their real voice (LC).** Start with a real clip of the person speaking. Prompt the exact words to follow. Size the speaking window to the line: output duration = source duration + the line's natural length + a short hold, and nothing more. A window much longer than the line invites filler words. On 02c, a 4.25 s window for a 2 s line produced "…the design of voice in VoDs," before the line. A 2.5 s window gave exactly "tuning workflows by hand" (transcript 0.0–2.48 s). Use the default lead-in mode (`drop`). Read the usable `range` in the take’s `h3/take.json` and run `astrid media trim TAKE --project P --range START,END` to keep just the new performance. Check the voice, mouth and final word. This worked on 01, 04 and 02c. LC extends the real footage, so the filmed lens reflections stay as they were (the 16 Nov take and the 23 Nov rerun of the same continuation both still showed Neo in the lenses). A plan whose method is `LC` plus `R` is not finished after the LC take: run the lens pass on it (see Lenses and other regions).
-2. **Make the voice first, as one long recording.** Record all the lines that need his voice together, with the picture as small as possible, then slice the recording. Do not generate a full-size video per line. On the Plan 59 recast this gave four lines in order, with the right words, in one 12 s take at 256×160 (the owner approved how it sounded).
-   - **Picture reference:** one still of the speaker, as a `role: reference`, `modality: image` item. It is only there so H3 has a speaker to put the voice on.
-   - **Voice reference:** a real clip of the speaker talking (2 to 15 s, here 3.25 s of the film close-up), as a `role: reference`, `modality: video` item with `audio: true` and a `range` on the frame grid (`["1945/24","2023/24"]`).
-   - **Prompt:** name the subject and the timbre reference exactly as in the [start-still recipe](../recipes/start-still-speaker.json), say he speaks in the register you want “with a short pause between lines”, give the lines in script order, and end with “says exactly these lines in order and nothing else … Do not add any other words.”
-   - **Size and length:** `output.size` of `[256, 160]` (any multiples of 32 work), and a `duration` that fits the lines plus the pauses. Keep each recording to 15 s or less (the input limits and the tested range of 124 to 362 frames), so split a long script into several recordings, each with the same references. Leave out lines you already have from a real continuation.
-   - **Slice:** transcribe the recording to get word timings (`astrid timelines transcripts run MEDIA --project P --placement runpod`, or any speech-to-text with word timestamps), cut each line from its first word to its last word with about 0.15 s either side, and fade 30 to 50 ms at the cuts. The gaps between lines are room tone around −45 dB, not silence, so do not cut on a silence detector. The model may add a stray word at the very start (“the Euro” on 02) and may hold the last word of a line (“one,” ran about 1.1 s on 02b), so listen to every slice.
-   - **Check:** all lines present, in order, no extra words, and the voice against the real voice. The owner listens before any picture is generated.
+For either image entry, resolve the creator's placement first. If S0.6 has no
+placement, ask the creator to choose one and record it there. Copy the resolved
+placement exactly into `--placement` (including an attached target's URL). Use
+`astrid generate describe --entry ENTRY --json`
+to find its writable prompt input, put the chosen value in `INPUTS.json`, and
+run the following command. For the edit, include
+`--edit FILE` with the source image. Resolve any refusal, then run the same
+command without `--dry-run` and import the resulting image file as above.
 
-   ```json
-   {"version": 2, "duration": 12.0, "output": {"size": [256, 160]}, "settings": {"seed": 42},
-    "prompt": "The speaker in <Picture 1> is <Subject 1> (S1). <Audio 1> is the voice-timbre reference for <Subject 1> (S1). He speaks measured and warm, with a short pause between lines, and says exactly these lines in order and nothing else: \"You take the blue pill.\" \"You keep running tools one by one,\" … Do not add any other words.",
-    "media": [
-      {"id": "speaker", "asset": "sha256:…speaker.png", "role": "reference", "modality": "image"},
-      {"id": "voice", "asset": "sha256:…film.mp4", "role": "reference", "modality": "video", "range": ["1945/24", "2023/24"], "audio": true}]}
-   ```
-
-   A continuation from real footage also works for a single line (the voice-only continuation produced the line on 02c), but it is limited to 1024×576, adds the real prefix to the output and takes a take per line, so use the long recording first. Speech quality and timing are still to be judged by ear on each new speaker ([astrid-dev#885](https://github.com/banodoco/astrid-dev/issues/885)).
-3. **Keep the filmed shot (LM).** Listen to the exact audio range in the shot plan before submitting. Mask the lower face, including jaw and cheeks. Feed the line as a replacement audio span of matching length. It plays unchanged while H3 edits the mouth. The combined mouth and lens edit on 02c worked technically, but the plan pointed to the temporary computer voice-over. The 3.25 s close-up also clipped the end of the roughly 3.8 s line. If the words overrun, find longer footage or use LC where the cut can grow. Check the speaker, last syllable and lip sync before approving.
-4. **Use a start image plus a speaker reference (v2).** H3 accepts reference videos with their soundtracks, or standalone audio clips, alongside still-image references. Use the [image-guided speech example](../examples/image-guided-speech.json) or [mouth-mask speaker recipe](../recipes/mouth-mask-speaker.json) as a request template.
-
-**Speaker-reference limits and behavior.** Stay within the shared [H3 limits](../SKILL.md#speaker-references-v2): at most 9 images, 3 videos and 3 audio clips (12 inputs total), with each selected clip 2–15 seconds and video/audio totals capped at 15 seconds. For a start-still request, place the still at frame 0: it is the exact first frame, and H3 generates from frame 1. A mouth-mask edit regenerates both speech and room tone inside its audio window. Voice tags such as `<Audio 1> ... (S1)` are an unverified model prompt convention, not a binding between a voice and a face. CPU example admission proves request compilation only; it does not prove the model follows the prompt or produces a particular voice or lip sync.
-
-**Output size and masks.** For image-guided generation and masked edits, `output.size: [width, height]` accepts integer dimensions from 32 through 16384 inclusive, each a multiple of 32. Omit it for the 1024×576 default; continuation is limited to that size. The [512×288 image-guided speech example](../examples/image-guided-speech.json) and [768×448 masked-edit example](../examples/rectangle-edit.json) are covered by CPU compile admission; other accepted sizes are uncharacterized. For rectangle masks, `mask.canvas` gives the authored coordinate dimensions; if omitted, coordinates use the legacy 1024×576 canvas. Still-image masks use their own decoded pixel dimensions.
-
-**Check every voiced take with its transcript:** `astrid timelines transcripts run TAKE --project P --placement runpod`, then `timelines transcripts show TAKE`. The word timings show filler, a missing last word or a wrong line, and give the exact cut points (on 01 the take opens with the film's "your last chance." and the new line starts at 2.6 s).
-
-## Stage 5 - Picture passes, shot by shot
-
-**Lenses and other regions.** Inspect a frame from the actual source and read the script line. Brief each lens separately. On 04 the left lens needed the hand offering the mink and the right needed the hand offering the blue pill. Edit that frame to make the reference. Composite the real hand, mirroring it if needed, and take the mink from the project’s own art. Make the lens mask with `astrid media mask` and check its edges across the shot with `--preview-on CLIP --range START,END`. Set the video edit’s mask and image guide and leave audio untouched. Compare both lenses over time and listen back. The masked pass preserves picture outside the mask and the source audio, including dialogue from a previous LC take. See the [mask recipe](../SKILL.md#make-a-mask) and [edit inputs](../SKILL.md#edit-inputs-reference-images-and-replacement-audio).
-
-**Silent reaction from a still.** Feed silence in as the audio; do not rely on the prompt. A prompt such as “no speech; quiet room tone only” on a plain still-reference generation still produced sound (peak −7 dB on 02b). Fixed silent audio in a source-backed edit produced digital silence (−91 dB).
-
-1. Make the source with FFmpeg (no Astrid command exists, and none is needed): loop the still at 24 fps for 60 frames, scale to cover and crop to 1024×576, and keep a silent stereo track of the same length.
-   `ffmpeg -loop 1 -framerate 24 -i still.png -f lavfi -i anullsrc=r=48000:cl=stereo -vf "scale=1024:576:force_original_aspect_ratio=increase,crop=1024:576,setsar=1,format=yuv420p" -r 24 -frames:v 60 -af "atrim=end_sample=120000,asetpts=PTS-STARTPTS" -c:v libx264 -crf 16 -pix_fmt yuv420p -c:a aac -b:a 192k out.mp4`
-2. Make a silent WAV at least as long as the edit window: `ffmpeg -f lavfi -i anullsrc=r=48000:cl=stereo -t 2.5 -c:a pcm_s16le silence.wav`. Import both with `astrid media import`.
-3. Send a v2 source-backed edit. The video is `role: timeline`, `at: {frame: 0}`, with a full-frame video edit from `"1/6"` s (the first four frames are kept) and an audio edit over the same span that guides the silent WAV (`role: reference`, `modality: audio`, `range: [0, "7/3"]`, which must be exactly as long as the span):
-
-```json
-{"version": 2, "prompt": "…visible action only…", "duration": 2.5, "settings": {"steps": 8, "seed": 42},
- "media": [
-  {"id": "shot", "asset": "sha256:…source.mp4", "role": "timeline", "modality": "video", "at": {"frame": 0}, "range": [0, 2.5],
-   "edit": [{"stream": "video", "during": ["1/6", 2.5], "mask": {"full_frame": true}, "action": "generate"},
-            {"stream": "audio", "during": ["1/6", 2.5], "guides": ["silence"]}]},
-  {"id": "silence", "asset": "sha256:…silence.wav", "role": "reference", "modality": "audio", "range": [0, "7/3"]}]}
+```sh
+astrid generate image --entry ENTRY --inputs-json INPUTS.json --project P --placement PLACEMENT --out outputs/ --dry-run --json
 ```
 
-The compiled plan binds `source-with-fixed-audio.wav`. Two routes do not work: a still on the timeline with an audio edit is refused (“timeline image lowering does not support explicit edits”), and a silent WAV as a plain audio reference only conditions voice timbre and does not force silence. Describe visible action without sound words: “His lips stay gently together. His gaze shifts and he blinks once.” Watch the jaw and measure the result (`ffmpeg -i take.mp4 -af volumedetect -vn -f null -`); digital silence reads −91 dB.
+For the silent reaction, a prompt or ordinary audio reference does not force
+silence. Until an admitted recipe covers it, author a v2 source-backed video
+edit that preserves the first four frames and uses the silent WAV as fixed
+audio replacement over the remaining matching span; dry-run it. Check the
+delivered audio level and picture. A lossy source clip does not preserve the
+original still bit for bit. Review the source-material choices with the creator
+and ask for the S4 gate decision.
 
-- Snap source ranges to H3’s 24 fps grid. The 02c close-up used `["1945/24","2023/24"]`. If a take’s stream durations prevent reuse as a source, use `astrid media trim` on the usable range first.
-- Start with the riskiest method on its best shot. Make one take per approach. Sweep seeds only when asked.
-- Dry-run each request to check validity. Judge the picture on the returned take. Claim one machine with a spend cap and deadline. Admit jobs with `--no-wait`, follow their IDs with `astrid tasks show`, fetch each take with `astrid media open --materialize`, then release the machine. For a lossless Matroska/FFV1 take, make a browser viewing copy ([astrid-dev#864](https://github.com/banodoco/astrid-dev/issues/864)).
-- Reference images with black letterbox bars baked into the pixels are cleaned before generation: `astrid media crop <media> --project P --remove-bars` (dry run first, see [media crop](../../../_core/docs/SKILL.md#crop-still-images-and-video)); use the cleaned item as the reference, never the barred original.
-- Check every take with `visualize` (region zoom on the changed area, a strip across the shot) and with timed words for speech. The owner judges look, voice and lip sync.
-- Plan: read the shot's inputs from its plan (`timelines shots plan show <shot> --project P --timeline T`: references, masks, voice slice), never from memory or another file. Set `status=in_progress` when the pass starts. After checking the take in visualize, record the methods it satisfies: `timelines shots plan set <shot> --project P --timeline T --add-take '{"generation": "<run id>", "media": "<media id>", "note": "...", "covers": ["LC"]}'`. Keep the shot in progress until one take covers every planned method, then set `status=take_ready`.
-- When the owner approves a take, run `timelines shots plan set <shot> --project P --timeline T --set status=approved` (and say in a take's `note` which take was approved, if there are several).
+**Checklist:** S4.1–S4.4; gate S4. Then [Look, report, get feedback](#look-report-get-feedback).
 
-## Stage 5b - Clean the audio: the original's background, the generated voice
+## S5 — Voice track
 
-A generated clip carries its own invented background (room tone, hiss, a hint of music), and every clip's differs. The original film has one consistent bed. Keep the original's background, keep only the generated voice, and mix them.
+Get the whole performance first, then retime cuts to the words rather than
+truncating a line to fit. Listen to the performance and select the voice media
+and ranges for each shot in `inputs.voice`; a long recording can be sliced, or
+a voice-led continuation can supply the performance. Reference stills and the
+work needed to get the voice can happen before this gate. For a V-only shot,
+review the selected line over its unchanged picture, then record that selected
+audio as the shot's take during S6. Ask the person to approve the voice track
+and timing before making final picture takes.
 
-Use SAM Audio through [ethanfel's ComfyUI-SAM-Audio](https://github.com/ethanfel/ComfyUI-SAM-Audio) (MIT). It separates a described sound from a mix and returns two outputs: `target` (the described sound) and `residual` (everything else). Output is mono at 48 kHz, a GPU is strongly recommended, and the checkpoints download into `models/sam_audio` on first use (Meta's repository is gated; the loader falls back to a pinned public mirror of the same checkpoint if access is denied). The default workflow is [sam-audio-separation.api.json](../workflows/sam-audio-separation.api.json): Load Audio, SAM-Audio Model Loader and SAM-Audio Text Separate, then one Save Audio on each output. Set the audio file and the `description` (a short lowercase phrase such as `man speaking`).
+For a creator-supplied or recorded performance, import it with
+`astrid media import FILE --project P --json`. Use the timeline skill's
+[Open and edit](../../../timeline/docs/SKILL.md#open-and-edit) `Timeline.open`
+and `tl.commit(...)` path to place the whole performance on an audio track;
+record each shot's selected media and source-file range with
+`timelines shots plan set SHOT --project P --timeline T --set
+inputs.voice.media=MEDIA_ID --set inputs.voice.range=START,END` (see the
+[shots guide](../../../timeline/docs/shots/SKILL.md#shot-plans)).
 
-1. **The original's background.** Cut the film's audio for the shot's range (`ffmpeg -ss S -t D -i film.mp4 -vn -ac 2 -ar 48000 bg-src.wav`), run the workflow with `description: man speaking`, and keep the **residual**. That is the background bed. The target is the original voice and is not used. Listen to the residual for leftover speech before you rely on it.
-2. **The generated clips.** Extract each clip's audio, run the same workflow with `description: man speaking`, and keep the **target**. That is the clean generated voice. Drop the residual, which is the generated background.
-3. **Mix.** Make one continuous bed from the original residual (loop it, with a crossfade of about 0.5 s, to the length of the cut, and match its level to the shot), and place it on its own audio track under every shot. Put each clean voice on the voice track and mute the generated clip's own audio. Convert the mono stems to the cut's channel layout.
-4. **Check.** Run `timelines transcripts` on each voice stem (the words must survive the separation), listen across every seam of the bed, and compare levels against the original.
+**Checklist:** S5.1–S5.2; gate S5. Then [Look, report, get feedback](#look-report-get-feedback).
 
-Status: the workflow is built from the node pack's own definitions and its text-separation example, but it has not yet been run on a GPU in this recast, so judge the stems by ear and expect to adjust the description or the number of inference steps (`inference_steps`, default 32).
+## S6 — Takes
 
-## Stage 6 - Assemble and review
+Work in scene order, one shot at a time. First check its planned method. For
+`K`, record the unchanged shot in its shot plan and skip the remaining steps:
+there is no recipe, voice-slice inspection, dry run, take or take approval.
+For a V-only shot, keep the picture unchanged. Inspect the selected audio from
+`inputs.voice.media` over the planned picture and timing, then record it as a
+take with its selected source range and `covers=["V"]`; no recipe, mask,
+generation dry run or GPU is involved. Get explicit take approval and set
+`status=approved` in the shot plan. The take may contain a media ID without a
+generation ID. For example, use
+`timelines shots plan set SHOT --project P --timeline T --add-take
+'{"media":"<voice media id>","range":[START,END],"covers":["V"]}'
+--set status=approved`. If rejected, leave the shot unapproved
+(`status=in_progress` or `take_ready`); `plan list` reports it in
+`not_approved` until an approved take is recorded.
 
-Place the takes on the timeline, look across every cut boundary (`--preset motion` around each cut), check that words and mouths agree, and render only when asked.
+For other changed shots, then:
 
-LC takes go in with their `range` (see Stage 4): the clip's `from`/`to` is the new line, so the lead-in does not play twice. Keep the lead-in only when the real line before it belongs in the cut.
+1. Select the actual occurrence and cut, source range, whether the cut can grow,
+   and whether a continuation's lead-in belongs in it.
+2. Choose the appropriate recipe with the [H3 shot guide](../SKILL.md). Inspect
+   its holes with `astrid generate templates show` and record required values and
+   their sources in the shot plan. For redubs, check the resolved prompt before
+   continuing: `h3:shot-fixed-audio-redub` takes it from the shot's `line`, while
+   the script is stored separately in `voiceover_script`. If that line is only
+   a label, use `h3:fixed-audio-redub` and fill `prompt` explicitly from the
+   intended script/edit; keep the selected `inputs.voice.media` and
+   `inputs.voice.range` as the voice and slice. The guide owns request-building.
+3. Inspect mask edges across the shot and listen to the chosen voice slice.
+   Check that it fits, including the last word and syllable. Dry-run the filled
+   recipe and resolve named refusals before making a take.
+4. Inspect the take across the changed region and listen for the exact words,
+   voice and sync. Check the final syllable, picture and cut boundaries. Record
+   the take and its verified method coverage in the shot plan; keep the shot in
+   progress until a take covers every planned method. A combined-method take
+   must cover every planned method. A changed-shot take requires the person's
+   explicit approval in its shot plan, regardless of feedback cadence. At
+   assembly, trim a continuation's lead-in if the
+   preceding line already plays, so it is not heard twice.
 
-Plan: before assembling, `timelines shots plan list --project P --timeline T`: `unplanned`, `invalid` and `not_approved` must all be empty (K shots need no approval). Any shot left is named there; finish or re-plan it first. The final overview with `--shot-plans` shows every shot approved.
+**Checklist:** S6.1–S6.2. Inspect and report each shot; get explicit approval
+for each changed-shot take in its shot plan. Then [Look, report, get feedback](#look-report-get-feedback).
 
-## Worked example: "Into the Minkhole" (Matrix pill scene)
+## S7 — Edit
 
-Change: Neo is replaced everywhere by the old bearded man in the flat cap (his two reaction stills are the fixed reference), including in Morpheus's sunglasses. Morpheus speaks the new script in **his real voice, throughout**. The mink appears as orange pixel art.
+Assemble the approved takes in the source timeline, preserving its intended
+order and cut points unless the creator approves a change. Match the picture
+to the project (resolution, frame rate, aspect ratio, colour treatment and
+grain); check every join for continuity, including screen direction, eyelines,
+lighting, framing and motion. Look at the edited timeline, then inspect the
+shot plans:
 
-| Time (s) | Picture | Line | Methods |
-|---|---|---|---|
-| 0-5 | Astrid logo, through the glasses | - | K |
-| 5-8 | Morpheus medium shot, fists (real) | "You have two options." | LM + R (small reflections: old man); LC possible if the shot can grow |
-| 8-9.75 | Hand, blue pill (real) | "You take the blue pill." | V |
-| 9.75-12.2 | Old man reacts (still) | "You keep running tools one by one," | V + M |
-| 12.2-16.5 | Morpheus close-up (real) | "tuning workflows by hand," (split from timed words) | LC proven here (one take, Neo still in the lenses); LM + R if the shot must keep its length |
-| 16.5-19 | Old man reacts (still) | "searching through GitHub issues for answers." | V + M |
-| 19-22 | Hands, red pill becomes the mink (stills) | "Or you get this cute little pixely creature," | V (+ M later) |
-| 22-27 | Morpheus close-up (currently a still) | "who knows how to do everything in the open-source AI art space." | E/LC from the real close-up, then R (old man holding the mink) |
-| 27-31 | Very close on the lenses (stills) | "And see just how deep the minkhole goes." | V + R/M (left reflection turns to pixel art) |
-| 31-36 | Pixel world | "Let's go!" (the mink) | M with speech, generated in H3_AV (mink's own voice; open: its reference) |
-| 36-43 | Pixel office, Astrid ending | closing introduction (Morpheus) | V |
+```sh
+"${XDG_DATA_HOME:-$HOME/.local/share}/astrid/run-astrid" timelines shots plan list --project P --timeline T
+"${XDG_DATA_HOME:-$HOME/.local/share}/astrid/run-astrid" timelines visualize T --project P --preset overview --shot-plans
+```
 
-The exact word splits across cuts come from Stage 4's timed words, not from this table.
+Resolve every `unplanned`, `invalid` and `not_approved` item before edit lock.
+Show the creator the revised cut
+and ask for explicit approval of the named revision before edit lock. The S5
+voice gate protects making final picture takes; edit lock follows assembly
+and protects the sound pass.
 
-On 18 November the GPU runs covered dialogue continuation, reference-guided lens edits and the silent reaction. The 02c voice-only take produced the line. Its separate fixed-audio mouth test still needed a longer shot and the correct voice before approval.
+**Checklist:** S7.1–S7.4; gate S7. Then [Look, report, get feedback](#look-report-get-feedback).
+
+## S8 — Sound
+
+After edit lock, make the replacement dialogue intelligible and coherent with
+the scene. Route each line to exactly one audible dialogue source:
+
+| Line | Audible dialogue | Mute or remove | Bed |
+| --- | --- | --- | --- |
+| `V`, including V with a picture-only method such as `R` | The approved selected recording from `inputs.voice.media` and range | S1 guide or temporary voice on this line; embedded take-video audio if picture output is used | Retain the intended scene bed |
+| Redub or continuation with a replacement performance | The approved take's audio | S1 guide or temporary voice, superseded S5 recording, and embedded take-video audio when take audio is separate | Retain the intended scene bed |
+
+Before considering SAM Audio, inspect the bundled workflow's
+declared inputs with `astrid generate describe FILE --json`, then choose the
+original scene audio file yourself. The bundled
+[`sam-audio-separation.api.json`](../workflows/sam-audio-separation.api.json)
+workflow has one `LoadAudio` input (`input.wav`) and a text `description` on
+`SAMAudioTextSeparator`; it has no take-audio/reference input. To separate a
+sound from the original, supply that original audio and a description such as
+`man speaking`, following the inspected workflow inputs. Use this only after
+a dry run on the creator's own placement:
+
+```sh
+"${XDG_DATA_HOME:-$HOME/.local/share}/astrid/run-astrid" generate workflow FILE --placement TARGET --inputs-json INPUTS.json --dry-run --json
+```
+
+The workflow saves `audio/sam_residual` (everything except the described
+sound) and `audio/sam_target` (the isolated described sound). Use residual as
+the scene bed. The target is the isolated sound from the original, for
+inspection; it is not the replacement take. For redubs, use the approved
+replacement take's own audio as the dialogue and mute the take video's
+embedded audio when that audio is placed separately. Record readiness exactly:
+blocked,
+unreachable, and unresolved-model are distinct outcomes, and retain the
+reported issues. In particular, the pinned fixture leaves
+`facebook/sam-audio-large` unresolved; do not describe that as ready or claim
+a live SAM result. Live proof remains unproven here; see [Plan 56 WS-L](https://github.com/banodoco/astrid-dev/blob/main/plans/56-workflow-setup/tasks.md#L39), the owner-run live separation with target and residual outputs.
+
+Listen for residual speech in the bed, missing or surviving words in the
+isolated target, dialogue level, room tone, and audible seams at every edit.
+For example, loop a residual bed to the edit duration, then crossfade adjacent
+bed segments with FFmpeg and listen across the join:
+
+```sh
+ffmpeg -stream_loop -1 -i residual.wav -t DURATION -c:a pcm_s16le bed-loop.wav
+ffmpeg -i bed-a.wav -i bed-b.wav -filter_complex "[0:a][1:a]acrossfade=d=0.5:c1=tri:c2=tri[out]" -map "[out]" bed-crossfaded.wav
+```
+
+Choose music and sound effects only when they support the scene and are
+cleared for use. The generation pack's `Generate Audio` action currently
+supports music; its SFX mode is reserved and not implemented. Generate SFX
+through a separate pack only if one is installed. Ask for explicit approval
+of the named mixed revision at the mix gate before final review.
+
+**Checklist:** S8.1–S8.3; gate S8. Then [Look, report, get feedback](#look-report-get-feedback).
+
+## S9 — Final review and delivery
+
+Review the complete named revision from beginning to end in the App. Check
+that the picture, dialogue, music and effects work together, that no source
+audio is doubled, and that words, levels, cuts and continuity hold through
+the ending. If the creator cannot use the App or asks for a render, first run
+`timelines list --project P --json` and record the timeline's version V. Then
+run `timelines status T --project P --json` and confirm `data.current_head` is
+the revision to review (A). If A is the head, render with
+`timelines render T --project P --expected-version V --wait --json`. The
+expected-version pin fails before admission if the timeline changes; after a
+successful render, verify its receipt/provenance names A as
+`parent_revision_id` before reporting that it shows A. See the [render guide](../../../rendering/actions/render/STAGE.md).
+
+If A is older than the current head, there is no direct historical-revision
+render command. First inspect existing successful render receipts for T; report
+an artifact only if its receipt proves `parent_revision_id` is A. If no such
+artifact exists, explain that the requested
+historical revision cannot be rendered directly and ask how the creator wants
+to proceed. Do not duplicate the timeline: a duplicate cannot provide the
+requested exact-A render and would leave an unrelated timeline behind. Do not
+substitute the current head. A render is exact only when its receipt confirms
+`parent_revision_id` is A.
+Ask for explicit approval of
+the named final revision (or rendered media ID); silence is not approval.
+Record delivery destination and the delivered revision or media ID; agree its
+format, aspect ratio, platform, and destination, add captions if wanted, and
+archive the approved revision.
+
+**Checklist:** S9.1–S9.4; gate S9. Then [Look, report, get feedback](#look-report-get-feedback).
+
+## S10 — Close-out
+
+Record the approved revision A and delivery media ID in the checklist, close
+any remaining notes with their outcome, and check in the project document
+with `astrid documents checkin WORK`. Read the approved revision's shot plans
+with `timelines shots plan list --project P --timeline T --revision-id A`; do
+not write shot plans after final approval. They are already stored in A. Run
+`timelines status T --project P --json` before and after check-in to confirm
+`data.current_head` remains A. Make no timeline commit during close-out:
+record approval and delivery in the checklist only. Retain the document
+for the next session so work can resume without duplicating the scene
+checklist. Record what the skill got wrong and what you fixed, or file an
+issue for anything left unresolved.
+
+**Checklist:** S10.1–S10.3. Then [Look, report, get feedback](#look-report-get-feedback).
+
+## Look, report, get feedback
+
+Follow the timeline skill's [Look and report](../../../timeline/docs/SKILL.md#look-and-report), which builds the editor link. Use its localhost link only when the person is on the same machine. Look at and listen to the changed range first. Report what changed, what you checked or could not check and why, the revision and time range, and the link. For checklist creation, give the current revision and full range. A reference, voice slice or take not yet on the timeline goes in a review cut or a preview tied to its media ID. Render when asked, or when the person cannot or would rather not use the App, using S9's route, and say which revision the render shows.
+
+Ask a specific question about the result at the cadence recorded in the
+checklist: after every change by default, or at the moments the person chose.
+Gates are the exception to cadence; see [Gates](#gates). Gates-only means no
+optional questions between gates; you still look and report. Record answers
+in the checklist's feedback log as it describes; take approvals belong in the
+shot plan.
+
+If the creator wants this cadence for later scenes in the project, read
+`astrid preferences project --project P`, check it out with
+`astrid preferences checkout --scope project --project P --file FILE`, add the
+cadence, save with `astrid preferences checkin FILE` and re-read to confirm;
+copy it into each new scene checklist. Otherwise it applies to this scene only.
+
+## Gates
+
+A gate is signed only when the person explicitly says yes to a named revision
+or media ID; silence is not approval. This applies even when cadence is
+gates-only. Record who, when, the revision or media
+ID, range and whether it was seen in the App or as a render in the feedback
+log, and point the checklist's gate line to that decision. Take approval
+lives only in the shot plan; use
+`astrid timelines shots plan list --project P --timeline T` to see it. Changed-
+shot takes need an explicit yes there; `K` shots need no take approval. A later
+change that touches a signed gate reopens it:
+for example, a re-timed cut reopens the cut gate, and final-review notes can
+reopen edit lock or the mix. Pending optional feedback does not block work
+that does not depend on it.

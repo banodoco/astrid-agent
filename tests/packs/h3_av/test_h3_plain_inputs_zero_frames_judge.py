@@ -16,7 +16,7 @@ def test_h3_plain_omitted_frames_still_defaults_to_120():
     namespace = entries.entry_hooks(entries.find_entry("h3"))["build"].__globals__
     document, _ = namespace["_plain_request"](
         {"prompt": "a kite"}, {"image_ref": "/x/look.png"}, object())
-    assert document["output"]["duration"] == 120 / 24
+    assert namespace["_shared"]("request").normalize_request(document).value["duration"] == 120 / 24
 
 
 def test_h3_plain_363_frames_compiles_and_warns(tmp_path):

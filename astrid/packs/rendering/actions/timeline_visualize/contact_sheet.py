@@ -1,9 +1,8 @@
 """One-page overview of a timeline: the whole film at a glance.
 
 The paired filmstrip is for drill-down; this page answers "what does the video
-look like" in one image.  It keeps one tile per cut (or per shot) and labels
-each tile with its timecode, shot name and the first words of the VO.  A thin
-chapter band above the grid shows where each authored shot falls in time.
+look like" in one image. It keeps one tile per cut (or per shot) and uses a
+compact cut/time caption by default. Detailed annotations are opt-in.
 """
 from __future__ import annotations
 
@@ -45,14 +44,19 @@ def contact_band_width(columns: int) -> int:
     return columns * (CONTACT_TILE_WIDTH + CONTACT_GUTTER) - CONTACT_GUTTER
 
 
-def contact_silence_findings(audio, *, minimum: float = 1.0) -> list[str]:
+def contact_silence_findings(audio, *, minimum: float = 1.0, transcribed: bool | None = None) -> list[str]:
     """Silence worth a look: quiet stretches *where a line is placed or planned* (``audio.expected``).
 
     A quiet stretch with no line there (a logo opening, the gap between two lines) is intended and is
-    summarised on one info line, not flagged. Audio that could not be read is named, never called silent."""
+    summarised on one info line, not flagged. Audio that could not be read is named, never called silent.
+    ``transcribed=False`` (the film has no words at all) replaces the per-span SILENT lines with one info line."""
     lines = []
     expected = getattr(audio, 'expected', None)
-    for begin, finish in audio.missing_lines(minimum=minimum if expected is not None else 0.3):
+    missing = audio.missing_lines(minimum=minimum if expected is not None else 0.3)
+    if transcribed is False and missing:
+        lines.append(f'INFO    {len(missing)} quiet stretch{"es" if len(missing) != 1 else ""} where a line is placed '
+                     'not judged: no transcript for this film. Run `timelines transcripts run` to check them.')
+    for begin, finish in ([] if transcribed is False else missing):
         where = 'where a line is placed or planned' if expected is not None else '(no VO, music or sfx)'
         lines.append(f'SILENT  {begin:.2f}–{finish:.2f}s ({finish - begin:.2f} s) silent {where}')
     if expected is not None:
@@ -175,8 +179,9 @@ def _overlaps(lo: float, hi: float, spans: Sequence[tuple[float, float]]) -> boo
 
 
 def contact_title(timeline_name: str, *, duration_seconds: float | None, cuts: int | None, shots: int | None,
-                  revision: str | None, tiles: int, thinned_from: int | None = None) -> tuple[str, str]:
-    """The page's two header lines in plain words: the film's name, then what it is and what is shown.
+                  revision: str | None, tiles: int, thinned_from: int | None = None,
+                  detail: bool = False) -> tuple[str, str]:
+    """Return the title and duration/cut-count line, with extra facts in detail mode.
 
     ``Rough cut C2`` / ``43.5 s · 19 cuts in 9 shots · revision 08dee21c · one tile per cut``.
     Internal ids, render runs and full revision ids belong to the findings and the JSON."""
@@ -184,14 +189,16 @@ def contact_title(timeline_name: str, *, duration_seconds: float | None, cuts: i
     if duration_seconds:
         facts.append(f'{float(duration_seconds):.1f} s')
     if cuts:
-        facts.append(f'{cuts} cut{"s" if cuts != 1 else ""}' + (f' in {shots} shot{"s" if shots != 1 else ""}' if shots else ''))
-    if revision:
+        facts.append(f'{cuts} cut{"s" if cuts != 1 else ""}')
+    if detail and shots and cuts:
+        facts[-1] += f' in {shots} shot{"s" if shots != 1 else ""}'
+    if detail and revision:
         facts.append(f'revision {revision}')
-    if thinned_from:
+    if detail and thinned_from:
         facts.append(f'{tiles} of {thinned_from} cuts shown (thinned to fit)')
-    elif cuts and tiles == cuts:
+    elif detail and cuts and tiles == cuts:
         facts.append('one tile per cut')
-    else:
+    elif detail:
         facts.append(f'{tiles} tile{"s" if tiles != 1 else ""}')
     return str(timeline_name), ' · '.join(facts)
 
@@ -231,13 +238,16 @@ def static_contact_png(cards, out_root: Path, *, columns: int, timeline_name: st
                        event_coverage: Mapping[str, Any] | None = None,
                        revision_short: str | None = None, cut_count: int | None = None,
                        voice_spans: Sequence[tuple[float, float]] | None = None,
-                       plan_labels: Mapping[str, str] | None = None) -> list[str]:
+                       plan_labels: Mapping[str, str] | None = None,
+                       transcribed: bool | None = None, detail: bool = False) -> list[str]:
     """Write one bounded contact sheet (``contact-sheet.png``) and return its path.
 
     The header says what the film is in plain words (name, length, cuts, shots, short revision);
     ``render_run_id``/``render_selection``/``revision_label`` stay in the JSON and findings.
     ``voice_spans`` (VO clip spans) lets a tile say "no voice" rather than "no words stored";
-    ``plan_labels`` (occurrence id -> ``LM+R · planned``) draws a shot plan's label on each tile."""
+    ``plan_labels`` (occurrence id -> ``LM+R · planned``) draws a shot plan's label on each tile.
+    ``transcribed=False`` (no words stored for the film) drops the per-tile "no words stored" notes;
+    shot script text still shows."""
     from PIL import Image, ImageDraw
 
     del render_run_id, render_selection, revision_label  # provenance lives in frame-index.json / findings
@@ -264,22 +274,28 @@ def static_contact_png(cards, out_root: Path, *, columns: int, timeline_name: st
         cut = card.get('cut') if isinstance(card.get('cut'), Mapping) else None
         if cut:
             # one numbering everywhere: the cut id timelines show prints (c05); the shot is named below
-            time_text = f"{cut_name(cut)}  {float(cut['start']):.2f}–{float(cut['end']):.2f} s"
+            time_text = (f"{cut_name(cut)}  {float(cut['start']):.2f}–{float(cut['end']):.2f} s" if detail
+                         else f"cut {int(cut['index'])} · {float(cut['start']):.2f} s")
         else:
             time_text = f"{card.get('time_label', '')} · f{card.get('frame', '')}"
-        label = _png_shot_label(card)
-        name_lines, cut_short = _png_bounded_lines(measure, label, name_font, tile_w - 8, 2)
+        label = (_png_shot_label(card) if detail else ' · '.join(dict.fromkeys(
+            str(clip.get('shot_name') or clip.get('shot_id')) for clip in card.get('clips') or []
+            if isinstance(clip, Mapping) and (clip.get('shot_name') or clip.get('shot_id')))))
+        if not detail and label:
+            time_text += f' · {label}'
+        name_lines, cut_short = _png_bounded_lines(measure, label, name_font, tile_w - 8, 2) if detail and label else ([], False)
         if cut_short:
             name_lines[-1] = _png_ellipsis(measure, name_lines[-1], name_font, tile_w - 8)
         voice = None
         if voice_spans is not None and cut:
             voice = _overlaps(float(cut['start']), float(cut['end']), voice_spans)
-        words = _tile_caption(card, voice=voice)
+        words = ((_tile_caption(card, voice=voice) if transcribed is not False else (_tile_words(card) or ''))
+                 if detail else '')
         word_lines, excerpt = _png_bounded_lines(measure, words, words_font, tile_w - 8, 2)
         if excerpt:
             word_lines[-1] = _png_ellipsis(measure, word_lines[-1], words_font, tile_w - 8)
         plan_text = None
-        if plan_labels:
+        if detail and plan_labels:
             key = next((str(c.get('occurrence_id') or c.get('shot_occurrence_id')) for c in card.get('clips') or []
                         if isinstance(c, Mapping) and str(c.get('occurrence_id') or c.get('shot_occurrence_id')) in plan_labels),
                        None)
@@ -299,23 +315,28 @@ def static_contact_png(cards, out_root: Path, *, columns: int, timeline_name: st
     if thinned_from:
         cuts = cut_count or thinned_from
     title, facts = contact_title(timeline_name, duration_seconds=duration_seconds, cuts=cuts, shots=shots,
-                                 revision=revision_short, tiles=len(cards), thinned_from=thinned_from)
+                                 revision=revision_short, tiles=len(cards), thinned_from=thinned_from, detail=detail)
     title_lines = _png_chrome_lines(measure, title, title_font, width - 2 * CONTACT_MARGIN, 1)
     facts_lines = _png_chrome_lines(measure, facts, facts_font, width - 2 * CONTACT_MARGIN, 2)
     guide = ('Coloured band: the shots in time. Each tile: cut number and time, shot name, the words under it'
              + (', and the shot plan (methods · status).' if plan_labels else '.'))
-    guide_lines = _png_chrome_lines(measure, guide, chrome_font, width - 2 * CONTACT_MARGIN, 2)
-    if isinstance(event_coverage, Mapping) and event_coverage.get('event_count'):
+    guide_lines = _png_chrome_lines(measure, guide, chrome_font, width - 2 * CONTACT_MARGIN, 2) if detail else []
+    if detail and isinstance(event_coverage, Mapping) and event_coverage.get('event_count'):
         guide_lines += _png_chrome_lines(measure, (
             f"event moments: {event_coverage.get('sampled_event_moment_count', 0)} sampled, "
             f"{event_coverage.get('omitted_event_moment_count', 0)} omitted, "
             f"{event_coverage.get('clipped_event_count', 0)} clipped"), chrome_font, width - 2 * CONTACT_MARGIN, 1)
     header_bottom = 12 + 30 * len(title_lines) + 22 * len(facts_lines) + 4 + 20 * len(guide_lines)
     band_y = header_bottom + 10
-    audio_y = band_y + CONTACT_BAND_HEIGHT + 2
     audio_h = CONTACT_AUDIO_HEIGHT if audio is not None else 0
     legend_h = 24 if audio is not None else 0
-    grid_top = band_y + CONTACT_BAND_HEIGHT + audio_h + 24 + legend_h
+    labelled_occurrences = [o for o in occurrences if isinstance(o, Mapping)
+                            and str(o.get('shot_name') or o.get('shot_id') or '').strip()]
+    has_shot_band = bool(labelled_occurrences)
+    band_h = CONTACT_BAND_HEIGHT if has_shot_band else 0
+    audio_y = band_y + band_h + 2
+    ruler_h = 22 if has_shot_band or audio is not None else 0
+    grid_top = band_y + band_h + (audio_h + 2 if audio is not None else 0) + ruler_h + legend_h
     height = grid_top + sum(row_heights) + CONTACT_GUTTER * max(0, len(rows) - 1) + CONTACT_MARGIN
     if width * height > 64_000_000:
         raise ValueError('Contact sheet exceeds 64 million pixels; reduce the tile count.')
@@ -341,35 +362,35 @@ def static_contact_png(cards, out_root: Path, *, columns: int, timeline_name: st
     if not total:
         total = max([float(o.get('end') or 0.0) for o in occurrences if isinstance(o, Mapping)] or [0.0])
     segments = []
-    if total > 0 and occurrences:
-        for occurrence in occurrences:
+    if has_shot_band and total > 0:
+        for occurrence in labelled_occurrences:
             if not isinstance(occurrence, Mapping):
                 continue
             start, end = float(occurrence.get('start') or 0.0), float(occurrence.get('end') or 0.0)
             segments.append((start, end, index_by_occurrence.get(str(occurrence.get('occurrence_id')), 0),
                              str(occurrence.get('shot_name') or occurrence.get('shot_id') or '')))
-    if not segments:
-        segments = [(0.0, total or 1.0, 0, timeline_name)]
-    scale = (band_right - band_left) / (total or 1.0)
-    for start, end, chapter, label in segments:
-        x0 = band_left + start * scale
-        x1 = max(x0 + 2, band_left + end * scale)
-        colour = _CONTACT_PALETTE[chapter % len(_CONTACT_PALETTE)]
-        draw.rectangle((x0, band_y, x1 - 1, band_y + CONTACT_BAND_HEIGHT), fill=colour)
-        room = x1 - x0 - 8
-        if label and room >= 24:
-            fitted = label if _png_text_width(measure, label, band_font) <= room else _png_ellipsis(measure, label, band_font, room)
-            _png_draw_text(draw, (x0 + 4, band_y + 3), fitted, band_font, fill='white')
+    if segments:
+        scale = (band_right - band_left) / (total or 1.0)
+        for start, end, chapter, label in segments:
+            x0 = band_left + start * scale
+            x1 = max(x0 + 2, band_left + end * scale)
+            colour = _CONTACT_PALETTE[chapter % len(_CONTACT_PALETTE)]
+            draw.rectangle((x0, band_y, x1 - 1, band_y + CONTACT_BAND_HEIGHT), fill=colour)
+            room = x1 - x0 - 8
+            if label and room >= 24:
+                fitted = label if _png_text_width(measure, label, band_font) <= room else _png_ellipsis(measure, label, band_font, room)
+                _png_draw_text(draw, (x0 + 4, band_y + 3), fitted, band_font, fill='white')
     if audio is not None:
         from .motion.audio import draw_lane
         draw.rectangle((band_left, audio_y, band_right, audio_y + audio_h - 1), fill='#0b1220')
         draw_lane(draw, audio, x0=band_left, x1=band_right, y0=audio_y, y1=audio_y + audio_h,
                   colours={'music': '#5b4a86', 'vo': '#5fd4c4', 'sfx': '#facc15'}, silence_colour='#64748b')
-    label_y = band_y + CONTACT_BAND_HEIGHT + audio_h + 4
-    _png_draw_text(draw, (band_left, label_y), '0 s', chrome_font, fill=_CONTACT_MUTED)
-    end_label = f'{total:.1f} s'
-    _png_draw_text(draw, (band_right - _png_text_width(draw, end_label, chrome_font), label_y),
-                   end_label, chrome_font, fill=_CONTACT_MUTED)
+    label_y = band_y + band_h + audio_h + 4
+    if ruler_h:
+        _png_draw_text(draw, (band_left, label_y), '0 s', chrome_font, fill=_CONTACT_MUTED)
+        end_label = f'{total:.1f} s'
+        _png_draw_text(draw, (band_right - _png_text_width(draw, end_label, chrome_font), label_y),
+                       end_label, chrome_font, fill=_CONTACT_MUTED)
     if audio is not None:
         legend_y = label_y + 22
         x = _png_text_width(draw, 'audio:', chrome_font) + band_left + 10

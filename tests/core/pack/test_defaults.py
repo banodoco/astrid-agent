@@ -182,3 +182,193 @@ def test_user_removal_tombstone_survives_default_reconciliation(repo, packs_root
     snapshot = read_group(packs_root)
     assert "default_one" not in snapshot.paths
     assert snapshot.removals == ("default_one",)
+
+
+def _companion_manifest(pack_id, *addons):
+    return {"id": pack_id, "default_addons": list(addons)}
+
+
+def _companion_pins(*pack_ids):
+    return {
+        pack_id: {
+            "repo": "https://example.invalid/fixture.git", "commit": "1" * 40,
+            "digest_rule": "pack-tree-v1", "digest": f"{index:064x}",
+        }
+        for index, pack_id in enumerate(sorted(pack_ids), start=1)
+    }
+
+
+def _select_companions(hosts, candidates, *, requested=(), pins=None, **options):
+    from astrid.core.pack.defaults import select_default_addons
+
+    approved = _companion_pins(*candidates) if pins is None else pins
+    observed = _companion_pins(*candidates)
+    return select_default_addons(
+        requested=requested, hosts=hosts, approved_pins=approved,
+        staged={key: (manifest, observed[key]) for key, manifest in candidates.items()},
+        source="https://example.invalid/fixture.git", revision="1" * 40,
+        **{"origin": "default", "installed_origins": {}, **options},
+    )
+
+
+def test_default_addon_selection_two_hosts_fanout_shared_descendant_and_soft_cycles():
+    hosts = {
+        "builtin_host": _companion_manifest("builtin_host", "first", "second"),
+        "ordinary_host": _companion_manifest("ordinary_host", "second", "third"),
+    }
+    candidates = {
+        "first": _companion_manifest("first", "shared"),
+        "second": _companion_manifest("second", "shared"),
+        "third": _companion_manifest("third", "third"),
+        "shared": _companion_manifest("shared", "first"),
+        "unrequested": _companion_manifest("unrequested"),
+    }
+    result = _select_companions(hosts, candidates, requested=("ordinary_host",))
+    assert result.pack_ids == ("first", "ordinary_host", "second", "shared", "third")
+    assert result.skipped == ()
+    assert result.soft_cycles == (("shared", "first"), ("third", "third"))
+    assert _select_companions(
+        dict(reversed(list(hosts.items()))), dict(reversed(list(candidates.items()))),
+        requested=("ordinary_host",),
+    ) == result
+
+
+def test_default_addon_selection_skips_missing_unapproved_and_cross_source_pins():
+    hosts = {"host": _companion_manifest("host", "missing", "foreign", "moving", "valid")}
+    candidates = {key: _companion_manifest(key) for key in ("foreign", "moving", "valid")}
+    pins = _companion_pins(*candidates)
+    pins["foreign"]["repo"] = "https://example.invalid/other.git"
+    pins["moving"]["commit"] = "main"
+    result = _select_companions(hosts, candidates, pins=pins, requested=("host",))
+    assert result.pack_ids == ("host", "valid")
+    assert result.skipped == (
+        ("host", "foreign", "different_source"),
+        ("host", "missing", "missing_approved_pin"),
+        ("host", "moving", "missing_approved_pin"),
+    )
+
+
+def test_default_addon_selection_rejects_mismatched_staged_pin():
+    hosts = {"host": _companion_manifest("host", "toolkit")}
+    candidates = {"toolkit": _companion_manifest("toolkit")}
+    pins = _companion_pins(*candidates)
+    pins["toolkit"]["digest"] = "f" * 64
+    with pytest.raises(PackInstallError) as failure:
+        _select_companions(hosts, candidates, pins=pins, requested=("host",))
+    assert failure.value.code == "pin_mismatch"
+
+
+def test_default_addon_selection_honors_user_choices_without_following_skipped_hosts():
+    hosts = {"host": _companion_manifest("host", "opted_out", "disabled", "user_owned", "new")}
+    candidates = {
+        key: _companion_manifest(key, "descendant")
+        for key in ("opted_out", "disabled", "user_owned")
+    }
+    candidates.update(new=_companion_manifest("new"), descendant=_companion_manifest("descendant"))
+    result = _select_companions(
+        hosts, candidates, requested=("host",), removed=frozenset({"opted_out"}),
+        disabled=frozenset({"disabled"}), installed_origins={"user_owned": "user"},
+    )
+    assert result.pack_ids == ("host", "new")
+    assert result.skipped == (
+        ("host", "disabled", "disabled"),
+        ("host", "opted_out", "removed"),
+        ("host", "user_owned", "retained_origin"),
+    )
+
+
+def test_default_addon_selection_does_not_take_over_existing_default_during_explicit_add():
+    hosts = {"host": _companion_manifest("host", "old", "new")}
+    candidates = {key: _companion_manifest(key) for key in ("old", "new")}
+    result = _select_companions(
+        hosts, candidates, requested=("host",), origin="user", installed_origins={"old": "default"},
+    )
+    assert result.pack_ids == ("host", "new")
+    assert result.skipped == (("host", "old", "retained_origin"),)
+
+
+def test_install_defaults_selects_only_reachable_approved_companions(repo, packs_root):
+    manifest_path = repo.work / "default_one" / "pack.yaml"
+    manifest_path.write_text(
+        manifest_path.read_text() + "default_addons: [default_two, absent]\n", encoding="utf-8")
+    repo.publish()
+    data = repo.defaults_manifest(("default_one", "default_two", "user_owned"))
+    data["requested_packs"] = ["default_one"]
+    previews = []
+    result = install_defaults(data, packs_root=packs_root, python_packages={},
+                              consent=lambda changes: previews.append(changes) or True)
+    assert result is not None
+    assert set(result.paths) == {"default_one", "default_two"}
+    assert result.default_addons.pack_ids == ("default_one", "default_two")
+    assert result.default_addons.skipped == (
+        ("default_one", "absent", "missing_approved_pin"),
+        ("h3_av", "h3_nkd_steering", "missing_approved_pin"),
+    )
+    assert len(previews) == 1
+    assert set(previews[0]["packs"]) == {"default_one", "default_two"}
+    for pack_id, path in result.paths.items():
+        pin = read_pin(path / "PIN")
+        assert pin["origin"] == "default"
+        assert pin["commit"] == repo.commit
+        assert pin["digest"] == data["packs"][pack_id]["digest"]
+
+
+def test_auto_companion_does_not_take_over_user_owned_different_source(repo, packs_root, tmp_path):
+    from astrid.core.pack.transaction import install_group
+
+    other = Repository(tmp_path / "other_repository")
+    other.write_pack("default_two", "my independent user data\n")
+    other.publish()
+    install_group(source=other.bare, revision=other.commit, packs={"default_two": "default_two"},
+                  packs_root=packs_root, python_packages={}, origin="user")
+    old_pin = read_pin(packs_root / "default_two" / "PIN")
+    old_bytes = (packs_root / "default_two" / "payload.txt").read_bytes()
+    manifest_path = repo.work / "default_one" / "pack.yaml"
+    manifest_path.write_text(manifest_path.read_text() + "default_addons: [default_two]\n", encoding="utf-8")
+    repo.publish()
+    data = repo.defaults_manifest()
+    data["requested_packs"] = ["default_one"]
+    result = install_defaults(data, packs_root=packs_root, python_packages={})
+    assert result.default_addons.pack_ids == ("default_one",)
+    assert result.default_addons.skipped == (
+        ("default_one", "default_two", "retained_origin"),
+        ("h3_av", "h3_nkd_steering", "missing_approved_pin"),
+    )
+    assert set(result.paths) == {"default_one", "default_two"}
+    assert read_pin(result.paths["default_two"] / "PIN") == old_pin
+    assert (result.paths["default_two"] / "payload.txt").read_bytes() == old_bytes
+
+def test_h3_nkd_default_selection_and_opt_out():
+    """Use the actual H3 declaration and exact reviewed NKD metadata bytes."""
+    from astrid.core.pack import load_pack_manifest
+    from astrid.core.pack.defaults import select_default_addons
+
+    root = Path(__file__).resolve().parents[3]
+    h3 = load_pack_manifest(root / "astrid/packs/h3_av/pack.yaml").to_dict()
+    nkd_root = root / "tests/fixtures/h3_nkd_package/h3_nkd_steering"
+    nkd = load_pack_manifest(nkd_root / "pack.yaml").to_dict()
+    assert h3["default_addons"] == ["h3_nkd_steering"]
+    assert h3["dependencies"]["packs"] == ["vibecomfy"]
+    assert nkd["dependencies"]["packs"] == ["h3_av"]
+    assert not nkd.get("permissions")
+    pin = {
+        "repo": "https://github.com/banodoco/poms_packs",
+        "commit": "601ae1a2ea19079191c410085f6b4fa1af403a9e",
+        "digest_rule": "pack-tree-v1",
+        "digest": "faeb64cae20990eb1c8859f299dac7e5c623df22ddaec33d218cbee90df22c52",
+    }
+    assert pack_digest(nkd_root) == pin["digest"]
+    args = dict(requested=(), hosts={"h3_av": h3}, approved_pins={"h3_nkd_steering": pin},
+                staged={"h3_nkd_steering": (nkd, pin)}, source=pin["repo"],
+                revision=pin["commit"], origin="default", installed_origins={"h3_av": "core"})
+    result = select_default_addons(**args)
+    assert result.pack_ids == ("h3_nkd_steering",)
+    assert result.skipped == ()
+    assert result.soft_cycles == ()
+    for choice, reason in (("removed", "removed"), ("disabled", "disabled")):
+        result = select_default_addons(**args, **{choice: frozenset({"h3_nkd_steering"})})
+        assert result.pack_ids == ()
+        assert result.skipped == (("h3_av", "h3_nkd_steering", reason),)
+    result = select_default_addons(**{**args, "approved_pins": {}, "staged": {}})
+    assert result.pack_ids == ()
+    assert result.skipped == (("h3_av", "h3_nkd_steering", "missing_approved_pin"),)

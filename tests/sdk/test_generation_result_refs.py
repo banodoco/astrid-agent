@@ -58,6 +58,17 @@ def test_manifest_association_alone_is_a_durable_projection():
     assert result.result_manifest['association_id'] == 'assoc-manifest'
 
 
+def test_runtime_manifest_ref_object_is_projected_as_a_durable_digest():
+    fixture = terminal()
+    del fixture.result.raw_result['task']['result']['manifest_ref']
+    fixture.result.raw_result['task']['result']['payload'] = {'manifest_ref': {
+        'object_id': fixture.association['object_id'], 'size': 321,
+    }}
+    result = _reconstruct_generation_result(fixture.result)
+    assert result.manifest_ref == fixture.association['object_id']
+    assert result.result_manifest['association_id'] == 'assoc-manifest'
+
+
 def test_failed_readback_keeps_manifest_and_input_refs_on_exception():
     fixture = terminal(ok=False)
     with pytest.raises(Exception, match='producer failed') as caught:
@@ -101,3 +112,107 @@ def test_runtime_unprefixed_cas_refs_keep_their_original_identity():
     assert result.result_manifest['object_id'] == 'c' * 64
     assert result.source_ref == fixture.source
     assert result.effective_settings_ref == fixture.settings
+
+
+def test_opted_in_workflow_evidence_is_read_only_from_authenticated_settled_manifest():
+    import hashlib
+    import json
+    from astrid.core.generation.workflows import seal_hook_evidence
+
+    authority = {"task_id": "task-1", "attempt_id": "attempt-1", "primary_output_sha256": "a" * 64}
+    contract = {"capability": "fixture.view.v1", "max_bytes": 4096}
+    evidence = seal_hook_evidence({"view": {"request_digest": "b" * 64}},
+        capability=contract["capability"], max_bytes=contract["max_bytes"], authority=authority)
+    managed = {"task_id": "task-1", "attempt_id": "attempt-1", "outputs": [
+        {"ordinal": 0, "sha256": "a" * 64}], "evidence": {"producer": {
+            "workflow_hook_evidence_required": contract, "workflow_hook_evidence": evidence}}}
+    manifest_digest = hashlib.sha256(json.dumps(managed, sort_keys=True, separators=(",", ":"),
+                                               ensure_ascii=False).encode()).hexdigest()
+    association = {"output_port": "result_manifest", "object_id": "sha256:" + manifest_digest}
+    settled_manifest = {"managed_generation_result": managed,
+                        "producer_hook_evidence_required": contract}
+    primary = {"output_port": "vibecomfy_run", "ordinal": 0, "role": "artifact",
+               "sha256": "a" * 64, "task_id": "task-1", "attempt_id": "attempt-1"}
+    association.update(task_id="task-1", attempt_id="attempt-1")
+    result = InvocationResult("vibecomfy.run", "executor", "command", True,
+        kernel_task_id="task-1", kernel_attempt_id="attempt-1", raw_result={"task": {
+            "task_id": "task-1", "attempt_id": "attempt-1", "state": "succeeded",
+            "result": {"result_manifest": association,
+                       "payload": {"manifest": settled_manifest}}},
+            "managed_outputs": [association, primary]})
+
+    reconstructed = _reconstruct_generation_result(result)
+    carried = reconstructed.manifest["_producer_hook_evidence"]
+    assert carried["authority"] == authority
+    assert carried["value"] == {"view": {"request_digest": "b" * 64}}
+    assert carried["sha256"] == evidence["sha256"]
+
+    original_task = result.raw_result["task"]["task_id"]
+    result.raw_result["task"]["task_id"] = "other-task"
+    with pytest.raises(Exception, match="task or attempt"):
+        _reconstruct_generation_result(result)
+    result.raw_result["task"]["task_id"] = original_task
+    result.raw_result["task"]["attempt_id"] = "other-attempt"
+    with pytest.raises(Exception, match="task or attempt"):
+        _reconstruct_generation_result(result)
+    result.raw_result["task"]["attempt_id"] = "attempt-1"
+    result.raw_result["managed_outputs"][1]["sha256"] = "f" * 64
+    with pytest.raises(Exception, match="primary output is not associated"):
+        _reconstruct_generation_result(result)
+    result.raw_result["managed_outputs"][1]["sha256"] = "a" * 64
+
+    # A coordinated replacement of the evidence envelope and its inline CAS
+    # pointer is not authority to replace the retained Runtime association.
+    from copy import deepcopy
+    altered = deepcopy(managed)
+    altered["evidence"]["producer"]["workflow_hook_evidence"] = seal_hook_evidence(
+        {"view": {"request_digest": "c" * 64}}, capability=contract["capability"],
+        max_bytes=contract["max_bytes"], authority=authority)
+    altered_digest = hashlib.sha256(json.dumps(altered, sort_keys=True, separators=(",", ":"),
+                                               ensure_ascii=False).encode()).hexdigest()
+    settled = result.raw_result["task"]["result"]
+    settled["payload"]["manifest"]["managed_generation_result"] = altered
+    settled["result_manifest"] = {**association, "object_id": "sha256:" + altered_digest}
+    with pytest.raises(Exception, match="manifest associations disagree"):
+        _reconstruct_generation_result(result)
+    settled["result_manifest"] = association
+    settled["payload"]["manifest"]["managed_generation_result"] = managed
+
+    managed["evidence"]["producer"]["workflow_hook_evidence"]["value"]["view"]["request_digest"] = "c" * 64
+    result.raw_result["task"]["result"]["payload"]["manifest"]["managed_generation_result"] = managed
+    with pytest.raises(Exception, match="integrity|authenticated"):
+        _reconstruct_generation_result(result)
+
+    result.raw_result["task"]["result"]["payload"]["manifest"] = {
+        "producer_hook_evidence_required": contract}
+    with pytest.raises(Exception, match="evidence is unavailable"):
+        _reconstruct_generation_result(result)
+
+
+def test_nested_task_manifest_with_missing_opted_in_evidence_fails_closed():
+    contract = {"capability": "fixture.view.v1", "max_bytes": 4096}
+    managed = {"task_id": "task-1", "attempt_id": "attempt-1", "outputs": [
+        {"ordinal": 0, "sha256": "a" * 64}], "evidence": {"producer": {
+            "workflow_hook_evidence_required": contract}}}
+    from hashlib import sha256
+    import json
+    digest = sha256(json.dumps(managed, sort_keys=True, separators=(",", ":"),
+                            ensure_ascii=False).encode()).hexdigest()
+    association = {"output_port": "result_manifest", "object_id": "sha256:" + digest}
+    result = InvocationResult("vibecomfy.run", "executor", "command", True,
+        kernel_task_id="task-1", kernel_attempt_id="attempt-1", raw_result={"task": {
+            "task_id": "task-1", "attempt_id": "attempt-1", "state": "succeeded",
+            "result": {"result_manifest": association,
+                       "payload": {"manifest": {"managed_generation_result": managed,
+                                                  "producer_hook_evidence_required": contract}}}}})
+    with pytest.raises(Exception, match="evidence is unavailable"):
+        _reconstruct_generation_result(result)
+
+
+def test_unassociated_private_workflow_evidence_cannot_enter_generation_projection():
+    fixture = terminal()
+    fixture.result.raw_result["task"]["result"]["payload"] = {
+        "manifest": {"_producer_hook_evidence": {"value": {"view": {"untrusted": True}}}}
+    }
+    with pytest.raises(Exception, match="not authenticated by the settled result"):
+        _reconstruct_generation_result(fixture.result)
