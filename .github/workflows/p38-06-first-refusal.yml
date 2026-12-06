@@ -1,0 +1,501 @@
+# Sole-holder diagnostic only; core #2686/7456595833. No product ref changes or qualification.
+name: 38-06 first-refusal diagnostic (one selector)
+on:
+  push:
+    branches:
+      - 'proof/38/06-first-refusal-ceb30a90'
+permissions:
+  contents: read
+jobs:
+  exact-linux:
+    if: github.repository == 'banodoco/astrid-agent' && github.event.created == true && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      AGENT_SHA: ceb30a909fe2a2cf9603851164b54c15634d4d8f
+      RUNTIME_SHA: f4fc471473db9c80c6cad6f53415e85a7e7a0cca
+      AGENT_TREE: 01be3413efc1cf74f89ac880a8b5ed00c83efb9d
+      RUNTIME_TREE: 5d7a0de77eb94780f0d2dca5b3a4f3a4c1d4598a
+      ASTRID_RUNTIME_CHECKOUT: ${{ github.workspace }}/runtime-source
+      ASTRID_TEST_LIFECYCLE_CHECKOUT: ${{ github.workspace }}/runpod-lifecycle-checkout
+      ASTRID_VIBECOMFY_CHECKOUT: ${{ github.workspace }}/vibecomfy-checkout
+      ASTRID_CI_JOB: unit-shard-ubuntu-latest
+      PYTHONUNBUFFERED: '1'
+      PYTEST_ADDOPTS: '-rA'
+      ASTRID_PYTEST_HARD_EXIT_ON_LEAKED_THREADS: '1'
+    steps:
+      - name: Record proof event and exact source tuple
+        shell: bash
+        run: |
+          set -euo pipefail
+          export REPORT_DIR="$RUNNER_TEMP/p38-06-first-refusal-reports"
+          printf 'REPORT_DIR=%s\n' "$REPORT_DIR" >> "$GITHUB_ENV"
+          mkdir -p "$REPORT_DIR"
+          test "$GITHUB_REF" = refs/heads/proof/38/06-first-refusal-ceb30a90
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$GITHUB_SHA" != "$AGENT_SHA"
+          test "$GITHUB_SHA" != "$RUNTIME_SHA"
+          printf 'EVENT_SHA=%s\nEVENT_REF=%s\nAGENT_SHA=%s\nRUNTIME_SHA=%s\n' "$GITHUB_SHA" "$GITHUB_REF" "$AGENT_SHA" "$RUNTIME_SHA" | tee "$REPORT_DIR/tuple.txt"
+      - name: Checkout exact Agent product source
+        uses: actions/checkout@v4
+        with:
+          repository: banodoco/astrid-agent
+          ref: ceb30a909fe2a2cf9603851164b54c15634d4d8f
+          path: agent-source
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Checkout exact Runtime producer source
+        uses: actions/checkout@v4
+        with:
+          repository: banodoco/astrid-runtime
+          ref: f4fc471473db9c80c6cad6f53415e85a7e7a0cca
+          path: runtime-source
+          persist-credentials: false
+      - name: Verify actual checkouts, clean trees, proof parent and lock
+        shell: bash
+        working-directory: agent-source
+        run: |
+          set -euo pipefail
+          {
+            test "$(git rev-parse HEAD)" = "$AGENT_SHA"
+            test "$(git rev-parse HEAD^{tree})" = "$AGENT_TREE"
+            test "$(git -C "$ASTRID_RUNTIME_CHECKOUT" rev-parse HEAD)" = "$RUNTIME_SHA"
+            test "$(git -C "$ASTRID_RUNTIME_CHECKOUT" rev-parse HEAD^{tree})" = "$RUNTIME_TREE"
+            test "$(git rev-parse "$GITHUB_SHA^")" = "$AGENT_SHA"
+            test "$(git diff --name-only "$AGENT_SHA" "$GITHUB_SHA")" = '.github/workflows/p38-06-first-refusal.yml'
+            test -z "$(git status --porcelain --untracked-files=no)"
+            test -z "$(git -C "$ASTRID_RUNTIME_CHECKOUT" status --porcelain --untracked-files=no)"
+            test "$(git ls-remote origin refs/heads/task/38/38-06 | cut -f1)" = "$AGENT_SHA"
+            test "$(git ls-remote origin refs/heads/task/38/38-07-r17-projection | cut -f1)" = "$AGENT_SHA"
+            echo "CHECKED_OUT_AGENT=$(git rev-parse HEAD) TREE=$(git rev-parse HEAD^{tree})"
+            echo "CHECKED_OUT_RUNTIME=$(git -C "$ASTRID_RUNTIME_CHECKOUT" rev-parse HEAD) TREE=$(git -C "$ASTRID_RUNTIME_CHECKOUT" rev-parse HEAD^{tree})"
+            python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          root = Path("runtime.lock.json").read_bytes()
+          assert json.loads(root)["source_commit"] == os.environ["RUNTIME_SHA"]
+          assert root == Path("astrid/resources/runtime.lock.json").read_bytes()
+          assert hashlib.sha256(root).hexdigest() == "9fb2ecfeec4be0eee8ddce680bc3374f1a32e36031a4f71d5f6a6d0e1907c238"
+          print("ROOT_RESOURCE_LOCK_SHA256=" + hashlib.sha256(root).hexdigest())
+          PY
+          } 2>&1 | tee "$REPORT_DIR/source.txt"
+      - name: Verify pinned vendor consistency without tracked changes
+        shell: bash
+        working-directory: agent-source
+        run: |
+          set -euo pipefail
+          {
+            python3 scripts/vendor_lock.py check runtime.lock.json --producer "$ASTRID_RUNTIME_CHECKOUT"
+            cmp runtime.lock.json astrid/resources/runtime.lock.json
+            sha256sum runtime.lock.json astrid/resources/runtime.lock.json
+            git diff --exit-code
+            git -C "$ASTRID_RUNTIME_CHECKOUT" diff --exit-code
+            test -z "$(git status --porcelain --untracked-files=no)"
+            test -z "$(git -C "$ASTRID_RUNTIME_CHECKOUT" status --porcelain --untracked-files=no)"
+          } 2>&1 | tee "$REPORT_DIR/generator.txt"
+      - name: Fetch historical rollback archive
+        shell: bash
+        working-directory: agent-source
+        run: |
+          set -euo pipefail
+          historical=3204bb00135bec8ee2d2d3fb21eed5abfceca649
+          git fetch --no-tags --depth=1 origin "$historical"
+          test "$(git rev-parse "$historical^{commit}")" = "$historical"
+          git cat-file -e "$historical:astrid/installer/core.py"
+          git archive --format=tar "$historical" astrid >/dev/null
+      - name: Read lifecycle pin
+        id: lifecycle
+        working-directory: agent-source
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          from pathlib import Path
+          source = json.loads(Path("astrid/packs/runpod/pins.json").read_text())["sources"]["lifecycle"]
+          print(f"repository={source['repository'].removeprefix('https://github.com/').removesuffix('.git')}")
+          print(f"revision={source['revision']}")
+          PY
+      - name: Checkout pinned lifecycle fixture source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.lifecycle.outputs.repository }}
+          ref: ${{ steps.lifecycle.outputs.revision }}
+          path: runpod-lifecycle-checkout
+          persist-credentials: false
+      - name: Verify lifecycle checkout
+        shell: bash
+        env:
+          LIFECYCLE_REVISION: ${{ steps.lifecycle.outputs.revision }}
+        run: |
+          set -euo pipefail
+          test "$(git -C "$ASTRID_TEST_LIFECYCLE_CHECKOUT" rev-parse HEAD)" = "$LIFECYCLE_REVISION"
+          echo "LIFECYCLE_CHECKOUT=$LIFECYCLE_REVISION" | tee -a "$REPORT_DIR/source.txt"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: '0.11.32'
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: agent-source/.node-version
+      - name: Install pinned Remotion dependencies
+        run: npm ci --prefix agent-source/remotion
+      - name: Install system media tools and font
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
+      - name: Install exact local Agent and Runtime sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install -e './agent-source[dev]'
+          python -m pip install --no-deps -e ./runtime-source -e ./runtime-source/packages/python
+      - name: Read pinned VibeComfy revision
+        id: vc
+        shell: bash
+        working-directory: agent-source
+        run: |
+          set -euo pipefail
+          rev="$(python scripts/vibecomfy_pin.py)"
+          [[ "$rev" =~ ^[0-9a-f]{40}$ ]]
+          echo "revision=$rev" >> "$GITHUB_OUTPUT"
+      - name: Checkout pinned VibeComfy fixture source
+        uses: actions/checkout@v4
+        with:
+          repository: banodoco/VibeComfy
+          ref: ${{ steps.vc.outputs.revision }}
+          path: vibecomfy-checkout
+          persist-credentials: false
+      - name: Verify and install pinned VibeComfy
+        shell: bash
+        env:
+          VC_REVISION: ${{ steps.vc.outputs.revision }}
+        run: |
+          set -euo pipefail
+          test "$(git -C "$ASTRID_VIBECOMFY_CHECKOUT" rev-parse HEAD)" = "$VC_REVISION"
+          echo "VIBECOMFY_CHECKOUT=$VC_REVISION" | tee -a "$REPORT_DIR/source.txt"
+          python -m pip install -e ./vibecomfy-checkout
+      - name: Verify effective imported sources and Runtime locator
+        shell: bash
+        working-directory: agent-source
+        run: |
+          set -euo pipefail
+          python - <<'PY' 2>&1 | tee "$REPORT_DIR/imports.txt"
+          import importlib
+          import importlib.metadata as md
+          import os, sys
+          from pathlib import Path
+          agent = Path.cwd().resolve()
+          runtime = Path(os.environ["ASTRID_RUNTIME_CHECKOUT"]).resolve()
+          from tests.helpers import runtime as helper
+          assert helper.locate_runtime() == runtime
+          assert helper.vendored_runtime_commit() == os.environ["RUNTIME_SHA"]
+          for name, roots in (
+              ("astrid", (agent,)),
+              ("astrid.core.execution.generic_host", (agent,)),
+              ("astrid.core.execution.custody_broker", (agent,)),
+              ("astrid.core.execution.process_group", (agent,)),
+              ("astrid.core.execution.platform_helpers", (agent,)),
+              ("astrid.sdk.host_bootstrap", (agent,)),
+              ("astrid_runtime", (runtime,)),
+              ("runtime_protocol", (runtime,)),
+              ("runtime_protocol.platform", (runtime,)),
+              ("runtime_protocol.process_binding", (runtime,)),
+              ("runtime_protocol.linux_process_binding", (runtime,)),
+              ("runtime_protocol.remote_worker_activation", (runtime,)),
+              ("astrid_runtime_client", (agent, runtime / "packages/python")),
+          ):
+              module = importlib.import_module(name)
+              origins = [module.__file__] if getattr(module, "__file__", None) else list(module.__path__)
+              assert origins and all(any(Path(origin).resolve().is_relative_to(root) for root in roots) for origin in origins), (name, origins, roots)
+              print(f"IMPORT_ORIGIN {name}={origins}")
+          for dist in ("astrid", "astrid-runtime", "astrid-runtime-client", "pytest"):
+              print(f"INSTALLED_DIST {dist}={md.version(dist)}")
+          print(f"PYTHON={sys.executable}")
+          print(f"RUNTIME_LOCATOR={helper.locate_runtime()} PIN={helper.vendored_runtime_commit()}")
+          PY
+      - name: Execute original instant-exit selector once with first-refusal observer
+        shell: bash
+        working-directory: agent-source
+        run: |
+          set -euo pipefail
+          python - <<'PY' 2>&1 | tee "$REPORT_DIR/instant-exit.log"
+          import functools, json, os, re, sys, threading
+          from collections.abc import Mapping
+          from pathlib import Path
+          import pytest
+          
+          report = Path(os.environ["REPORT_DIR"])
+          selector = "tests/core/execution/test_process_group.py::test_instantly_exiting_launches_are_a_known_outcome_not_a_custody_error"
+          for name in ("RUNPOD_API_KEY", "RUNPOD_AI_API_KEY", "RUNPOD_HTTPS_TOKEN", "ASTRID_TESTS_ALLOW_LIVE_RUNPOD",
+                       "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_API_KEY", "GEMINI_API_KEY", "FAL_KEY"):
+              os.environ.pop(name, None)
+          from astrid.core.execution import process_group as groups, platform_helpers as helpers
+          from runtime_protocol import linux_process_binding, process_binding
+          from tests.helpers import runtime as runtime_helper
+          agent = Path.cwd().resolve()
+          runtime = Path(os.environ["ASTRID_RUNTIME_CHECKOUT"]).resolve()
+          assert sys.platform.startswith("linux")
+          assert runtime_helper.locate_runtime() == runtime
+          assert runtime_helper.vendored_runtime_commit() == os.environ["RUNTIME_SHA"]
+          assert json.loads((agent / "runtime.lock.json").read_bytes())["source_commit"] == os.environ["RUNTIME_SHA"]
+          for module, root in ((groups, agent), (helpers, agent), (linux_process_binding, runtime), (process_binding, runtime)):
+              assert Path(module.__file__).resolve().is_relative_to(root)
+          print("DIAGNOSTIC_IN_PROCESS_IMPORTS_AND_PIN_VERIFIED", flush=True)
+          
+          # In-memory wrappers only, restricted to this node's test protocol. No census
+          # resampling, no process commands or signals, no change to returns, exceptions,
+          # guard decisions, original test body, or any repository source. Record only the
+          # first exception carrying a refusing census frame; repeat sticky errors remain raw.
+          first = {}
+          lock = threading.Lock()
+          depth = threading.local()
+          allowed_reasons = {
+              "process appeared during census", "process disappeared during census",
+              "enumerated process disappeared", "dying process is not a zombie witness",
+              "Linux process incarnation or topology changed across census",
+              "Linux process incarnation, effective UID or topology changed during observation",
+              "Linux effective UID observation unavailable", "Linux PID namespace observation unavailable",
+              "Linux PID namespace observation malformed", "malformed Linux process stat",
+              "malformed Linux process topology", "negative Linux process topology",
+              "unknown Linux process state", "malformed Linux process status uid",
+              "Linux process status uid out of range", "unverified parent edge",
+          }
+          def reason(value):
+              if isinstance(value, str) and value in allowed_reasons:
+                  return value
+              if isinstance(value, str):
+                  m = re.match(r"\[Errno ([0-9]+)\]", value)
+                  if m:
+                      return "Errno " + m.group(1) + " (path/text omitted)"
+              return "unrecognized reason (text omitted)" if value is not None else None
+          def integer(value):
+              return value if type(value) is int else None
+          def tick(value):
+              return value if isinstance(value, str) and value.isascii() and value.isdigit() else None
+          def birth_tick(value):
+              scope = groups.linux_birth_scope(value)
+              return tick(scope[0]) if scope is not None else None
+          def pidset(values):
+              return sorted(p for p in values if type(p) is int and p > 0)
+          
+          def snapshot_record(snapshot, proc, locals_, function, line):
+              owner = getattr(proc, "_astrid_custody", None)
+              known = getattr(proc, "_astrid_tree_members", {}) or {}
+              handles = getattr(owner, "_handles", {}) or {}
+              terminal = getattr(owner, "_linux_unadmitted_terminal", {}) or {}
+              retired = getattr(proc, "_astrid_tree_exited", {}) or {}
+              clocks = getattr(owner, "_linux_birth_clocks", {}) or {}
+              births = set(known.items()) | {(p, e[0]) for p, e in handles.items()} | set(retired)
+              births |= {(p, e["birth_id"]) for p, e in terminal.items()}
+              owned = {p for p, _ in births}
+              private_groups, private_sessions = helpers._linux_private_selectors(proc)
+              unknown = getattr(snapshot, "unknown", {})
+              unverified = set(getattr(snapshot, "unverified_parents", ()))
+              outside = getattr(snapshot, "outside_scope", {})
+              unavailable = getattr(snapshot, "identity_unavailable", {})
+              topology = getattr(snapshot, "topology", {})
+              exited = getattr(snapshot, "exited", {})
+              clock = helpers._eligible_linux_clock(getattr(snapshot, "topology_clock", None))
+              clock_scope = getattr(snapshot, "topology_scope", None)
+              scope_matches = clock is not None and clock_scope == {"boot_id": clock["boot_id"], "pidns_inode": clock["pidns_inode"]}
+              receipt_checks = [{"pid": p, "birth_ticks": birth_tick(b),
+                                 "original_clock_present": clocks.get((p,b)) is not None,
+                                 "original_clock_matches_snapshot": clock is not None and groups._clock_for_birth(b, clocks.get((p,b))) == clock}
+                                for p,b in sorted(births, key=lambda x: (x[0], str(x[1])))]
+              ticks = [int(v["birth_ticks"]) for v in receipt_checks if v["birth_ticks"] is not None]
+              oldest = min(ticks) if ticks and len(ticks) == len(receipt_checks) else None
+              root_birth = getattr(proc, "_astrid_process_birth", None)
+              root_entry = handles.get(proc.pid)
+              root_bound = (isinstance(owner, groups.ProcessCustody) and owner.process is proc and
+                            groups.linux_birth_scope(root_birth) is not None and root_entry is not None and
+                            root_entry[0] == root_birth and root_entry[1] is not None)
+              global_reasons = []
+              if not snapshot or getattr(snapshot, "status", None) not in {"partial", "complete"}:
+                  global_reasons.append("snapshot_empty_or_not_eligible_status")
+              if not root_bound:
+                  global_reasons.append("root_not_positively_bound")
+              if clock is None or not scope_matches or not births:
+                  global_reasons.append("missing_eligible_clock_scope_or_births")
+              if not all(v["original_clock_matches_snapshot"] for v in receipt_checks):
+                  global_reasons.append("original_birth_clock_mismatch")
+              rows = []
+              for p in sorted(set(unknown) | unverified | set(outside) | set(unavailable)):
+                  if type(p) is not int or p <= 0:
+                      continue
+                  row = topology.get(p)
+                  local_reasons = []
+                  if not isinstance(row, Mapping):
+                      local_reasons.append("missing_topology")
+                      row = {}
+                  if p in owned:
+                      local_reasons.append("retained_owned_pid")
+                  if row:
+                      if (type(row.get("pid")) is not int or row["pid"] != p or
+                              any(type(row.get(k)) is not int or row[k] < 0 for k in ("parent_pid","process_group","session_id")) or
+                              row.get("kind") not in {"live","exited"}):
+                          local_reasons.append("invalid_topology")
+                      t = tick(row.get("start_ticks"))
+                      if t is None:
+                          local_reasons.append("invalid_start_ticks")
+                      elif oldest is not None and int(t) >= oldest:
+                          local_reasons.append("not_older_than_retained_birth")
+                      if row.get("parent_pid") in owned:
+                          local_reasons.append("owned_parent")
+                      if row.get("process_group") in private_groups:
+                          local_reasons.append("private_group")
+                      if row.get("session_id") in private_sessions:
+                          local_reasons.append("private_session")
+                      live = snapshot.get(p)
+                      if live is not None and (birth_tick(live.birth) != t or row.get("kind") != "live" or
+                                                (live.ppid,live.pgid,live.session) != (row.get("parent_pid"),row.get("process_group"),row.get("session_id"))):
+                          local_reasons.append("live_topology_contradiction")
+                      if p in exited and (birth_tick(exited[p]) != t or row.get("kind") != "exited"):
+                          local_reasons.append("zombie_topology_contradiction")
+                  # No dump of ordinary host rows. Classified rows are included only
+                  # if their own evidence fails a predicate; unknown/edge rows are included.
+                  if p in unknown or p in unverified or local_reasons:
+                      rows.append({"pid": p, "reason": reason(unknown.get(p, outside.get(p, unavailable.get(p)))),
+                                   "unverified_parent_edge": p in unverified,
+                                   "outside_observer_scope": p in outside, "identity_unavailable": p in unavailable,
+                                   "owned_pid": p in owned, "root_pid": p == proc.pid,
+                                   "known_pid": p in known, "retained_pid": p in handles, "terminal_pid": p in terminal,
+                                   "topology": ({"pid": integer(row.get("pid")), "parent_pid": integer(row.get("parent_pid")),
+                                                 "process_group": integer(row.get("process_group")), "session_id": integer(row.get("session_id")),
+                                                 "start_ticks": tick(row.get("start_ticks")),
+                                                 "kind": row.get("kind") if row.get("kind") in {"live","exited","dying"} else None} if row else None),
+                                   "live_observed": p in snapshot, "exited_birth_ticks": birth_tick(exited.get(p)),
+                                   "row_rejection_predicates": local_reasons})
+              # Diagnostic derivation from captured data only; never feed this into custody.
+              return {"function": function, "line": line, "root_pid": integer(proc.pid),
+                      "root_birth_ticks": birth_tick(root_birth), "root_returncode": integer(proc.returncode),
+                      "root_positively_bound": root_bound, "root_previously_observed": locals_.get("root_previously_observed"),
+                      "refresh_allowed_argument": locals_.get("_refresh_reaped_root"),
+                      "known_pids": pidset(known), "retained_pids": pidset(handles), "terminal_pids": pidset(terminal),
+                      "retired_pids": pidset(p for p,_ in retired),
+                      "private_groups": pidset(private_groups), "private_sessions": pidset(private_sessions),
+                      "status": getattr(snapshot, "status", None), "unknown_count": len(unknown),
+                      "unverified_parent_count": len(unverified), "outside_scope_count": len(outside),
+                      "identity_unavailable_count": len(unavailable), "live_count": len(snapshot),
+                      "snapshot_clock_eligible": clock is not None, "scope_matches_clock": scope_matches,
+                      "zero_boottime_offset": clock["boottime_offset_ns"] if clock is not None else None,
+                      "clock_ticks_per_second": clock["clock_ticks_per_second"] if clock is not None else None,
+                      "oldest_retained_birth_ticks": oldest, "retained_birth_receipts": receipt_checks,
+                      "global_rejection_predicates": global_reasons, "row_count": len(rows),
+                      "rows": rows[:100], "rows_truncated": len(rows) > 100}
+          
+          def capture(exc, proc):
+              # This runs only on the already-refusing exceptional path. Preserve the
+              # original exception even if diagnostic serialization itself fails.
+              with lock:
+                  if first:
+                      return
+                  frames = []
+                  tb = exc.__traceback__
+                  while tb is not None:
+                      frame = tb.tb_frame
+                      name = frame.f_code.co_name
+                      if name in {"_observe_tree", "_verify_tree_absent", "_check_linux_terminal_census"}:
+                          loc = frame.f_locals
+                          snapshot = loc.get("snapshot")
+                          if isinstance(snapshot, groups._Census):
+                              frames.append(snapshot_record(snapshot, proc, loc, name, tb.tb_lineno))
+                      tb = tb.tb_next
+                  if not frames:
+                      return
+                  if len(frames) > 1:
+                      # Outer and inner frames can reveal an actual bounded refresh.
+                      # Do not deduplicate evidence by numerical PID alone.
+                      pass
+                  message = str(exc)
+                  recognized = next((p for p in (
+                      "owned tree absence is unproved by incomplete census",
+                      "owned identity missing from incomplete census",
+                      "owned process census unavailable",
+                      "owned group absence census unavailable",
+                      "terminal candidate descendant coverage is unresolved",
+                      "owned leader exited before ancestry capture",
+                      "owned process identity was reused",
+                      "unverified child of missing owned parent",
+                      "unverified child of unadmitted terminal candidate",
+                      "unadmitted terminal incarnation reappeared or changed",
+                  ) if message.startswith(p)), "other refusal (message omitted)")
+                  first.update({"exception_type": type(exc).__name__, "refusal": recognized,
+                                "predicate_source": "derived from first refusing traceback snapshot; no new observations",
+                                "snapshot_frames": frames})
+                  (report / "first-refusal.json").write_text(json.dumps(first, sort_keys=True, indent=2) + "\n")
+                  print("FIRST_REFUSAL_SANITIZED " + json.dumps(first, sort_keys=True), flush=True)
+          
+          def wrap(original):
+              @functools.wraps(original)
+              def observed(proc, *args, **kwargs):
+                  level = getattr(depth, "level", 0)
+                  depth.level = level + 1
+                  try:
+                      return original(proc, *args, **kwargs)
+                  except BaseException as exc:
+                      if level == 0:
+                          try:
+                              capture(exc, proc)
+                          except BaseException:
+                              # No masking or suppression of custody exceptions.
+                              print("DIAGNOSTIC_CAPTURE_ERROR (details omitted)", flush=True)
+                      raise
+                  finally:
+                      depth.level = level
+              return observed
+          
+          class Diagnostic:
+              def pytest_collection_finish(self, session):
+                  ids = [item.nodeid for item in session.items]
+                  (report / "collection.txt").write_text("\n".join(ids) + "\n")
+                  print("COLLECTED " + json.dumps(ids), flush=True)
+                  if ids != [selector]:
+                      pytest.exit("Exact single-selector collection mismatch", returncode=4)
+          
+              @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+              def pytest_runtest_protocol(self, item, nextitem):
+                  originals = {name: getattr(groups, name) for name in ("_observe_tree", "_verify_tree_absent")}
+                  try:
+                      for name, original in originals.items():
+                          setattr(groups, name, wrap(original))
+                      yield
+                  finally:
+                      for name, original in originals.items():
+                          setattr(groups, name, original)
+                      print("DIAGNOSTIC_WRAPPERS_RESTORED", flush=True)
+          
+          rc = pytest.main(["-q", "-rA", selector, "--junitxml=" + str(report / "instant-exit.xml")],
+                           plugins=[Diagnostic()])
+          summary = {"pytest_exit": int(rc), "first_refusal_captured": bool(first),
+                     "diagnostic_only": True, "selector": selector,
+                     "qualification": "NOT QUALIFIED", "no_retry": True}
+          (report / "diagnostic-result.json").write_text(json.dumps(summary, indent=2) + "\n")
+          print("DIAGNOSTIC_RESULT " + json.dumps(summary), flush=True)
+          sys.exit(int(rc))
+          PY
+      - name: Record post-test tracked-source cleanliness and exact invocation result
+        if: always()
+        shell: bash
+        working-directory: agent-source
+        run: |
+          set -euo pipefail
+          {
+            git diff --exit-code
+            git -C "$ASTRID_RUNTIME_CHECKOUT" diff --exit-code
+            test -z "$(git status --porcelain --untracked-files=no)"
+            test -z "$(git -C "$ASTRID_RUNTIME_CHECKOUT" status --porcelain --untracked-files=no)"
+            cmp runtime.lock.json astrid/resources/runtime.lock.json
+            test "$(git rev-parse HEAD)" = "$AGENT_SHA"
+            test "$(git -C "$ASTRID_RUNTIME_CHECKOUT" rev-parse HEAD)" = "$RUNTIME_SHA"
+            echo 'TRACKED_SOURCE_AND_LOCK_UNCHANGED; no extra cleanup signals or retry; hosted job teardown owns runner disposal.'
+          } 2>&1 | tee "$REPORT_DIR/cleanup.txt"
+      - name: Retain diagnostic-only sanitized evidence, collection and raw test receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: p38-06-first-refusal-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/p38-06-first-refusal-reports/
+          if-no-files-found: error
