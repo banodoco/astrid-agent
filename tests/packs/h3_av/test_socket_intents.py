@@ -49,7 +49,7 @@ def test_describe_intent_cli_groups_native_and_fixture_without_changing_normal_d
     provider = replace(provider, fields=fields)
     injected = ProviderInputs(contributions=(provider,), admitted_actions=('fixture.palette',))
     native = engine_facts.comfyui_facts()
-    engine = SimpleNamespace(**vars(native), extension_facts={'h3_av.provider': injected})
+    engine = SimpleNamespace(**{**vars(native), 'extension_facts': {'h3_av.provider': injected}})
     monkeypatch.setattr(engine_facts, 'comfyui_facts', lambda: engine)
     monkeypatch.setattr(cli, '_open_client', lambda: pytest.fail('intent discovery opened a Runtime client'))
     normal = entries.describe_entry('h3')
@@ -85,7 +85,7 @@ def test_generic_capability_hook_without_intent_keeps_its_mapping(monkeypatch):
     def provider(*, engine):
         calls.append(engine)
         return {'example': {'status': 'compiles'}}
-    monkeypatch.setattr(entries, '_entry_contribution', lambda entry: object())
+    monkeypatch.setattr(entries, '_entry_contribution', lambda entry, registry=None: object())
     monkeypatch.setattr(workflows, 'hook', lambda *args: provider)
     assert entries._entry_capabilities({'id': 'example'}, intent=True) == {
         'capabilities': {'example': {'status': 'compiles'}}, 'intent_index': []}

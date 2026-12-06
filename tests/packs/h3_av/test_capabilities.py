@@ -574,7 +574,7 @@ def test_generic_host_accepts_only_a_mapping_from_the_optional_hook(monkeypatch)
     from astrid.core.generation import entries, workflows
 
     contribution = object()
-    monkeypatch.setattr(entries, "_entry_contribution", lambda entry: contribution)
+    monkeypatch.setattr(entries, "_entry_contribution", lambda entry, registry=None: contribution)
     monkeypatch.setattr(workflows, "hook", lambda registry, selected, name: lambda *, engine: {"arbitrary": [1, 2]})
     assert entries._entry_capabilities({"id": "example"}) == {"arbitrary": [1, 2]}
     monkeypatch.setattr(workflows, "hook", lambda registry, selected, name: lambda *, engine: [1, 2])

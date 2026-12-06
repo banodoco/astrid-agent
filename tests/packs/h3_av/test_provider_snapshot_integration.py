@@ -42,7 +42,7 @@ def _hooks():
 def _engine(inputs=None):
     from astrid.core.generation.engine_facts import comfyui_facts
     facts = comfyui_facts()
-    return SimpleNamespace(**vars(facts), extension_facts={'h3_av.provider': inputs or _inputs()})
+    return SimpleNamespace(**{**vars(facts), 'extension_facts': {'h3_av.provider': inputs or _inputs()}})
 
 
 def _image(path):
