@@ -149,7 +149,8 @@ def capabilities(*, engine, intent=False):
     contributions = _shared('contributions')
     injected = contributions.host_provider_inputs(engine)
     snapshot = contributions.assemble_snapshot(_shared('generation').LIMITS, injected.contributions,
-        admitted_actions=injected.admitted_actions, available_requirements=injected.available_requirements)
+        admitted_actions=injected.admitted_actions, available_requirements=injected.available_requirements,
+        libraries=contributions.host_library_inputs(engine) if intent else ())
     generation = _shared('generation')
     capabilities = generation.describe_capabilities(snapshot)
     if intent:
