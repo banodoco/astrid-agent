@@ -291,7 +291,7 @@ def test_native_snapshot_pins_equal_exact_emitted_graph_inventory(tmp_path, case
         source = tmp_path / 'continuation-source.mp4'
         _source(source)
         files = {'baseline.mp4': str(source)}
-        document = {'version': 2, 'prompt': 'Continue the scene.', 'duration': 2, 'continuation': True,
+        document = {'version': 2, 'prompt': 'Continue the scene.', 'duration': 2,
                     'media': [{'asset': 'baseline.mp4', 'role': 'timeline', 'modality': 'video',
                                'at': {'frame': 0}, 'range': [0, 1.75]}]}
     prepared = prepare_request(normalize_request(document), asset_map=files, out_dir=tmp_path / 'prepare')
