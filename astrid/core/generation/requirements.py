@@ -644,19 +644,37 @@ def _readiness(value, args, source, *, consent_valid=True, node_evidence=None, m
                         "replan with --add-model DEST=URL#sha256 or place the exact file manually. "
                         "Unknown, conflicting and unavailable observations are not proof of presence. "
                         "Do not carry consent across a changed declaration.")
+        if issue_code == "protected_change" or code == "node_target_conflict":
+            # Only these completed checkout observations establish a checkout.
+            # A conflict by itself may instead be a non-Git destination.
+            observed = (item or {}).get("observed")
+            observed_checkout = isinstance(observed, dict) and (
+                observed.get("state") == "present"
+                or (observed.get("state") == "conflict"
+                    and observed.get("reason") in ("repository_mismatch", "commit_mismatch", "dirty_checkout"))
+            )
         if issue_code == "protected_change":
-            message = "A change to the user's existing environment is blocked."
-            step = ("Keep the existing node pack and dependencies intact. Review the change manually "
-                    "or choose a separate suitable target, then preview again. "
-                    "This is not permission to override protection.")
+            if observed_checkout and value["target"].get("owner") == "human":
+                message = "A potential change affecting the observed checkout on the user-owned target is blocked."
+                step = "Keep the observed checkout intact and leave any existing dependencies unchanged."
+            else:
+                message = "A potential change to a protected or unverified environment is blocked."
+                step = ("Verify the target and its ownership. "
+                        "Leave any existing node pack and dependencies intact.")
+            step += (" Review the change manually or choose a separate suitable target, then preview again. "
+                     "This is not permission to override protection.")
         elif issue_code == "pin_conflict":
             if code == "conflicting_node_refs":
                 message = "Node pack source declarations conflict or are invalid."
                 step = "Choose one compatible source pin and recipe per node pack."
             elif code == "node_target_conflict":
                 message = "The selected target has a node pack conflict."
-                step = ("Keep the existing checkout. Resolve the conflicting pin or recipe manually, "
-                        "or choose a separate suitable target.")
+                if observed_checkout:
+                    step = ("Keep the observed checkout intact. Resolve the conflict manually, "
+                            "or choose a separate suitable target.")
+                else:
+                    step = ("Leave the conflicting destination intact. Check whether it is a checkout "
+                            "before resolving the conflict manually, or choose a separate suitable target.")
             else:
                 message = "Source or destination requirements conflict."
                 step = "Resolve the conflicting source or destination."
