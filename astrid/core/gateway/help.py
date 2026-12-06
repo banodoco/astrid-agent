@@ -53,7 +53,7 @@ Generation:
 Timeline evidence:
   python3 -m astrid timelines visualize --project PROJECT [--timeline-slug REF]
       [--format FORMAT[,FORMAT...]] [--json]
-      (paired rendered filmstrip; use --range/--at/--shot to focus)
+      (timeline frames; use --range/--at to focus)
 
 Latest project render:
   python3 -m astrid runs open [RUN_ID] [--project PROJECT] [--json]

@@ -144,7 +144,7 @@ remain required.
 Native models are now admitted as pins, rather than only as filenames.
 `generation.select_native_model_pins` is the single pure selection authority for
 snapshot preparation and the native builder. It receives the selected job and
-host lock values; it performs no I/O or discovery. For continuation, preparation
+host lock values; it performs no I/O or discovery. For the retained captured compatibility path, preparation
 reads the existing native bundle with the existing bundle loader and supplies its
 already-pinned inventory as data to this same helper. The selected built-in
 `h3_av.settings` contribution carries those model rows in the one snapshot, using
@@ -212,3 +212,34 @@ provider input order cannot change the refusal; the refusal names both labels
 and gives the declared reason and fix. Model-failure pairs still require their
 observed evidence. Malformed feature declarations fail closed. Native rule
 accessors, evaluation order and messages remain unchanged.
+
+## Placed audiovisual continuations, bridges and inserts
+
+The installed `continuation`, `bridge` and `insert` recipes describe timeline placements, not a new job mode. H3's arrangement
+selection uses the placed occurrences and their measured coverage. All examples
+use bounded media ranges; the uncovered time is generated. Source audio must
+cover the native kept video intervals on the prepared 24 fps / 48 kHz clocks.
+
+| Recipe | Native arrangement and graph boundary | Timing contract |
+| --- | --- | --- |
+| `continuation` | ExistingVideoMaskedContext at frame zero, then AssembleExtension | Prefix at zero, source trim starting at its origin, then a generated suffix; context 39 + 51k frames. |
+| `bridge` | MaskedAVBridge and AssembleBridgeAudio | Two kept owners at the output endpoints; one shared 39 + 51k frame context count and a nonempty gap; sampled length 5 + 17k. |
+| `insert` | ExistingVideoMaskedContext at a nonzero offset, then AssembleInterior | Positive interior offset on the 51-frame lattice; generated time on both sides; no implicit snapping. |
+
+For example, a 141-frame bridge can keep frames [0, 39) and [102, 141),
+generating 63 frames between them. A 141-frame insert can keep [51, 90),
+generating on both sides. The existing
+`continuation` recipe retains its explicit compatibility flag so existing
+callers can still request the three captured cases retained by the Release 17
+Lead: silent sources, whole-timeline all-channel audio regeneration without
+guides, and a nonzero source-origin offset. Native-only requests use placement
+selection; the captured flag is not a new arrangement selector.
+
+The continuation-guide recipe and its capability documentation remain pending
+until the Agent VibeComfy pin admits `MiniMaxH3AddGuide`.
+
+The native arrangement proofs cover CPU graph construction, clock mapping and
+exact source restoration in composition using stand-in generated media. A
+recipe dry run is evidence of admission and compilation, not live inference,
+provider availability, or picture/voice quality. The editorial skill integration
+and final trim belong to Plan 67 CS-8.

@@ -196,6 +196,122 @@ def test_rs18_reload_refuses_derived_permission_locator_or_association_substitut
         stages.load_build_state(root)
 
 
+def _reseal_schedule(schedule):
+    schedule.pop("digest", None)
+    schedule["digest"] = stages.stable_digest(schedule).removeprefix("sha256:")
+
+
+@pytest.mark.parametrize(("change", "refusal"), [
+    ("dropped", "prepared permission set differs from its compilation"),
+    ("shadowed", "prepared permission asset identities are duplicated"),
+    ("orphan", "scheduled video permission differs from its sealed grant"),
+], ids=["dropped", "shadowed", "orphan"])
+def test_rs18_reload_refuses_detached_permission_handoff(admitted_build, change, refusal):
+    root, state = admitted_build
+    prepared = state["preparation"]
+    original_job = prepared["job_digest"]
+    assets = prepared["assets"]
+    changes = prepared["mask_schedule"]["video"]["changes"]
+    record = next(row for row in assets if row.get("binding", "").startswith("permission_mask_"))
+    if change == "dropped":
+        assets.remove(record)
+        changes[0].pop("prepared_mask_asset")
+    elif change == "shadowed":
+        replacement = root / "shadow-mask.png"
+        Image.new("L", (64, 64), 255).save(replacement)
+        payload = replacement.read_bytes()
+        assets.append({"asset": record["asset"], "status": "resolved", "path": str(replacement),
+                       "sha256": hashlib.sha256(payload).hexdigest(), "size": len(payload)})
+    else:
+        orphan = {**changes[0], "index": 99, "area": {"full_frame": True}}
+        orphan.pop("prepared_mask_asset")
+        changes.append(orphan)
+    _reseal_schedule(prepared["mask_schedule"])
+    assert prepared["job_digest"] == original_job
+    _write(root, state)
+
+    with pytest.raises(ValueError, match=refusal):
+        stages.load_build_state(root)
+
+
+def _admit_mask_build(tmp_path, document, assets):
+    from astrid.core.execution.build_commitment import retain_context
+
+    request = normalize_request(document)
+    prepared = prepare_request(request, asset_map=assets, out_dir=tmp_path / "pair-prepare")
+    compilation = compile_preparation(prepared, out_dir=tmp_path / "pair-compile")
+    source = next(row["path"] for row in prepared["assets"] if row["asset"] == "source")
+    pair_root = tmp_path / "pair"
+    stages.save_build_state(pair_root, request=request, document=document, preparation=prepared,
+                            source=source, plan=stages._sealed_plan(compilation, preparation=prepared))
+    saved = json.loads((pair_root / stages.STATE_NAME).read_text())
+    admitted = retain_context({"build_commitment": stages.build_commitment_proposal(saved)},
+                              task_id="mask-pair", attempt_id="original-attempt")
+    context = admitted.for_role("vibecomfy_run:0")
+    assert stages.load_build_state(pair_root, execution_context=context)["request_object"].digest == request.digest
+    return pair_root, saved, context
+
+
+def test_rs18_reload_refuses_reciprocal_permission_swap(admitted_build, tmp_path):
+    root, state = admitted_build
+    document = state["request"]
+    document["media"][0]["edit"] = [
+        {"stream": "video", "during": [0, 0.5], "mask": {"rectangle": [0, 0, 32, 64], "canvas": [64, 64]}},
+        {"stream": "video", "during": [0.5, 1], "mask": {"rectangle": [32, 0, 32, 64], "canvas": [64, 64]}},
+    ]
+    pair_root, saved, context = _admit_mask_build(tmp_path, document, {"source": str(root.parent / "source.mkv")})
+
+    prepared = saved["preparation"]
+    first, second = prepared["mask_schedule"]["video"]["changes"]
+    assets = {row["asset"]: row for row in prepared["assets"]}
+    left, right = assets[first["prepared_mask_asset"]], assets[second["prepared_mask_asset"]]
+    assert left["sha256"] != right["sha256"]
+    first["prepared_mask_asset"], second["prepared_mask_asset"] = right["asset"], left["asset"]
+    left["derivation"], right["derivation"] = right["derivation"], left["derivation"]
+    _reseal_schedule(prepared["mask_schedule"])
+    _write(pair_root, saved)
+
+    for expected in (None, context):
+        with pytest.raises(ValueError, match="permission differs from its sealed grant selector or occurrence"):
+            stages.load_build_state(pair_root, execution_context=expected)
+
+
+def test_rs18_moving_permission_keeps_its_slot_before_static_permission(admitted_build, tmp_path):
+    root, state = admitted_build
+    moving = tmp_path / "moving-mask.mkv"
+    frames = []
+    for frame_index in range(24):
+        frame = bytearray(64 * 64)
+        if 2 <= frame_index < 10:
+            for row in range(64):
+                start = row * 64 + frame_index
+                frame[start:start + 24] = b"\xff" * 24
+        frames.append(frame)
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "gray", "-s", "64x64", "-r", "24",
+        "-i", "-", "-c:v", "ffv1", "-pix_fmt", "gray", str(moving),
+    ], input=b"".join(frames), check=True, capture_output=True, timeout=60)
+    document = state["request"]
+    document["media"][0]["edit"] = [
+        {"stream": "video", "during": [0, 0.5], "mask": {"asset": "moving"}},
+        {"stream": "video", "during": [0.5, 1], "mask": {"rectangle": [32, 0, 32, 64], "canvas": [64, 64]}},
+    ]
+    pair_root, saved, context = _admit_mask_build(tmp_path, document,
+        {"source": str(root.parent / "source.mkv"), "moving": str(moving)})
+    prepared = saved["preparation"]
+    changes = prepared["mask_schedule"]["video"]["changes"]
+    assert "prepared_mask_asset" not in changes[0]
+    derived = next(row for row in prepared["assets"] if row["asset"] == changes[1]["prepared_mask_asset"])
+    assert derived["binding"] == "permission_mask_1"
+
+    changes.pop(0)
+    _reseal_schedule(prepared["mask_schedule"])
+    _write(pair_root, saved)
+    for expected in (None, context):
+        with pytest.raises(ValueError, match="scheduled video permission is missing its sealed grant"):
+            stages.load_build_state(pair_root, execution_context=expected)
+
+
 def test_rs1_candidate_payload_binds_real_prepared_bytes_and_original_request(admitted_build):
     """Payload computation is a proposal; independent host comparison is separate."""
     import copy

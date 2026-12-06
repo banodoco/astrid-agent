@@ -1042,7 +1042,7 @@ def _configure_update_element(subparser: argparse.ArgumentParser) -> None:
 
 
 _verify_VISUALIZE_LABELS_HELP = (
-    "With --view motion or --view contact, include the labels overlay without changing the selected view."
+    "On motion and overview pages, include the labels overlay."
 )
 
 
@@ -1063,10 +1063,8 @@ def _visualize_add_visualize_flags(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument("--highlight", default=None, metavar="ADDRESS",
                            help="Outline one layer over the frames (c41.tool-16; implies --layer bounds); "
                                 "with no window, the frames are taken inside it.")
-    subparser.add_argument("--overlay", action="append", default=None, metavar="LAYER",
-                           help="Alias of --layer for frame overlays (bounds: element bounds, face box, safe areas).")
     subparser.add_argument("--size", default=None, metavar="WIDTHxHEIGHT",
-                           help="Frame size for the window presets, e.g. 960x540 (alias of --resolution).")
+                           help="Frame size for the window presets, e.g. 960x540.")
     subparser.add_argument("--plan", action="store_true",
                            help="Resolve the view, window, frame count and page layout without capturing (about a second).")
     subparser.add_argument("--list-layers", dest="list_layers", action="store_true",
@@ -1097,7 +1095,7 @@ def _visualize_add_visualize_flags(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument("--no-rules", dest="no_rules", action="store_true",
                            help="motion view: ignore astrid-lint.toml.")
     subparser.add_argument("--render-every", dest="render_every", type=float, default=None,
-                           help="With --view contact --render-run RUN: sample the rendered file every N seconds "
+                           help="Render review: sample the rendered file every N seconds "
                                 "(default 5). The review also prints the render's loudness (LUFS, LRA, true peak) and "
                                 "its silences (render-review.json).")
     subparser.add_argument("--edited", default=None, metavar="N[,M]",
@@ -1110,7 +1108,7 @@ def _visualize_add_visualize_flags(subparser: argparse.ArgumentParser) -> None:
                            help="diff/compare: the revision after (default: head; alias of --after-revision-id).")
 
 
-PRESET_CHOICES = ("overview", "scan", "motion", "beat", "frame", "cut", "compare")
+PRESET_CHOICES = ("overview", "scan", "motion", "beat", "frame", "cut", "compare", "diff")
 
 
 def _visualize_lenient_json_or_path(value: str) -> Any:
@@ -1181,53 +1179,19 @@ def _configure_visualize(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument(
         "--show", action="append", default=None, metavar="COMPONENT[,COMPONENT...]",
         help=(
-            "Add synchronized components: inputs, output, text, or audio "
-            "(default composed view: output with synchronized inputs, text, and audio; "
-            "use --hide inputs for output-only)."
+            "Add time-aligned information strips: audio, words, or tracks "
+            "(the page shows frames only by default)."
         ),
     )
     subparser.add_argument(
         "--hide", action="append", default=None, metavar="COMPONENT[,COMPONENT...]",
-        help="Hide components from the resolved surface.",
+        help="Hide information strips: audio, words, or tracks.",
     )
-    subparser.add_argument(
-        "--track", action="append", default=None, metavar="TRACK_ID",
-        help="Restrict input lanes; repeat for multiple tracks.",
-    )
-    subparser.add_argument(
-        "--detail", action="store_true", default=None,
-        help="Use enlarged frame, waveform, and text panels; combine with --range/--shot for a focused inspection.",
-    )
-    subparser.add_argument("--context", type=float, default=None, help="Context seconds around a focus.")
-    subparser.add_argument("--neighbors", type=int, default=None, help="Neighbor clips retained around a focus.")
     subparser.add_argument(
         "--format", dest="formats", action="append", default=None,
         metavar="FORMAT[,FORMAT...]",
         type=_visualize_format_argument,
         help="Repeatable/comma-separated png or md (default: png,md).",
-    )
-    subparser.add_argument(
-        "--mode",
-        choices=("auto", "inputs", "composed"),
-        default="auto",
-        help=(
-            "auto always composes frames from the pinned saved revision; "
-            "inputs is render-free; composed always requests composed frames."
-        ),
-    )
-    subparser.add_argument(
-        "--view",
-        choices=("filmstrip", "contact", "overview", "motion", "diff"),
-        default=None,
-        help=(
-            "Usually leave this out and use --preset (or just give a window). filmstrip: Rendered paired filmstrip "
-            "with input lanes (the only view for drill-down pages; chosen when --show/--sample/--track is used). "
-            "contact (overview): ONE overview page of the whole video, one tile per picture cut (capped at 120), "
-            "480x270. motion: one cut (--cut N) as a motion sheet you can judge as stills: frame strip, onion skins, "
-            "motion curves, word/beat/sfx sync, stillness, lip-sync and findings (<= 60 frames at 480x270). "
-            "diff: immutable revision diff, before/after tiles of only the cuts an edit changed, and the SCOPE "
-            "condition; needs --before-revision-id/--after-revision-id (or --from/--to)."
-        ),
     )
     subparser.add_argument(
         "--preset", choices=PRESET_CHOICES, default=None,
@@ -1236,17 +1200,18 @@ def _configure_visualize(subparser: argparse.ArgumentParser) -> None:
             "2 fps, 8 per row, up to 30 s); motion (<= 3 s at every 2nd frame, big 640x360 frames, 3 per row, onion "
             "skins + curves); beat (a frame at each word onset, music hit and sfx, labelled); frame (one exact "
             "frame, 1280x720, with --at or --frame); cut (a cut's motion sheet, with --cut); compare (--from REV: "
-            "before/after of what changed). Defaults: no window -> overview, --range -> scan, --at -> frame, "
+            "before/after of what changed); diff (compare two explicitly selected revisions). "
+            "Defaults: no window -> overview, --range -> scan, --at -> frame, "
             "--cut -> cut."
         ),
     )
     subparser.add_argument(
         "--before-revision-id", default=None,
-        help="Required with --view diff: exact immutable before revision; no current-head fallback.",
+        help="Required with --preset diff: exact immutable before revision; no current-head fallback.",
     )
     subparser.add_argument(
         "--after-revision-id", default=None,
-        help="Required with --view diff: exact immutable after revision; no current-head fallback.",
+        help="Required with --preset diff: exact immutable after revision; no current-head fallback.",
     )
     subparser.add_argument("--cut", default=None, help="Motion cut number, picture clip id, or @seconds.")
     subparser.add_argument(
@@ -1272,35 +1237,13 @@ def _configure_visualize(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument("--cuts", default=None, help="Contact-only positive cut numbers, comma-separated (max 120).")
     subparser.add_argument("--preview", action="store_true", default=None,
                            help="Motion-only GIF from the already captured frames.")
-    subparser.add_argument("--sample", choices=("interval", "clips", "cuts", "shots"), default=None,
-                           help="Filmstrip sampling: interval (default), picture clips, cut boundaries, or authored story beats.")
     sampling = subparser.add_mutually_exclusive_group()
     sampling.add_argument("--every", type=float, default=None,
                           help="Filmstrip interval in seconds (default: 0.5); rerun with --range START..END to zoom.")
     sampling.add_argument("--every-frames", type=int, default=None,
                           help="Filmstrip interval in exact rendered frames; replaces --every (rerun for finer samples).")
-    subparser.add_argument(
-        "--include-cuts", action="store_true", default=None,
-        help="With interval sampling, also capture visual cut-neighbor frames.",
-    )
-    subparser.add_argument(
-        "--render-run", default=None,
-        help=(
-            "Explicit successful render run, or latest (filmstrip default). "
-            "An explicit run may be historical/candidate; auto reuse checks the current timeline head. "
-            "Address ranged renders in timeline time."
-        ),
-    )
     subparser.add_argument("--columns", type=int, default=None,
-                           help="Filmstrip contact sheet columns (default: 5; paired pages use one row by default).")
-    subparser.add_argument("--page-size", type=int, default=None,
-                           help="Filmstrip cards per static page (default: 50 standalone; paired pages use one row, or explicitly opt into up to two rows / 10 cards).")
-    subparser.add_argument("--resolution", default=None, metavar="WIDTHxHEIGHT",
-                           help="Filmstrip frame resolution, e.g. 960x540; recorded and applied exactly by the executor.")
-    subparser.add_argument(
-        "--include-media", action="store_true", default=None,
-        help="Include a relative, digest-verified rendered video for offline filmstrip playback.",
-    )
+                           help="Frames per row of a contact sheet.")
     subparser.add_argument(
         "--out", default=None, metavar="DIR",
         help=(

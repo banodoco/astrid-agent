@@ -161,8 +161,9 @@ def test_every_synced_command_has_help_in_a_clean_terminal(tmp_path, monkeypatch
     assert (home / f".{harness}/skills/astrid").resolve() == view
     commands = [command for p in iter_markdown_files(view) for command in _commands(p.read_text())]
     # Six complete launcher examples in the visualize skills raise the audited
-    # candidate inventory from 86 to 92; prose-only flag fragments are not commands.
-    assert len(commands) == 92
+    # candidate inventory from 86 to 92; the one-sheet visualize docs add two more
+    # complete examples (94); prose-only flag fragments are not commands.
+    assert len(commands) == 94
     assert not any("python3 -m astrid" in command for command in commands)
     record_property("commands_checked", len(commands))
     for command in commands:
