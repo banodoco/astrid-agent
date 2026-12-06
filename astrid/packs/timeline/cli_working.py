@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import argparse
 import copy
-import hashlib
 import json
 import shlex
 import sys
@@ -77,12 +76,15 @@ def _connected_outbox(parsed: argparse.Namespace, project_id: str, timeline_id: 
         identity = {"realm_id": handshake.get("realm_id"), "actor_id": handshake.get("actor_id")}
         if not all(isinstance(value, str) and value for value in identity.values()):
             return None, None, None
+        import os
+
         from astrid.sdk.storage_root import resolve_runtime_data_root
-        from astrid.sdk.timeline.outbox import Outbox, request_bytes
+        from astrid.sdk.timeline.outbox import Outbox
+        from astrid.sdk.timeline.sync import _default_outbox_path
 
         scope = {**identity, "project_id": project_id, "timeline_id": timeline_id}
-        name = hashlib.sha256(request_bytes(scope)).hexdigest() + ".json"
-        path = resolve_runtime_data_root() / "timeline-outbox" / name
+        path = _default_outbox_path(scope, caller_session=os.environ.get("ASTRID_SESSION"),
+                                    data_root=resolve_runtime_data_root())
         if not path.is_file():
             return None, None, scope
         outbox = Outbox(path)
