@@ -1,6 +1,6 @@
-# I11 / #746 only. Orchestrator approval: astrid-dev#2690 comment 7448397850.
+# I11 / #746 only. Orchestrator follow-on approval: astrid-dev#2690 comment 7449212977.
 # Disposable proof branch; NEVER MERGE. Product checkout is not the wrapper commit.
-name: P122 I11 exact integration proof
+name: P122 I11 disposable outcome witnesses
 on:
   push:
     branches: ['proof/122/i11-integration-c185e96f']
@@ -211,46 +211,508 @@ jobs:
           print(json.dumps(report, indent=2, sort_keys=True))
           PY
 
-      - name: Execute only the four I11 selectors once
+      - name: Materialize and execute only missing disposable I11 witnesses
         shell: bash
         run: |
           set -euo pipefail
+          testfile=tests/integrations/test_i11_disposable_proof.py
+          test ! -e "$testfile"
+          trap 'rm -f "$testfile"' EXIT
+          cat > "$testfile" <<'PYTEST'
+          """Disposable I11 witnesses only; generated on the hosted runner, never kept."""
+          import copy
+          import hashlib
+          import importlib
+          import json
+          import os
+          import subprocess
+          import threading
+          from contextlib import contextmanager
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          from pathlib import Path
+          from types import SimpleNamespace
+          from urllib.parse import parse_qs, urlsplit
+          
+          import pytest
+          from PIL import Image
+          
+          from tests.packs.vibecomfy.test_local_server_run import comfy, _workflow
+          from astrid.packs.vibecomfy import production_engine
+          
+          pytestmark = pytest.mark.integration
+          RECEIPT = Path(os.environ["I11_RECEIPT"])
+          ROOT = Path(__file__).resolve().parents[2]
+          
+          
+          def sha(data):
+              return hashlib.sha256(data).hexdigest()
+          
+          
+          def record(name, stage, **fields):
+              row = {"outcome": name, "stage": stage, **fields}
+              print("I11_WITNESS " + json.dumps(row, sort_keys=True), flush=True)
+              with (RECEIPT / ("witness-" + name + ".jsonl")).open("a") as out:
+                  out.write(json.dumps(row, sort_keys=True) + "\n")
+          
+          
+          def cpu_video(path, color):
+              subprocess.run([
+                  "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                  "-f", "lavfi", "-i", f"color=c=0x{color}:s=320x180:r=15:d=1",
+                  "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(path),
+              ], check=True, capture_output=True)
+              return path.read_bytes()
+          
+          
+          def settle(path, out, url, task, attempt):
+              action = importlib.import_module("astrid.packs.vibecomfy.actions.run.run")
+              return action._run_and_settle(
+                  path, out, task_identity=task, attempt_identity=attempt, comfy_url=url,
+              )
+          
+          
+          def test_i11_import_to_cpu_render(tmp_path, monkeypatch, real_runtime):
+              from astrid.core.execution.generic_host import GenericPackHost, RuntimeProtocolClient
+              from astrid.packs.rendering.actions.render.managed_timeline import (
+                  resolve_managed_render_snapshot, validate_managed_render_snapshot,
+              )
+              from astrid.sdk.authoring_bundle import (
+                  open_authoring_bundle, plan_authoring_media, import_authoring_media,
+                  publish_authoring_candidate,
+              )
+              from tests.editing_conformance.test_commit_runtime_m1 import open_client
+              from tests.helpers.trusted_seed import seed_trusted_parent
+          
+              name = "import-render"
+              # Same CPU renderer setup as the existing media-only route. The initial
+              # trusted seed is setup only; the changed source must cross real authoring.
+              for key in ("ASTRID_REMOTION_PROJECT_DIR", "ASTRID_NODE_EXECUTABLE",
+                          "ASTRID_TIMELINE_SCHEMA_PYTHONPATH"):
+                  monkeypatch.delenv(key, raising=False)
+              daemon = real_runtime(authoring_profile="astrid")
+              old_path, new_path = tmp_path / "old.mp4", tmp_path / "imported.mp4"
+              old_data = cpu_video(old_path, "d84530")
+              new_data = cpu_video(new_path, "2694d8")
+              old_id, imported_id = "sha256:" + sha(old_data), "sha256:" + sha(new_data)
+              assert old_id != imported_id
+              with open_client(daemon) as client:
+                  project = client.projects.create(slug="i11-proof", name="I11 proof", idempotency_key="i11-project")
+                  assert project.ok, project.as_dict()
+                  project_id = project.data["project_id"]
+                  old = client.media.import_file(project=project_id, path=old_path, idempotency_key="i11-base")
+                  assert old.ok, old.as_dict()
+                  assert old.data["object_id"] == old_id
+                  service = daemon.service
+                  timeline_id = "main"
+                  service.create_timeline(project_id, timeline_id, idempotency_key="i11-timeline")
+                  clips = [{"id": "marker", "track": "V1", "clipType": "media",
+                            "asset": "hero", "at": 0, "from": 0, "to": 1, "speed": 1}]
+                  config = {"output": {"resolution": "320x180", "fps": 15, "file": "i11.mp4"},
+                            "tracks": [{"id": "V1", "kind": "visual", "label": "V1"}], "clips": clips}
+                  parent = {"slug": "main", "name": "Main", "config": config, "clips": clips,
+                            "registry": {"assets": {"hero": {"media_id": old_id, "type": "video",
+                                "media_type": "video/mp4", "resolution": "320x180", "duration": 1.0}}},
+                            "occurrences": []}
+                  seed_trusted_parent(service, {"project_id": project_id, "timeline_id": timeline_id,
+                      "expected_head": None, "parent_revision_id": "i11-base-parent",
+                      "parent_composition": parent, "shot_revisions": [], "internal_timeline_revisions": []},
+                      idempotency_key="i11-trusted-seed")
+                  record(name, "seeded", project_id=project_id, timeline_id=timeline_id,
+                         old_id=old_id, new_id=imported_id, new_bytes=len(new_data))
+                  base = service.get_project_parent_composition_revision(project_id, timeline_id, "i11-base-parent")
+                  work = open_authoring_bundle(base, shot_revisions=[], internal_timeline_revisions=[])
+                  work["parent"]["registry"]["assets"]["hero"]["local_path"] = new_path.name
+                  plan = plan_authoring_media(work, base_directory=tmp_path)
+                  assert [row["digest"] for row in plan["imports"]] == [imported_id]
+                  transport = client._remote._transport
+                  imports = import_authoring_media(plan, transport)
+                  assert [row["asset_id"] for row in imports["imports"]] == [imported_id]
+                  assert client.media.read_bytes(imported_id) == new_data
+                  record(name, "actual_import", media_id=imported_id, imports=imports["imports"])
+                  published = publish_authoring_candidate(imports["candidate"], transport, idempotency_key="i11-publish")
+                  head = published["publication"]["new_head"]
+                  saved = service.get_project_parent_composition_revision(project_id, timeline_id, head)
+                  assert saved["payload"]["registry"]["assets"]["hero"]["media_id"] == imported_id
+                  assert imported_id in {row["media_id"] for row in published["publication"]["dependency_manifest"]["media"]}
+                  assert "local_path" not in saved["payload"]["registry"]["assets"]["hero"]
+                  record(name, "published", head=head, parent_digest=saved["content_digest"], media_id=imported_id)
+                  snapshot = resolve_managed_render_snapshot(project_ref="i11-proof", timeline_ref=timeline_id, client=client)
+                  validate_managed_render_snapshot(snapshot)
+                  asset = snapshot.registry["assets"]["hero"]
+                  assert asset["media_id"] == imported_id and asset["content_sha256"] == sha(new_data)
+                  assert not any(key in asset for key in ("file", "path", "local_path"))
+                  assert snapshot.head_event_id == head
+                  assert any(c.get("asset") == "hero" for c in snapshot.config["clips"])
+                  record(name, "registry", media_id=asset["media_id"], digest=asset["content_sha256"],
+                         head=head, registry_hash=snapshot.registry_hash)
+                  # The host, not the test, materializes the pinned object and renders.
+                  # Removing the checkout source file prevents a local-path substitute.
+                  new_path.unlink()
+                  host = GenericPackHost(pack_roots=[ROOT / "astrid/packs/rendering"],
+                      client=RuntimeProtocolClient(daemon.endpoint, daemon.worker_token),
+                      executor_id="astrid-pack-host", attempt_root=tmp_path / "attempts")
+                  try:
+                      host.discover()
+                      host.register(deliberate=True)
+                      row = host.capabilities["rendering.render"]
+                      assert row.ready
+                      admitted = client.tasks.create(project_id=project_id, capability="rendering.render",
+                          spec={"family": "rendering.render",
+                                "params": {"timeline_ref": timeline_id, "selector": "rendering.ffmpeg", "output_name": "i11.mp4"},
+                                "output_policy": {"format": "mp4", "destination": "download", "filename": "i11.mp4"}},
+                          idempotency_key="i11-render")
+                      assert admitted.ok, admitted.as_dict()
+                      task_id = admitted.data["task_id"]
+                      task = client.tasks.show(task_id).data
+                      inner = task["spec"]["spec"]
+                      assert inner["inputs"]["timeline_authority"]["parent_revision_id"] == head
+                      record(name, "admitted", task_id=task_id, head=head,
+                             input_object_ids=task["spec"].get("input_object_ids", task.get("input_object_ids", [])))
+                      settled = host.run(once=True)
+                      assert len(settled) == 1
+                      task = client.tasks.show(task_id).data
+                      assert task["state"] in ("succeeded", "completed"), task
+                      assert task["result"]["renderer_selection"]["selector"] == "rendering.ffmpeg"
+                      videos = [o for o in task["result"]["outputs"] if str(o.get("media_type", "")).startswith("video/")]
+                      assert len(videos) == 1
+                      digest = videos[0]["digest"]
+                      raw = client.media.read_bytes(digest)
+                      assert "sha256:" + sha(raw) == digest
+                      rendered = tmp_path / "rendered.mp4"
+                      rendered.write_bytes(raw)
+                      probe = json.loads(subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                          "-show_entries", "stream=codec_name,width,height", "-of", "json", str(rendered)],
+                          check=True, capture_output=True, text=True).stdout)
+                      stream = probe["streams"][0]
+                      assert (stream["codec_name"], stream["width"], stream["height"]) == ("h264", 320, 180)
+                      pixels = subprocess.run(["ffmpeg", "-v", "error", "-ss", "0.5", "-i", str(rendered),
+                          "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                          check=True, capture_output=True).stdout
+                      assert len(pixels) == 320 * 180 * 3
+                      offset = (90 * 320 + 160) * 3
+                      pixel = list(pixels[offset:offset+3])
+                      record(name, "decoded", task_id=task_id, media_id=imported_id,
+                          output_digest=digest, output_bytes=len(raw), pixel=pixel,
+                          expected=[38, 148, 216], probe=stream, frame_sha256=sha(pixels))
+                      assert all(abs(got-want) <= 12 for got, want in zip(pixel, (38,148,216))), pixel
+                  finally:
+                      host.shutdown()
+          
+          
+          def schema_hash(schema):
+              return "sha256:" + sha(json.dumps(schema, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode())
+          
+          
+          def local_schema(kind="image", field="asset"):
+              source, sink, port, input_name = (
+                  ("SeedImage", "SaveImage", "IMAGE", "images") if kind == "image"
+                  else ("SeedVideo", "SaveVideo", "VIDEO", "video"))
+              required = {input_name: [port], "filename_prefix": ["STRING", {"default": "astrid"}]}
+              if kind == "video":
+                  required.update(format=[["mp4"]], codec=[["h264"]])
+              return {
+                  source: {"input": {"required": {"seed": ["INT", {"default": 42}],
+                             field: [["installed.safetensors"]]}}, "output": [port],
+                           "output_name": [port], "output_node": False},
+                  sink: {"input": {"required": required}, "output": [], "output_node": True},
+              }
+          
+          
+          def write_index(root, schema):
+              rows = []
+              for cls, info in schema.items():
+                  inputs = {}
+                  for key, spec in info["input"]["required"].items():
+                      values = spec[0]
+                      inputs[key] = {"type": "STRING" if isinstance(values, list) else values, "required": True}
+                      if isinstance(values, list):
+                          inputs[key]["choices"] = values
+                  rows.append({"class_type": cls, "pack": "test" if cls.startswith("Seed") else "core",
+                               "inputs": inputs, "outputs": [{"type": p, "name": p} for p in info["output"]]})
+              (root / "node_index.json").write_text(json.dumps(rows))
+          
+          
+          def graph(kind="image", *, two=False):
+              # Reuse the frozen graph as a template, never change the file or fixture.
+              value = copy.deepcopy(_workflow())
+              if kind == "video":
+                  producer, sink = value["nodes"]
+                  producer["type"] = producer["properties"]["Node name for S&R"] = "SeedVideo"
+                  producer["outputs"][0].update(name="VIDEO", type="VIDEO")
+                  sink["type"] = sink["properties"]["Node name for S&R"] = "SaveVideo"
+                  sink["inputs"][0].update(name="video", type="VIDEO")
+                  sink["widgets_values"] = ["astrid/fasth3_t2v", "mp4", "h264"]
+                  value["links"][0][-1] = "VIDEO"
+              else:
+                  value["nodes"][1]["widgets_values"] = ["astrid/fasth3_t2v"]
+              if two:
+                  sink2 = copy.deepcopy(value["nodes"][1])
+                  sink2["id"] = 3
+                  sink2["order"] = 2
+                  sink2["inputs"][0]["link"] = 2
+                  value["nodes"].append(sink2)
+                  value["nodes"][0]["outputs"][0]["links"].append(2)
+                  value["links"].append([2, 1, 0, 3, 0, value["links"][0][-1]])
+                  value.update(last_node_id=3, last_link_id=2)
+              return value
+          
+          
+          @contextmanager
+          def peer(root, schema, kind="image"):
+              """Loopback-only fake; actual production client must use /prompt/history/view.
+              Fixture bytes are created with Pillow/CPU FFmpeg, not a model/provider.
+              """
+              state = SimpleNamespace(schema=schema, prompts=[], histories={}, files={}, views=[],
+                                      calls=[], produced={}, errors=[])
+              root.mkdir()
+              foreign = b"foreign sentinel not in current history"
+              state.files[("output", "astrid", "foreign.png")] = foreign
+              colors = ("ad2c40", "3284e8", "65ab21", "b45d92")
+              payloads = []
+              for i, color in enumerate(colors):
+                  p = root / (f"payload-{i}.png" if kind == "image" else f"payload-{i}.mp4")
+                  if kind == "image":
+                      Image.new("RGB", (16, 16), tuple(bytes.fromhex(color))).save(p)
+                      payloads.append(p.read_bytes())
+                  else:
+                      payloads.append(cpu_video(p, color))
+          
+              class Handler(BaseHTTPRequestHandler):
+                  def log_message(self, *_):
+                      pass
+          
+                  def send_json(self, value):
+                      data = json.dumps(value).encode()
+                      self.send_response(200)
+                      self.send_header("Content-Type", "application/json")
+                      self.send_header("Content-Length", str(len(data)))
+                      self.end_headers()
+                      self.wfile.write(data)
+          
+                  def do_GET(self):
+                      state.calls.append(("GET", self.path))
+                      if self.path == "/object_info":
+                          self.send_json(state.schema)
+                      elif self.path == "/system_stats":
+                          self.send_json({"system": {"comfyui_version": "0.26.0"}, "devices": []})
+                      elif self.path.startswith("/history/"):
+                          pid = self.path.rsplit("/", 1)[1]
+                          self.send_json({pid: state.histories[pid]} if pid in state.histories else {})
+                      elif self.path == "/queue":
+                          self.send_json({"queue_running": [], "queue_pending": []})
+                      elif self.path.startswith("/view?"):
+                          query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                          key = (query.get("type", ["output"])[0], query.get("subfolder", [""])[0], query["filename"][0])
+                          state.views.append(key)
+                          if key not in state.files:
+                              self.send_error(404)
+                              return
+                          data = state.files[key]
+                          self.send_response(200)
+                          self.send_header("Content-Type", "image/png" if key[-1].endswith(".png") else "video/mp4")
+                          self.send_header("Content-Length", str(len(data)))
+                          self.end_headers()
+                          self.wfile.write(data)
+                      else:
+                          self.send_json({})
+          
+                  def do_POST(self):
+                      state.calls.append(("POST", self.path))
+                      body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+                      if self.path != "/prompt":
+                          self.send_json({})
+                          return
+                      prompt = body["prompt"]
+                      state.prompts.append(prompt)
+                      pid = f"i11-{len(state.prompts)}"
+                      output = {}
+                      rows = []
+                      for node_id, node in sorted(prompt.items()):
+                          if node["class_type"] not in ("SaveImage", "SaveVideo"):
+                              continue
+                          prefix = node["inputs"]["filename_prefix"]
+                          p = Path(prefix)
+                          assert not p.is_absolute() and ".." not in p.parts
+                          ext = ".png" if node["class_type"] == "SaveImage" else ".mp4"
+                          filename = f"{p.name}_{len(rows)+1:05d}_{ext}"
+                          sub = "" if str(p.parent) == "." else p.parent.as_posix()
+                          key = ("output", sub, filename)
+                          if key in state.files:
+                              state.errors.append("cross-attempt name collision: " + repr(key))
+                              self.send_error(409)
+                              return
+                          data = payloads[(len(state.prompts)-1)*2 + len(rows)]
+                          state.files[key] = data
+                          rows.append({"node_id": node_id, "key": key, "sha256": sha(data), "bytes": len(data)})
+                          output[node_id] = {"images" if ext == ".png" else "gifs":
+                              [{"filename": filename, "subfolder": sub, "type": "output"}]}
+                      state.produced[pid] = rows
+                      state.histories[pid] = {"outputs": output,
+                          "status": {"status_str": "success", "completed": True, "messages": []}}
+                      self.send_json({"prompt_id": pid, "number": len(state.prompts), "node_errors": {}})
+          
+              server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+              thread = threading.Thread(target=server.serve_forever, daemon=True)
+              thread.start()
+              state.url = f"http://127.0.0.1:{server.server_port}"
+              try:
+                  yield state
+              finally:
+                  server.shutdown()
+                  server.server_close()
+                  thread.join()
+                  assert state.files[("output", "astrid", "foreign.png")] == foreign
+          
+          
+          def test_i11_distinct_schema_mapping(tmp_path, monkeypatch):
+              name = "schema"
+              monkeypatch.chdir(tmp_path)
+              monkeypatch.setenv("VIBECOMFY_HEADLESS", "1")
+              source = tmp_path / "workflow.json"
+              source.write_text(json.dumps(graph()))
+              original = source.read_bytes()
+              a, b = local_schema(field="asset"), local_schema(field="ckpt_name")
+              assert schema_hash(a) != schema_hash(b)
+              write_index(tmp_path, a)
+              index_bytes = (tmp_path / "node_index.json").read_bytes()
+              observed = []
+              with peer(tmp_path / "schema-a", a) as one, peer(tmp_path / "schema-b", b) as two:
+                  assert one.url != two.url
+                  for i, (state, expected, other) in enumerate(((one, "asset", "ckpt_name"), (two, "ckpt_name", "asset"))):
+                      digest = schema_hash(state.schema)
+                      record(name, "selected", leg=i, endpoint=state.url, expected_field=expected, schema_digest=digest)
+                      out = tmp_path / f"schema-attempt-{i}" / "outputs"
+                      manifest = settle(source, out, state.url, f"schema-task-{i}", f"schema-attempt-{i}")
+                      managed = manifest["managed_generation_result"]
+                      actual = managed["evidence"]["producer"]["runtime"]["schema_provenance"]["workflow_conversion_object_info_sha256"]
+                      assert len(state.prompts) == 1
+                      fields = state.prompts[0]["1"]["inputs"]
+                      record(name, "mapped", leg=i, expected_field=expected, expected_digest=digest,
+                          actual_digest=actual, prompt_fields=fields, source_sha256=sha(original))
+                      assert actual == digest
+                      assert fields[expected] == "installed.safetensors" and other not in fields
+                      assert any(call[0] == "GET" and call[1] == "/object_info" for call in state.calls)
+                      assert source.read_bytes() == original and (tmp_path / "node_index.json").read_bytes() == index_bytes
+                      observed.append(actual)
+                  assert observed[0] != observed[1]
+                  # Distinct schema missing-node refusal is already passed in the prior
+                  # exact proof. Do not duplicate its execution in this follow-on.
+          
+          
+          def test_i11_derived_workflow_source_custody(comfy, tmp_path):
+              name = "source-custody"
+              original = comfy.workflow.read_bytes()
+              out = tmp_path / "source-attempt" / "outputs"
+              manifest = settle(comfy.workflow, out, comfy.url, "source-task", "source-attempt")
+              root = out / "local-server-workflow"
+              members = [root / "workflow.py", root / "workflow.vibe.json", root / "source.json"]
+              assert all(p.is_file() and not p.is_symlink() and p.stat().st_size for p in members)
+              assert members[2].read_bytes() == original
+              assert comfy.workflow.read_bytes() == original
+              assert not (tmp_path / "source.json").exists()
+              from vibecomfy.security.provenance import Provenance
+              from vibecomfy.workflow_bundle import load_bundle
+              derived = load_bundle(members[0], trust=Provenance.USER_CONFIRMED)
+              managed = manifest["managed_generation_result"]
+              evidence = managed["inputs"]["source"]
+              assert evidence["sha256"] == sha(original) and evidence["bytes"] == len(original)
+              assert evidence["object_id"] == "sha256:" + sha(original)
+              matches = [r for r in manifest["outputs"] if r.get("content_hash") == "sha256:" + sha(original)]
+              assert matches and any((out / r["path"]).read_bytes() == original for r in matches)
+              record(name, "verified", members={p.name: {"sha256": sha(p.read_bytes()), "bytes": p.stat().st_size} for p in members},
+                     revision=derived.revision_id, source_evidence=evidence, delivered_source_paths=[r["path"] for r in matches],
+                     original_sha256=sha(original))
+          
+          
+          @pytest.mark.parametrize("kind", ["image", "video"])
+          def test_i11_prefix_delivered_names_bytes_collision(tmp_path, monkeypatch, kind):
+              name = "prefix-" + kind
+              monkeypatch.chdir(tmp_path)
+              monkeypatch.setenv("VIBECOMFY_HEADLESS", "1")
+              schema = local_schema(kind)
+              write_index(tmp_path, schema)
+              source = tmp_path / "workflow.json"
+              source.write_text(json.dumps(graph(kind, two=True)))
+              original = source.read_bytes()
+              ext = ".png" if kind == "image" else ".mp4"
+              expected_names = {"fasth3_t2v" + ext, "fasth3_t2v-2" + ext}
+              prior = {}
+              with peer(tmp_path / "peer", schema, kind) as state:
+                  for i in range(2):
+                      attempt = f"prefix-attempt-{i}"
+                      out = tmp_path / attempt / "outputs"
+                      manifest = settle(source, out, state.url, f"prefix-task-{i}", attempt)
+                      prompt = state.prompts[-1]
+                      sinks = [row for row in prompt.values() if row["class_type"] == ("SaveImage" if kind == "image" else "SaveVideo")]
+                      actual_prefixes = [row["inputs"]["filename_prefix"] for row in sinks]
+                      produced = state.produced[f"i11-{i+1}"]
+                      outputs = [r for r in manifest["outputs"] if r["role"] == "result"]
+                      actual = {Path(r["path"]).name: sha((out / r["path"]).read_bytes()) for r in outputs}
+                      expected = {r["sha256"] for r in produced}
+                      record(name, "delivered", attempt=attempt, prefixes=actual_prefixes,
+                          produced=produced, delivered=actual, viewed=state.views)
+                      assert len(sinks) == 2 and actual_prefixes == [f"astrid/fasth3_t2v_astrid_{attempt}"] * 2
+                      assert len(produced) == 2 and len(outputs) == 2 and len(expected) == 2
+                      assert set(actual) == expected_names
+                      assert set(actual.values()) == expected
+                      # Map names and bytes by producer output order, not just set equality.
+                      for j, (row, produced_row) in enumerate(zip(outputs, produced)):
+                          filename = "fasth3_t2v" + ("-2" if j else "") + ext
+                          data = (out / row["path"]).read_bytes()
+                          assert Path(row["path"]).name == filename
+                          assert data == state.files[tuple(produced_row["key"])]
+                          assert sha(data) == produced_row["sha256"]
+                          prior[out / row["path"]] = sha(data)
+                      assert source.read_bytes() == original
+                      assert not state.errors
+                      assert all(sha(p.read_bytes()) == digest for p, digest in prior.items())
+                      expected_views = {tuple(r["key"]) for rows in state.produced.values() for r in rows}
+                      assert set(state.views) == expected_views
+                      assert len(state.views) == len(expected_views)
+                      assert not any(call[0] == "POST" and call[1] != "/prompt" for call in state.calls)
+                  assert len(state.prompts) == 2
+          PYTEST
+          cp "$testfile" "$I11_RECEIPT/disposable-witness.py"
+          sha256sum "$testfile" | tee "$I11_RECEIPT/disposable-witness.sha256"
+          python -m py_compile "$testfile"
           set +e
           python -m pytest -v -rA -m 'integration and not opt_in and not app_checkout' \
-            --junitxml="$I11_RECEIPT/i11-integration.xml" \
-            tests/timeline/test_authoring_media.py::test_real_runtime_import_and_parent_publication_roundtrip \
-            tests/packs/vibecomfy/test_local_server_run.py::test_real_server_url_writes_managed_result_and_records_fresh_seed \
-            tests/packs/vibecomfy/test_local_server_run.py::test_missing_live_node_fails_before_queueing \
-            tests/packs/vibecomfy/test_local_server_run.py::test_explicit_save_prefix_keeps_attempt_namespace_and_user_evidence \
+            --junitxml="$I11_RECEIPT/i11-disposable.xml" \
+            "$testfile"::test_i11_import_to_cpu_render \
+            "$testfile"::test_i11_distinct_schema_mapping \
+            "$testfile"::test_i11_derived_workflow_source_custody \
+            "$testfile"::test_i11_prefix_delivered_names_bytes_collision \
             2>&1 | tee "$I11_RECEIPT/pytest.log"
           rc=${PIPESTATUS[0]}
           set -e
           echo "$rc" | tee "$I11_RECEIPT/pytest.exit"
+          rm -f "$testfile"
+          git diff --exit-code HEAD
           python - <<'PY' | tee "$I11_RECEIPT/outcomes.json"
           import collections, json, os, sys, xml.etree.ElementTree as ET
           from pathlib import Path
           root = Path(os.environ["I11_RECEIPT"])
           expected = {
-              ("tests.timeline.test_authoring_media", "test_real_runtime_import_and_parent_publication_roundtrip"),
-              ("tests.packs.vibecomfy.test_local_server_run", "test_real_server_url_writes_managed_result_and_records_fresh_seed"),
-              ("tests.packs.vibecomfy.test_local_server_run", "test_missing_live_node_fails_before_queueing"),
-              ("tests.packs.vibecomfy.test_local_server_run", "test_explicit_save_prefix_keeps_attempt_namespace_and_user_evidence[custom/name]"),
-              ("tests.packs.vibecomfy.test_local_server_run", "test_explicit_save_prefix_keeps_attempt_namespace_and_user_evidence[]"),
+              "test_i11_import_to_cpu_render", "test_i11_distinct_schema_mapping",
+              "test_i11_derived_workflow_source_custody",
+              "test_i11_prefix_delivered_names_bytes_collision[image]",
+              "test_i11_prefix_delivered_names_bytes_collision[video]",
           }
-          path = root / "i11-integration.xml"
-          rows = []
-          parse_error = None
+          rows, parse_error = [], None
           try:
-              for case in ET.parse(path).iter("testcase"):
+              for case in ET.parse(root / "i11-disposable.xml").iter("testcase"):
                   outcome = next((k for k in ("error", "failure", "skipped") if case.find(k) is not None), "passed")
-                  rows.append({"classname": case.attrib.get("classname"), "name": case.attrib.get("name"), "outcome": outcome, "time": case.attrib.get("time")})
+                  rows.append({"classname": case.attrib.get("classname"), "name": case.attrib.get("name"),
+                               "outcome": outcome, "time": case.attrib.get("time")})
           except (OSError, ET.ParseError) as exc:
               parse_error = str(exc)
-          actual = collections.Counter((row["classname"], row["name"]) for row in rows)
+          actual = collections.Counter(row["name"] for row in rows)
           rc = int((root / "pytest.exit").read_text())
-          exact = actual == collections.Counter(expected)
+          exact = actual == collections.Counter(expected) and all(row["classname"] == "tests.integrations.test_i11_disposable_proof" for row in rows)
           green = rc == 0 and parse_error is None and exact and all(row["outcome"] == "passed" for row in rows)
-          print(json.dumps({"pytest_exit": rc, "parse_error": parse_error, "exact_five_ids": exact, "missing": sorted(expected - set(actual)), "unexpected": sorted(set(actual) - expected), "cases": rows, "green": green}, indent=2))
+          print(json.dumps({"pytest_exit": rc, "parse_error": parse_error, "exact_five_ids": exact,
+              "missing": sorted(expected - set(actual)), "unexpected": sorted(set(actual) - expected),
+              "cases": rows, "green": green}, indent=2))
           sys.exit(0 if green else 1)
           PY
           test "$rc" = 0
@@ -259,6 +721,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: p122-i11-integration-${{ github.run_id }}-${{ github.run_attempt }}
+          name: p122-i11-outcomes-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/i11-proof/
           if-no-files-found: warn
