@@ -158,7 +158,7 @@ class CodexBackend(BackendAdapter):
             duration_ms=int((time.monotonic() - t0) * 1000),
             retention_seconds=retention_seconds,
         )
-        model_match = MODEL_RE.search(_stdout)
+        model_match = MODEL_RE.search(_stdout + "\n" + _stderr)
         rollout_model = backend_metadata.get("model_actual")
         model_actual = str(rollout_model or params.get("model") or (model_match.group(1) if model_match else ""))
         source_paths = self._collect_new_images(session_id, started_at)
@@ -275,7 +275,8 @@ class CodexBackend(BackendAdapter):
                 "--- codex output tail ---\n"
                 + _diagnostic_tail(combined)
             )
-        match = SESSION_RE.search(output)
+        # Codex CLI 0.169+ prints the banner on stderr; accept either stream.
+        match = SESSION_RE.search(combined)
         if not match:
             raise RuntimeError(
                 "could not find a Codex session id in output; image likely "

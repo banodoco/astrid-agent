@@ -593,3 +593,13 @@ def test_codex_receipt_records_model_and_reasoning(tmp_path, monkeypatch):
         "source_size": [13, 9], "requested_size": [8, 5], "delivered_size": [8, 5], "conform": "center_crop+resize"}
     import hashlib
     assert output["content_hash"] == "sha256:" + hashlib.sha256((tmp_path / "out" / output["path"]).read_bytes()).hexdigest()
+
+
+def test_codex_banner_on_stderr_only_is_parsed(tmp_path):
+    def runner(cmd, **kwargs):
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout="", stderr=f"model: gpt-test\nsession id: {SESSION_ID}\n"
+        )
+    session_id, _stdout, stderr = CodexBackend(runner=runner)._run_codex_once({"prompt": "test"})
+    assert session_id == SESSION_ID
+    assert "model: gpt-test" in stderr
