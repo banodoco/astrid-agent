@@ -18131,6 +18131,51 @@ class _ManagedStdinShutdown:
         return result
 
 
+_REGISTRATION_PENDING_POLL_SECONDS = 3.0
+_REGISTRATION_PENDING_LOG_EVERY = 10  # polls, so about every 30 s
+
+
+def _runtime_verification_pending(error: BaseException) -> bool:
+    """True only for Runtime's structured "history verification in progress" refusal.
+
+    Runtime answers every authenticated write with ``realm_admission_failed`` and
+    ``details.verification.state == "pending"`` until its deferred startup history
+    verification finishes. A failed verification carries the admission report
+    instead, and is never pending.
+    """
+    if getattr(error, "code", None) != "realm_admission_failed":
+        return False
+    details = getattr(error, "details", None)
+    verification = details.get("verification") if isinstance(details, Mapping) else None
+    return isinstance(verification, Mapping) and verification.get("state") == "pending"
+
+
+def _register_when_runtime_ready(host: GenericPackHost) -> dict[str, Any]:
+    """Register, waiting while Runtime verifies history after a restart.
+
+    Only the pending refusal is retried, and only until the host is told to stop;
+    any other failure propagates unchanged. There is deliberately no overall cap:
+    Runtime ends the pending state itself (complete, or failed, which is not
+    retried), and exiting early would send the supervisor into its restart
+    backoff and mark the service failed.
+    """
+    polls = 0
+    while True:
+        try:
+            return host.register()
+        except Exception as exc:
+            if not _runtime_verification_pending(exc) or host._shutdown.is_set():
+                raise
+            if polls % _REGISTRATION_PENDING_LOG_EVERY == 0:
+                _LOGGER.warning(
+                    "generic host registration waiting: Runtime history verification in progress "
+                    "(polls=%d)", polls,
+                )
+            polls += 1
+            if host._shutdown.wait(_REGISTRATION_PENDING_POLL_SECONDS):
+                raise
+
+
 def _log_cli_exit_failure(error: BaseException) -> None:
     """Log only the type, plus context explicitly marked safe at a startup site."""
     error_type = type(error).__name__[:96]
@@ -18655,7 +18700,7 @@ def _cli_impl(managed_shutdowns: list[Any]) -> int:
     if args.register or not args.run_task:
         _emit_startup_phase("registration_begin")
         try:
-            registration = host.register() if args.register else {"capabilities": [record.manifest() for record in host.capabilities.values()]}
+            registration = _register_when_runtime_ready(host) if args.register else {"capabilities": [record.manifest() for record in host.capabilities.values()]}
         except Exception as exc:
             _log_cli_exit_failure(exc)
             code = str(getattr(exc, "code", "host_registration_failed"))[:128]
