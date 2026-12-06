@@ -224,6 +224,10 @@ class CodexBackend(BackendAdapter):
             "danger-full-access" if host_sandboxed else "read-only",
             "-c",
             f"model_reasoning_effort={reasoning}",
+            # Skip bundled system skills (e.g. imagegen): the model otherwise
+            # detours through them before calling the built-in tool.
+            "-c",
+            "skills.bundled.enabled=false",
         ]
         if params.get("model"):
             cmd.extend(["-m", str(params["model"])])
