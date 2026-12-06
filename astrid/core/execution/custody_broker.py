@@ -2942,24 +2942,15 @@ class _CheckedPidTarget:
 
 
 def _checked_pid_target(pid: int, birth: str, *, held: bool) -> _CheckedPidTarget | None:
-    """Bind a sandbox registration to Runtime's identity; None when it is gone or differs."""
+    """Bind a sandbox registration to the exact scoped Runtime birth."""
     if held:
         return _CheckedPidTarget(None)
+    from astrid.core.execution.process_group import linux_birth_scope
+    if linux_birth_scope(birth) is None:
+        return None
     identity = platform.process_identity(pid)
-    if identity is None:
+    if identity is None or identity.get("pid") != pid or identity.get("birth_id") != birth:
         return None
-    # Agent records boot UUID:start ticks; Runtime also captures the target's
-    # PID namespace. Require the complete, unambiguous native scope at admission
-    # and agree on BOTH Agent fields. Tick-only evidence cannot prove the boot.
-    runtime_birth = identity.get("birth_id")
-    scoped = (
-        re.fullmatch(r"proc-start-ticks:([0-9]+);boot:([^;:]+);pidns:[1-9][0-9]*", runtime_birth)
-        if isinstance(runtime_birth, str) else None
-    )
-    if scoped is None or f"{scoped[2]}:{scoped[1]}" != birth:
-        return None
-    # Keep every scope for Runtime's exact recheck immediately before signalling;
-    # a changed or unreadable boot/namespace must never become signal authority.
     return _CheckedPidTarget(identity)
 
 
@@ -2987,6 +2978,10 @@ class ProcessCustody:
         self._handles: dict[int, tuple[str, Any]] = {}
         self._pidfd_exit_proofs: dict[int, Any] = {}
         self._pidfd_terminal_births: dict[int, str] = {}
+        self._linux_final_dispositions: set[tuple[int, str]] = set()
+        self._linux_checked_terminal: set[tuple[int, str]] = set()
+        self._linux_birth_clocks: dict[tuple[int, str], Any] = {}
+        self._linux_unadmitted_terminal: dict[int, dict[str, Any]] = {}
         self._unadmitted_absent: dict[int, dict[str, Any]] = {}
         self._census_sequence = 0
         self._uncertain: BaseException | None = None
@@ -3045,11 +3040,15 @@ class ProcessCustody:
                 self._handles[process.pid] = (birth, self._launch_broker)
             else:
                 from astrid.core.execution.process_group import (
+                    _capture_linux_birth,
+                    _remember_linux_birth,
                     held_child_birth_identity,
                     process_birth_identity,
                 )
                 self._actor_birth = process_birth_identity()
-                self.register(process.pid, held_child_birth_identity(process.pid))
+                birth, clock = _capture_linux_birth(held_child_birth_identity, process.pid)
+                _remember_linux_birth(self, process.pid, birth, clock)
+                self.register(process.pid, birth)
                 if process.pid not in self._handles:
                     raise CustodyError("launch identity unavailable at registration")
         except BaseException as exc:
@@ -3077,28 +3076,19 @@ class ProcessCustody:
             try:
                 if not birth:
                     raise CustodyError("process registration lacks a birth identity")
-                if pid in getattr(self, "_unadmitted_absent", {}):
+                if (pid in getattr(self, "_unadmitted_absent", {})
+                        or pid in getattr(self, "_linux_unadmitted_terminal", {})):
                     self._uncertain = CustodyError("unadmitted absent candidate cannot gain registration authority")
                     raise self._uncertain
                 if pid in self._handles:
-                    if self._handles[pid][0] != birth:
-                        from astrid.core.execution.process_group import _linux_later_birth
-
-                        old_birth = self._handles[pid][0]
-                        if (pid == getattr(getattr(self, "process", None), "pid", None)
-                                or not _linux_later_birth(old_birth, birth)
-                                or not self.retained_incarnation_exited(pid, old_birth)):
-                            raise CustodyError("registered process identity was reused")
-                        # Registration is reached only for freshly owned
-                        # ancestry. Retire the old kernel capability before
-                        # binding the new incarnation, never overwrite a live
-                        # or unverifiable handle at a recycled numeric PID.
-                        self.release_pidfds(only_exited=True)
-                        if self._handles[pid] != (old_birth, _PIDFD_RELEASED):
-                            raise CustodyError("reused process handle exit is unproved")
-                        del self._handles[pid]
-                    else:
+                    from astrid.core.execution.process_group import _remember_linux_birth
+                    old_birth = self._handles[pid][0]
+                    _remember_linux_birth(self, pid, old_birth, None)
+                    if old_birth == birth:
                         return
+                    replacement_clock = self._prepare_linux_replacement(pid, old_birth, birth)
+                else:
+                    replacement_clock = None
                 if sys.platform == "darwin":
                     stage = "initial-identity"
                     if _observation is None:
@@ -3253,67 +3243,7 @@ class ProcessCustody:
                             # Optional evidence I/O cannot alter acquired custody.
                             self._command_diagnostic_persist_error = type(diagnostic_error).__name__
                 else:
-                    from astrid.core.execution.process_group import (
-                        _PidfdExitProof,
-                        held_child_birth_identity,
-                        process_birth_identity,
-                    )
-                    # Our own unreaped launch may already be a zombie; any other
-                    # candidate that exited (or whose pid was reused) between the
-                    # census and now is simply absent: nothing is left to signal,
-                    # and its children stay fail-closed in the ancestry census.
-                    held = pid == getattr(getattr(self, "process", None), "pid", None)
-                    identify = held_child_birth_identity if held else process_birth_identity
-                    if identify(pid) != birth:
-                        if held:
-                            raise CustodyError("launch registration identity is uncertain")
-                        return
-                    stage = "pidfd-bind"
-                    try:
-                        descriptor = platform.pidfd_open(pid)
-                    except ProcessLookupError:
-                        if held:
-                            raise
-                        return
-                    except OSError as exc:
-                        if not _sandbox_without_pidfd(exc):
-                            raise
-                        target = _checked_pid_target(pid, birth, held=held)
-                        if target is None or identify(pid) != birth:
-                            if held:
-                                raise CustodyError("launch changed during sandbox registration") from exc
-                            return
-                        self._handles[pid] = (birth, target)
-                        return
-                    retained = False
-                    proof = None
-                    proofs = None
-                    proof_registered = False
-                    try:
-                        if identify(pid) != birth:
-                            if held:
-                                raise CustodyError("descendant changed during pidfd binding")
-                            return
-                        os.set_inheritable(descriptor, False)
-                        proofs = getattr(self, "_pidfd_exit_proofs", None)
-                        if proofs is None:
-                            proofs = self._pidfd_exit_proofs = {}
-                        terminal_births = getattr(self, "_pidfd_terminal_births", None)
-                        if terminal_births is None:
-                            terminal_births = self._pidfd_terminal_births = {}
-                        proof = _PidfdExitProof(descriptor)
-                        proofs[pid] = proof
-                        proof_registered = True
-                        terminal_births.pop(pid, None)
-                        self._handles[pid] = (birth, descriptor)
-                        retained = True
-                    finally:
-                        if not retained:
-                            if proof_registered and proofs is not None and proofs.get(pid) is proof:
-                                proofs.pop(pid, None)
-                            if proof is not None:
-                                proof.close()
-                            os.close(descriptor)
+                    self._register_linux(pid, birth, _observation, replacement_clock=replacement_clock)
             except Exception as exc:
                 if sys.platform != "darwin":
                     raise
@@ -3324,6 +3254,139 @@ class ProcessCustody:
                 )
                 error.registration_stage = stage
                 raise error from exc
+
+    def _prepare_linux_replacement(self, pid, old_birth, birth):
+        from astrid.core.execution.process_group import (
+            _capture_linux_birth, _clock_for_birth, _linux_later_birth,
+            _remember_linux_birth, process_birth_identity,
+        )
+
+        if (not sys.platform.startswith("linux") or pid == getattr(self.process, "pid", None)
+                or not self.retained_incarnation_exited(pid, old_birth)):
+            raise CustodyError("registered process identity was reused")
+        # A first authoritative read for a genuinely new direct registration.
+        # An already observed incarnation with no receipt remains ineligible.
+        observed, current_clock = _capture_linux_birth(process_birth_identity, pid)
+        known = getattr(self.process, "_astrid_tree_members", {})
+        _remember_linux_birth(self, pid, birth,
+                              current_clock if observed == birth and known.get(pid) != birth else None)
+        clocks = self._linux_birth_clocks
+        if (observed != birth or _clock_for_birth(birth, clocks.get((pid, birth))) != current_clock
+                or not _linux_later_birth(old_birth, birth,
+                    previous_clock=clocks.get((pid, old_birth)), current_clock=current_clock)):
+            raise CustodyError("registered process identity was reused")
+        # The old capability is independently proved exited; do not overwrite
+        # a live or unverifiable retained handle with a replacement.
+        self.release_pidfds(only_exited=True)
+        if self._handles[pid] != (old_birth, _PIDFD_RELEASED):
+            raise CustodyError("reused process handle exit is unproved")
+        # Keep the retired entry if the new capture declines or fails.
+        # Only a successfully retained replacement overwrites it.
+        return current_clock
+
+    def _register_linux(self, pid: int, birth: str, observation: Mapping[str, Any] | None,
+                        *, replacement_clock=None) -> None:
+        from astrid.core.execution.process_group import (
+            _PidfdExitProof,
+            _capture_linux_birth,
+            _linux_parent_edge,
+            _remember_linux_birth,
+            held_child_birth_identity,
+            process_birth_identity,
+        )
+        parent_anchor = (observation.get("linux_parent") if isinstance(observation, Mapping) else None)
+
+        def revalidate_parent():
+            if parent_anchor is None:
+                return True
+            parent, expected, parent_uid, child_uid = parent_anchor
+            entry = self._handles.get(parent)
+            if entry is None or entry[0] != expected or entry[1] is _PIDFD_RELEASED:
+                raise CustodyError("census parent lacks retained matching custody")
+            return _linux_parent_edge(parent, expected, pid, birth, parent_uid=parent_uid,
+                                      child_uid=child_uid, allow_decline=True)
+
+        # Our own unreaped launch may already be a zombie. A declined
+        # candidate gains no capability here; only the census caller can
+        # classify its terminal evidence and preserve its ancestry obligation.
+        held = pid == getattr(getattr(self, "process", None), "pid", None)
+        identify = held_child_birth_identity if held else process_birth_identity
+        observed, clock = _capture_linux_birth(identify, pid)
+        known = getattr(self.process, "_astrid_tree_members", {})
+        _remember_linux_birth(self, pid, birth,
+                              clock if observed == birth and known.get(pid) != birth else None)
+        if replacement_clock is not None and (observed != birth or clock != replacement_clock):
+            raise CustodyError("replacement birth clock changed before binding")
+        if observed != birth:
+            if held:
+                raise CustodyError("launch registration identity is uncertain")
+            return
+        if not revalidate_parent():
+            return  # Only the census caller can reconcile this observation.
+        try:
+            descriptor = platform.pidfd_open(pid)
+        except ProcessLookupError:
+            if held:
+                raise
+            return
+        except OSError as exc:
+            if not _sandbox_without_pidfd(exc):
+                raise
+            target = _checked_pid_target(pid, birth, held=held)
+            if target is None:
+                if held:
+                    raise CustodyError("launch changed during sandbox registration") from exc
+                return
+            if replacement_clock is not None:
+                observed, clock = _capture_linux_birth(identify, pid)
+                if observed != birth or clock != replacement_clock:
+                    raise CustodyError("replacement birth clock changed during sandbox binding") from exc
+            else:
+                observed = identify(pid)
+            if observed != birth:
+                if held:
+                    raise CustodyError("launch changed during sandbox registration") from exc
+                return
+            if not revalidate_parent():
+                return
+            getattr(self, "_pidfd_terminal_births", {}).pop(pid, None)
+            self._handles[pid] = (birth, target)
+            return
+        retained = False
+        proof = None
+        proofs = None
+        proof_registered = False
+        try:
+            if replacement_clock is not None:
+                observed, clock = _capture_linux_birth(identify, pid)
+                if observed != birth or clock != replacement_clock:
+                    raise CustodyError("replacement birth clock changed during binding")
+            elif identify(pid) != birth:
+                if held:
+                    raise CustodyError("descendant changed during pidfd binding")
+                return
+            os.set_inheritable(descriptor, False)
+            proofs = getattr(self, "_pidfd_exit_proofs", None)
+            if proofs is None:
+                proofs = self._pidfd_exit_proofs = {}
+            terminal_births = getattr(self, "_pidfd_terminal_births", None)
+            if terminal_births is None:
+                terminal_births = self._pidfd_terminal_births = {}
+            proof = _PidfdExitProof(descriptor)
+            proofs[pid] = proof
+            proof_registered = True
+            if not revalidate_parent():
+                return
+            terminal_births.pop(pid, None)
+            self._handles[pid] = (birth, descriptor)
+            retained = True
+        finally:
+            if not retained:
+                if proof_registered and proofs is not None and proofs.get(pid) is proof:
+                    proofs.pop(pid, None)
+                if proof is not None:
+                    proof.close()
+                os.close(descriptor)
 
     def _write_observed_containment(self) -> None:
         # This is retained evidence, not a designation or signal capability.
@@ -3450,6 +3513,168 @@ class ProcessCustody:
                 transaction.active = False
             self._lock.release()
 
+    def _linux_terminal_candidate(self, pid, birth, parent, parent_birth, parent_uid):
+        """Observe a declined incarnation independently, not its subtree."""
+        from astrid.core.execution.process_group import (
+            _capture_linux_birth, _linux_later_birth, _zombie_birth_identity,
+            linux_birth_scope, process_birth_identity, scoped_linux_identity,
+        )
+
+        def verify_parent():
+            entry = self._handles.get(parent)
+            identity = scoped_linux_identity(parent)
+            if (entry is None or entry[0] != parent_birth or entry[1] is _PIDFD_RELEASED
+                    or identity is None or identity["birth_id"] != parent_birth
+                    or (parent_uid is not None and identity["uid"] != parent_uid)):
+                raise CustodyError("terminal candidate parent identity changed")
+
+        verify_parent()
+        if linux_birth_scope(birth) is None:
+            raise CustodyError("terminal candidate birth scope unavailable")
+        replacement, clock = None, None
+        if _zombie_birth_identity(pid) == birth:
+            witness = "exact-zombie"
+        else:
+            current, clock = _capture_linux_birth(process_birth_identity, pid)
+            if not _linux_later_birth(
+                    birth, current,
+                    previous_clock=getattr(self, "_linux_birth_clocks", {}).get((pid, birth)),
+                    current_clock=clock):
+                raise CustodyError("census candidate exited before retained admission; terminal evidence unproved")
+            witness = "verified-later-birth"
+            replacement = current
+        verify_parent()
+        return {
+            "pid": pid, "birth_id": birth, "parent_pid": parent,
+            "parent_birth": parent_birth, "witness": witness,
+            "replacement_birth": replacement, "replacement_clock": clock,
+            "capability": "NONE", "subtree": "UNPROVED",
+        }
+
+    def _check_linux_terminal_census(self, census, *, observed_members=()):
+        """Keep terminal observations distinct from admitted capabilities."""
+        from astrid.core.execution.platform_helpers import (
+            _validate_linux_terminal_replacement, _validate_linux_zombies,
+        )
+        snapshot = getattr(census, "snapshot", None)
+        if snapshot is not None:
+            _validate_linux_zombies(self.process, snapshot, self, observed_members=observed_members,
+                                    exited=getattr(census, "exited", None))
+        terminal = getattr(self, "_linux_unadmitted_terminal", {})
+        owned = set(self._handles) | set(terminal)
+        for pid, record in terminal.items():
+            row = census.get(pid)
+            if row is not None:
+                if row.get("birth_id") != record["replacement_birth"] or row.get("parent_pid") in owned:
+                    raise CustodyError("unadmitted terminal incarnation reappeared or changed")
+                _validate_linux_terminal_replacement(
+                    self.process, snapshot, self, record, row.get("birth_id"),
+                    row.get("parent_pid"), row.get("pgid"), row.get("session"),
+                    observed_members=observed_members,
+                )
+            for child, child_row in census.items():
+                if child_row.get("parent_pid") == pid:
+                    entry = self._handles.get(child)
+                    if entry is None or entry[0] != child_row.get("birth_id"):
+                        raise CustodyError("unverified child of unadmitted terminal candidate")
+        if terminal:
+            from astrid.core.execution.process_group import _tree_census_complete
+            snapshot = getattr(census, "snapshot", None)
+            if snapshot is None or self.process is None or not _tree_census_complete(self.process, snapshot):
+                raise CustodyError("terminal candidate descendant coverage is unresolved")
+
+    def _observe_linux_census(self, members, census, fresh_census):
+        """Admit through retained ancestry; reconcile only verified declines."""
+        from astrid.core.execution.platform_helpers import _linux_private_selectors, _validate_linux_zombies
+        from astrid.core.execution.process_group import _remember_linux_birth, _tree_census_complete
+        with self._lock:
+            if self._uncertain is not None:
+                raise CustodyError("custody registration or observation is unresolved") from self._uncertain
+            pending = dict(members)
+            admitted = {}
+            declined = False
+            try:
+                self._check_linux_terminal_census(census, observed_members=members)
+                clock = getattr(getattr(census, "snapshot", None), "topology_clock", None)
+                terminal = getattr(self, "_linux_unadmitted_terminal", None)
+                if terminal is None:
+                    terminal = self._linux_unadmitted_terminal = {}
+                while pending:
+                    progressed = False
+                    for pid, birth in tuple(pending.items()):
+                        entry = self._handles.get(pid)
+                        if entry is not None and entry[0] == birth:
+                            _remember_linux_birth(self, pid, birth, None)
+                            if entry[1] is _PIDFD_RELEASED:
+                                raise CustodyError("retired incarnation reappeared in live census")
+                            admitted[pid] = birth
+                        else:
+                            row = census.get(pid)
+                            if row is None or row.get("birth_id") != birth:
+                                raise CustodyError("census candidate lacks matching birth")
+                            parent = row["parent_pid"]
+                            parent_entry = self._handles.get(parent)
+                            if parent_entry is None or parent_entry[1] is _PIDFD_RELEASED:
+                                continue
+                            parent_row = census.get(parent)
+                            if parent_row is None or parent_row.get("birth_id") != parent_entry[0]:
+                                raise CustodyError("census parent lacks retained matching birth")
+                            # _tree_members captures first-seen provenance.
+                            # A preexisting observed birth without that receipt
+                            # may not acquire one from this later census.
+                            known = getattr(self.process, "_astrid_tree_members", {})
+                            original_clock = None if known.get(pid) == birth else clock
+                            _remember_linux_birth(self, pid, birth, original_clock)
+                            if pid not in getattr(census, "declined_edges", ()):
+                                self.register(pid, birth, _observation={"linux_parent": (
+                                    parent, parent_entry[0], parent_row.get("uid"), row.get("uid"),
+                                )})
+                            if self._handles.get(pid, (None,))[0] == birth:
+                                admitted[pid] = birth
+                            else:
+                                record = self._linux_terminal_candidate(
+                                    pid, birth, parent, parent_entry[0], parent_row.get("uid"),
+                                )
+                                terminal[pid] = record
+                                declined = True
+                                # The original sample is stale only for this
+                                # individual. Never erase a first-seen child.
+                                if any(child_row.get("parent_pid") == pid
+                                       and self._handles.get(child, (None,))[0] != child_row.get("birth_id")
+                                       for child, child_row in census.items()):
+                                    raise CustodyError("unverified child of unadmitted terminal candidate")
+                        del pending[pid]
+                        progressed = True
+                    if not progressed:
+                        raise CustodyError("census candidate ancestry lacks retained authority")
+                if declined:
+                    original = getattr(census, "snapshot", None)
+                    if original is None or self.process is None or not _tree_census_complete(self.process, original):
+                        raise CustodyError("initial terminal candidate descendant coverage is unresolved")
+                    _validate_linux_zombies(self.process, original, self, observed_members=members,
+                                            exited=getattr(census, "exited", None))
+                    fresh = fresh_census()
+                    if not fresh:
+                        raise CustodyError("terminal candidate descendant census unavailable")
+                    self._check_linux_terminal_census(fresh)
+                    for pid, (birth, _) in self._handles.items():
+                        row = fresh.get(pid)
+                        if (row is not None and row.get("birth_id") != birth
+                                and not self.retained_incarnation_exited(pid, birth)):
+                            raise CustodyError("retained identity changed during terminal reconciliation")
+                    # A fresh sample cannot erase the initial obligations or
+                    # silently discard a newly observed owned child.
+                    groups, sessions = _linux_private_selectors(self.process)
+                    for child, row in fresh.items():
+                        if ((row.get("parent_pid") in self._handles
+                                or row.get("pgid") in groups or row.get("session") in sessions)
+                                and self._handles.get(child, (None,))[0] != row.get("birth_id")):
+                            raise CustodyError("new owned child or private session member during terminal reconciliation")
+                return admitted
+            except BaseException as error:
+                self._uncertain = error
+                raise
+
     def observe_census(self, members: Mapping[int, str], *,
                        census: Mapping[int, Mapping[str, Any]],
                        fresh_census: Callable[[], Mapping[int, Mapping[str, Any]]],
@@ -3462,6 +3687,8 @@ class ProcessCustody:
         other registration failures retain their existing semantics.
         """
         broker = getattr(self, "_launch_broker", None)
+        if sys.platform.startswith("linux"):
+            return self._observe_linux_census(members, census, fresh_census)
         if (sys.platform != "darwin" or not isinstance(broker, RoleBoundCustodyBroker)
                 or broker.role != "command"):
             if sys.platform == "darwin" and deadline is not None:
@@ -4119,8 +4346,12 @@ class ProcessCustody:
         with self._lock:
             for pid, (birth, handle) in tuple(self._handles.items()):
                 if isinstance(handle, _CheckedPidTarget):
-                    if only_exited and not self._checked_pid_target_exited(handle):
-                        continue
+                    if (pid, birth) not in getattr(self, "_linux_final_dispositions", set()):
+                        if not self._checked_pid_target_exited(handle):
+                            continue  # No native descriptor to close; retain the obligation.
+                        if not hasattr(self, "_linux_checked_terminal"):
+                            self._linux_checked_terminal = set()
+                        self._linux_checked_terminal.add((pid, birth))
                     self._handles[pid] = (birth, _PIDFD_RELEASED)
                     continue
                 if type(handle) is not int:
@@ -4155,14 +4386,60 @@ class ProcessCustody:
         proof = getattr(self, "_pidfd_exit_proofs", {}).get(pid)
         return proof is not None and proof.exited(handle)
 
+    def _linux_final_exit_proven(self, pid: int, birth: str) -> bool:
+        """Independent birth-specific evidence, distinct from signal authority."""
+        entry = self._handles.get(pid)
+        if entry is None or entry[0] != birth:
+            return False
+        if entry[1] is _PIDFD_RELEASED:
+            if ((pid, birth) in getattr(self, "_linux_final_dispositions", set())
+                    or (pid, birth) in getattr(self, "_linux_checked_terminal", set())):
+                return True
+        if isinstance(entry[1], _CheckedPidTarget):
+            return self._checked_pid_target_exited(entry[1])
+        return self.retained_incarnation_exited(pid, birth)
+
+    def _release_verified_linux_tree(self, verified):
+        """Called only after both census checks under the same custody guard."""
+        if set(verified) != {(pid, birth) for pid, (birth, _) in self._handles.items()}:
+            raise CustodyError("retained obligations changed before final release")
+        if not hasattr(self, "_linux_final_dispositions"):
+            self._linux_final_dispositions = set()
+        self._linux_final_dispositions.update(verified)
+        # Preserve the distinct conditional pidfd exit receipt semantics.
+        self.release_pidfds()
+
     def _checked_pid_target_exited(self, target: _CheckedPidTarget) -> bool:
         if target.identity is None:
             return self.process is not None and self.process.poll() is not None
+        from astrid.core.execution.platform_helpers import _linux_kernel_pid_absent
+        from astrid.core.execution.process_group import (
+            _capture_linux_birth, _clock_for_birth, _linux_later_birth, linux_birth_scope,
+            scoped_linux_identity,
+        )
+        pid = target.identity["pid"]
+        expected = target.identity.get("birth_id")
+        if type(pid) is not int or pid <= 0 or linux_birth_scope(expected) is None:
+            return False
+        original = _clock_for_birth(
+            expected, getattr(self, "_linux_birth_clocks", {}).get((pid, expected)))
+        if original is None:
+            return False
         try:
-            current = platform.process_identity(int(target.identity["pid"]))
-        except OSError:
-            return False  # unknown is not exit
-        return current is None or current.get("birth_id") != target.identity.get("birth_id")
+            def read_birth(candidate):
+                identity = scoped_linux_identity(candidate)
+                return identity["birth_id"] if identity is not None else ""
+            current, clock = _capture_linux_birth(read_birth, pid)
+            if _linux_later_birth(expected, current, previous_clock=original, current_clock=clock):
+                return True  # A genuinely later TGID incarnation excludes the original.
+            if current or clock is not None:
+                return False  # A live or ambiguous identity is not a missing PID.
+            # Missing proc visibility and a Z leader are not process exit.
+            # Independently query the kernel in the originally verified PID
+            # coordinates. Neither query sends a signal.
+            return _linux_kernel_pid_absent(pid, original)
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
 
     def observe(self, members: Mapping[int, str]) -> None:
         with self._lock:
