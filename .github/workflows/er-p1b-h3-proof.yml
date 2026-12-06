@@ -150,7 +150,7 @@ jobs:
             echo "ComfyUI: $(git -C "$ASTRID_TEST_COMFY_SOURCE" rev-parse HEAD)"
           } | tee "$RUNNER_TEMP/er-p1b-receipt/source-revisions.txt" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Apply the exact reviewed venue helper patch
+      - name: Apply the exact reviewed ER-P1b fixture overlays
         id: venue-patch
         shell: bash
         run: |
@@ -159,6 +159,10 @@ jobs:
           helper_commit="f39d9f5cb5616a3a4db2718b49c6af6c8d3b87b7"
           helper_ref="proof/94/ER-P1b-venue-fix-f39d9f5c"
           helper_blob="97e0f3336ae3f7af1065de6dbc6d0ad9764a2e23"
+          source_commit="40839f349c29229c1a6702d1075bdcdd50bcc116"
+          source_tree="b43b861a39e3afc11cede0842bedabf960a95118"
+          peer_blob="db637d0cb1dddb46fba066527cdff80675aa29be"
+          seam_blob="2f3583adf1f19cc5d474da8c49215eca9b9f390f"
           git fetch --no-tags --depth=2 origin "$helper_ref"
           test "$(git rev-parse FETCH_HEAD)" = "$helper_commit"
           test "$(git rev-parse HEAD)" = "$candidate"
@@ -167,17 +171,47 @@ jobs:
           test "$(git rev-parse "$helper_commit:tests/helpers/h3_native_engine.py")" = "$helper_blob"
           git show "$helper_commit:tests/helpers/h3_native_engine.py" > tests/helpers/h3_native_engine.py
           test "$(git hash-object tests/helpers/h3_native_engine.py)" = "$helper_blob"
-          test "$(git diff --name-only HEAD)" = "tests/helpers/h3_native_engine.py"
+          git fetch --no-tags --depth=2 origin "$source_commit"
+          test "$(git rev-parse FETCH_HEAD)" = "$source_commit"
+          test "$(git show -s --format=%P "$source_commit")" = "$candidate"
+          test "$(git rev-parse "$source_commit^{tree}")" = "$source_tree"
+          expected_source_paths="$RUNNER_TEMP/er-p1b-receipt/source-patch-paths.expected"
+          actual_source_paths="$RUNNER_TEMP/er-p1b-receipt/source-patch-paths.actual"
+          printf '%s\n' \
+            "tests/integrations/_pinned_source.py" \
+            "tests/integrations/test_runpod_dry_live_seam.py" > "$expected_source_paths"
+          git diff-tree --no-commit-id --name-only -r "$source_commit" > "$actual_source_paths"
+          diff -u "$expected_source_paths" "$actual_source_paths"
+          test "$(git rev-parse "$source_commit:tests/integrations/_pinned_source.py")" = "$peer_blob"
+          test "$(git rev-parse "$source_commit:tests/integrations/test_runpod_dry_live_seam.py")" = "$seam_blob"
+          git show "$source_commit:tests/integrations/_pinned_source.py" > tests/integrations/_pinned_source.py
+          git show "$source_commit:tests/integrations/test_runpod_dry_live_seam.py" > tests/integrations/test_runpod_dry_live_seam.py
+          patch_paths="$RUNNER_TEMP/er-p1b-receipt/patch-paths.expected"
+          printf '%s\n' \
+            "tests/helpers/h3_native_engine.py" \
+            "tests/integrations/_pinned_source.py" \
+            "tests/integrations/test_runpod_dry_live_seam.py" > "$patch_paths"
+          git diff --name-only HEAD > "$RUNNER_TEMP/er-p1b-receipt/patch-paths.actual"
+          diff -u "$patch_paths" "$RUNNER_TEMP/er-p1b-receipt/patch-paths.actual"
+          test "$(git hash-object tests/integrations/_pinned_source.py)" = "$peer_blob"
+          test "$(git hash-object tests/integrations/test_runpod_dry_live_seam.py)" = "$seam_blob"
           git diff --exit-code HEAD -- astrid
           printf '%s\n' "$helper_commit" > "$RUNNER_TEMP/er-p1b-receipt/venue-helper.commit"
           printf '%s\n' "$helper_blob" > "$RUNNER_TEMP/er-p1b-receipt/venue-helper.blob"
+          printf '%s\n' "$source_commit" > "$RUNNER_TEMP/er-p1b-receipt/source-fixture.commit"
+          printf '%s\n' "$source_tree" > "$RUNNER_TEMP/er-p1b-receipt/source-fixture.tree"
           {
             echo "Venue helper commit: $helper_commit"
             echo "Venue helper blob: $helper_blob"
             echo "Venue helper diff path: tests/helpers/h3_native_engine.py"
+            echo "H3 source fixture commit: $source_commit"
+            echo "H3 source fixture tree: $source_tree"
+            echo "H3 source fixture blob: $peer_blob"
+            echo "H3 seam selector blob: $seam_blob"
+            cat "$patch_paths"
           } | tee "$RUNNER_TEMP/er-p1b-receipt/venue-helper.txt" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Run the focused CPU venue helper regression
+      - name: Run the focused CPU fixture regressions
         id: venue-fix
         if: success() && steps.venue-patch.outcome == 'success'
         shell: bash
@@ -186,24 +220,31 @@ jobs:
           unset RUNPOD_API_KEY RUNPOD_AI_API_KEY RUNPOD_HTTPS_TOKEN ASTRID_TESTS_ALLOW_LIVE_RUNPOD
           receipt="$RUNNER_TEMP/er-p1b-receipt"
           set +e
-          python -m pytest -vv -rA tests/helpers/h3_native_engine.py::test_prepare_outer_service_preserves_profile_launch_flags \
-            --basetemp "$RUNNER_TEMP/er-p1b-venue-fix" --junitxml="$receipt/venue-helper.junit.xml" 2>&1 | tee "$receipt/venue-helper.log"
+          python -m pytest -vv -rA \
+            tests/helpers/h3_native_engine.py::test_prepare_outer_service_preserves_profile_launch_flags \
+            tests/integrations/_pinned_source.py::test_h3_owned_cpu_peer_uses_recipe_launcher \
+            --basetemp "$RUNNER_TEMP/er-p1b-venue-fix" --junitxml="$receipt/fixture-regressions.junit.xml" 2>&1 | tee "$receipt/fixture-regressions.log"
           statuses=("${PIPESTATUS[@]}")
           set -e
-          printf '%s\n' "${statuses[0]}" > "$receipt/venue-helper.exit"
-          test "$(git diff --name-only HEAD)" = "tests/helpers/h3_native_engine.py"
+          printf '%s\n' "${statuses[0]}" > "$receipt/fixture-regressions.exit"
+          diff -u "$receipt/patch-paths.expected" <(git diff --name-only HEAD)
           git diff --exit-code HEAD -- astrid
           test "$(git hash-object tests/helpers/h3_native_engine.py)" = "97e0f3336ae3f7af1065de6dbc6d0ad9764a2e23"
+          test "$(git hash-object tests/integrations/_pinned_source.py)" = "db637d0cb1dddb46fba066527cdff80675aa29be"
+          test "$(git hash-object tests/integrations/test_runpod_dry_live_seam.py)" = "2f3583adf1f19cc5d474da8c49215eca9b9f390f"
           test "${statuses[1]}" -eq 0
           test "${statuses[0]}" -eq 0
-          python - "$receipt/venue-helper.junit.xml" <<'PY'
+          python - "$receipt/fixture-regressions.junit.xml" <<'PY'
           import sys
           import xml.etree.ElementTree as ET
           cases = ET.parse(sys.argv[1]).getroot().findall(".//testcase")
-          assert len(cases) == 1
-          case = cases[0]
-          assert case.get("name") == "test_prepare_outer_service_preserves_profile_launch_flags"
-          assert all(case.find(tag) is None for tag in ("skipped", "failure", "error"))
+          expected = {
+              "test_prepare_outer_service_preserves_profile_launch_flags",
+              "test_h3_owned_cpu_peer_uses_recipe_launcher",
+          }
+          assert {case.get("name") for case in cases} == expected
+          assert all(all(case.find(tag) is None for tag in ("skipped", "failure", "error"))
+                     for case in cases)
           PY
 
       - name: Run the source-only patch regression with provider access disabled
@@ -233,9 +274,11 @@ jobs:
           statuses=("${PIPESTATUS[@]}")
           set -e
           printf '%s\n' "${statuses[0]}" > "$receipt/preflight.exit"
-          test "$(git diff --name-only HEAD)" = "tests/helpers/h3_native_engine.py"
+          diff -u "$receipt/patch-paths.expected" <(git diff --name-only HEAD)
           git diff --exit-code HEAD -- astrid
           test "$(git hash-object tests/helpers/h3_native_engine.py)" = "97e0f3336ae3f7af1065de6dbc6d0ad9764a2e23"
+          test "$(git hash-object tests/integrations/_pinned_source.py)" = "db637d0cb1dddb46fba066527cdff80675aa29be"
+          test "$(git hash-object tests/integrations/test_runpod_dry_live_seam.py)" = "2f3583adf1f19cc5d474da8c49215eca9b9f390f"
           test "${statuses[1]}" -eq 0
           test "${statuses[0]}" -eq 0
           python - "$receipt/preflight.junit.xml" <<'PY'
@@ -262,15 +305,17 @@ jobs:
           rc=${PIPESTATUS[0]}
           set -e
           printf '%s\n' "$rc" > "$receipt/selector.exit"
-          test "$(git diff --name-only HEAD)" = "tests/helpers/h3_native_engine.py"
+          diff -u "$receipt/patch-paths.expected" <(git diff --name-only HEAD)
           git diff --exit-code HEAD -- astrid
           test "$(git hash-object tests/helpers/h3_native_engine.py)" = "97e0f3336ae3f7af1065de6dbc6d0ad9764a2e23"
+          test "$(git hash-object tests/integrations/_pinned_source.py)" = "db637d0cb1dddb46fba066527cdff80675aa29be"
+          test "$(git hash-object tests/integrations/test_runpod_dry_live_seam.py)" = "2f3583adf1f19cc5d474da8c49215eca9b9f390f"
           exit "$rc"
       - name: Retain the exact source and selector receipt
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: er-p1b-corrected-wrapper-e6f995b3-${{ github.run_id }}
+          name: er-p1b-h3-source-wrapper-e6f995b3-${{ github.run_id }}
           path: ${{ runner.temp }}/er-p1b-receipt/
           if-no-files-found: warn
           retention-days: 7
