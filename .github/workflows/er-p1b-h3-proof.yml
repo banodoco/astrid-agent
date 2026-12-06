@@ -159,10 +159,12 @@ jobs:
           helper_commit="f39d9f5cb5616a3a4db2718b49c6af6c8d3b87b7"
           helper_ref="proof/94/ER-P1b-venue-fix-f39d9f5c"
           helper_blob="97e0f3336ae3f7af1065de6dbc6d0ad9764a2e23"
-          source_commit="40839f349c29229c1a6702d1075bdcdd50bcc116"
-          source_tree="b43b861a39e3afc11cede0842bedabf960a95118"
-          peer_blob="db637d0cb1dddb46fba066527cdff80675aa29be"
-          seam_blob="2f3583adf1f19cc5d474da8c49215eca9b9f390f"
+          source_parent="40839f349c29229c1a6702d1075bdcdd50bcc116"
+          source_parent_tree="b43b861a39e3afc11cede0842bedabf960a95118"
+          source_commit="96b1746d69fef1e88cb04aba7958c481da569117"
+          source_tree="f08abefaae610b6e8c50ea4054f6e8dbae688b5a"
+          peer_blob="3273dfa3256155b71833fdc9b209d3930c00ccda"
+          seam_blob="2f6f6c3bf432ec5b8fa1e8dcdb6603d28123d834"
           git fetch --no-tags --depth=2 origin "$helper_ref"
           test "$(git rev-parse FETCH_HEAD)" = "$helper_commit"
           test "$(git rev-parse HEAD)" = "$candidate"
@@ -171,9 +173,11 @@ jobs:
           test "$(git rev-parse "$helper_commit:tests/helpers/h3_native_engine.py")" = "$helper_blob"
           git show "$helper_commit:tests/helpers/h3_native_engine.py" > tests/helpers/h3_native_engine.py
           test "$(git hash-object tests/helpers/h3_native_engine.py)" = "$helper_blob"
-          git fetch --no-tags --depth=2 origin "$source_commit"
+          git fetch --no-tags --depth=3 origin "$source_commit"
           test "$(git rev-parse FETCH_HEAD)" = "$source_commit"
-          test "$(git show -s --format=%P "$source_commit")" = "$candidate"
+          test "$(git show -s --format=%P "$source_commit")" = "$source_parent"
+          test "$(git show -s --format=%P "$source_parent")" = "$candidate"
+          test "$(git rev-parse "$source_parent^{tree}")" = "$source_parent_tree"
           test "$(git rev-parse "$source_commit^{tree}")" = "$source_tree"
           expected_source_paths="$RUNNER_TEMP/er-p1b-receipt/source-patch-paths.expected"
           actual_source_paths="$RUNNER_TEMP/er-p1b-receipt/source-patch-paths.actual"
@@ -182,6 +186,12 @@ jobs:
             "tests/integrations/test_runpod_dry_live_seam.py" > "$expected_source_paths"
           git diff-tree --no-commit-id --name-only -r "$source_commit" > "$actual_source_paths"
           diff -u "$expected_source_paths" "$actual_source_paths"
+          git diff-tree --no-commit-id --name-only -r "$source_parent" > "$RUNNER_TEMP/er-p1b-receipt/source-parent-paths.actual"
+          diff -u "$expected_source_paths" "$RUNNER_TEMP/er-p1b-receipt/source-parent-paths.actual"
+          git diff --name-only "$candidate" "$source_commit" > "$RUNNER_TEMP/er-p1b-receipt/source-cumulative-paths.actual"
+          diff -u "$expected_source_paths" "$RUNNER_TEMP/er-p1b-receipt/source-cumulative-paths.actual"
+          test "$(git rev-parse "$source_parent:tests/integrations/_pinned_source.py")" = "db637d0cb1dddb46fba066527cdff80675aa29be"
+          test "$(git rev-parse "$source_parent:tests/integrations/test_runpod_dry_live_seam.py")" = "2f3583adf1f19cc5d474da8c49215eca9b9f390f"
           test "$(git rev-parse "$source_commit:tests/integrations/_pinned_source.py")" = "$peer_blob"
           test "$(git rev-parse "$source_commit:tests/integrations/test_runpod_dry_live_seam.py")" = "$seam_blob"
           git show "$source_commit:tests/integrations/_pinned_source.py" > tests/integrations/_pinned_source.py
@@ -198,12 +208,16 @@ jobs:
           git diff --exit-code HEAD -- astrid
           printf '%s\n' "$helper_commit" > "$RUNNER_TEMP/er-p1b-receipt/venue-helper.commit"
           printf '%s\n' "$helper_blob" > "$RUNNER_TEMP/er-p1b-receipt/venue-helper.blob"
+          printf '%s\n' "$source_parent" > "$RUNNER_TEMP/er-p1b-receipt/source-parent.commit"
+          printf '%s\n' "$source_parent_tree" > "$RUNNER_TEMP/er-p1b-receipt/source-parent.tree"
           printf '%s\n' "$source_commit" > "$RUNNER_TEMP/er-p1b-receipt/source-fixture.commit"
           printf '%s\n' "$source_tree" > "$RUNNER_TEMP/er-p1b-receipt/source-fixture.tree"
           {
             echo "Venue helper commit: $helper_commit"
             echo "Venue helper blob: $helper_blob"
             echo "Venue helper diff path: tests/helpers/h3_native_engine.py"
+            echo "H3 source fixture parent: $source_parent"
+            echo "H3 source fixture parent tree: $source_parent_tree"
             echo "H3 source fixture commit: $source_commit"
             echo "H3 source fixture tree: $source_tree"
             echo "H3 source fixture blob: $peer_blob"
@@ -230,8 +244,8 @@ jobs:
           diff -u "$receipt/patch-paths.expected" <(git diff --name-only HEAD)
           git diff --exit-code HEAD -- astrid
           test "$(git hash-object tests/helpers/h3_native_engine.py)" = "97e0f3336ae3f7af1065de6dbc6d0ad9764a2e23"
-          test "$(git hash-object tests/integrations/_pinned_source.py)" = "db637d0cb1dddb46fba066527cdff80675aa29be"
-          test "$(git hash-object tests/integrations/test_runpod_dry_live_seam.py)" = "2f3583adf1f19cc5d474da8c49215eca9b9f390f"
+          test "$(git hash-object tests/integrations/_pinned_source.py)" = "3273dfa3256155b71833fdc9b209d3930c00ccda"
+          test "$(git hash-object tests/integrations/test_runpod_dry_live_seam.py)" = "2f6f6c3bf432ec5b8fa1e8dcdb6603d28123d834"
           test "${statuses[1]}" -eq 0
           test "${statuses[0]}" -eq 0
           python - "$receipt/fixture-regressions.junit.xml" <<'PY'
@@ -247,9 +261,65 @@ jobs:
                      for case in cases)
           PY
 
+      - name: Run the source-only worker reference regression with provider access disabled
+        id: worker-reference
+        if: success() && steps.venue-fix.outcome == 'success'
+        shell: bash
+        env:
+          ASTRID_CI_JOB: unit-shard-ubuntu-latest
+        run: |
+          set -euo pipefail
+          unset RUNPOD_API_KEY RUNPOD_AI_API_KEY RUNPOD_HTTPS_TOKEN ASTRID_TESTS_ALLOW_LIVE_RUNPOD
+          receipt="$RUNNER_TEMP/er-p1b-receipt"
+          python - <<'PY' | tee "$receipt/worker-reference-imports.txt"
+          import os
+          from pathlib import Path
+          import runtime_protocol
+          from astrid.packs.h3_av.shared import request, request_v2, stages
+          from astrid.packs.vibecomfy import asset_manifest
+          root = Path.cwd().resolve()
+          for module, relative in (
+              (request, "astrid/packs/h3_av/shared/request.py"),
+              (request_v2, "astrid/packs/h3_av/shared/request_v2.py"),
+              (stages, "astrid/packs/h3_av/shared/stages.py"),
+              (asset_manifest, "astrid/packs/vibecomfy/asset_manifest.py"),
+          ):
+              expected = root / relative
+              actual = Path(module.__file__).resolve()
+              assert actual == expected, (actual, expected)
+              print(actual.relative_to(root))
+          expected = Path(os.environ["ASTRID_RUNTIME_CHECKOUT"]).resolve() / "runtime_protocol/__init__.py"
+          actual = Path(runtime_protocol.__file__).resolve()
+          assert actual == expected, (actual, expected)
+          print(actual)
+          PY
+          set +e
+          python -m pytest -vv -rA \
+            tests/integrations/_pinned_source.py::test_h3_worker_source_reference_matches_repacked_source \
+            --basetemp "$RUNNER_TEMP/er-p1b-worker-reference" --junitxml="$receipt/worker-reference.junit.xml" 2>&1 | tee "$receipt/worker-reference.log"
+          statuses=("${PIPESTATUS[@]}")
+          set -e
+          printf '%s\n' "${statuses[0]}" > "$receipt/worker-reference.exit"
+          diff -u "$receipt/patch-paths.expected" <(git diff --name-only HEAD)
+          git diff --exit-code HEAD -- astrid
+          test "$(git hash-object tests/helpers/h3_native_engine.py)" = "97e0f3336ae3f7af1065de6dbc6d0ad9764a2e23"
+          test "$(git hash-object tests/integrations/_pinned_source.py)" = "3273dfa3256155b71833fdc9b209d3930c00ccda"
+          test "$(git hash-object tests/integrations/test_runpod_dry_live_seam.py)" = "2f6f6c3bf432ec5b8fa1e8dcdb6603d28123d834"
+          test "${statuses[1]}" -eq 0
+          test "${statuses[0]}" -eq 0
+          python - "$receipt/worker-reference.junit.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          cases = ET.parse(sys.argv[1]).getroot().findall(".//testcase")
+          assert len(cases) == 1
+          case = cases[0]
+          assert case.get("name") == "test_h3_worker_source_reference_matches_repacked_source"
+          assert all(case.find(tag) is None for tag in ("skipped", "failure", "error"))
+          PY
+
       - name: Run the source-only patch regression with provider access disabled
         id: preflight
-        if: success() && steps.venue-fix.outcome == 'success'
+        if: success() && steps.venue-fix.outcome == 'success' && steps.worker-reference.outcome == 'success'
         shell: bash
         env:
           ASTRID_CI_JOB: unit-shard-ubuntu-latest
@@ -277,8 +347,8 @@ jobs:
           diff -u "$receipt/patch-paths.expected" <(git diff --name-only HEAD)
           git diff --exit-code HEAD -- astrid
           test "$(git hash-object tests/helpers/h3_native_engine.py)" = "97e0f3336ae3f7af1065de6dbc6d0ad9764a2e23"
-          test "$(git hash-object tests/integrations/_pinned_source.py)" = "db637d0cb1dddb46fba066527cdff80675aa29be"
-          test "$(git hash-object tests/integrations/test_runpod_dry_live_seam.py)" = "2f3583adf1f19cc5d474da8c49215eca9b9f390f"
+          test "$(git hash-object tests/integrations/_pinned_source.py)" = "3273dfa3256155b71833fdc9b209d3930c00ccda"
+          test "$(git hash-object tests/integrations/test_runpod_dry_live_seam.py)" = "2f6f6c3bf432ec5b8fa1e8dcdb6603d28123d834"
           test "${statuses[1]}" -eq 0
           test "${statuses[0]}" -eq 0
           python - "$receipt/preflight.junit.xml" <<'PY'
@@ -292,7 +362,7 @@ jobs:
           PY
 
       - name: Run only the video/h3 selector with provider access disabled
-        if: success() && steps.venue-fix.outcome == 'success' && steps.preflight.outcome == 'success'
+        if: success() && steps.venue-fix.outcome == 'success' && steps.worker-reference.outcome == 'success' && steps.preflight.outcome == 'success'
         shell: bash
         run: |
           set -euo pipefail
@@ -308,14 +378,14 @@ jobs:
           diff -u "$receipt/patch-paths.expected" <(git diff --name-only HEAD)
           git diff --exit-code HEAD -- astrid
           test "$(git hash-object tests/helpers/h3_native_engine.py)" = "97e0f3336ae3f7af1065de6dbc6d0ad9764a2e23"
-          test "$(git hash-object tests/integrations/_pinned_source.py)" = "db637d0cb1dddb46fba066527cdff80675aa29be"
-          test "$(git hash-object tests/integrations/test_runpod_dry_live_seam.py)" = "2f3583adf1f19cc5d474da8c49215eca9b9f390f"
+          test "$(git hash-object tests/integrations/_pinned_source.py)" = "3273dfa3256155b71833fdc9b209d3930c00ccda"
+          test "$(git hash-object tests/integrations/test_runpod_dry_live_seam.py)" = "2f6f6c3bf432ec5b8fa1e8dcdb6603d28123d834"
           exit "$rc"
       - name: Retain the exact source and selector receipt
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: er-p1b-h3-source-wrapper-e6f995b3-${{ github.run_id }}
+          name: er-p1b-h3-source-wrapper-96b1746d-${{ github.run_id }}
           path: ${{ runner.temp }}/er-p1b-receipt/
           if-no-files-found: warn
           retention-days: 7
