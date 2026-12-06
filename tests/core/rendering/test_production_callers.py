@@ -21,9 +21,14 @@ raw-command launcher that backend renderer manifests execute.
 
 from __future__ import annotations
 
+import ast
+import hashlib
 import re
+import shutil
 import subprocess
 from pathlib import Path
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 ASTRID_DIR = REPO_ROOT / "astrid"
@@ -132,6 +137,28 @@ _ALLOWED_FILES: dict[str, str] = {
 # and metadata declare the facade runtime module and neutral selectors.
 _MANIFEST_SUFFIXES = {".yaml", ".yml", ".json"}
 
+# Only these two source contexts can be exempted from the render-run scan.
+# Neither file is allowlisted: additional references remain violations.
+_REFUSAL_PATH = "astrid/core/pack/entrypoint.py"
+_LOCATOR_PATH = "astrid/installer/backend.py"
+_REFUSAL_DOCSTRING = """Canonical entrypoint guard for pack run.py modules.
+
+Each pack's ``run.py`` ``__main__`` block should call
+``guard_canonical_entrypoint("<pack_id>")`` *before* any other logic. The
+guard refuses direct invocation (e.g. ``python -m astrid.packs.rendering.actions.render.run``)
+and only allows the call to proceed when launched from the canonical Astrid
+runners, which set ``ASTRID_INTERNAL_INVOCATION=1`` in the subprocess env, or
+from the sanctioned in-process runtime context.
+"""
+
+# SHA-256 of ast.get_source_segment(source, Backend._installed_product_root)
+# at the reviewed source cut. Pin the method, not the file or a line number:
+# the isolated -I -B -c probe uses find_spec(module).origin only and validates
+# origins against the selected installed tree. Any change to its script, use,
+# or surrounding method fails closed for review, even if the matched line
+# itself is unchanged.
+_LOCATOR_METHOD_SHA256 = "ccb14c5b2789747a8c015e4931f834ab9e2e8f389fe1386122160ca9f106105f"
+
 
 # ---------------------------------------------------------------------------
 # Machinery
@@ -195,8 +222,88 @@ def _allowed(match: str, *, manifests_ok: bool) -> bool:
     return False
 
 
-def _assert_no_violations(matches: list[str], *, manifests_ok: bool, label: str) -> None:
-    violations = [m for m in matches if not _allowed(m, manifests_ok=manifests_ok)]
+def _documented_render_ref(match: str) -> bool:
+    """Accept only the reviewed refusal docstring or installed-root locator."""
+    rel = _rel_path(match)
+    if rel not in {_REFUSAL_PATH, _LOCATOR_PATH}:
+        return False
+
+    try:
+        _, raw_number, line = match.split(":", 2)
+        number = int(raw_number)
+        source = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        lines = source.splitlines()
+        if (
+            not 1 <= number <= len(lines)
+            or lines[number - 1] != line
+            or len(re.findall(_RENDER_RUN_REF, line)) != 1
+        ):
+            return False
+        tree = ast.parse(source)
+    except (OSError, UnicodeError, ValueError, SyntaxError):
+        return False
+
+    def contains(node: ast.Constant) -> bool:
+        return (
+            isinstance(node.value, str)
+            and node.lineno < number < node.end_lineno
+        )
+
+    if rel == _REFUSAL_PATH:
+        if (
+            ast.get_docstring(tree, clean=False) != _REFUSAL_DOCSTRING
+            or line != (
+                "guard refuses direct invocation (e.g. ``python -m "
+                "astrid.packs.rendering.actions.render.run``)"
+            )
+        ):
+            return False
+        doc = tree.body[0]
+        return (
+            isinstance(doc, ast.Expr)
+            and isinstance(doc.value, ast.Constant)
+            and contains(doc.value)
+        )
+
+    methods = [
+        method
+        for cls in tree.body
+        if isinstance(cls, ast.ClassDef) and cls.name == "Backend"
+        for method in cls.body
+        if isinstance(method, ast.FunctionDef)
+        and method.name == "_installed_product_root"
+    ]
+    if len(methods) != 1:
+        return False
+    method = methods[0]
+    segment = ast.get_source_segment(source, method)
+    if (
+        segment is None
+        or hashlib.sha256(segment.encode("utf-8")).hexdigest() != _LOCATOR_METHOD_SHA256
+    ):
+        return False
+    # Anchor the actual grep hit inside the known probe string, not an
+    # arbitrary line within the method or elsewhere in the installer.
+    return any(
+        isinstance(stmt, ast.Assign)
+        and len(stmt.targets) == 1
+        and isinstance(stmt.targets[0], ast.Name)
+        and stmt.targets[0].id == "probe"
+        and isinstance(stmt.value, ast.Constant)
+        and contains(stmt.value)
+        for stmt in method.body
+    )
+
+
+def _assert_no_violations(
+    matches: list[str], *, manifests_ok: bool, label: str,
+    documented_render_refs: bool = False,
+) -> None:
+    violations = [
+        m for m in matches
+        if not _allowed(m, manifests_ok=manifests_ok)
+        and not (documented_render_refs and _documented_render_ref(m))
+    ]
     assert not violations, (
         f"{label} found outside the allowlist ({len(violations)}):\n"
         + "\n".join(violations)
@@ -255,7 +362,7 @@ def test_no_production_legacy_engine_imports_outside_allowlist() -> None:
 
 
 def test_no_production_render_run_references_outside_allowlist() -> None:
-    """The facade runtime module is referenced only by manifests and itself.
+    """The facade runtime module is referenced only by approved contexts.
 
     Production code must not spawn ``python -m
     astrid.packs.rendering.actions.render.run`` or import the facade
@@ -264,4 +371,102 @@ def test_no_production_render_run_references_outside_allowlist() -> None:
     """
     matches = _run_grep(_RENDER_RUN_REF, _SPAWN_GLOBS)
     assert matches, "render-run grep found nothing; pattern may be broken"
-    _assert_no_violations(matches, manifests_ok=True, label="render.run references")
+    _assert_no_violations(
+        matches, manifests_ok=True, label="render.run references",
+        documented_render_refs=True,
+    )
+
+
+@pytest.mark.parametrize("scanner", [pytest.param("rg", marks=pytest.mark.ripgrep), "python"])
+@pytest.mark.parametrize(
+    "mutation, expected_matches, expected_violations",
+    [
+        ("none", 2, 0),
+        ("refusal-import", 3, 1),
+        ("refusal-spawn", 3, 1),
+        ("locator-import", 3, 1),
+        ("locator-spawn", 3, 1),
+        ("changed-refusal", 2, 1),
+        ("changed-locator-script", 2, 1),
+        ("changed-locator-use", 2, 1),
+        ("changed-locator-argv", 2, 1),
+    ],
+)
+def test_documented_render_refs_remain_narrow(
+    tmp_path, monkeypatch, scanner, mutation, expected_matches, expected_violations,
+) -> None:
+    """Exercise the same guard against both scanner paths and real source contexts."""
+    sources = {
+        rel: (REPO_ROOT / rel).read_text(encoding="utf-8")
+        for rel in (_REFUSAL_PATH, _LOCATOR_PATH)
+    }
+    module = "astrid.packs.rendering.actions.render.run"
+    if mutation.endswith(("-import", "-spawn")):
+        rel = _REFUSAL_PATH if mutation.startswith("refusal-") else _LOCATOR_PATH
+        if mutation.endswith("-import"):
+            sources[rel] += f"\nimport {module}\n"
+        else:
+            sources[rel] += (
+                "\nimport subprocess, sys\n"
+                f"subprocess.run([sys.executable, '-m', '{module}'], check=True)\n"
+            )
+    elif mutation == "changed-refusal":
+        original = sources[_REFUSAL_PATH]
+        sources[_REFUSAL_PATH] = original.replace(
+            "guard refuses direct invocation", "guard allows direct invocation", 1,
+        )
+        assert sources[_REFUSAL_PATH] != original
+    elif mutation.startswith("changed-locator-"):
+        original = sources[_LOCATOR_PATH]
+        if mutation == "changed-locator-script":
+            old, new = (
+                "importlib.util.find_spec(module).origin",
+                "importlib.import_module(module).__file__",
+            )
+        elif mutation == "changed-locator-use":
+            old, new = (
+                '        try:\n            value = json.loads(self.run(\n'
+                '                [python, "-X", "utf8", "-I", "-B", "-c", probe]',
+                '        exec(probe)\n        try:\n            value = json.loads(self.run(\n'
+                '                [python, "-X", "utf8", "-I", "-B", "-c", probe]',
+            )
+        else:
+            old, new = '"-I", "-B", "-c", probe', '"-I", "-B", "-m", probe'
+        assert original.count(old) == 1
+        sources[_LOCATOR_PATH] = original.replace(old, new, 1)
+
+    for rel, source in sources.items():
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source, encoding="utf-8")
+
+    monkeypatch.setitem(globals(), "REPO_ROOT", tmp_path)
+    monkeypatch.setitem(globals(), "ASTRID_DIR", tmp_path / "astrid")
+    if scanner == "python":
+        def missing_ripgrep(*args, **kwargs):
+            raise FileNotFoundError("rg")
+
+        monkeypatch.setattr(subprocess, "run", missing_ripgrep)
+    else:
+        assert shutil.which("rg") is not None, "ripgrep is required for the rg controls"
+        actual_run = subprocess.run
+
+        def require_ripgrep(argv, **kwargs):
+            assert argv[0] == "rg"
+            try:
+                return actual_run(argv, **kwargs)
+            except FileNotFoundError as exc:
+                raise AssertionError("actual ripgrep scanner could not execute") from exc
+
+        monkeypatch.setattr(subprocess, "run", require_ripgrep)
+
+    matches = _run_grep(_RENDER_RUN_REF, _SPAWN_GLOBS)
+    assert len(matches) == expected_matches
+    assert not any(_allowed(m, manifests_ok=True) for m in matches)
+    violations = [m for m in matches if not _documented_render_ref(m)]
+    assert len(violations) == expected_violations
+    if expected_violations:
+        with pytest.raises(AssertionError, match="render.run references found outside"):
+            test_no_production_render_run_references_outside_allowlist()
+    else:
+        test_no_production_render_run_references_outside_allowlist()
