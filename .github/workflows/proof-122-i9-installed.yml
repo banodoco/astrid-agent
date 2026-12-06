@@ -1,4 +1,4 @@
-name: Plan 122 I9 installed offline render (non-merging)
+name: Plan 122 I9 installed readiness evidence (non-merging)
 on:
   push:
     branches: ['proof/122/i9-installed-c185e96f']
@@ -171,7 +171,7 @@ jobs:
           PY
           sha256sum "$P/plate.png" | tee "$REPORT/seed.sha256"
           cp "$P/plate.png" "$REPORT/plate.png"
-      - name: One installed shared-cache render with retained local fallback and strict audit
+      - name: One installed readiness capture with retained local fallback and strict startup audit
         shell: bash
         run: |
           set -euo pipefail
@@ -212,7 +212,11 @@ jobs:
                           ident=(proc.name,stat[19],exe,role)
                           if ident in seen: continue
                           seen.add(ident)
-                          record={"pid":int(proc.name),"ppid":int(stat[1]),"start":stat[19],"observed_ns":time.time_ns(),"exe":exe,"role":role,"netns":net,"expected_netns":ns,"env":{k:os.fsdecode(env[k.encode()]) if k.encode() in env else None for k in keys}}
+                          worker_flags=(b"--wan-session",b"--pack-command",b"--python-command",b"--child-command",b"--renderer-command")
+                          modes=[os.fsdecode(flag) for flag in worker_flags if flag in argv]
+                          worker_subtype=(modes[0] if len(modes)==1 else "ambiguous" if modes else
+                                          "request-file" if b"astrid.core.execution.generic_host_worker" in argv and any(x.endswith(b".json") for x in argv) else "unclassified") if role=="worker" else None
+                          record={"pid":int(proc.name),"ppid":int(stat[1]),"start":stat[19],"observed_ns":time.time_ns(),"exe":exe,"role":role,"worker_subtype":worker_subtype,"netns":net,"expected_netns":ns,"env":{k:os.fsdecode(env[k.encode()]) if k.encode() in env else None for k in keys}}
                           out.write(json.dumps(record)+"\n")
                           if role=="render-node":
                               target=p/"render-child.env"
@@ -325,30 +329,160 @@ jobs:
           launcher=$!
           as_user python3 "$P/tls.py" "$P" > "$REPORT/tls-server.log" 2>&1 &
           tls=$!
-          # Public loopback health + selected managed identity and pack-host readiness.
-          as_user python3 - "$P" <<'PY' | tee "$REPORT/readiness.json"
-          import json,sys,time,urllib.request
+          # Core #2690/7451436221: one readiness-only evidence capture, never create a project.
+          # Same 120s monotonic deadline, same 2s per request, same exact readiness predicates.
+          date +%s%N > "$REPORT/readiness-start.ns"
+          if as_user python3 - "$P" <<'PY' | tee "$REPORT/readiness.json"
+          import json,sys,time,urllib.request,urllib.error,re
           from pathlib import Path
           p=Path(sys.argv[1]); endpoint="http://127.0.0.1:17609"
           opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
           def get(path):
               return json.load(opener.open(urllib.request.Request(endpoint+path,headers={"Origin":"https://astrid.haus"}),timeout=2))
+          def error(exc):
+              row={"type":type(exc).__name__}
+              if isinstance(exc,urllib.error.HTTPError): row["http_status"]=exc.code
+              if isinstance(exc,OSError): row["errno"]=exc.errno
+              if isinstance(exc,urllib.error.URLError): row["reason_type"]=type(exc.reason).__name__; row["reason_errno"]=getattr(exc.reason,"errno",None)
+              if isinstance(exc,json.JSONDecodeError): row.update({"message":exc.msg,"line":exc.lineno,"column":exc.colno})
+              if isinstance(exc,KeyError): row["key"]=exc.args[0] if exc.args and exc.args[0] in ("door_endpoint","status","runtime_instance_id","identity","realm_id","active_realm","services") else "[redacted]"
+              return row
+          def scalar(value):
+              if value is None or type(value) in (bool,int): return value
+              if isinstance(value,str) and re.fullmatch(r"[A-Za-z0-9._:-]{1,128}",value): return value
+              return "[redacted]"
+          def url(value):
+              if isinstance(value,str) and re.fullmatch(r"https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]{1,5})?",value): return value
+              return "[redacted]" if value is not None else None
+          def identity(value):
+              if not isinstance(value,dict): return scalar(value)
+              return {k:scalar(value.get(k)) for k in ("release","managed_by")} | {"extra_key_count":len(set(value)-{"release","managed_by"})}
+          def project(value,kind):
+              if not isinstance(value,dict): return {"shape":type(value).__name__}
+              keys={"discovery":("runtime_instance_id","active_realm","pid"),"health":("status","runtime_instance_id"),"realm":("realm_id",),"selection":("realm_id",)}[kind]
+              result={k:scalar(value.get(k)) for k in keys}
+              if kind in ("discovery","health"): result["identity"]=identity(value.get("identity"))
+              if kind=="discovery": result.update({k:url(value.get(k)) for k in ("endpoint","door_endpoint")})
+              if kind=="health":
+                  services=value.get("services")
+                  result["services"]=[{k:scalar(s.get(k)) for k in ("name","state","reason","last_exit","restart_count")} for s in services if isinstance(s,dict)] if isinstance(services,list) else {"shape":type(services).__name__}
+              return result
+          def ready_state():
+              f=p/"data/runtime/generic-host.ready.json"
+              result={"path":str(f),"exists":f.exists(),"is_file":f.is_file(),"is_symlink":f.is_symlink()}
+              try:
+                  s=f.lstat(); result.update({"size":s.st_size,"mode":oct(s.st_mode),"mtime_ns":s.st_mtime_ns})
+              except OSError as exc: result["stat_error"]=error(exc)
+              return result
+          last={}; last_error={}; attempts=0
+          def observe(name,fn,projection=None):
+              try:
+                  value=fn()
+                  last[name]={"ok":True,"observed_ns":time.time_ns()}
+                  if projection: last[name]["actual"]=projection(value)
+                  return value
+              except (OSError,ValueError,KeyError,AssertionError) as exc:
+                  last[name]={"ok":False,"observed_ns":time.time_ns(),"error":error(exc)}
+                  last_error[name]=last[name]
+                  return None
+          def check(name,condition,requires=()):
+              if any(not last[key]["ok"] for key in requires):
+                  last[name]={"ok":False,"observed_ns":time.time_ns(),"blocked_by":[key for key in requires if not last[key]["ok"]]}
+                  return
+              def asserted():
+                  assert condition()
+                  return True
+              observe(name,asserted)
+          def retain(ready,files):
+              evidence={"attempts":attempts,"ready":ready,"last_predicates":last,"last_errors":last_error,"ready_file":files,"captured_ns":time.time_ns()}
+              target=p/"readiness-evidence.json"
+              tmp=target.with_suffix(".tmp")
+              tmp.write_text(json.dumps(evidence,sort_keys=True,indent=2)+"\n")
+              tmp.replace(target)
           deadline=time.monotonic()+120
           while time.monotonic()<deadline:
-              try:
-                  d=json.loads((p/"data/runtime/discovery.json").read_text())
-                  h=get("/api/runtime/v1/health"); r=get("/api/runtime/v1/realm")
-                  selection=json.loads((p/"program/install.json").read_text())
-                  assert d["door_endpoint"]==endpoint
-                  assert h["status"]=="ok" and h["runtime_instance_id"]==d["runtime_instance_id"]
-                  assert d["identity"]==h["identity"]=={"release":16,"managed_by":"pinokio"}
-                  assert r["realm_id"]==d["active_realm"]==selection["realm_id"]
-                  assert any(s.get("name")=="pack-host" and s.get("state")=="running" for s in h["services"])
-                  assert (p/"data/runtime/generic-host.ready.json").is_file()
+              attempts+=1
+              d=observe("discovery",lambda:json.loads((p/"data/runtime/discovery.json").read_text()),lambda x:project(x,"discovery"))
+              h=observe("health",lambda:get("/api/runtime/v1/health"),lambda x:project(x,"health"))
+              r=observe("realm",lambda:get("/api/runtime/v1/realm"),lambda x:project(x,"realm"))
+              selection=observe("selection",lambda:json.loads((p/"program/install.json").read_text()),lambda x:project(x,"selection"))
+              check("door_endpoint",lambda:d["door_endpoint"]==endpoint,("discovery",))
+              check("health_identity",lambda:h["status"]=="ok" and h["runtime_instance_id"]==d["runtime_instance_id"],("health","discovery"))
+              check("install_identity",lambda:d["identity"]==h["identity"]=={"release":16,"managed_by":"pinokio"},("discovery","health"))
+              check("realm_identity",lambda:r["realm_id"]==d["active_realm"]==selection["realm_id"],("realm","discovery","selection"))
+              check("pack_host_running",lambda:any(s.get("name")=="pack-host" and s.get("state")=="running" for s in h["services"]),("health",))
+              check("ready_file_exists",lambda:(p/"data/runtime/generic-host.ready.json").is_file())
+              ready=all(x["ok"] for x in last.values())
+              retain(ready,ready_state())
+              if ready:
                   print(json.dumps({"runtime_instance_id":h["runtime_instance_id"],"identity":h["identity"],"realm_id":r["realm_id"],"pack_host":"running","endpoint":endpoint})); break
-              except (OSError,ValueError,KeyError,AssertionError): time.sleep(.5)
+              time.sleep(.5)
           else: raise SystemExit("installed owner/pack-host readiness not established")
           PY
+          then
+            readiness_rc=0
+          else
+            readiness_rc=$?
+          fi
+          date +%s%N > "$REPORT/readiness-end.ns"
+          printf '%s\n' "$readiness_rc" > "$REPORT/readiness.exit"
+          # Copy only the allowlisted observation; never retain raw discovery, credentials or arbitrary argv.
+          test -s "$P/readiness-evidence.json"
+          cp "$P/readiness-evidence.json" "$REPORT/"
+          python3 - "$P" "$REPORT" <<'PY'
+          import json,re,sys
+          from pathlib import Path
+          p,report=map(Path,sys.argv[1:])
+          logdir=p/"state/astrid-runtime/logs"
+          phases=set("module_import_begin module_import_done cli_args_parsed startup_identity_begin startup_identity_done host_constructor_begin host_constructor_done discovery_begin discovery_done preflight_begin preflight_done registration_begin registration_done ready_written bootstrap_begin bootstrap_inventory_done bootstrap_identity_done bootstrap_health_done bootstrap_manifest_done bootstrap_launch_done".split())
+          def sanitize(line):
+              # Strictly project known path-free phase rows and service-exit diagnostics.
+              # Preserve traceback file basename/line/function and exception type, never arbitrary arguments.
+              try: obj=json.loads(line[line.index("{"):])
+              except (ValueError,TypeError): obj=None
+              if isinstance(obj,dict) and obj.get("event")=="astrid.host_startup_timing" and obj.get("phase") in phases and type(obj.get("elapsed_ms")) is int:
+                  return json.dumps({k:obj[k] for k in ("event","phase","elapsed_ms")},sort_keys=True)
+              m=re.search(r"Service exited \((-?\d+|None)\); retrying in ([0-9.]+)s \((exited|readiness_timeout|log_failed|launch_failed|cleanup_failed|supervisor_failed)\)\.",line)
+              if m: return m.group(0)
+              m=re.search(r"generic host CLI exiting after failure: error_type=([A-Za-z_][A-Za-z0-9_]{0,95})",line)
+              if m: return m.group(0)+" [context omitted]"
+              m=re.match(r'\s*File "([^"]+)", line (\d+), in ([A-Za-z_<>][A-Za-z0-9_<>.]*)',line)
+              if m: return f"File {Path(m[1]).name}, line {m[2]}, in {m[3]}"
+              m=re.match(r"^([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Interrupt|Exit)):",line)
+              if m: return m[1]+": [message omitted]"
+              if line=="Traceback (most recent call last):": return line
+              return "[non-allowlisted log line omitted]"
+          for name in ("runtime.log","service-pack-host.log"):
+              f=logdir/name
+              state={"path":str(f),"exists":f.exists(),"is_file":f.is_file(),"is_symlink":f.is_symlink()}
+              rows=[]
+              if f.is_file() and not f.is_symlink():
+                  with f.open("rb") as stream:
+                      stream.seek(0,2); size=stream.tell(); stream.seek(max(0,size-65536)); tail=stream.read().decode("utf-8","replace").splitlines()[-100:]
+                  state["size"]=size; state["tail_lines"]=len(tail)
+                  rows=[sanitize(line) for line in tail]
+              (report/(name+".sanitized-tail.json")).write_text(json.dumps({"state":state,"lines":rows},indent=2)+"\n")
+          PY
+          # Preserve the actual fallback and verify the same inventory at the startup boundary.
+          inventory > "$REPORT/cache-after.sha256"
+          fallback_inventory > "$REPORT/fallback-after.txt"
+          browser_identities "$REPORT/fallback-after.txt" | tee "$REPORT/browser-identities-after.json"
+          diff -u "$REPORT/fallback-find.txt" "$REPORT/fallback-after.txt" > "$REPORT/fallback-diff.txt"
+          diff -u "$REPORT/browser-identities-before.json" "$REPORT/browser-identities-after.json" > "$REPORT/browser-identities-diff.txt"
+          diff -u "$REPORT/cache-before.sha256" "$REPORT/cache-after.sha256" > "$REPORT/cache-diff.txt"
+          # End before any project or render. Preserve readiness failure independently of cleanup.
+          printf '%s\n' 'readiness-only; no project or render attempted' > "$REPORT/readiness-only.txt"
+          runtime_pid=$(pgrep -P "$launcher" | head -n 1 || true)
+          if test -n "$runtime_pid"; then kill -TERM "$runtime_pid"; fi
+          wait "$launcher" || true
+          tls_pid=$(pgrep -P "$tls" | head -n 1 || true)
+          if test -n "$tls_pid"; then kill -TERM "$tls_pid"; fi
+          wait "$tls" || true
+          for i in $(seq 1 30); do test -z "$(pgrep -u "$U" || true)" && break; sleep 1; done
+          test -z "$(pgrep -u "$U" || true)"
+          echo "Dedicated UID process tree absent after readiness stop" > "$REPORT/stopped-after-readiness.txt"
+          exit "$readiness_rc"
+          # The earlier render-only journey and all its checks remain below, deliberately unreachable in this capture.
           check_json() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["ok"] is True,d' "$1"; }
           cli projects create sweep-fixture --name "I9 opaque fixture" --json > "$REPORT/project.json"
           check_json "$REPORT/project.json"
@@ -475,8 +609,14 @@ jobs:
           shared=ident["shared"]; fallback=ident["fallback"]
           fallback_ids={(tuple(x["dev"]),x["inode"]) for x in fallback}
           shared_id=(tuple(shared["dev"]),shared["inode"])
-          begin=int((p/"render-start.ns").read_text()); end=int((p/"render-end.ns").read_text())
-          assert begin<end and (p/"render.exit").read_text().strip()=="0"
+          readiness_only=(p/"readiness-only.txt").is_file()
+          if readiness_only:
+              begin=int((p/"readiness-start.ns").read_text()); end=int((p/"readiness-end.ns").read_text())
+              assert begin<end
+              assert not any((p/name).exists() for name in ("project.json","timeline-create.json","render-start.ns","render-end.ns","render.exit","render.json"))
+          else:
+              begin=int((p/"render-start.ns").read_text()); end=int((p/"render-end.ns").read_text())
+              assert begin<end and (p/"render.exit").read_text().strip()=="0"
           def field(line,name):
               m=re.search(r'(?:^| )'+name+r'=(?:"([^"]*)"|([^ ]+))',line.split("\x1d")[0])
               return (m.group(1) if m.group(1) is not None else m.group(2)) if m else None
@@ -513,9 +653,16 @@ jobs:
                   if ev["ns"]<begin: preflight.append(ev)
                   elif begin<=ev["ns"]<=end: selected_events.append(ev)
           # Emit negative evidence before asserting. Never mistake the --version probe for a render.
-          print(json.dumps({"dedicated_uid":uid,"exec_events":len(events),"fallback_exec_attempts":forbidden,"preflight_shared_execs":preflight,"render_shared_execs":selected_events},sort_keys=True),flush=True)
+          print(json.dumps({"dedicated_uid":uid,"exec_events":len(events),"fallback_exec_attempts":forbidden,"preflight_shared_execs":preflight,("startup_shared_execs" if readiness_only else "render_shared_execs"):selected_events},sort_keys=True),flush=True)
           assert events and preflight,"missing dedicated-UID exec audit or preflight control"
           assert not forbidden,"project-local browser exec/attempt observed"
+          if readiness_only:
+              observations=[json.loads(line) for line in (p/"process-observations.jsonl").read_text().splitlines()]
+              assert observations and all(x["netns"]==x["expected_netns"] for x in observations)
+              assert not any(local(x["exe"]) for x in observations)
+              assert not any(x["role"]=="render-node" for x in observations)
+              print(json.dumps({"startup_audit_passed":True,"exec_events":len(events),"preflight_shared_execs":preflight,"startup_shared_execs":selected_events,"fallback_exec_attempts":forbidden,"render_claim":False},sort_keys=True))
+              raise SystemExit(0)
           assert selected_events,"no admitted shared-cache exec within the actual render interval"
           observations=[json.loads(line) for line in (p/"process-observations.jsonl").read_text().splitlines()]
           assert not any(local(x["exe"]) for x in observations),"observed project-local browser process"
@@ -538,7 +685,7 @@ jobs:
           print(json.dumps({"passed":True,"fallback_exec_attempts":0,"render_nodes":sorted(render_nodes),"shared_browser_witnesses":witnesses,"fallback_identity_preserved":True},sort_keys=True))
           PY
           test "$rc" = 0
-          echo "Actual stock-cache installed leg completed and all strict gates passed" | tee "$REPORT/terminal.txt"
+          echo "Readiness-only capture completed; no render, CA or render no-download claim" | tee "$REPORT/terminal.txt"
       - name: Retain evidence even when a prerequisite fails (no retry)
         if: always()
         shell: bash
