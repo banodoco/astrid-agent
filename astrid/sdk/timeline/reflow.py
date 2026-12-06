@@ -135,6 +135,9 @@ def _word_lines(clips):
 class _ReflowMixin:
     """Checkout: the voice track and re-flow, moments (resolve, retime, place), and time shifts inside shots."""
 
+    bundle: dict[str, Any]  # set by Checkout.__init__
+    fps: float  # set by Checkout.__init__ and Checkout._refresh
+
     _scope: list | None = None  # the changes of the open re-time scope (keep_end only): (film second, seconds, skip ids)
     _orphan_reason: str  # set by Checkout.__init__; declared so this mixin's readers are typed
     _parent_clips: Callable[[], list[dict[str, Any]]]  # defined on _LookupMixin; declared so this mixin's readers are typed

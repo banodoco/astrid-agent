@@ -47,6 +47,8 @@ class _EditMixin:
     """Checkout: structural edits (add, cuts, notes, ripple), slots and stand-ins, assets and beats."""
 
     _orphan_reason: str  # set by Checkout.__init__; declared so this mixin's readers are typed
+    bundle: dict[str, Any]  # set by Checkout.__init__
+    fps: float  # set by Checkout.__init__ and Checkout._refresh
     _parent_clips: Callable[[], list[dict[str, Any]]]  # defined on _LookupMixin; declared so this mixin's readers are typed
 
     def add_text(self, text: str, *, at: float, hold: float, track: str = "titles", id: str | None = None) -> Clip:
