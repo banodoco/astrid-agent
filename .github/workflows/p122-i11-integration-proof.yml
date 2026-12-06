@@ -19,7 +19,6 @@ jobs:
       ASTRID_PYTEST_HARD_EXIT_ON_LEAKED_THREADS: '1'
       PYTHONUNBUFFERED: '1'
       PYTEST_ADDOPTS: -rA
-      I11_RECEIPT: ${{ runner.temp }}/i11-proof
       I11_AGENT: c185e96f6cb369faaa85e8e21f0c8f8f2d2330a6
       I11_AGENT_TREE: a65de5a54d1d3500b7d36d397255bf2fa58d69e6
       I11_RUNTIME: d4274c6be12eda6662d64c164490edc742fdda34
@@ -32,6 +31,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          export I11_RECEIPT="$RUNNER_TEMP/i11-proof"
+          printf 'I11_RECEIPT=%s\n' "$I11_RECEIPT" >> "$GITHUB_ENV"
           mkdir -p "$I11_RECEIPT"
           {
             printf 'run=%s attempt=%s job=%s wrapper=%s ref=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_JOB" "$GITHUB_SHA" "$GITHUB_REF"
