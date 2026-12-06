@@ -330,12 +330,37 @@ jobs:
           as_user python3 "$P/tls.py" "$P" > "$REPORT/tls-server.log" 2>&1 &
           tls=$!
           # Core #2690/7451436221: one readiness-only evidence capture, never create a project.
-          # Same 120s monotonic deadline, same 2s per request, same exact readiness predicates.
+          # Proposal #2690/7452958648: correct only the persisted realm authority source.
+          # Same 120s monotonic deadline, same 2s per request, original guards plus ownership checks.
           date +%s%N > "$REPORT/readiness-start.ns"
           if as_user python3 - "$P" <<'PY' | tee "$REPORT/readiness.json"
-          import json,sys,time,urllib.request,urllib.error,re
+          import json,sys,time,urllib.request,urllib.error,re,os,stat
           from pathlib import Path
           p=Path(sys.argv[1]); endpoint="http://127.0.0.1:17609"
+          marker_path=p/"program/install.json"
+          # Pinned Service.selection uses install_selection(Path.home(), "linux").
+          # The original as_user sets XDG_DATA_HOME=p/share; no root read or fallback.
+          assert os.geteuid()!=0 and os.environ.get("XDG_DATA_HOME")==str(p/"share")
+          selection_path=Path(os.environ["XDG_DATA_HOME"])/"astrid-install.json"
+          catalog_path=p/"data/runtime/catalog.json"
+          authority_paths={"install_marker":marker_path,"service_selection":selection_path,"catalog":catalog_path}
+          def read_owned_json(path):
+              assert path.parent.resolve(strict=True)==path.parent
+              fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+              with os.fdopen(fd,"r",encoding="utf-8") as f:
+                  st=os.fstat(f.fileno())
+                  assert stat.S_ISREG(st.st_mode) and st.st_uid==os.geteuid()
+                  value=json.load(f)
+              assert isinstance(value,dict)
+              return value
+          def authority_file_state(path):
+              result={"path":str(path),"expected_uid":os.geteuid()}
+              try:
+                  st=path.lstat()
+                  result.update({"exists":True,"regular":stat.S_ISREG(st.st_mode),"symlink":stat.S_ISLNK(st.st_mode),
+                                 "uid":st.st_uid,"gid":st.st_gid,"mode":oct(st.st_mode),"size":st.st_size,"mtime_ns":st.st_mtime_ns})
+              except OSError as exc: result.update({"exists":False if isinstance(exc,FileNotFoundError) else None,"stat_error":error(exc)})
+              return result
           opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
           def get(path):
               return json.load(opener.open(urllib.request.Request(endpoint+path,headers={"Origin":"https://astrid.haus"}),timeout=2))
@@ -345,7 +370,7 @@ jobs:
               if isinstance(exc,OSError): row["errno"]=exc.errno
               if isinstance(exc,urllib.error.URLError): row["reason_type"]=type(exc.reason).__name__; row["reason_errno"]=getattr(exc.reason,"errno",None)
               if isinstance(exc,json.JSONDecodeError): row.update({"message":exc.msg,"line":exc.lineno,"column":exc.colno})
-              if isinstance(exc,KeyError): row["key"]=exc.args[0] if exc.args and exc.args[0] in ("door_endpoint","status","runtime_instance_id","identity","realm_id","active_realm","services") else "[redacted]"
+              if isinstance(exc,KeyError): row["key"]=exc.args[0] if exc.args and exc.args[0] in ("door_endpoint","status","runtime_instance_id","identity","realm_id","active_realm","services","owner","managed_by","program_root","data_root","realm_root","selected_realm_id","realms") else "[redacted]"
               return row
           def scalar(value):
               if value is None or type(value) in (bool,int): return value
@@ -357,11 +382,32 @@ jobs:
           def identity(value):
               if not isinstance(value,dict): return scalar(value)
               return {k:scalar(value.get(k)) for k in ("release","managed_by")} | {"extra_key_count":len(set(value)-{"release","managed_by"})}
+          def valid_realm(value):
+              return isinstance(value,str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}",value) is not None
+          def safe_root(value):
+              if isinstance(value,str):
+                  if value in (str(p/"program"),str(p/"data")): return value
+                  candidate=Path(value)
+                  if candidate.parent==p/"data/runtime/realms" and valid_realm(candidate.name) and value==str(candidate): return value
+              return "[redacted]" if value is not None else None
+          def catalog_rows(value):
+              rows=value["realms"]
+              assert isinstance(rows,list) and all(isinstance(row,dict) for row in rows)
+              return [row for row in rows if row.get("realm_id")==value["selected_realm_id"]]
           def project(value,kind):
               if not isinstance(value,dict): return {"shape":type(value).__name__}
-              keys={"discovery":("runtime_instance_id","active_realm","pid"),"health":("status","runtime_instance_id"),"realm":("realm_id",),"selection":("realm_id",)}[kind]
+              if kind=="catalog":
+                  selected=value.get("selected_realm_id")
+                  rows=value.get("realms")
+                  matches=[row for row in rows if isinstance(row,dict) and row.get("realm_id")==selected] if isinstance(rows,list) else []
+                  return {"selected_realm_id":scalar(selected),"realm_count":len(rows) if isinstance(rows,list) else None,
+                          "selected_rows":[{"realm_id":scalar(row.get("realm_id")),"data_root":safe_root(row.get("data_root"))} for row in matches]}
+              keys={"discovery":("runtime_instance_id","active_realm","pid"),"health":("status","runtime_instance_id"),"realm":("realm_id",),
+                    "install_marker":("owner","managed_by"),"service_selection":("owner","managed_by","realm_id","uninstalled")}[kind]
               result={k:scalar(value.get(k)) for k in keys}
-              if kind in ("discovery","health"): result["identity"]=identity(value.get("identity"))
+              if kind in ("discovery","health","service_selection"): result["identity"]=identity(value.get("identity"))
+              if kind in ("install_marker","service_selection"):
+                  result.update({k:safe_root(value.get(k)) for k in ("program_root","data_root","realm_root")})
               if kind=="discovery": result.update({k:url(value.get(k)) for k in ("endpoint","door_endpoint")})
               if kind=="health":
                   services=value.get("services")
@@ -394,7 +440,8 @@ jobs:
                   return True
               observe(name,asserted)
           def retain(ready,files):
-              evidence={"attempts":attempts,"ready":ready,"last_predicates":last,"last_errors":last_error,"ready_file":files,"captured_ns":time.time_ns()}
+              evidence={"attempts":attempts,"ready":ready,"last_predicates":last,"last_errors":last_error,"ready_file":files,"captured_ns":time.time_ns(),
+                        "authority_files":{name:authority_file_state(path) for name,path in authority_paths.items()}}
               target=p/"readiness-evidence.json"
               tmp=target.with_suffix(".tmp")
               tmp.write_text(json.dumps(evidence,sort_keys=True,indent=2)+"\n")
@@ -405,11 +452,24 @@ jobs:
               d=observe("discovery",lambda:json.loads((p/"data/runtime/discovery.json").read_text()),lambda x:project(x,"discovery"))
               h=observe("health",lambda:get("/api/runtime/v1/health"),lambda x:project(x,"health"))
               r=observe("realm",lambda:get("/api/runtime/v1/realm"),lambda x:project(x,"realm"))
-              selection=observe("selection",lambda:json.loads((p/"program/install.json").read_text()),lambda x:project(x,"selection"))
+              marker=observe("install_marker",lambda:read_owned_json(marker_path),lambda x:project(x,"install_marker"))
+              service_selection=observe("service_selection",lambda:read_owned_json(selection_path),lambda x:project(x,"service_selection"))
+              catalog=observe("catalog",lambda:read_owned_json(catalog_path),lambda x:project(x,"catalog"))
               check("door_endpoint",lambda:d["door_endpoint"]==endpoint,("discovery",))
               check("health_identity",lambda:h["status"]=="ok" and h["runtime_instance_id"]==d["runtime_instance_id"],("health","discovery"))
               check("install_identity",lambda:d["identity"]==h["identity"]=={"release":16,"managed_by":"pinokio"},("discovery","health"))
-              check("realm_identity",lambda:r["realm_id"]==d["active_realm"]==selection["realm_id"],("realm","discovery","selection"))
+              check("marker_owner",lambda:marker["owner"]=="haus.astrid.runtime",("install_marker",))
+              check("marker_data_root",lambda:marker["data_root"]==str(p/"data"),("install_marker",))
+              check("marker_manager",lambda:marker["managed_by"]=="pinokio",("install_marker",))
+              check("selection_owner",lambda:service_selection["owner"]==marker["owner"]=="haus.astrid.runtime",("service_selection","install_marker"))
+              check("selection_roots",lambda:service_selection["program_root"]==str(p/"program") and service_selection["data_root"]==marker["data_root"]==str(p/"data"),("service_selection","install_marker"))
+              check("selection_manager",lambda:service_selection["managed_by"]==marker["managed_by"]=="pinokio" and not service_selection.get("uninstalled",False),("service_selection","install_marker"))
+              check("selection_identity",lambda:service_selection["identity"]==d["identity"]==h["identity"]=={"release":16,"managed_by":"pinokio"},("service_selection","discovery","health"))
+              check("selection_realm_root",lambda:valid_realm(service_selection["realm_id"]) and service_selection["realm_root"]==str(p/"data/runtime/realms"/service_selection["realm_id"]),("service_selection",))
+              # Three independently read operands, never derive one from another or the catalog.
+              check("realm_identity",lambda:r["realm_id"]==d["active_realm"]==service_selection["realm_id"],("realm","discovery","service_selection"))
+              check("catalog_selection",lambda:catalog["selected_realm_id"]==service_selection["realm_id"],("catalog","service_selection"))
+              check("catalog_root",lambda:len(catalog_rows(catalog))==1 and catalog_rows(catalog)[0]["data_root"]==service_selection["realm_root"],("catalog","service_selection"))
               check("pack_host_running",lambda:any(s.get("name")=="pack-host" and s.get("state")=="running" for s in h["services"]),("health",))
               check("ready_file_exists",lambda:(p/"data/runtime/generic-host.ready.json").is_file())
               ready=all(x["ok"] for x in last.values())
