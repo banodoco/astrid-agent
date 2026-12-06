@@ -714,3 +714,51 @@ def test_exact_chunk_still_recipes_compile(name, frames, holds, tmp_path, monkey
     assert not any(node["class_type"] == "MiniMaxH3AddGuide" for node in graph.values())
     assert any(node["class_type"] == "SamplerCustomAdvanced" for node in graph.values())
     assert describe_capabilities()["place"]["limits"]["timeline_image_frame"]["status"] == "compiles"
+
+
+@pytest.mark.parametrize(("name", "frames"), [
+    ("guided-end", [23]),
+    ("soft-keyframe", [5, 17]),
+])
+def test_timed_guide_recipes_fill_dry_run_and_compile(name, frames, tmp_path, monkeypatch):
+    from astrid.core.generation.templates import fill, find
+
+    first, second = tmp_path / "first.png", tmp_path / "second.png"
+    Image.new("RGB", (64, 64), "red").save(first)
+    Image.new("RGB", (64, 64), "blue").save(second)
+    assets = {"first": str(first), "second": str(second)}
+    values = {"duration": 1, "prompt": "A bicycle rolls along a wall.",
+              "end_image": "second", "first_image": "first", "first_frame": 5,
+              "second_image": "second", "second_frame": 17}
+    template = find(f"h3:{name}")
+    request = fill(template, [hole["name"] + "=" + json.dumps(values[hole["name"]])
+                              for hole in template["template"]["holes"]])
+    assert len(request["media"]) == len(frames)
+    assert all(row["role"] == "guide" for row in request["media"])
+    if name == "guided-end":
+        assert request["media"][0]["at"] == -1
+    path = tmp_path / "request.json"
+    path.write_text(json.dumps(request))
+    observed = {}
+    real_build = entries.build_entry
+
+    def capture(*args, **kwargs):
+        built = real_build(*args, **kwargs)
+        observed["graph"] = built["workflow"].compile("api", run_inputs=built["bindings"])
+        return built
+
+    monkeypatch.setattr(entries, "build_entry", capture)
+    result = generate.video(entry="h3", placement="runpod", dry_run=True,
+                            request=str(path), asset_map=assets)
+    assert result["status"] == "ready" and result["issues"] == [] and result["fixes"] == [], result
+    graph = observed["graph"]
+    guides = [(node_id, node["inputs"]) for node_id, node in graph.items()
+              if node["class_type"] == "MiniMaxH3AddGuide"]
+    assert [inputs["frame_idx"] for _, inputs in guides] == frames
+    assert all(graph[inputs["image"][0]]["class_type"] == "LoadImage"
+               for _, inputs in guides)
+    if name == "soft-keyframe":
+        assert guides[0][1]["image"] != guides[1][1]["image"]
+        assert guides[1][1]["positive"][0] == guides[0][0]
+        assert guides[1][1]["latent"] == guides[0][1]["latent"]
+    assert entries.describe_entry("h3")["capabilities"]["guide"]["params"]["role"]["status"] == "compiles"
