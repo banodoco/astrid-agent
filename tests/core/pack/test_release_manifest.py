@@ -373,6 +373,31 @@ def test_release_companion_disable_tombstone_survives_reconcile_rollback_and_exp
     assert ("builtin_host", "companion_b", "removed") in result.default_addons.skipped
     assert ("ordinary_host", "companion_b", "removed") in result.default_addons.skipped
     assert read_group(root).removals == ("companion_b",)
+    # Neither a declined explicit re-add nor an interrupted re-add may
+    # consume the tombstone or alter any other member of the live collection.
+    from tests.core.pack.test_transaction import tree_snapshot
+
+    before_readd = tree_snapshot(root)
+    previews = []
+    with pytest.raises(PackInstallError) as declined:
+        install_group(source=repo.bare, revision=repo.commit, packs={"companion_b": "companion_b"},
+                      packs_root=root, python_packages={}, origin="user",
+                      consent=lambda preview: previews.append(preview) or False, **context)
+    assert declined.value.code == "user_cancelled"
+    assert len(previews) == 1
+    assert tree_snapshot(root) == before_readd
+    assert read_group(root).removals == ("companion_b",)
+
+    def interrupt(phase):
+        if phase == "before_swap":
+            raise RuntimeError("fixture interrupted explicit re-add")
+
+    with pytest.raises(RuntimeError, match="fixture interrupted explicit re-add"):
+        install_group(source=repo.bare, revision=repo.commit, packs={"companion_b": "companion_b"},
+                      packs_root=root, python_packages={}, origin="user",
+                      boundary=interrupt, **context)
+    assert tree_snapshot(root) == before_readd
+    assert read_group(root).removals == ("companion_b",)
     # A deliberate explicit add, not an automatic companion, clears the opt-out.
     install_group(source=repo.bare, revision=repo.commit, packs={"companion_b": "companion_b"},
                   packs_root=root, python_packages={}, origin="user", **context)

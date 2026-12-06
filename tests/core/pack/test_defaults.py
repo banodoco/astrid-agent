@@ -372,3 +372,27 @@ def test_h3_nkd_default_selection_and_opt_out():
     result = select_default_addons(**{**args, "approved_pins": {}, "staged": {}})
     assert result.pack_ids == ()
     assert result.skipped == (("h3_av", "h3_nkd_steering", "missing_approved_pin"),)
+
+
+def test_default_addon_selection_shared_tombstone_does_not_require_staging():
+    from astrid.core.pack.defaults import select_default_addons
+
+    hosts = {
+        "builtin_host": _companion_manifest("builtin_host", "removed_toolkit"),
+        "ordinary_host": _companion_manifest("ordinary_host", "removed_toolkit", "retained_toolkit"),
+    }
+    pins = _companion_pins("removed_toolkit", "retained_toolkit")
+    # The removed companion is still approved, but need not be staged.
+    staged = {"retained_toolkit": (_companion_manifest("retained_toolkit"), pins["retained_toolkit"])}
+    result = select_default_addons(
+        requested=("ordinary_host",), hosts=hosts, approved_pins=pins, staged=staged,
+        source=pins["retained_toolkit"]["repo"], revision=pins["retained_toolkit"]["commit"],
+        origin="default", installed_origins={"builtin_host": "core"},
+        removed=frozenset({"removed_toolkit"}),
+    )
+    assert result.pack_ids == ("ordinary_host", "retained_toolkit")
+    assert result.skipped == (
+        ("builtin_host", "removed_toolkit", "removed"),
+        ("ordinary_host", "removed_toolkit", "removed"),
+    )
+    assert result.soft_cycles == ()

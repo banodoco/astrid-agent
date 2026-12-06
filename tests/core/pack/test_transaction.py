@@ -3490,3 +3490,80 @@ def test_companion_build_planner_may_not_replace_frozen_root_inputs(repo, packs_
     assert seen == ["plan"]
     assert read_group(packs_root).revision == 0
     assert not read_group(packs_root).paths
+
+
+def test_soft_companion_tombstone_survives_group_reconcile_rollback_and_explicit_readd(
+        repo, packs_root, tmp_path, monkeypatch):
+    from astrid.core.pack import transaction
+
+    core = tmp_path / "bundled"
+    core.mkdir()
+    install(repo, packs_root, core_root=core, refresh=accepted_refresh)
+    unrelated = {pack_id: tree_snapshot(packs_root / pack_id) for pack_id in GROUP}
+    roots = {"ordinary_host": "ordinary_host", "second_host": "second_host"}
+    for pack_id in (*roots, "toolkit"):
+        folder = repo.work / pack_id
+        folder.mkdir()
+        text = manifest(pack_id, ("ordinary_host",) if pack_id == "toolkit" else ())
+        if pack_id in roots:
+            text += "default_addons: [toolkit]\n"
+        (folder / "pack.yaml").write_text(text, encoding="utf-8")
+    repo.publish()
+    pins = {
+        pack_id: {"repo": str(repo.bare), "commit": repo.commit, "digest_rule": "pack-tree-v1",
+                  "digest": pack_digest(repo.work / pack_id)}
+        for pack_id in (*roots, "toolkit")
+    }
+    options = dict(source=repo.bare, revision=repo.commit, packs_root=packs_root,
+                   python_packages={}, core_root=core, approved_pins=pins,
+                   expected_digests={i: pin["digest"] for i, pin in pins.items()},
+                   release_pins={i: {"commit": pin["commit"], "digest": pin["digest"]}
+                                 for i, pin in pins.items()}, refresh=accepted_refresh)
+
+    first = install_group(packs=roots, origin="default", intent="defaults",
+                          reconcile_defaults=True, **options)
+    assert first.default_addons.pack_ids == ("ordinary_host", "second_host", "toolkit")
+    assert read_pin(first.paths["toolkit"] / "PIN")["origin"] == "default"
+    assert read_group(packs_root).removals == ()
+    install_group(source=repo.bare, packs={}, packs_root=packs_root, python_packages={},
+                  core_root=core, remove=("toolkit",), refresh=accepted_refresh)
+    assert read_group(packs_root).removals == ("toolkit",)
+    assert not (packs_root / "toolkit").exists()
+
+    # Roll back the removal itself: the retired generation contains toolkit,
+    # but current user choice must win over the historical bytes.
+    transaction.rollback_group(packs_root=packs_root, core_root=core, refresh=accepted_refresh)
+    assert read_group(packs_root).removals == ("toolkit",)
+    assert not (packs_root / "toolkit").exists()
+
+    calls = []
+    fetch = transaction._fetch_tree
+
+    def observed(work, source, revision, subpath, stage, provenance=None):
+        calls.append(subpath)
+        return fetch(work, source, revision, subpath, stage, provenance)
+
+    monkeypatch.setattr(transaction, "_fetch_tree", observed)
+    reconciled = install_group(packs=roots, origin="default", intent="defaults",
+                               reconcile_defaults=True, **options)
+    assert reconciled.default_addons.pack_ids == ("ordinary_host", "second_host")
+    assert reconciled.default_addons.skipped == (
+        ("ordinary_host", "toolkit", "removed"), ("second_host", "toolkit", "removed"),
+    )
+    assert calls == ["ordinary_host", "second_host"]
+    assert set(reconciled.paths) == set(GROUP) | set(roots)
+    assert read_group(packs_root).removals == ("toolkit",)
+
+    # Explicitly requesting the companion, not following a host's soft link,
+    # clears the existing removal and gives the pack user provenance.
+    restored = install_group(packs={"toolkit": "toolkit"}, origin="user", **options)
+    assert read_group(packs_root).removals == ()
+    assert read_pin(restored.paths["toolkit"] / "PIN")["origin"] == "user"
+    toolkit_bytes = tree_snapshot(restored.paths["toolkit"])
+    final = install_group(packs=roots, origin="default", intent="defaults",
+                          reconcile_defaults=True, **options)
+    assert set(final.paths) == set(GROUP) | set(roots) | {"toolkit"}
+    assert "toolkit" not in final.default_addons.pack_ids
+    assert tree_snapshot(final.paths["toolkit"]) == toolkit_bytes
+    assert read_group(packs_root).removals == ()
+    assert {pack_id: tree_snapshot(final.paths[pack_id]) for pack_id in GROUP} == unrelated
