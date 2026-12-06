@@ -2,7 +2,7 @@
 name: ER-P1a single audio seam proof
 on:
   push:
-    branches: ["proof/94/ER-P1a-audio-61941b79"]
+    branches: ["proof/94/ER-P1a-merged-2ed2daad"]
     paths: [".github/workflows/er-p1a-audio-proof.yml"]
 permissions:
   contents: read
@@ -24,10 +24,10 @@ jobs:
       - name: Check out immutable ER-P1a candidate
         uses: actions/checkout@v4
         with:
-          ref: 8726bfd342d6e1290133adabc774e1fd1cd2701c
+          ref: 2ed2daad3a352af6831484dc3b0d5161aa26511d
           persist-credentials: false
       - name: Verify exact candidate
-        run: test "$(git rev-parse HEAD)" = "8726bfd342d6e1290133adabc774e1fd1cd2701c"
+        run: test "$(git rev-parse HEAD)" = "2ed2daad3a352af6831484dc3b0d5161aa26511d"
 
       - name: Resolve launcher ref
         id: launcher-ref
@@ -251,7 +251,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "8726bfd342d6e1290133adabc774e1fd1cd2701c"
+          test "$(git rev-parse HEAD)" = "2ed2daad3a352af6831484dc3b0d5161aa26511d"
           unset RUNPOD_API_KEY RUNPOD_AI_API_KEY RUNPOD_HTTPS_TOKEN ASTRID_TESTS_ALLOW_LIVE_RUNPOD
           export ER_P1A_RECEIPT="$RUNNER_TEMP/er-p1a-receipt"
           mkdir -p "$ER_P1A_RECEIPT" "$RUNNER_TEMP/er-p1a-observer"
@@ -337,7 +337,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: er-p1a-audio-8726bfd3-${{ github.run_id }}
+          name: er-p1a-audio-2ed2daad-${{ github.run_id }}
           path: ${{ runner.temp }}/er-p1a-receipt/
           if-no-files-found: warn
           retention-days: 7
