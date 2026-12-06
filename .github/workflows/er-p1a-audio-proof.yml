@@ -24,10 +24,10 @@ jobs:
       - name: Check out immutable ER-P1a candidate
         uses: actions/checkout@v4
         with:
-          ref: 61941b7998095a5b350b877aabc4d9ce4bfd63ac
+          ref: 8726bfd342d6e1290133adabc774e1fd1cd2701c
           persist-credentials: false
       - name: Verify exact candidate
-        run: test "$(git rev-parse HEAD)" = "61941b7998095a5b350b877aabc4d9ce4bfd63ac"
+        run: test "$(git rev-parse HEAD)" = "8726bfd342d6e1290133adabc774e1fd1cd2701c"
 
       - name: Resolve launcher ref
         id: launcher-ref
@@ -251,7 +251,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "61941b7998095a5b350b877aabc4d9ce4bfd63ac"
+          test "$(git rev-parse HEAD)" = "8726bfd342d6e1290133adabc774e1fd1cd2701c"
           unset RUNPOD_API_KEY RUNPOD_AI_API_KEY RUNPOD_HTTPS_TOKEN ASTRID_TESTS_ALLOW_LIVE_RUNPOD
           export ER_P1A_RECEIPT="$RUNNER_TEMP/er-p1a-receipt"
           mkdir -p "$ER_P1A_RECEIPT" "$RUNNER_TEMP/er-p1a-observer"
@@ -260,6 +260,34 @@ jobs:
             printf '%s %s\n' "$src" "$(git -C "$src" rev-parse HEAD)"
           done > "$ER_P1A_RECEIPT/dependencies.txt"
           git diff --exit-code HEAD -- astrid tests
+          # One approved public CDN fetch, runner-local only. Verify both stock locks
+          # and the actual bytes before starting pytest; do not cache or upload weights.
+          python - <<'PY' > "$ER_P1A_RECEIPT/checkpoint.lock.txt"
+          import json
+          from pathlib import Path
+          expected = ("stt/whisper/large-v3-turbo.pt", 1617941637,
+                      "aff26ae408abcba5fbf8813c21e62b0941638c5f6eebfb145be0c9839262a19a",
+                      "https://openaipublic.azureedge.net/main/whisper/models/aff26ae408abcba5fbf8813c21e62b0941638c5f6eebfb145be0c9839262a19a/large-v3-turbo.pt")
+          for pack in ("runpod", "vibecomfy"):
+              path = Path("astrid/packs") / pack / "models.lock.json"
+              rows = [r for r in json.loads(path.read_text())["models"] if r["destination"] == expected[0]]
+              assert len(rows) == 1, str(path)
+              row = rows[0]
+              assert tuple(row[k] for k in ("destination", "bytes", "sha256", "url")) == expected, str(path)
+              print(path, *expected)
+          PY
+          cat "$ER_P1A_RECEIPT/checkpoint.lock.txt"
+          checkpoint="$RUNNER_TEMP/er-p1a-verified-model/large-v3-turbo.pt"
+          mkdir -p "$(dirname "$checkpoint")"
+          curl --fail --silent --show-error --proto '=https' --max-time 900 --max-filesize 1617941637 \
+            --output "$checkpoint.partial" 'https://openaipublic.azureedge.net/main/whisper/models/aff26ae408abcba5fbf8813c21e62b0941638c5f6eebfb145be0c9839262a19a/large-v3-turbo.pt'
+          actual_size="$(stat -c %s "$checkpoint.partial")"
+          actual_sha="$(sha256sum "$checkpoint.partial" | cut -d' ' -f1)"
+          printf 'bytes=%s\nsha256=%s\n' "$actual_size" "$actual_sha" | tee "$ER_P1A_RECEIPT/checkpoint.actual.txt"
+          test "$actual_size" = 1617941637
+          test "$actual_sha" = 'aff26ae408abcba5fbf8813c21e62b0941638c5f6eebfb145be0c9839262a19a'
+          mv "$checkpoint.partial" "$checkpoint"
+          export ASTRID_TEST_TRANSCRIPT_CHECKPOINT="$checkpoint"
           cat > "$RUNNER_TEMP/er-p1a-observer/er_p1a_observe.py" <<'PY'
           """Read-only diagnostic observer; no change to assertions, return values, or candidate files."""
           import os
@@ -309,7 +337,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: er-p1a-audio-61941b79-${{ github.run_id }}
+          name: er-p1a-audio-8726bfd3-${{ github.run_id }}
           path: ${{ runner.temp }}/er-p1a-receipt/
           if-no-files-found: warn
           retention-days: 7
