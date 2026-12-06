@@ -1877,12 +1877,12 @@ def _v2_mask_schedule(
         ]
         if uncovered_preservation:
             raise MaskScheduleError(
-                f"native-v2 {stream} preservation requires an authoritative {stream} baseline"
+                f"{stream} preserve edit has no source {stream} coverage; keep it within the source interval or remove the preserve edit."
             )
         for interval in preserved_edits:
             if interval_difference(interval, generated_edits) != [interval]:
                 raise MaskScheduleError(
-                    f"native-v2 {stream} generate/preserve intervals overlap"
+                    f"{stream} generate and preserve edits overlap; separate their intervals."
                 )
         generated = merge_intervals(
             [
