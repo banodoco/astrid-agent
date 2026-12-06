@@ -377,7 +377,7 @@ def test_no_production_render_run_references_outside_allowlist() -> None:
     )
 
 
-@pytest.mark.parametrize("scanner", ["rg", "python"])
+@pytest.mark.parametrize("scanner", [pytest.param("rg", marks=pytest.mark.ripgrep), "python"])
 @pytest.mark.parametrize(
     "mutation, expected_matches, expected_violations",
     [
@@ -447,8 +447,18 @@ def test_documented_render_refs_remain_narrow(
             raise FileNotFoundError("rg")
 
         monkeypatch.setattr(subprocess, "run", missing_ripgrep)
-    elif shutil.which("rg") is None:
-        pytest.skip("actual ripgrep scanner is unavailable on this host")
+    else:
+        assert shutil.which("rg") is not None, "ripgrep is required for the rg controls"
+        actual_run = subprocess.run
+
+        def require_ripgrep(argv, **kwargs):
+            assert argv[0] == "rg"
+            try:
+                return actual_run(argv, **kwargs)
+            except FileNotFoundError as exc:
+                raise AssertionError("actual ripgrep scanner could not execute") from exc
+
+        monkeypatch.setattr(subprocess, "run", require_ripgrep)
 
     matches = _run_grep(_RENDER_RUN_REF, _SPAWN_GLOBS)
     assert len(matches) == expected_matches
