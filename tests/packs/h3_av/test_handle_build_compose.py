@@ -319,6 +319,7 @@ class _BridgeProjectMedia:
 @pytest.mark.parametrize("repeated", [False, True])
 def test_bridge_digest_handles_reach_public_build_and_exact_av_finish(tmp_path, monkeypatch, repeated):
     from astrid.core.generation import entries
+    from astrid.core.generation.local_job import _admit_local_build
     from astrid.packs.h3_av.shared.compose import _decode_exact_pcm, _decoded_rgb
     from astrid.sdk import generation
     from tests.packs.h3_av.test_native_v2_contract import _bridge_prepared_fixture
@@ -367,6 +368,10 @@ def test_bridge_digest_handles_reach_public_build_and_exact_av_finish(tmp_path, 
         assert api["bridge_context"]["class_type"] == "MiniMaxH3MaskedAVBridge"
         assert api["bridge_assemble_audio"]["class_type"] == "MiniMaxH3AssembleBridgeAudio"
         assert compiled["capabilities"]["bridge_context"]["delivered_frames"] == 273
+        job["execution_context"] = _admit_local_build(
+            built["transport"].build_commitment,
+            task="h3-bridge-task", attempt="h3-bridge-attempt",
+        )
         finished = entries.engine_table()["comfyui"].finish(job, [str(generated)])
         observed["verification"] = json.loads((job_dir / "h3/verify.json").read_text())
         return finished
@@ -398,6 +403,7 @@ def test_bridge_digest_handles_reach_public_build_and_exact_av_finish(tmp_path, 
 
 def test_native_insert_digest_handle_reaches_build_and_exact_av_delivery(tmp_path, monkeypatch):
     from astrid.core.generation import entries
+    from astrid.core.generation.local_job import _admit_local_build
     from astrid.sdk import generation
     from astrid.packs.h3_av.shared.compose import _decoded_rgb, _decode_exact_pcm
     from tests.packs.h3_av.test_native_v2_contract import _native_insert_exact_av
@@ -440,6 +446,10 @@ def test_native_insert_digest_handle_reaches_build_and_exact_av_delivery(tmp_pat
         admission["prepared_source"] = Path(built["assets"]["source_video"])
         assert admission["prepared_source"].is_file()
         engine = entries.engine_table()["comfyui"]
+        job["execution_context"] = _admit_local_build(
+            built["transport"].build_commitment,
+            task="h3-insert-task", attempt="h3-insert-attempt",
+        )
         finished = engine.finish(job, [str(generated)])
         assert finished and Path(finished[0]).is_file()
         admission["verification"] = json.loads((job_dir / "h3" / "verify.json").read_text())
