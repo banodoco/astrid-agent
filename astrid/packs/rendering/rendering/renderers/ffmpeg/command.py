@@ -282,8 +282,15 @@ def build_filter_graph(
                    and clip_end_frame(overlay_clips[0], fps) == cursor
                    and visual_tracks and overlay_clips[0].get("track") == visual_tracks[0]
                    and registry["assets"][str(overlay_clips[0]["asset"])].get("resolution") == f"{width}x{height}")))
+    # An element window is ProRes 4444 with alpha. The single-spine path below drops alpha
+    # (whatever RGB sits under a transparent pixel would show), so a timeline with one is
+    # composed over black on the layered path, which keeps the alpha.
+    from astrid.packs.rendering.rendering.renderers.ffmpeg.elements import INTERMEDIATE_PREFIX
+    if any(str(clip.get("asset", "")).startswith(INTERMEDIATE_PREFIX) for clip in all_visual):
+        legacy = False
     if not legacy:
         copy_video_input = None
+    layered_spine = copy_video_input is None and not legacy
     if copy_video_input is None and not legacy:
         duration = max(clip_end_frame(c, fps) for c in all_visual) / fps
         filters.append(f"color=c=black:s={width}x{height}:r={fps}:d={duration:.6f},format=rgba[layer0]")
@@ -314,7 +321,7 @@ def build_filter_graph(
                 layer += 1
                 spine = f"layer{layer}"
         if not inputs.text_overlays:
-            filters.append(f"[{spine}]format=yuv420p,{_COLOUR_FRAMES}[vout]")
+            filters.append(f"[{spine}]{_RGB_TO_TV_709},format=yuv420p,{_COLOUR_FRAMES}[vout]")
     elif copy_video_input is None:
         for index, clip in enumerate(video_clips):
             inp = asset_index[str(clip["asset"])]
@@ -365,15 +372,16 @@ def build_filter_graph(
                     f"d={overlay.fade_out:.6f}:alpha=1"
                 )
             filters.append(",".join(steps) + f"[ov{k}]")
-            spine_out = (
-                "vout" if k == len(inputs.text_overlays) - 1 else f"vout{k + 1}"
-            )
+            last = k == len(inputs.text_overlays) - 1
+            spine_out = ("vlayered" if layered_spine else "vout") if last else f"vout{k + 1}"
             filters.append(
                 f"[{spine}][ov{k}]overlay=0:0:"
                 f"enable='between(t,{overlay.at:.6f},{overlay.end:.6f})':"
                 f"format=auto[{spine_out}]"
             )
             spine = spine_out
+        if layered_spine and inputs.text_overlays:
+            filters.append(f"[{spine}]{_RGB_TO_TV_709},format=yuv420p,{_COLOUR_FRAMES}[vout]")
 
     audio_labels: list[str] = []
     cursor = 0
@@ -484,6 +492,9 @@ _COLOUR_SCALE = "out_color_matrix=bt709:out_range=tv"
 # FFmpeg 7+ takes the colour description of the encoded stream from the frames, not from the -color_* output
 # options (only the matrix survives the scale above), so the frames carry the whole description too.
 _COLOUR_FRAMES = "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
+# The layered spine is RGBA: convert it to BT.709 limited range explicitly, as the single-spine
+# path's scale does, or the encoder's own conversion uses BT.601 under BT.709 tags.
+_RGB_TO_TV_709 = f"scale={_COLOUR_SCALE}"
 _COLOUR_TAGS = ("-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv")
 
 
