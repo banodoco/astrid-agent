@@ -648,6 +648,12 @@ def _probe(session, request):
     except Exception as exc:  # noqa: BLE001 - unattributable probes retain their lease
         details = getattr(exc, "details", None)
         if _uncertain_wire_failure(exc, body) is None and isinstance(details, dict) and details:
+            if details.get("outcome") == "refused":
+                # Keep the verified terminal error distinct from a successful JSON
+                # preview, including its original diagnostic message and code.
+                return ("refused", {"code": getattr(exc, "code", "conflict"),
+                                    "message": str(getattr(exc, "message", exc)),
+                                    "details": copy.deepcopy(details)})
             return exc.details
         raise SavedRetryOutcomeUnknown(exc) from exc
     if (not isinstance(data, dict)
@@ -819,8 +825,14 @@ def retry(timeline, ref, fn=None, *, overwrite=False):
     if overwrite and fn is None:
         raise ValueError("overwrite requires the original edit function")
     failure = record.get("failure") or {}
-    if ((failure.get("details") or {}).get("status") in {"refused", "invalid"}
-            and (record.get("origin") != "function" or fn is None)):
+    details = failure.get("details") or {}
+    from astrid.sdk.workspace_client import WorkspaceClientError
+    terminal = isinstance(details, dict) and (
+        ("outcome" not in details and details.get("status") in {"refused", "invalid"})
+        or (details.get("outcome") == "refused"
+            and _uncertain_wire_failure(WorkspaceClientError(
+                0, failure.get("code", "conflict"), failure.get("message", "refused"), details), {}) is None))
+    if terminal and (record.get("origin") != "function" or fn is None):
         result = _refused(record, failure, failure)
         if record.get("origin") == "function":
             result["summary"] += " The original edit function is needed to re-run this saved edit."
@@ -881,6 +893,10 @@ def retry(timeline, ref, fn=None, *, overwrite=False):
     request = _request(record, part)
     record, lease_token = _acquire_saved_lease(timeline.session, path, record, "probe")
     data = _probe(timeline.session, request)
+    if isinstance(data, tuple) and len(data) == 2 and data[0] == "refused":
+        failure = data[1]
+        return _complete_saved_lease(timeline.session, path, record, lease_token,
+                                     _refused(record, failure, failure["details"]))
     if not isinstance(data, dict):
         raise SavedRetryOutcomeUnknown()
     details = data.get("details", data) if isinstance(data, dict) else {}

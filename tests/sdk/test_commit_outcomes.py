@@ -111,10 +111,21 @@ def test_typed_movement_requires_distinct_complete_head_pair():
     body = {'base_revision_id': 'r0', 'base_publication_id': 'p0'}
     def failure(current):
         return WorkspaceClientError(409, 'conflict', 'moved',
-                                    {'status': 'conflict', 'outcome': 'moved', 'current': current})
+                                    {'status': 'conflict', 'outcome': 'moved',
+                                     'base': {'revision_id': 'r0', 'publication_id': 'p0'},
+                                     'current': current})
     assert _uncertain_wire_failure(failure({'revision_id': 'r0', 'publication_id': 'p0', 'extra': 1}), body) == 'unknown'
     assert _uncertain_wire_failure(failure({'revision_id': 'r1'}), body) == 'unknown'
     assert _uncertain_wire_failure(failure({'revision_id': 'r1', 'publication_id': 'p1'}), body) is None
+    missing = WorkspaceClientError(409, 'conflict', 'moved', {
+        'status': 'conflict', 'outcome': 'moved',
+        'current': {'revision_id': 'r1', 'publication_id': 'p1'}})
+    assert _uncertain_wire_failure(missing, body) == 'unknown'
+    for outcome in ('refused', 'moved'):
+        details = {'outcome': 'refused'} if outcome == 'refused' else failure(
+            {'revision_id': 'r1', 'publication_id': 'p1'}).details
+        assert _uncertain_wire_failure(
+            WorkspaceClientError(503, 'protocol_error', 'unavailable', details), body) == 'unknown'
 
 
 def test_function_head_busy_replays_without_reevaluation(connected):
@@ -324,6 +335,40 @@ def test_untyped_stored_conflict_does_not_reevaluate(connected):
     assert evaluations == [1]
     assert path.read_bytes() == frozen
 
+    from astrid.sdk.timeline.capture import capture_move
+    from astrid.sdk.timeline.commit_session import _list_steps
+    from astrid.sdk.timeline._common import TimelineEditError
+    first = generated.calls[-1]
+    flight = json.loads(frozen)['flight']
+    assert flight['key'] == first[1] and flight['fence']
+    replacement = capture_move(tl.bundle, 'parent/clip:a', 8)
+
+    def refuse_replacement():
+        live = opened(connected)
+        before = path.read_bytes()
+        state = live.session._state()
+        with pytest.raises(CommitOutcomeUnknown):
+            live.session.submit([replacement], label='replacement',
+                                steps=_list_steps([replacement], 'replacement'),
+                                expected_state=state, base=state['base'])
+        with pytest.raises(TimelineEditError):
+            opened(connected).commit([replacement], label='replacement')
+        assert path.read_bytes() == before
+        assert generated.calls == [first]
+        assert evaluations == [1]
+
+    refuse_replacement()
+    suffix = open_session(connected).queue_move('parent/clip:a', 7)
+    state = json.loads(path.read_bytes())
+    assert state['flight'] == flight
+    assert state['pending'][-1] == suffix
+    refuse_replacement()
+    generated.refusal = None
+    open_session(connected).flush()
+    assert generated.calls[-1] == first
+    state = json.loads(path.read_bytes())
+    assert state['flight'] is None and state['pending'] == [suffix]
+
 
 def test_legacy_same_head_dependency_conflict_keeps_function_flight(connected):
     import copy
@@ -493,7 +538,10 @@ def test_typed_distinct_movement_reevaluates_once(connected, monkeypatch):
         if len(sent) == 1:
             advance(generated, 10)
             raise ApiError(409, 'conflict', 'moved', details={
-                'status': 'conflict', 'outcome': 'moved', 'current': copy.deepcopy(generated.head)})
+                'status': 'conflict', 'outcome': 'moved',
+                'base': {'revision_id': args[2]['base_revision_id'],
+                         'publication_id': args[2]['base_publication_id']},
+                'current': copy.deepcopy(generated.head)})
         return original(*args, **kwargs)
     monkeypatch.setattr(generated, 'commit_timeline', reply)
     def edit(working):
@@ -578,6 +626,43 @@ def _saved_retry_case(connected, monkeypatch, tmp_path):
     assert record['state'] == 'pending' and record['parts'][0]['commands'] == [command]
     assert 'retry_probe' not in record
     return timeline, client, generated, interrupted.pending_id
+
+
+def test_saved_retry_statusless_refusal_recovers_without_another_probe(connected, monkeypatch, tmp_path):
+    import copy
+    from astrid.sdk.timeline import Timeline
+
+    timeline, client, generated, pending_id = _saved_retry_case(connected, monkeypatch, tmp_path)
+    path = timeline.session.outbox.path
+    before = copy.deepcopy(timeline.session.outbox.read()['pending_changes'][pending_id])
+    details = {'outcome': 'refused'}
+    probes = []
+    calls = list(generated.calls)
+
+    def probe(method, route, *, body, headers):
+        assert method == 'POST' and route == '/v1/projects/p/timelines/t/commit'
+        request = json.loads(body)
+        assert request['dry_run'] is True
+        assert request['commands'] == before['parts'][0]['commands']
+        assert headers['Idempotency-Key'].startswith('clash-probe-')
+        assert timeline.session.outbox.read()['pending_changes'][pending_id]['retry_probe']['phase'] == 'probe'
+        probes.append(request)
+        raise ApiError(400, 'protocol_error', 'Malformed JSON', details=details)
+
+    monkeypatch.setattr(generated, '_request', probe, raising=False)
+    result = timeline.retry(pending_id)
+    assert result['status'] == 'refused' and result['data'] == details
+    assert 'Malformed JSON' in result['summary']
+    saved = timeline.session.outbox.read()['pending_changes'][pending_id]
+    marker = saved.pop('retry_probe')
+    assert saved == before and marker['phase'] == 'completed'
+    assert not {'key', 'body', 'probe_key', 'probe_body', 'request'} & set(marker)
+    frozen = path.read_bytes()
+    reopened = Timeline.open('p', 't', client=client)
+    assert reopened.retry(pending_id) == result
+    assert reopened.retry(pending_id) == result
+    assert len(probes) == 1 and path.read_bytes() == frozen
+    assert generated.calls == calls and not generated.accepted
 
 
 def _saved_preview_reply(timeline):

@@ -267,6 +267,12 @@ def _uncertain_wire_failure(exc, body):
         return "unknown"
     if outcome is None:
         return "unknown"
+    http_status = getattr(exc, "status", 0)
+    if outcome in ("refused", "moved") and (type(http_status) is not int
+            or http_status >= 500 or http_status in (401, 408, 429)):
+        return "unknown"
+    if outcome == "moved" and http_status not in (0, 409):
+        return "unknown"
     # R17 cannot attribute authored-guard origin to a provider. A terminal
     # dependency_changed claim therefore cannot release request custody.
     if outcome == "refused" and reason == "dependency_changed":
@@ -284,7 +290,7 @@ def _uncertain_wire_failure(exc, body):
         keys = ("revision_id", "publication_id")
         base = {"revision_id": body.get("base_revision_id"),
                 "publication_id": body.get("base_publication_id")}
-        claimed_base = details.get("base", base)
+        claimed_base = details.get("base")
         if (all(isinstance(base[key], str) and base[key] for key in keys)
                 and isinstance(claimed_base, dict)
                 and all(claimed_base.get(key) == base[key] for key in keys)
@@ -1124,7 +1130,7 @@ class TimelineSession:
                logical_key=None, rationale=None, imports=(), via="python", _retry_lease=None):
         """Freeze an already captured v2 batch, without recapturing its guards.
 
-        A replacement is allowed only after an explicit conflict. Transport
+        A replacement is allowed only after authenticated movement. Transport
         retries use flush(), which retains the entire original request.
         """
         commands = [_native_command(command) for command in commands]
@@ -1151,8 +1157,23 @@ class TimelineSession:
                         raise SavedRetryOutcomeUnknown()
                 pending_identity = _part_identity(saved)
             if state["pending"] or state["flight"] is not None:
-                if state.get("conflict", {}).get("details", {}).get("status") != "conflict":
+                flight = state["flight"]
+                conflict = state.get("conflict")
+                details = conflict.get("details") if isinstance(conflict, dict) else None
+                if (not isinstance(flight, dict) or not isinstance(details, dict)
+                        or details.get("status") != "conflict"):
                     raise TimelineEditError("retry the original in-flight request before another edit")
+                try:
+                    frozen = json.loads(flight["body"])
+                    if not isinstance(frozen, dict):
+                        raise ValueError("invalid flight")
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise TimelineEditError("invalid in-flight request; original intent retained") from exc
+                frozen = self._flight_body(state, flight, None, frozen.get("dry_run", False))
+                cause = WorkspaceClientError(0, conflict.get("code", "conflict"),
+                                             conflict.get("message", "conflict"), details)
+                if details.get("outcome") != "moved" or _uncertain_wire_failure(cause, frozen) is not None:
+                    raise CommitOutcomeUnknown(cause, key=_display_key(flight), dry_run=dry_run)
                 if state["flight"]["count"] != len(state["pending"]):
                     raise TimelineEditError("pending dependent commands require revalidation before recomputing")
                 previous_logical_key = state["flight"].get("logical_key")

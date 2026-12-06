@@ -1039,7 +1039,10 @@ class Timeline(Checkout):
                 saved_body = {}
             cause = WorkspaceClientError(0, conflict.get("code", "conflict"),
                                          conflict.get("message", "conflict"), conflict.get("details"))
-            if not saved_body or _uncertain_wire_failure(cause, saved_body) is not None:
+            if (not isinstance(saved_body, dict) or not saved_body
+                    or not isinstance(conflict.get("details"), dict)
+                    or conflict["details"].get("outcome") != "moved"
+                    or _uncertain_wire_failure(cause, saved_body) is not None):
                 raise CommitOutcomeUnknown(cause, key=(saved_flight or {}).get("key"), dry_run=dry_run)
             if not function or evaluation.get("kind") != "function" or count >= 3:
                 error = CommitConflict(conflict, attempts=count if function and count >= 3 else None,
