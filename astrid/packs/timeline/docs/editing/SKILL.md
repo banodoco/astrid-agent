@@ -13,7 +13,7 @@ Every change is a commit to the timeline: one commit is one undo, it lands on th
 | Task | Where |
 |---|---|
 | Open, change and commit (trim, move, add, remove clips; titles) | The quick start in the parent `timeline` skill (`Timeline.open(...)`, `tl.commit(fn, label=..., idempotency_key=...)`) |
-| A detached working copy for several edits, then commit | `run-astrid timelines checkout` / `commit` / `discard`; `timelines check --at` compares it with the published timeline |
+| Several edits in one commit | Follow [Editing a timeline](../SKILL.md#editing-a-timeline) for the guarded native route; for detached inspection or migration only, `timelines check --at` compares the working copy with the published timeline |
 | Note why a cut is the way it is | `run-astrid timelines edit T --project P --cut c12 --why "..." --hold` |
 | Placement and fit of clips (fill the frame, no black bars) | `run-astrid timelines appearance` |
 | A shot's plan | `run-astrid timelines shots plan set <shot> --project P --timeline T --set method=LC,R` (see `timeline-shots`) |

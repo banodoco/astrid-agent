@@ -286,8 +286,8 @@ the runtime:
 Use `timelines show`, `history`, `diff`, `visualize`, and `render` for
 timeline work. Look at your visual edits with `visualize` as often as helps
 ([timeline-visualize](../../timeline/docs/visualize/SKILL.md)); render only
-when the user asks, and point them to the editor link. Whole-document timeline saves are retired; edits are published
-through the detached authoring bundle. Read the [timeline skill](../../timeline/docs/SKILL.md)
+when the user asks, and point them to the editor link. Whole-document timeline saves are retired; use the guarded native command route.
+Read the [timeline skill's Editing a timeline guidance](../../timeline/docs/SKILL.md#editing-a-timeline)
 for editing. Read the [rendering skill](../../rendering/docs/SKILL.md) for
 rendering, worlds, effects, and generated elements. Use `tasks` and `runs` to
 inspect or manage admitted work:
