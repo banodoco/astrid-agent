@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
+import wave
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -67,6 +69,8 @@ def test_runpod_dry_live_shipped_t2i(cell, tmp_path, monkeypatch, live_machine, 
     facade = GenerationFacade()
     modality, mode = cell
     h3 = cell == ('video', 'h3')
+    transcribe = cell == ('audio', 'transcribe')
+    align = 'align' if transcribe else 'trust'
     extra_classes = set()
     values = dict(PROMPTS.get(cell, {}))
     if cell == ('image', 'edit'):
@@ -76,6 +80,14 @@ def test_runpod_dry_live_shipped_t2i(cell, tmp_path, monkeypatch, live_machine, 
         values['image'] = str(source)
     if cell == ('audio', 'sfx'):
         values['video_ref'] = str(_video_source(tmp_path / 'source.mp4', '256x144'))
+    if transcribe:
+        source = tmp_path / 'source.wav'
+        with wave.open(str(source), 'wb') as audio:
+            audio.setnchannels(1)
+            audio.setsampwidth(2)
+            audio.setframerate(16000)
+            audio.writeframes(b'\0\0' * 16000)
+        values['audio_ref'] = str(source)
     if h3:
         source = tmp_path / 'source.mp4'
         subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i',
@@ -91,7 +103,7 @@ def test_runpod_dry_live_shipped_t2i(cell, tmp_path, monkeypatch, live_machine, 
     else:
         values['mode'] = mode
     method = {'image': facade.image, 'audio': facade.audio, 'video': facade.video}[modality]
-    args = dict(placement='runpod', align='trust', client=client, project='demo', **values)
+    args = dict(placement='runpod', align=align, client=client, project='demo', **values)
     dry = method(**args, dry_run=True)
     dry_graph, dry_bindings, workflow = _built(recorder.take())
     seed = dry['entry']['bindings'].get('seed')
@@ -101,7 +113,10 @@ def test_runpod_dry_live_shipped_t2i(cell, tmp_path, monkeypatch, live_machine, 
     live_graph, live_bindings, _ = _built(recorder.take())
     assert dry_graph == live_graph and dry_bindings == live_bindings
     assert dry['status'] == 'ready'
-    assert dry['alignment'] == {'mode': 'trust', 'verified': False}
+    if transcribe:
+        assert 'alignment' not in dry
+    else:
+        assert dry['alignment'] == {'mode': 'trust', 'verified': False}
     assert len(client.calls) == 1
     capability, call = client.calls[0]
     assert capability == 'vibecomfy.run'
@@ -126,7 +141,7 @@ def test_runpod_dry_live_shipped_t2i(cell, tmp_path, monkeypatch, live_machine, 
     job = MachineJob(entry=inputs['generation_intent']['metadata']['model'],
                      mode=inputs['generation_intent']['metadata']['mode'], policy=json.loads(inputs['placement_policy']),
                      inputs=inputs, invocation_id='task:attempt', task_id='task', attempt_id='attempt',
-                     scratch=scratch, progress_path=scratch / 'progress.json', align='trust')
+                     scratch=scratch, progress_path=scratch / 'progress.json', align=align)
     remote = machine.RunPodMachine(adapter).start(lease, job)
     job_path = Path(remote.remote_root) / 'job.json'
     assert job_path.read_bytes() == transport.uploads[str(job_path)]
@@ -158,10 +173,19 @@ def test_runpod_dry_live_shipped_t2i(cell, tmp_path, monkeypatch, live_machine, 
         return bundle(*args, **kwargs)
     monkeypatch.setattr(local_server_engine, '_approve_live', spy_approve)
     monkeypatch.setattr(local_server_engine, 'local_server_bundle', spy_bundle)
+    if transcribe:
+        # The selected Agent contribution is absent from the packaged slot lookup.
+        extra_classes |= {node.class_type for node in workflow.runtime_nodes().values()}
     provider = SlotPod(tmp_path / 'claim.json', tmp_path / 'attempts', _slot_classes(cell) | extra_classes)
     from vibecomfy.model_assets import _referenced_model_values
     from tests.integrations._pinned_source import owned_cpu_peer, read_peer_events
 
+    if transcribe:
+        from tests.integrations._pinned_source import _sparse_model_inventory
+        _sparse_model_inventory(
+            provider, pinned_managed_install, monkeypatch,
+            transcript_checkpoint=os.environ.get('ASTRID_TEST_TRANSCRIPT_CHECKPOINT'),
+        )
     files = [value for ref in _referenced_model_values(workflow)
              for value in (ref['value'], ref['subdir'] + '/' + ref['value'])]
     root = pinned_managed_install[3]
@@ -171,7 +195,7 @@ def test_runpod_dry_live_shipped_t2i(cell, tmp_path, monkeypatch, live_machine, 
     read_peer_events(provider, records)
     assert (Path(remote.remote_root) / 'out' / result['managed_generation_result_path']).is_file()
     assert len(observed) == len(runtime) == len(namespaces) == 1
-    assert observed[0][1] == 'trust'
+    assert observed[0][1] == align
     # Pin the managed layout independently of the product's path resolver.
     assert observed[0][0] == {**dry['entry']['requirements'],
                               'models_root': str(root / "runtime" / "ComfyUI" / "models")}
