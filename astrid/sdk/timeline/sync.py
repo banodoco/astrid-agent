@@ -234,7 +234,8 @@ def _connection(client):
 def _response(result):
     if not result.ok:
         error = result.error
-        raise WorkspaceClientError(0, error.code, error.message, dict(error.details))
+        # A non-transport or deserialized error has no verified HTTP status.
+        raise WorkspaceClientError(error._http_status, error.code, error.message, dict(error.details))
     return result.as_dict()
 
 

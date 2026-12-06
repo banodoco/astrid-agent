@@ -1532,3 +1532,57 @@ def test_late_saved_preview_cannot_replace_completed_result(real_runtime, tmp_pa
     assert reopened.retry(pending_id) == preview
     assert reopened.retry(pending_id) == preview
     assert len(requests) == 2 and path.read_bytes() == frozen
+
+
+@pytest.mark.parametrize("outcome, valid_status", [("refused", 400), ("moved", 409)])
+def test_internal_http_status_preserves_error_envelope_and_classification(outcome, valid_status):
+    from astrid_runtime_client import WorkspaceClient as GeneratedWorkspaceClient
+    from astrid.sdk.contracts import DomainResult, ErrorObject
+    from astrid.sdk.remote import _RemoteFamily
+    from astrid.sdk.timeline.sync import _response, _uncertain_wire_failure
+    from astrid.sdk.workspace_client import WorkspaceClient, WorkspaceClientError
+
+    body = {"project_id": "p", "timeline_id": "t",
+            "base_revision_id": "r0", "base_publication_id": "p0"}
+    details = {"outcome": outcome, "provider_details": {"status": 503, "raw": ["unchanged"]}}
+    if outcome == "moved":
+        details.update(status="conflict", base={"revision_id": "r0", "publication_id": "p0"},
+                       current={"revision_id": "r1", "publication_id": "p1"})
+    public = {"code": "conflict", "message": "provider reply", "details": details}
+    wire = json.dumps(public).encode()
+    original = ErrorObject.from_dict(public)
+    envelope = DomainResult.failure(original, idempotency_key="same-key")
+
+    for status, expected_status, classification in (
+            (valid_status, valid_status, None), (503, 503, "unknown"), (0, None, "unknown")):
+        def transport(method, path, headers, raw):
+            assert (method, path) == ("POST", "/v1/projects/p/timelines/t/commit")
+            assert headers["Idempotency-Key"] == "same-key"
+            assert json.loads(raw) == body
+            return status, {}, wire
+
+        facade = WorkspaceClient.__new__(WorkspaceClient)
+        facade._generated = GeneratedWorkspaceClient("http://127.0.0.1:1", transport=transport)
+        result = _RemoteFamily(facade)._typed(
+            "commit_timeline", "p", "t", body, key="same-key", idempotency_key="same-key")
+        assert not result.ok
+        assert result.error._http_status == expected_status
+        assert result.error.as_dict() == public
+        assert set(result.error.as_dict()) == {"code", "message", "details"}
+        assert result.error.to_json() == original.to_json()
+        assert result.error == original and repr(result.error) == repr(original)
+        assert result.as_dict() == envelope.as_dict()
+        assert result.to_json() == envelope.to_json()
+        with pytest.raises(WorkspaceClientError) as caught:
+            _response(result)
+        assert caught.value.status == expected_status
+        assert caught.value.details == details
+        assert _uncertain_wire_failure(caught.value, body) == classification
+
+        restored = DomainResult.from_dict(result.as_dict())
+        assert restored.error._http_status is None
+        with pytest.raises(WorkspaceClientError) as absent:
+            _response(restored)
+        assert absent.value.status is None
+        assert absent.value.details == details
+        assert _uncertain_wire_failure(absent.value, body) == "unknown"

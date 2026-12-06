@@ -469,7 +469,11 @@ class _RemoteFamily:
                 value = value["data"]
             return DomainResult.success(value, receipt=receipt, idempotency_key=key or "")
         except WorkspaceClientError as exc:
-            return DomainResult.failure(ErrorObject(code=exc.code, message=exc.message, details=exc.details), idempotency_key=key or "")
+            status = exc.status if type(exc.status) is int and 100 <= exc.status <= 599 else None
+            return DomainResult.failure(
+                ErrorObject(code=exc.code, message=exc.message, details=exc.details, _http_status=status),
+                idempotency_key=key or "",
+            )
 
 
 class RemoteProjects(_RemoteFamily):

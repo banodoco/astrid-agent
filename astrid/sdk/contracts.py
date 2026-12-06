@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar
 
 from astrid.core.receipts.canonical import (
@@ -90,6 +90,8 @@ class ErrorObject:
     code: str
     message: str
     details: Mapping[str, Any]
+    # Private transport provenance; never part of the frozen error envelope.
+    _http_status: int | None = field(default=None, compare=False, repr=False, kw_only=True)
 
     def __post_init__(self) -> None:
         if not isinstance(self.code, str) or not self.code:
