@@ -7,7 +7,7 @@
 name: Focused proof
 on:
   push:
-    branches: ["proof/63/CC-7-history"]
+    branches: ["proof/63/CC-7-merged-tree"]
 permissions:
   contents: read
 jobs:
