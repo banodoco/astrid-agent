@@ -1,6 +1,7 @@
-# I11 / #746 only. Orchestrator follow-on approval: astrid-dev#2690 comment 7449212977.
+# I11 / #746 only. Bounded fenced repeat: astrid-dev#2690 comment 7449882757.
+# Retain prior red 47593966866 and bounded CPU render; execute only affected loopback cases.
 # Disposable proof branch; NEVER MERGE. Product checkout is not the wrapper commit.
-name: P122 I11 disposable outcome witnesses
+name: P122 I11 fenced loopback diagnosis
 on:
   push:
     branches: ['proof/122/i11-integration-c185e96f']
@@ -110,7 +111,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y ffmpeg fonts-dejavu-core
+          sudo apt-get install -y ffmpeg fonts-dejavu-core strace iproute2 util-linux
 
       - name: Install locked Remotion dependencies
         run: npm ci --prefix remotion
@@ -211,7 +212,7 @@ jobs:
           print(json.dumps(report, indent=2, sort_keys=True))
           PY
 
-      - name: Materialize and execute only missing disposable I11 witnesses
+      - name: Materialize affected disposable witnesses and execute under a fail-closed loopback fence
         shell: bash
         run: |
           set -euo pipefail
@@ -624,6 +625,57 @@ jobs:
                      original_sha256=sha(original))
           
           
+
+          def capture_prefix_native(name, attempt, out, state, error):
+              # Observe unmodified native producer receipts; never synthesize them.
+              from astrid.core.generation.vibecomfy_runtime_root import vibecomfy_runtime_root
+              root = Path(vibecomfy_runtime_root(out)) / "out" / "runs"
+              report = {"attempt": attempt, "exception": error, "prompts": state.prompts,
+                        "histories": state.histories, "produced": state.produced,
+                        "views": state.views, "calls": state.calls, "peer_errors": state.errors,
+                        "native": [], "capture_errors": []}
+              for run in sorted(root.glob("*")):
+                  if not run.is_dir() or run.is_symlink():
+                      continue
+                  dest = RECEIPT / "native" / name / attempt / run.name
+                  dest.mkdir(parents=True, exist_ok=True)
+                  row = {"run_id": run.name, "receipts": {}, "downloaded_readback": []}
+                  report["native"].append(row)
+                  for member in ("metadata.json", "attempt.json", "completion.json", "managed-generation-result.json"):
+                      p = run / member
+                      if not p.is_file() or p.is_symlink():
+                          continue
+                      try:
+                          data = p.read_bytes()
+                          (dest / member).write_bytes(data)
+                          value = json.loads(data)
+                          row["receipts"][member] = {"sha256": sha(data), "bytes": len(data)}
+                          if member == "metadata.json":
+                              row["metadata"] = {k: value.get(k) for k in (
+                                  "managed_generation_result", "declared_outputs", "artifact_manifest",
+                                  "artifacts", "comfy_outputs", "compiled_prompt", "prompt_id",
+                                  "output_verification", "media_validation")}
+                              for artifact in value.get("artifacts", []):
+                                  raw = artifact.get("path")
+                                  if not raw:
+                                      continue
+                                  actual = Path(raw).resolve(strict=True)
+                                  actual.relative_to(run.resolve(strict=True))
+                                  assert actual.is_file() and not Path(raw).is_symlink()
+                                  payload = actual.read_bytes()
+                                  row["downloaded_readback"].append({
+                                      "path": str(actual.relative_to(run.resolve())),
+                                      "reported_path": artifact.get("reported_path"),
+                                      "sha256": sha(payload), "bytes": len(payload)})
+                          if member == "attempt.json":
+                              row["attempt"] = {k: value.get(k) for k in (
+                                  "managed_generation_result", "comfy_history_observation",
+                                  "artifact_retrieval", "artifacts", "output_verification", "prompt_id")}
+                      except Exception as exc:
+                          report["capture_errors"].append({"member": str(p), "error": repr(exc)})
+              record(name, "native-attribution", **report)
+
+
           @pytest.mark.parametrize("kind", ["image", "video"])
           def test_i11_prefix_delivered_names_bytes_collision(tmp_path, monkeypatch, kind):
               name = "prefix-" + kind
@@ -641,7 +693,17 @@ jobs:
                   for i in range(2):
                       attempt = f"prefix-attempt-{i}"
                       out = tmp_path / attempt / "outputs"
-                      manifest = settle(source, out, state.url, f"prefix-task-{i}", attempt)
+                      error = None
+                      try:
+                          manifest = settle(source, out, state.url, f"prefix-task-{i}", attempt)
+                      except BaseException as exc:
+                          error = {"type": type(exc).__name__, "message": str(exc)}
+                          raise
+                      finally:
+                          try:
+                              capture_prefix_native(name, attempt, out, state, error)
+                          except Exception as exc:
+                              record(name, "capture-failure", attempt=attempt, error=repr(exc))
                       prompt = state.prompts[-1]
                       sinks = [row for row in prompt.values() if row["class_type"] == ("SaveImage" if kind == "image" else "SaveVideo")]
                       actual_prefixes = [row["inputs"]["filename_prefix"] for row in sinks]
@@ -675,29 +737,206 @@ jobs:
           cp "$testfile" "$I11_RECEIPT/disposable-witness.py"
           sha256sum "$testfile" | tee "$I11_RECEIPT/disposable-witness.sha256"
           python -m py_compile "$testfile"
-          set +e
-          python -m pytest -v -rA -m 'integration and not opt_in and not app_checkout' \
+          # Deterministic local negative advisory inputs for synthetic SeedImage/SeedVideo.
+          # Not a public metadata snapshot; actual selected-peer schema and real
+          # runtime attribution/delivery remain authoritative.
+          cat > "$I11_RECEIPT/seed-advisory.py" <<'PY'
+          import hashlib, json, os, re
+          from pathlib import Path
+          from urllib.parse import urlencode, urlparse
+          root = Path(os.environ["VIBECOMFY_REGISTRY_CACHE"])
+          root.mkdir(exist_ok=False)
+          rows = []
+          def put(kind, key, payload, params=None):
+              query = urlencode(sorted((params or {}).items()))
+              full_key = f"{key}?{query}" if query else key
+              digest = hashlib.sha256(full_key.encode()).hexdigest()
+              raw = Path(urlparse(key).path).name if kind == "manager" else key.strip("/")
+              safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw or "root")
+              name = f"{safe}.{digest}.json"
+              data = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode()
+              (root / name).write_bytes(data)
+              rows.append({"kind": kind, "key": full_key, "name": name,
+                           "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+                           "payload": payload})
+          manager = "https://raw.githubusercontent.com/ltdrdata/ComfyUI-Manager/main/"
+          put("manager", manager + "custom-node-map.json", None)
+          put("manager", manager + "extension-node-map.json", {})
+          put("manager", manager + "custom-node-list.json", {"custom_nodes": []})
+          for name in ("SeedImage", "SeedVideo"):
+              put("registry", f"/comfy-nodes/{name}/node", None)
+              put("registry", "/nodes/search", {"nodes": []}, {"comfy_node_search": name})
+          receipt = Path(os.environ["I11_RECEIPT"]) / "advisory-inputs.json"
+          receipt.write_text(json.dumps({"scope": "synthetic local negative advisory inputs; no public metadata claim",
+                                         "github_discovery": "disabled", "entries": rows}, indent=2) + "\n")
+          print(receipt.read_text())
+          PY
+          cat > "$I11_RECEIPT/fence-preflight.py" <<'PY'
+          import errno, json, os, socket, subprocess
+          from pathlib import Path
+          def ip(*args):
+              return json.loads(subprocess.check_output(["ip", "-j", *args], text=True))
+          status = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines() if ":" in line)
+          net = os.stat("/proc/self/ns/net").st_ino
+          report = {"uid": os.getuid(), "host_net": int(os.environ["I11_HOST_NET"]), "net": net,
+                    "caps": status["CapEff"].strip(), "no_new_privs": status["NoNewPrivs"].strip(),
+                    "links": ip("link", "show"), "addresses": ip("addr", "show"),
+                    "routes4": ip("-4", "route", "show", "table", "all"),
+                    "routes6": ip("-6", "route", "show", "table", "all"), "probes": []}
+          dest = Path(os.environ["I11_RECEIPT"]) / "fence-preflight.json"
+          def save():
+              dest.write_text(json.dumps(report, indent=2) + "\n")
+          save()
+          assert net != report["host_net"] and report["uid"] != 0
+          assert int(report["caps"], 16) == 0 and report["no_new_privs"] == "1"
+          assert [x["ifname"] for x in report["links"]] == ["lo"]
+          assert "UP" in report["links"][0]["flags"]
+          assert all(row.get("dev") == "lo" for row in report["routes4"] + report["routes6"])
+          assert all(x["ifname"] == "lo" for x in report["addresses"])
+          with socket.socket() as listener:
+              listener.bind(("127.0.0.1", 0))
+              listener.listen()
+              with socket.create_connection(listener.getsockname(), timeout=2) as client:
+                  with listener.accept()[0] as accepted:
+                      client.sendall(b"I11")
+                      assert accepted.recv(3) == b"I11"
+          report["loopback"] = "passed"
+          for family, address in ((socket.AF_INET, ("192.0.2.1", 443)),
+                                  (socket.AF_INET6, ("2001:db8::1", 443, 0, 0))):
+              try:
+                  with socket.socket(family, socket.SOCK_STREAM) as sock:
+                      sock.settimeout(2)
+                      rc = sock.connect_ex(address)
+              except OSError as exc:
+                  rc = exc.errno
+              report["probes"].append({"family": int(family), "address": address[0],
+                                       "errno": rc, "name": errno.errorcode.get(rc)})
+              save()
+              assert rc in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EAFNOSUPPORT,
+                            errno.EADDRNOTAVAIL, errno.EACCES, errno.EPERM), rc
+          report["passed"] = True
+          save()
+          print(dest.read_text())
+          PY
+          cat > "$I11_RECEIPT/run-pytest.sh" <<'BASH'
+          set -uo pipefail
+          "$I11_PYTHON" -m pytest -v -rA -m 'integration and not opt_in and not app_checkout' \
             --junitxml="$I11_RECEIPT/i11-disposable.xml" \
-            "$testfile"::test_i11_import_to_cpu_render \
-            "$testfile"::test_i11_distinct_schema_mapping \
-            "$testfile"::test_i11_derived_workflow_source_custody \
-            "$testfile"::test_i11_prefix_delivered_names_bytes_collision \
-            2>&1 | tee "$I11_RECEIPT/pytest.log"
-          rc=${PIPESTATUS[0]}
+            "$I11_TESTFILE"::test_i11_distinct_schema_mapping \
+            "$I11_TESTFILE"::test_i11_derived_workflow_source_custody \
+            "$I11_TESTFILE"::test_i11_prefix_delivered_names_bytes_collision
+          rc=$?
+          printf '%s\n' "$rc" > "$I11_RECEIPT/pytest.exit"
+          exit "$rc"
+          BASH
+          cat > "$I11_RECEIPT/fenced-run.sh" <<'BASH'
+          set -euo pipefail
+          "$I11_PYTHON" "$I11_RECEIPT/fence-preflight.py"
+          "$I11_PYTHON" "$I11_RECEIPT/seed-advisory.py"
+          strace -V | tee "$I11_RECEIPT/strace-version.txt"
+          # Trace descendants separately; missing/truncated trace cannot qualify.
+          exec strace -ff -s 512 -e trace=%network,execve -o "$I11_RECEIPT/network.trace" \
+            /bin/bash "$I11_RECEIPT/run-pytest.sh"
+          BASH
+          host_net="$(stat -Lc '%i' /proc/self/ns/net)"
+          python_bin="$(command -v python)"
+          set +e
+          sudo -n unshare --net -- /bin/bash -c '
+            set -euo pipefail
+            ip link set lo up
+            exec setpriv --reuid="$1" --regid="$2" --init-groups --bounding-set=-all \
+              --inh-caps=-all --ambient-caps=-all --no-new-privs env -i \
+              "HOME=$3" "PATH=$4" "I11_RECEIPT=$5" "I11_PYTHON=$6" "I11_TESTFILE=$7" \
+              "ASTRID_RUNTIME_CHECKOUT=$8" "ASTRID_VIBECOMFY_CHECKOUT=$9" \
+              "ASTRID_TEST_LIFECYCLE_CHECKOUT=${10}" "I11_HOST_NET=${11}" "ASTRID_CI_JOB=${12}" \
+              "VIBECOMFY_REGISTRY_CACHE=$5/advisory-cache" VIBECOMFY_REGISTRY_SKIP_GITHUB=1 \
+              ASTRID_PYTEST_HARD_EXIT_ON_LEAKED_THREADS=1 PYTHONUNBUFFERED=1 PYTEST_ADDOPTS=-rA \
+              CI=true GITHUB_ACTIONS=true LANG=C.UTF-8 \
+              /bin/bash "$5/fenced-run.sh"
+          ' _ "$(id -u)" "$(id -g)" "$HOME" "$PATH" "$I11_RECEIPT" "$python_bin" "$testfile" \
+            "$ASTRID_RUNTIME_CHECKOUT" "$ASTRID_VIBECOMFY_CHECKOUT" "$ASTRID_TEST_LIFECYCLE_CHECKOUT" \
+            "$host_net" "$ASTRID_CI_JOB" 2>&1 | tee "$I11_RECEIPT/pytest.log"
+          fence_rc=${PIPESTATUS[0]}
           set -e
-          echo "$rc" | tee "$I11_RECEIPT/pytest.exit"
+          echo "$fence_rc" | tee "$I11_RECEIPT/fence.exit"
           rm -f "$testfile"
           git diff --exit-code HEAD
           python - <<'PY' | tee "$I11_RECEIPT/outcomes.json"
-          import collections, json, os, sys, xml.etree.ElementTree as ET
+          import collections, hashlib, ipaddress, json, os, re, sys, xml.etree.ElementTree as ET
           from pathlib import Path
           root = Path(os.environ["I11_RECEIPT"])
           expected = {
-              "test_i11_import_to_cpu_render", "test_i11_distinct_schema_mapping",
-              "test_i11_derived_workflow_source_custody",
+              "test_i11_distinct_schema_mapping", "test_i11_derived_workflow_source_custody",
               "test_i11_prefix_delivered_names_bytes_collision[image]",
               "test_i11_prefix_delivered_names_bytes_collision[video]",
           }
+          errors, violations, trace_rows = [], [], []
+          def read_json(name):
+              try:
+                  return json.loads((root / name).read_text())
+              except (OSError, ValueError) as exc:
+                  errors.append(f"{name}: {exc}")
+                  return {}
+          preflight = read_json("fence-preflight.json")
+          if preflight.get("passed") is not True:
+              errors.append("network namespace preflight did not pass")
+          advisory = read_json("advisory-inputs.json")
+          entries = advisory.get("entries", [])
+          cache = root / "advisory-cache"
+          expected_cache = {row["name"]: row["sha256"] for row in entries}
+          actual_cache = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                          for p in cache.glob("*.json") if p.is_file() and not p.is_symlink()}
+          if len(expected_cache) != 7 or actual_cache != expected_cache:
+              errors.append("local advisory cache missing, changed or unexpected JSON")
+          loopback_connects = 0
+          traces = sorted(root.glob("network.trace.*"))
+          if not traces:
+              errors.append("no process-tree network traces")
+          for p in traces:
+              data = p.read_text(errors="replace")
+              trace_rows.append({"file": p.name, "sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
+                                 "bytes": p.stat().st_size})
+              if "+++ exited with " not in data and "+++ killed by " not in data:
+                  errors.append(f"{p.name}: no terminal trace marker")
+              for line in data.splitlines():
+                  if not re.match(r"^(connect|sendto|sendmsg|sendmmsg)\(", line):
+                      continue
+                  families = re.findall(r"sa_family=(AF_[A-Z0-9_]+)", line)
+                  if "AF_UNIX" in families or any(f not in {"AF_INET", "AF_INET6", "AF_NETLINK", "AF_UNSPEC"} for f in families):
+                      violations.append({"trace": p.name, "line": line})
+                      continue
+                  if not any(f in {"AF_INET", "AF_INET6"} for f in families):
+                      continue
+                  addresses = re.findall(r'inet_addr\("([^"]+)"\)|inet_pton\(AF_INET6, "([^"]+)"', line)
+                  try:
+                      parsed = [ipaddress.ip_address(a or b) for a,b in addresses]
+                      local = bool(parsed) and all(ip.is_loopback or
+                          (isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None
+                           and ip.ipv4_mapped.is_loopback) for ip in parsed)
+                  except ValueError:
+                      local = False
+                  if not local:
+                      violations.append({"trace": p.name, "line": line})
+                  elif line.startswith("connect("):
+                      loopback_connects += 1
+          if loopback_connects == 0:
+              errors.append("no actual loopback connect observed in traced test process tree")
+          log = (root / "pytest.log").read_text(errors="replace")
+          if re.search(r"HTTP Request: [A-Z]+ https?://(?!127\.0\.0\.1[:/]|localhost[:/])", log):
+              errors.append("unexpected non-loopback HTTP request in test log")
+          try:
+              pytest_rc = int((root / "pytest.exit").read_text())
+              fence_rc = int((root / "fence.exit").read_text())
+              if pytest_rc != fence_rc or pytest_rc not in (0, 1):
+                  errors.append("trace/fence return code does not match actual pytest exit")
+          except (OSError, ValueError) as exc:
+              pytest_rc = None
+              errors.append(f"missing/invalid actual pytest exit: {exc}")
+          fence_ok = not violations and not errors
+          audit = {"fence_ok": fence_ok, "errors": errors, "violations": violations,
+                   "loopback_connects": loopback_connects, "trace_files": trace_rows,
+                   "advisory_cache_matches": actual_cache == expected_cache}
+          (root / "network-audit.json").write_text(json.dumps(audit, indent=2) + "\n")
           rows, parse_error = [], None
           try:
               for case in ET.parse(root / "i11-disposable.xml").iter("testcase"):
@@ -707,15 +946,37 @@ jobs:
           except (OSError, ET.ParseError) as exc:
               parse_error = str(exc)
           actual = collections.Counter(row["name"] for row in rows)
-          rc = int((root / "pytest.exit").read_text())
           exact = actual == collections.Counter(expected) and all(row["classname"] == "tests.integrations.test_i11_disposable_proof" for row in rows)
-          green = rc == 0 and parse_error is None and exact and all(row["outcome"] == "passed" for row in rows)
-          print(json.dumps({"pytest_exit": rc, "parse_error": parse_error, "exact_five_ids": exact,
-              "missing": sorted(expected - set(actual)), "unexpected": sorted(set(actual) - expected),
-              "cases": rows, "green": green}, indent=2))
+          executed = exact and not parse_error and not any(row["outcome"] in ("error", "skipped") for row in rows)
+          native_diagnostics, diag_errors = {}, []
+          for kind in ("image", "video"):
+              path = root / f"witness-prefix-{kind}.jsonl"
+              try:
+                  captured = [json.loads(line) for line in path.read_text().splitlines()]
+                  natives = [row for row in captured if row.get("stage") == "native-attribution"]
+                  native_diagnostics[kind] = [{"attempt": row.get("attempt"),
+                      "exception": row.get("exception"), "native": [
+                          {"run_id": n.get("run_id"), "managed_generation_result":
+                           n.get("metadata", {}).get("managed_generation_result"),
+                           "declared_outputs": n.get("metadata", {}).get("declared_outputs"),
+                           "artifact_manifest": n.get("metadata", {}).get("artifact_manifest")}
+                          for n in row.get("native", [])],
+                      "capture_errors": row.get("capture_errors")} for row in natives]
+                  if not natives or any(r.get("stage") == "capture-failure" for r in captured) or any(
+                      not r.get("native") or r.get("capture_errors") or
+                      not any(n.get("metadata") and n.get("attempt") for n in r["native"]) for r in natives):
+                      diag_errors.append(f"{kind}: missing native diagnostic or readback failed")
+              except (OSError, ValueError) as exc:
+                  diag_errors.append(f"{kind}: native diagnostic unreadable: {exc}")
+          green = fence_ok and executed and not diag_errors and pytest_rc == 0 and all(row["outcome"] == "passed" for row in rows)
+          print(json.dumps({"pytest_exit": pytest_rc, "parse_error": parse_error, "exact_four_ids": exact,
+              "executed_no_skips": executed, "missing": sorted(expected - set(actual)),
+              "unexpected": sorted(set(actual) - expected), "cases": rows,
+              "fence_ok": fence_ok, "fence_errors": errors, "violations": violations,
+              "loopback_connects": loopback_connects, "native_diagnostics": native_diagnostics,
+              "diagnostic_errors": diag_errors, "green": green}, indent=2))
           sys.exit(0 if green else 1)
           PY
-          test "$rc" = 0
 
       - name: Upload distinct I11 receipt
         if: always()
