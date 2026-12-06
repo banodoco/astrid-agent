@@ -1,0 +1,473 @@
+"""Element pass: Remotion renders only a timeline's element clips for FFmpeg.
+
+An element clip (a pack's React/Remotion component, e.g. ``chapter-card``)
+cannot be drawn by FFmpeg, but the rest of the timeline can.  For each visual
+track, every contiguous run of element clips (a *window*) becomes one
+sub-timeline holding only those clips, shifted to start at zero, stamped as
+a transparent layer.  The Remotion backend renders it to ProRes 4444 with
+alpha, and the window's clips are replaced on the same track by one media
+clip pointing at that intermediate, so the layered FFmpeg compositor keeps
+the authored z-order.
+
+Intermediates are cached by everything that changes their pixels: the
+sub-timeline itself (element ids, ``elementRef``, params, timing inside the
+window, window length, canvas, fps, theme overrides), the element sources,
+the assets the element clips reference, the theme file and the Remotion
+project.  A re-render that changed only media clips does not start Remotion.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+import shutil
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any
+
+from astrid.core.rendering.contracts import SCHEMA_VERSION, RenderRequest
+from astrid.core.timeline.duration import clip_end_frame, clip_start_frame
+from astrid.packs.rendering.rendering.renderers.ffmpeg.support import _canvas, is_element_clip
+
+ELEMENT_PASS_VERSION = "1"
+INTERMEDIATE_PREFIX = "astrid-element-window-"
+_REMOTION_CONFIG_KEYS = ("project_dir", "composition_id", "theme_path", "min_free_gb")
+# Pack files whose change can change an element's pixels.  The element's own
+# directory is hashed whole; the rest of its pack contributes source code only
+# (shared modules imported by the component).
+_PACK_SOURCE_SUFFIXES = frozenset({".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".css"})
+_SKIPPED_DIRS = frozenset({"node_modules", "__pycache__", ".git"})
+
+
+@dataclass(frozen=True)
+class ElementWindow:
+    """Contiguous element clips on one visual track, in timeline frames ``[start, end)``."""
+
+    track: str
+    start: int
+    end: int
+    clips: tuple[Mapping[str, Any], ...]
+
+
+def element_windows(timeline_data: Mapping[str, Any]) -> list[ElementWindow]:
+    """Group element clips per visual track into touching or overlapping runs.
+
+    Windows are returned in track order, then time.  Element clips separated
+    by a gap (or by a media clip) get separate windows; adjacent ones share
+    one render.
+    """
+
+    fps = _canvas(timeline_data)[2]
+    tracks = [track for track in timeline_data.get("tracks", []) if isinstance(track, Mapping)]
+    windows: list[ElementWindow] = []
+    for track in tracks:
+        spans = sorted(
+            (
+                (clip_start_frame(clip, fps), clip_end_frame(clip, fps), index, clip)
+                for index, clip in enumerate(timeline_data.get("clips", []))
+                if isinstance(clip, Mapping)
+                and clip.get("track") == track.get("id")
+                and is_element_clip(clip, track)
+            ),
+            key=lambda item: (item[0], item[2]),
+        )
+        current: list[Any] = []
+        for span in spans:
+            if current and span[0] > max(item[1] for item in current):
+                windows.append(_window(str(track.get("id")), current))
+                current = []
+            current.append(span)
+        if current:
+            windows.append(_window(str(track.get("id")), current))
+    return windows
+
+
+def _window(track: str, spans: list[Any]) -> ElementWindow:
+    ordered = sorted(spans, key=lambda item: item[2])
+    return ElementWindow(
+        track=track,
+        start=min(item[0] for item in spans),
+        end=max(item[1] for item in spans),
+        clips=tuple(item[3] for item in ordered),
+    )
+
+
+def window_timeline(timeline_data: Mapping[str, Any], window: ElementWindow) -> dict[str, Any]:
+    """The transparent sub-timeline Remotion renders for one window."""
+
+    fps = _canvas(timeline_data)[2]
+    shift = window.start / fps
+    sub = {
+        key: copy.deepcopy(value)
+        for key, value in timeline_data.items()
+        if key not in {"tracks", "clips"}
+    }
+    sub["tracks"] = [
+        copy.deepcopy(track)
+        for track in timeline_data.get("tracks", [])
+        if isinstance(track, Mapping) and track.get("id") == window.track
+    ]
+    clips = []
+    for clip in window.clips:
+        shifted = copy.deepcopy(dict(clip))
+        shifted["at"] = round(float(clip.get("at", 0) or 0) - shift, 9)
+        clips.append(shifted)
+    sub["clips"] = clips
+    metadata = dict(sub.get("metadata") or {}) if isinstance(sub.get("metadata"), Mapping) else {}
+    # The render service's layer stamp: Remotion leaves the background out
+    # and encodes ProRes 4444 with an alpha plane.
+    metadata["astrid_layer"] = {"z": 1, "alpha": True}
+    sub["metadata"] = metadata
+    return sub
+
+
+def window_cache_key(
+    sub_timeline: Mapping[str, Any],
+    *,
+    asset_digests: Mapping[str, str],
+    element_digests: Mapping[str, str],
+    theme_digest: str | None,
+    renderer_digest: str,
+) -> str:
+    """Content key for one intermediate; any pixel-changing input changes it."""
+
+    identity = {
+        "version": ELEMENT_PASS_VERSION,
+        "timeline": sub_timeline,
+        "assets": dict(sorted(asset_digests.items())),
+        "elements": dict(sorted(element_digests.items())),
+        "theme": theme_digest,
+        "renderer": renderer_digest,
+    }
+    payload = json.dumps(identity, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def cache_root() -> Path:
+    """The element intermediates' directory inside the render frame cache."""
+
+    from astrid.packs.rendering.actions.timeline_visualize.composed_frame import default_cache_root
+
+    return default_cache_root() / "element-windows"
+
+
+def _file_digest(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _tree_digest(root: Path, *, suffixes: frozenset[str] | None = None) -> str:
+    digest = hashlib.sha256()
+    for directory, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(name for name in dirnames if name not in _SKIPPED_DIRS)
+        for name in sorted(filenames):
+            path = Path(directory) / name
+            if suffixes is not None and path.suffix.lower() not in suffixes:
+                continue
+            digest.update(str(path.relative_to(root)).encode("utf-8") + b"\0")
+            digest.update(_file_digest(path).encode("ascii"))
+    return digest.hexdigest()
+
+
+def element_source_digest(element_root: Path) -> str:
+    """Digest of an element's directory plus its pack's shared source code."""
+
+    element_root = Path(element_root).resolve()
+    pack_root = next(
+        (parent for parent in (element_root, *element_root.parents) if (parent / "pack.yaml").is_file()),
+        None,
+    )
+    parts = [_tree_digest(element_root)]
+    if pack_root is not None:
+        parts.append(_tree_digest(pack_root, suffixes=_PACK_SOURCE_SUFFIXES))
+    return hashlib.sha256("\0".join(parts).encode("ascii")).hexdigest()
+
+
+def referenced_asset_digests(
+    clips: Sequence[Mapping[str, Any]],
+    assets: Mapping[str, Any],
+    *,
+    assets_path: Path,
+) -> dict[str, str]:
+    """Digests of registry assets an element clip names (``asset`` or a param value)."""
+
+    from astrid.core.rendering.assets import managed_asset_digest
+
+    table = assets.get("assets") if isinstance(assets.get("assets"), Mapping) else {}
+    names: set[str] = set()
+
+    def collect(value: Any) -> None:
+        if isinstance(value, str) and value in table:
+            names.add(value)
+        elif isinstance(value, Mapping):
+            for item in value.values():
+                collect(item)
+        elif isinstance(value, list):
+            for item in value:
+                collect(item)
+
+    for clip in clips:
+        collect(clip.get("asset"))
+        collect(clip.get("params"))
+    digests: dict[str, str] = {}
+    for name in sorted(names):
+        entry = table[name]
+        managed = managed_asset_digest(entry) if isinstance(entry, Mapping) else None
+        if managed:
+            digests[name] = str(managed)
+            continue
+        file_value = entry.get("file") if isinstance(entry, Mapping) else None
+        path = Path(str(file_value)).expanduser() if file_value else None
+        if path is not None and not path.is_absolute():
+            path = assets_path.parent / path
+        digests[name] = (
+            _file_digest(path) if path is not None and path.is_file()
+            else json.dumps(entry, sort_keys=True, default=str)
+        )
+    return digests
+
+
+def renderer_digest(project_dir: Path, composition_id: str) -> str:
+    """Remotion project inputs that shape every element frame."""
+
+    from astrid.packs.rendering.rendering.renderers.remotion.run import BACKEND_VERSION
+
+    project_dir = Path(project_dir)
+    parts = [ELEMENT_PASS_VERSION, BACKEND_VERSION, composition_id]
+    lock = project_dir / "package-lock.json"
+    parts.append(_file_digest(lock) if lock.is_file() else "no-lock")
+    source = project_dir / "src"
+    if source.is_dir():
+        # Generated registries follow the element inventory; elements are
+        # keyed by their own sources instead.
+        digest = hashlib.sha256()
+        for path in sorted(source.rglob("*")):
+            if path.is_file() and ".generated." not in path.name and path.suffix in _PACK_SOURCE_SUFFIXES:
+                digest.update(str(path.relative_to(source)).encode() + b"\0" + _file_digest(path).encode())
+        parts.append(digest.hexdigest())
+    return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()
+
+
+def remotion_config(ffmpeg_config: Mapping[str, Any]) -> dict[str, Any]:
+    """The Remotion settings the element pass runs with (host-supplied)."""
+
+    raw = ffmpeg_config.get("remotion")
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise TypeError("rendering.ffmpeg remotion configuration must be an object")
+    unknown = sorted(set(raw) - set(_REMOTION_CONFIG_KEYS))
+    if unknown:
+        raise ValueError(f"rendering.ffmpeg remotion configuration has unknown keys: {', '.join(unknown)}")
+    return {key: raw[key] for key in _REMOTION_CONFIG_KEYS if raw.get(key) is not None}
+
+
+def _element_digests(
+    clips: Sequence[Mapping[str, Any]],
+    *,
+    theme_path: Path | None,
+    registry: Any | None = None,
+) -> dict[str, str]:
+    """Source digest of each element the clips use.
+
+    ``registry`` is the render registry with the timeline's pinned project
+    element snapshots staged into it; without it only installed packs resolve.
+    """
+    from astrid.packs.rendering.rendering.renderers.remotion import run as remotion_backend
+
+    effects, aliases = remotion_backend._effect_registry_for_assets(theme_path)
+    digests: dict[str, str] = {}
+    for clip in clips:
+        clip_type = str(clip.get("clipType"))
+        ref = clip.get("elementRef")
+        if isinstance(ref, Mapping) and ref.get("packId"):
+            if registry is None:
+                registry = remotion_backend._load_render_element_registry()
+            element = registry.get(str(ref.get("kind")), str(ref.get("id")),
+                                   pack_id=str(ref.get("packId")), revision=ref.get("revision"))
+            label = json.dumps(dict(ref), sort_keys=True, default=str)
+        else:
+            element_id = clip_type if clip_type in effects else aliases.get(clip_type)
+            if element_id is None:
+                raise ValueError(f"Clip {clip.get('id')!r} uses unregistered element {clip_type!r}")
+            element = effects[element_id]
+            label = clip_type
+        if label not in digests:
+            digests[label] = element_source_digest(Path(element.root))
+    return digests
+
+
+def _render_with_remotion(
+    request: RenderRequest,
+    sub_timeline: Mapping[str, Any],
+    *,
+    workspace: Path,
+    config: Mapping[str, Any],
+) -> Path:
+    """Render one window with the existing Remotion backend; return its ProRes 4444 file."""
+
+    from astrid.packs.rendering.rendering.renderers.remotion import run as remotion_backend
+
+    workspace.mkdir(parents=True, exist_ok=True)
+    timeline_path = workspace / "timeline.json"
+    timeline_path.write_text(json.dumps(sub_timeline, sort_keys=True), encoding="utf-8")
+    sub_request = RenderRequest(
+        schema_version=SCHEMA_VERSION,
+        timeline_path=str(timeline_path),
+        output_name="element-window.mov",
+        assets_registry_path=request.assets_registry_path,
+        backend_config={remotion_backend.BACKEND_ID: dict(config)},
+        materialized_root=request.materialized_root,
+        materialized_objects=dict(request.materialized_objects),
+    )
+    result = remotion_backend._protocol_render(sub_request, workspace=workspace)
+    return (workspace / result.video.path).resolve()
+
+
+RenderWindow = Callable[..., Path]
+
+
+def resolve_element_clips(
+    request: RenderRequest,
+    *,
+    workspace: Path,
+    timeline_data: Mapping[str, Any],
+    assets: Mapping[str, Any],
+    config: Mapping[str, Any],
+    render_window: RenderWindow | None = None,
+) -> tuple[RenderRequest, list[dict[str, Any]]]:
+    """Run the element pass and return the media-only request FFmpeg composes.
+
+    The returned request names a resolved timeline and registry written in
+    ``workspace``.  It carries no materialization handoff: the original
+    registry was verified by support, and the added intermediates are this
+    backend's own outputs.
+    """
+
+    if any(str(clip.get("id", "")).startswith(INTERMEDIATE_PREFIX)
+           for clip in timeline_data.get("clips", []) if isinstance(clip, Mapping)):
+        raise ValueError(f"clip ids starting {INTERMEDIATE_PREFIX!r} are reserved for element intermediates")
+    width, height, fps = _canvas(timeline_data)
+    assets_path = Path(str(request.assets_registry_path))
+    theme_value = config.get("theme_path")
+    theme_path = Path(str(theme_value)) if theme_value else None
+    theme_digest = _file_digest(theme_path) if theme_path is not None and theme_path.is_file() else None
+    project_dir = Path(str(config.get("project_dir") or os.environ.get("ASTRID_REMOTION_PROJECT_DIR") or ""))
+    composition_id = str(config.get("composition_id") or "TimelineComposition")
+    rendered_by = renderer_digest(project_dir, composition_id)
+
+    root = cache_root()
+    root.mkdir(parents=True, exist_ok=True)
+    pass_dir = workspace / "element-pass"
+    pass_dir.mkdir(parents=True, exist_ok=True)
+    resolved_assets = copy.deepcopy(dict(assets))
+    table = resolved_assets.setdefault("assets", {})
+    # The resolved registry is written elsewhere; keep relative files anchored.
+    for entry in table.values():
+        file_value = entry.get("file") if isinstance(entry, dict) else None
+        if isinstance(file_value, str) and file_value and not Path(file_value).expanduser().is_absolute():
+            entry["file"] = str((assets_path.parent / file_value).resolve())
+    replacements: dict[int, dict[str, Any]] = {}
+    replaced: set[int] = set()
+    records: list[dict[str, Any]] = []
+    # Project-pack elements are pinned snapshots carried by the timeline; they
+    # are staged for the digests exactly as the Remotion window render stages them.
+    registry = None
+    from astrid.core.rendering.project_elements import selections, stage_project_elements
+    if selections(timeline_data):
+        from astrid.packs.rendering.rendering.renderers.remotion import run as remotion_backend
+
+        registry, _ = stage_project_elements(
+            timeline_data, pass_dir / "project-elements", registry=remotion_backend._load_render_element_registry(),
+        )
+    for index, window in enumerate(element_windows(timeline_data)):
+        sub = window_timeline(timeline_data, window)
+        key = window_cache_key(
+            sub,
+            asset_digests=referenced_asset_digests(window.clips, assets, assets_path=assets_path),
+            element_digests=_element_digests(window.clips, theme_path=theme_path, registry=registry),
+            theme_digest=theme_digest,
+            renderer_digest=rendered_by,
+        )
+        cached = root / f"{key}.mov"
+        hit = cached.is_file()
+        if not hit:
+            produced = (render_window or _render_with_remotion)(
+                request, sub, workspace=pass_dir / f"window-{index}", config=config,
+            )
+            staging = root / f".{key}.{os.getpid()}.tmp.mov"
+            shutil.move(str(produced), staging)
+            os.replace(staging, cached)
+        name = f"{INTERMEDIATE_PREFIX}{index}"
+        if name in table:
+            raise ValueError(f"asset id {name!r} is reserved for element intermediates")
+        seconds = (window.end - window.start) / fps
+        table[name] = {
+            "file": str(cached),
+            "type": "video/quicktime",
+            "duration": seconds,
+            "fps": fps,
+            "resolution": f"{width}x{height}",
+        }
+        replacements[id(window.clips[0])] = {
+            "id": name,
+            "track": window.track,
+            "clipType": "media",
+            "asset": name,
+            "at": window.start / fps,
+            "from": 0,
+            "to": seconds,
+            "volume": 0,
+        }
+        replaced.update(id(clip) for clip in window.clips)
+        records.append({
+            "track": window.track,
+            "start_frame": window.start,
+            "end_frame": window.end,
+            "clip_ids": [str(clip.get("id")) for clip in window.clips],
+            "cache_key": key,
+            "cache_hit": hit,
+        })
+
+    resolved = dict(timeline_data)
+    clips: list[Any] = []
+    for clip in timeline_data.get("clips", []):
+        if id(clip) in replacements:
+            clips.append(replacements[id(clip)])
+        if id(clip) not in replaced:
+            clips.append(clip)
+    resolved["clips"] = clips
+    timeline_path = pass_dir / "timeline.json"
+    resolved_assets_path = pass_dir / "assets.json"
+    timeline_path.write_text(json.dumps(resolved, sort_keys=True), encoding="utf-8")
+    resolved_assets_path.write_text(json.dumps(resolved_assets, sort_keys=True), encoding="utf-8")
+    return (
+        replace(
+            request,
+            timeline_path=str(timeline_path),
+            assets_registry_path=str(resolved_assets_path),
+            materialized_root=None,
+            materialized_objects={},
+        ),
+        records,
+    )
+
+
+__all__ = [
+    "ElementWindow",
+    "cache_root",
+    "element_source_digest",
+    "element_windows",
+    "referenced_asset_digests",
+    "remotion_config",
+    "renderer_digest",
+    "resolve_element_clips",
+    "window_cache_key",
+    "window_timeline",
+]
