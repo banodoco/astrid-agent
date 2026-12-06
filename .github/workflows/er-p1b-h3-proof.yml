@@ -1,0 +1,215 @@
+name: ER-P1b exact H3 CPU proof
+"on":
+  push:
+    branches: ["proof/94/ER-P1b-patches-e6f995b3"]
+    paths: [".github/workflows/er-p1b-h3-proof.yml"]
+permissions:
+  contents: read
+jobs:
+  video-h3:
+    if: github.repository == 'banodoco/astrid-agent'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      ASTRID_CI_JOB: lanes-integration
+      ASTRID_RUNTIME_CHECKOUT: ${{ github.workspace }}/astrid-runtime
+      ASTRID_VIBECOMFY_CHECKOUT: ${{ github.workspace }}/vibecomfy-checkout
+      ASTRID_TEST_LIFECYCLE_CHECKOUT: ${{ github.workspace }}/runpod-lifecycle-checkout
+      ASTRID_TEST_COMFY_SOURCE: ${{ github.workspace }}/comfyui-checkout
+      CUDA_VISIBLE_DEVICES: ""
+      ASTRID_TESTS_ALLOW_LIVE_RUNPOD: ""
+    steps:
+      - name: Check out the immutable ER-P1b candidate
+        uses: actions/checkout@v4
+        with:
+          ref: e6f995b30ea03cb70675a940cc22e8f3d16d5302
+          persist-credentials: false
+      - name: Verify the exact candidate
+        run: |
+          test "$(git rev-parse HEAD)" = "e6f995b30ea03cb70675a940cc22e8f3d16d5302"
+          test "$(git rev-parse HEAD^{tree})" = "a6a4d7dc8a4e0f8be4e7f2b3d14ac70ef803b371"
+          mkdir -p "$RUNNER_TEMP/er-p1b-receipt"
+          git rev-parse HEAD > "$RUNNER_TEMP/er-p1b-receipt/candidate.sha"
+
+      - name: Read the pinned Runtime commit
+        id: runtime-pin
+        run: echo "commit=$(python3 -c 'import json; print(json.load(open("runtime.lock.json"))["source_commit"])')" >> "$GITHUB_OUTPUT"
+      - name: Check out the pinned Runtime
+        uses: actions/checkout@v4
+        with:
+          repository: banodoco/astrid-runtime
+          ref: ${{ steps.runtime-pin.outputs.commit }}
+          path: astrid-runtime
+          persist-credentials: false
+
+      - name: Fetch historical Agent archive object
+        run: git fetch --no-tags --depth=1 origin a53ef0c257e4b0bbc2a65959b9119e2cb4cff453
+      - name: Fetch historical Runtime archive objects
+        run: >-
+          git -C astrid-runtime fetch --no-tags --depth=1 origin
+          11443b0b5b34bd5b36725504fb083146192a759d
+          959ce04fcf91351903c361d03e6b19eb0bbe8587
+          efcb3264e854fc312faa0bc6e702a9034edc2e06
+          d9e2a71e87c827290a3ff58a94f6fb8b4bc11e0b
+          1e6d899efa77a2d6ec247c38250f9748330bb587
+          becfe6db88b2cc034dba3fafa6c050117cdf2b06
+          6634a17f3ffd885567ba3c91b6c7a560df7375a4
+          f103bb46866999c961a8865636f2e66d544e0c9b
+          9ef808711a5207f5be74dc5f267af6fdd7bc9550
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Set up pinned uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.32"
+      - name: Install FFmpeg for the H3 CPU fixture
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+      - name: Install Agent development dependencies
+        run: python -m pip install -e '.[dev]'
+      - name: Install Runtime and client from the pinned checkout
+        run: python -m pip install --no-deps -e ./astrid-runtime -e ./astrid-runtime/packages/python
+
+      - name: Read the pinned VibeComfy revision
+        id: vibecomfy-pin
+        run: |
+          revision="$(python3 scripts/vibecomfy_pin.py)"
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+      - name: Check out VibeComfy at the pinned revision
+        uses: actions/checkout@v4
+        with:
+          repository: peteromallet/VibeComfy
+          ref: ${{ steps.vibecomfy-pin.outputs.revision }}
+          path: vibecomfy-checkout
+          persist-credentials: false
+      - name: Install pinned VibeComfy
+        run: python -m pip install -e ./vibecomfy-checkout
+
+      - name: Read the pinned RunPod lifecycle revision
+        id: lifecycle-pin
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          from pathlib import Path
+          source = json.loads(Path("astrid/packs/runpod/pins.json").read_text())["sources"]["lifecycle"]
+          print(f"repository={source['repository'].removeprefix('https://github.com/').removesuffix('.git')}")
+          print(f"revision={source['revision']}")
+          PY
+      - name: Check out the pinned RunPod lifecycle
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.lifecycle-pin.outputs.repository }}
+          ref: ${{ steps.lifecycle-pin.outputs.revision }}
+          path: runpod-lifecycle-checkout
+          persist-credentials: false
+      - name: Verify the RunPod lifecycle source
+        env:
+          LIFECYCLE_REVISION: ${{ steps.lifecycle-pin.outputs.revision }}
+        run: test "$(git -C "$ASTRID_TEST_LIFECYCLE_CHECKOUT" rev-parse HEAD)" = "$LIFECYCLE_REVISION"
+
+      - name: Read the pinned ComfyUI revision
+        id: comfyui-pin
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          from pathlib import Path
+          source = json.loads(Path("astrid/packs/runpod/pins.json").read_text())["sources"]["comfyui"]
+          print(f"repository={source['repository'].removeprefix('https://github.com/').removesuffix('.git')}")
+          print(f"revision={source['revision']}")
+          PY
+      - name: Check out the pinned ComfyUI source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.comfyui-pin.outputs.repository }}
+          ref: ${{ steps.comfyui-pin.outputs.revision }}
+          path: comfyui-checkout
+          persist-credentials: false
+      - name: Record and verify exact source revisions
+        shell: bash
+        env:
+          RUNTIME_COMMIT: ${{ steps.runtime-pin.outputs.commit }}
+          COMFYUI_REVISION: ${{ steps.comfyui-pin.outputs.revision }}
+          LIFECYCLE_REVISION: ${{ steps.lifecycle-pin.outputs.revision }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "e6f995b30ea03cb70675a940cc22e8f3d16d5302"
+          test "$(git -C "$ASTRID_RUNTIME_CHECKOUT" rev-parse HEAD)" = "$RUNTIME_COMMIT"
+          test "$(git -C "$ASTRID_VIBECOMFY_CHECKOUT" rev-parse HEAD)" = "$(python3 scripts/vibecomfy_pin.py)"
+          test "$(git -C "$ASTRID_TEST_LIFECYCLE_CHECKOUT" rev-parse HEAD)" = "$LIFECYCLE_REVISION"
+          test "$(git -C "$ASTRID_TEST_COMFY_SOURCE" rev-parse HEAD)" = "$COMFYUI_REVISION"
+          {
+            echo "Agent: $(git rev-parse HEAD)"
+            echo "Runtime: $(git -C "$ASTRID_RUNTIME_CHECKOUT" rev-parse HEAD)"
+            echo "VibeComfy: $(git -C "$ASTRID_VIBECOMFY_CHECKOUT" rev-parse HEAD)"
+            echo "RunPod lifecycle: $(git -C "$ASTRID_TEST_LIFECYCLE_CHECKOUT" rev-parse HEAD)"
+            echo "ComfyUI: $(git -C "$ASTRID_TEST_COMFY_SOURCE" rev-parse HEAD)"
+          } | tee "$RUNNER_TEMP/er-p1b-receipt/source-revisions.txt" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run the source-only patch regression with provider access disabled
+        id: preflight
+        shell: bash
+        env:
+          ASTRID_CI_JOB: unit-shard-ubuntu-latest
+        run: |
+          set -euo pipefail
+          unset RUNPOD_API_KEY RUNPOD_AI_API_KEY RUNPOD_HTTPS_TOKEN ASTRID_TESTS_ALLOW_LIVE_RUNPOD
+          receipt="$RUNNER_TEMP/er-p1b-receipt"
+          python - <<'PY' | tee "$receipt/preflight-imports.txt"
+          from pathlib import Path
+          from astrid.core.generation import engine_recipe, engine_runner, engine_runner_target
+          root = Path.cwd().resolve()
+          for module in (engine_recipe, engine_runner, engine_runner_target):
+              expected = root / "astrid/core/generation" / (module.__name__.rsplit(".", 1)[-1] + ".py")
+              actual = Path(module.__file__).resolve()
+              assert actual == expected, (actual, expected)
+              print(actual.relative_to(root))
+          PY
+          set +e
+          python -m pytest -vv -rA -m "linux_native and not integration and not opt_in and not app_checkout" \
+            tests/core/generation/test_engine_custody.py::test_cpu_custom_source_patches_before_receipt \
+            --basetemp "$RUNNER_TEMP/er-p1b-preflight" --junitxml="$receipt/preflight.junit.xml" 2>&1 | tee "$receipt/preflight.log"
+          statuses=("${PIPESTATUS[@]}")
+          set -e
+          printf '%s\n' "${statuses[0]}" > "$receipt/preflight.exit"
+          git diff --exit-code HEAD -- astrid tests
+          test "${statuses[1]}" -eq 0
+          test "${statuses[0]}" -eq 0
+          python - "$receipt/preflight.junit.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          cases = ET.parse(sys.argv[1]).getroot().findall(".//testcase")
+          assert len(cases) == 1
+          case = cases[0]
+          assert case.get("name") == "test_cpu_custom_source_patches_before_receipt"
+          assert all(case.find(tag) is None for tag in ("skipped", "failure", "error"))
+          PY
+
+      - name: Run only the video/h3 selector with provider access disabled
+        if: success() && steps.preflight.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset RUNPOD_API_KEY RUNPOD_AI_API_KEY RUNPOD_HTTPS_TOKEN ASTRID_TESTS_ALLOW_LIVE_RUNPOD
+          receipt="$RUNNER_TEMP/er-p1b-receipt"
+          set +e
+          python -m pytest -vv -rA -m "integration and not opt_in and not app_checkout" \
+            'tests/integrations/test_runpod_dry_live_seam.py::test_runpod_dry_live_shipped_t2i[video/h3]' \
+            --basetemp "$RUNNER_TEMP/er-p1b-test" --junitxml="$receipt/selector.junit.xml" 2>&1 | tee "$receipt/selector.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          printf '%s\n' "$rc" > "$receipt/selector.exit"
+          git diff --exit-code HEAD -- astrid tests
+          exit "$rc"
+      - name: Retain the exact source and selector receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: er-p1b-patches-e6f995b3-${{ github.run_id }}
+          path: ${{ runner.temp }}/er-p1b-receipt/
+          if-no-files-found: warn
+          retention-days: 7
