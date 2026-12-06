@@ -1,13 +1,13 @@
-name: Plan 122 I9 installed render witness (non-merging)
+name: Plan 87 I9 single diagnostic (non-merging)
 on:
   push:
-    branches: ['proof/122/i9-installed-c185e96f']
+    branches: ['proof/87/i9-diagnostic-c185e96f']
     paths: ['.github/workflows/proof-122-i9-installed.yml']
 permissions:
   contents: read
 jobs:
   installed:
-    if: github.repository == 'banodoco/astrid-agent' && github.ref == 'refs/heads/proof/122/i9-installed-c185e96f'
+    if: github.repository == 'banodoco/astrid-agent' && github.ref == 'refs/heads/proof/87/i9-diagnostic-c185e96f' && github.run_attempt == '1'
     runs-on: ubuntu-latest
     timeout-minutes: 75
     env:
@@ -171,11 +171,20 @@ jobs:
           PY
           sha256sum "$P/plate.png" | tee "$REPORT/seed.sha256"
           cp "$P/plate.png" "$REPORT/plate.png"
+      - name: Check out proof-only diagnostic observer (not installed product)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: diagnostic-harness
+          persist-credentials: false
       - name: One installed Remotion render with retained local fallback and strict audit
         shell: bash
         run: |
           set -euo pipefail
           uid=$(id -u "$U")
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          install -m 644 diagnostic-harness/.github/proof-only/i9-diagnostic.py "$RUNNER_TEMP/i9_diagnostic.py"
+          python3 -m py_compile "$RUNNER_TEMP/i9_diagnostic.py"
           sudo auditctl -s > "$REPORT/audit-before.txt"
           sudo auditctl -a always,exit -F arch=b64 -S connect -S sendto -S sendmsg -S sendmmsg -F uid="$uid" -k i9net
           sudo auditctl -a always,exit -F arch=b64 -S execve -S execveat -F uid="$uid" -k i9exec
@@ -187,6 +196,7 @@ jobs:
           cat > "$RUNNER_TEMP/i9-observe.py" <<'PY'
           import json,os,sys,time
           from pathlib import Path
+          from i9_diagnostic import policy_projection
           uid=int(sys.argv[1]); p=Path(sys.argv[2]); report=Path(sys.argv[3]); ns=os.readlink("/proc/self/ns/net")
           keys=("XDG_CACHE_HOME","NODE_EXTRA_CA_CERTS","ASTRID_REMOTION_BROWSER_EXECUTABLE")
           seen=set()
@@ -221,6 +231,10 @@ jobs:
                                           "request-file" if b"astrid.core.execution.generic_host_worker" in argv and any(x.endswith(b".json") for x in argv) else "unclassified") if role=="worker" else None
                           record={"pid":int(proc.name),"ppid":int(stat[1]),"start":stat[19],"observed_ns":time.time_ns(),"exe":exe,"exe_dev":[os.major(image.st_dev),os.minor(image.st_dev)],"exe_inode":image.st_ino,"role":role,"worker_subtype":worker_subtype,"netns":net,"expected_netns":ns,"env":{k:os.fsdecode(env[k.encode()]) if k.encode() in env else None for k in keys}}
                           out.write(json.dumps(record)+"\n")
+                          if role=="browser":
+                              # Only safe policy categories; private until audit correlation.
+                              with Path(__file__).with_name("i9-policy.private.jsonl").open("a") as f:
+                                  f.write(json.dumps({k:record[k] for k in ("pid","ppid","start","observed_ns","exe_dev","exe_inode","netns")} | {"policy":policy_projection(argv)})+"\n")
                           if role=="render-node":
                               target=p/"render-child.env"
                               fd=os.open(str(target)+".tmp",os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
@@ -269,7 +283,9 @@ jobs:
           sudo install -m 644 "$RUNNER_TEMP/i9-ca-probe.py" "$P/ca-probe.py"
           cat > "$RUNNER_TEMP/i9-isolated.sh" <<'SH'
           set -euo pipefail
-          P=$1; U=$2; REPORT=$3; OBSERVER=$4
+          P=$1; U=$2; REPORT=$3; OBSERVER=$4; DIAG=$5
+          diagnostic=""
+          diagnostic_private="$(dirname "$DIAG")/i9-stitch.private.json"
           # One private mount namespace shared by launcher, CLI and descendants.
           mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /tmp
           mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run
@@ -341,6 +357,7 @@ jobs:
             local exit_rc=$? cleanup_rc=0
             trap - EXIT
             set +e
+            if test -n "$diagnostic"; then kill "$diagnostic" 2>/dev/null || true; wait "$diagnostic" 2>/dev/null || true; fi
             if test "$exit_rc" != 0; then
               printf '%s\n' "$exit_rc" > "$REPORT/failed-isolated.exit"
               pkill -TERM -u "$U" 2>/dev/null || true
@@ -593,6 +610,8 @@ jobs:
           cli media list --project sweep-fixture --json > "$REPORT/media-registry.json"
           check_json "$REPORT/media-registry.json"
           date +%s%N > "$REPORT/render-start.ns"
+          python3 "$DIAG" attach "$P" "$REPORT" "$node" "$remotion" "$diagnostic_private" >/dev/null 2>&1 &
+          diagnostic=$!
           if cli timelines render main --project sweep-fixture --output-name i9-stock.mp4 --backend rendering.remotion --wait --timeout-seconds 300 --idempotency-key i9-stock-render --json > "$REPORT/render.json"; then
             render_rc=0
           else
@@ -600,6 +619,11 @@ jobs:
           fi
           date +%s%N > "$REPORT/render-end.ns"
           printf '%s\n' "$render_rc" > "$REPORT/render.exit"
+          kill "$diagnostic" 2>/dev/null || true
+          wait "$diagnostic" 2>/dev/null || true
+          diagnostic=""
+          # Omit only the additional local debugger endpoint from retained text.
+          python3 "$DIAG" redact-file "$REPORT/render.json"
           test "$render_rc" = 0
           check_json "$REPORT/render.json"
           runid=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["data"]; assert d["kernel_task_id"] and d["kernel_run_id"]; print(d["kernel_run_id"])' "$REPORT/render.json")
@@ -671,8 +695,10 @@ jobs:
           echo "Dedicated UID process tree absent after foreground stop" > "$REPORT/stopped-after-render.txt"
           SH
           set +e
-          sudo ip netns exec "$NS" unshare --mount --propagation private bash "$RUNNER_TEMP/i9-isolated.sh" "$P" "$U" "$REPORT" "$RUNNER_TEMP/i9-observe.py" 2>&1 | tee "$REPORT/isolated-console.log"
-          rc=${PIPESTATUS[0]}
+          sudo ip netns exec "$NS" unshare --mount --propagation private bash "$RUNNER_TEMP/i9-isolated.sh" "$P" "$U" "$REPORT" "$RUNNER_TEMP/i9-observe.py" "$RUNNER_TEMP/i9_diagnostic.py" 2>&1 | python3 "$RUNNER_TEMP/i9_diagnostic.py" redact-stream | tee "$REPORT/isolated-console.log"
+          statuses=("${PIPESTATUS[@]}")
+          rc=${statuses[0]}
+          if test "${statuses[1]}" != 0 || test "${statuses[2]}" != 0; then test "$rc" != 0 || rc=1; fi
           set -e
           echo "$rc" > "$REPORT/isolated.exit"
           sleep 3
@@ -682,6 +708,9 @@ jobs:
           sudo auditctl -d always,exit -F arch=b64 -S connect -S sendto -S sendmsg -S sendmmsg -F uid="$uid" -k i9net
           sudo auditctl -d always,exit -F arch=b64 -S execve -S execveat -F uid="$uid" -k i9exec
           sudo auditctl -d always,exit -F arch=b32 -S execve -S execveat -F uid="$uid" -k i9exec
+          # Safe correlation runs before the unchanged strict audit refusal.
+          sudo python3 "$RUNNER_TEMP/i9_diagnostic.py" correlate "$REPORT" "$RUNNER_TEMP/i9-stitch.private.json" "$RUNNER_TEMP/i9-policy.private.jsonl" || true
+          sudo rm -f "$RUNNER_TEMP/i9-stitch.private.json" "$RUNNER_TEMP/i9-policy.private.jsonl"
           python3 - "$REPORT" <<'PY' | tee "$REPORT/network-check.json"
           import ipaddress,json,re,sys
           from pathlib import Path
@@ -817,8 +846,9 @@ jobs:
           test -s "$REPORT/i9-stock.mp4"
           test -s "$REPORT/decoded-result.json"
           test -s "$REPORT/ca-probe.log"
-          echo "Actual bounded stock-cache installed Remotion render completed and strict guards passed" | tee "$REPORT/terminal.txt"
+          echo "Diagnostic only: original bounded render guards passed; no I9 requalification claim" | tee "$REPORT/terminal.txt"
       - name: Retain evidence even when a prerequisite fails (no retry)
+        id: retain
         if: always()
         shell: bash
         run: |
@@ -828,12 +858,13 @@ jobs:
             sudo cat "$P/state/astrid-runtime/logs/install.log" > "$REPORT/install.log"
           fi
           sudo chown -R "$(id -u):$(id -g)" "$REPORT"
+          if test -f "$RUNNER_TEMP/i9_diagnostic.py"; then python3 "$RUNNER_TEMP/i9_diagnostic.py" redact "$REPORT"; fi
           find "$REPORT" -type f -print0 | sort -z | xargs -0 -r sha256sum > "$RUNNER_TEMP/i9-receipt-digests.txt"
           cp "$RUNNER_TEMP/i9-receipt-digests.txt" "$REPORT/"
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && steps.retain.outcome == 'success'
         with:
-          name: i9-installed-${{ github.run_id }}-${{ github.run_attempt }}
+          name: i9-diagnostic-87-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.REPORT }}
           if-no-files-found: error
           retention-days: 14
