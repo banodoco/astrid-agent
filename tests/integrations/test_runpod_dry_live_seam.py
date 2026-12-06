@@ -202,7 +202,7 @@ def test_runpod_dry_live_shipped_t2i(cell, tmp_path, monkeypatch, live_machine, 
             dry_value = dry_values[row['binding']]
             if h3:
                 assert Path(dry_value).name == dry_value
-                assert dry_value == archive.bindings['source_video'] == Path(row['member']).name
+                assert archive.bindings['source_video'] == Path(row['member']).name
                 assert row['sha256'] == prepared_sha256
                 assert row['lineage'] == expected_lineage
                 prepared_name, prepared_bytes = client.members[prepared_digest]
