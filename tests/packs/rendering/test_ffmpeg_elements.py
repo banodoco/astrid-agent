@@ -274,7 +274,11 @@ def test_routing_keeps_remotion_for_other_refusals() -> None:
 
     no_media = _timeline(_card("a", 1))
     no_media["clips"] = [clip for clip in no_media["clips"] if clip["id"] != "base"]
-    assert choose_renderer(no_media, remotion_ok=True)[0] == "rendering.remotion"
+    # An element clip forms the picture, so a timeline without media clips is still FFmpeg's.
+    assert choose_renderer(no_media, remotion_ok=True) == ("rendering.ffmpeg", None)
+    nothing = _timeline()
+    nothing["clips"] = []
+    assert choose_renderer(nothing, remotion_ok=True)[0] == "rendering.remotion"
 
     text_under_card = _timeline(_card("a", 1), extra_clips=(
         {"id": "caption", "track": "video2", "clipType": "text", "at": 0, "hold": 3,

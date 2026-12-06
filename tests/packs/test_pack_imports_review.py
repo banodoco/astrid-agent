@@ -399,3 +399,27 @@ def test_pack_root_astrid_package_does_not_bypass_the_sdk_surface(tmp_path):
     (pack / "entry.py").write_text("from astrid.sdk.rendering import renderer_main\n", encoding="utf-8")
     found = check_pack_imports(pack, contract=ImportContract(), manifest=_manifest())
     assert [(item.module, item.code) for item in found] == [("astrid.sdk.rendering", "deep_import")]
+
+
+def test_a_source_tree_pack_directory_on_sys_path_is_not_a_host_package(tmp_path, monkeypatch):
+    """A pack-private ``rendering`` package is not a decoy of the rendering pack's own folder.
+
+    The rendering worker runs ``python run.py`` inside astrid/packs/rendering, so that pack
+    root is on sys.path and holds its own ``rendering`` package.  That is a product pack's
+    private tree, never an installed package, and it used to quarantine every pack (the
+    marketing video pack among them) whose top-level module is also called ``rendering``.
+    """
+    from astrid import pack_imports
+
+    product_pack = Path(pack_imports.__file__).resolve().parent / "packs" / "rendering"
+    assert (product_pack / "rendering").is_dir()
+    monkeypatch.syspath_prepend(str(product_pack))
+    pack = _pack(tmp_path)
+    (pack / "rendering").mkdir()
+    (pack / "rendering" / "__init__.py").write_text("", encoding="utf-8")
+    (pack / "entry.py").write_text("from rendering import helper\n", encoding="utf-8")
+    (pack / "rendering" / "helper.py").write_text("value = 1\n", encoding="utf-8")
+    assert pack_imports._host_can_import("rendering", pack_root=pack) is False
+    assert check_pack_imports(pack, contract=ImportContract(), manifest=_manifest()) == []
+    # An installed package of the same kind of name is still a decoy.
+    assert pack_imports._host_can_import("json", pack_root=pack) is True

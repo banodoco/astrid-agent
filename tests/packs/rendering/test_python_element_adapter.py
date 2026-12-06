@@ -330,6 +330,64 @@ def test_python_only_timeline_renders_through_ffmpeg_without_remotion(pack, work
     assert background[0] > 200 and background[2] < 40, background
 
 
+def _element_only_timeline(*clips: dict) -> dict:
+    """No media clip at all: the elements on the one visual track are the picture."""
+    return {
+        "theme_overrides": {"visual": {"canvas": {"width": W, "height": H, "fps": FPS}}},
+        "tracks": [{"id": "video", "kind": "visual", "label": "Video"}],
+        "clips": list(clips),
+    }
+
+
+def _frame(path: Path, second: float) -> bytes:
+    return subprocess.run(["ffmpeg", "-v", "error", "-ss", str(second), "-i", str(path), "-frames:v", "1",
+                           "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], check=True, capture_output=True).stdout
+
+
+def _rgb(raw: bytes, x: int, y: int) -> tuple[int, int, int]:
+    offset = (y * W + x) * 3
+    return tuple(raw[offset:offset + 3])
+
+
+def test_element_only_timeline_renders_over_black(pack, workspace, monkeypatch) -> None:
+    """Element clips form the picture; transparent regions are black, partial alpha is blended on black."""
+    monkeypatch.setattr(ffmpeg_run, "_element_runtime_problem", lambda: "Remotion is unavailable here")
+    timeline = _element_only_timeline(_clip("a", 0, track="video", hold=2, color=[0, 0, 255, 128]),
+                                      _clip("b", 2, track="video", hold=1, color=[0, 255, 0, 255]))
+    request = _request(workspace, timeline, assets={"assets": {}})
+    report = ffmpeg_run.support(request, workspace=workspace)
+    assert report.supported, report.reasons
+    result = ffmpeg_run._protocol_render(request, workspace=workspace)
+    assert [w["clip_ids"] for w in result.backend_fragments[ffmpeg_run.BACKEND_ID]["element_windows"]] == [["a", "b"]]
+    out = workspace / "outputs/out.mp4"
+    stats = _probe(out)
+    assert (stats["width"], stats["height"], stats["nb_read_frames"]) == (W, H, "30")
+    # Frame 5 of clip a: the square (blue, alpha 128) starts at x=4+4*5=24, y=10..30.
+    half = _rgb(_frame(out, 0.5), 24 + 10, 20)
+    assert half[0] < 12 and half[1] < 12 and 112 < half[2] < 146, half  # about (0, 0, 128): blended on black
+    assert max(_rgb(_frame(out, 0.5), 150, 80)) < 12  # nothing there: black, not the clip's raw colour
+    # Frame 25 (clip b): an opaque green square keeps its colour exactly.
+    opaque = _rgb(_frame(out, 2.5), 4 + 20, 20)
+    assert opaque[0] < 12 and opaque[1] > 220 and opaque[2] < 12, opaque
+
+
+def test_unresolved_pinned_element_is_reported_not_passed_off_as_remotion(pack, workspace, monkeypatch) -> None:
+    """A pinned elementRef the render registry lacks must name that failure, not 'Remotion unavailable'."""
+    monkeypatch.setattr(ffmpeg_run, "_element_runtime_problem", lambda: "Remotion is unavailable here")
+    clip = _clip("a", 0, track="video", hold=1)
+    clip["elementRef"] = {"id": "py-square", "kind": "effect", "packId": "py_fixture",
+                          "revision": "sha256:" + "0" * 64}
+    request = _request(workspace, _element_only_timeline(clip), assets={"assets": {}})
+    report = ffmpeg_run.support(request, workspace=workspace)
+    assert not report.supported
+    assert any("'py-square'" in reason and "is not in the render registry" in reason
+               and "py_fixture" in reason for reason in report.reasons), report.reasons
+    # The registry's own contents are in the message, so a missing pack is obvious.
+    assert any("the registry holds" in reason for reason in report.reasons), report.reasons
+    # And it is not misreported as the Remotion pass being unavailable.
+    assert not any("Remotion is unavailable here" in reason for reason in report.reasons), report.reasons
+
+
 def test_window_mov_has_alpha_and_exact_frame_count(pack, workspace) -> None:
     timeline = _timeline(_clip("a", 2, hold=1.5))
     resolved_request, records = _resolve(workspace, timeline)

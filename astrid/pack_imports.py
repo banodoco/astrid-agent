@@ -136,14 +136,19 @@ def _host_can_import(name: str, *, pack_root: Path) -> bool:
         root = pack_root.resolve(strict=True)
     except OSError:
         root = pack_root
+    # A product pack's own folder is on sys.path when a worker runs ``python run.py``
+    # inside it (the rendering worker does).  Its private ``rendering`` package is not
+    # an installed dependency a pack could be shadowing: skip those folders.
+    product_packs = Path(__file__).resolve().parent / "packs"
     search_path = []
     for entry in sys.path:
         try:
             resolved = Path(entry or ".").resolve()
         except OSError:
             continue
-        if resolved != root and not resolved.is_relative_to(root):
-            search_path.append(entry)
+        if resolved == root or resolved.is_relative_to(root) or resolved.parent == product_packs:
+            continue
+        search_path.append(entry)
     import importlib.machinery
 
     for finder in sys.meta_path:

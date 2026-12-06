@@ -351,8 +351,28 @@ def clip_resolution_problem(clip: Mapping[str, Any], *, lookup: _ElementLookup) 
         lookup.find(clip)
     except Exception as exc:  # noqa: BLE001
         return (f"element {ref.get('id')!r} of pack {ref.get('packId')!r} at revision "
-                f"{ref.get('revision')!r} is not in the render registry ({type(exc).__name__}: {exc})")
+                f"{ref.get('revision')!r} is not in the render registry ({type(exc).__name__}: {exc}); "
+                f"the registry holds {_registry_candidates(lookup, str(ref.get('id')))}")
     return None
+
+
+def _registry_candidates(lookup: _ElementLookup, element_id: str) -> str:
+    """The registry's entries for one element id: the pack and revision each would answer to."""
+
+    registry = lookup._registry
+    if registry is None:
+        return "no registry"
+    try:
+        from astrid.core.element.catalog import _element_revision
+
+        rows = [
+            f"{item.metadata.get('pack_id') or item.source} @ "
+            f"{item.metadata.get('render_revision') or _element_revision(item)} ({item.root})"
+            for item in registry.list(include_shadowed=True) if item.id == element_id
+        ]
+    except Exception as exc:  # noqa: BLE001
+        return f"an unreadable listing ({type(exc).__name__}: {exc})"
+    return "; ".join(rows) if rows else f"no element named {element_id!r}"
 
 
 def _element_digests(
