@@ -166,14 +166,14 @@ def test_builtin_description_matches_generated_graph_requirements(with_video):
 
 @pytest.mark.parametrize("workflow", ["native_h3_continuation", "native_h3_continuation_refs"])
 def test_builtin_description_matches_continuation_requirements(workflow):
-    import ast
-    from astrid.packs.h3_av.shared.generation import describe_capabilities
+    from astrid.packs.h3_av.shared.generation import build_prefix_continuation_workflow, describe_capabilities
+    from tests.packs.h3_av.test_compile_generalized import _native_prefix_inputs
 
-    path = Path(__file__).resolve().parents[3] / "astrid/packs/h3_av/workflows" / workflow / "workflow.py"
-    tree = ast.parse(path.read_text())
-    keyword = next(node for node in ast.walk(tree)
-                   if isinstance(node, ast.keyword) and node.arg == "custom_node_packs")
-    actual = ast.literal_eval(keyword.value)
+    # CC-7a uses native prefix requirements; retain the no-reference/two-reference cases.
+    inputs = _native_prefix_inputs(images=0 if workflow == "native_h3_continuation" else 2)
+    graph = build_prefix_continuation_workflow(inputs)
+    actual = {row["slug"]: {"classes_used": row["classes"], "url": row["url"], "commit": row["commit"]}
+              for row in graph.requirements.custom_node_refs}
     expected = {row["source"]: row for row in describe_capabilities()["place"]["node_requirements"]
                 if row["when"] == "continuation"}
     assert set(actual) == set(expected)
@@ -341,6 +341,79 @@ def test_continuation_reference_limits_and_one_past():
         assert str(exc.value), row["source_ref"]
 
 
+@pytest.mark.parametrize("modality", ["image", "video", "audio"])
+def test_cc8_join_reference_only_legacy_one_past_by_modality(modality):
+    from astrid.packs.h3_av.shared.prepare import PreparationError, _admit_conditioning
+
+    limit = LIMITS["place"]["limits"]["continuation_references"]["value"][modality]
+    raw = _request()
+    raw["continuation"] = True
+    raw["media"] = [{"asset": f"ref-{index}", "role": "reference", "modality": modality}
+                    for index in range(limit + 1)]
+    with pytest.raises(PreparationError, match="continuation references"):
+        _admit_conditioning(normalize_request(raw), [])
+
+
+@pytest.mark.parametrize("flag", [None, True])
+@pytest.mark.parametrize("modality", ["image", "video", "audio"])
+def test_cc8_join_native_prefix_keeps_reference_capacity(tmp_path, flag, modality):
+    """Real native prefixes keep capacity above each captured-route limit."""
+    import subprocess
+    import wave
+
+    from PIL import Image
+    from vibecomfy.cli_loader import load_workflow_any
+
+    from astrid.packs.h3_av.shared.compile import compile_preparation
+    from astrid.packs.h3_av.shared.prepare import prepare_request
+
+    source = tmp_path / "prefix.mkv"
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=blue:s=64x32:r=24",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-frames:v", "48",
+        "-t", "2", "-c:v", "ffv1", "-c:a", "pcm_s16le", str(source),
+    ], check=True, capture_output=True)
+    count = LIMITS["place"]["limits"]["continuation_references"]["value"][modality] + 1
+    files = {"prefix": str(source)}
+    media = [{"id": "prefix", "asset": "prefix", "role": "timeline", "modality": "video",
+              "at": {"frame": 0}, "range": [0, "39/24"]}]
+    for index in range(count):
+        name = f"ref-{index}"
+        reference = {"id": name, "asset": name, "role": "reference", "modality": modality}
+        if modality == "image":
+            path = tmp_path / f"{name}.png"
+            Image.new("RGB", (64, 32), (32 + index * 64, 64, 128)).save(path)
+        elif modality == "video":
+            path = source
+            reference.update(range=[0, 2], audio=False)
+        else:
+            path = tmp_path / f"{name}.wav"
+            with wave.open(str(path), "wb") as audio:
+                audio.setparams((1, 2, 48000, 0, "NONE", "not compressed"))
+                audio.writeframes(b"\0\0" * 96000)
+        files[name] = str(path)
+        media.append(reference)
+    raw = {"version": 2, "prompt": "Continue with every declared reference.",
+           "duration": "63/24", "output": {"size": [64, 32]}, "media": media}
+    if flag is not None:
+        raw["continuation"] = flag
+    prepared = prepare_request(normalize_request(raw), asset_map=files)
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    api = load_workflow_any(compiled["workflow"]["workflow.py"]["path"]).compile(
+        "api", run_inputs=compiled["workflow_inputs"])
+    assert [row["modality"] for row in prepared["conditioning_measurements"]] == [modality] * count
+    plural = {"image": "images", "video": "videos", "audio": "audios"}[modality]
+    slots = {key: value for key, value in api["target"]["inputs"].items()
+             if key.startswith(f"ref_{plural}.ref_{modality}_")}
+    assert set(slots) == {f"ref_{plural}.ref_{modality}_{index}" for index in range(count)}
+    assert len({tuple(value) for value in slots.values()}) == count
+    assert api["prefix_context"]["inputs"]["insert_frame"] == 0
+    assert api["prefix_context"]["inputs"]["latent"] == ["target", 1]
+    assert compiled["continuation_timing"]["expected_graph_output_frames"] == 63
+    assert "continuation" not in prepared["job"]
+    assert compiled["contribution_snapshot_digest"] == prepared["job"]["contribution_snapshot"]["digest"]
+
+
 def test_conditioning_file_limit_and_one_past():
     from astrid.packs.h3_av.shared.prepare import PreparationError, _admit_conditioning
 
@@ -399,10 +472,15 @@ def test_continuation_canvas_and_timeline_image_frame_limits():
 
     row = LIMITS["place"]["limits"]["timeline_image_frame"]
     request = _request()
-    request["media"] = [{"asset": "still.png", "role": "timeline", "modality": "image", "at": {"frame": row["value"]}}]
-    assert timeline_image_limit_error(normalize_request(request).value) is None, row["source_ref"]
-    request["media"][0]["at"]["frame"] += 1
-    assert timeline_image_limit_error(normalize_request(request).value), row["source_ref"]
+    assert row["value"] == {"min": 0, "max_exclusive": "delivered_frame_count"}
+    frames = int(request["duration"] * 24)
+    request["media"] = [{"asset": "still.png", "role": "timeline", "modality": "image", "at": {"frame": 0}}]
+    for frame in (0, 1, frames // 2, frames - 1):
+        request["media"][0]["at"]["frame"] = frame
+        assert timeline_image_limit_error(normalize_request(request).value) is None, row["source_ref"]
+    for frame in (frames, frames + 1, -frames - 1):
+        request["media"][0]["at"]["frame"] = frame
+        assert timeline_image_limit_error(normalize_request(request).value), row["source_ref"]
 
 
 def test_advisory_job_duration_edges_and_one_frame_past():

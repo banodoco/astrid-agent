@@ -1369,3 +1369,281 @@ def test_unavailable_control_adds_no_assets_or_nodes(adapter_mode, turbo_enabled
     assert not any(row["class_type"] in {"ModelPatchLoader", "MiniMaxH3FunControlNetApply"}
                    for row in api.values())
     assert not any(row["class_type"] == "MiniMaxH3SetAVNoiseMask" for row in api.values())
+
+
+def test_timed_guide_crop_lattice_and_delivered_clock():
+    from astrid.packs.h3_av.shared.generation import guide_crop
+
+    for count, retained in ((1, 1), (4, 1), (5, 5), (21, 5), (22, 22), (38, 22), (39, 39)):
+        assert guide_crop("video", 0, [0, count], 40, label="clip")["retained_image_frames"] == retained
+    assert guide_crop("image", 39, [0, 1], 40, label="last")["retained_image_frames"] == 1
+    with pytest.raises(ValueError, match="overrun"):
+        guide_crop("video", 38, [0, 5], 40, label="clip")
+    crop = guide_crop("audio", 38, [48000, 96000], 40, label="sound")["audio_crop"]
+    assert crop == {"source_samples": 48000, "retained_samples": 3600, "remaining_ticks": 3,
+                    "max_retained_ticks": 3, "cropped": True}
+    with pytest.raises(ValueError, match="audio track"):
+        guide_crop("audio", 40, [0, 48000], 40, label="sound")
+
+
+@pytest.mark.parametrize("at, frame", [(-1, 23), ({"frame": 3}, 3), ({"seconds": "1/4"}, 6)])
+def test_timed_image_guide_binds_positive_delivered_index(tmp_path, at, frame):
+    from vibecomfy.cli_loader import load_workflow_any
+    from astrid.packs.h3_av.shared.stages import _resolved_job_view
+
+    image = tmp_path / "image.png"
+    Image.new("RGB", (32, 32)).save(image)
+    request = normalize_request({"version": 2, "prompt": "A scene.", "duration": 1, "media": [
+        {"id": "end", "asset": "image", "role": "guide", "modality": "image", "at": at}
+    ]})
+    prepared = prepare_request(request, asset_map={"image": str(image)})
+    job = prepared["job"]
+    assert job["placed"] == [] and job["conditioning"] == []
+    assert job["guides"][0]["status"] == "soft"
+    assert job["guides"][0]["requested_at"] == at
+    assert job["guides"][0]["resolved_frame"] == frame
+    assert prepared["resource_estimate"]["guide_rows"] == 1
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    assert compiled["capabilities"]["generation_timing"]["raw_frames"] == 39
+    assert "no source-free masks" in compiled["limitations"]
+    assert "timed guides are soft conditioning; live adherence is untested" in compiled["limitations"]
+    assert not any("no timed keyframes" in row for row in compiled["limitations"])
+    view = _resolved_job_view(prepared, compiled)
+    assert view["guides"] == job["guides"]
+    assert view["contribution_receipt_labels"] == compiled["socket_assembly"]["receipt_labels"]
+    assert view["contribution_receipt_labels"]["combination_status"] == "untested"
+    assert view["resource_estimate"]["guide_rows"] == 1
+    assert view["delivered_frame_count"] == 24
+    assert view["references"] == []
+    workflow = load_workflow_any(compiled["workflow"]["workflow.py"]["path"])
+    api = workflow.compile("api", run_inputs=compiled["workflow_inputs"])
+    target_id = next(k for k, row in api.items() if row["class_type"] == "MiniMaxH3ReferenceToVideo")
+    guide_id, guide = next((k, row) for k, row in api.items() if row["class_type"] == "MiniMaxH3AddGuide")
+    assert guide["inputs"]["frame_idx"] == frame
+    assert guide["inputs"]["positive"] == [target_id, 0]
+    assert guide["inputs"]["latent"] == [target_id, 1]
+    assert api[guide["inputs"]["image"][0]]["class_type"] == "LoadImage"
+    assert "vae" in guide["inputs"] and "audio_vae" not in guide["inputs"]
+    guider = next(row for row in api.values() if row["class_type"] == "BasicGuider")
+    assert guider["inputs"]["conditioning"] == [guide_id, 0]
+
+
+def test_timed_guides_image_and_audio_chain_at_same_frame(tmp_path):
+    from vibecomfy.cli_loader import load_workflow_any
+    image = tmp_path / "image.png"
+    sound = tmp_path / "sound.wav"
+    Image.new("RGB", (32, 32)).save(image)
+    _reference_media(sound, "audio")
+    request = normalize_request({"version": 2, "prompt": "A scene.", "duration": 1, "media": [
+        {"asset": "image", "role": "guide", "modality": "image", "at": 20},
+        {"asset": "sound", "role": "guide", "modality": "audio", "at": 20},
+    ]})
+    prepared = prepare_request(request, asset_map={"image": str(image), "sound": str(sound)})
+    rows = prepared["job"]["guides"]
+    assert prepared["resource_estimate"]["guide_rows"] == 2
+    assert [row["modality"] for row in rows] == ["image", "audio"]
+    assert rows[1]["audio_crop"]["cropped"] is True
+    assert rows[1]["audio_crop"]["remaining_ticks"] == 6
+    assert rows[1]["audio_crop"]["retained_samples"] == 7200
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    workflow = load_workflow_any(compiled["workflow"]["workflow.py"]["path"])
+    api = workflow.compile("api", run_inputs=compiled["workflow_inputs"])
+    picture_id, picture = next((k, row) for k, row in api.items() if row["class_type"] == "MiniMaxH3AddGuide" and "image" in row["inputs"])
+    sound_id, audio = next((k, row) for k, row in api.items() if row["class_type"] == "MiniMaxH3AddGuide" and "audio" in row["inputs"])
+    assert picture["inputs"]["frame_idx"] == audio["inputs"]["frame_idx"] == 20
+    assert picture["inputs"]["latent"] == audio["inputs"]["latent"]
+    assert audio["inputs"]["positive"] == [picture_id, 0]
+    assert "audio_vae" in audio["inputs"] and "vae" not in audio["inputs"]
+    trim = api[audio["inputs"]["audio"][0]]
+    assert trim["class_type"] == "TrimAudioDuration"
+    assert trim["inputs"]["duration"] == pytest.approx(0.15)
+    guider = next(row for row in api.values() if row["class_type"] == "BasicGuider")
+    assert guider["inputs"]["conditioning"] == [sound_id, 0]
+
+
+def test_timed_clip_guide_uses_bounded_loader_without_reference_slot(tmp_path):
+    from vibecomfy.cli_loader import load_workflow_any
+    video = tmp_path / "guide.mkv"
+    _reference_media(video, "video")
+    request = normalize_request({"version": 2, "prompt": "A scene.", "duration": 2, "media": [
+        {"asset": "clip", "role": "guide", "modality": "video", "at": 12, "range": [0, "1/1"]},
+    ]})
+    prepared = prepare_request(request, asset_map={"clip": str(video)})
+    assert prepared["job"]["guides"][0]["retained_image_frames"] == 22
+    assert prepared["job"]["conditioning"] == []
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    workflow = load_workflow_any(compiled["workflow"]["workflow.py"]["path"])
+    api = workflow.compile("api", run_inputs=compiled["workflow_inputs"])
+    guide = next(row for row in api.values() if row["class_type"] == "MiniMaxH3AddGuide")
+    loader = api[guide["inputs"]["image"][0]]
+    assert guide["inputs"]["frame_idx"] == 12
+    assert loader["class_type"] == "VHS_LoadVideoFFmpeg"
+    assert loader["inputs"]["frame_load_cap"] == 22
+    assert loader["inputs"]["force_rate"] == 24
+    assert compiled["capabilities"]["conditioning"] == []
+
+
+def test_timed_guide_boundary_refusals_precede_graph_assembly(tmp_path):
+    video, audio = tmp_path / "guide.mkv", tmp_path / "guide.wav"
+    _reference_media(video, "video")
+    _reference_media(audio, "audio")
+    for modality, path, at, match in (
+        ("video", video, 23, "overrun the delivered canvas"),
+        ("audio", audio, 24, "past the delivered audio track"),
+    ):
+        request = normalize_request({"version": 2, "prompt": "A scene.", "duration": 1, "media": [
+            {"id": "late", "asset": "guide", "role": "guide", "modality": modality, "at": at},
+        ]})
+        with pytest.raises(PreparationError, match=match):
+            prepare_request(request, asset_map={"guide": str(path)})
+
+
+def test_timed_guide_snapshot_selects_only_its_native_capability_and_loader(tmp_path):
+    from astrid.packs.h3_av.shared.contributions import snapshot_from_job
+    video, image = tmp_path / "guide.mkv", tmp_path / "guide.png"
+    _reference_media(video, "video")
+    Image.new("RGB", (32, 32)).save(image)
+    for modality, path in (("image", image), ("video", video)):
+        request = normalize_request({"version": 2, "prompt": "A scene.", "duration": 5, "media": [
+            {"asset": "guide", "role": "guide", "modality": modality, "at": 0},
+        ]})
+        prepared = prepare_request(request, asset_map={"guide": str(path)})
+        job = prepared["job"]
+        assert not job["placed"] and not job["conditioning"] and not job["grants"]
+        snapshot = snapshot_from_job(job).as_dict()
+        assert "guide" in snapshot["used_kinds"]
+        assert "reference" not in snapshot["used_kinds"]
+        assert "video_reference" not in snapshot["requirement_conditions"]
+        assert ("video_guide" in snapshot["requirement_conditions"]) == (modality == "video")
+        classes = {cls for row in snapshot["node_requirements"] for cls in row["classes"]}
+        assert ("VHS_LoadVideoFFmpeg" in classes) == (modality == "video")
+        assert "VHS_VideoCombine" in classes
+
+
+
+def test_guide_rows_counts_timed_occurrences_and_legacy_edit_references(tmp_path):
+    source, image = tmp_path / "source.mkv", tmp_path / "look.png"
+    _reference_media(source, "video", timeline=True)
+    Image.new("RGB", (32, 32)).save(image)
+    reference = {"id": "look", "asset": "image", "role": "reference", "modality": "image"}
+    timeline = {"asset": "source", "role": "timeline", "modality": "video", "at": {"frame": 0},
+                "range": [0, 6], "edit": [{"stream": "video", "during": [0, 6],
+                                          "mask": {"full_frame": True}, "guides": ["look"]}]}
+    assets = {"source": str(source), "image": str(image)}
+    for timed_count in (0, 2):
+        timed = [{"asset": "image", "role": "guide", "modality": "image", "at": frame}
+                 for frame in range(1, 1 + timed_count)]
+        request = normalize_request({"version": 2, "prompt": "A scene.", "duration": 6,
+                                     "media": [reference, timeline, *timed]})
+        prepared = prepare_request(request, asset_map=assets)
+        assert prepared["resource_estimate"]["guide_rows"] == 1 + timed_count
+        assert len(prepared["job"].get("guides", [])) == timed_count
+        assert len(prepared["job"]["conditioning"]) == 1
+        assert prepared["job"]["grants"][0]["references"] == [{"id": "look", "occurrence": "occurrence-1"}]
+
+
+@pytest.mark.parametrize("socket", ["conditioning", "guider"])
+def test_timed_guide_preserves_joined_socket_conditioning(tmp_path, monkeypatch, socket):
+    from astrid.packs.h3_av.shared.compile import compile_job
+    from tests.packs.h3_av.test_socket_assembly import (
+        _admit_fixture, _api, _class_id, _socket_inputs, _socket_provider,
+    )
+
+    image = tmp_path / "guide.png"
+    Image.new("RGB", (64, 64)).save(image)
+    prepared = prepare_request(normalize_request({
+        "version": 2, "prompt": "A scene.", "duration": 1,
+        "output": {"size": [64, 64]}, "settings": {"turbo": {"enabled": False}},
+        "media": [{"asset": "guide", "role": "guide", "modality": "image", "at": -1}],
+    }), asset_map={"guide": str(image)})
+    prepared["job"]["branches"] = [
+        {"id": "left", "encoder": "Omni"}, {"id": "right", "encoder": "Omni"},
+    ]
+    job, bindings = _admit_fixture(prepared, _socket_inputs(monkeypatch, _socket_provider(socket)))
+    compiled = compile_job(job, bindings, tmp_path / "compiled")
+    api = _api(compiled)
+    guide_id = _class_id(api, "MiniMaxH3AddGuide")
+    guider_id = _class_id(api, "BasicGuider")
+    sampler_id = _class_id(api, "SamplerCustomAdvanced")
+    socket_id = f"socket_fixture_{socket}_apply"
+    guide = api[guide_id]["inputs"]
+    assert guide["frame_idx"] == 23
+    assert guide["latent"] == ["target", 1]
+    assert api["branch_join_1"]["inputs"] == {
+        "conditioning_1": ["target", 0], "conditioning_2": ["target_1", 0],
+    }
+    assert api[guider_id]["inputs"]["conditioning"] == [guide_id, 0]
+    if socket == "conditioning":
+        assert api[socket_id]["inputs"]["conditioning_in"] == ["branch_join_1", 0]
+        assert guide["positive"] == [socket_id, 0]
+        assert api[sampler_id]["inputs"]["guider"] == [guider_id, 0]
+    else:
+        assert guide["positive"] == ["branch_join_1", 0]
+        assert api[socket_id]["inputs"]["conditioning_in"] == [guide_id, 0]
+        assert api[sampler_id]["inputs"]["guider"] == [socket_id, 0]
+    assert compiled["socket_assembly"]["calls"][0]["inputs"] == api[socket_id]["inputs"]
+    assert compiled["socket_assembly"]["receipt_labels"]["combination_status"] == "untested"
+    assert compiled["contribution_snapshot_digest"] == job["contribution_snapshot"]["digest"]
+
+
+def test_timed_guide_with_timed_prompt_and_phased_adapter(tmp_path):
+    """CPU graph and sealed-view control for the Plan 68/116 merge, not inference."""
+    import subprocess
+    import jsonschema
+    from vibecomfy.cli_loader import load_workflow_any
+    from astrid.packs.h3_av.shared.generation import CHARACTER_SWAP_ID
+    from astrid.packs.h3_av.shared.stages import _resolved_job_view
+
+    video = tmp_path / "performance.mp4"
+    replacement, guide = tmp_path / "replacement.png", tmp_path / "guide.png"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=green:s=64x64:r=24:d=4",
+                    "-an", "-c:v", "mpeg4", "-y", str(video)], check=True, capture_output=True)
+    Image.new("RGB", (32, 32), "red").save(replacement)
+    Image.new("RGB", (32, 32), "blue").save(guide)
+    raw = {"version": 2, "duration": 1,
+           "prompt": [{"during": [0, {"frame": 12}], "text": "Replace <Video 1> with <Picture 1>."},
+                      {"during": [{"frame": 12}, "end"], "text": "Turn."}],
+           "media": [{"id": "performance", "asset": "performance", "role": "reference",
+                      "modality": "video", "range": [1, 3], "audio": False, "for": "actor"},
+                     {"id": "replacement", "asset": "replacement", "role": "reference",
+                      "modality": "image", "for": "actor"},
+                     {"id": "end-guide", "asset": "guide", "role": "guide", "modality": "image", "at": -1}],
+           "settings": {"adapter": {"id": CHARACTER_SWAP_ID, "strength": 0.7, "phase": [0.2, 0.8]}}}
+    schema = Path(__file__).resolve().parents[3] / "astrid/packs/h3_av/schemas/request.v2.json"
+    jsonschema.validate(raw, json.loads(schema.read_text()))
+    request = normalize_request(raw)
+    prepared = prepare_request(request, asset_map={
+        "performance": str(video), "replacement": str(replacement), "guide": str(guide)})
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    workflow = load_workflow_any(compiled["workflow"]["workflow.py"]["path"])
+    api = workflow.compile("api", run_inputs=compiled["workflow_inputs"])
+
+    def one(kind):
+        matches = [(ident, row) for ident, row in api.items() if row["class_type"] == kind]
+        assert len(matches) == 1, (kind, matches)
+        return matches[0]
+
+    target_id, target = one("MiniMaxH3ReferenceToVideo")
+    guide_id, guide_node = one("MiniMaxH3AddGuide")
+    attach_id, attach = one("ConditioningSetProperties")
+    guider_id, guider = one("BasicGuider")
+    _, sampler = one("SamplerCustomAdvanced")
+    assert guide_node["inputs"]["frame_idx"] == 23
+    assert guide_node["inputs"]["positive"] == [target_id, 0]
+    assert guide_node["inputs"]["latent"] == [target_id, 1]
+    assert attach["inputs"]["cond_NEW"] == [guide_id, 0]
+    assert guider["inputs"]["conditioning"] == [attach_id, 0]
+    assert sampler["inputs"]["guider"] == [guider_id, 0]
+    assert sampler["inputs"]["latent_image"] == [target_id, 1]
+    expected_prompt = "[Shot 1] Replace <Video 1> with <Picture 1>.\n[Shot 2] At 00:00.500, Turn."
+    assert target["inputs"]["prompt"] == compiled["workflow_inputs"]["prompt"] == expected_prompt
+    view = _resolved_job_view(prepared, compiled)
+    assert view["guides"] == prepared["job"]["guides"]
+    assert view["guides"][0]["status"] == "soft"
+    assert view["prompt_timing"]["status"] == "soft"
+    assert [row["interval"] for row in view["prompt_timing"]["segments"]] == [[0, 12], [12, 24]]
+    assert {row["tag"] for row in view["tag_bindings"]} == {"<Video 1>", "<Picture 1>"}
+    assert all(row["for"] == "actor" for row in view["tag_bindings"])
+    assert view["contribution_receipt_labels"] == compiled["socket_assembly"]["receipt_labels"]
+    assert view["contribution_receipt_labels"]["combination_status"] == "untested"
+    assert view["request_digest"] == request.digest

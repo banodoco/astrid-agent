@@ -8,6 +8,7 @@ arrives as one ``EngineFacts`` object: the engine passes it to a hook that decla
 """
 from __future__ import annotations
 
+import os
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -56,9 +57,95 @@ def _freeze_extension_metadata(value: Any) -> Any:
     return value
 
 
+# Once-per-process cache of the admitted extension facts. ``registry.load()`` re-validates every
+# extension manifest (~0.65 s per call), which the autouse engine-facts test fixture paid per test.
+# The admission result only changes when a file under a registry root (or the group receipt beside
+# it) changes, so it is keyed on a cheap stat marker of exactly those inputs.
+_FACTS_CACHE: dict[Any, tuple[Any, Any]] = {}
+_SKIP_WALK = frozenset({"__pycache__", ".git", "node_modules"})
+
+
+def clear_extension_facts_cache() -> None:
+    """Drop the cached admission result; the next call re-reads the registry and group receipts."""
+    _FACTS_CACHE.clear()
+
+
+def _stat_marker(path: Path, *, recursive: bool) -> tuple:
+    out: list[Any] = []
+
+    def walk(directory: str, deep: bool) -> None:
+        try:
+            entries = sorted(os.scandir(directory), key=lambda e: e.name)
+        except OSError:
+            out.append((directory, None))
+            return
+        for entry in entries:
+            if entry.name in _SKIP_WALK:
+                continue
+            try:
+                st = entry.stat(follow_symlinks=False)
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                out.append((entry.path, None))
+                continue
+            out.append((entry.path, st.st_mtime_ns, st.st_size, st.st_ino))
+            if deep and is_dir:
+                walk(entry.path, True)
+
+    walk(str(path), recursive)
+    return tuple(out)
+
+
+def _facts_cache_key(registry: Any) -> Any:
+    """A key naming the registry's inputs, or None when they cannot be named cheaply."""
+    try:
+        from astrid.core.extensions.scopes import find_project
+        packs_path = os.environ.get("ASTRID_PACKS_PATH", "")
+        from astrid.core.pack.personal import resolve_personal_packs_root
+        disabled, problems = registry._disabled_now()
+        parts: list[Any] = [str(registry._sdk_root),
+                            tuple(id(v) for _, v in sorted(vars(registry).items()) if callable(v)),
+                            tuple(sorted(registry._runtime_failed)), str(Path.cwd()),
+                            packs_path, os.environ.get("ASTRID_USER_PACKS", ""),
+                            tuple(sorted(disabled)), tuple(repr(p) for p in problems)]
+        personal = resolve_personal_packs_root()  # the personal collection discovery also scans
+        if personal is not None:
+            parts.append(_stat_marker(Path(personal), recursive=True))
+            parts.append(_stat_marker(Path(personal).parent, recursive=False))
+        for root in registry._current_roots():
+            parts.append((root.scope, str(root.path), root.origin))
+            parts.append(_stat_marker(root.path, recursive=True))
+            if root.scope != "built-in":
+                parts.append(_stat_marker(root.path.parent, recursive=False))  # group receipt, locks
+        for extra in packs_path.split(os.pathsep):
+            if extra:
+                parts.append(_stat_marker(Path(extra), recursive=True))
+                parts.append(_stat_marker(Path(extra).parent, recursive=False))
+        project = find_project()
+        if project is not None:
+            parts.append(_stat_marker(project / ".astrid", recursive=False))
+        return tuple(parts)
+    except Exception:  # noqa: BLE001 - an unnameable state is simply not cached
+        return None
+
+
 def current_extension_facts(registry: Any, *, with_metadata: bool = False) -> (
         Mapping[str, Mapping[str, Any]]
         | tuple[Mapping[str, Mapping[str, Any]], Mapping[str, Mapping[str, Any]]]):
+    """The admitted extension facts (see ``_compute_extension_facts``), loaded once per process state."""
+    key = _facts_cache_key(registry)
+    if key is not None and key in _FACTS_CACHE:
+        facts, metadata = _FACTS_CACHE[key]
+    else:
+        facts, metadata = _compute_extension_facts(registry)
+        if key is not None and _facts_cache_key(registry) == key:
+            _FACTS_CACHE.clear()  # one live state per process
+            _FACTS_CACHE[key] = (facts, metadata)
+    return (facts, metadata) if with_metadata else facts
+
+
+def _compute_extension_facts(registry: Any) -> tuple[Mapping[str, Mapping[str, Any]],
+                                                    Mapping[str, Mapping[str, Any]]]:
     """Project only current registry contributions with matching committed group bytes.
 
     Listing, a sidecar digest and a PIN alone confer no admission. The existing
@@ -125,6 +212,15 @@ def current_extension_facts(registry: Any, *, with_metadata: bool = False) -> (
                 # These are the pack's own admitted action ids; interpreting a
                 # contribution's point-specific fields is its point owner's job.
                 actions = tuple(sorted(f"{pack_id}.{key}" for key in pack.actions))
+                action_outputs = {}
+                for action_name, definition in pack.actions.items():
+                    outputs = definition.get("outputs", ()) if isinstance(definition, Mapping) else ()
+                    names = tuple(sorted(
+                        name for output in outputs
+                        if isinstance(output, Mapping)
+                        and isinstance((name := output.get("name")), str) and name
+                    ))
+                    action_outputs[f"{pack_id}.{action_name}"] = names
                 row = MappingProxyType({
                     "pack_id": pack_id,
                     "group_identity": MappingProxyType({
@@ -133,6 +229,7 @@ def current_extension_facts(registry: Any, *, with_metadata: bool = False) -> (
                         "committedRevision": revision,
                     }),
                     "action_ids": actions,
+                    "action_outputs": MappingProxyType(action_outputs),
                 })
                 for contribution in current:
                     status = "stable" if contribution.status == "active" else contribution.status
@@ -147,10 +244,8 @@ def current_extension_facts(registry: Any, *, with_metadata: bool = False) -> (
         except (OSError, ValueError, KeyError, TypeError):
             # Missing or changed group receipts never become admitted facts.
             continue
-    facts = MappingProxyType(dict(sorted(result.items())))
-    if with_metadata:
-        return facts, MappingProxyType(dict(sorted(metadata.items())))
-    return facts
+    return (MappingProxyType(dict(sorted(result.items()))),
+            MappingProxyType(dict(sorted(metadata.items()))))
 
 
 def comfyui_facts(registry: Any = None) -> EngineFacts:
@@ -158,6 +253,8 @@ def comfyui_facts(registry: Any = None) -> EngineFacts:
     from astrid.core._shared import run_logs
     from astrid.core.extensions.registry import ExtensionRegistry
 
+    if registry is None:
+        registry = _BUILD_REGISTRY.get()
     if registry is None:
         registry = ExtensionRegistry()
     extension_facts, extension_metadata = current_extension_facts(registry, with_metadata=True)

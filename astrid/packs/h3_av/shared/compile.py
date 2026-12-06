@@ -1317,6 +1317,17 @@ def _job_lowering_inputs(job: Mapping[str, Any], bindings: Mapping[str, Any], *,
     conditioning = {row["occurrence"]: row for row in job["conditioning"]}
     if len(conditioning) != len(job["conditioning"]):
         raise CompilationError("resolved job has duplicate conditioning occurrences")
+    from .generation import guide_crop
+    guide_rows = job.get("guides", [])
+    if (not isinstance(guide_rows, (list, tuple))
+            or any(not isinstance(row, Mapping) or not isinstance(row.get("occurrence"), str)
+                   for row in guide_rows)):
+        raise CompilationError("resolved job guides must be ordered occurrence rows")
+    guides = {row["occurrence"]: row for row in guide_rows}
+    if (len(guides) != len(guide_rows) or set(guides) & (set(conditioning) | {row["occurrence"] for row in placed})):
+        raise CompilationError("guide occurrences must be distinct from owners and references")
+    guide_positions = set()
+    guide_order = []
     seen: set[str] = set()
     media = []
     for binding in occurrences:
@@ -1326,7 +1337,8 @@ def _job_lowering_inputs(job: Mapping[str, Any], bindings: Mapping[str, Any], *,
         seen.add(occurrence)
         owners = [row for row in placed if row["occurrence"] == occurrence]
         reference = conditioning.get(occurrence)
-        if not owners and reference is None:
+        guide = guides.get(occurrence)
+        if not owners and reference is None and guide is None:
             raise CompilationError(f"occurrence {occurrence!r} has no job row")
         prepared_asset = binding.get("prepared_asset", binding["asset"])
         asset = by_asset.get(prepared_asset)
@@ -1334,20 +1346,43 @@ def _job_lowering_inputs(job: Mapping[str, Any], bindings: Mapping[str, Any], *,
             raise CompilationError(f"occurrence {occurrence!r} prepared asset is unresolved")
         if binding.get("prepared_sha256") != asset.get("sha256"):
             raise CompilationError(f"occurrence {occurrence!r} prepared bytes changed")
-        row = reference if reference is not None else owners[0]
+        row = guide if guide is not None else reference if reference is not None else owners[0]
         modality = row.get("modality")
         if modality not in {"image", "video", "audio"}:
             raise CompilationError(f"occurrence {occurrence!r} has no resolved modality")
         item: dict[str, Any] = {"occurrence_id": occurrence, "id": row.get("id", occurrence),
                                 "asset": prepared_asset, "modality": modality,
-                                "role": "reference" if reference is not None else "timeline"}
-        if reference is not None:
+                                "role": "guide" if guide is not None else "reference" if reference is not None else "timeline"}
+        if guide is not None:
+            stream = "audio" if modality == "audio" else "video"
+            selected = binding.get("tracks", {}).get(stream, {}).get("range")
+            frame = guide.get("resolved_frame")
+            try:
+                crop = guide_crop(modality, frame, selected, job["canvas"]["frames"], label=row.get("id", occurrence))
+            except ValueError as exc:
+                raise CompilationError(str(exc)) from exc
+            if (guide.get("status") != "soft" or guide.get("asset") != binding["asset"]
+                    or guide.get("source_range") != selected or frame != binding.get("destination_frame")
+                    or any(guide.get(key) != val for key, val in crop.items())):
+                raise CompilationError(f"{occurrence}: guide row differs from its sealed measured binding")
+            position = (stream, frame)
+            if position in guide_positions:
+                raise CompilationError(f"{occurrence}: duplicate timed guide position {position}")
+            guide_positions.add(position)
+            guide_order.append(occurrence)
+            item.update(at=guide["requested_at"], resolved_at={"unit": "frames", "value": frame})
+        elif reference is not None:
             item["use"] = reference.get("use", "conditioning")
             if modality == "video":
                 item["audio"] = reference.get("audio", True)
         else:
             primary = next((owner for owner in owners if owner["stream"] == modality), owners[0])
-            frame = primary["interval"][0] * 24 // primary["clock"]
+            still = primary.get("still")
+            frame = still["requested_frame"] if still else primary["interval"][0] * 24 // primary["clock"]
+            if still:
+                if frame != binding.get("destination_frame"):
+                    raise CompilationError(f"{occurrence}: still position differs from its sealed binding")
+                item["hold"] = still["hold"]
             item.update(at={"frame": frame}, resolved_at={"unit": "frames", "value": frame},
                         hard=row.get("hard", False), edit=[])
         if modality != "image":
@@ -1367,7 +1402,9 @@ def _job_lowering_inputs(job: Mapping[str, Any], bindings: Mapping[str, Any], *,
                 item["resolved_range"] = [offset, offset + count]
                 item["range"] = [Fraction(offset, clock), Fraction(offset + count, clock)]
         media.append(item)
-    expected = {row["occurrence"] for row in placed} | set(conditioning)
+    expected = {row["occurrence"] for row in placed} | set(conditioning) | set(guides)
+    if guide_order != list(guides):
+        raise CompilationError("resolved guide order differs from occurrence binding order")
     if expected != seen:
         raise CompilationError(f"job occurrence bindings are missing {sorted(expected - seen)}")
     by_occurrence = {item["occurrence_id"]: item for item in media}
@@ -1445,10 +1482,27 @@ def _lower_job_model(state: dict[str, Any]) -> None:
             adapter_size = character_swap_asset_size_bytes(adapter_sha256)
         except ValueError as exc:
             raise CompilationError(str(exc)) from exc
-    timing = generation_timing(Fraction(job["canvas"]["frames"], 24))
+    if state.get("prefix"):
+        source = next(row for row in job["placed"] if row["stream"] == "video")
+        prefix_timing = plan_continuation(source_end=Fraction(source["interval"][1], 24),
+                                         output_duration=Fraction(job["canvas"]["frames"], 24))
+        state["continuation_timing"] = prefix_timing
+        timing = {"fps": 24, "requested_frames": prefix_timing.requested_output_frames,
+                  "raw_frames": prefix_timing.raw_extension_frames,
+                  "trim_tail_frames": prefix_timing.trim_tail_frames,
+                  "duration": prefix_timing.requested_output_duration}
+    elif state.get("bridge") is not None:
+        bridge = state["bridge"]
+        timing = {"fps": 24, "requested_frames": bridge.delivered_frames,
+                  "raw_frames": bridge.raw_frames, "trim_tail_frames": 0,
+                  "duration": bridge.delivered_frames / 24}
+    else:
+        timing = generation_timing(Fraction(job["canvas"]["frames"], 24))
     state.update(settings=settings, timing=timing, adapter_sha256=adapter_sha256)
     state["inputs"] = GenerationInputs(
-        canvas={**job["canvas"], "frames": timing["raw_frames"]}, placed=(), grants=(), conditioning=(),
+        canvas={**job["canvas"], "frames": job["canvas"]["frames"]
+                if state.get("prefix") or state.get("bridge") is not None else timing["raw_frames"]},
+        placed=(), grants=(), conditioning=(),
         prompt=job["prompt"], branches=tuple(job.get("branches", ())),
         contribution_snapshot=job.get("contribution_snapshot"),
         socket_assembly=state.get('socket_assembly'),
@@ -1482,14 +1536,175 @@ def _lower_job_references(state: dict[str, Any]) -> None:
                 raise CompilationError(f"{binding} must be a decodable still image") from exc
     if state["settings"].get("adapter"):
         minimum = LIMITS["LoRA"]["limits"]["character_swap_references"]["value"]
-        if any(sum(row["modality"] == kind for row in conditioning) < minimum[kind] for kind in ("image", "video")):
+        required = ("image",) if state.get("prefix") or state.get("bridge") is not None else ("image", "video")
+        if any(sum(row["modality"] == kind for row in conditioning) < minimum[kind] for kind in required):
             raise CompilationError("Character Swap effective references: lowering requires at least one video and one image reference")
+    # Guide media bind by occurrence, independently of reference ports and tags.
+    media = {item["occurrence_id"]: item for item in request.value["media"]}
+    guides = []
+    for index, row in enumerate(job.get("guides", ())):
+        item = media[row["occurrence"]]
+        binding = f"guide_{index}"
+        path = state["assets"][item["asset"]]
+        if row["modality"] == "image":
+            try:
+                with Image.open(path) as image:
+                    if getattr(image, "n_frames", 1) != 1:
+                        raise CompilationError(f"{binding} must be a still image")
+                    image.verify()
+            except (OSError, ValueError) as exc:
+                raise CompilationError(f"{binding} must be a decodable still image") from exc
+        paths[binding] = path
+        guides.append({**row, "binding": binding})
+    if guides:
+        # Do not emit a graph whose selected native capability or loader was
+        # not admitted.
+        snapshot = job["contribution_snapshot"]["document"]
+        if "guide" not in snapshot["used_kinds"]:
+            raise CompilationError("timed guide capability is missing from the admitted snapshot")
+        if any(row["modality"] == "video" for row in guides) and "video_guide" not in snapshot["requirement_conditions"]:
+            raise CompilationError("timed clip guide loader is missing from the admitted snapshot")
     state.update(conditioning=conditioning, paths=paths)
-    state["inputs"] = _with_v2_intent(replace(state["inputs"], conditioning=tuple(conditioning)), request)
+    state["inputs"] = _with_v2_intent(replace(state["inputs"], conditioning=tuple(conditioning), guides=tuple(guides)), request)
+
+
+def _bind_still_inputs(state: dict[str, Any]) -> None:
+    """Bind a full sampled canvas and masks from the sealed exact owners."""
+    from .generation import bind_still_guides, still_frame_mask
+    from .prepare import PreparationError, _prepare_still_canvas, _remaining_ownership
+
+    job, destination = state["job"], state["destination"]
+    if job["grants"]:
+        raise CompilationError("exact still canvas does not support edited source occurrences; edit the source first, then place it")
+    stills = [row["still"] for row in job["placed"] if row.get("modality") == "image"]
+    guide_bindings = {row["occurrence"]: f"still_guide_{index}" for index, row in enumerate(stills)
+                      if row["hold"] == "frame"}
+    guides = [*state["inputs"].guides, *bind_still_guides(stills, guide_bindings)]
+    order = {row["occurrence"]: index for index, row in enumerate(state["bindings"]["occurrence_bindings"])}
+    guides.sort(key=lambda row: order[row["occurrence"]])
+    positions = {}
+    for row in guides:
+        position = ("audio" if row["modality"] == "audio" else "video", row["resolved_frame"])
+        if position in positions:
+            raise CompilationError(f"guides {positions[position]} and {row['id']} share the same {position[0]} guide frame {position[1]}")
+        positions[position] = row["id"]
+    if guide_bindings and "guide" not in job["contribution_snapshot"]["document"]["used_kinds"]:
+        raise CompilationError("frame-hold guide capability is missing from the admitted snapshot")
+    try:
+        source = _prepare_still_canvas(job, state["bindings"], destination)
+    except PreparationError as exc:
+        raise CompilationError(str(exc)) from exc
+    frames = source["sampled_frame_count"]
+    video_mask = still_frame_mask(stills, raw_frames=frames)
+    owners = _remaining_ownership(job["placed"], job["grants"])
+    for row, span in owners:
+        if row["stream"] == "video" and row["modality"] != "image":
+            video_mask[span[0]:span[1]] = [0.0] * (span[1] - span[0])
+    mask_raw, mask_path = destination / "still-video-mask.gray", destination / "still-video-mask.mkv"
+    size = job["canvas"]["width"] * job["canvas"]["height"]
+    pixels = {0.0: bytes(size), 1.0: bytes([255]) * size}
+    try:
+        with mask_raw.open("wb") as output:
+            for value in video_mask:
+                output.write(pixels[value])
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pixel_format", "gray",
+                        "-video_size", f"{job['canvas']['width']}x{job['canvas']['height']}",
+                        "-framerate", "24", "-i", str(mask_raw), "-an", "-fflags", "+bitexact",
+                        "-flags:v", "+bitexact", "-c:v", "ffv1", "-level", "3", "-pix_fmt", "gray",
+                        str(mask_path)], check=True, capture_output=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise CompilationError(f"could not encode the exact-still video mask: {exc}") from exc
+    finally:
+        mask_raw.unlink(missing_ok=True)
+    fixed_audio = [tuple(span) for row, span in owners if row["stream"] == "audio"]
+    audio_path, requested_audio, decoded_audio = _audio_time_mask(
+        [(0, frames * 2000, 1.0)], fixed_audio, frames=frames, destination=destination)
+    state["paths"].update(source_video=Path(source["path"]), video_mask_0=mask_path)
+    if any(requested_audio):
+        state["paths"]["audio_time_mask"] = audio_path
+    for occurrence, binding in guide_bindings.items():
+        state["paths"][binding] = Path(source["prepared_stills"][occurrence]["path"])
+    # This one private builder source is context only. The admitted ownership
+    # map and public guide occurrences remain unchanged for exact composition.
+    context_id = "h3-still-canvas"
+    state["inputs"] = replace(state["inputs"], guides=tuple(guides),
+        placed=({"occurrence": context_id, "input_binding": "source_video", "start_time": 0.0,
+                 "frame_count": frames,
+                 **({"audio_mask_binding": "audio_time_mask"} if any(requested_audio) else {})},),
+        grants=({"stream": "video", "source_occurrence": context_id,
+                 "region_raster": {"input_binding": "video_mask_0", "kind": "video",
+                                   "channel": "red", "sampler_strength": 1.0}},))
+    state["still_evidence"] = {
+        "stills": stills, "source_sha256": source["sha256"],
+        "requested_frame_count": source["requested_frame_count"],
+        "sampled_frame_count": frames, "delivered_frame_count": source["delivered_frame_count"],
+        "video_time_mask": {"frame_values": video_mask, "padding": "generated except frozen still chunks"},
+        "audio_time_mask": {"requested_frame_values": requested_audio, "decoded_frame_values": decoded_audio,
+                            "resampled_40hz": _resample_audio_mask(decoded_audio, round(frames * 40 / 24)),
+                            "padding": "generated"},
+    }
+
+
+def _publish_stills(state: dict[str, Any]) -> dict[str, Any]:
+    """Publish the ordinary H3 graph with exact-still context evidence."""
+    from vibecomfy.security.provenance import Provenance
+    from vibecomfy.workflow_bundle import emit_bundle
+
+    graph, request, destination = state["graph"], state["request"], state["destination"]
+    settings, paths, conditioning = state["settings"], state["paths"], state["conditioning"]
+    resource = destination / "still-bundle"
+    emit_bundle(graph, resource / "workflow.py", provenance=Provenance.AGENT_AUTHORED)
+    (resource / "source.json").write_text(json.dumps({"kind": "authored_h3_exact_stills",
+        "node": "H3V2VGranularFractionalDenoise", "comfy_commit": facts().comfy_commit()}, sort_keys=True) + "\n")
+    members = _member_by_binding(facts().build_asset_manifest(paths))
+    workflow_inputs = {key: settings[key] for key in ("model", "steps", "seed", "sampler", "scheduler")}
+    workflow_inputs.update(prompt=request.value["prompt"], **members)
+    if settings["turbo"]["enabled"]:
+        workflow_inputs["guidance"] = settings["turbo"]["strength"]
+    return _compile_manifest(request=request, destination=destination, resource_root=resource,
+        workflow_inputs=workflow_inputs, asset_bindings=paths, profile_id="h3_av.native.v2",
+        capabilities={"operation": "transform", "source_binding": "source_video",
+            "mask_binding": "per-frame video mask", "generation_timing": state["timing"],
+            "conditioning": conditioning, **_conditioning_summary(conditioning),
+            **state["still_evidence"], "output_contract": "muxed_av_full_timeline",
+            "public_generation": {"modality": "video", "selectors": [{"selector": "main-0", "ordinal": 0,
+                "variant_key": "original", "required": True}], "internal_outputs": []}},
+        limitations=["exact stills are CPU-verified; live guide adherence and GPU compatibility are untested",
+                     "edit declared sources before placing them beside exact stills"],
+        extra_manifest={"effective_settings": settings})
 
 
 def _lower_job_masks(state: dict[str, Any]) -> None:
     """Add source context, permission/strength rasters and fixed PCM artifacts."""
+    if state.get("bridge") is not None:
+        from .generation import _bind_bridge_inputs
+        try:
+            _bind_bridge_inputs(state)
+        except ValueError as exc:
+            raise CompilationError(str(exc)) from exc
+        return
+    if state.get("prefix"):
+        owners = state["job"]["placed"]
+        prefix = next(row for row in owners if row["stream"] == "video")
+        item = next(row for row in state["request"].value["media"]
+                    if row["occurrence_id"] == prefix["occurrence"])
+        state["paths"]["source_video"] = state["assets"][item["asset"]]
+        placed = tuple({**row, "input_binding": "source_video",
+                        "frame_count": prefix["interval"][1]} if row["stream"] == "video" else dict(row)
+                       for row in owners)
+        state["inputs"] = replace(state["inputs"], placed=placed,
+                                  grants=tuple(state["job"]["grants"]))
+        return
+    from .generation import _bind_insert_inputs, _is_insert_job
+    if _is_insert_job(state["job"]):
+        try:
+            _bind_insert_inputs(state)
+        except ValueError as exc:
+            raise CompilationError(str(exc)) from exc
+        return
+    if state.get("still_canvas"):
+        _bind_still_inputs(state)
+        return
     if not state["source_latent"]:
         return
     from .generation import LIMITS, _socket_mask_values
@@ -1560,7 +1775,7 @@ def _lower_job_sample(state: dict[str, Any]) -> None:
     from .generation import build_generation_workflow
 
     try:
-        graph = build_generation_workflow(state["inputs"])
+        graph = state.get("placement_builder", build_generation_workflow)(state["inputs"])
     except ValueError as exc:
         raise CompilationError(str(exc)) from exc
     active, unresolved = resolve_referenced_assets(graph)
@@ -1584,10 +1799,12 @@ def _lower_job_compose(state: dict[str, Any]) -> dict[str, Any]:
     from .generation import IMAGE_REFERENCE_CAPACITY
 
     graph, request, destination = state["graph"], state["request"], state["destination"]
+    if state.get("still_canvas"):
+        return _publish_stills(state)
     if "mask_evidence" in state:
         return _publish_masked(graph, request, destination, context=state["mask_evidence"], active_assets=state["active_assets"])
     settings, conditioning = state["settings"], state["conditioning"]
-    if settings.get("adapter"):
+    if settings.get("adapter") and not state.get("prefix") and state.get("bridge") is None:
         return _publish_character_swap(graph, request, state["paths"], destination,
             settings=settings, conditioning=conditioning, timing=state["timing"],
             adapter_sha256=state["adapter_sha256"], active_assets=state["active_assets"])
@@ -1604,9 +1821,21 @@ def _lower_job_compose(state: dict[str, Any]) -> dict[str, Any]:
     workflow_inputs.update(prompt=request.value["prompt"], **members)
     if settings["turbo"]["enabled"]:
         workflow_inputs["guidance"] = settings["turbo"]["strength"]
+    prefix_timing = state.get("continuation_timing")
+    continuation_timing = None
+    prefix_capabilities = {}
+    if prefix_timing is not None:
+        continuation_timing = {**prefix_timing.to_dict(),
+            "raw_capacity_output_frames": prefix_timing.expected_graph_output_frames,
+            "expected_graph_output_frames": prefix_timing.requested_output_frames,
+            "expected_graph_output_duration": prefix_timing.requested_output_duration}
+        prefix_capabilities = {"source_binding": "source_video", "source_node": "99", "source_field": "video",
+                               "prefix_context": graph.metadata["prefix_context"]}
     return _compile_manifest(request=request, destination=destination, resource_root=resource,
         workflow_inputs=workflow_inputs, asset_bindings=paths, profile_id="h3_av.native.v2",
-        capabilities={"operation": "transform",
+        continuation_timing=continuation_timing,
+        capabilities={"operation": "transform", **prefix_capabilities,
+            **({"bridge_context": graph.metadata["bridge_context"]} if state.get("bridge") is not None else {}),
             "reference_capacity": IMAGE_REFERENCE_CAPACITY, "references": len(images),
             "reference_order": [media[row["occurrence"]]["asset"] for row in images],
             "reference_binding": "ordered image conditioning; Picture 1..N",
@@ -1617,7 +1846,7 @@ def _lower_job_compose(state: dict[str, Any]) -> dict[str, Any]:
             "public_generation": {"modality": "video", "selectors": [{"selector": "main-0", "ordinal": 0,
                 "variant_key": "original", "required": True}], "internal_outputs": []},
             "validation": "CPU structural; live GPU acceptance pending"},
-        limitations=["no timed keyframes or source-free masks", "single pass, up to 3592 frames at 24 fps; outside 124–362 frames is untested"],
+        limitations=["no source-free masks", "timed guides are soft conditioning; live adherence is untested", "single pass, up to 3592 frames at 24 fps; outside 124–362 frames is untested"],
         extra_manifest={"effective_settings": settings})
 
 
@@ -1735,10 +1964,31 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
         snapshot = snapshot_from_job(job, validate_facts=False)
     except (ValueError, KeyError, TypeError) as exc:
         raise CompilationError(str(exc)) from exc
+    captured = 'captured_continuation' in snapshot.document['requirement_conditions']
     video_owners = [row for row in job["placed"] if row["stream"] == "video"]
     video_occurrences = {row["occurrence"] for row in video_owners}
-    if len(video_occurrences) > 1:
-        raise CompilationError("the source latent lowering currently requires one placed picture occurrence")
+    from .generation import _bridge_context_plan, _is_bridge_job
+    bridge = None
+    if _is_bridge_job(job):
+        try:
+            bridge = _bridge_context_plan(job["canvas"], job["placed"], job["grants"])
+        except ValueError as exc:
+            raise CompilationError(str(exc)) from exc
+    stills = [row["still"] for row in video_owners if row.get("modality") == "image"]
+    # Keep the existing single frame-zero chunk route and its requested-length
+    # source contract. New placements need the full sampled canvas binder.
+    still_canvas = bool(stills) and not (
+        len(job["placed"]) == 1 and len(stills) == 1
+        and stills[0]["requested_frame"] == 0 and stills[0]["hold"] == "chunk")
+    if len(video_occurrences) > 1 and bridge is None:
+        prefix = next((row for row in video_owners if row.get("modality") == "video"
+                       and row["interval"][0] == 0 and row["interval"][1] < job["canvas"]["frames"]), None)
+        if prefix is not None:
+            other = next(row for row in video_owners if row["occurrence"] != prefix["occurrence"])
+            raise CompilationError(f"{other['id']} and prefix {prefix['id']}: exact placements cannot share "
+                                   "this context; use two jobs")
+        if not still_canvas:
+            raise CompilationError("the source latent lowering currently requires one placed picture occurrence")
     video_grants = [row for row in job["grants"] if row["stream"] == "video" and row["action"] == "generate"]
     regional = any(not (grant.get("region") or {}).get("full_frame") for grant in video_grants)
     audio_grants = [row for row in job["grants"] if row["stream"] == "audio"
@@ -1750,9 +2000,17 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
     refusal = authored_control_refusal("place", "sealed_continuation", job["grants"]) if placed_prefix else None
     if refusal:
         raise CompilationError(refusal)
+    if placed_prefix and not captured:
+        for grant in job["grants"]:
+            end = video_owners[0]["interval"][1] * (2000 if grant["stream"] == "audio" else 1)
+            first, last = grant["interval"]
+            if (grant["action"] == "generate" and grant["strength"] > 0
+                    and max(0, first) < min(end, last)):
+                raise CompilationError(f"{grant['id']}: cannot modify continuation prefix {video_owners[0]['id']}; "
+                                       "edit it first, then continue that result in a second job (two jobs)")
     continuation = placed_prefix and not video_grants
     adapters = job["model"].get("adapters", [])
-    source_latent = bool(video_owners and (not adapters or regional or audio_grants))
+    source_latent = bool(video_owners and (not adapters or regional or audio_grants)) and bridge is None
     from .generation import serialize_prompt
     # Keep the admitted job and intent untouched. All existing native publishers
     # consume the same private dispatch string, including continuation and masks.
@@ -1772,6 +2030,8 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
                 output_duration=Fraction(job['canvas']['frames'], 24))
             origin = continuation_time.source_frames - continuation_time.context_frames
             frame_map = tuple(range(origin, origin + continuation_time.raw_extension_frames))
+        elif bridge is not None:
+            frame_map = bridge.frame_map
         else:
             frame_map = tuple(range(generation_timing(Fraction(job['canvas']['frames'], 24))['raw_frames']))
         ownership = _remaining_ownership(job['placed'], job['grants'])
@@ -1784,12 +2044,13 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
         kept_audio_samples += tuple(tuple(grant['interval']) for grant in audio_grants
             if any(ref['occurrence'] in replacement_occurrences for ref in grant['references']))
         sockets = prepare_socket_assembly(snapshot, job, frame_map=frame_map,
-            arrangement='continuation' if continuation else 'native', kept_frames=kept_frames,
+            arrangement='continuation' if continuation else 'bridge' if bridge is not None else 'native', kept_frames=kept_frames,
             kept_audio_samples=kept_audio_samples)
     except (ValueError, KeyError, TypeError) as exc:
-        raise CompilationError(str(exc)) from exc
+        label = f"{video_owners[0]['id']}: " if continuation else ""
+        raise CompilationError(label + str(exc)) from exc
     destination.mkdir(parents=True, exist_ok=True)
-    if continuation:
+    if continuation and captured:
         return _seal_contribution_snapshot(_compile_continuation_context(
             request, assets, destination, settings=request.value["settings"], contribution_snapshot=snapshot,
             socket_assembly=sockets, branches=job['branches']), snapshot)
@@ -1804,7 +2065,9 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
                 raise CompilationError(f"character_swap_v1 grant {grant['id']} requests channel-specific audio; "
                                        "the current composer supports whole-stream audio intervals only")
     state = {"job": lowering_job, "request": request, "assets": assets, "preparation": preparation,
-             "destination": destination, "source_latent": source_latent, 'socket_assembly': sockets}
+             "destination": destination, "source_latent": source_latent, 'socket_assembly': sockets,
+             "prefix": continuation, "bridge": bridge,
+             "still_canvas": still_canvas, "bindings": bindings}
     _lower_job_model(state)
     _lower_job_references(state)
     _lower_job_masks(state)

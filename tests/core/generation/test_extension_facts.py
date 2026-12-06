@@ -1,18 +1,69 @@
 """116-P1-B: paired generic metadata comes from the current group admission."""
 from __future__ import annotations
 
+import shutil
 from collections.abc import Mapping
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+import yaml
 
 from astrid.core.extensions.registry import ExtensionRegistry
 from astrid.core.generation.engine_facts import comfyui_facts
-from tests.core.extensions.test_installed_provider_host import installed_provider
-from tests.core.extensions.test_installed_provider_host import installed_metadata_statuses
-from tests.core.pack.test_transaction import (
-    Repository, _provider_contribution, _provider_point, accepted_refresh, install,
+from astrid.core.pack.identity import pack_digest, read_pin
+from astrid.core.pack.transaction import read_group
+from tests.core.extensions.test_installed_provider_host import (
+    installed_metadata_statuses,  # noqa: F401 - shared fixture
 )
+from tests.core.pack.test_transaction import (
+    Repository,
+    _provider_contribution,
+    _provider_point,
+    accepted_refresh,
+    install,
+)
+
+
+@pytest.fixture
+def installed_provider(tmp_path, monkeypatch):
+    """Publish the maintained provider fixture as an exact real Git group."""
+    source = Path(__file__).resolve().parents[2] / "fixtures/h3_provider/fixture"
+    repository = Repository(tmp_path / "provider-repository")
+    candidate = repository.work / "packs/fixture"
+    shutil.copytree(source, candidate)
+    manifest_path = candidate / "pack.yaml"
+    manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+    manifest["dependencies"] = {"packs": ["h3_av"]}
+    manifest_path.write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
+    repository.publish()
+    digest = pack_digest(candidate)
+    collection = Path.home() / "Astrid/packs"
+    monkeypatch.delenv("ASTRID_PACKS_PATH", raising=False)
+    consent = []
+    result = install(
+        repository, collection, packs={"fixture": "packs/fixture"},
+        expected_digests={"fixture": digest},
+        consent=lambda preview: consent.append(preview) or True,
+        refresh=accepted_refresh,
+    )
+    assert consent, "the group must pass through ordinary consent"
+    assert set(result.paths) == {"fixture"}
+    installed = result.paths["fixture"]
+    pin = read_pin(installed / "PIN")
+    assert pin["commit"] == repository.commit
+    assert pin["digest"] == digest == pack_digest(installed)
+    snapshot = read_group(collection)
+    assert snapshot.paths["fixture"] == installed
+    assert snapshot.transaction_id and snapshot.revision >= 1
+    registry = ExtensionRegistry().load()
+    contribution = registry.resolve("h3_av.provider", "fixture.palette")
+    assert contribution.path == installed / "extensions/h3_av.provider/palette.yaml"
+    assert contribution.pack == "fixture"
+    return SimpleNamespace(
+        root=installed, collection=collection, pin=pin, digest=digest,
+        registry=registry, contribution=contribution,
+    )
 
 
 def _plain(value):
@@ -51,7 +102,7 @@ def test_extension_metadata_is_exact_detached_and_captured_once(installed_provid
     metadata = facts.extension_metadata["fixture.palette"]
     assert _plain(metadata) == expected
     assert set(facts.extension_facts["fixture.palette"]) == {
-        "pack_id", "group_identity", "action_ids", "status"}
+        "pack_id", "group_identity", "action_ids", "action_outputs", "status"}
     with pytest.raises(TypeError):
         facts.extension_metadata["fixture.palette"] = {}
     with pytest.raises(TypeError):
@@ -156,7 +207,7 @@ def test_generic_metadata_reaches_description_and_build_with_the_same_identity(t
 
 
 def test_mixed_status_facts_are_paired_current_immutable_and_metadata_only(
-        installed_metadata_statuses, monkeypatch):
+        installed_metadata_statuses, monkeypatch):  # noqa: F811 - imported fixture
     from astrid.core.extensions import registry as registry_module
     from astrid.core.pack.transaction import read_group
 
@@ -186,6 +237,7 @@ def test_mixed_status_facts_are_paired_current_immutable_and_metadata_only(
             "group_identity": {key: admission[key] for key in (
                 "sourceDigest", "definitionsDigest", "committedRevision")},
             "action_ids": ("fixture.make_palette",),
+            "action_outputs": {"fixture.make_palette": ("image",)},
         }
         assert _plain(engine.extension_metadata[identifier]) == {
             "point": contribution.point, "api": contribution.api,
@@ -204,7 +256,7 @@ def test_mixed_status_facts_are_paired_current_immutable_and_metadata_only(
     "source", "pin", "definitions", "group", "unadmitted", "disabled", "stale", "removed",
 ])
 def test_mixed_status_facts_and_metadata_keep_admission_gates(
-        installed_metadata_statuses, monkeypatch, damage):
+        installed_metadata_statuses, monkeypatch, damage):  # noqa: F811 - imported fixture
     import json
 
     from astrid.core.extensions import registry as registry_module

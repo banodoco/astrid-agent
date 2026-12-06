@@ -192,7 +192,7 @@ def validate_pack_roots(
     for raw_path in pack_roots:
         path = Path(raw_path).expanduser().resolve()
         metadata = _read_pack_metadata(path)
-        errors, warnings = validate_pack(path)
+        errors, warnings = validate_pack(path, standalone=context == "standalone")
         if metadata["error"] is not None and metadata["error"] not in errors:
             errors = [metadata["error"], *errors]
         results.append(

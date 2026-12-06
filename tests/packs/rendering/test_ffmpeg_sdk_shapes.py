@@ -147,10 +147,10 @@ def test_audio_must_not_overrun_the_picture_in_frames() -> None:
     assert any("ends outside the visual frame bounds" in r for r in structural_reasons(timeline))
 
 
-def test_a_one_frame_gap_is_reported() -> None:
+def test_a_one_frame_gap_is_supported() -> None:
     timeline = _sdk_cut_list(30, [30, 30], audio=False)
     timeline["clips"][1]["at"] = 1.0 + 1 / 30
-    assert any("Visual gap" in r for r in structural_reasons(timeline))
+    assert not any("Visual gap" in r for r in structural_reasons(timeline))
 
 
 # --- Float accumulation ------------------------------------------------------

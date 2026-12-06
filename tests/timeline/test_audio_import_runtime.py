@@ -55,7 +55,11 @@ def session_for(service, writer, candidate, path):
         def get_project_verified_media(self, project_id, pin):
             return service.get_project_verified_media(project_id, pin, authorize=lambda: None)
 
-    def opened(project_id, timeline_id, *, revision_id, publication_id):
+    def opened(project_id, timeline_id, *, revision_id=None, publication_id=None):
+        if revision_id is None or publication_id is None:
+            head = writer.list_timeline_commits(project_id, timeline_id)['head']
+            revision_id = revision_id or head['revision_id']
+            publication_id = publication_id or head['publication_id']
         document = service._timeline_commits()[0].revision_closure(project_id, timeline_id, revision_id)
         bundle = bundle_from_document(document)
         bundle['base_parent']['publication_id'] = publication_id

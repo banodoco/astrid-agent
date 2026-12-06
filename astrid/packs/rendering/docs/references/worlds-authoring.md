@@ -397,7 +397,11 @@ and [`shared/live_scenes/package.py`](../../shared/live_scenes/package.py).
 ## Bring a world into a project
 
 Run every command below **from the repository root**. First type-check the
-source (optional but quick), then bundle and package it with one command:
+source (optional but quick), then bundle and package it with one command.
+In an installed Astrid with no repository checkout, that root is the installed
+version's `a/` folder (`program/versions/<id>/a` in the Astrid install, where
+`<id>` is the name in `program/current`), and `three` and `esbuild` come from its
+`remotion/node_modules`; there, give `--out` an absolute path outside that folder:
 
 ```bash
 remotion/node_modules/.bin/tsc --noEmit --strict --skipLibCheck \
@@ -442,9 +446,10 @@ agent route edits exact text spans, and readable `EVENTS`, `SHOTS` and
 The prepared handoff is JSON with the exact manifest, entry
 `{digest, media_type: "text/html", size, filename}` (SHA-256 `digest` and
 UTF-8 byte `size` of the HTML), `"assets": []` and the `html` text. Do not
-add an object ID or revision; Runtime assigns both during admission. Two
+add an object ID or revision; Runtime assigns both during admission. Three
 public routes take it:
 
+- **Terminal:** `astrid timelines import-scene prepared.json --project P [--timeline T] [--at S] [--track V1] [--json]` validates and ingests the handoff, then commits one live-scene clip. Omitted timing and track default to `0` and `V1`.
 - **World Explorer → Import world…** adds the world to the project's library
   without placing it on the timeline.
 - **The `Import prepared scene` command** calls

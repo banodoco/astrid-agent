@@ -135,6 +135,7 @@ def test_group_extension_facts_are_exact_immutable_and_metadata_only(installed_p
             "sourceDigest", "definitionsDigest", "committedRevision")},
         "action_ids": ("fixture.make_palette",),
         "status": "stable",
+        "action_outputs": {"fixture.make_palette": ("image",)},
     }
     assert comfyui_facts(installed_provider.registry).extension_facts == facts
     with pytest.raises(TypeError):
@@ -144,6 +145,8 @@ def test_group_extension_facts_are_exact_immutable_and_metadata_only(installed_p
     with pytest.raises(TypeError):
         facts["fixture.palette"]["group_identity"]["sourceDigest"] = "other"
     assert isinstance(facts["fixture.palette"]["action_ids"], tuple)
+    with pytest.raises(TypeError):
+        facts["fixture.palette"]["action_outputs"]["fixture.make_palette"] = ()
 
 
 @pytest.mark.parametrize("damage", ["source", "definitions", "group"])
