@@ -198,7 +198,7 @@ def test_activation_observes_registration_without_failing_on_observation_error(t
         service=SimpleNamespace(login_service_exists=observe),
         register=lambda *_: calls.append("register"),
         start=lambda *_: calls.append("start"),
-        verify=lambda *_: calls.append("verify"),
+        verify=lambda *_, **_kwargs: calls.append("verify"),
     )
     installer = Installer(tmp_path / "root", tmp_path / "data", backend)
     installer._activate(object(), "realm")
@@ -249,6 +249,19 @@ def test_summary_explains_all_off_choices_and_recovery_paths(tmp_path, capsys):
     assert "--delete-data" in output
     assert ("Way back: curl -fsSL https://astrid.haus/install | sh -s -- --yes --update "
             "--autostart off --command off --skills off --skill-copies off") in output
+
+
+def test_way_back_names_the_root_and_manifest_the_run_was_given(monkeypatch):
+    monkeypatch.setattr(cli.sys, "platform", "linux")
+    plain = cli._way_back_command(RECOMMENDED_CHOICES, mode="install")
+    assert "--root" not in plain and "--manifest" not in plain
+    line = cli._way_back_command(RECOMMENDED_CHOICES, mode="update", root=Path("/opt/My Astrid"),
+                                 manifest=Path("/srv/app/public/install-manifest.json"))
+    assert line.startswith("curl -fsSL https://astrid.haus/install | sh -s -- --yes --update ")
+    assert line.endswith(" --root '/opt/My Astrid' --manifest /srv/app/public/install-manifest.json")
+    monkeypatch.setattr(cli.sys, "platform", "win32")
+    windows = cli._way_back_command(RECOMMENDED_CHOICES, mode="install", root=Path("C:/Astrid's root"))
+    assert windows.endswith(" --root 'C:/Astrid''s root'")
 
 
 def test_summary_uses_absolute_windows_cli_path_when_command_is_off(tmp_path, monkeypatch, capsys):

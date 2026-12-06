@@ -16,6 +16,7 @@ from typing import Any
 from runtime_protocol import platform as runtime_platform
 
 from .core import (
+    RUNTIME_READY_TIMEOUT,
     TERMINAL_STEPS,
     Installer,
     RuntimeOperationError,
@@ -426,9 +427,9 @@ class PinokioLifecycle:
                     raise ValueError(f"The Pinokio supervisor did not become ready; see {log}.")
                 time.sleep(0.1)
         if mode == "local":
-            self.backend.verify(version, data, realm_id, timeout=180, hosted=False)
+            self.backend.verify(version, data, realm_id, timeout=RUNTIME_READY_TIMEOUT, hosted=False)
         else:
-            self.backend.verify(version, data, realm_id, timeout=180)
+            self.backend.verify(version, data, realm_id, timeout=RUNTIME_READY_TIMEOUT)
         if process.poll() is not None:
             raise ValueError(f"The Pinokio supervisor exited; see {log}.")
 

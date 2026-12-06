@@ -174,10 +174,20 @@ def _cmd_plan_set(parsed: argparse.Namespace) -> int:
 
     try:
         patch: dict[str, Any] = {}
+        loaded = None
         if parsed.json_file is not None:
             loaded = json.loads(Path(parsed.json_file).read_text(encoding="utf-8"))
             if not isinstance(loaded, dict):
                 raise shot_plan.ShotPlanError("--json-file must hold a JSON object")
+        if parsed.shot is None:
+            if loaded is None:
+                raise shot_plan.ShotPlanError("give a shot or a keyed --json-file")
+            if parsed.assignments or parsed.add_take or parsed.unset or parsed.replace:
+                raise shot_plan.ShotPlanError("keyed --json-file cannot be combined with --set, --unset, --add-take or --replace")
+            return print_result(shot_plan.set_plans(
+                parsed.client, parsed.project, parsed.timeline, loaded, message=parsed.message,
+                idempotency_key=parsed.idempotency_key), as_json=parsed.json)
+        if loaded is not None:
             patch.update(loaded)
         # --set lays over --json-file with the plan's own merge rule (inputs.voice key by key).
         patch = shot_plan.combine_patches(patch, shot_plan.apply_assignments(parsed.assignments or []))
@@ -215,7 +225,11 @@ def _configure_plan(subparser: argparse.ArgumentParser) -> None:
         _add_json_flag(command)
         command.set_defaults(handler=handler)
         if verb != "list":
-            command.add_argument("shot", help="Shot id, occurrence id, or exact shot name on that timeline.")
+            shot_help = "Shot id, occurrence id, or exact shot name on that timeline."
+            if verb == "set":
+                command.add_argument("shot", nargs="?", help=shot_help + " Omit for keyed --json-file batch writes.")
+            else:
+                command.add_argument("shot", help=shot_help)
         if verb != "set":
             command.add_argument("--revision-id", dest="revision_id", default=None,
                                  help="Read a saved revision instead of the head.")
