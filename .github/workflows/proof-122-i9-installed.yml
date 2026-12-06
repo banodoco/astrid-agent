@@ -1,0 +1,442 @@
+name: Plan 122 I9 installed offline render (non-merging)
+on:
+  push:
+    branches: ['proof/122/i9-installed-c185e96f']
+    paths: ['.github/workflows/proof-122-i9-installed.yml']
+permissions:
+  contents: read
+jobs:
+  installed:
+    if: github.repository == 'banodoco/astrid-agent' && github.ref == 'refs/heads/proof/122/i9-installed-c185e96f'
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      P: /var/tmp/i9p
+      NS: i9proof
+      U: i9proof
+      REPORT: ${{ runner.temp }}/i9-installed-receipt
+      AGENT: c185e96f6cb369faaa85e8e21f0c8f8f2d2330a6
+      RUNTIME: d4274c6be12eda6662d64c164490edc742fdda34
+      APP: 3fa332aceb546bbae3a71a951b899c724e66c014
+    steps:
+      - name: Bind exact official product source (not harness HEAD)
+        uses: actions/checkout@v4
+        with:
+          ref: c185e96f6cb369faaa85e8e21f0c8f8f2d2330a6
+          path: agent
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: banodoco/astrid-app
+          ref: 3fa332aceb546bbae3a71a951b899c724e66c014
+          path: app
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: banodoco/astrid-runtime
+          ref: d4274c6be12eda6662d64c164490edc742fdda34
+          path: runtime
+          persist-credentials: false
+      - name: Establish source identities and prove hosted kernel isolation/audit before provisioning
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p "$REPORT"
+          {
+            echo "event=$GITHUB_SHA run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT"
+            uname -a
+            for repo in agent app runtime; do
+              git -C "$repo" rev-parse HEAD HEAD^{tree}
+              git -C "$repo" diff --exit-code HEAD
+            done
+            test "$(git -C agent rev-parse HEAD)" = "$AGENT"
+            test "$(git -C agent rev-parse HEAD^{tree})" = a65de5a54d1d3500b7d36d397255bf2fa58d69e6
+            test "$(git -C runtime rev-parse HEAD)" = "$RUNTIME"
+            test "$(git -C runtime rev-parse HEAD^{tree})" = ee246b0737e914c8110dae63e4d9fcabdc8d9e97
+            test "$(git -C app rev-parse HEAD)" = "$APP"
+            test "$(git -C app hash-object public/install)" = ea31b6ddce7bfa7cddd9701b66db650568fb01e7
+            test "$(git -C app hash-object public/install-manifest.json)" = 8bda86fdf260d379dcd4a1834103ec7d3c8c0efb
+            echo "95c538794ca227489ab8c42ee0d46006da14c910995f86b01731daf65e9e0509  agent/runtime.lock.json" | sha256sum -c
+          } | tee "$REPORT/source-binding.txt"
+          sudo apt-get update
+          sudo apt-get install -y auditd iproute2 openssl fonts-dejavu-core
+          sudo systemctl start auditd
+          sudo auditctl -s | tee "$REPORT/audit-preflight-status.txt"
+          test ! -e "$P"
+          sudo mkdir -m 755 "$P"
+          sudo useradd --create-home --home-dir "$P/home" --shell /bin/bash "$U"
+          sudo chown "$U:$U" "$P"
+          uid=$(id -u "$U")
+          sudo ip netns add "$NS"
+          sudo ip -n "$NS" link set lo up
+          sudo ip -n "$NS" -j link show | tee "$REPORT/preflight-links.json" | python3 -c 'import json,sys; assert [x["ifname"] for x in json.load(sys.stdin)] == ["lo"]'
+          sudo ip -n "$NS" route show table all | tee "$REPORT/preflight-routes.txt"
+          sudo ip -n "$NS" -6 route show table all | tee "$REPORT/preflight-routes6.txt"
+          sudo ip netns exec "$NS" unshare --mount --propagation private /bin/true
+          sudo auditctl -a always,exit -F arch=b64 -S connect -F uid="$uid" -k i9sentinel
+          sudo ip netns exec "$NS" runuser -u "$U" -- env -i PATH=/usr/bin:/bin HOME="$P/home" python3 -c 'import socket,errno; s=socket.socket(); s.settimeout(2); e=s.connect_ex(("198.51.100.1",443)); print("isolated external connect errno",e); assert e in (errno.ENETUNREACH,errno.EHOSTUNREACH)' | tee "$REPORT/preflight-denial.txt"
+          sleep 3
+          sudo ausearch --input-logs -k i9sentinel --raw | grep -E '^type=(SYSCALL|SOCKADDR)' > "$REPORT/preflight-audit.txt"
+          grep -i 'saddr=020001BBC6336401' "$REPORT/preflight-audit.txt"
+          sudo auditctl -d always,exit -F arch=b64 -S connect -F uid="$uid" -k i9sentinel
+          echo "PRECONDITION: actual hosted network denial and syscall audit observed" | tee "$REPORT/precondition.txt"
+      - name: Install exact local manifest derivation (public provisioning only, no live provider)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp app/public/install "$REPORT/pinned-install.sh"
+          cp app/public/install-manifest.json "$REPORT/original-manifest.json"
+          sudo cp -a agent "$P/agent-src"
+          sudo cp -a runtime "$P/runtime-src"
+          sudo cp app/public/install "$P/install.sh"
+          sudo cp app/public/install-manifest.json "$P/original-manifest.json"
+          sudo chown -R "$U:$U" "$P"
+          sudo -u "$U" python3 - "$P" "$AGENT" "$RUNTIME" <<'PY'
+          import json,sys
+          from pathlib import Path
+          p=Path(sys.argv[1]); m=json.loads((p/"original-manifest.json").read_text())
+          assert m["runtime"]["sha"]==sys.argv[3]
+          assert m["vibecomfy"]["sha"]=="c6c897c24556cadf6b36b0ec2e8235bcfad3600c"
+          assert m["lifecycle"]["sha"]=="9f88ef7640bc664f697112d966ecefa123d44340"
+          assert m["app"]["sha"]=="a35281c41a54a252273404752f326bc66d59ec46"
+          m["agent"]={"sha":sys.argv[2],"repo":str(p/"agent-src")}
+          m["runtime"]["repo"]=str(p/"runtime-src")
+          (p/"derived-manifest.json").write_text(json.dumps(m,indent=2)+"\n")
+          PY
+          cp "$P/derived-manifest.json" "$REPORT/"
+          sha256sum "$REPORT/"*manifest.json "$REPORT/pinned-install.sh" > "$REPORT/manifest-hashes.txt"
+          # Scoped real local CA. No system trust modification, no certificate bypass.
+          sudo -u "$U" openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=I9 disposable test root' -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' -keyout "$P/ca.key" -out "$P/ca.pem"
+          sudo -u "$U" openssl req -new -newkey rsa:2048 -nodes -subj '/CN=127.0.0.1' -keyout "$P/server.key" -out "$P/server.csr"
+          printf 'subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' | sudo -u "$U" tee "$P/server.ext" >/dev/null
+          sudo -u "$U" openssl x509 -req -in "$P/server.csr" -CA "$P/ca.pem" -CAkey "$P/ca.key" -CAcreateserial -days 1 -extfile "$P/server.ext" -out "$P/server.pem"
+          sudo -u "$U" chmod 600 "$P/ca.key" "$P/server.key"
+          cp "$P/ca.pem" "$P/server.pem" "$REPORT/"
+          sudo -u "$U" mkdir -p "$P/cache" "$P/state" "$P/share" "$P/config"
+          set +e
+          sudo runuser -u "$U" -- env -i HOME="$P/home" USER="$U" LOGNAME="$U" PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 XDG_CACHE_HOME="$P/cache" XDG_STATE_HOME="$P/state" XDG_DATA_HOME="$P/share" XDG_CONFIG_HOME="$P/config" NODE_EXTRA_CA_CERTS="$P/ca.pem" CUDA_VISIBLE_DEVICES= ASTRID_RUNTIME_DOOR_PORT=17609 \
+            sh "$P/install.sh" --manifest "$P/derived-manifest.json" --root "$P/program" --data-root "$P/data" --managed-by pinokio --no-browser --yes --autostart off --command off --skills off --skill-copies off 2>&1 | tee "$REPORT/install-console.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          echo "$rc" > "$REPORT/install.exit"
+          if sudo test -f "$P/state/astrid-runtime/logs/install.log"; then
+            sudo cat "$P/state/astrid-runtime/logs/install.log" > "$REPORT/install.log"
+          fi
+          test "$rc" = 0
+          test -z "$(pgrep -u "$U" || true)"
+          test -x "$P/program/run"
+          test -x "$P/program/run-astrid"
+          echo "Installer exited; no process under dedicated UID before launch" | tee "$REPORT/stopped-boundary.txt"
+          version="$P/program/versions/$(cat "$P/program/current")"
+          cp "$version/manifest.json" "$REPORT/installed-manifest.json"
+          # Selected version's identity and relevant non-secret settings only.
+          sudo -u "$U" "$version/py/bin/python" -I - "$P" "$version" <<'PY' | tee "$REPORT/install-identity.json"
+          import hashlib,importlib,importlib.metadata as md,json,sys
+          from pathlib import Path
+          p,v=map(Path,sys.argv[1:]); record=json.loads((v/"version.json").read_text()); manifest=json.loads((v/"manifest.json").read_text()); env=record["env"]
+          expected=json.loads((p/"derived-manifest.json").read_text())
+          assert manifest==expected
+          assert Path(record["root"]).resolve()==v.resolve()
+          assert env["ASTRID_HOST_EXECUTION_PROFILE"]=="installed"
+          assert env["ASTRID_INSTALL_MANAGED_BY"]=="pinokio"
+          assert env["ASTRID_INSTALL_RELEASE"]=="16"
+          assert env["ASTRID_RUNTIME_DATA_ROOT"]==str(p/"data")
+          assert Path(env["ASTRID_SOURCE_PROVENANCE_ROOT"]).resolve()==(v/"a").resolve()
+          out={"manifest":manifest,"version_root":str(v),"python":sys.executable,"env":{k:env.get(k) for k in ("ASTRID_INSTALL_RELEASE","ASTRID_INSTALL_MANAGED_BY","ASTRID_HOST_EXECUTION_PROFILE","ASTRID_RUNTIME_DATA_ROOT","ASTRID_REMOTION_PROJECT_DIR","ASTRID_NODE_EXECUTABLE","ASTRID_FFMPEG_EXECUTABLE","ASTRID_FFPROBE_EXECUTABLE")},"origins":{},"distributions":{}}
+          for n in ("astrid","astrid_runtime","astrid_runtime_client"):
+              mod=importlib.import_module(n); origin=Path(mod.__file__).resolve()
+              assert origin.is_relative_to(v/"py"),(n,origin)
+              out["origins"][n]={"path":str(origin),"sha256":hashlib.sha256(origin.read_bytes()).hexdigest()}
+          for n in ("astrid","astrid-runtime","astrid-runtime-client"):
+              dist=md.distribution(n); direct=json.loads(dist.read_text("direct_url.json") or "{}")
+              assert direct and not direct.get("dir_info",{}).get("editable",False),(n,direct)
+              out["distributions"][n]={"version":dist.version,"provenance":direct}
+          mod=importlib.import_module("astrid.core.subprocess_env"); actual=Path(mod.__file__).read_bytes()
+          assert actual==(p/"agent-src/astrid/core/subprocess_env.py").read_bytes()
+          assert (v/"a/runtime.lock.json").read_bytes()==(p/"agent-src/runtime.lock.json").read_bytes()
+          assert hashlib.sha256((v/"a/runtime.lock.json").read_bytes()).hexdigest()=="95c538794ca227489ab8c42ee0d46006da14c910995f86b01731daf65e9e0509"
+          print(json.dumps(out,indent=2))
+          PY
+          test -s "$REPORT/install-identity.json"
+          # Deterministic opaque PNG, generated without third-party dependencies.
+          sudo -u "$U" python3 - "$P/plate.png" <<'PY'
+          import struct,zlib,sys
+          from pathlib import Path
+          def chunk(t,d):
+              return struct.pack(">I",len(d))+t+d+struct.pack(">I",zlib.crc32(t+d)&0xffffffff)
+          w,h=320,180
+          data=b"".join(b"\0"+bytes((32,144,216))*w for _ in range(h))
+          Path(sys.argv[1]).write_bytes(b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",w,h,8,2,0,0,0))+chunk(b"IDAT",zlib.compress(data,9))+chunk(b"IEND",b""))
+          PY
+          sha256sum "$P/plate.png" | tee "$REPORT/seed.sha256"
+          cp "$P/plate.png" "$REPORT/plate.png"
+      - name: Actual installed stock-cache render under audited loopback-only process tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          uid=$(id -u "$U")
+          sudo auditctl -s > "$REPORT/audit-before.txt"
+          sudo auditctl -a always,exit -F arch=b64 -S connect -S sendto -S sendmsg -S sendmmsg -F uid="$uid" -k i9net
+          sudo auditctl -a always,exit -F arch=b64 -S execve -S execveat -F uid="$uid" -k i9exec
+          # Root observer logs only selected environment keys, no credentials or arbitrary argv.
+          cat > "$RUNNER_TEMP/i9-observe.py" <<'PY'
+          import json,os,sys,time
+          from pathlib import Path
+          uid=int(sys.argv[1]); p=Path(sys.argv[2]); report=Path(sys.argv[3]); ns=os.readlink("/proc/self/ns/net")
+          keys=("XDG_CACHE_HOME","NODE_EXTRA_CA_CERTS","ASTRID_REMOTION_BROWSER_EXECUTABLE")
+          seen=set()
+          with report.open("a",buffering=1) as out:
+              while True:
+                  for proc in Path("/proc").iterdir():
+                      if not proc.name.isdigit(): continue
+                      try:
+                          status=(proc/"status").read_text()
+                          if int(next(x for x in status.splitlines() if x.startswith("Uid:")).split()[1])!=uid: continue
+                          argv=(proc/"cmdline").read_bytes().split(b"\0")
+                          exe=os.readlink(proc/"exe")
+                          net=os.readlink(proc/"ns/net")
+                          stat=(proc/"stat").read_text().rsplit(")",1)[1].split()
+                          raw=(proc/"environ").read_bytes()
+                          env=dict(x.split(b"=",1) for x in raw.split(b"\0") if b"=" in x)
+                          joined=b" ".join(argv)
+                          role=("render-node" if b"remotion-cli.js" in joined and b"render" in argv else
+                                "worker" if b"generic_host_worker" in joined else
+                                "host" if b"generic_host" in joined or b"pack-host" in joined else
+                                "browser" if "chrome-headless-shell" in exe or exe.endswith("/chrome") else
+                                "runtime" if b"astrid_runtime.cli" in joined else "other")
+                          ident=(proc.name,stat[19],exe,role)
+                          if ident in seen: continue
+                          seen.add(ident)
+                          record={"pid":int(proc.name),"ppid":int(stat[1]),"start":stat[19],"exe":exe,"role":role,"netns":net,"expected_netns":ns,"env":{k:os.fsdecode(env[k.encode()]) if k.encode() in env else None for k in keys}}
+                          out.write(json.dumps(record)+"\n")
+                          if role=="render-node":
+                              target=p/"render-child.env"
+                              fd=os.open(str(target)+".tmp",os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
+                              with os.fdopen(fd,"wb") as f: f.write(raw)
+                              os.chown(str(target)+".tmp",uid,uid); os.replace(str(target)+".tmp",target)
+                      except (OSError,ValueError,StopIteration,IndexError): pass
+                  time.sleep(.025)
+          PY
+          cat > "$RUNNER_TEMP/i9-tls.py" <<'PY'
+          import http.server,ssl,sys
+          from pathlib import Path
+          p=Path(sys.argv[1])
+          class Handler(http.server.BaseHTTPRequestHandler):
+              def do_GET(self):
+                  self.send_response(200); self.end_headers(); self.wfile.write(b"i9")
+          server=http.server.HTTPServer(("127.0.0.1",18443),Handler)
+          ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain(p/"server.pem",p/"server.key")
+          server.socket=ctx.wrap_socket(server.socket,server_side=True)
+          server.serve_forever()
+          PY
+          cat > "$RUNNER_TEMP/i9-ca-probe.py" <<'PY'
+          import os,subprocess,sys
+          from pathlib import Path
+          p,node=Path(sys.argv[1]),sys.argv[2]
+          env=dict(os.fsdecode(x).split("=",1) for x in (p/"render-child.env").read_bytes().split(b"\0") if b"=" in x)
+          assert env["XDG_CACHE_HOME"]==str(p/"cache") and env["NODE_EXTRA_CA_CERTS"]==str(p/"ca.pem")
+          assert env.get("NODE_TLS_REJECT_UNAUTHORIZED") not in ("0",)
+          js='require("https").get("https://127.0.0.1:18443/",r=>{console.log(r.statusCode);r.resume();if(r.statusCode!==200)process.exitCode=1}).on("error",e=>{console.error(e.code);process.exitCode=1})'
+          for name,e in (("positive",env),("negative",{k:v for k,v in env.items() if k!="NODE_EXTRA_CA_CERTS"})):
+              result=subprocess.run([node,"-e",js],env=e,capture_output=True,text=True,timeout=15)
+              print(name,result.returncode,result.stdout,result.stderr,flush=True)
+              if name=="positive": assert result.returncode==0 and result.stdout.strip()=="200"
+              else: assert result.returncode!=0 and any(x in result.stderr for x in ("UNABLE_TO_VERIFY_LEAF_SIGNATURE","SELF_SIGNED_CERT_IN_CHAIN","UNABLE_TO_GET_ISSUER_CERT_LOCALLY"))
+          PY
+          sudo install -m 644 "$RUNNER_TEMP/i9-tls.py" "$P/tls.py"
+          sudo install -m 644 "$RUNNER_TEMP/i9-ca-probe.py" "$P/ca-probe.py"
+          cat > "$RUNNER_TEMP/i9-isolated.sh" <<'SH'
+          set -euo pipefail
+          P=$1; U=$2; REPORT=$3; OBSERVER=$4
+          # One private mount namespace shared by launcher, CLI and descendants.
+          mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /tmp
+          mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run
+          mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /dev/shm
+          cd "$P"
+          as_user() { runuser -u "$U" -- env -i HOME="$P/home" USER="$U" LOGNAME="$U" PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 XDG_CACHE_HOME="$P/cache" XDG_STATE_HOME="$P/state" XDG_DATA_HOME="$P/share" XDG_CONFIG_HOME="$P/config" NODE_EXTRA_CA_CERTS="$P/ca.pem" CUDA_VISIBLE_DEVICES= "$@"; }
+          cli() { as_user "$P/program/run-astrid" "$@"; }
+          version="$P/program/versions/$(cat "$P/program/current")"
+          get_env() { python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["env"][sys.argv[2]])' "$version/version.json" "$1"; }
+          node=$(get_env ASTRID_NODE_EXECUTABLE)
+          ffmpeg=$(get_env ASTRID_FFMPEG_EXECUTABLE)
+          ffprobe=$(get_env ASTRID_FFPROBE_EXECUTABLE)
+          remotion=$(get_env ASTRID_REMOTION_PROJECT_DIR)
+          as_user "$node" --version | tee "$REPORT/node-version.txt"
+          as_user "$ffmpeg" -version > "$REPORT/ffmpeg-version.txt"
+          as_user "$ffprobe" -version > "$REPORT/ffprobe-version.txt"
+          sha256sum "$remotion/package-lock.json" "$node" "$ffmpeg" "$ffprobe" > "$REPORT/selected-tools.sha256"
+          test -d "$P/cache/astrid-remotion-browser"
+          browser=$(as_user "$node" --input-type=module -e 'const m=await import(process.argv[1]);console.log(m.sharedBrowserExecutable({projectRoot:process.argv[2]}))' "$remotion/shared-browser.mjs" "$remotion")
+          test -x "$browser"
+          case "$(realpath "$browser")" in "$P/cache/astrid-remotion-browser/"*) ;; *) exit 20;; esac
+          printf '%s\n' "$(realpath "$browser")" > "$REPORT/selected-stock-browser.txt"
+          as_user "$browser" --version > "$REPORT/stock-browser-version.txt"
+          sha256sum "$browser" > "$REPORT/stock-browser.sha256"
+          inventory() {
+            find "$P/cache/astrid-remotion-browser" -type f -print0 | sort -z | xargs -0 sha256sum
+            if test -d "$remotion/node_modules/.remotion"; then
+              find "$remotion/node_modules/.remotion" -type f -print0 | sort -z | xargs -0 -r sha256sum
+            fi
+          }
+          if test -d "$remotion/node_modules/.remotion"; then
+            test -z "$(find "$remotion/node_modules/.remotion" -type f \( -name chrome-headless-shell -o -name headless_shell -o -name chrome \) -print)"
+          fi
+          inventory > "$REPORT/cache-before.sha256"
+          test -z "$(pgrep -u "$U" || true)"
+          ip -br address > "$REPORT/launch-links.txt"
+          ip route show table all > "$REPORT/launch-routes.txt"
+          ip -6 route show table all > "$REPORT/launch-routes6.txt"
+          python3 "$OBSERVER" "$(id -u "$U")" "$P" "$REPORT/process-observations.jsonl" &
+          observer=$!
+          trap 'kill "$observer" 2>/dev/null || true' EXIT
+          as_user "$P/program/run" > "$REPORT/runtime-console.log" 2>&1 &
+          launcher=$!
+          as_user python3 "$P/tls.py" "$P" > "$REPORT/tls-server.log" 2>&1 &
+          tls=$!
+          # Public loopback health + selected managed identity and pack-host readiness.
+          as_user python3 - "$P" <<'PY' | tee "$REPORT/readiness.json"
+          import json,sys,time,urllib.request
+          from pathlib import Path
+          p=Path(sys.argv[1]); endpoint="http://127.0.0.1:17609"
+          opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+          def get(path):
+              return json.load(opener.open(urllib.request.Request(endpoint+path,headers={"Origin":"https://astrid.haus"}),timeout=2))
+          deadline=time.monotonic()+120
+          while time.monotonic()<deadline:
+              try:
+                  d=json.loads((p/"data/runtime/discovery.json").read_text())
+                  h=get("/api/runtime/v1/health"); r=get("/api/runtime/v1/realm")
+                  selection=json.loads((p/"program/install.json").read_text())
+                  assert d["door_endpoint"]==endpoint
+                  assert h["status"]=="ok" and h["runtime_instance_id"]==d["runtime_instance_id"]
+                  assert d["identity"]==h["identity"]=={"release":16,"managed_by":"pinokio"}
+                  assert r["realm_id"]==d["active_realm"]==selection["realm_id"]
+                  assert any(s.get("name")=="pack-host" and s.get("state")=="running" for s in h["services"])
+                  assert (p/"data/runtime/generic-host.ready.json").is_file()
+                  print(json.dumps({"runtime_instance_id":h["runtime_instance_id"],"identity":h["identity"],"realm_id":r["realm_id"],"pack_host":"running","endpoint":endpoint})); break
+              except (OSError,ValueError,KeyError,AssertionError): time.sleep(.5)
+          else: raise SystemExit("installed owner/pack-host readiness not established")
+          PY
+          check_json() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["ok"] is True,d' "$1"; }
+          cli projects create sweep-fixture --name "I9 opaque fixture" --json > "$REPORT/project.json"
+          check_json "$REPORT/project.json"
+          cli timelines create --project sweep-fixture --slug main --name "I9 opaque fixture" --canvas 320x180 --fps 30 --json > "$REPORT/timeline-create.json"
+          check_json "$REPORT/timeline-create.json"
+          cli timelines edit main --project sweep-fixture --add-layer media --layer-asset "$P/plate.png" --on 0 --for 2 --track V1 --id plate --idempotency-key i9-plate --json > "$REPORT/timeline-publish.json"
+          check_json "$REPORT/timeline-publish.json"
+          cli timelines show main --project sweep-fixture --json > "$REPORT/timeline-show.json"
+          check_json "$REPORT/timeline-show.json"
+          cli media list --project sweep-fixture --json > "$REPORT/media-registry.json"
+          check_json "$REPORT/media-registry.json"
+          cli timelines render main --project sweep-fixture --output-name i9-stock.mp4 --backend rendering.remotion --wait --timeout-seconds 300 --idempotency-key i9-stock-render --json > "$REPORT/render.json"
+          check_json "$REPORT/render.json"
+          runid=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["data"]; assert d["kernel_task_id"] and d["kernel_run_id"]; print(d["kernel_run_id"])' "$REPORT/render.json")
+          cli runs show "$runid" --project sweep-fixture --evidence --json > "$REPORT/run-evidence.json"
+          check_json "$REPORT/run-evidence.json"
+          cli runs open "$runid" --project sweep-fixture --timeline main --no-open --json > "$REPORT/open.json"
+          check_json "$REPORT/open.json"
+          output=$(python3 - "$REPORT/open.json" "$runid" <<'PY'
+          import hashlib,json,sys
+          from pathlib import Path
+          d=json.load(open(sys.argv[1]))["data"]; p=Path(d["local_path"])
+          assert d["run_id"]==sys.argv[2] and d["output_port"]=="video" and d["managed_object_reference"]
+          assert p.is_file() and p.stat().st_size==d["size"]
+          assert "sha256:"+hashlib.sha256(p.read_bytes()).hexdigest()==d["digest"]
+          print(p)
+          PY
+          )
+          as_user "$ffprobe" -v error -show_streams -show_format -of json "$output" > "$REPORT/ffprobe.json"
+          as_user "$ffmpeg" -v error -i "$output" -frames:v 1 -f rawvideo -pix_fmt rgb24 - > "$REPORT/frame.rgb"
+          python3 - "$REPORT" <<'PY' | tee "$REPORT/decoded-result.json"
+          import json,sys
+          from pathlib import Path
+          p=Path(sys.argv[1]); d=json.loads((p/"ffprobe.json").read_text())
+          v=next(x for x in d["streams"] if x["codec_type"]=="video")
+          assert (v["width"],v["height"],v["codec_name"])==(320,180,"h264")
+          b=(p/"frame.rgb").read_bytes(); assert len(b)==320*180*3
+          c=list(b[(90*320+160)*3:(90*320+160)*3+3]); assert all(abs(a-e)<=8 for a,e in zip(c,[32,144,216])),c
+          print(json.dumps({"width":320,"height":180,"center_rgb":c,"expected":[32,144,216]}))
+          PY
+          cp "$output" "$REPORT/i9-stock.mp4"
+          test -s "$P/render-child.env"
+          as_user python3 "$P/ca-probe.py" "$P" "$node" | tee "$REPORT/ca-probe.log"
+          inventory > "$REPORT/cache-after.sha256"
+          diff -u "$REPORT/cache-before.sha256" "$REPORT/cache-after.sha256" > "$REPORT/cache-diff.txt"
+          python3 - "$REPORT" "$P" <<'PY' | tee "$REPORT/process-check.json"
+          import json,sys
+          from pathlib import Path
+          p,root=map(Path,sys.argv[1:])
+          records=[json.loads(x) for x in (p/"process-observations.jsonl").read_text().splitlines()]
+          assert records and all(x["netns"]==x["expected_netns"] for x in records)
+          for role in ("host","worker","render-node"):
+              matches=[x for x in records if x["role"]==role]
+              assert any(x["env"]["XDG_CACHE_HOME"]==str(root/"cache") and x["env"]["NODE_EXTRA_CA_CERTS"]==str(root/"ca.pem") and x["env"]["ASTRID_REMOTION_BROWSER_EXECUTABLE"] is None for x in matches),role
+          selected=(p/"selected-stock-browser.txt").read_text().strip()
+          assert any(x["role"]=="browser" and x["exe"]==selected for x in records),selected
+          print(json.dumps({"observed_roles":["host","worker","render-node","browser"],"selected_browser":selected,"same_netns":True,"cache_ca_match":True}))
+          PY
+          # Terminate only this isolated foreground owner's PID, then verify all dedicated UID descendants drain.
+          runtime_pid=$(pgrep -P "$launcher" | head -n 1)
+          test -n "$runtime_pid"
+          kill -TERM "$runtime_pid"
+          wait "$launcher" || true
+          tls_pid=$(pgrep -P "$tls" | head -n 1)
+          test -n "$tls_pid"
+          kill -TERM "$tls_pid"
+          wait "$tls" || true
+          for i in $(seq 1 30); do test -z "$(pgrep -u "$U" || true)" && break; sleep 1; done
+          test -z "$(pgrep -u "$U" || true)"
+          echo "Dedicated UID process tree absent after foreground stop" > "$REPORT/stopped-after-render.txt"
+          SH
+          set +e
+          sudo ip netns exec "$NS" unshare --mount --propagation private bash "$RUNNER_TEMP/i9-isolated.sh" "$P" "$U" "$REPORT" "$RUNNER_TEMP/i9-observe.py" 2>&1 | tee "$REPORT/isolated-console.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          echo "$rc" > "$REPORT/isolated.exit"
+          sleep 3
+          sudo ausearch --input-logs -k i9net --raw | grep -E '^type=(SYSCALL|SOCKADDR)' > "$REPORT/network-audit.txt" || true
+          sudo ausearch --input-logs -k i9exec --raw | grep -E '^type=(SYSCALL|PATH)' > "$REPORT/exec-audit.txt" || true
+          sudo auditctl -s > "$REPORT/audit-after.txt"
+          sudo auditctl -d always,exit -F arch=b64 -S connect -S sendto -S sendmsg -S sendmmsg -F uid="$uid" -k i9net
+          sudo auditctl -d always,exit -F arch=b64 -S execve -S execveat -F uid="$uid" -k i9exec
+          python3 - "$REPORT" <<'PY' | tee "$REPORT/network-check.json"
+          import ipaddress,json,re,sys
+          from pathlib import Path
+          p=Path(sys.argv[1])
+          def lost(name): return int(re.search(r"^lost\s+(\d+)",(p/name).read_text(),re.M).group(1))
+          assert lost("audit-before.txt")==lost("audit-after.txt"),"audit records lost"
+          events=(p/"network-audit.txt").read_text()
+          assert "type=SYSCALL" in events and "type=SOCKADDR" in events,"no actual network audit"
+          addresses=[]
+          for raw in re.findall(r"\bsaddr=([0-9A-Fa-f]+)",events):
+              b=bytes.fromhex(raw)
+              if b[:2]==b"\x02\x00": addresses.append(str(ipaddress.ip_address(b[4:8])))
+              elif b[:2]==b"\x0a\x00": addresses.append(str(ipaddress.ip_address(b[8:24])))
+          assert addresses,"no observed IP socket destinations"
+          external=[x for x in addresses if not (ipaddress.ip_address(x).is_loopback or (getattr(ipaddress.ip_address(x),"ipv4_mapped",None) and ipaddress.ip_address(x).ipv4_mapped.is_loopback))]
+          print(json.dumps({"observed_ip_destinations":addresses,"nonloopback_attempts":external,"lost_delta":0}))
+          assert not external,"nonloopback attempt observed; no no-download claim"
+          selected=(p/"selected-stock-browser.txt").read_text().strip()
+          assert selected in (p/"exec-audit.txt").read_text(),"selected browser exec not recorded in kernel audit"
+          PY
+          test "$rc" = 0
+          echo "Actual stock-cache installed leg completed and all strict gates passed" | tee "$REPORT/terminal.txt"
+      - name: Retain evidence even when a prerequisite fails (no retry)
+        if: always()
+        shell: bash
+        run: |
+          set -e
+          mkdir -p "$REPORT"
+          if test -e "$P/state/astrid-runtime/logs/install.log" && ! test -s "$REPORT/install.log"; then
+            sudo cat "$P/state/astrid-runtime/logs/install.log" > "$REPORT/install.log"
+          fi
+          sudo chown -R "$(id -u):$(id -g)" "$REPORT"
+          find "$REPORT" -type f -print0 | sort -z | xargs -0 -r sha256sum > "$RUNNER_TEMP/i9-receipt-digests.txt"
+          cp "$RUNNER_TEMP/i9-receipt-digests.txt" "$REPORT/"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: i9-installed-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.REPORT }}
+          if-no-files-found: error
+          retention-days: 14
