@@ -42,8 +42,11 @@ def prepare_outer_service(recipe, root: Path, started: Path):
         "import os\nfrom pathlib import Path\n"
         f"with Path({str(started)!r}).open('a') as _f: _f.write(str(os.getpid())+'\\n')\n"
         + server_code())
+    # Keep the profile's managed-runtime flags after the CPU server's positional arguments.
+    profile_flags = tuple(arg for arg in recipe.start.argv
+                          if arg in {"--use-ck-attention", "--disable-comfy-compiler"})
     argv = (sys.executable, str(server), str(recipe.start.port), str(schema_path),
-            str(config), str(expected), str(fixture / "http-evidence.json"))
+            str(config), str(expected), str(fixture / "http-evidence.json"), *profile_flags)
     recipe = replace(recipe, start=replace(recipe.start, argv=argv))
     locked, results = [], []
     for model in models:
@@ -65,6 +68,69 @@ def prepare_outer_service(recipe, root: Path, started: Path):
         assert model["bytes"] == observed["size"]
         assert "sha256:" + model["sha256"] == observed["sha256"]
     return recipe, {"schema": "astrid.models-lock.v1", "models": locked}, results
+
+
+def test_prepare_outer_service_preserves_profile_launch_flags(tmp_path, monkeypatch):
+    """Exercise the actual argv replacement without starting a service or installing models."""
+    from dataclasses import dataclass
+    from types import ModuleType, SimpleNamespace
+
+    @dataclass(frozen=True)
+    class Start:
+        argv: tuple[str, ...]
+        port: int = 8123
+
+    @dataclass(frozen=True)
+    class Recipe:
+        start: Start
+        models_lock: str = "fixture-model-lock"
+
+    model = SimpleNamespace(name="fixture", destination="diffusion_models/fixture.bin")
+
+    def model_binding(root, paths):
+        assert paths == (model.destination,)
+        path = root / paths[0]
+        data = path.read_bytes()
+        return {"inventory": [{"subdir": "diffusion_models", "name": "fixture.bin",
+                               "size": len(data), "sha256": "sha256:" + hashlib.sha256(data).hexdigest()}]}
+
+    # Isolate only this fixture's argv assembly from unrelated schema, model
+    # discovery and media dependencies. No product or service path runs here.
+    dependencies = {
+        "astrid.core.generation.engine_contracts": {"DownloadResult": lambda *args: args},
+        "astrid.core.generation.engine_recipe": {
+            "load_model_lock": lambda ref: SimpleNamespace(models=(model,))},
+        "astrid.packs.h3_av.shared.generation": {
+            "generation_timing": lambda duration: {"raw_frames": 24, "fps": 24}},
+        "tests.helpers.h3_attached_engine": {
+            "AttachedEngine": SimpleNamespace(_list_installed_models=lambda schema, models: None),
+            "server_code": lambda: "# CPU server witness\n"},
+        "tests.helpers.h3_cpu_runtime": {
+            "_object_info_from_checkout": lambda path: {},
+            "_synthetic_model_root_binding": model_binding},
+        "vibecomfy": {"__file__": str(tmp_path / "vibecomfy" / "__init__.py")},
+    }
+    for name, attributes in dependencies.items():
+        module = ModuleType(name)
+        vars(module).update(attributes)
+        monkeypatch.setitem(sys.modules, name, module)
+
+    flags = ("--use-ck-attention", "--disable-comfy-compiler")
+    for index, profile in enumerate((flags, (), flags[:1], flags[1:], flags[::-1])):
+        root = tmp_path / str(index)
+        fixture = root / "cpu-fixture"
+        fixture.mkdir(parents=True)
+        (root / "runtime/ComfyUI").mkdir(parents=True)
+        old_argv = (sys.executable, str(root / "tiny_http.py"), "8123", str(root / "mode"),
+                    str(root / "started"), *profile)
+        original = Recipe(Start(old_argv))
+        prepared, _, _ = prepare_outer_service(original, root, root / "started")
+        assert prepared.start.argv == (
+            sys.executable, str(fixture / "http-server.py"), "8123", str(fixture / "object_info.json"),
+            str(fixture / "http-config.json"), str(fixture / "http-expected.json"),
+            str(fixture / "http-evidence.json"), *profile)
+        assert original.start.argv == old_argv
+        assert not (root / "started").exists()
 
 
 def observe_requests(original, operations: Path):
