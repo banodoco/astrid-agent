@@ -550,15 +550,30 @@ def test_timeout_kills_a_hanging_entry(pack, workspace, monkeypatch) -> None:
         _resolve(workspace, _timeline(_clip("a", 1)))
 
 
-def test_remotion_registry_discovery_skips_python_elements(pack) -> None:
+def test_remotion_registry_discovery_skips_python_elements(pack, monkeypatch) -> None:
     """A pack that mixes Python and Remotion elements must still generate the Remotion registry.
 
     A Python element has no component.tsx; discovery used to refuse the pack ("refusing to hide a
     broken custom component"), which failed the launch's Remotion validation for the whole host.
+    The installed Composition package probe is replaced, not executed, so this runs without a
+    Remotion install: the stub supplies exactly the bundled component-less rendering elements,
+    as the installed package would, so only the Python element can trip the check.
     """
+    from astrid.core.rendering import _effect_registry as generator
     from astrid.core.rendering._effect_registry import discover_plugins
 
-    plugins = discover_plugins("effects")
+    registry = generator._element_registry()
+    bundled = {
+        kind: frozenset(
+            element.id
+            for element in registry.list(kind=kind)
+            if element.source == "pack:rendering" and not element.component.is_file()
+        )
+        for kind in generator.OUTPUTS
+    }
+    monkeypatch.setattr(generator, "_public_registry_ids", lambda: bundled)
+
+    plugins = discover_plugins("effects", registry=registry)
     assert "py-square" not in plugins
     assert not [key for key, record in plugins.items() if getattr(record, "element_id", None) == "py-square"]
 
