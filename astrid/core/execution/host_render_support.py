@@ -140,7 +140,7 @@ def _has_element_clips(timeline: Any) -> bool:
         return False
     if not isinstance(config, Mapping):
         return False
-    from astrid.packs.rendering.rendering.renderers.ffmpeg.support import element_clips
+    from astrid.packs.rendering.rendering.renderers.ffmpeg import element_clips
 
     return bool(element_clips(config))
 

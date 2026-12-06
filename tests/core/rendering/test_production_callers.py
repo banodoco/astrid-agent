@@ -114,6 +114,12 @@ _ALLOWED_FILES: dict[str, str] = {
         "the FFmpeg backend's public API, whose backend-owned support rule "
         "must remain the single source of truth"
     ),
+    "astrid/core/execution/host_render_support.py": (
+        "host render preflight: asks the FFmpeg backend's public element_clips "
+        "helper whether a timeline needs the Remotion element pass, so the "
+        "host validates the Remotion runtime for exactly the timelines the "
+        "backend will hand to it"
+    ),
     "astrid/packs/rendering/actions/timeline_visualize/ffmpeg_frame_grab.py": (
         "timeline_visualize FFmpeg frame-grab action: uses the FFmpeg "
         "backend's public still-frame helpers for the frames that backend "
