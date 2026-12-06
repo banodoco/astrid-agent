@@ -276,7 +276,7 @@ def build_parser() -> argparse.ArgumentParser:
     for index in range(16):
         p.add_argument(f"--image-ref-{index:02d}", dest=f"image_ref_{index:02d}", default=None)
     p.add_argument("--brand-ref", help="Additional Codex brand reference image.")
-    p.add_argument("--prompt-mode", choices=("agent", "verbatim"), default="agent")
+    p.add_argument("--prompt-mode", choices=("agent", "verbatim"), default=None)
     p.add_argument("--extra-refs", default=None, help=argparse.SUPPRESS)
     p.add_argument(
         "--mask-ref",

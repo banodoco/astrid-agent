@@ -5,7 +5,8 @@ A ``SkillDescriptor`` is a Claude-style frontmatter document (``name`` and
 ``documentation: {kind: skill, path: ...}`` declaration chooses the source;
 supporting files beside it remain available through the existing directory-link
 sync. Additional skills are discovered only from declared ``kind: skill``
-resources under ``docs/<name>/SKILL.md``. Hermes-only extras live under an
+resources under ``docs/<name>[/<part>...]/SKILL.md``; a nested skill is named
+by its path parts joined with ``-``. Hermes-only extras live under an
 optional ``metadata.hermes.*`` block in the same file; Claude/Codex ignore
 unknown keys.
 """

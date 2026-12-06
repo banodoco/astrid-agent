@@ -775,12 +775,13 @@ actions:
     isolation:
       mode: subprocess
       network: true
+      env_passthrough:
+      - ASTRID_CODEX_BIN
+      - ASTRID_CODEX_DIAGNOSTICS_RETENTION_SECONDS
     metadata:
       output_result_manifest: true
       api_provider: codex
-      env:
-      - ASTRID_CODEX_BIN
-      - ASTRID_CODEX_DIAGNOSTICS_RETENTION_SECONDS
+      env: []
       input_choices:
         reasoning: [low, medium, high, xhigh]
         prompt_mode: [agent, verbatim]
