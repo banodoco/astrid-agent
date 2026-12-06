@@ -1,0 +1,225 @@
+name: P122 I14 exact Darwin proof
+on:
+  push:
+    branches: ['proof/122/i14-88d49ead-def73d7c']
+    paths: ['.github/workflows/p122-i14-proof.yml']
+permissions:
+  contents: read
+concurrency:
+  group: p122-i14-88d49ead-def73d7c
+  cancel-in-progress: false
+jobs:
+  exact:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      AGENT_SHA: 88d49ead7efe203a5c4e3d60931ab11f6b72322c
+      AGENT_TREE: 5a68328ed9d99ce7c91100f34e4c5c5a41805ad6
+      RUNTIME_SHA: def73d7c7042cda2d533c5a0756cdd20d897c5cc
+      RUNTIME_TREE: c7d496f23b9890fb4691dc79e1a0bfb242d2e76b
+      LOCK_SOURCE: 3e95cac2d66319f1c9ee8248a0d61f1f1302c8b2
+      VIBE_SHA: 9d176376d809e08d4208d1521c205dc69696c92f
+      VIBE_TREE: 3e0f9fe9b1e1d9df292d72bdb5b563961c9e472e
+      SELECTOR: tests/integrations/test_r14_builtin_transitions.py::test_new_builtin_transition_choices_commit_and_visualize
+      ASTRID_CI_JOB: darwin-native
+      ASTRID_RUNTIME_CHECKOUT: ${{ github.workspace }}/astrid-runtime
+      ASTRID_VIBECOMFY_CHECKOUT: ${{ github.workspace }}/vibecomfy-checkout
+    steps:
+      - name: Admit only first creation on approved hosted ref
+        id: gate
+        env:
+          RUNNER_KIND: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/i14-proof"
+          python3 - <<'PY' | tee "$RUNNER_TEMP/i14-proof/event.txt"
+          import json, os
+          from pathlib import Path
+          e = os.environ
+          ref = 'refs/heads/proof/122/i14-88d49ead-def73d7c'
+          workflow = 'banodoco/astrid-agent/.github/workflows/p122-i14-proof.yml@' + ref
+          event = json.loads(Path(e['GITHUB_EVENT_PATH']).read_text())
+          assert e['GITHUB_REPOSITORY'] == 'banodoco/astrid-agent'
+          assert e['GITHUB_EVENT_NAME'] == 'push' and e['GITHUB_REF'] == ref
+          assert e['GITHUB_RUN_ATTEMPT'] == '1'
+          assert e['RUNNER_KIND'] == 'github-hosted' and e['RUNNER_OS'] == 'macOS'
+          assert event['ref'] == ref and event['created'] is True
+          assert event['deleted'] is False and event['forced'] is False
+          assert event['before'] == '0' * 40 and event['after'] == e['GITHUB_SHA']
+          assert e['GITHUB_WORKFLOW_REF'] == workflow and e['GITHUB_WORKFLOW_SHA'] == e['GITHUB_SHA']
+          print('admitted', ref, e['GITHUB_SHA'], e['GITHUB_RUN_ID'], e['GITHUB_RUN_ATTEMPT'])
+          PY
+      - name: Check out proof object only for guard
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: wrapper
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check out immutable Agent source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.AGENT_SHA }}
+          path: agent
+          persist-credentials: false
+      - name: Check out immutable Runtime source and its lock parent
+        uses: actions/checkout@v4
+        with:
+          repository: banodoco/astrid-runtime
+          ref: ${{ env.RUNTIME_SHA }}
+          path: astrid-runtime
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check out recipe-pinned VibeComfy
+        uses: actions/checkout@v4
+        with:
+          repository: banodoco/VibeComfy
+          ref: ${{ env.VIBE_SHA }}
+          path: vibecomfy-checkout
+          persist-credentials: false
+      - name: Bind exact trees, sole workflow diff, selector and lock closure
+        id: bind
+        run: |
+          set -euo pipefail
+          {
+            test "$(git -C wrapper rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA $AGENT_SHA"
+            test "$(git -C wrapper diff --name-status "$AGENT_SHA" HEAD)" = "$(printf 'A\t.github/workflows/p122-i14-proof.yml')"
+            for row in "agent $AGENT_SHA $AGENT_TREE" "astrid-runtime $RUNTIME_SHA $RUNTIME_TREE" "vibecomfy-checkout $VIBE_SHA $VIBE_TREE"; do
+              read -r dir sha tree <<< "$row"
+              test "$(git -C "$dir" rev-parse HEAD)" = "$sha"
+              test "$(git -C "$dir" rev-parse 'HEAD^{tree}')" = "$tree"
+              status="$(git -C "$dir" status --porcelain --untracked-files=no)"
+              test -z "$status"
+              printf '%s %s %s\n' "$dir" "$sha" "$tree"
+            done
+            test "$(git -C astrid-runtime rev-parse "$LOCK_SOURCE^{tree}")" = "$RUNTIME_TREE"
+            test "$(git -C agent rev-parse HEAD:tests/integrations/test_r14_builtin_transitions.py)" = 62b55a80d73c3d6ea9fe58c6d11bbac071dc5299
+            printf 'wrapper %s %s %s\n' "$GITHUB_SHA" "$(git -C wrapper rev-parse 'HEAD^{tree}')" "$(git -C wrapper rev-parse HEAD:.github/workflows/p122-i14-proof.yml)"
+            python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          lock = json.loads(Path('agent/runtime.lock.json').read_text())
+          assert lock['source_commit'] == os.environ['LOCK_SOURCE']
+          for path, entry in lock['files'].items():
+              for source in (Path('agent') / path, Path('astrid-runtime') / entry['from']):
+                  assert 'sha256:' + hashlib.sha256(source.read_bytes()).hexdigest() == entry['sha256'], str(source)
+          print('verified lock artifacts:', len(lock['files']))
+          PY
+            printf 'selector %s\n' "$SELECTOR"
+          } > "$RUNNER_TEMP/i14-proof/source-before.txt"
+          cat "$RUNNER_TEMP/i14-proof/source-before.txt"
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Set up Node from Agent pin
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: agent/.node-version
+      - name: Provision same Remotion and Runtime dependencies as Darwin CI
+        id: provision
+        working-directory: agent
+        run: |
+          set -euo pipefail
+          brew install ffmpeg
+          npm ci --prefix remotion
+          python -m pip install -e '.[dev]'
+          python -m pip install --no-deps -e ../astrid-runtime -e ../astrid-runtime/packages/python
+          test "$(python scripts/vibecomfy_pin.py)" = "$VIBE_SHA"
+          python -m pip install -e ../vibecomfy-checkout
+          (cd remotion && npx remotion browser ensure)
+      - name: Verify source import origins before pytest
+        id: imports
+        working-directory: agent
+        run: |
+          set -euo pipefail
+          python - <<'PY' | tee "$RUNNER_TEMP/i14-proof/import-origins.txt"
+          import importlib.util, os
+          from pathlib import Path
+          agent = Path.cwd().resolve()
+          runtime = Path(os.environ['ASTRID_RUNTIME_CHECKOUT']).resolve()
+          vibe = Path(os.environ['ASTRID_VIBECOMFY_CHECKOUT']).resolve()
+          for name, roots in {
+              'astrid': (agent,), 'tests': (agent,), 'runtime_protocol': (runtime,),
+              'astrid_runtime_client': (agent, runtime), 'vibecomfy': (vibe,),
+          }.items():
+              spec = importlib.util.find_spec(name)
+              assert spec is not None, name
+              locations = [Path(spec.origin).resolve()] if spec.origin else [Path(p).resolve() for p in spec.submodule_search_locations or ()]
+              assert locations and all(any(p.is_relative_to(root) for root in roots) for p in locations), (name, locations)
+              print(name, *(str(p) for p in locations))
+          PY
+          for dir in . ../astrid-runtime ../vibecomfy-checkout; do
+            status="$(git -C "$dir" status --porcelain --untracked-files=no)"
+            test -z "$status"
+          done
+      - name: Execute the single authorized pytest node
+        id: test
+        working-directory: agent
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/i14-proof"
+          printf 'started\n' > "$evidence/pytest-started.txt"
+          set +e
+          python -m pytest -q -rA -m remotion --junitxml="$evidence/junit.xml" "$SELECTOR" 2>&1 | tee "$evidence/pytest.log"
+          codes=("${PIPESTATUS[@]}")
+          set -e
+          printf 'pytest_exit=%s\ntee_exit=%s\n' "${codes[0]}" "${codes[1]}" > "$evidence/pytest-exit.txt"
+          test "${codes[1]}" = 0
+          if test "${codes[0]}" != 0; then exit "${codes[0]}"; fi
+          python - "$evidence/junit.xml" <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          cases = ET.parse(sys.argv[1]).getroot().findall('.//testcase')
+          assert len(cases) == 1, len(cases)
+          case = cases[0]
+          assert case.get('classname') == 'tests.integrations.test_r14_builtin_transitions'
+          assert case.get('name') == 'test_new_builtin_transition_choices_commit_and_visualize'
+          assert not any(case.find(tag) is not None for tag in ('failure', 'error', 'skipped'))
+          print('single passing testcase verified')
+          PY
+      - name: Recheck tracked source after execution
+        id: post
+        if: ${{ always() && steps.bind.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          for row in "agent $AGENT_SHA $AGENT_TREE" "astrid-runtime $RUNTIME_SHA $RUNTIME_TREE" "vibecomfy-checkout $VIBE_SHA $VIBE_TREE"; do
+            read -r dir sha tree <<< "$row"
+            test "$(git -C "$dir" rev-parse HEAD)" = "$sha"
+            test "$(git -C "$dir" rev-parse 'HEAD^{tree}')" = "$tree"
+            status="$(git -C "$dir" status --porcelain --untracked-files=no)"
+            test -z "$status"
+            printf '%s %s %s clean\n' "$dir" "$sha" "$tree"
+          done > "$RUNNER_TEMP/i14-proof/source-after.txt"
+          cat "$RUNNER_TEMP/i14-proof/source-after.txt"
+      - name: Record terminal phase outcomes even on failure
+        if: always()
+        env:
+          GATE_RESULT: ${{ steps.gate.outcome }}
+          BIND_RESULT: ${{ steps.bind.outcome }}
+          PROVISION_RESULT: ${{ steps.provision.outcome }}
+          IMPORT_RESULT: ${{ steps.imports.outcome }}
+          TEST_RESULT: ${{ steps.test.outcome }}
+          POST_RESULT: ${{ steps.post.outcome }}
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/i14-proof"
+          mkdir -p "$evidence"
+          {
+            printf 'ref=%s\nhead=%s\nrun=%s\nattempt=%s\nselector=%s\n' "$GITHUB_REF" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$SELECTOR"
+            printf 'gate=%s\nbind=%s\nprovision=%s\nimports=%s\npytest_step=%s\npost=%s\n' "$GATE_RESULT" "$BIND_RESULT" "$PROVISION_RESULT" "$IMPORT_RESULT" "$TEST_RESULT" "$POST_RESULT"
+            for file in pytest-started.txt pytest-exit.txt pytest.log junit.xml; do
+              if test -f "$evidence/$file"; then printf '%s=present\n' "$file"; else printf '%s=absent\n' "$file"; fi
+            done
+            if test -f "$evidence/pytest-exit.txt"; then cat "$evidence/pytest-exit.txt"; fi
+          } > "$evidence/terminal.txt"
+          cat "$evidence/terminal.txt" >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain raw test and terminal evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: p122-i14-exact-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/i14-proof
+          if-no-files-found: error
