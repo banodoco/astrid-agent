@@ -157,8 +157,10 @@ jobs:
           set -euo pipefail
           candidate="e6f995b30ea03cb70675a940cc22e8f3d16d5302"
           helper_commit="f39d9f5cb5616a3a4db2718b49c6af6c8d3b87b7"
+          helper_ref="proof/94/ER-P1b-venue-fix-f39d9f5c"
           helper_blob="97e0f3336ae3f7af1065de6dbc6d0ad9764a2e23"
-          git fetch --no-tags --depth=1 origin "$helper_commit"
+          git fetch --no-tags --depth=2 origin "$helper_ref"
+          test "$(git rev-parse FETCH_HEAD)" = "$helper_commit"
           test "$(git rev-parse HEAD)" = "$candidate"
           test "$(git show -s --format=%P "$helper_commit")" = "$candidate"
           test "$(git diff-tree --no-commit-id --name-only -r "$helper_commit")" = "tests/helpers/h3_native_engine.py"
