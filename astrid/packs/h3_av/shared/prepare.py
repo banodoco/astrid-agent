@@ -111,7 +111,7 @@ def _measure_originals(assets: list[dict[str, Any]]) -> dict[str, Any]:
 
 def _resolve_v2_job_times(request: H3Request, assets: list[dict[str, Any]],
                           measurements: Mapping[str, Any], *, conform_timeline: bool = False) -> H3Request:
-    from .request_v2 import FPS, SAMPLE_RATE, resolve_time
+    from .request_v2 import FPS, SAMPLE_RATE, guide_frame, resolve_time
     value = copy.deepcopy(request.value)
     identities = {row["asset"]: row.get("sha256") for row in assets}
     duration = value.get("duration")
@@ -123,7 +123,8 @@ def _resolve_v2_job_times(request: H3Request, assets: list[dict[str, Any]],
         item["resolved_streams"] = {}
         modality = item.get("modality")
         selected_kinds = ({"audio"} if modality == "audio" else {"video"} if modality == "image"
-                          or modality == "video" and item["role"] == "reference" and not item.get("audio", True)
+                          or modality == "video" and (item["role"] == "guide"
+                              or item["role"] == "reference" and not item.get("audio", True))
                           else {"video", "audio"})
         for track in tracks:
             kind = track["stream"]
@@ -179,16 +180,19 @@ def _resolve_v2_job_times(request: H3Request, assets: list[dict[str, Any]],
         value["duration"] = Fraction(duration_frames, FPS)
     for item in value["media"]:
         name = item.get("id", item["occurrence_id"])
+        if item["role"] == "guide":
+            frame = guide_frame(item["at"], end=duration_frames, path=f"{name}.at")
+            item["resolved_at"] = {"unit": "frames", "value": frame}
         for index, edit in enumerate(item.get("edit", [])):
             clock = FPS if edit["stream"] == "video" else Fraction(SAMPLE_RATE)
             end = int(Fraction(value["duration"]) * clock)
-            span = [resolve_time(t, clock=clock, end=end, path=f"{name}.edit[{index}].during[{i}]")
-                    for i, t in enumerate(edit["during"])]
-            if span[1] <= span[0]:
+            edit_span = [resolve_time(t, clock=clock, end=end, path=f"{name}.edit[{index}].during[{i}]")
+                         for i, t in enumerate(edit["during"])]
+            if edit_span[1] <= edit_span[0]:
                 raise PreparationError(f"{name}.edit[{index}].during must have end > start")
-            edit["resolved"] = {"unit": "frames" if edit["stream"] == "video" else "samples", "range": span}
+            edit["resolved"] = {"unit": "frames" if edit["stream"] == "video" else "samples", "range": edit_span}
             # Temporary adapter for the existing mask/compile entry points.
-            edit["during"] = [Fraction(t, clock) for t in cast(Any, span)]
+            edit["during"] = [Fraction(t, clock) for t in edit_span]
         if item.get("resolved_range"):
             clock = SAMPLE_RATE if item.get("modality") == "audio" else FPS
             item["range"] = [Fraction(t, clock) for t in item["resolved_range"]]
@@ -217,6 +221,7 @@ def _native_model_pins(job: Mapping[str, Any]) -> list[dict[str, Any]]:
         character_swap_asset_size_bytes,
         select_native_model_pins,
     )
+
     selected = deepcopy(job)
     adapters = selected['model'].get('adapters', [])
     if adapters:
@@ -227,6 +232,7 @@ def _native_model_pins(job: Mapping[str, Any]) -> list[dict[str, Any]]:
     if 'continuation' in conditions:
         from vibecomfy.security.provenance import Provenance
         from vibecomfy.workflow_bundle import load_bundle
+
         root = Path(__file__).resolve().parents[1]
         folder = 'native_h3_continuation_refs' if job['conditioning'] else 'native_h3_continuation'
         bundle = load_bundle(root / 'workflows' / folder / 'workflow.py', trust=Provenance.USER_CONFIRMED)
@@ -267,6 +273,222 @@ def _native_workflow_sources(job: Mapping[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _still_holds(value: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Resolve exact still ownership without confusing sampled and delivered time."""
+    from .generation import generation_timing, still_chunk
+    from .request_v2 import json_times
+
+    images = [item for item in value["media"]
+              if item.get("role") == "timeline" and item.get("modality") == "image"]
+    if not images:
+        return []
+    delivered = int(Fraction(value["duration"]) * 24)
+    timing = generation_timing(Fraction(delivered, 24))
+    rows = []
+    occupied: dict[tuple[int, int], str] = {}
+    for item in images:
+        name = item.get("id", item["occurrence_id"])
+        frame = item.get("resolved_at", {}).get("value")
+        if type(frame) is not int or not 0 <= frame < delivered:
+            raise PreparationError(f"{name}: still frame must be inside the delivered canvas [0,{delivered})")
+        hold = item.get("hold", "chunk")
+        if hold not in ("chunk", "frame"):
+            raise PreparationError(f"{name}: hold must be chunk or frame")
+        chunk = still_chunk(frame)
+        previous = occupied.get(tuple(chunk))
+        if previous is not None:
+            raise PreparationError(f"stills {previous} and {name} share H3 latent chunk [{chunk[0]},{chunk[1]})")
+        occupied[tuple(chunk)] = name
+        span = [frame, frame + 1] if hold == "frame" else [chunk[0], min(delivered, chunk[1])]
+        rows.append({"occurrence": item["occurrence_id"], "id": name,
+                     "requested_at": json_times(item["at"]), "requested_frame": frame,
+                     "snapped_chunk": chunk, "delivered_hold": span,
+                     "source_offset": 0, "hold": hold,
+                     "frozen_chunk": chunk if hold == "chunk" else None,
+                     "requested_frame_count": delivered, "sampled_frame_count": timing["raw_frames"],
+                     "delivered_frame_count": delivered,
+                     **({"warning": "A single exact frame uses soft guidance; a small jump is possible."}
+                        if hold == "frame" else {})})
+    return rows
+
+
+def _prepare_still_canvas(job: Mapping[str, Any], bindings: Mapping[str, Any], destination: Path
+                          ) -> dict[str, Any]:
+    """Build lossless full-canvas source context from sealed occurrence bindings.
+
+    Black pixels and silent PCM in gaps are stand-ins, never delivered owners.
+    The full sampled chunk remains present when its delivered hold is clipped.
+    The returned prepared stills let the caller bind any size conform explicitly.
+    """
+    import wave
+
+    from PIL import Image
+
+    from .compose import CompositionError, _decode_exact_pcm, _decoded_rgb
+    from .generation import generation_timing
+
+    canvas = job["canvas"]
+    width, height, delivered = canvas["width"], canvas["height"], canvas["frames"]
+    require_resolved_job_fields(job)
+    timing = generation_timing(Fraction(delivered, 24))
+    sampled = timing["raw_frames"]
+    stills = [row["still"] for row in job["placed"] if row.get("modality") == "image"]
+    if not stills:
+        raise PreparationError("full-canvas still preparation requires an exact still")
+    chunks = {}
+    for row in stills:
+        chunk = tuple(row["snapped_chunk"])
+        if chunk in chunks:
+            raise PreparationError(f"stills {chunks[chunk]} and {row['id']} share H3 latent chunk {chunk}")
+        chunks[chunk] = row["id"]
+    by_asset = {row["asset"]: row for row in bindings["assets"]}
+    occurrences = {row["occurrence"]: row for row in bindings["occurrence_bindings"]}
+    paths = {}
+    for row in job["placed"]:
+        occurrence = row["occurrence"]
+        binding = occurrences.get(occurrence)
+        if binding is None:
+            raise PreparationError(f"{row['id']}: missing prepared occurrence binding")
+        record = by_asset.get(binding.get("prepared_asset", binding["asset"]))
+        if not record or record.get("status") != "resolved":
+            raise PreparationError(f"{row['id']}: exact occurrence is unresolved")
+        path = Path(record["path"])
+        if record.get("sha256") != binding.get("prepared_sha256") or _file_digest(path) != record["sha256"]:
+            raise PreparationError(f"{row['id']}: prepared occurrence bytes changed")
+        if row.get("modality") == "image" and row["stream"] != "video":
+            raise PreparationError(f"{row['id']}: a still cannot own audio")
+        paths[occurrence] = path
+    owners = _remaining_ownership(job["placed"], job["grants"])
+    for index, (row, span) in enumerate(owners):
+        for other, previous in owners[:index]:
+            if row["stream"] == other["stream"] and max(span[0], previous[0]) < min(span[1], previous[1]):
+                raise PreparationError(f"exact {row['stream']} owners {other['id']} and {row['id']} overlap")
+    destination.mkdir(parents=True, exist_ok=True)
+    raw = destination / "still-canvas.rgb"
+    audio = destination / "still-canvas.wav"
+    source = destination / "prepared-still-source.mkv"
+    stride = width * height * 3
+    prepared_images = {}
+    decoded_audio = {}
+    channels = None
+    try:
+        with raw.open("w+b") as output:
+            output.truncate(sampled * stride)
+            for row, span in owners:
+                if row["stream"] != "video":
+                    continue
+                occurrence = row["occurrence"]
+                path = paths[occurrence]
+                binding = occurrences[occurrence]
+                offset = binding.get("prepared_offsets", {}).get("video", binding.get("prepared_local_offset", 0))
+                first = offset + span[0] - row["interval"][0]
+                if row["modality"] == "image":
+                    with Image.open(path) as image:
+                        if getattr(image, "n_frames", 1) != 1:
+                            raise PreparationError(f"{row['id']}: exact still must contain one image")
+                        image = image.convert("RGB")
+                        if image.size != (width, height):
+                            image = image.resize((width, height), Image.Resampling.LANCZOS)
+                        prepared = destination / f"still-{len(prepared_images)}.png"
+                        image.save(prepared, format="PNG")
+                    prepared_images[occurrence] = {"path": str(prepared), "sha256": _file_digest(prepared),
+                                                    "source_sha256": binding["prepared_sha256"]}
+                    path, first = prepared, 0
+                    if row["still"]["hold"] == "chunk":
+                        span = row["still"]["snapped_chunk"]
+                output.seek(span[0] * stride)
+                for picture in _decoded_rgb(path, first=first, count=span[1] - span[0],
+                                            width=width, height=height, still=row["modality"] == "image"):
+                    output.write(picture)
+        pieces = []
+        for row, span in owners:
+            if row["stream"] != "audio":
+                continue
+            occurrence = row["occurrence"]
+            path = paths[occurrence]
+            if path not in decoded_audio:
+                pcm, channels = _decode_exact_pcm(path, expected_channels=channels)
+                decoded_audio[path] = pcm
+            pcm = decoded_audio[path]
+            binding = occurrences[occurrence]
+            offset = binding.get("prepared_offsets", {}).get("audio", binding.get("prepared_local_offset", 0))
+            first = offset + span[0] - row["interval"][0]
+            count = span[1] - span[0]
+            if first < 0 or len(pcm) < (first + count) * channels * 2:
+                raise PreparationError(f"{row['id']}: source PCM does not cover its owned samples")
+            pieces.append((span[0], pcm[first * channels * 2:(first + count) * channels * 2]))
+        channels = channels or 2
+        baseline = bytearray(sampled * 2000 * channels * 2)
+        for first, pcm in pieces:
+            baseline[first * channels * 2:first * channels * 2 + len(pcm)] = pcm
+        with wave.open(str(audio), "wb") as output:
+            output.setnchannels(channels)
+            output.setsampwidth(2)
+            output.setframerate(48000)
+            output.writeframes(baseline)
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pixel_format", "rgb24",
+                        "-video_size", f"{width}x{height}", "-framerate", "24", "-i", str(raw),
+                        "-i", str(audio), "-map", "0:v:0", "-map", "1:a:0", "-fflags", "+bitexact",
+                        "-flags:v", "+bitexact", "-flags:a", "+bitexact", "-c:v", "ffv1",
+                        "-level", "3", "-pix_fmt", "gbrp", "-c:a", "pcm_s16le", str(source)],
+                       check=True, capture_output=True)
+    except (CompositionError, OSError, subprocess.SubprocessError) as exc:
+        raise PreparationError(f"could not prepare exact-still canvas: {exc}") from exc
+    finally:
+        raw.unlink(missing_ok=True)
+        audio.unlink(missing_ok=True)
+    return {"path": str(source), "sha256": _file_digest(source), "stills": stills,
+            "prepared_stills": prepared_images, "requested_frame_count": delivered,
+            "sampled_frame_count": sampled, "delivered_frame_count": delivered}
+
+
+def _prepare_still_bindings(preparation: dict[str, Any], out_dir: str | Path | None) -> None:
+    """Seal resized stills per occurrence before compilation or composition."""
+    import tempfile
+
+    from PIL import Image
+
+    from .stages import stable_digest
+
+    job = preparation["job"]
+    size = (job["canvas"]["width"], job["canvas"]["height"])
+    assets = {row["asset"]: row for row in preparation["assets"]}
+    owners = {row["occurrence"]: row for row in job["placed"] if row.get("modality") == "image"}
+    root = None
+    for binding in preparation["occurrence_bindings"]:
+        if binding["occurrence"] not in owners:
+            continue
+        record = assets.get(binding["prepared_asset"], {})
+        if record.get("status") != "resolved":
+            continue
+        path = Path(record["path"])
+        if _file_digest(path) != binding["prepared_sha256"]:
+            raise PreparationError(f"{binding['occurrence']}: still changed during preparation")
+        try:
+            with Image.open(path) as image:
+                if getattr(image, "n_frames", 1) != 1:
+                    raise PreparationError(f"{binding['occurrence']}: exact still must contain one image")
+                if image.size == size:
+                    continue
+                if root is None:
+                    root = (Path(out_dir) / "still-inputs" if out_dir is not None
+                            else Path(tempfile.mkdtemp(prefix="h3-still-inputs-")))
+                    root.mkdir(parents=True, exist_ok=True)
+                prepared = root / f"{binding['occurrence']}.png"
+                image.convert("RGB").resize(size, Image.Resampling.LANCZOS).save(prepared, format="PNG")
+        except (OSError, ValueError) as exc:
+            raise PreparationError(f"{binding['occurrence']}: could not prepare exact still: {exc}") from exc
+        identity = f"h3-still:{binding['occurrence']}"
+        if identity in assets:
+            raise PreparationError(f"{identity}: prepared still binding collides with an authored asset")
+        digest = _file_digest(prepared)
+        preparation["assets"].append({"asset": identity, "status": "resolved", "path": str(prepared.resolve()),
+                                       "sha256": digest, "size": prepared.stat().st_size})
+        binding.update(prepared_asset=identity, prepared_sha256=digest, conform_transform="resize_lanczos")
+    keys = ("job", "occurrence_bindings", "measurements", "intent", "intent_digest")
+    preparation["job_digest"] = stable_digest({key: preparation[key] for key in keys})
+
+
 def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str, Any]],
                   measurements: Mapping[str, Any], source_conform: Any,
                   source_binding_asset: str | None = None,
@@ -274,14 +496,41 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
                   provider_inputs: Any = None, admitted_snapshot: Any = None) -> dict[str, Any]:
     """Freeze path-free job semantics separately from prepared file bindings."""
     from .compile import _reference_port_order
-    from .generation import LIMITS, GenerationInputs
-    from .request_v2 import continuation_prefix_conflict, effective_settings, json_times
+    from .generation import LIMITS, GenerationInputs, guide_crop
+    from .request_v2 import (
+        FPS,
+        continuation_prefix_conflict,
+        effective_settings,
+        json_times,
+        resolve_time,
+    )
     from .stages import stable_digest
+
     value = resolved.value
+    stills = {row["occurrence"]: row for row in _still_holds(value)}
+    prompt = value["prompt"]
+    if isinstance(prompt, list):
+        end_frame = int(Fraction(value["duration"]) * FPS)
+        segments = []
+        for index, segment in enumerate(prompt):
+            path = f"prompt[{index}].during"
+            try:
+                span = [resolve_time(t, clock=FPS, end=end_frame, path=f"{path}[{i}]")
+                        for i, t in enumerate(segment["during"])]
+            except H3RequestError as exc:
+                raise PreparationError(str(exc)) from exc
+            if span[1] <= span[0]:
+                raise PreparationError(f"{path} must have end > start")
+            segments.append({"authored_index": index, "interval": span, "text": segment["text"]})
+        # The sort is stable; each authored span (including overlap or gaps)
+        # remains independently inspectable on the final delivery clock.
+        prompt = sorted(segments, key=lambda row: row["interval"][0])
     prefix_conflict = continuation_prefix_conflict(value["media"], value.get("continuation", False), value.get("duration"))
     if prefix_conflict:
         raise PreparationError(prefix_conflict)
     placed, grants, conditioning, bindings = [], [], [], []
+    timed_guides = []
+    guide_positions: dict[tuple[str, int], str] = {}
     by_asset = {row["asset"]: row for row in assets}
     by_name = {row.get("id", row["occurrence_id"]): row["occurrence_id"] for row in value["media"]}
     references = {row.get("id", row["occurrence_id"]): row for row in value["media"] if row["role"] == "reference"}
@@ -304,10 +553,28 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
                          "prepared_offsets": {stream: 0 if conformed else row["range"][0]
                                               for stream, row in item.get("resolved_streams", {}).items()},
                          "destination_frame": item.get("resolved_at", {}).get("value")})
+        if item["role"] == "guide":
+            modality = item.get("modality")
+            stream = "audio" if modality == "audio" else "video"
+            selected = item.get("resolved_streams", {}).get(stream, {}).get("range")
+            frame = item["resolved_at"]["value"]
+            try:
+                crop = guide_crop(modality, frame, selected, int(Fraction(value["duration"]) * 24), label=name)
+            except ValueError as exc:
+                raise PreparationError(str(exc)) from exc
+            position = (stream, frame)
+            if position in guide_positions:
+                raise PreparationError(f"guides {guide_positions[position]} and {name} share the same {stream} guide frame {frame}")
+            guide_positions[position] = name
+            timed_guides.append({"occurrence": occurrence, "id": name, "asset": item["asset"],
+                           "modality": modality, "status": "soft", "requested_at": json_times(item["at"]),
+                           "resolved_frame": frame, "source_range": list(selected), **crop})
+            continue
         if item["role"] == "reference":
             conditioning.append({"occurrence": occurrence, "id": name, "asset": item["asset"],
                                  "modality": item.get("modality"), "use": item.get("use", "conditioning"),
                                  **({"audio": item["audio"]} if "audio" in item else {}),
+                                 **({"for": item["for"]} if "for" in item else {}),
                                  "streams": copy.deepcopy(item.get("resolved_streams", {}))})
             continue
         for stream in (("video",) if item.get("modality") == "image" else
@@ -325,10 +592,13 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
                 else:
                     selected = [0, int(Fraction(value["duration"]) * clock)]
             count = 1 if item.get("modality") == "image" else selected[1] - selected[0]
+            still = stills.get(occurrence)
             placed.append({"occurrence": occurrence, "id": name, "stream": stream,
                            "modality": item.get("modality"), "hard": item.get("hard", False),
-                           "interval": [start, min(int(Fraction(value["duration"]) * clock), start + count)],
-                           "source_offset": selected[0], "clock": clock})
+                           "interval": list(still["delivered_hold"]) if still else
+                               [start, min(int(Fraction(value["duration"]) * clock), start + count)],
+                           "source_offset": selected[0], "clock": clock,
+                           **({"still": still} if still else {})})
         for index, edit in enumerate(item.get("edit", [])):
             guides = edit.get("guides", default_references if edit["stream"] == "video" and edit["action"] == "generate" else [])
             grant = {"id": f"{name}.edit[{index}]", "occurrence": occurrence,
@@ -392,10 +662,14 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
     job = asdict(GenerationInputs(
         canvas={**value.get("canvas", {"width": DEFAULT_SIZE[0], "height": DEFAULT_SIZE[1]}),
                 "fps": 24, "sample_rate": 48000, "frames": int(Fraction(value["duration"]) * 24)},
-        placed=tuple(placed), grants=tuple(grants), conditioning=tuple(conditioning), prompt=value["prompt"],
+        placed=tuple(placed), grants=tuple(grants), conditioning=tuple(conditioning), prompt=prompt,
         model={"base": settings.get("model"), "adapters": [settings["adapter"]] if settings.get("adapter") else []},
         sampling={**{key: val for key, val in settings.items() if key not in {"model", "adapter"}}, "seed": pass_seed},
         passes=({"id": "pass-1"},), branches=({"id": "omni", "encoder": "Omni"},)))
+    # Keep historical no-guide jobs byte-compatible.
+    job.pop("guides", None)
+    if timed_guides:
+        job["guides"] = timed_guides
     job = json.loads(json.dumps(json_times(job)))
     from .contributions import snapshot_for_job, snapshot_from_job
     if admitted_snapshot is None:
@@ -453,6 +727,34 @@ def require_resolved_job_fields(job: Mapping[str, Any], *, error_type: type[Exce
     require(job, "record", ("canvas", "placed", "grants", "conditioning", "prompt", "model", "sampling"))
     for index, row in enumerate(job["placed"]):
         require(row, f"placed[{index}]", ("modality", "hard"))
+        if row.get("modality") == "image":
+            require(row, f"placed[{index}]", ("still",))
+        if "still" in row:
+            from .generation import generation_timing, still_chunk
+            hold = row["still"]
+            require(hold, f"placed[{index}].still", ("occurrence", "id", "requested_at", "requested_frame",
+                "snapped_chunk", "delivered_hold", "source_offset", "hold", "frozen_chunk",
+                "requested_frame_count", "sampled_frame_count", "delivered_frame_count"))
+            frame, mode, frames = hold["requested_frame"], hold["hold"], job["canvas"]["frames"]
+            if (row["modality"] != "image" or row["stream"] != "video" or row["hard"]
+                    or row["clock"] != 24 or type(frame) is not int
+                    or not 0 <= frame < frames or mode not in ("chunk", "frame")):
+                raise error_type(f"{row['id']}: invalid exact-still owner")
+            from .request_v2 import FPS, resolve_time
+            try:
+                requested = resolve_time(hold["requested_at"], clock=FPS, end=frames,
+                                         path=f"{row['id']}.at", point=True)
+            except H3RequestError as exc:
+                raise error_type(f"{row['id']}: invalid exact-still requested position") from exc
+            chunk = still_chunk(frame)
+            span = [frame, frame + 1] if mode == "frame" else [chunk[0], min(frames, chunk[1])]
+            if (requested != frame or hold["occurrence"] != row["occurrence"] or hold["id"] != row["id"]
+                    or hold["source_offset"] != row["source_offset"] or row["source_offset"] != 0
+                    or hold["snapped_chunk"] != chunk or hold["delivered_hold"] != span or row["interval"] != span
+                    or hold["frozen_chunk"] != (chunk if mode == "chunk" else None)
+                    or hold["requested_frame_count"] != frames or hold["delivered_frame_count"] != frames
+                    or hold["sampled_frame_count"] != generation_timing(Fraction(frames, 24))["raw_frames"]):
+                raise error_type(f"{row['id']}: exact-still metadata differs from its owned span")
     for index, row in enumerate(job["conditioning"]):
         if row.get("modality") == "video":
             require(row, f"conditioning[{index}]", ("audio",))
@@ -578,6 +880,7 @@ def validate_resolved_job(preparation: Mapping[str, Any]) -> None:
         return  # Legacy inputs without a resolved-job envelope use their adapter.
     from .request_v2 import read_prepared_request
     from .stages import stable_digest
+
     keys = ("job", "occurrence_bindings", "measurements", "intent", "intent_digest")
     for key in keys:
         if key not in preparation:
@@ -645,8 +948,8 @@ def schedule_from_job(preparation: Mapping[str, Any]) -> dict[str, Any]:
         if grant is None:
             video_changes.append(change)
             continue
-        partial = not (grant.get("region") or {}).get("full_frame")
-        if partial:
+        is_partial = not (grant.get("region") or {}).get("full_frame")
+        if is_partial:
             spans = [[max(grant["interval"][0], span[0]), min(grant["interval"][1], span[1])]
                      for owner, span in owners
                      if owner["stream"] == "video" and owner["occurrence"] == grant["occurrence"]]
@@ -658,7 +961,7 @@ def schedule_from_job(preparation: Mapping[str, Any]) -> dict[str, Any]:
                     spans = _subtract_owned_interval(spans, span)
         for span in spans:
             video_changes.append({**change, "during": [float(Fraction(t, 24)) for t in span]})
-            if partial:
+            if is_partial:
                 spatial_intervals.append(span)
     schedule["video"]["changes"] = video_changes
     for stream in ("video", "audio"):
@@ -1250,11 +1553,12 @@ def _v2_mask_schedule(
     duration = float(value["duration"])
     baselines: dict[str, list[list[float]]] = {"video": [], "audio": []}
     changes: dict[str, list[dict[str, Any]]] = {"video": [], "audio": []}
+    stills = {row["occurrence"]: row for row in _still_holds(value)}
 
     for item in value["media"]:
         if item["role"] == "timeline":
             if item.get("modality") == "image":
-                baselines["video"].append([0, 1 / 24])
+                baselines["video"].append([frame / 24 for frame in stills[item["occurrence_id"]]["delivered_hold"]])
                 continue
             start = float(item["resolved_at"]["value"]) / 24.0
             raw_range = item.get("range")
@@ -1628,11 +1932,11 @@ def prepare_request(
                 selected = timeline.get("resolved_range") if timeline else None
                 if isinstance(selected, list) and len(selected) == 2:
                     try:
-                        continuation = plan_continuation(source_end=Fraction(int(selected[1]) - int(selected[0]), 24), output_duration=request.value["duration"])
+                        continuation_timing = plan_continuation(source_end=Fraction(int(selected[1]) - int(selected[0]), 24), output_duration=request.value["duration"])
                     except ContinuationTimingError:
                         pass  # The continuation lowering reports its own unsupported timing.
                     else:
-                        target_timing["raw_frames"] = cast(Any, continuation).raw_extension_frames
+                        target_timing["raw_frames"] = continuation_timing.raw_extension_frames
         unresolved = [record["asset"] for record in assets if record["status"] != "resolved"]
         timeline_audio_presence: dict[str, bool] = {}
         adapter = request.value.get("settings", {}).get("adapter")
@@ -1764,7 +2068,7 @@ def prepare_request(
                 "reference_raw_rgb_bytes": (sum(row["resource_estimate"]["raw_bytes"] for row in conditioning_measurements if row["modality"] in {"image", "video"}) if all(row["resource_estimate"]["raw_bytes"] is not None for row in conditioning_measurements if row["modality"] in {"image", "video"}) else None),
                 "reference_raw_rgb_bytes_upper_bound": (sum((row["resource_estimate"].get("raw_bytes_upper_bound") if row["modality"] == "video" else row["resource_estimate"]["raw_bytes"]) for row in conditioning_measurements if row["modality"] in {"image", "video"}) if all((row["resource_estimate"].get("raw_bytes_upper_bound") if row["modality"] == "video" else row["resource_estimate"]["raw_bytes"]) is not None for row in conditioning_measurements if row["modality"] in {"image", "video"}) else None),
                 "reference_raw_audio_bytes": (None if any(row.get("audio_enabled") for row in conditioning_measurements) or any(row["resource_estimate"]["raw_bytes"] is None for row in conditioning_measurements if row["modality"] == "audio") else sum(row["resource_estimate"]["raw_bytes"] for row in conditioning_measurements if row["modality"] == "audio")),
-                "guide_rows": len(guide_occurrences),
+                "guide_rows": len(guide_occurrences) + sum(item.get("role") == "guide" for item in request.value["media"]),
                 "unit": "bytes",
             },
             "unresolved_assets": unresolved,
@@ -1780,6 +2084,9 @@ def prepare_request(
             manifest.update(status="blocked_until_compilation", runtime_submission="blocked_until_compilation")
             cast(Any, exc).preparation = manifest
             raise
+        _prepare_still_bindings(manifest, out_dir)
+        warnings.extend({"limit": "timeline_image_hold", "message": row["still"]["warning"]}
+                        for row in manifest["job"]["placed"] if "warning" in row.get("still", {}))
         if manifest["status"] == "prepared":
             from .compose import CompositionError, _exact_delivery_audio_clock
             try:
