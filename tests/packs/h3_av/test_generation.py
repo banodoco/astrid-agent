@@ -57,14 +57,25 @@ def test_generation_assets_use_recipe_lock_revisions():
     lock = load_recipe_model_lock("comfyui", "linux-x86_64-cu130")
     workflow = _locked_model_workflow(adapter_strength=0.7)
     assets = {f'{row["subdir"]}/{row["name"]}': row for row in workflow.metadata["model_assets"]}
-    assert 0 < len(lock.models) == len({model.destination for model in lock.models})
-    assert set(assets) == {model.destination for model in lock.models} | {
-        f"loras/{generation.CHARACTER_SWAP_FILENAME}"
+    by_dest = {m.destination: m for m in lock.models}
+    assert 0 < len(lock.models) == len(by_dest)
+    character_dest = f"loras/{generation.CHARACTER_SWAP_FILENAME}"
+    emitted_lock_destinations = set(assets) - {character_dest}
+    assert emitted_lock_destinations <= by_dest.keys()
+    assert set(assets) == {
+        "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+        "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "vae/minimax_h3_video_vae_int8_convrot.safetensors",
+        "vae/minimax_h3_audio_vae_fp32.safetensors",
+        "loras/pika_h3_flex_turbo_8step_hd_ref2va.safetensors",
+        character_dest,
     }
-    for model in lock.models:
-        assert assets[model.destination]["url"] == (
+    for destination in emitted_lock_destinations:
+        model = by_dest[destination]
+        assert assets[destination]["url"] == (
             f"https://huggingface.co/{model.repository}/resolve/{model.revision}/{model.path}"
         )
+        assert assets[destination]["hf_revision"] == model.revision
     character = assets[f"loras/{generation.CHARACTER_SWAP_FILENAME}"]
     assert character["url"] == (
         f"https://huggingface.co/{generation.CHARACTER_SWAP_REPOSITORY}/resolve/"
