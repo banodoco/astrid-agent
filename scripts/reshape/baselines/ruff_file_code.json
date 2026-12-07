@@ -1325,16 +1325,6 @@
     "count": 1
   },
   {
-    "path": "astrid/packs/h3_av/workflows/lanpaint_h3_av_generalized/workflow.py",
-    "code": "F841",
-    "count": 18
-  },
-  {
-    "path": "astrid/packs/h3_av/workflows/lanpaint_h3_av_generalized/workflow.py",
-    "code": "I001",
-    "count": 1
-  },
-  {
     "path": "astrid/packs/h3_av/workflows/native_h3_continuation/workflow.py",
     "code": "F841",
     "count": 8

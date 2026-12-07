@@ -120,16 +120,6 @@ resources:
   path: shared/request_v2.py
 - kind: implementation
   path: shared/timing.py
-- kind: asset
-  path: workflows/lanpaint_h3_av_generalized/mask_full_frame.png
-- kind: asset
-  path: workflows/lanpaint_h3_av_generalized/mask_preserve.png
-- kind: workflow
-  path: workflows/lanpaint_h3_av_generalized/source.json
-- kind: workflow
-  path: workflows/lanpaint_h3_av_generalized/workflow.py
-- kind: workflow
-  path: workflows/lanpaint_h3_av_generalized/workflow.vibe.json
 - kind: workflow
   path: workflows/native_h3_continuation/source.json
 - kind: workflow

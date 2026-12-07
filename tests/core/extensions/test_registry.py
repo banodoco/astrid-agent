@@ -672,7 +672,7 @@ def test_h3_contribution_registers_build_and_after_outputs(roots, tmp_path):
         for path in src.rglob("*"):
             if path.is_file() and "points" in path.parts or path.is_file() and name == "h3_av":
                 _write(packs[name] / path.relative_to(repo / name), path.read_text(encoding="utf-8"))
-    for trio in ("native_h3_continuation", "native_h3_continuation_refs", "lanpaint_h3_av_generalized"):
+    for trio in ("native_h3_continuation", "native_h3_continuation_refs"):
         (packs["h3_av"] / "workflows" / trio).mkdir(parents=True)
     reg_ = _registry(roots, tmp_path, _fake_discover(
         _Record("vibecomfy", packs["vibecomfy"]), _Record("h3_av", packs["h3_av"]))).load()
