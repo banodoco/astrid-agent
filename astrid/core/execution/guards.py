@@ -46,6 +46,9 @@ class WarmReuseExpectationError(ExecutionGuardError):
 
 GENERATED_EVIDENCE_CAP_BYTES = 2 * 1024**3
 DEFAULT_DEADLINE_SECONDS = 3600.0
+# Hard ceiling for progress-extended deadlines; matches the Runtime's
+# TASK_DEADLINE_SECONDS so the host never outlives the Runtime's own task wall.
+DEFAULT_PROGRESS_CEILING_SECONDS = 24 * 60 * 60.0
 # Written by the pack host after each task and read by ``astrid doctor``.
 EVIDENCE_STATUS_NAME = "generic-host.evidence.json"
 
@@ -198,6 +201,7 @@ class ExecutionGuardPolicy:
 
     evidence_cap_bytes: int = GENERATED_EVIDENCE_CAP_BYTES
     deadline_seconds: float = DEFAULT_DEADLINE_SECONDS
+    progress_ceiling_seconds: float = DEFAULT_PROGRESS_CEILING_SECONDS
     authority_window_seconds: int = 300
     warm_reuse_expected: bool = False
     evidence_budget: EvidenceBudget = field(
@@ -219,6 +223,8 @@ class ExecutionGuardPolicy:
             raise ValueError("evidence_cap_bytes must be positive")
         if self.deadline_seconds <= 0:
             raise ValueError("deadline_seconds must be positive")
+        if self.progress_ceiling_seconds <= 0:
+            raise ValueError("progress_ceiling_seconds must be positive")
         if self.authority_window_seconds <= 0:
             raise ValueError("authority_window_seconds must be positive")
         if type(self.warm_reuse_expected) is not bool:
