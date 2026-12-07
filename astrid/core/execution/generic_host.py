@@ -446,8 +446,33 @@ class _RuntimeSourceCustody:
         self._workspace_uuid = preparation["profile"]["workspace_uuid"]
         self._launch_roots = [preparation["profile"].get("host_launch", {}).get("pack_root"),
                               *(source["root"] for source in value["sources"])]
+        self._builtin_hivemind_root = self._measured_hivemind_root(preparation["profile"])
         self._bound = True
         self.verify()
+
+    @staticmethod
+    def _measured_hivemind_root(profile: Mapping[str, Any]) -> Path | None:
+        # The retained host-only profile pins the installed source closure.
+        # Editable/source workers keep their existing builtin root rules.
+        if profile.get("execution_mode") != "host_only_cpu":
+            return None
+        checkout = Path(__file__).absolute().parents[3]
+        launch = profile["host_launch"]
+        if (launch["source_checkout"] != str(checkout)
+                or launch["pack_root"] != str(checkout / "astrid" / "packs")):
+            return None
+        try:
+            closure = source_checkout_closure(checkout)
+        except (OSError, ValueError):
+            return None
+        if closure["digest"] != profile["host_protocol"]["source_closure_digest"]:
+            return None
+        components = {row["component"]: row["path"] for row in closure["components"]}
+        if (components.get("core") == "astrid/core"
+                and components.get("runtime_protocol") == "runtime_protocol"
+                and components.get("astrid_runtime") == "astrid_runtime"):
+            return checkout / "astrid" / "core" / "hivemind"
+        return None
 
     def verify(self, *, require_bound: bool = True) -> None:
         if require_bound and not self._bound:
@@ -498,6 +523,11 @@ class _RuntimeSourceCustody:
         if source is None:
             builtin = self._launch_roots[0]
             if builtin and record.source_root.is_relative_to(builtin):
+                return None
+            hivemind = self._builtin_hivemind_root
+            if (hivemind is not None and capability_kind == "executor"
+                    and record.source_root == hivemind and record.manifest_path == hivemind / "pack.yaml"
+                    and record.id.startswith("hivemind.")):
                 return None
             raise HostError("external source has no Runtime owner grant")
         if _capability_digest(record.definition.to_dict()) != record.capability_digest:
