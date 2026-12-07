@@ -3,7 +3,7 @@
 - ``--region X,Y,W,H`` (or a named region) with ``--cut N`` / ``--range A..B`` / ``--shot S``: the region at
   moments across the span at source resolution, and how far its content drifts.
 - ``--mask <media>``: the mask's edge over those pictures, and how much of the motion falls inside it;
-  with ``--shot`` the shot plan's ``inputs.masks`` is used when ``--mask`` is not given.
+  with ``--shot`` the first media input tagged ``mask`` is used when ``--mask`` is not given.
 - ``--compare-media <take>`` (``--against cut|<media>``): the take beside its source at the same moments,
   with where they differ, inside/outside the mask and along its edge (the seam).
 
@@ -64,9 +64,11 @@ def prepare(parsed: argparse.Namespace) -> dict[str, Any]:
     plan = (shot_row or {}).get("plan") or {}
     mask, mask_from = getattr(parsed, "mask", None), "--mask"
     if not mask and shot_row is not None:
-        masks = list(((plan.get("inputs") or {}).get("masks")) or [])
-        if masks:
-            mask, mask_from = str(masks[0]), f"the shot plan's inputs.masks ({shot_row.get('name')})"
+        for entry in plan.get("inputs") or []:
+            if isinstance(entry, Mapping) and entry.get("use") == "mask" and entry.get("media"):
+                mask = str(entry["media"])
+                mask_from = f"the shot plan's inputs[use=mask].media ({shot_row.get('name')})"
+                break
     take, take_from = getattr(parsed, "compare_media", None), "--compare-media"
     lead_in_end, keeps_lead_in = None, False
     if take in ("take", "latest-take"):
@@ -336,7 +338,7 @@ def draw(outputs: Mapping[str, Any], request: Mapping[str, Any], *, parsed: argp
         name = str(region_name).strip().lower()
         if name == "mask":
             if mask_img is None:
-                raise ClipError("--region mask needs --mask <media> (or a shot plan with inputs.masks)")
+                raise ClipError("--region mask needs --mask <media> (or a shot plan with a media input tagged 'mask')")
             box = cv.mask_box(mask_img)
         else:
             box = cv.named_region(name, canvas)
