@@ -642,7 +642,9 @@ def verify_admitted_invocation_receipt(
                 # Only an H3 prepared source is both the worker's source_video and the
                 # archive's source asset; any other pairing is still a duplicate.
                 archive_source_digests = [
-                    str(record.get("sha256"))
+                    # The graph asset may be a model-only derivative (silent source);
+                    # lineage names the prepared source the worker is staged.
+                    {str(record.get("sha256")), str(record["lineage"].get("sha256", "")).removeprefix("sha256:")}
                     for record in archive.manifest.get("assets", ())
                     if isinstance(record, Mapping) and record.get("binding") == "source_video"
                     and isinstance(record.get("lineage"), Mapping)
@@ -670,7 +672,7 @@ def verify_admitted_invocation_receipt(
                         raise InvocationReceiptMismatch(
                             "bytes_unrecomputable", admitted="<unreadable source_video>", receipt="<provided>",
                         ) from exc
-                    if any(digest != staged_digest for digest in archive_source_digests):
+                    if any(staged_digest not in digests for digests in archive_source_digests):
                         raise InvocationReceiptMismatch(
                             "bytes_unrecomputable", admitted="<source_video differs from managed asset>",
                             receipt="<provided>",
