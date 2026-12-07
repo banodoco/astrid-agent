@@ -234,7 +234,10 @@ def move(ctx, command):
             # Preserve exact half-even ties in a legacy fractional occurrence start.
             start_ms = round(Fraction(start_ms) - Fraction(str(origin_ms or 0)))
         if 'at' in clip:
-            ctx.write(ref, ['at'], start_ms / 1000)
+            at_seconds = start_ms / 1000
+            if owner == 'parent' and isinstance(authored_on, int) and start_ms % 1000 == 0:
+                at_seconds = start_ms // 1000
+            ctx.write(ref, ['at'], at_seconds)
         ctx.write(ref, ['at_ms'], start_ms)
     else:
         ctx.write(ref, ['at'], local)
