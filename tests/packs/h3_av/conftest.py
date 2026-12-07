@@ -20,8 +20,6 @@ _OPAQUE_SOURCE_STRUCTURAL_TESTS = {
     ("test_compile_generalized.py", "test_native_masked_edit_source_binding_matches_worker_contract"),
     ("test_compile_generalized.py", "test_native_continuation_binds_zero_one_or_two_actual_reference_slots"),
     ("test_compile_generalized.py", "test_unsupported_capabilities_fail_before_graph_submission"),
-    ("test_compile_generalized.py", "test_lanpaint_bindings_preserve_prompt_duration_masks_and_audio_intervals"),
-    ("test_compile_generalized.py", "test_lanpaint_regional_change_requires_and_binds_real_mask_asset"),
     ("test_planner.py", "test_plan_records_canonical_spec_bindings_schedule_and_preserve_pass"),
     ("test_planner.py", "test_plan_static_image_mask_has_a_preview_and_runtime_binding"),
     ("test_planner.py", "test_box_region_is_previewed_and_bound_by_native_compilation"),
