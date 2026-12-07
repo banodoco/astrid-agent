@@ -802,8 +802,13 @@ def restore_attachment(destination, token, *, client=None):
             "placement": receipt["previous"]["placement"]}
 
 
-def attach_installation(result: InstallResult, *, pin=None, port=8188, client=None):
-    """Select a finished Portable install without starting it or probing it."""
+def attach_installation(result: InstallResult, *, pin=None, port=8188, client=None,
+                        confirmed_pair=None):
+    """Select a finished Portable install without starting it or probing it.
+
+    A caller that performed work after confirmation supplies the pair it saw
+    before that work. Direct attachment starts its own selection transaction.
+    """
     from astrid.core.generation import settings, targets
 
     comfy_dir = Path(result["comfy_dir"])
@@ -831,6 +836,12 @@ def attach_installation(result: InstallResult, *, pin=None, port=8188, client=No
     path = _attachment_path(destination)
     receipt = _read_attachment(destination)
     current = _attachment_pair(client)
+    if confirmed_pair is not None and current != confirmed_pair:
+        raise PortableError(
+            "attachment_choice_changed",
+            "Your target or placement changed while installing. The Portable install was kept. "
+            "Confirm attachment again before retrying.",
+        )
     previous_pair = receipt["previous"] if receipt is not None else current
     previous = targets.target_from_snapshot(previous_pair["target"])
     endpoint = f"http://127.0.0.1:{port}"
@@ -866,8 +877,14 @@ def attach_installation(result: InstallResult, *, pin=None, port=8188, client=No
                 locked = _read_attachment(destination)
                 if locked != receipt:
                     raise PortableError("attachment_changed", "The attachment record changed; retry.")
+                if confirmed_pair is not None and _attachment_pair(client) != confirmed_pair:
+                    raise PortableError(
+                        "attachment_choice_changed",
+                        "Your target or placement changed before attachment. The Portable install was kept. "
+                        "Confirm attachment again before retrying.",
+                    )
                 if receipt is None:
-                    if _attachment_pair(client) != previous_pair:
+                    if confirmed_pair is None and _attachment_pair(client) != previous_pair:
                         raise PortableError("attachment_choice_changed", "Your previous choice changed; retry attachment.")
                     receipt = {"schema": _ATTACHMENT_SCHEMA, "destination": str(destination),
                                "config_path": str(targets.config_path().absolute()),
@@ -1078,13 +1095,21 @@ def render_offer(offer):
         refusal = offer["refusal"]
         return f"{refusal['message']}\nWhat works: {refusal['works']}\nNothing was written."
     destination = offer["destination"]
+    argv = ["astrid", "generate", "install-comfyui", "--destination", destination,
+            "--apply", offer["offer_sha256"]]
+    if os.name == "nt":
+        # Match the restore command's PowerShell literal-path convention.
+        argv[4] = "'" + argv[4].replace("'", "''") + "'"
+        confirmation = " ".join(argv)
+    else:
+        confirmation = shlex.join(argv)
     return (
         f"No working ComfyUI here. I can install one in {destination}: about "
         f"{offer['download_bytes'] / 1e9:.1f} GB to download, "
         f"{offer['peak_bytes'] / 1e9:.1f} GB of free disk needed at the peak, "
         f"about {offer['minutes']} minutes, nothing else on your computer touched, no cost. "
         "It becomes the ComfyUI Astrid uses, and your current choice is kept so you can switch back. Go ahead?\n"
-        f"To confirm: astrid generate install-comfyui --destination {destination} --apply {offer['offer_sha256']}"
+        f"To confirm: {confirmation}"
     )
 
 
@@ -1108,6 +1133,18 @@ def main(parsed, *, steps=None, stderr=None):
         # destination for progress/display (C1's validated offer producer).
         offer = _build_offer(destination, **options, platform=None, gpu=None,
                              environ=None, consent=parsed.apply)
+        if offer["status"] == "refused":
+            raise PortableError(offer["refusal"]["code"], offer["refusal"]["message"])
+
+        # Read the selection at the start of the confirmed operation, not
+        # after a potentially lengthy transfer. If it cannot be observed, the
+        # install may still finish, but this invocation cannot attach it.
+        confirmed_pair = None
+        attachment_error = None
+        try:
+            confirmed_pair = _attachment_pair()
+        except PortableError as exc:
+            attachment_error = exc
 
         def progress(stage, done, total):
             if stage == "download":
@@ -1128,7 +1165,12 @@ def main(parsed, *, steps=None, stderr=None):
             progress=progress, **options,
         )
         print("Checking the install", file=stderr)
-        attached = attach_installation(result, pin=pin)
+        if attachment_error is not None:
+            raise PortableError(
+                attachment_error.code,
+                f"{attachment_error} The Portable install was kept. Confirm attachment again before retrying.",
+            ) from attachment_error
+        attached = attach_installation(result, pin=pin, confirmed_pair=confirmed_pair)
     except PortableError as exc:
         print(json.dumps({"error": {"code": exc.code, "message": str(exc)}}), file=stderr)
         if exc.code == "consent_mismatch":
