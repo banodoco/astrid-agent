@@ -74,7 +74,8 @@ def _ingest(client, project, data, filename, media_type):
             'size': len(data), 'filename': filename}
 
 
-def import_prepared_scene(project, timeline, path, *, at=0, track='V1', clip_id=None, client=None):
+def import_prepared_scene(project, timeline, path, *, at=0, track='V1', clip_id=None, client=None,
+                          from_=None, to=None):
     """Validate, ingest and commit a prepared scene; return the placement and receipt."""
     from .commit_session import open as open_timeline
     from astrid.packs.rendering.shared.live_scenes.package import validate_package
@@ -86,6 +87,16 @@ def import_prepared_scene(project, timeline, path, *, at=0, track='V1', clip_id=
         raise ValueError('track must be a nonempty string')
     if clip_id is not None and (not isinstance(clip_id, str) or not clip_id.strip()):
         raise ValueError('clip_id must be a nonempty string')
+    duration = prepared['manifest']['duration']
+    window = {}
+    if from_ is not None or to is not None:
+        start = 0 if from_ is None else from_
+        end = duration if to is None else to
+        if not _finite_number(start) or not _finite_number(end) or not 0 <= start < end <= duration:
+            raise ValueError(f'source window must satisfy 0 <= from < to <= scene duration ({duration:g} s)')
+        window = {'from': start, 'hold': end - start}
+        if to is not None:
+            window['to'] = to
     session = open_timeline(project, timeline, client=client)
     client = session.session.client
     project_id = session.session.project_id
@@ -119,7 +130,8 @@ def import_prepared_scene(project, timeline, path, *, at=0, track='V1', clip_id=
         elif chosen in ids:
             raise ValueError(f'Prepared scene placement ID collision: {chosen}')
         row = {'id': chosen, 'track': track, 'at': at, 'clipType': 'haus.astrid.liveScene',
-               'hold': prepared['manifest']['duration'], 'app': {'liveScene': scene}}
+               'hold': duration, 'app': {'liveScene': scene}}
+        row.update(window)
         t.command({'schema_version': 1, 'op': 'clip.add', 'version': '1',
                    'select': 'parent', 'args': {'row': row}}, label='Add prepared scene')
         selected['clip_id'] = chosen

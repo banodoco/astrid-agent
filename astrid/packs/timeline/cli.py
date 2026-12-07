@@ -171,7 +171,8 @@ def _cmd_import_scene(parsed: argparse.Namespace) -> int:
 
     try:
         data = import_prepared_scene(parsed.project, parsed.timeline, parsed.path, at=parsed.at,
-                                     track=parsed.track, client=parsed.client)
+                                     track=parsed.track, client=parsed.client,
+                                     from_=parsed.from_s, to=parsed.to_s)
         return print_result(DomainResult.success(data), as_json=parsed.json)
     except (ValueError, OSError, WorkspaceClientError, TimelineEditError) as exc:
         return print_result(DomainResult.failure(ErrorObject(
