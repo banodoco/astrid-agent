@@ -97,7 +97,7 @@ make the mask deliberately; do not infer them from another shot.
 
 The golden path from a planned shot to a take. The shot plan is the only
 source of inputs and the only place readiness is decided: never take inputs
-from memory or another file. Worked on an `M` shot (one anchor, 2.5 s):
+from memory or another file. Worked on a simple `M` shot (one anchor); continuous action is one generation with pinned stills (see the table):
 
 1. **Read the plan and decide readiness per step.**
    `astrid timelines shots plan show SHOT --project P --timeline T` gives the
@@ -147,7 +147,9 @@ from memory or another file. Worked on an `M` shot (one anchor, 2.5 s):
 | Plan | Recipe | Plan inputs → request | Edit in `req.json` |
 | --- | --- | --- | --- |
 | `M`, one `start` | `first-frame-via-still` | `start` → the held clip | duration, range, `during` |
-| `M`, `start` and `end` (or a `from` and an `end`) | `bridge` | `start`/`from` → `left`, `end` → `right` (held clips) | left/right ranges, gap |
+| `M`, continuous run, anchors approved | `exact-first-last`, `exact-mid-shot-still` | `start` at frame 0, `keyframe` at 1+4k (e.g. 37, 57, 113), `end` at -1, each `hold: chunk` | one generation of 124–362 frames; `at.frame` per still |
+| `M` through changing worlds or looks | `references` | `look`/`character`/world anchors (up to 9) as references, an empty first plate as `start` | duration, reference list |
+| `M`, `start` and `end` only | `exact-first-last` | `start` at 0, `end` at -1 | duration |
 | `M` continuing another shot or step (`from` as `start`) | `continuation` | the approved take → `source`, its last frames | duration, source range |
 | `LM` lip sync on real footage | `fixed-audio-redub` | `source` + range, `mask`, `voice`; the plan's `prompt` | `during` over the words |
 | `R` region replace | `regional-mask`, `edit-lens-reference` | `source`, `mask`; `look`/`character` → reference | duration, range, `during` |

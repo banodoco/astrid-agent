@@ -28,7 +28,7 @@ next attempt, and the next agent, can see what was tried.
 | The first frame, the look or a character is off-model | [Prepare](../../prepare/SKILL.md) | The anchor or reference: remake the still in [stills](../../prepare/materials/stills/SKILL.md) |
 | Change leaks outside the region, or misses part of it | [Prepare](../../prepare/SKILL.md) | The mask in [materials](../../prepare/materials/SKILL.md) |
 | Words, sync or the last syllable | [Prepare](../../prepare/SKILL.md) | The voice slice in [voice](../../prepare/voice/SKILL.md) |
-| Too much happens for one take; the model drifts late in the shot | [Prepare](../../prepare/shots/SKILL.md) | Split the shot into steps, or change its method ([shot types](../../prepare/shots/shot-types.md)) |
+| The model drifts late in the shot, or a transition is weak | [Prepare](../../prepare/shots/SKILL.md) | Pin more anchors inside the one generation (mid-shot stills, references) before splitting; split only at a real cut ([shot types](../../prepare/shots/shot-types.md)). A start image alone drifts; add a mask to pin the rest |
 | Staging, eyeline, screen direction or the beat itself | [Align](../../align/SKILL.md) | Previs or story, with the creator |
 
 A change outside generate updates the shot plan first: the new input replaces
