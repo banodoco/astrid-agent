@@ -1,5 +1,6 @@
-"""Plan 38: keep native identity and source-closure primitives in one home."""
+"""Plan 38: account for every Agent identity and source-closure observation."""
 
+from dataclasses import dataclass, replace
 from pathlib import Path
 import re
 import shutil
@@ -23,156 +24,120 @@ CLOSURE_PATHS = (
 )
 PROC_STAT = "/proc/<pid>/stat"
 
-# (file, token): (expected occurrence count, owner row, reason). Counts make
-# adding another copy in an already-pending file fail just like adding a file.
-PENDING = {('astrid/console.py', '/proc/<pid>/stat'): (1,
-                                             'console observer owner',
-                                             'Console self-process status retains its stdlib proc observer.'),
- ('astrid/core/execution/custody_broker.py', 'LOCAL_PEERTOKEN'): (3,
-                                                                  'Release 17',
-                                                                  'Darwin-only native credential or task '
-                                                                  'primitive deferred to Release 17.'),
- ('astrid/core/execution/custody_broker.py', 'audit_token_to_pid'): (6,
-                                                                     'Release 17',
-                                                                     'Darwin-only native credential or task '
-                                                                     'primitive deferred to Release 17.'),
- ('astrid/core/execution/custody_broker.py', 'pidfd_open('): (1,
-                                                              'A1/A2 / 38-07 and 38-06',
-                                                              'Custody broker identity observation remains '
-                                                              'until A1/A2 provider migration completes.'),
- ('astrid/core/execution/custody_broker.py', 'pidfd_send_signal('): (1,
-                                                                     'A1/A2 / 38-07 and 38-06',
-                                                                     'Custody broker identity observation '
-                                                                     'remains until A1/A2 provider migration '
-                                                                     'completes.'),
- ('astrid/core/execution/custody_broker.py', 'proc_signal_with_audittoken'): (5,
-                                                                              'Release 17',
-                                                                              'Darwin-only native credential '
-                                                                              'or task primitive deferred to '
-                                                                              'Release 17.'),
- ('astrid/core/execution/custody_broker.py', 'ps-lstart:'): (2,
-                                                             'A1/A2 / 38-07 and 38-06',
-                                                             'Custody broker identity observation remains '
-                                                             'until A1/A2 provider migration completes.'),
- ('astrid/core/execution/custody_broker.py', 'task_name_for_pid'): (8,
-                                                                    'Release 17',
-                                                                    'Darwin-only native credential or task '
-                                                                    'primitive deferred to Release 17.'),
- ('astrid/core/generation/engine_custody.py', 'SO_PEERCRED'): (1,
-                                                               'engine peer owner',
-                                                               'Plan 38 G1/G2 keeps the engine peer '
-                                                               'occurrence pending under its own owner.'),
- ('astrid/core/execution/process_group.py', 'proc-start-ticks:'): (1,
-                                                                   'A2 / 38-06',
-                                                                   'A2 birth or process-group observer '
-                                                                   'remains pending provider migration.'),
- ('astrid/core/execution/process_group.py', 'ps-lstart:'): (1,
-                                                            'A2 / 38-06',
-                                                            'A2 birth or process-group observer remains '
-                                                            'pending provider migration.'),
- ('astrid/core/execution/vibecomfy_engine_adapter.py', 'ps-lstart:'): (3,
-                                                                       'A2 / 38-06',
-                                                                       'A2 birth or process-group observer '
-                                                                       'remains pending provider migration.'),
- ('astrid/core/generation/engine_bootstrap.py', 'astrid/__init__.py'): (1,
-                                                                        'source closure owner',
-                                                                        'This source file names a component '
-                                                                        'in the host source-closure '
-                                                                        'definition.'),
- ('astrid/core/generation/engine_bootstrap.py', 'astrid/version.py'): (1,
-                                                                       'source closure owner',
-                                                                       'This source file names a component '
-                                                                       'in the host source-closure '
-                                                                       'definition.'),
- ('astrid/core/rendering/_local_schema.py', 'astrid/__init__.py'): (1,
-                                                                    'source closure owner',
-                                                                    'This source file names a component in '
-                                                                    'the host source-closure definition.'),
- ('astrid/core/rendering/_registry_origin.py', 'astrid/__init__.py'): (1,
-                                                                       'source closure owner',
-                                                                       'This source file names a component '
-                                                                       'in the host source-closure '
-                                                                       'definition.'),
- ('astrid/packs/runpod/worker_process.py', '/proc/<pid>/stat'): (1,
-                                                                 'RunPod worker owner',
-                                                                 'RunPod worker owns peer-bound cleanup and '
-                                                                 'its process observer pending provider '
-                                                                 'migration.'),
- ('astrid/packs/runpod/worker_process.py', 'pidfd_open('): (1,
-                                                            'RunPod worker owner',
-                                                            'RunPod worker owns peer-bound cleanup and its '
-                                                            'process observer pending provider migration.'),
- ('astrid/packs/runpod/worker_process.py', 'pidfd_send_signal('): (1,
-                                                                   'RunPod worker owner',
-                                                                   'RunPod worker owns peer-bound cleanup '
-                                                                   'and its process observer pending '
-                                                                   'provider migration.'),
- ('astrid/sdk/host_bootstrap.py', 'windows-creation:'): (3,
-                                                         'Release 17',
-                                                         'Windows-only process birth encoding deferred to '
-                                                         'Release 17.'),
- ('astrid/sdk/host_bootstrap.py', '/proc/<pid>/stat'): (1,
-                                                         'A2 / 38-06',
-                                                         'The A2 host-bootstrap zombie-state probe keeps '
-                                                         'one Linux /proc read.'),
- ('scripts/check_core_pack_boundary.py', 'astrid/omp_agent.py'): (1,
-                                                                  '38-09 script owner',
-                                                                  'check_core_pack_boundary.py contains the '
-                                                                  'declared closure component path for its '
-                                                                  'boundary or qualification check.'),
- ('scripts/ci_windows_journey.py', 'astrid/core/execution/generic_host.py'): (2,
-                                                                              '38-09 script owner',
-                                                                              'ci_windows_journey.py '
-                                                                              'contains the declared closure '
-                                                                              'component path for its '
-                                                                              'boundary or qualification '
-                                                                              'check.'),
- ('scripts/failure_mode_executor.py', 'astrid/__init__.py'): (1,
-                                                              '38-09 script owner',
-                                                              'failure_mode_executor.py contains the '
-                                                              'declared closure component path for its '
-                                                              'boundary or qualification check.'),
- ('scripts/failure_mode_executor.py', 'astrid/version.py'): (1,
-                                                             '38-09 script owner',
-                                                             'failure_mode_executor.py contains the declared '
-                                                             'closure component path for its boundary or '
-                                                             'qualification check.'),
- ('scripts/installed_product_surface.py', '/proc/<pid>/stat'): (1,
-                                                                '38-09 script owner',
-                                                                'installed_product_surface.py retains this '
-                                                                'process-identity observer for its '
-                                                                'qualification job.'),
- ('scripts/m4_6_process_observer.py', '/proc/<pid>/stat'): (1,
-                                                            '38-09 script owner',
-                                                            'm4_6_process_observer.py retains this '
-                                                            'process-identity observer for its qualification '
-                                                            'job.'),
- ('scripts/native_service_adapter.py', '/proc/<pid>/stat'): (1,
-                                                             '38-09 script owner',
-                                                             'native_service_adapter.py retains this '
-                                                             'process-identity observer for its '
-                                                             'qualification job.'),
- ('scripts/pinokio_platform_adapter.py', '/proc/<pid>/stat'): (1,
-                                                               '38-09 script owner',
-                                                               'pinokio_platform_adapter.py retains this '
-                                                               'process-identity observer for its '
-                                                               'qualification job.'),
- ('scripts/reshape/authority_lint.py', 'astrid/__init__.py'): (1,
-                                                               '38-09 script owner',
-                                                               'authority_lint.py contains the declared '
-                                                               'closure component path for its boundary or '
-                                                               'qualification check.'),
- ('scripts/reshape/authority_lint.py', 'astrid/core/execution/generic_host.py'): (2,
-                                                                                  '38-09 script owner',
-                                                                                  'authority_lint.py '
-                                                                                  'contains the declared '
-                                                                                  'closure component path '
-                                                                                  'for its boundary or '
-                                                                                  'qualification check.')}
+
+@dataclass(frozen=True)
+class Pair:
+    path: str
+    primitive: str
+    count: int
+    kind: str
+    reason: str
+    owner: str | None = None
+    due: str | None = None
+    owner_status: str | None = None
+
+
+# The 21 real duplicate observations are assigned to the approved 38-15 carry
+# for Release 18; no legacy closed row owns these residues. This checked-in
+# owner-status snapshot must be changed to `closed` when the owner record closes;
+# the guard then fails until the residue is removed or reassigned. The ten
+# declarative entries are path strings, not measuring
+# logic, and intentionally have no owner or due release.
+PAIRS = (
+    Pair("astrid/console.py", PROC_STAT, 1, "duplicate-pending-38-15",
+         "console.py::process_started_at retains its /proc self-stat observer.",
+         "38-15", "Release 18", "carry-approved"),
+    Pair("astrid/core/execution/custody_broker.py", "LOCAL_PEERTOKEN", 3,
+         "duplicate-pending-38-15", "Darwin peer credential primitive remains in custody broker.",
+         "38-15", "Release 18", "carry-approved"),
+    Pair("astrid/core/execution/custody_broker.py", "audit_token_to_pid", 6,
+         "duplicate-pending-38-15", "Darwin audit-token identity primitive remains in custody broker.",
+         "38-15", "Release 18", "carry-approved"),
+    Pair("astrid/core/execution/custody_broker.py", "proc_signal_with_audittoken", 5,
+         "duplicate-pending-38-15", "Darwin audit-token signalling primitive remains in custody broker.",
+         "38-15", "Release 18", "carry-approved"),
+    Pair("astrid/core/execution/custody_broker.py", "task_name_for_pid", 8,
+         "duplicate-pending-38-15", "Darwin task identity primitive remains in custody broker.",
+         "38-15", "Release 18", "carry-approved"),
+    Pair("astrid/core/execution/custody_broker.py", "ps-lstart:", 2,
+         "duplicate-pending-38-15", "Custody broker process identity observation remains pending migration.",
+         "38-15", "Release 18", "carry-approved"),
+    Pair("astrid/core/execution/custody_broker.py", "pidfd_open(", 1,
+         "duplicate-pending-38-15", "Custody broker pidfd identity observation remains pending migration.",
+         "38-15", "Release 18", "carry-approved"),
+    Pair("astrid/core/execution/custody_broker.py", "pidfd_send_signal(", 1,
+         "duplicate-pending-38-15", "Custody broker pidfd signalling remains pending migration.",
+         "38-15", "Release 18", "carry-approved"),
+    Pair("astrid/core/execution/process_group.py", "proc-start-ticks:", 1,
+         "duplicate-pending-38-15", "Process-group birth observation remains pending migration.",
+         "38-15", "Release 18", "carry-approved"),
+    Pair("astrid/core/execution/process_group.py", "ps-lstart:", 1,
+         "duplicate-pending-38-15", "Process-group process observation remains pending migration.",
+         "38-15", "Release 18", "carry-approved"),
+    Pair("astrid/core/execution/vibecomfy_engine_adapter.py", "ps-lstart:", 3,
+         "duplicate-pending-38-15", "VibeComfy engine process observation remains pending migration.",
+         "38-15", "Release 18", "carry-approved"),
+    Pair("astrid/core/generation/engine_custody.py", "SO_PEERCRED", 1,
+         "duplicate-pending-38-15", "Engine peer credential observation remains pending migration.",
+         "38-15", "Release 18", "carry-approved"),
+    Pair("astrid/packs/runpod/worker_process.py", PROC_STAT, 1,
+         "duplicate-pending-38-15", "RunPod worker process identity observation remains pending migration.",
+         "38-15", "Release 18", "carry-approved"),
+    Pair("astrid/packs/runpod/worker_process.py", "pidfd_open(", 1,
+         "duplicate-pending-38-15", "RunPod worker pidfd identity observation remains pending migration.",
+         "38-15", "Release 18", "carry-approved"),
+    Pair("astrid/packs/runpod/worker_process.py", "pidfd_send_signal(", 1,
+         "duplicate-pending-38-15", "RunPod worker pidfd signalling remains pending migration.",
+         "38-15", "Release 18", "carry-approved"),
+    Pair("astrid/sdk/host_bootstrap.py", "windows-creation:", 3,
+         "duplicate-pending-38-15", "Windows process creation identity encoding remains pending migration.",
+         "38-15", "Release 18", "carry-approved"),
+    Pair("astrid/sdk/host_bootstrap.py", PROC_STAT, 1,
+         "duplicate-pending-38-15", "Host bootstrap process observer remains pending migration.",
+         "38-15", "Release 18", "carry-approved"),
+    Pair("scripts/installed_product_surface.py", PROC_STAT, 1,
+         "duplicate-pending-38-15", "Installed product surface process observer remains pending migration.",
+         "38-15", "Release 18", "carry-approved"),
+    Pair("scripts/m4_6_process_observer.py", PROC_STAT, 1,
+         "duplicate-pending-38-15", "M4.6 process observer remains pending migration.",
+         "38-15", "Release 18", "carry-approved"),
+    Pair("scripts/native_service_adapter.py", PROC_STAT, 1,
+         "duplicate-pending-38-15", "Native service adapter process observer remains pending migration.",
+         "38-15", "Release 18", "carry-approved"),
+    Pair("scripts/pinokio_platform_adapter.py", PROC_STAT, 1,
+         "duplicate-pending-38-15", "Pinokio platform adapter process observer remains pending migration.",
+         "38-15", "Release 18", "carry-approved"),
+    Pair("astrid/core/generation/engine_bootstrap.py", "astrid/__init__.py", 1,
+         "declarative-reference", "engine_bootstrap.py::_FILES declares a source path string."),
+    Pair("astrid/core/generation/engine_bootstrap.py", "astrid/version.py", 1,
+         "declarative-reference", "engine_bootstrap.py::_FILES declares a source path string."),
+    Pair("astrid/core/rendering/_local_schema.py", "astrid/__init__.py", 1,
+         "declarative-reference", "_local_schema.py::READER_INPUTS declares a source path string."),
+    Pair("astrid/core/rendering/_registry_origin.py", "astrid/__init__.py", 1,
+         "declarative-reference", "_registry_origin.py::carrier_origins declares a source path string."),
+    Pair("scripts/check_core_pack_boundary.py", "astrid/omp_agent.py", 1,
+         "declarative-reference", "check_core_pack_boundary.py blocklist declares a source path string."),
+    Pair("scripts/ci_windows_journey.py", "astrid/core/execution/generic_host.py", 2,
+         "declarative-reference", "ci_windows_journey.py checks declared source paths; it does not measure identity."),
+    Pair("scripts/failure_mode_executor.py", "astrid/__init__.py", 1,
+         "declarative-reference", "failure_mode_executor.py declares a source path string."),
+    Pair("scripts/failure_mode_executor.py", "astrid/version.py", 1,
+         "declarative-reference", "failure_mode_executor.py declares a source path string."),
+    Pair("scripts/reshape/authority_lint.py", "astrid/__init__.py", 1,
+         "declarative-reference", "authority_lint.py declares a source path string."),
+    Pair("scripts/reshape/authority_lint.py", "astrid/core/execution/generic_host.py", 2,
+         "declarative-reference", "authority_lint.py names the composition module in prose/configuration."),
+)
+
+
+CLAIMS_LEFT = (
+    "38-15 (approved Release 18 carry): migrate the 21 listed duplicate observations "
+    "to their single provider home. The ten declarative path references are not "
+    "identity measurements and remain outside that migration claim."
+)
 
 
 def _reads_proc_stat(source: str) -> bool:
-    # Detect inline paths and split Path("/proc") / pid / "stat" constructions.
     return bool(
         re.search(r"/proc/[^\r\n]*?/stat\b", source)
         or (
@@ -183,7 +148,7 @@ def _reads_proc_stat(source: str) -> bool:
 
 
 def scan(root: Path) -> dict[tuple[str, str], int]:
-    """Return all primitive and closure-path occurrences in Agent source."""
+    """Return every identity primitive and exact source-path reference."""
     found: dict[tuple[str, str], int] = {}
     for directory in SOURCE_DIRS:
         package = root / directory
@@ -202,43 +167,58 @@ def scan(root: Path) -> dict[tuple[str, str], int]:
     return found
 
 
-def _outside_home(found: dict[tuple[str, str], int]) -> set[tuple[str, str]]:
-    # The Agent has no primitive home yet: every match must be an explicit
-    # pending entry until its owning row moves or removes that occurrence.
-    return set(found)
-
-
 def _describe(pairs: set[tuple[str, str]]) -> str:
-    return "\n".join(f"{path}: {token}" for path, token in sorted(pairs))
+    return "\n".join(f"{path}: {primitive}" for path, primitive in sorted(pairs))
 
 
-def _assert_pending_current(found: dict[tuple[str, str], int]) -> None:
+def _assert_inventory_current(
+    found: dict[tuple[str, str], int], pairs: tuple[Pair, ...] = PAIRS,
+) -> None:
+    keys = [(pair.path, pair.primitive) for pair in pairs]
+    assert len(keys) == len(set(keys)), "duplicate exact-pair metadata entries"
+    expected = {(pair.path, pair.primitive): pair.count for pair in pairs}
+    unexpected = set(found) - set(expected)
     stale = {
-        pair for pair, (count, _owner, _reason) in PENDING.items()
-        if found.get(pair) != count
+        key for key, count in expected.items()
+        if found.get(key) != count
     }
-    assert not stale, "stale Plan 38 exceptions (remove or update them):\n" + _describe(stale)
+    assert not unexpected, "new identity/source pairs:\n" + _describe(unexpected)
+    assert not stale, "missing or changed exact pairs:\n" + _describe(stale)
+    for pair in pairs:
+        if pair.kind == "duplicate-pending-38-15":
+            assert (pair.owner == "38-15" and pair.due == "Release 18"
+                    and pair.owner_status in {"carry-approved", "open"}), (
+                f"invalid or closed owner for {pair.path}: {pair.primitive} "
+                f"({pair.owner_status})"
+            )
+        else:
+            assert (pair.kind == "declarative-reference" and pair.owner is None
+                    and pair.due is None and pair.owner_status is None), (
+                f"declarative reference has an owner/due: {pair.path}: {pair.primitive}"
+            )
 
 
-def _assert_one_implementation(found: dict[tuple[str, str], int]) -> None:
-    unexpected = _outside_home(found) - set(PENDING)
-    assert not unexpected, "primitives outside their home:\n" + _describe(unexpected)
-    _assert_pending_current(found)
+def test_exact_inventory_has_no_new_or_stale_pairs():
+    assert len([p for p in PAIRS if p.kind == "duplicate-pending-38-15"]) == 21
+    assert len([p for p in PAIRS if p.kind == "declarative-reference"]) == 10
+    assert CLAIMS_LEFT.startswith("38-15 (approved Release 18 carry)")
+    _assert_inventory_current(scan(REPO))
 
 
-def test_no_primitive_outside_its_home():
-    _assert_one_implementation(scan(REPO))
-
-
-def test_pending_exceptions_are_not_stale():
-    _assert_pending_current(scan(REPO))
+def test_closed_pending_owner_is_rejected():
+    closed = tuple(
+        replace(pair, owner_status="closed") if pair.owner == "38-15" else pair
+        for pair in PAIRS
+    )
+    with pytest.raises(AssertionError, match="invalid or closed owner"):
+        _assert_inventory_current(scan(REPO), closed)
 
 
 @pytest.fixture
 def source_copy(tmp_path):
     for directory in SOURCE_DIRS:
         (tmp_path / directory).mkdir()
-    for relative, _token in PENDING:
+    for relative in {pair.path for pair in PAIRS}:
         source = REPO / relative
         target = tmp_path / relative
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -247,43 +227,30 @@ def source_copy(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("line", "token"),
+    ("line", "primitive"),
     [
-        ("LOCAL_PEERTOKEN = 6", "LOCAL_PEERTOKEN"),
-        ('path = f"/proc/{pid}/stat"', PROC_STAT),
-        ('path = Path("/proc") / str(pid) / "stat"', PROC_STAT),
-        ('component = "astrid/core/execution/generic_host.py"',
-         "astrid/core/execution/generic_host.py"),
+        pytest.param("peer = 'SO_PEERCRED'", "SO_PEERCRED", id="peer-credential"),
+        pytest.param("os.pidfd_send_signal(pidfd, signal.SIGTERM)",
+                     "pidfd_send_signal(", id="pidfd-signal"),
+        pytest.param('path = f"/proc/{pid}/stat"', PROC_STAT, id="proc-stat"),
+        pytest.param('module = "astrid/core/execution/generic_host.py"',
+                     "astrid/core/execution/generic_host.py", id="closure-path"),
     ],
 )
-def test_planted_copy_is_caught(source_copy, line, token):
-    relative = (
-        "astrid/core/generation/engine_custody.py"
-        if token == PROC_STAT else "astrid/console.py"
-    )
+def test_planted_copy_fails_with_file_and_primitive(source_copy, line, primitive):
+    relative = "scripts/planted_copy.py"
     path = source_copy / relative
-    with path.open("a", encoding="utf-8") as stream:
-        stream.write("\n" + line + "\n")
-    found = scan(source_copy)
-    assert (relative, token) in found
-    with pytest.raises(AssertionError, match="primitives outside their home") as failure:
-        _assert_one_implementation(found)
-    assert f"{relative}: {token}" in str(failure.value)
+    path.write_text(line + "\n", encoding="utf-8")
+    with pytest.raises(AssertionError, match="new identity/source pairs") as failure:
+        _assert_inventory_current(scan(source_copy))
+    assert f"{relative}: {primitive}" in str(failure.value)
 
 
-def test_removed_primitive_makes_exception_stale(source_copy):
-    # Mutate only the temporary tree; the checkout remains untouched.
-    relative, token = ("astrid/core/execution/custody_broker.py", "LOCAL_PEERTOKEN")
+def test_stale_source_pair_is_rejected(source_copy):
+    relative, primitive = ("astrid/core/execution/custody_broker.py", "LOCAL_PEERTOKEN")
     path = source_copy / relative
-    assert (relative, token) in scan(source_copy)
     source = path.read_text(encoding="utf-8")
-    path.write_text(source.replace(token, "REMOVED_PRIMITIVE"), encoding="utf-8")
-    found = scan(source_copy)
-    assert (relative, token) not in found
-    with pytest.raises(AssertionError, match="stale Plan 38 exceptions") as failure:
-        _assert_pending_current(found)
-    assert f"{relative}: {token}" in str(failure.value)
-    with pytest.raises(AssertionError, match="stale Plan 38 exceptions"):
-        _assert_one_implementation(found)
-
-
+    path.write_text(source.replace(primitive, "REMOVED_PRIMITIVE"), encoding="utf-8")
+    with pytest.raises(AssertionError, match="missing or changed exact pairs") as failure:
+        _assert_inventory_current(scan(source_copy))
+    assert f"{relative}: {primitive}" in str(failure.value)
