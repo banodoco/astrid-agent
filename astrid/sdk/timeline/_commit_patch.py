@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 
 from jsonschema import Draft202012Validator
 
@@ -16,6 +17,22 @@ def _text(value):
 
 def _effect_key(effect):
     return json.dumps(effect, sort_keys=True, separators=(',', ':'))
+
+
+def _nested_effects_equal(left, right):
+    """Compare corresponding JSON values, allowing equal finite numbers."""
+    left_type, right_type = type(left), type(right)
+    if left_type in (int, float) and right_type in (int, float):
+        return left == right and (left_type is int or math.isfinite(left))
+    if left_type is not right_type:
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(
+            _nested_effects_equal(value, right[key]) for key, value in left.items())
+    if isinstance(left, list):
+        return len(left) == len(right) and all(
+            _nested_effects_equal(first, second) for first, second in zip(left, right))
+    return _effect_key(left) == _effect_key(right)
 
 
 def validate_reads(reads):
@@ -606,7 +623,7 @@ class CommitPatch:
                     inherited = self.inverse_effects.get(ordinal, [])
                     if index < len(inherited) and inherited[index] is not None:
                         captured = inherited[index]
-                        if sorted(map(_effect_key, changes)) != sorted(map(_effect_key, captured)):
+                        if not _nested_effects_equal(changes, captured):
                             raise CommandError('nested inverse effects differ from execution', kind='capture_mismatch')
                         changes = copy.deepcopy(captured)
                     effects.extend(changes)
