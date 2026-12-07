@@ -3,8 +3,13 @@ name: retake-generate
 description: "Retake generate (stage 3), the takes workstream."
 ---
 
-# Retake generate: takes
+[Retake](../SKILL.md) › Generate
 
+# Retake generate: takes (stage 3)
+
+**Answers:** does each take match what was agreed?
+
+**Ends with:** each changed shot has an approved take.
 
 Own approval of every changed-shot take in its shot plan. A take answers one
 question: does it match what was agreed? Check it against its anchor, the
@@ -93,3 +98,5 @@ The compiled plan binds `source-with-fixed-audio.wav`. Two routes do not work: a
 
 **Checklist:** S6.1–S6.2. Inspect and report each shot; get explicit approval
 for each changed-shot take in its shot plan. Then [Look, report, get feedback](../run/SKILL.md#look-report-get-feedback).
+
+Next: [edit](../edit/SKILL.md), stage 4. Back: [prepare](../prepare/SKILL.md).

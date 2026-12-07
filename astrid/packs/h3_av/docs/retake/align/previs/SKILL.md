@@ -3,6 +3,8 @@ name: retake-align-previs
 description: Block and review new Retake beats in the full cut.
 ---
 
+[Retake](../../SKILL.md) › [Align](../SKILL.md) › Previs
+
 # Retake previs
 
 Use previs when the story adds beats the source never filmed. Its job is to let
@@ -101,5 +103,8 @@ Iterate with [story](../story/SKILL.md) until creative alignment. Then record,
 for each new shot, its name, world-time range, a frame and its sound cues for
 [shots](../../prepare/shots/SKILL.md), and hand the frame to
 [materials](../../prepare/materials/SKILL.md) as the first reference for its anchor. See
-the [playbook](playbook.md) for a practical route. Follow the parent's
-[look and report rhythm](../../run/SKILL.md#look-report-get-feedback).
+the [playbook](playbook.md) for a practical route. Follow the
+[look and report rhythm](../../run/SKILL.md#look-report-get-feedback) in run.
+
+Next: [prepare](../../prepare/SKILL.md) once the creator approves the full cut.
+Up: [align](../SKILL.md).

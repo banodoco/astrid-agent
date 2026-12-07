@@ -3,8 +3,9 @@ name: retake-prepare-shots
 description: Retake shots workstream.
 ---
 
-# Retake shots
+[Retake](../../SKILL.md) › [Prepare](../SKILL.md) › Shots
 
+# Retake shots
 
 For each new beat, record the previs shot name and world-time range in its
 shot plan, together with the source cinematography it matches. Link the plan
@@ -83,3 +84,6 @@ its verified `covers` in the plan. Review the S3 choices with the creator and
 ask for the gate decision.
 
 **Checklist:** S3.1–S3.2; gate S3. Then [Look, report, get feedback](../../run/SKILL.md#look-report-get-feedback).
+
+Next: [materials](../materials/SKILL.md) and [voice](../voice/SKILL.md), in parallel.
+Up: [prepare](../SKILL.md).

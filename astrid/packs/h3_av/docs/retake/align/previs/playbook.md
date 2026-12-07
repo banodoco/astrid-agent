@@ -1,3 +1,5 @@
+[Retake](../../SKILL.md) › [Align](../SKILL.md) › [Previs](SKILL.md) › Playbook
+
 # Previs playbook: skip to the end
 
 1. Write the [staging sheet](staging.md) from the source footage and agree it

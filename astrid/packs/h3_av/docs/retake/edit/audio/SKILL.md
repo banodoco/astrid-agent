@@ -3,7 +3,16 @@ name: retake-edit-audio
 description: "Retake audio (stage 5): SAM Audio clean-up, sound, mix, final review and delivery."
 ---
 
-# Retake audio
+[Retake](../../SKILL.md) › [Edit](../SKILL.md) › Audio
+
+# Retake audio: audio finish and delivery (stage 5)
+
+**Covers:** SAM Audio clean-up, sound design, music, mix; deliver.
+
+**Ends with:** delivery approved.
+
+Starts after picture lock in [edit](../SKILL.md). Return story changes to
+[story](../../align/story/SKILL.md); reopen affected gates.
 
 ## S8 — Sound
 
@@ -102,4 +111,6 @@ format, aspect ratio, platform, and destination, add captions if wanted, and
 archive the approved revision.
 
 **Checklist:** S9.1–S9.4; gate S9. Then [Look, report, get feedback](../../run/SKILL.md#look-report-get-feedback).
+
+Next: [S10 — Close-out](../../run/SKILL.md#s10--close-out). Up: [edit](../SKILL.md).
 

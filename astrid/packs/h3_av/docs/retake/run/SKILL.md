@@ -3,14 +3,22 @@ name: retake-run
 description: "Run a Retake scene: the stages, reviews and gates, starting and closing a scene, and the project checklist."
 ---
 
+[Retake](../SKILL.md) › Run
+
 # Retake run
+
+The overall process for one scene: start it ([S0](#s0--start)), work through
+the five stages, pass each review and gate, then close out
+([S10](#s10--close-out)). Track the scene in one project
+[checklist](checklist.md); shot-specific decisions, inputs and approvals belong
+in shot plans.
 
 ## Stages
 
-| Stage | The question it answers | Workstreams | Ends with |
+| Stage | The question it answers | Go to | Ends with |
 | --- | --- | --- | --- |
-| 1. Creative alignment | What will it look and sound like? Agreed between the creator and you | [start](#s0--start), [story](../align/story/SKILL.md), [previs](../align/previs/SKILL.md) | The creator approves the full cut (previs + scratch sound) |
-| 2. Guidance assets | What exactly does the model need to make each shot like that? | [shots](../prepare/shots/SKILL.md), [materials](../prepare/materials/SKILL.md), [stills](../prepare/materials/stills/SKILL.md), [voice](../prepare/voice/SKILL.md) | Shot plans complete; look plate, sheets, anchors and main words approved |
+| 1. Creative alignment | What will it look and sound like? Agreed between the creator and you | [S0 — Start](#s0--start), then [align](../align/SKILL.md): [story](../align/story/SKILL.md), [previs](../align/previs/SKILL.md) | The creator approves the full cut (previs + scratch sound) |
+| 2. Guidance assets | What exactly does the model need to make each shot like that? | [prepare](../prepare/SKILL.md): [shots](../prepare/shots/SKILL.md), [materials](../prepare/materials/SKILL.md) and its [stills](../prepare/materials/stills/SKILL.md), [voice](../prepare/voice/SKILL.md) | Shot plans complete; look plate, sheets, anchors and main words approved |
 | 3. Generation | Does each take match what was agreed? | [generate](../generate/SKILL.md) | Each changed shot has an approved take |
 | 4. Edit | First-pass edit, then picture lock | [edit](../edit/SKILL.md) | Picture lock with the main words |
 | 5. Audio finish and delivery | SAM Audio clean-up, sound design, music, mix; deliver | [audio](../edit/audio/SKILL.md) | Delivery approved |
@@ -19,6 +27,7 @@ Each stage answers one question. Spend only what that question needs: work that
 does not change the answer belongs to a later stage, and an error the answer
 depends on must be fixed now, however small. Each stage hands the next a
 definition, not just media, and the next stage checks its output against it.
+What a stage must decide, make and pass is in that stage's doc.
 
 ## Non-negotiables
 
@@ -86,6 +95,9 @@ be checked; still report the change without implying you visually reviewed the
 scene.
 
 **Checklist:** S0.1–S0.8. Then [Look, report, get feedback](#look-report-get-feedback).
+
+Next: [align](../align/SKILL.md), stage 1.
+
 ## Flow and loops
 
 Clean plates → story cut → previs → shot plans → materials → voice → takes →
@@ -100,14 +112,15 @@ is an edit of existing footage; retain the same whole-cut review.
 
 ### Handoffs
 
-Setup records the clean media IDs, scene brief, permissions and reference
+Setup ([S0](#s0--start)) records the clean media IDs, scene brief, permissions and reference
 assets. Story supplies a cut with scratch words; previs supplies the world,
 shot names, time ranges and frames in that cut. Shots maps each occurrence and
 chooses its method. Materials supplies approved look and character references
 and anchors; voice supplies the approved words and their source ranges.
 
-Takes records coverage and explicit approval for each changed shot. Finish
-assembles those approvals with the main words, locks picture, then works with
+Takes ([generate](../generate/SKILL.md)) records coverage and explicit approval
+for each changed shot. [Edit](../edit/SKILL.md) assembles those approvals with
+the main words and locks picture; [audio](../edit/audio/SKILL.md) then works with
 SAM Audio clean-up and the mix and delivers the approved result. Record each
 handoff in the existing checklist or the relevant shot plan so another session
 can resume it without reconstructing decisions.
@@ -122,34 +135,6 @@ those words and approved takes; the subsequent mix resolves the sound against
 that locked picture. Delivery approval names the finished revision or media.
 The checklist points to each decision, so a change can be traced to the gate
 it reopens.
-
-## Working rhythm
-
-After every pass, render the whole film with Astrid and inspect its contact
-sheet with `timelines visualize T --project P --view contact`. Review the
-full cut, scratch or main audio, sequencing, screen direction, framing and
-continuity. Use the [render guide](../../../../rendering/actions/render/STAGE.md)
-and [visualize guide](../../../../timeline/docs/visualize/SKILL.md); report any
-failure and what could not be checked. Then look, report and get feedback.
-Each workstream owns its gate and records the explicit decision on the named
-revision or media; later changes reopen any affected gate.
-
-## Look, report, get feedback
-
-Follow the timeline skill's [Look and report](../../../../timeline/docs/SKILL.md#look-and-report), which builds the editor link. Use its localhost link only when the person is on the same machine. Look at and listen to the changed range first. Report what changed, what you checked or could not check and why, the revision and time range, and the link. For checklist creation, give the current revision and full range. A reference, voice slice or take not yet on the timeline goes in a review cut or a preview tied to its media ID. Render when asked, or when the person cannot or would rather not use the App, using the [finish delivery route](../edit/audio/SKILL.md#s9--final-review-and-delivery), and say which revision the render shows.
-
-Ask a specific question about the result at the cadence recorded in the
-checklist: after every change by default, or at the moments the person chose.
-Gates are the exception to cadence; see [Gates](#gates). Gates-only means no
-optional questions between gates; you still look and report. Record answers
-in the checklist's feedback log as it describes; take approvals belong in the
-shot plan.
-
-If the creator wants this cadence for later scenes in the project, read
-`astrid preferences project --project P`, check it out with
-`astrid preferences checkout --scope project --project P --file FILE`, add the
-cadence, save with `astrid preferences checkin FILE` and re-read to confirm;
-copy it into each new scene checklist. Otherwise it applies to this scene only.
 
 ## Gates
 
@@ -166,12 +151,40 @@ for example, a re-timed cut reopens the cut gate, and final-review notes can
 reopen edit lock or the mix. Pending optional feedback does not block work
 that does not depend on it.
 
-
 Gate owners: story owns creative alignment on the whole cut including previs;
 shots owns method choices; materials owns the look plate, character sheets and
-anchors; voice owns the main words; takes owns each changed-shot approval; and
-finish owns picture lock, audio mix and final delivery. Setup owns establishing
-the checklist, clean sources, rights and consent before dependent work starts.
+anchors; voice owns the main words; takes ([generate](../generate/SKILL.md)) owns each
+changed-shot approval; [edit](../edit/SKILL.md) owns picture lock; and
+[audio](../edit/audio/SKILL.md) owns the audio mix and final delivery. Setup
+([S0](#s0--start)) owns establishing the checklist, clean sources, rights and consent before dependent work starts.
+
+## Working rhythm
+
+After every pass, render the whole film with Astrid and inspect its contact
+sheet with `timelines visualize T --project P --view contact`. Review the
+full cut, scratch or main audio, sequencing, screen direction, framing and
+continuity. Use the [render guide](../../../../rendering/actions/render/STAGE.md)
+and [visualize guide](../../../../timeline/docs/visualize/SKILL.md); report any
+failure and what could not be checked. Then look, report and get feedback.
+Each workstream owns its gate and records the explicit decision on the named
+revision or media; later changes reopen any affected gate.
+
+## Look, report, get feedback
+
+Follow the timeline skill's [Look and report](../../../../timeline/docs/SKILL.md#look-and-report), which builds the editor link. Use its localhost link only when the person is on the same machine. Look at and listen to the changed range first. Report what changed, what you checked or could not check and why, the revision and time range, and the link. For checklist creation, give the current revision and full range. A reference, voice slice or take not yet on the timeline goes in a review cut or a preview tied to its media ID. Render when asked, or when the person cannot or would rather not use the App, using the [delivery route](../edit/audio/SKILL.md#s9--final-review-and-delivery), and say which revision the render shows.
+
+Ask a specific question about the result at the cadence recorded in the
+checklist: after every change by default, or at the moments the person chose.
+Gates are the exception to cadence; see [Gates](#gates). Gates-only means no
+optional questions between gates; you still look and report. Record answers
+in the checklist's feedback log as it describes; take approvals belong in the
+shot plan.
+
+If the creator wants this cadence for later scenes in the project, read
+`astrid preferences project --project P`, check it out with
+`astrid preferences checkout --scope project --project P --file FILE`, add the
+cadence, save with `astrid preferences checkin FILE` and re-read to confirm;
+copy it into each new scene checklist. Otherwise it applies to this scene only.
 
 ## S10 — Close-out
 
@@ -188,3 +201,5 @@ checklist. Record what the skill got wrong and what you fixed, or file an
 issue for anything left unresolved.
 
 **Checklist:** S10.1–S10.3. Then [Look, report, get feedback](#look-report-get-feedback).
+
+Back to [Retake](../SKILL.md).

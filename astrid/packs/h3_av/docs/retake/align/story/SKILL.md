@@ -3,8 +3,9 @@ name: retake-align-story
 description: Retake story workstream.
 ---
 
-# Retake story
+[Retake](../../SKILL.md) › [Align](../SKILL.md) › Story
 
+# Retake story
 
 Own the creative alignment gate: script, low-fidelity full cut, scratch voice
 and any new-beat previs are reviewed together. Iterate with [previs](../previs/SKILL.md)
@@ -32,3 +33,6 @@ For a low-fidelity cut, use the timeline skill's [Open and edit](../../../../../
 
 **Checklist:** S1.1–S1.4; ask explicitly for the S1 gate decision before S2,
 even at gates-only cadence. Then [Look, report, get feedback](../../run/SKILL.md#look-report-get-feedback).
+
+Next: [previs](../previs/SKILL.md) for new beats; after the S1 gate,
+[shots](../../prepare/shots/SKILL.md) (S2). Up: [align](../SKILL.md).

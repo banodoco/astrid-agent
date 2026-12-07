@@ -3,7 +3,22 @@ name: retake-align
 description: "Retake align (stage 1): agree with the creator what the scene will look and sound like, through story and previs."
 ---
 
-# Retake align
+[Retake](../SKILL.md) › Align
+
+# Retake align: creative alignment (stage 1)
+
+**Answers:** what will it look and sound like? Agreed between the creator and you.
+
+**Ends with:** the creator approves the full cut (previs + scratch sound).
+
+Start the scene first ([S0 — Start](../run/SKILL.md#s0--start)). Story and
+previs loop until the creator approves the full cut; see
+[flow and loops](../run/SKILL.md#flow-and-loops).
+
+| Go to | When |
+| --- | --- |
+| [Story](story/SKILL.md) | Script, scratch voice, full cut and creative alignment: new beats, characters and lines, agreed with the creator |
+| [Previs](previs/SKILL.md) | Block and splice new beats into the full cut: one 3D world, the [staging sheet](previs/staging.md) and previs shots; the [playbook](previs/playbook.md) is a practical route |
 
 ## Stage requirements
 
@@ -26,3 +41,6 @@ description: "Retake align (stage 1): agree with the creator what the scene will
   machine, not by the creator.
 - *Hands on:* the approved cut, the world (versioned), the staging sheet, and for
   each new shot its name, world-time range, a frame and its sound cues.
+
+Next: [prepare](../prepare/SKILL.md), stage 2, once the creative alignment gate is
+signed. Process, reviews and gates: [run](../run/SKILL.md).

@@ -3,6 +3,8 @@ name: retake-prepare-materials
 description: Retake materials workstream.
 ---
 
+[Retake](../../SKILL.md) › [Prepare](../SKILL.md) › Materials
+
 # Retake materials
 
 ## Start from the asset list
@@ -37,7 +39,7 @@ Import each one and record it as shared scene material in the checklist.
 
 Make exactly the assets the shot plans call for (see [shot types](../shots/shot-types.md): one anchor per segment, a speaker frame for lip sync, a reference still for region replaces). Create one approved **look plate**: a hero still of the location in its final
 style. Make character sheets with the views and expressions the shots require,
-at the scale used in previs. Make every still with Ideogram V4.6 Edit, following [edit](stills/SKILL.md). Generate anchor frames in scene order. The **image** being edited is the previs frame: it is the authority for camera, composition, scale and positions. Up to four **references** go with it, in order:
+at the scale used in previs. Make every still with Ideogram V4.6 Edit, following [stills](stills/SKILL.md). Generate anchor frames in scene order. The **image** being edited is the previs frame: it is the authority for camera, composition, scale and positions. Up to four **references** go with it, in order:
 
 1. The approved look plate: set, lighting, grade and grain.
 2. The character cut-out for the view this frame needs, from the base references.
@@ -82,8 +84,8 @@ sheet, capture wardrobe, props, lighting, and eyeline as a shared reference.
 
 | Need | Tool | Output | Destination |
 | --- | --- | --- | --- |
-| Reference still, anchor, look plate, character sheet | Ideogram V4.6 Edit, following [edit](stills/SKILL.md): the previs frame (or source plate) as the image, the base references as `reference_images` | Generated image file, imported as media | Shot plan `inputs.references`, or shared scene material in the checklist |
-| Edited or composited still | Ideogram V4.6 Edit, following [edit](stills/SKILL.md) | Edited image file, imported as media | Shot plan `inputs.references`, or shared scene material in the checklist |
+| Reference still, anchor, look plate, character sheet | Ideogram V4.6 Edit, following [stills](stills/SKILL.md): the previs frame (or source plate) as the image, the base references as `reference_images` | Generated image file, imported as media | Shot plan `inputs.references`, or shared scene material in the checklist |
+| Edited or composited still | Ideogram V4.6 Edit, following [stills](stills/SKILL.md) | Edited image file, imported as media | Shot plan `inputs.references`, or shared scene material in the checklist |
 | Region to change | `astrid media mask` | Mask media | Shot plan `inputs.masks` |
 | Remove baked-in letterbox bars | `astrid media crop --remove-bars` on the source media | Cropped project media | Use as the shot source or attach as `inputs.references` |
 | Voice reference | Choose and listen to a clean reference clip | Imported audio media | Record the reference as shared scene material, or in the shot plan `inputs.references` |
@@ -112,3 +114,6 @@ original still bit for bit. Review the source-material choices with the creator
 and ask for the S4 gate decision.
 
 **Checklist:** S4.1–S4.4; gate S4. Then [Look, report, get feedback](../../run/SKILL.md#look-report-get-feedback).
+
+Next: [generate](../../generate/SKILL.md) once the materials gate is signed. Up:
+[prepare](../SKILL.md).

@@ -3,7 +3,9 @@ name: retake-prepare-materials-stills
 description: Retake stills workstream. Make every still with Ideogram V4.6 Edit - new anchors from previs frames, and masked changes to source plates.
 ---
 
-# Retake edit: stills with Ideogram
+[Retake](../../../SKILL.md) › [Prepare](../../SKILL.md) › [Materials](../SKILL.md) › Stills
+
+# Retake stills with Ideogram
 
 Every still in a Retake is made with Ideogram V4.6 Edit: anchors, look plates, character placements, reflections, expression changes and removals. It follows reference images closely, and with a mask it keeps everything outside the mask exactly as it was. Most stills land in one or two tries when they are set up as below. [Materials](../SKILL.md) decides which stills are needed; this workstream makes them.
 
@@ -79,3 +81,5 @@ Authorization: Bearer $WAVESPEED_API_KEY
 - **Output size:** with a mask, the output keeps the source's size.
 
 **Checklist:** record each approved edit under S4 with the rest of the materials. Then go to [Look, report, get feedback](../../../run/SKILL.md#look-report-get-feedback).
+
+Up: [materials](../SKILL.md).

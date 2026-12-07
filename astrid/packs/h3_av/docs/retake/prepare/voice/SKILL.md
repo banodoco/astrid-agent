@@ -3,8 +3,9 @@ name: retake-prepare-voice
 description: Retake voice workstream.
 ---
 
-# Retake voice
+[Retake](../../SKILL.md) › [Prepare](../SKILL.md) › Voice
 
+# Retake voice
 
 Voice and [materials](../materials/SKILL.md) can proceed in parallel after
 creative alignment. Own the voice gate and record the main words before takes.
@@ -64,3 +65,6 @@ inputs.voice.media=MEDIA_ID --set inputs.voice.range=START,END` (see the
    A continuation from real footage also works for a single line (the voice-only continuation produced the line on 02c), but it is limited to 1024×576, adds the real prefix to the output and takes a take per line, so use the long recording first. Speech quality and timing are still to be judged by ear on each new speaker ([astrid-dev#885](https://github.com/banodoco/astrid-dev/issues/885)).
 
 **Checklist:** S5.1–S5.2; gate S5. Then [Look, report, get feedback](../../run/SKILL.md#look-report-get-feedback).
+
+Next: [generate](../../generate/SKILL.md) once the voice gate is signed. Up:
+[prepare](../SKILL.md).
