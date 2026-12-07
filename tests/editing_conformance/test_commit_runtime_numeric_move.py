@@ -89,9 +89,10 @@ def test_native_move_keeps_exact_numeric_image_and_unchanged_history(numeric_fil
     accepted = case.submit([command], 'numeric-move')
     document = accepted['data']['canonical_document']
     actual = State(commit.bundle_from_document(document)).entity(ref)
-    assert type(actual['at']) is float and actual['at'] == on
+    expected_on = on if scope == 'parent' else float(on)
+    assert type(actual['at']) is type(expected_on) and actual['at'] == on
     assert actual['app']['org.example/opaque'] == [None, False, 1, 1.0]
-    changed = commit._json(start) != commit._json(float(on))
+    changed = commit._json(start) != commit._json(expected_on)
     assert (case.head()['revision_id'] != base['revision_id']) is changed
     assert case.head()['publication_id'] != base['publication_id']
     exact(case.document(), document)
