@@ -173,6 +173,96 @@ def resolve_render_command_inputs(
     )
 
 
+def _tempo_filters(speed: float) -> list[str]:
+    """Factor a positive rate into pitch-preserving atempo stages in [0.5, 2]."""
+    filters = []
+    while speed > 2.0:
+        filters.append("atempo=2")
+        speed /= 2.0
+    while speed < 0.5:
+        filters.append("atempo=0.5")
+        speed *= 2.0
+    if speed != 1.0:
+        filters.append(f"atempo={speed:.17g}")
+    return filters
+
+
+def _curve_expression(name: str, progress: str) -> str:
+    """Translate the shared audio curve registry into a per-sample expression."""
+    from astrid.core.timeline.audio_curves import audio_curve_registry
+
+    spec = audio_curve_registry()[name]
+    u = f"clip({progress},0,1)"
+    kind = spec["kind"]
+    if kind == "linear":
+        return u
+    if kind == "equal-power":
+        return f"sin({u}*PI/2)"
+    if kind == "exponential":
+        exponent = float(spec["exponent"])
+        return f"((exp({u}*({exponent:.17g}))-1)/(exp({exponent:.17g})-1))"
+    if kind == "s-curve":
+        return f"({u}*{u}*(3-2*{u}))"
+    raise ValueError(f"Unsupported audio curve kind {kind!r}")
+
+
+def _audio_filter(
+    clip: Mapping[str, Any], track: Mapping[str, Any], inp: int, fps: int, rate: int,
+    label: str,
+) -> str:
+    """One clip on the picture clock, with the envelope on its source clock."""
+    from astrid.packs.rendering.rendering.renderers.ffmpeg.support import (
+        audio_fades,
+        effective_gain,
+    )
+
+    def frame_sample(frame: int) -> int:
+        return math.floor(frame * rate / fps + 0.5)
+
+    at = clip_start_frame(clip, fps)
+    end_frame = clip_end_frame(clip, fps)
+    duration = (end_frame - at) / fps
+    speed = float(clip.get("speed", 1))
+    # Composition computeMediaTrim rounds the authored source endpoints to
+    # frames independently of the timeline position and duration.
+    source_from = float(clip.get("from", 0))
+    source_to = source_from + clip_source_duration(clip)
+    start_sample = frame_sample(math.floor(source_from * fps + 0.5))
+    stop_sample = frame_sample(math.floor(source_to * fps + 0.5))
+    steps = [
+        f"[{inp}:a:0]aformat=sample_fmts=fltp:sample_rates={rate}:channel_layouts=stereo",
+        f"atrim=start_sample={start_sample}:end_sample={stop_sample}",
+        "asetpts=N/SR/TB",
+    ]
+
+    # Composition bakes the continuous envelope into the source *before*
+    # playback rate is applied. Mirror its rounded fade lengths and multiply
+    # simultaneous ramps; n is the sample index after the source trim.
+    clock = f"(n/{rate}/{speed:.17g})"
+    envelopes = []
+    for name, length, curve in audio_fades(clip):
+        length = math.floor(length * fps + 0.5) / fps
+        if length == 0:
+            continue
+        progress = (
+            f"{clock}/{length:.17g}" if name == "fadeIn"
+            else f"({duration:.17g}-{clock})/{length:.17g}"
+        )
+        envelopes.append(_curve_expression(curve, progress))
+    if envelopes:
+        envelope = "*".join(f"({item})" for item in envelopes)
+        steps.append(f"aeval=exprs='val(0)*{envelope}|val(1)*{envelope}':c=stereo")
+
+    steps.extend(_tempo_filters(speed))
+    steps.extend([
+        "asetpts=N/SR/TB",
+        f"atrim=end_sample={frame_sample(end_frame) - frame_sample(at)}",
+        f"volume={effective_gain(track, clip):.6f}",
+        f"adelay={frame_sample(at)}S:all=1",
+    ])
+    return ",".join(steps) + f"[{label}]"
+
+
 def build_filter_graph(
     inputs: RenderCommandInputs,
 ) -> tuple[list[str], int | None]:
@@ -383,52 +473,25 @@ def build_filter_graph(
         if layered_spine and inputs.text_overlays:
             filters.append(f"[{spine}]{_RGB_TO_TV_709},format=yuv420p,{_COLOUR_FRAMES}[vout]")
 
-    audio_labels: list[str] = []
-    cursor = 0
-    audio_index = 0
-    for clip in audio_clips:
-        at = clip_start_frame(clip, fps)
-        if at > cursor:
-            duration = (at - cursor) / fps
-            label = f"a{audio_index}"
-            filters.append(
-                f"anullsrc=r={inputs.audio_sample_rate}:cl=stereo,"
-                f"atrim=duration={duration:.6f}[{label}]"
-            )
-            audio_labels.append(f"[{label}]")
-            audio_index += 1
-        inp = asset_index[str(clip["asset"])]
-        end_frame = clip_end_frame(clip, fps)
-        start = float(clip.get("from", 0))
-        end = start + (end_frame - at) / fps
-        track = tracks[str(clip["track"])]
-        from astrid.packs.rendering.rendering.renderers.ffmpeg.support import effective_gain
-
-        volume = effective_gain(track, clip)
-        label = f"a{audio_index}"
-        filters.append(
-            f"[{inp}:a]atrim=start={start:.6f}:end={end:.6f},"
-            "asetpts=PTS-STARTPTS,"
-            f"aformat=sample_rates={inputs.audio_sample_rate}:channel_layouts=stereo,"
-            f"volume={volume:.6f}[{label}]"
-        )
-        audio_labels.append(f"[{label}]")
-        cursor = end_frame
-        audio_index += 1
-
     if audio_clips:
+        # A silent first input fixes the mix's duration to the picture and
+        # covers leading, inter-clip and trailing gaps without serializing
+        # overlapping clips. amix is a float sum: no normalization or limiter.
+        rate = inputs.audio_sample_rate
         visual_end = max(clip_end_frame(clip, fps) for clip in all_visual)
-        if visual_end > cursor:
-            duration = (visual_end - cursor) / fps
-            label = f"a{audio_index}"
-            filters.append(
-                f"anullsrc=r={inputs.audio_sample_rate}:cl=stereo,"
-                f"atrim=duration={duration:.6f}[{label}]"
-            )
+        samples = math.floor(visual_end * rate / fps + 0.5)
+        filters.append(f"anullsrc=r={rate}:cl=stereo,atrim=end_sample={samples}[asilence]")
+        audio_labels = ["[asilence]"]
+        for index, clip in enumerate(audio_clips):
+            label = f"a{index}"
+            filters.append(_audio_filter(
+                clip, tracks[str(clip["track"])], asset_index[str(clip["asset"])],
+                fps, rate, label,
+            ))
             audio_labels.append(f"[{label}]")
         filters.append(
             "".join(audio_labels)
-            + f"concat=n={len(audio_labels)}:v=0:a=1[aout]"
+            + f"amix=inputs={len(audio_labels)}:duration=first:dropout_transition=0:normalize=0[aout]"
         )
     return filters, copy_video_input
 
