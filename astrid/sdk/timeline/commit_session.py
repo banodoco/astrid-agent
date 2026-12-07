@@ -573,7 +573,8 @@ class Timeline(Checkout):
         self._capture_free_edits()
         fps = rate(self.bundle.get('parent', {}).get('config', {}).get('output', {}).get('fps'))
         start = frame_snapped_start_ms(at, duration, fps)
-        end = start + round(duration * 1000)
+        end = frame_snapped_start_ms(at + duration, duration, fps)
+        duration = (end - start) / 1000  # the stored length is the snapped span, so abutting shots meet exactly
         for row in self.bundle.get('placements', []):
             placement = row.get('placement') or {}
             other_start = placement.get('start_ms', row.get('at_ms'))

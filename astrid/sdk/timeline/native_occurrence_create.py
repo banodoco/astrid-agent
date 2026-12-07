@@ -17,9 +17,10 @@ def frame_snapped_start_ms(on, hold, fps):
 
     Rounding rule (deliberate): start_ms = round_half_even(start_frame*1000/fps), Python
     round() on an exact Fraction (ties go to the even integer). The App editor requires
-    non-negative integer at_ms/duration_ms. duration_ms is NOT frame-snapped (it stays
-    round(duration*1000)), so an occurrence ending exactly where the next begins in seconds
-    can differ from the next start_ms by at most 1 ms.
+    non-negative integer at_ms/duration_ms. occurrence_create stores duration_ms as
+    round(duration*1000) without snapping it, so callers snap the end themselves:
+    TimelineCommitSession.add_shot calls this for `at + duration` and passes the snapped
+    span as the duration, so abutting off-grid shots meet exactly.
     """
     try:
         frame = clip_start_frame({'at': on, 'hold': hold}, float(fps))
