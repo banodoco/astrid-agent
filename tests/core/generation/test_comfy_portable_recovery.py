@@ -279,6 +279,57 @@ def test_text_undo_roundtrip_preserves_old_install_and_new_work(command, case, t
     assert case.fake.work_calls == (1, 1)
 
 
+@pytest.mark.parametrize("later", ["target", "placement", "both"])
+def test_choice_during_install_requires_fresh_attachment_confirmation(
+    command, case, tmp_path, capsys, monkeypatch, later,
+):
+    previous_choice(tmp_path, True)
+    selected = targets.TargetRecord(endpoint="http://127.0.0.1:9000", layout="git", prefer="attached")
+    observed = {}
+
+    def extract(archive_path, staging_dir, pin):
+        case.fake.extract(archive_path, staging_dir, pin)
+        if later in ("target", "both"):
+            targets.save_target(selected)
+        if later in ("placement", "both"):
+            settings.set_placement("http://127.0.0.1:9000")
+        observed["pair"] = targets.target_snapshot(), settings.read_snapshot().content["placement"]
+        observed["version"] = settings.read().version
+        config = targets.config_path()
+        observed["config"] = config.read_bytes(), config.stat().st_mtime_ns
+
+    monkeypatch.setattr(portable, "default_steps", lambda: portable.Steps(
+        case.fake.download, extract, case.fake.missing,
+    ))
+    assert command("--apply", case.consent, "--json") == 1
+    output = capsys.readouterr()
+    assert output.out == ""
+    error = json.loads(output.err.splitlines()[-1])["error"]
+    assert error["code"] == "attachment_choice_changed"
+    assert "The Portable install was kept" in error["message"]
+    assert "Confirm attachment again" in error["message"]
+    assert_previous(observed["pair"])
+    assert settings.read().version == observed["version"]
+    config = targets.config_path()
+    assert (config.read_bytes(), config.stat().st_mtime_ns) == observed["config"]
+    assert not (case.metadata / "attachment.json").exists()
+    assert json.loads(case.journal.read_text())["phase"] == "complete"
+    for relative in case.pin["release"]["required_files"]:
+        assert (case.root / relative).read_bytes() == f"installed {relative}".encode()
+    assert case.fake.work_calls == (1, 1)
+
+    # The explicit second confirmation starts from the new selection, without
+    # another download or extraction, and undo must restore that exact pair.
+    retained = snapshot(case.root)
+    assert command("--apply", case.consent, "--json") == 0
+    attached = json.loads(capsys.readouterr().out)
+    assert attached["status"] == "already_installed"
+    assert run_undo(attached) == 0
+    assert_previous(observed["pair"])
+    assert snapshot(case.root) == retained
+    assert case.fake.work_calls == (1, 1)
+
+
 def test_changed_target_before_first_commit_is_not_overwritten(tmp_path, installed, pin, monkeypatch):
     before = previous_choice(tmp_path, True)
     selected = targets.TargetRecord(endpoint="http://127.0.0.1:9000", layout="git", prefer="attached")
