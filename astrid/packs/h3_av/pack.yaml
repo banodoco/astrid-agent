@@ -59,9 +59,13 @@ resources:
 - kind: skill
   path: docs/retake/run/SKILL.md
 - kind: skill
+  path: docs/retake/align/SKILL.md
+- kind: skill
   path: docs/retake/align/story/SKILL.md
 - kind: skill
   path: docs/retake/align/previs/SKILL.md
+- kind: skill
+  path: docs/retake/prepare/SKILL.md
 - kind: skill
   path: docs/retake/prepare/shots/SKILL.md
 - kind: skill
@@ -73,7 +77,9 @@ resources:
 - kind: skill
   path: docs/retake/generate/SKILL.md
 - kind: skill
-  path: docs/retake/finish/SKILL.md
+  path: docs/retake/edit/SKILL.md
+- kind: skill
+  path: docs/retake/edit/audio/SKILL.md
 - kind: documentation
   path: docs/retake/align/previs/playbook.md
 - kind: documentation

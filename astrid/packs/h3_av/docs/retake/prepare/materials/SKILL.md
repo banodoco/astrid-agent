@@ -111,4 +111,4 @@ delivered audio level and picture. A lossy source clip does not preserve the
 original still bit for bit. Review the source-material choices with the creator
 and ask for the S4 gate decision.
 
-**Checklist:** S4.1–S4.4; gate S4. Then [Look, report, get feedback](../../SKILL.md#look-report-get-feedback).
+**Checklist:** S4.1–S4.4; gate S4. Then [Look, report, get feedback](../../run/SKILL.md#look-report-get-feedback).

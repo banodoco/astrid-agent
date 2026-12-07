@@ -38,7 +38,7 @@ list at A: plan writes create new revisions, so A does not contain them. The
 [shots skill](../../../../../timeline/docs/shots/SKILL.md#shot-plans) documents the
 plan fields and commands.
 
-**Checklist:** S2.1–S2.4. Then [Look, report, get feedback](../../SKILL.md#look-report-get-feedback).
+**Checklist:** S2.1–S2.4. Then [Look, report, get feedback](../../run/SKILL.md#look-report-get-feedback).
 
 ## S3 — Choose a method
 
@@ -82,4 +82,4 @@ take must cover **every** planned method before `take_ready` or approval; record
 its verified `covers` in the plan. Review the S3 choices with the creator and
 ask for the gate decision.
 
-**Checklist:** S3.1–S3.2; gate S3. Then [Look, report, get feedback](../../SKILL.md#look-report-get-feedback).
+**Checklist:** S3.1–S3.2; gate S3. Then [Look, report, get feedback](../../run/SKILL.md#look-report-get-feedback).

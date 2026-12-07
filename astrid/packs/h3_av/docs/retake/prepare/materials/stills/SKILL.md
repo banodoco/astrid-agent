@@ -78,4 +78,4 @@ Authorization: Bearer $WAVESPEED_API_KEY
 - **Don't retry the submit:** each submit is billed.
 - **Output size:** with a mask, the output keeps the source's size.
 
-**Checklist:** record each approved edit under S4 with the rest of the materials. Then go to [Look, report, get feedback](../../../SKILL.md#look-report-get-feedback).
+**Checklist:** record each approved edit under S4 with the rest of the materials. Then go to [Look, report, get feedback](../../../run/SKILL.md#look-report-get-feedback).

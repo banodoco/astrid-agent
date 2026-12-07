@@ -31,4 +31,4 @@ S1 decision in the feedback log; keep open choices in the scene questions.
 For a low-fidelity cut, use the timeline skill's [Open and edit](../../../../../timeline/docs/SKILL.md#open-and-edit) quick start: `Timeline.open(...)` and `tl.commit(...)` add temporary voice and source footage or stills to the source timeline. Use [timeline editing](../../../../../timeline/docs/editing/SKILL.md#practical) for edit operations and [visualize](../../../../../timeline/docs/visualize/SKILL.md) to inspect the cut.
 
 **Checklist:** S1.1–S1.4; ask explicitly for the S1 gate decision before S2,
-even at gates-only cadence. Then [Look, report, get feedback](../../SKILL.md#look-report-get-feedback).
+even at gates-only cadence. Then [Look, report, get feedback](../../run/SKILL.md#look-report-get-feedback).

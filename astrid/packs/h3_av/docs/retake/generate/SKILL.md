@@ -1,9 +1,9 @@
 ---
 name: retake-generate
-description: Retake takes workstream.
+description: "Retake generate (stage 3), the takes workstream."
 ---
 
-# Retake takes
+# Retake generate: takes
 
 
 Own approval of every changed-shot take in its shot plan. A take answers one
@@ -12,6 +12,17 @@ question: does it match what was agreed? Check it against its anchor, the
 its words; anything that needs a new story, staging or look decision goes back
 to the stage that owns it. Return story changes
 to [story](../align/story/SKILL.md), rather than silently changing the approved cut.
+
+## Stage requirements
+
+**3. Generation: does each take match.**
+
+- *Decides:* which take is used for each changed shot.
+- *Make:* takes from the shot plans only. A take that needs a new decision
+  about story, staging or look goes back to the stage that owns it.
+- *Must pass:* the take against its anchor and staging sheet (sides, hands,
+  facing, who is visible), the words and sync where it speaks, and the cut
+  boundaries. Judge picture, not the model's invented background sound.
 
 ## S6 — Takes
 
@@ -81,4 +92,4 @@ The compiled plan binds `source-with-fixed-audio.wav`. Two routes do not work: a
 - When the owner approves a take, run `timelines shots plan set <shot> --project P --timeline T --set status=approved` (and say in a take's `note` which take was approved, if there are several).
 
 **Checklist:** S6.1–S6.2. Inspect and report each shot; get explicit approval
-for each changed-shot take in its shot plan. Then [Look, report, get feedback](../SKILL.md#look-report-get-feedback).
+for each changed-shot take in its shot plan. Then [Look, report, get feedback](../run/SKILL.md#look-report-get-feedback).

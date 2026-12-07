@@ -9,7 +9,7 @@ Use previs when the story adds beats the source never filmed. Its job is to let
 the creator and you agree what the finished scene will look and sound like
 before anything is made for the model. It settles geometry, staging, timing and
 sound placement; it is not the final look. See the parent's
-[stage requirements](../../SKILL.md#stage-requirements).
+[stage requirements](../SKILL.md#stage-requirements).
 
 ## One world for the scene
 
@@ -102,4 +102,4 @@ for each new shot, its name, world-time range, a frame and its sound cues for
 [shots](../../prepare/shots/SKILL.md), and hand the frame to
 [materials](../../prepare/materials/SKILL.md) as the first reference for its anchor. See
 the [playbook](playbook.md) for a practical route. Follow the parent's
-[look and report rhythm](../../SKILL.md#look-report-get-feedback).
+[look and report rhythm](../../run/SKILL.md#look-report-get-feedback).
