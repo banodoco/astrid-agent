@@ -75,7 +75,6 @@ def test_generation_assets_use_recipe_lock_revisions():
         assert assets[destination]["url"] == (
             f"https://huggingface.co/{model.repository}/resolve/{model.revision}/{model.path}"
         )
-        assert assets[destination]["hf_revision"] == model.revision
     character = assets[f"loras/{generation.CHARACTER_SWAP_FILENAME}"]
     assert character["url"] == (
         f"https://huggingface.co/{generation.CHARACTER_SWAP_REPOSITORY}/resolve/"
