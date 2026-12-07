@@ -299,12 +299,28 @@ def _nested_mirror_partition(record, step, nested):
         return _native_mirror_partition(record, step, nested)
     if not writes:
         return [([], None) for _ in nested]
+    # Proof-ref-only diagnostic: observe the exact sealed inputs and cursor.
+    # No acceptance predicate, image, assertion, or state is changed.
+    import json
+    import sys
+
+    def observe(label, value):
+        print('CC13-14 MIRROR DIAGNOSTIC ' + label + ' ' +
+              json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False),
+              file=sys.stderr, flush=True)
+
+    observe('record', {'native_writes': record['writes'], 'derived_writes': writes,
+                       'stage_boundaries': [binding['boundary'] for binding in nested],
+                       'patch': step['patch']})
     cursor, result = 0, []
     for binding in nested:
         first, last = binding['boundary']['effect_range']
         effects = [effect for effect in step['patch'][first:last]
                    if effect['ref'] == 'parent' and effect['path'][:2] == ['config', 'clips']]
         start = cursor
+        observe('stage', {'boundary': binding['boundary'], 'cursor': cursor,
+                          'filtered_effects': effects,
+                          'next_observation': writes[cursor] if cursor < len(writes) else None})
         if effects:
             if cursor == len(writes) or writes[cursor]['before'].get('state') != 'present':
                 raise CommandError('nested inverse mirror input is unavailable', kind='history_unavailable')
@@ -314,6 +330,9 @@ def _nested_mirror_partition(record, step, nested):
                 for effect in effects:
                     if effect['op'] not in ('set', 'remove') or not equal(
                             value_at(image, 'parent', effect['path']), effect['before']):
+                        observe('offending-effect', {'boundary': binding['boundary'], 'cursor': cursor,
+                                'effect': effect, 'projected_input': value_at(image, 'parent', effect['path']),
+                                'mirror_image': image, 'current_observation': writes[cursor]})
                         raise CommandError('nested inverse mirror effect input differs from history')
                     replacement = ({'state': 'present', 'value': effect['value']}
                                    if effect['op'] == 'set' else {'state': 'absent'})
@@ -321,6 +340,7 @@ def _nested_mirror_partition(record, step, nested):
             except CommandError as exc:
                 raise CommandError('nested inverse mirror effects differ from history', kind='history_unavailable') from exc
             target = value_at(image, 'parent', ['config', 'clips'])
+            observe('target', {'boundary': binding['boundary'], 'cursor': cursor, 'target': target})
             while cursor < len(writes):
                 write = writes[cursor]
                 if not equal(write['before'], state):
