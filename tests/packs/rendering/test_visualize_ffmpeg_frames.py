@@ -57,13 +57,14 @@ def _path_without_node() -> str:
     return os.pathsep.join(directories)
 
 
-def _media_project(tmp_path: Path):
+def _media_project(tmp_path: Path, *, source_filter=None):
     sources = {}
     for index in range(3):
         path = tmp_path / f"v{index}.mp4"
         subprocess.run(
             ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
-             f"gradients=size=160x90:duration=8:rate={FPS}:speed=0.02:seed={index + 3}",
+             (source_filter(index) if source_filter is not None else
+              f"gradients=size=160x90:duration=8:rate={FPS}:speed=0.02:seed={index + 3}"),
              "-c:v", "libx264", "-crf", "10", "-pix_fmt", "yuv420p", str(path)],
             check=True,
         )
@@ -136,7 +137,17 @@ def _snapshot_of(provider: RemotionFrameProvider) -> dict:
 
 
 def test_grab_matches_the_frame_of_a_full_ffmpeg_render(tmp_path: Path) -> None:
-    timeline, sources = _media_project(tmp_path)
+    # Seeded gradients are not repeatable on FFmpeg 6.1.1. Use a smooth,
+    # deterministic luminance ramp varying with both frame number and clip,
+    # so a wrong frame or clip remains distinguishable after lossy encoding.
+    def source_filter(index: int) -> str:
+        return (
+            f"nullsrc=size=160x90:duration=8:rate={FPS},"
+            f"geq=lum='60+0.5*X+0.4*Y+20*sin(N/3+{index * 2})+{index * 8}':"
+            "cb=128:cr=128"
+        )
+
+    timeline, sources = _media_project(tmp_path, source_filter=source_filter)
     provider = _provider(tmp_path, timeline, sources, FrameCaptureCache(tmp_path / "cache"))
     frame = 20 * FPS
     provider.capture([{"frame": frame, "image": "frames/grab.png"}], tmp_path / "out", None)
