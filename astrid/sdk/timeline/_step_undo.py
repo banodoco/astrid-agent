@@ -375,8 +375,9 @@ def inverse_stages(records):
                     if (binding['ref'] != 'parent' or binding['policy'] != 'fixed'
                             or binding['dependencies'] != []
                             or boundary['publication_id'] not in record['command']['args']['publications']
-                            or start != cursor or not start < end <= len(record['writes'])
-                            or first != effect_cursor or not first <= last <= len(step['patch'])):
+                            or start != cursor or not start <= end <= len(record['writes'])
+                            or first != effect_cursor or not first <= last <= len(step['patch'])
+                            or (start == end and first != last)):
                         raise CommandError('nested inverse ranges differ from accepted history',
                                            kind='history_unavailable')
                     cursor, effect_cursor = end, last
