@@ -57,12 +57,22 @@ def test_generation_assets_use_recipe_lock_revisions():
     lock = load_recipe_model_lock("comfyui", "linux-x86_64-cu130")
     workflow = _locked_model_workflow(adapter_strength=0.7)
     assets = {f'{row["subdir"]}/{row["name"]}': row for row in workflow.metadata["model_assets"]}
-    assert len(lock.models) == 5
-    assert set(assets) == {model.destination for model in lock.models} | {
-        f"loras/{generation.CHARACTER_SWAP_FILENAME}"
+    by_dest = {m.destination: m for m in lock.models}
+    assert 0 < len(lock.models) == len(by_dest)
+    character_dest = f"loras/{generation.CHARACTER_SWAP_FILENAME}"
+    emitted_lock_destinations = set(assets) - {character_dest}
+    assert emitted_lock_destinations <= by_dest.keys()
+    assert set(assets) == {
+        "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+        "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "vae/minimax_h3_video_vae_int8_convrot.safetensors",
+        "vae/minimax_h3_audio_vae_fp32.safetensors",
+        "loras/pika_h3_flex_turbo_8step_hd_ref2va.safetensors",
+        character_dest,
     }
-    for model in lock.models:
-        assert assets[model.destination]["url"] == (
+    for destination in emitted_lock_destinations:
+        model = by_dest[destination]
+        assert assets[destination]["url"] == (
             f"https://huggingface.co/{model.repository}/resolve/{model.revision}/{model.path}"
         )
     character = assets[f"loras/{generation.CHARACTER_SWAP_FILENAME}"]
@@ -1647,3 +1657,192 @@ def test_timed_guide_with_timed_prompt_and_phased_adapter(tmp_path):
     assert view["contribution_receipt_labels"] == compiled["socket_assembly"]["receipt_labels"]
     assert view["contribution_receipt_labels"]["combination_status"] == "untested"
     assert view["request_digest"] == request.digest
+
+# CS-3: CPU witnesses computed from ComfyUI 6bfaacc's scheduler formulas
+# using torch 2.10.0 float32 tensors. No worker or GPU in the focused proof.
+_CS3_GRIDS = [
+    ("simple", 12, [1.0, 0.9795918464660645, 0.9473683834075928, 0.8888888955116272, 0.75]),
+    ("ddim_uniform", 12, [0.9798411726951599, 0.9477827548980713, 0.8897086977958679, 0.7523277401924133, 0.023483367636799812]),
+    ("normal", 12, [1.0, 0.9733877182006836, 0.9247457385063171, 0.8074031472206116, 0.12598425149917603]),
+    ("sgm_uniform", 12, [1.0, 0.9798876643180847, 0.9483481049537659, 0.8917776942253113, 0.7607758641242981]),
+    ("beta", 12, [1.0, 0.9884475469589233, 0.9548516273498535, 0.872421383857727, 0.6294416189193726]),
+    ("linear_quadratic", 12, [1.0, 0.987500011920929, 0.9750000238418579, 0.8583333492279053, 0.5333333611488342]),
+    ("karras", 12, [1.0, 0.41752150654792786, 0.15388253331184387, 0.04802209511399269, 0.011869441717863083]),
+    ("exponential", 12, [1.0, 0.3300710916519165, 0.10894693434238434, 0.035960227251052856, 0.011869433335959911]),
+    ("kl_optimal", 0.04, [0.999999463558197, 0.6681928038597107, 0.4142368733882904, 0.19894351065158844, 4.003843787359074e-05]),
+    ("simple", 0.3, [1.0, 0.5454545617103577, 0.3103448450565338, 0.1666666716337204, 0.06976744532585144]),
+    ("simple", 0.45, [1.0, 0.6428571939468384, 0.4029851257801056, 0.23076923191547394, 0.10112359374761581]),
+    ("simple", 1, [1.0, 0.800000011920929, 0.6000000238418579, 0.4000000059604645, 0.20000000298023224]),
+    ("simple", 3, [1.0, 0.9230769872665405, 0.8181818127632141, 0.6666666865348816, 0.4285714626312256]),
+    ("simple", 100, [1.0, 0.9975062012672424, 0.9933775067329407, 0.9852216243743896, 0.9615384340286255]),
+]
+_CS3_ON_GRID = [
+    "euler", "euler_ancestral", "heun", "heunpp2", "lms", "dpmpp_2m",
+    "ddpm", "lcm", "ipndm", "ipndm_v", "deis", "res_multistep",
+    "res_multistep_ancestral", "gradient_estimation", "ddim",
+]
+_CS3_OFFSET = [
+    "dpmpp_2m_sde", "dpmpp_2m_sde_gpu", "dpmpp_2m_sde_heun",
+    "dpmpp_2m_sde_heun_gpu", "dpmpp_3m_sde", "dpmpp_3m_sde_gpu",
+    "er_sde", "sa_solver", "sa_solver_pece",
+]
+
+
+def _cs3_source_sigma(shift, percent):
+    import struct
+    # ModelSamplingDiscreteFlow.percent_to_sigma + PyTorch float32 scalar
+    # comparison in get_area_and_mult. The stock guards are BOTH inclusive.
+    t = 1 - percent
+    value = 1.0 if percent == 0 else 0.0 if percent == 1 else shift * t / (1 + (shift - 1) * t)
+    return struct.unpack("<f", struct.pack("<f", value))[0]
+
+
+def _cs3_active_rows(segments, sigmas, shift):
+    return [[active for start, end, active in segments
+             if not (sigma > _cs3_source_sigma(shift, start) or sigma < _cs3_source_sigma(shift, end))]
+            for sigma in sigmas]
+
+
+@pytest.mark.parametrize("scheduler,shift,sigmas", _CS3_GRIDS)
+@pytest.mark.parametrize("sampler", _CS3_ON_GRID)
+def test_cs3_source_semantics_native_grid(scheduler, shift, sigmas, sampler):
+    from astrid.packs.h3_av.shared.generation import guide_phase_segments, _phase_sigma_grid
+    sampling = {"steps": 5, "sampler": sampler, "scheduler": scheduler, "video_shift": shift}
+    cut_sigma = (sigmas[0] + sigmas[-1]) / 2
+    cut = shift * (1 - cut_sigma) / (shift - (shift - 1) * cut_sigma)
+    guides = [{"id": "picture", "phase": [0, cut]}, {"id": "sound"},
+              {"id": "late", "phase": [cut, 1]}]
+    segments = guide_phase_segments(guides, sampling)
+    assert all(lo <= sigma <= hi for (lo, hi), sigma in zip(_phase_sigma_grid(sampling, "picture"), sigmas, strict=True))
+    expected = [[(0, 1)] if sigma > _cs3_source_sigma(shift, cut) else [(1, 2)] for sigma in sigmas]
+    assert _cs3_active_rows(segments, sigmas, shift) == expected
+    assert len(segments) == 2 and segments[0][1] == segments[1][0]
+    assert any(a > _cs3_source_sigma(shift, segments[0][1]) > b for a, b in zip(sigmas, sigmas[1:]))
+
+
+@pytest.mark.parametrize("sampler", _CS3_OFFSET)
+def test_cs3_offset_sampler_only_when_first_sigma_is_unchanged(sampler):
+    from astrid.packs.h3_av.shared.generation import guide_phase_segments
+    guides = [{"id": "picture", "phase": [0, .5]}, {"id": "sound"}]
+    settings = {"steps": 5, "sampler": sampler, "scheduler": "simple", "video_shift": 12}
+    with pytest.raises(ValueError, match=r"picture\.phase:.*first sigma off-grid"):
+        guide_phase_segments(guides, settings)
+    _, shift, sigmas = _CS3_GRIDS[1]
+    segments = guide_phase_segments(guides, {**settings, "scheduler": "ddim_uniform"})
+    expected = [[(0, 1)] if sigma > _cs3_source_sigma(shift, .5) else [(1,)] for sigma in sigmas]
+    assert _cs3_active_rows(segments, sigmas, shift) == expected
+
+
+def test_cs3_beta_rounding_source_receipt():
+    from astrid.packs.h3_av.shared.generation import _phase_beta_indices
+    # scipy.stats.beta.ppf(1-numpy.linspace(0,1,n,endpoint=False),.6,.6)
+    # * 999, numpy.rint, for every admitted n=1..200. This independent
+    # receipt covers all finite beta index tables, including the .5 tie.
+    rows = [list(_phase_beta_indices(n)) for n in range(1, 201)]
+    assert hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode()).hexdigest() == "b2d91adb793cc2980dbb4df8bcde987565df63df7b558551ef7a9572df70eb46"
+
+
+@pytest.mark.parametrize("settings,phase,reason", [
+    ({"sampler": "dpm_2"}, [0, .2], "off-grid"),
+    ({}, [.05, .1], "zero evaluated steps"),
+    ({"video_shift": .01}, [.3, 1], "1.0000009536743164"),
+    ({"scheduler": "kl_optimal", "steps": 1}, [0, 1], "no finite one-step grid"),
+])
+def test_cs3_unrepresentable_grid_refuses_phase_only(settings, phase, reason):
+    media = [{"id": "picture", "asset": "picture", "role": "guide", "modality": "image", "at": 40}]
+    raw = {"version": 2, "prompt": "Scene.", "duration": 3,
+           "settings": {"steps": 5, **settings}, "media": media}
+    normalize_request(raw)
+    with pytest.raises(H3RequestError, match=r"picture\.phase:.*" + reason):
+        normalize_request({**raw, "media": [{**media[0], "phase": phase}]})
+
+
+def test_cs3_native_stock_phase_graph_and_dry_run(tmp_path):
+    from vibecomfy.cli_loader import load_workflow_any
+    from astrid.packs.h3_av.shared.stages import _resolved_job_view
+    image, sound = tmp_path / "guide.png", tmp_path / "guide.wav"
+    Image.new("RGB", (32, 32)).save(image)
+    _reference_media(sound, "audio")
+    media = [
+        {"id": "picture", "asset": "picture", "role": "guide", "modality": "image", "at": 40},
+        {"id": "sound", "asset": "sound", "role": "guide", "modality": "audio", "at": 0},
+    ]
+    raw = {"version": 2, "prompt": "Scene.", "duration": 3,
+           "settings": {"steps": 5, "sampler": "res_multistep", "scheduler": "simple", "video_shift": 12},
+           "media": media}
+    assets = {"picture": str(image), "sound": str(sound)}
+    plain = prepare_request(normalize_request(raw), asset_map=assets)
+    phased = prepare_request(normalize_request({**raw, "media": [{**media[0], "phase": [0, .2]}, media[1]]}), asset_map=assets)
+    rows = phased["job"]["guides"]
+    assert rows[0]["phase"] == [0, .2]
+    assert rows[0]["phase_lowering"] == "stock_step_quantized_half_open"
+    assert {k: v for k, v in rows[0].items() if k not in ("phase", "phase_lowering")} == plain["job"]["guides"][0]
+    assert rows[1] == plain["job"]["guides"][1]
+    compiled = compile_preparation(phased, out_dir=tmp_path / "compiled")
+    assert _resolved_job_view(phased, compiled)["guides"] == rows
+    workflow = load_workflow_any(compiled["workflow"]["workflow.py"]["path"])
+    api = workflow.compile("api", run_inputs=compiled["workflow_inputs"])
+    target = next(k for k, v in api.items() if v["class_type"] == "MiniMaxH3ReferenceToVideo")
+    guider = next(v for v in api.values() if v["class_type"] == "BasicGuider")
+
+    # Execute pinned stock metadata semantics over emitted API edges:
+    # AddGuide appends first row's keyframe list; range setter copies and
+    # sets BOTH endpoints; combine concatenates.
+    def rows_at(ident):
+        node = api[ident]
+        args, kind = node["inputs"], node["class_type"]
+        if ident == target:
+            return [([], None)]
+        if kind == "MiniMaxH3AddGuide":
+            upstream = rows_at(args["positive"][0])
+            assert len(upstream) == 1 and upstream[0][1] is None
+            assert args["latent"] == [target, 1]
+            key = ("audio" if "audio" in args else "image", args["frame_idx"])
+            return [(upstream[0][0] + [key], None)]
+        if kind == "ConditioningSetTimestepRange":
+            upstream = rows_at(args["conditioning"][0])
+            assert all(bounds is None for _, bounds in upstream)
+            return [(keys, (args["start"], args["end"])) for keys, _ in upstream]
+        assert kind == "ConditioningCombine"
+        return rows_at(args["conditioning_1"][0]) + rows_at(args["conditioning_2"][0])
+
+    graph_rows = rows_at(guider["inputs"]["conditioning"][0])
+    sigmas = _CS3_GRIDS[0][2]
+    actual = [[keys for keys, (start, end) in graph_rows
+               if _cs3_source_sigma(12, end) <= sigma <= _cs3_source_sigma(12, start)]
+              for sigma in sigmas]
+    assert actual == [[[("image", 40), ("audio", 0)]]] + [[[("audio", 0)]]] * 4
+    assert len(actual[1]) == 1
+    assert sum(v["class_type"] == "LoadImage" for v in api.values()) == 1
+    assert sum(v["class_type"] == "LoadAudio" for v in api.values()) == 1
+    assert sum(v["class_type"] == "ConditioningSetTimestepRange" for v in api.values()) == 2
+    assert sum(v["class_type"] == "ConditioningCombine" for v in api.values()) == 1
+    assert "NKDMiniMaxGuides" not in {v["class_type"] for v in api.values()}
+
+
+@pytest.mark.parametrize("socket", [None, "conditioning", "guider"])
+def test_cs3_refuses_opaque_provider_or_join_before_graph(tmp_path, monkeypatch, socket):
+    from astrid.packs.h3_av.shared.compile import compile_job
+    from tests.packs.h3_av.test_socket_assembly import _admit_fixture, _socket_inputs, _socket_provider
+    image = tmp_path / "guide.png"
+    Image.new("RGB", (64, 64)).save(image)
+    prepared = prepare_request(normalize_request({
+        "version": 2, "prompt": "Scene.", "duration": 3,
+        "output": {"size": [64, 64]}, "settings": {"steps": 5, "turbo": {"enabled": False}},
+        "media": [{"id": "picture", "asset": "picture", "role": "guide", "modality": "image",
+                   "at": 40, "phase": [0, .2]}],
+    }), asset_map={"picture": str(image)})
+    if socket is None:
+        prepared["job"]["branches"] = [{"id": "left", "encoder": "Omni"}, {"id": "right", "encoder": "Omni"}]
+    job, bindings = _admit_fixture(prepared, None if socket is None else _socket_inputs(monkeypatch, _socket_provider(socket)))
+    with pytest.raises(CompilationError, match=r"picture\.phase:.*existing ranges H3 cannot preserve"):
+        compile_job(job, bindings, tmp_path / "compiled")
+    assert not (tmp_path / "compiled" / "generation-bundle").exists()
+
+
+def test_cs3_full_phase_and_unphased_are_distinct():
+    from astrid.packs.h3_av.shared.generation import guide_phase_segments
+    settings = {"steps": 5}
+    assert guide_phase_segments([{"id": "guide"}], settings) is None
+    assert guide_phase_segments([{"id": "guide", "phase": [0, 1]}], settings) == ((0.0, 1.0, (0,)),)
+
