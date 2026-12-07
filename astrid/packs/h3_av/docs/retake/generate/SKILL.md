@@ -31,20 +31,25 @@ to [story](../align/story/SKILL.md), rather than silently changing the approved 
 
 ## S6 — Takes: the loop
 
-Work in scene order, one shot at a time, and for each shot:
+Generation starts once the materials gate is signed ([run](../run/SKILL.md)):
+the person has approved the anchors, sheets, masks and voice in the plans. From
+then on the shot plans alone say what is ready. Work in scene order, one shot
+at a time, and for each shot:
 
 1. **Read its plan.** `astrid timelines shots plan show SHOT --project P --timeline T`:
-   method, prompt, inputs and check. If any input is still marked `make`, the
-   shot is not ready: return it to [prepare](../prepare/SKILL.md). For `K`, record
-   the unchanged shot and stop; for a V-only shot, see the method notes below.
-   Select the actual occurrence and cut, the source range, whether the cut can
-   grow, and whether a continuation's lead-in belongs in it. Set
+   method, prompt, inputs and check. Readiness is decided here, per step, as in
+   [From a shot plan](../../SKILL.md#from-a-shot-plan): a step is ready when none
+   of its inputs is `make` and every `from` points to an approved take. Make the
+   ready steps; return the rest to [prepare](../prepare/SKILL.md). For `K`,
+   record the unchanged shot and stop; for a V-only shot, see the method notes
+   below. Select the actual occurrence and cut, the source range, whether the
+   cut can grow, and whether a continuation's lead-in belongs in it. Set
    `status=in_progress`.
 2. **Make the take** by the H3 golden path,
    [From a shot plan](../../SKILL.md#from-a-shot-plan): recipe, request fitted to
    the shot, dry run, take. For a shot with steps, make them in the plan's
-   order; a step that takes `from` another step waits for that step's approved
-   take. Before the dry run, inspect mask edges across the shot and listen to
+   order; a step that takes `from` another step or shot waits for that take's
+   approval. Before the dry run, inspect mask edges across the shot and listen to
    the voice slice, including the last word and syllable.
 3. **Check it** against the plan's `check`, its anchor and the
    [staging sheet](../align/previs/staging.md) row, with `visualize` (region zoom

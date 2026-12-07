@@ -36,10 +36,11 @@ and voice can proceed in parallel, and their approved outputs feed takes.
 - *Must pass:* each anchor matches its previs frame and the staging sheet (same
   sides, hands, facing, scale); the strip of anchors in scene order is continuous.
   A disagreement is fixed in the anchor, or returns to stage 1, never left in.
-- *Must pass, per shot:* no input is still marked `make`; every anchor, mask,
-  reference and voice slice is stored media in the shot plan, and each mask is
-  checked over its footage (`astrid media mask --preview-on`). A shot with an
-  input left to make does not go to generate.
+- *Must pass, per shot:* an input is stored as `media` in the shot plan only
+  once the person has approved it; until then it stays `make`, with the
+  candidate named in its note. Each mask is checked over its footage
+  (`astrid media mask --preview-on`). A step with an input left to make does
+  not go to generate; the materials gate is signed when no shot has one.
 - *Hands on:* complete shot plans that a session can run without asking.
 
 Next: [generate](../generate/SKILL.md), stage 3. Back: [align](../align/SKILL.md).
