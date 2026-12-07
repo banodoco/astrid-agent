@@ -231,8 +231,28 @@ def _terminal_function_conflict(details, body, flight):
     # by evaluating the function on the newer head.
     current = details.get("current")
     base = {"revision_id": body.get("base_revision_id"), "publication_id": body.get("base_publication_id")}
-    return (details.get("reason") == "dependency_changed"
+    # An identity collision at an unmoved head can never succeed on re-run:
+    # clip ids stay reserved after removal. A moved head still re-evaluates.
+    return (details.get("reason") in {"dependency_changed", "identity_collision"}
             and (current is None or current == base))
+
+
+def _reserved_id_message(details):
+    ids = []
+    for conflict in details.get("conflicts") or []:
+        ref = conflict.get("ref") if isinstance(conflict, dict) else None
+        if isinstance(ref, str) and ref:
+            ids.append(ref.rpartition(":")[2] if "clip:" in ref else ref)
+    ids = list(dict.fromkeys(ids))
+    if not ids:
+        return ("A created id was already used on this timeline (ids of removed clips stay reserved); "
+                "choose a new id or edit the existing clip.")
+    if len(ids) == 1:
+        return (f"Clip id '{ids[0]}' was already used on this timeline (ids of removed clips stay reserved); "
+                "choose a new id or edit the existing clip.")
+    listed = ", ".join(f"'{item}'" for item in ids)
+    return (f"Clip ids {listed} were already used on this timeline (ids of removed clips stay reserved); "
+            "choose new ids or edit the existing clips.")
 
 
 def _terminal_refusal(failure, *, timeline_id, project_id):
@@ -246,6 +266,8 @@ def _terminal_refusal(failure, *, timeline_id, project_id):
 def _save_pending_or_refuse(session, failure, body, flight, dry_run, idempotency_key, release_conflict):
     details = failure["details"]
     if _terminal_function_conflict(details, body, flight):
+        if details.get("reason") == "identity_collision":
+            failure = {**failure, "message": _reserved_id_message(details)}
         with session.outbox.locked():
             state = session._state()
             if state["flight"] == flight:
