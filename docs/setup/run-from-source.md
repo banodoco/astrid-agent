@@ -25,6 +25,10 @@ every terminal you use for these commands.
 
 ## 2. Install the Remotion renderer
 
+Get exactly Node 20.19.4 first (the repo's `.node-version` pins it), for example
+with `fnm install 20.19.4` or `nvm install 20.19.4`, or by unpacking the
+v20.19.4 tarball from nodejs.org and using its `bin` folder. Then check:
+
 ```sh
 cd astrid-agent/remotion
 node -v && npm -v    # must print v20.19.4 and 10.8.2

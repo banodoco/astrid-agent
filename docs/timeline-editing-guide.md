@@ -1,7 +1,7 @@
 # Timeline editing guide
 
 For cross-product ownership and the canonical path, see [Timeline architecture](architecture/timeline.md).
-The agent-facing summary is the [timeline editing skill](../astrid/packs/rendering/docs/SKILL.md);
+The agent-facing summary is the [rendering skill](../astrid/packs/rendering/docs/SKILL.md);
 this guide is the longer version with worked examples. The two must agree.
 
 ## The model in one paragraph
@@ -418,7 +418,9 @@ The final perception guidance (project P) will replace this section.
 - Ripple on one track only.
 - Grouping existing clips into a shot; regrouping beyond `timelines restructure`.
 - Cross-timeline transactions and group undo.
-- Aspect-ratio variants.
+- Changing the canvas of an existing timeline. A vertical or custom canvas is
+  set at creation with `timelines create --canvas WxH` (for example
+  `--canvas 1080x1920`).
 - A portable `--changes` file for the CLI.
 - Creating a timeline and its content in one public call: create with
   `timelines create`, then add the content in one commit.

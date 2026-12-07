@@ -423,6 +423,8 @@ bundle in the HTML entry below, computes the entry's SHA-256 digest and UTF-8
 size, and writes the prepared package. Options: `--name "My World"` (the page
 title; defaults to the file name), `--duration <s>`, `--fps <n>` (default 30),
 `--minify` and `--compress`. It prints the output path, duration, entry size and digest.
+These are two different files: `build.mjs` writes the prepared `<name>.scene.json`,
+and importing that file stores a `scene.package.json` object in the project.
 `--src` and `--out` take relative or absolute paths, and `--out` creates its
 folders, so `mkdir` is optional. `output/worlds/` is just a scratch folder.
 Failures (missing dependency, duration mismatch, a missing `</body>`, an
