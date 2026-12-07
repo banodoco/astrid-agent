@@ -126,6 +126,7 @@ def test_successor_refuses_before_claim_no_files(key, reason, tmp_path, monkeypa
 
 def test_continuation_checkpoint_and_cycle_contract_remains_refused(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
+    before = set(tmp_path.rglob('*'))
     p = _provider('continuation_sampler')
     assert p.fields['sockets'] == ()
     assert 'loop' not in p.fields and not p.fields.get('lowerings')
@@ -154,7 +155,7 @@ def test_continuation_checkpoint_and_cycle_contract_remains_refused(tmp_path, mo
     assert capability['source_ref'] == f'{source}#L280-L378'
     assert f'{source}#L280-L320' in str(refused.value)
     assert f'{source}#L330-L378' in str(refused.value)
-    assert not list(tmp_path.iterdir())
+    assert set(tmp_path.rglob('*')) == before
 
 
 def test_successor_offset_source_surface():
