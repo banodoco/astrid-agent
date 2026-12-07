@@ -14,6 +14,7 @@ from typing import Any, Mapping, Sequence
 
 from astrid.core.timeline import clip_fields as cf
 from astrid.core.timeline import moments as mo
+from astrid.core.timeline.astrid_ns import STATUS_KEY
 from astrid.core.timeline.cuts import (
     clip_duration,
 )
@@ -627,14 +628,21 @@ class Clip(_Suggest):
         return self
 
     def tag(self, **kv: Any) -> "Clip":
-        """The validated setter for ``app.role``, ``app.style``, ``app.group`` and ``app.duck`` (None removes one)."""
-        unknown = sorted(set(kv) - {"role", "style", "group", "duck"})
+        """Set the clip's timeline status or its role, style, group and duck intent. None clears a field."""
+        unknown = sorted(set(kv) - {"role", "style", "group", "duck", STATUS_KEY})
         if unknown or not kv:
-            raise TimelineEditError(f"{self.address}: tag takes role, style, group or duck"
+            raise TimelineEditError(f"{self.address}: tag takes role, style, group or duck as intent, or status on the clip"
                                     + (f"; not {', '.join(unknown)}" if unknown else ""))
         for key, value in kv.items():
             if value is None:
                 continue
+            if key == STATUS_KEY:
+                from astrid.core.timeline.status_vocabulary import load_status_vocabulary
+
+                config = self._tl.bundle["parent"].get("config", {})
+                statuses = load_status_vocabulary(config.get("meta"))
+                if not isinstance(value, str) or value not in statuses:
+                    raise TimelineEditError(f"{self.address}: unknown status {value!r}; allowed: {', '.join(sorted(statuses))}")
             if key == "role" and value not in ROLE_VOCABULARY:
                 raise TimelineEditError(f"{self.address}: role {value!r} is not in the vocabulary; allowed: {', '.join(ROLE_VOCABULARY)}")
             if key in ("style", "group") and (not isinstance(value, str) or not value.strip()):
@@ -642,7 +650,13 @@ class Clip(_Suggest):
             if key == "duck" and not isinstance(value, Mapping):
                 raise TimelineEditError(f"{self.address}: duck must be a mapping of the duck rule; got {value!r}")
         for key, value in kv.items():
-            intent._set_or_drop(self.data, key, copy.deepcopy(dict(value)) if key == "duck" and value is not None else value)
+            if key == STATUS_KEY:
+                if value is None:
+                    self.data.pop(key, None)
+                else:
+                    self.data[key] = value
+            else:
+                intent._set_or_drop(self.data, key, copy.deepcopy(dict(value)) if key == "duck" and value is not None else value)
         return self
 
     def move_to_cut(self, cut: Any, *, on: Any = None) -> "Clip":
