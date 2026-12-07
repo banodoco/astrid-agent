@@ -120,31 +120,51 @@ def admit(ctx, command):
             ctx.dependency('media.selection:' + selected['catalog_digest'], 'media', selected)
 
 
-def validate_admissions(bundle, calls):
-    """Every admitted object and association must be consumed by the final edit."""
+class CandidateAdmissionError(CommandError):
+    """Deterministic missing/unused candidate evidence, not a head-move guard."""
+
+
+def validate_admissions(bundle, calls, *, baseline=None, verified_media=None):
+    """Check explicit-admission batches during detached/staged execution.
+
+    Local callers execute patches and admission commands in separate stages.
+    The provider reconciles the complete canonical candidate even when this
+    stage has no explicit inputs. Supplying unrelated captures never declares
+    a selection, and all existing explicit consumption checks still apply.
+    """
     from astrid.core.timeline.authoring_bundle import compile_authoring_candidate
 
     inputs = [value for call in calls if call['op'] == 'media.admit' for value in call['args']['inputs']]
     if not inputs:
         return
     media = compile_authoring_candidate(bundle).publication['dependency_manifest']['media']
-    from .commit import bundle_from_document
+    if baseline is None:
+        from .commit import bundle_from_document
 
-    original = bundle_from_document(bundle['source_mapping']['_runtime_document'])
-    check_registry_associations(bundle, original)
+        baseline = bundle_from_document(bundle['source_mapping']['_runtime_document'])
+    try:
+        check_registry_associations(bundle, baseline)
+    except CommandError as exc:
+        raise CandidateAdmissionError(str(exc), kind=exc.kind, ref=exc.ref, path=exc.path) from exc
     associations = list(registry_selections(bundle))
-    old_associations = list(registry_selections(original))
-    selected_inputs = [{key: val for key, val in value['selection'].items() if key != 'catalog_digest'}
-                       for value in inputs if 'selection' in value]
-    if any(row not in old_associations and row not in selected_inputs for row in associations):
-        raise CommandError('new catalog association requires exact Runtime admission', kind='dependency_changed')
+    evidence = list(registry_selections(baseline))
+    if verified_media is None:
+        # The legacy pure helper has no port/captures. Production execution
+        # always supplies the captures; keep its detached shape check usable.
+        evidence.extend(_association(value['selection']) for value in inputs if 'selection' in value)
+    else:
+        evidence.extend(_declared_selections(calls, verified_media))
+    if _missing_association(associations, evidence):
+        raise CandidateAdmissionError('new catalog association requires exact Runtime admission',
+                                      kind='dependency_changed')
     for value in inputs:
         if value['pin'] not in media:
-            raise CommandError('admitted media is not referenced by the candidate', kind='dependency_changed')
-        if 'selection' in value:
-            selected = {key: val for key, val in value['selection'].items() if key != 'catalog_digest'}
-            if selected not in associations:
-                raise CommandError('admitted catalog association is not referenced by the candidate', kind='dependency_changed')
+            raise CandidateAdmissionError('admitted media is not referenced by the candidate',
+                                          kind='dependency_changed')
+        if 'selection' in value and not any(equal(_association(value['selection']), row)
+                                           for row in associations):
+            raise CandidateAdmissionError('admitted catalog association is not referenced by the candidate',
+                                          kind='dependency_changed')
 
 
 # Exactly the existing native port-selection operations, not a document rule registry.
@@ -158,6 +178,30 @@ def _association(selection, *, asset=None):
     return {'asset': selection['asset'] if asset is None else asset,
             'generation_id': selection['generation_id'], 'variant_id': selection['variant_id'],
             'object_id': selection['object_id']}
+
+
+def _missing_association(associations, evidence):
+    # Valid exact catalog identities are strings. Index them once, while
+    # retaining the existing equality behavior for malformed legacy entries.
+    def key(row):
+        fields = tuple(row[name] for name in ('asset', 'generation_id', 'variant_id', 'object_id'))
+        return fields if all(isinstance(value, str) for value in fields) else None
+
+    exact, legacy = set(), []
+    for row in evidence:
+        identity = key(row)
+        if identity is None:
+            legacy.append(row)
+        else:
+            exact.add(identity)
+    for row in associations:
+        identity = key(row)
+        if identity is not None:
+            if identity not in exact:
+                return True
+        elif not any(equal(row, item) for item in legacy):
+            return True
+    return False
 
 
 def _declared_selections(calls, verified_media):
@@ -241,7 +285,7 @@ def capture_association_boundaries(resolver, calls, boundaries):
     return capture
 
 
-def _source_evidence(calls, boundaries, final, baseline):
+def _source_evidence(calls, boundaries, final, baseline, sequential):
     """Preserve already authenticated closure and native structural authority.
 
     Source operations may introduce the exact associations they actually
@@ -255,7 +299,17 @@ def _source_evidence(calls, boundaries, final, baseline):
         return complete, incomplete
     if len(boundaries) != len(calls):
         raise CommandError('media association execution boundary is unavailable', kind='history_unavailable')
-    for call, before, after in zip(calls, boundaries, [*boundaries[1:], final]):
+    if sequential:
+        # V2 already captures actual canonical command boundaries. Use those
+        # for physical doc.patch images instead of attributing their projection
+        # to a later history/copy command. This is generated provider state.
+        if [item['boundary']['command_ordinal'] for item in sequential] != list(range(len(calls))):
+            raise CommandError('media association execution boundary is unavailable', kind='history_unavailable')
+        transitions = [(_document_snapshot(item['input']), _document_snapshot(item['output']))
+                       for item in sequential]
+    else:
+        transitions = zip(boundaries, [*boundaries[1:], final])
+    for call, (before, after) in zip(calls, transitions):
         changed = {key: value for key, value in after.items()
                    if key not in before or not equal(before[key], value)}
         if _source_command(call):
@@ -289,7 +343,7 @@ def _referenced_media(document):
                             for row in document['internal_timeline_revisions'])))
 
 
-def reconcile_candidate_admissions(base_document, document, calls, verified_media, *, boundaries=()):
+def reconcile_candidate_admissions(base_document, document, calls, verified_media, *, boundaries=(), sequential=()):
     """Reconcile the request-private evidence against the actual candidate.
 
     This is the provider's final gate, including batches with zero explicit
@@ -298,13 +352,13 @@ def reconcile_candidate_admissions(base_document, document, calls, verified_medi
     """
     baseline, final = _document_snapshot(base_document), _document_snapshot(document)
     associations = _complete(final)
-    historical, incomplete = _source_evidence(calls, boundaries, final, baseline)
+    historical, incomplete = _source_evidence(calls, boundaries, final, baseline, sequential)
     evidence = [*_complete(baseline), *historical, *_declared_selections(calls, verified_media)]
     introduced, _ = split_findings(_incomplete(final), incomplete)
     if introduced:
         raise CommandError('catalog association requires both generation and variant',
                            kind='invalid_media_selection')
-    if any(not any(equal(row, item) for item in evidence) for row in associations):
+    if _missing_association(associations, evidence):
         raise CommandError('new catalog association requires exact Runtime admission',
                            kind='invalid_media_selection')
     inputs = [value for call in calls if call['op'] == 'media.admit' for value in call['args']['inputs']]

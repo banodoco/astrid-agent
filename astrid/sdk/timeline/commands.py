@@ -304,5 +304,5 @@ def execute(bundle, commands, *, inverse_records=(), intervening_records=(), id_
         records.append(record)
     from .native_media_admission import validate_admissions
 
-    validate_admissions(candidate, commands)
+    validate_admissions(candidate, commands, baseline=bundle, verified_media=verified_media)
     return metadata.finish(Plan(candidate, records))

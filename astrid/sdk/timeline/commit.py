@@ -1275,8 +1275,8 @@ class RuntimeCommitService:
         from astrid.sdk.timeline._step_undo import check_later_steps, select_inverse_records
         from astrid.sdk.timeline.commands import CommandError, execute
         from astrid.sdk.timeline.native_media_admission import (
-            NATIVE_MEDIA_OPERATIONS, capture_association_boundaries, capture_media_admissions,
-            reconcile_candidate_admissions,
+            CandidateAdmissionError, NATIVE_MEDIA_OPERATIONS, capture_association_boundaries,
+            capture_media_admissions, reconcile_candidate_admissions,
         )
         from astrid.sdk.timeline.producer import capture_producer
         from astrid.sdk.timeline.rebase import replay
@@ -1447,10 +1447,11 @@ class RuntimeCommitService:
                                resolve_inputs=resolve_inputs, verified_producer=verified_producer,
                                commit_request=request, evaluated_head=base)
 
-            def reconcile(baseline, candidate, boundaries):
+            def reconcile(baseline, candidate, boundaries, executed):
                 try:
                     reconcile_candidate_admissions(baseline["source_mapping"]["_runtime_document"],
-                                                   candidate, calls, verified_media, boundaries=boundaries)
+                                                   candidate, calls, verified_media, boundaries=boundaries,
+                                                   sequential=getattr(executed, '_sequential_execution', ()))
                 except CommandError as exc:
                     # Missing evidence is a request/candidate refusal, never proof
                     # that the authenticated head moved. Keep real replay guards
@@ -1464,7 +1465,7 @@ class RuntimeCommitService:
             # base. An intervening writer cannot supply missing request evidence.
             if current != base:
                 reconcile(bundle, document_from_bundle(original.bundle, source_bundles=inverse_sources,
-                                                        inverse_records=inverse_records), original_boundaries)
+                                                        inverse_records=inverse_records), original_boundaries, original)
             for attempt in range(3):
                 bindings = {}
                 if attempt:
@@ -1540,7 +1541,7 @@ class RuntimeCommitService:
                                           resolve_inputs=resolve_inputs, verified_producer=verified_producer,
                                           commit_request=request, evaluated_head=current)
                         except CommandError as exc:
-                            if exc.kind != 'dependency_changed':
+                            if isinstance(exc, CandidateAdmissionError) or exc.kind != 'dependency_changed':
                                 raise
                             # Original execution succeeded; the distinct current head and
                             # authenticated intervening history prove this replay guard moved.
@@ -1593,7 +1594,7 @@ class RuntimeCommitService:
                                                 inverse_records=inverse_records)
                 # What a commit accepts, every reader must be able to open.
                 reader_baseline = (bundle if current == base else head_bundle)
-                reconcile(reader_baseline, document, association_boundaries)
+                reconcile(reader_baseline, document, association_boundaries, plan)
                 baseline_document = reader_baseline["source_mapping"]["_runtime_document"]
                 if len(plan.records) == 1 and plan.records[0]['command']['op'] == 'timeline.duplicate':
                     # A copy is as readable as its source, not as the empty
@@ -1638,6 +1639,14 @@ class RuntimeCommitService:
         except AuthoringBundleError as exc:
             raise CommitRejected(_failure("invalid_document", str(exc), base, current,
                                           invalid=current == base or current is None)) from exc
+        except CandidateAdmissionError as exc:
+            # Detached execution's explicit-admission guard runs before the
+            # final provider reconciliation. Its deterministic evidence refusal
+            # is terminal even when the submitted base is no longer current.
+            invalid = exc.kind.startswith('invalid_')
+            raise CommitRejected(_failure(exc.kind, str(exc), base, current,
+                                          path=exc.path, invalid=invalid,
+                                          status='invalid' if invalid else 'refused')) from exc
         except CommandError as exc:
             path = getattr(exc, "path", ())
             if not path and exc.kind in {"invalid_commands", "invalid_edit_command",

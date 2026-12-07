@@ -367,3 +367,152 @@ def test_catalog_admission_checks_exact_variant_and_candidate_reference(realm, k
     finally:
         port.close()
     _publish_media_twice(service, writer, candidate)
+
+
+def _catalog_image(service, writer, project, name, color):
+    image = io.BytesIO()
+    Image.new('RGB', (16, 12), color).save(image, format='PNG')
+    imported = service.import_media(project, image.getvalue(), media_type='image/png',
+                                    original_name=name + '.png', width=16, height=12,
+                                    idempotency_key=name, actor_id='author')['data']
+    selection = writer.get_project_media_selection(project, {
+        'asset': name, 'generation_id': imported['generation_id'], 'variant_id': imported['variant_id']})
+    selection = selection.get('data', selection)
+    assert selection['object_id'] == imported['asset_id']
+    verified = service.get_project_verified_media(project, selection, authorize=lambda: None)
+    return selection, verified.get('data', verified)
+
+
+def _catalog_entry(selection):
+    return {'media_id': selection['object_id'], 'type': 'image',
+            'generationId': selection['generation_id'], 'variantId': selection['variant_id']}
+
+
+def _request_at(bundle, commands):
+    return {'api_version': 1, 'project_id': bundle['project_id'], 'timeline_id': bundle['timeline_id'],
+            'base_revision_id': bundle['base_parent']['revision_id'],
+            'base_publication_id': bundle['base_parent']['publication_id'],
+            'commands': commands, 'source': {'via': 'python'}}
+
+
+def _current_bundle(service, writer, bundle):
+    project, timeline = bundle['project_id'], bundle['timeline_id']
+    head = writer.list_timeline_commits(project, timeline)['head']
+    document = service._timeline_commits()[0].revision_closure(project, timeline, head['revision_id'])
+    result = bundle_from_document(document)
+    result['base_parent']['publication_id'] = head['publication_id']
+    return result
+
+
+@pytest.mark.parametrize('mode', ['native-only', 'mixed', 'mixed-native-alias'])
+def test_provider_reconciles_native_and_explicit_final_evidence(realm, mode):
+    from astrid.sdk.timeline.media_add import _placement_commands
+
+    service, writer, base = realm
+    project, timeline = base['project_id'], base['timeline_id']
+    native_pin, native_verified = _catalog_image(service, writer, project, 'native', 'red')
+    alias = 'authored-native' if mode == 'mixed-native-alias' else native_pin['asset']
+    native = _placement_commands(base, native_pin, native_verified, on=0, duration=1,
+                                 track='V1', clip_id='native-first', asset_alias=alias)
+    repeat = copy.deepcopy(native[-1])
+    repeat['args']['row'].update(id='native-repeat', at=2)
+    native.append(repeat)
+    if mode == 'native-only':
+        request = _request_at(base, native)
+    else:
+        explicit_pin, _ = _catalog_image(service, writer, project, 'explicit', 'blue')
+        authored = copy.deepcopy(base)
+        authored['parent']['registry'] = {'assets': {'explicit': _catalog_entry(explicit_pin)}}
+        authored['parent']['config']['authoring_note'] = 'unrelated free edit'
+        request = authoring_commit_request(authored, writer)
+        start = len(request['commands'])
+        assert request['commands'][-1]['op'] == 'media.admit'
+        request['commands'].extend(native)
+        request['steps'].append({'id': 'native', 'label': 'Native add and reuse', 'intent': '',
+                                 'tags': [], 'command_ordinals': list(range(start, start + len(native))),
+                                 'patch': []})
+    calls = request['commands']
+    port = _port(service, request)
+    try:
+        verified = [*capture_media_admissions(port, calls), port.selected_media(native_pin)]
+        detached = execute(base, calls, verified_media=verified)
+        assert detached.bundle['parent']['registry']['assets'][alias]['media_id'] == native_pin['object_id']
+        if mode != 'native-only':
+            # Local capture executes patches and native recipes before its
+            # separate admission step. Do not require a complete provider
+            # request at those intermediate local execution boundaries.
+            admission, = [call for call in calls if call['op'] == 'media.admit']
+            partial = execute(base, [call for call in calls if call['op'] != 'media.admit'],
+                              verified_media=verified)
+            completed = execute(partial.bundle, [admission], verified_media=verified)
+            assert completed.bundle['parent']['registry'] == detached.bundle['parent']['registry']
+            assert len(completed.records[0]['dependencies']) == 2
+
+            # Even an extra authenticated capture does not declare the omitted
+            # explicit selection. Native evidence is for a different object.
+            raw_only = copy.deepcopy(calls)
+            next(call for call in raw_only if call['op'] == 'media.admit')['args']['inputs'][0].pop('selection')
+            with pytest.raises(CommandError, match='catalog association requires exact Runtime admission'):
+                execute(base, raw_only, verified_media=verified)
+    finally:
+        port.close()
+    assert sum(call['op'] == 'media.admit' for call in calls) == (mode != 'native-only')
+    before = _timeline_state(service)
+    preview = writer.commit_timeline(project, timeline, {**request, 'dry_run': True},
+                                     idempotency_key='mixed-preview')
+    assert preview['data']['would_status'] == 'accepted'
+    assert preview['receipt'] is None
+    assert _timeline_state(service) == before
+    accepted = writer.commit_timeline(project, timeline, request, idempotency_key='mixed-accept')
+    parent = accepted['data']['canonical_document']['parent_revision']['payload']
+    assert [row['id'] for row in parent['clips']] == ['native-first', 'native-repeat']
+    assert [row['asset'] for row in parent['clips']] == [alias, alias]
+    assert parent['registry']['assets'][alias]['generationId'] == native_pin['generation_id']
+    assert parent['registry']['assets'][alias]['variantId'] == native_pin['variant_id']
+    if mode != 'native-only':
+        assert parent['registry']['assets']['explicit'] == _catalog_entry(explicit_pin)
+        assert parent['config']['authoring_note'] == 'unrelated free edit'
+        assert len(next(call for call in calls if call['op'] == 'media.admit')['args']['inputs']) == 1
+    assert accepted['data']['status'] == 'accepted'
+    after = _timeline_state(service)
+    assert writer.commit_timeline(project, timeline, request,
+                                  idempotency_key='mixed-accept')['receipt'] == accepted['receipt']
+    assert _timeline_state(service) == after
+
+
+def test_provider_refuses_unadmitted_association_on_retained_raw_object(realm):
+    service, writer, base = realm
+    project, timeline = base['project_id'], base['timeline_id']
+    selection, _ = _catalog_image(service, writer, project, 'retained', 'green')
+    raw = copy.deepcopy(base)
+    raw['parent']['registry'] = {'assets': {'retained': {
+        'media_id': selection['object_id'], 'type': 'image'}}}
+    publish_authoring_candidate(raw, writer, idempotency_key='retain-raw')
+    head = _current_bundle(service, writer, base)
+    associated = copy.deepcopy(head)
+    associated['parent']['registry']['assets']['retained'] = _catalog_entry(selection)
+    associated['parent']['config']['authoring_note'] = 'keep this unrelated edit'
+    request = authoring_commit_request(associated, writer)
+    assert request['commands'][-1]['op'] == 'media.admit'
+    assert len(request['commands'][-1]['args']['inputs']) == 1
+    missing = {**request, 'commands': request['commands'][:-1], 'steps': request['steps'][:-1]}
+    assert all(call['op'] != 'media.admit' for call in missing['commands'])
+    _refused_without_writes(service, writer, missing, 'missing-association',
+                            'new catalog association requires exact Runtime admission')
+    accepted = writer.commit_timeline(project, timeline, request, idempotency_key='bind-catalog')
+    document = accepted['data']['canonical_document']
+    assert document['parent_revision']['payload']['registry']['assets']['retained'] == _catalog_entry(selection)
+    assert document['parent_revision']['payload']['config']['authoring_note'] == 'keep this unrelated edit'
+
+    # Restore a real accepted source containing the association after removing
+    # its authored catalog binding. Historical authority is not a new import.
+    current = _current_bundle(service, writer, base)
+    current['parent']['registry']['assets']['retained'] = {
+        'media_id': selection['object_id'], 'type': 'image'}
+    publish_authoring_candidate(current, writer, idempotency_key='remove-catalog')
+    current = _current_bundle(service, writer, base)
+    restore = {'schema_version': 1, 'op': 'timeline.restore', 'version': '1', 'select': None,
+               'args': {key: document['parent_revision'][key] for key in ('revision_id', 'content_digest')}}
+    restored = writer.commit_timeline(project, timeline, _request_at(current, [restore]),
+                                     idempotency_key='restore-catalog')
+    assert restored['data']['canonical_document'] == document
