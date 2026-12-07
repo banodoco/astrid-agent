@@ -1,0 +1,294 @@
+name: 87-04 served Linux default-pack consumer proof
+on:
+  push:
+    branches: ['task/87/87-04']
+    paths: ['.github/workflows/proof-87-04-install.yml']
+permissions:
+  contents: read
+jobs:
+  installed:
+    if: github.repository == 'banodoco/astrid-agent'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CUDA_VISIBLE_DEVICES: ''
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: banodoco/astrid-app
+          ref: bf30631f044350cb0d787000d384cd15fe1775af
+          path: approved-app
+          persist-credentials: false
+      - name: Bind exact proof head and approved public inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = db29b9705ba4a6665ff860ffcb5137ce577bc10e
+          git merge-base --is-ancestor 45355b2abeff89b2d15484a4b5611c816b3260e0 HEAD
+          git merge-base --is-ancestor de377ea4eaedce359baba404822901f51cda3d20 HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/proof-87-04-install.yml
+          test "$(git -C approved-app rev-parse HEAD)" = bf30631f044350cb0d787000d384cd15fe1775af
+          test "$(git hash-object approved-app/public/install-manifest.json)" = c590846519017e295f616298ef541d754a2f19e5
+          test "$(git hash-object approved-app/public/install)" = ea31b6ddce7bfa7cddd9701b66db650568fb01e7
+          mkdir -p "$RUNNER_TEMP/87-04-receipts"
+          cp approved-app/public/install-manifest.json "$RUNNER_TEMP/87-04-receipts/approved-manifest.json"
+          printf 'proof=%s\napp=%s\nmanifest=%s\nwrapper=%s\n' "$GITHUB_SHA" bf30631f044350cb0d787000d384cd15fe1775af c590846519017e295f616298ef541d754a2f19e5 ea31b6ddce7bfa7cddd9701b66db650568fb01e7 | tee "$RUNNER_TEMP/87-04-receipts/inputs.txt"
+      - name: Fresh install, actual pack-host readiness, and real interrupted publication retry
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -u - <<'PY'
+          import json, os, signal, socket, subprocess, tempfile, time, urllib.request
+          from pathlib import Path
+
+          workspace = Path(os.environ["GITHUB_WORKSPACE"])
+          public = workspace / "approved-app" / "public"
+          manifest_file = public / "install-manifest.json"
+          approved = json.loads(manifest_file.read_text())
+          assert approved["agent"]["sha"] == "a2551e02d559eecd88e80ab78c466f5617828111"
+          assert approved["runtime"]["sha"] == "d4274c6be12eda6662d64c164490edc742fdda34"
+          assert approved["packs"]["astrid_motion"]["commit"] == "81dcf0b499217532140b3392b723b28575e6f7af"
+          assert approved["packs"]["astrid_motion"]["digest"] == "be6abd1feb9759eca56364c6a2ccded470977aaf965a8e208cdd4f1bedcf77cf"
+          expected = approved["packs"]["astrid_motion"]
+          out = Path(os.environ["RUNNER_TEMP"]) / "87-04-receipts"
+          temp = Path(tempfile.mkdtemp(prefix="87-04-", dir=os.environ["RUNNER_TEMP"]))
+          def read(path):
+              return json.loads(path.read_text(encoding="utf-8"))
+          def save(name, value):
+              (out / (name + ".json")).write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
+              print(name, json.dumps(value, sort_keys=True), flush=True)
+          def port():
+              with socket.socket() as sock:
+                  sock.bind(("127.0.0.1", 0))
+                  return sock.getsockname()[1]
+          def case(name):
+              root = temp / name
+              home = root / "home"
+              home.mkdir(parents=True, mode=0o700)
+              assert not list(home.iterdir()) and not (root / "prog").exists() and not (root / "data").exists()
+              for p in (root / "tmp", root / "xdg-runtime"):
+                  p.mkdir(mode=0o700)
+              # Fresh user state and no shared user-systemd manager. Actual product
+              # foreground Runtime fallback, not a simulated service/host.
+              env = {"PATH": "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+                     "HOME": str(home), "USERPROFILE": str(home),
+                     "LANG": "C.UTF-8", "TMPDIR": str(root / "tmp"),
+                     "XDG_DATA_HOME": str(home / ".local/share"),
+                     "XDG_STATE_HOME": str(home / ".local/state"),
+                     "XDG_CACHE_HOME": str(home / ".cache"),
+                     "XDG_CONFIG_HOME": str(home / ".config"),
+                     "XDG_RUNTIME_DIR": str(root / "xdg-runtime"),
+                     "DBUS_SESSION_BUS_ADDRESS": "unix:path=" + str(root / "xdg-runtime/no-session-bus"),
+                     "ASTRID_RUNTIME_DOOR_PORT": str(port()), "CUDA_VISIBLE_DEVICES": "",
+                     "PYTHONUNBUFFERED": "1"}
+              cmd = ["sh", str(public / "install"), "--manifest", str(manifest_file),
+                     "--root", str(root / "prog"), "--data-root", str(root / "data"),
+                     "--yes", "--no-browser"]
+              save(name + "-command", {"argv": cmd, "HOME": str(home), "door_port": env["ASTRID_RUNTIME_DOOR_PORT"]})
+              return root, env, cmd
+          def group(root):
+              return read(root / "home/Astrid/packs/.group.json")
+          def published(root):
+              # The live collection (not private staging) must match the write-ahead
+              # receipt, which was durably written before the canonical exchange.
+              # Neither a sleep nor a progress line alone authorizes the kill.
+              try:
+                  state = group(root)
+                  pack = root / "home/Astrid/packs/astrid_motion"
+                  pin = read(pack / "PIN")
+                  if not state["transaction_id"] or state["revision"] < 1:
+                      return None
+                  if pin["origin"] != "default" or pin["commit"] != expected["commit"] or pin["digest"] != expected["digest"]:
+                      return None
+                  if state["pins"]["astrid_motion"] != pin or "astrid_motion" not in state["admissions"]:
+                      return None
+                  for file in (root / "prog/versions").glob("*/default-packs.json"):
+                      receipt = read(file)
+                      pub = receipt["publication"]
+                      if (receipt["status"] in ("prepared", "applied")
+                          and pub["transaction_id"] == state["transaction_id"]
+                          and pub["revision"] == state["revision"]
+                          and pub["pins"]["astrid_motion"] == pin
+                          and receipt["collection"] == str(pack.parent)):
+                          return {"receipt": receipt, "group": state, "pin": pin, "receipt_path": str(file)}
+              except (OSError, ValueError, KeyError, TypeError):
+                  pass
+              return None
+          def install(root, env, cmd, label, interrupt=False):
+              log = out / (label + ".log")
+              observed = None
+              with log.open("wb") as stream:
+                  p = subprocess.Popen(cmd, cwd=root, env=env, stdin=subprocess.DEVNULL,
+                                       stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
+                  deadline = time.monotonic() + 1800
+                  try:
+                      while p.poll() is None:
+                          if observed is None:
+                              observed = published(root)
+                              if observed is not None:
+                                  if interrupt:
+                                      # Only signal the process group we just started, after
+                                      # observing the actual canonical publication.
+                                      assert p.poll() is None, "installer already exited before kill"
+                                      os.killpg(p.pid, signal.SIGKILL)
+                                      assert p.wait(timeout=30) == -signal.SIGKILL
+                                      save(label + "-publication-before-kill", observed)
+                                      save(label + "-exit", {"returncode": p.returncode, "signal": "SIGKILL", "pid": p.pid})
+                                      return p.returncode, observed
+                                  save(label + "-publication", observed)
+                          if time.monotonic() >= deadline:
+                              raise TimeoutError("public install exceeded bounded proof time")
+                          time.sleep(0.025)
+                      rc = p.wait()
+                      save(label + "-exit", {"returncode": rc, "pid": p.pid})
+                      assert not interrupt, "installer exited without observed post-publication SIGKILL"
+                      assert rc == 0, f"public install failed ({rc}); inspect retained log"
+                      return rc, observed
+                  finally:
+                      if p.poll() is None:
+                          os.killpg(p.pid, signal.SIGKILL)
+                          p.wait(timeout=30)
+                      print(log.read_text(errors="replace")[-12000:], flush=True)
+          def selected(root):
+              prog = root / "prog"
+              name = (prog / "current").read_text().strip()
+              folder = prog / "versions" / name
+              assert folder.resolve().parent == (prog / "versions").resolve()
+              record = read(folder / "version.json")
+              installed = read(folder / "manifest.json")
+              for k in ("release", "agent", "runtime", "packs"):
+                  assert installed[k] == approved[k], f"installed manifest differs: {k}"
+              assert Path(record["python"]).resolve().is_relative_to(folder.resolve())
+              assert Path(record["root"]).resolve() == folder.resolve()
+              return folder, record
+          def runtime(root, env, record, verb):
+              launch = {**env, **record["env"]}
+              launch.pop("ASTRID_INSTALLER_OPERATION_ID", None)
+              data = Path(record["env"]["ASTRID_RUNTIME_DATA_ROOT"])
+              assert data.is_relative_to(root)
+              return subprocess.run([record["python"], "-X", "utf8", "-I", "-m", "astrid_runtime",
+                                     verb, "--data-root", str(data), "--json"],
+                                    env=launch, cwd=root, capture_output=True, text=True, timeout=180)
+          def inspect(root, env, label, initial_publication=None):
+              folder, record = selected(root)
+              data = Path(record["env"]["ASTRID_RUNTIME_DATA_ROOT"])
+              assert data.is_relative_to(root)
+              # The installed launcher routes exactly the user's packs list command.
+              launcher = root / "prog/run-astrid"
+              result = subprocess.run([str(launcher), "packs", "list", "--json"], cwd=root,
+                                      env=env, capture_output=True, text=True, timeout=120)
+              (out / (label + "-packs.stderr")).write_text(result.stderr)
+              (out / (label + "-packs.json")).write_text(result.stdout)
+              assert result.returncode == 0, result.stderr
+              rows = json.loads(result.stdout)["packs"]
+              ids = [row["id"] for row in rows]
+              assert ids.count("astrid_motion") == 1, ids
+              assert len(ids) == len(set(ids)), ids
+              motion = next(row for row in rows if row["id"] == "astrid_motion")
+              assert motion["origin"] == "default", motion
+              # Read-only verification from the selected, noneditable installed Agent.
+              # No pack add, source checkout imports, or replacement product modules.
+              code = ("import json; from pathlib import Path; "
+                      "from astrid.core.pack.release_manifest import installed_release_manifest, verify_release_default; "
+                      "folder, manifest = installed_release_manifest(); "
+                      "path = Path.home() / 'Astrid' / 'packs' / 'astrid_motion'; "
+                      "print(json.dumps(verify_release_default(path, manifest['packs']['astrid_motion']), sort_keys=True))")
+              result = subprocess.run([record["python"], "-I", "-c", code], cwd=root,
+                                      env={**env, **record["env"]}, capture_output=True, text=True, timeout=120)
+              assert result.returncode == 0, result.stderr
+              (out / (label + "-verified-default.txt")).write_text(result.stdout)
+              status = runtime(root, env, record, "status")
+              (out / (label + "-runtime-status.json")).write_text(status.stdout)
+              assert status.returncode == 0, status.stderr
+              discovery = read(data / "runtime/discovery.json")
+              endpoint = "http://127.0.0.1:" + env["ASTRID_RUNTIME_DOOR_PORT"]
+              assert discovery["door_endpoint"] == endpoint, discovery
+              opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+              request = urllib.request.Request(endpoint + "/api/runtime/v1/health", headers={"Origin": "https://astrid.haus"})
+              with opener.open(request, timeout=10) as response:
+                  health = json.load(response)
+              save(label + "-health", health)
+              hosts = [s for s in health["services"] if s["name"] == "pack-host"]
+              assert health["status"] == "ok" and len(hosts) == 1 and hosts[0]["state"] == "running", hosts
+              assert health["runtime_instance_id"] == discovery["runtime_instance_id"]
+              assert (data / "runtime/generic-host.ready.json").is_file()
+              state = group(root)
+              pin = read(root / "home/Astrid/packs/astrid_motion/PIN")
+              assert state["pins"]["astrid_motion"] == pin
+              if initial_publication is not None:
+                  initial = initial_publication["group"]
+                  # Fresh normal install: the host must not publish the same pack again.
+                  assert (state["transaction_id"], state["revision"]) == (initial["transaction_id"], initial["revision"])
+              receipt = published(root)
+              assert receipt is not None, "installed collection lacks matching publication receipt"
+              save(label + "-final-publication", receipt)
+              save(label + "-result", {"agent": approved["agent"]["sha"], "runtime": approved["runtime"]["sha"],
+                                       "version_folder": str(folder), "pack_count": ids.count("astrid_motion"),
+                                       "pack_ids": ids, "host_state": hosts[0]["state"],
+                                       "transaction_id": state["transaction_id"], "revision": state["revision"]})
+          def logs(root, label):
+              # Preserve product installer and host logs from this case only.
+              candidates = list((root / "home/.local/state/astrid-runtime").rglob("*.log"))
+              for data in root.glob("data*"):
+                  if data.is_dir():
+                      candidates.extend((data / "runtime").rglob("*.log"))
+              duplicate = []
+              for i, log in enumerate(sorted(set(candidates))):
+                  if not log.is_file() or log.is_symlink() or not log.resolve().is_relative_to(root):
+                      continue
+                  content = log.read_text(errors="replace")
+                  (out / f"{label}-product-{i}-{log.name}").write_text(content[-250000:])
+                  if "duplicate pack id 'rendering'" in content.lower():
+                      duplicate.append(str(log))
+              assert not duplicate, duplicate
+          def cleanup(root, env, label):
+              # Drain the real selected Runtime through its own stop command;
+              # the runner is ephemeral and no other user/process is targeted.
+              if not (root / "prog/current").is_file():
+                  return
+              try:
+                  _, record = selected(root)
+                  data = Path(record["env"]["ASTRID_RUNTIME_DATA_ROOT"])
+                  if not (data / "runtime/discovery.json").is_file():
+                      return
+                  result = runtime(root, env, record, "down")
+                  save(label + "-down", {"returncode": result.returncode, "stdout": result.stdout, "stderr": result.stderr})
+                  assert result.returncode == 0, result.stderr
+              finally:
+                  logs(root, label)
+          normal, env, cmd = case("normal")
+          try:
+              _, observed = install(normal, env, cmd, "normal")
+              assert observed is not None, "live publication not observed during normal install"
+              inspect(normal, env, "normal", observed)
+          finally:
+              cleanup(normal, env, "normal")
+              logs(normal, "normal")
+          interrupted, env, cmd = case("interrupted")
+          try:
+              rc, publication = install(interrupted, env, cmd, "interrupted", interrupt=True)
+              assert rc == -signal.SIGKILL and publication is not None
+              # Same manifest, command and isolated home, program and data roots.
+              assert group(interrupted)["transaction_id"] == publication["group"]["transaction_id"]
+              _, _ = install(interrupted, env, cmd, "retry")
+              inspect(interrupted, env, "retry")
+              logs(interrupted, "retry")
+          finally:
+              cleanup(interrupted, env, "retry")
+              logs(interrupted, "retry")
+          print("PASS 87-04: fresh default, one astrid_motion, running pack host, real SIGKILL after publication, same-command retry with one pack.", flush=True)
+          PY
+      - name: Retain installed-proof receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: proof-87-04-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/87-04-receipts/
+          if-no-files-found: error
