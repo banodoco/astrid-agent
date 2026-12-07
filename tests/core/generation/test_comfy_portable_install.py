@@ -5,8 +5,11 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import re
 import shutil
+import subprocess
+import sys
 from dataclasses import FrozenInstanceError
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -354,6 +357,246 @@ def test_crash_after_rename_recovers_without_extracting_again(case, monkeypatch)
     assert result["resumed_from"] == "downloaded"
     assert case.fake.work_calls == (1, 1)
     assert read_journal(case)["phase"] == "complete"
+
+
+def _interrupt_initial_install(destination, pin, gpu, environ, consent, boundary):
+    """Run in a fresh process: os._exit deliberately bypasses every finally."""
+    destination = Path(destination)
+    metadata = destination / ".astrid-install"
+
+    def stop():
+        os._exit(73)
+
+    with pytest.MonkeyPatch.context() as patch:
+        if boundary == "destination_created":
+            mkdir = Path.mkdir
+
+            def interrupt(path, *args, **kwargs):
+                mkdir(path, *args, **kwargs)
+                if path == destination:
+                    stop()
+
+            patch.setattr(Path, "mkdir", interrupt)
+        elif boundary == "staging_created":
+            mkdtemp = portable.tempfile.mkdtemp
+
+            def interrupt(*args, **kwargs):
+                name = mkdtemp(*args, **kwargs)
+                if kwargs.get("prefix") == ".astrid-install-init-":
+                    stop()
+                return name
+
+            patch.setattr(portable.tempfile, "mkdtemp", interrupt)
+        elif boundary == "journal_temp_created":
+            mkstemp = portable.tempfile.mkstemp
+
+            def interrupt(*args, **kwargs):
+                fd, name = mkstemp(*args, **kwargs)
+                if kwargs.get("prefix") == ".journal.json.":
+                    stop()
+                return fd, name
+
+            patch.setattr(portable.tempfile, "mkstemp", interrupt)
+        elif boundary in ("before_journal_publish", "after_journal_publish"):
+            replace = os.replace
+
+            def interrupt(src, dst, *args, **kwargs):
+                journal = Path(dst).name == "journal.json"
+                if journal and boundary == "before_journal_publish":
+                    stop()
+                replace(src, dst, *args, **kwargs)
+                if journal:
+                    stop()
+
+            patch.setattr(os, "replace", interrupt)
+        elif boundary in ("before_metadata_publish", "metadata_published"):
+            rename = os.rename
+
+            def interrupt(src, dst, *args, **kwargs):
+                publishing = Path(dst) == metadata
+                if publishing and boundary == "before_metadata_publish":
+                    stop()
+                rename(src, dst, *args, **kwargs)
+                if publishing:
+                    stop()
+
+            patch.setattr(os, "rename", interrupt)
+        elif boundary == "lock_file_created":
+            open_file = os.open
+
+            def interrupt(path, flags, *args, **kwargs):
+                fd = open_file(path, flags, *args, **kwargs)
+                if (flags & os.O_CREAT and isinstance(path, (str, os.PathLike))
+                        and Path(path) == metadata / "lock"):
+                    stop()
+                return fd
+
+            patch.setattr(os, "open", interrupt)
+        elif boundary == "lock_acquired":
+            acquire = FileLock.acquire
+
+            def interrupt(lock, *args, **kwargs):
+                acquired = acquire(lock, *args, **kwargs)
+                if Path(lock.lock_file) == metadata / "lock":
+                    stop()
+                return acquired
+
+            patch.setattr(FileLock, "acquire", interrupt)
+        else:
+            raise AssertionError(f"Unknown interruption: {boundary}")
+
+        def unexpected(*args):
+            raise AssertionError("Initial publication must precede all transfer work.")
+
+        portable.install_portable(
+            destination, consent, pin=pin, gpu=gpu, environ=environ,
+            platform="win32", disk_usage=fake_disk_usage(30_000_000_000),
+            steps=portable.Steps(unexpected, unexpected, FakeSteps().missing),
+        )
+    raise AssertionError(f"Interruption not reached: {boundary}")
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    ["destination_created", "staging_created", "journal_temp_created",
+     "before_journal_publish", "after_journal_publish", "before_metadata_publish",
+     "metadata_published", "lock_file_created", "lock_acquired"],
+)
+def test_initial_transaction_survives_process_exit(tmp_path, case, boundary):
+    personal = case.machine.localappdata / "personal.txt"
+    personal.write_bytes(b"keep me")
+    payload = [str(case.destination), case.pin, case.kwargs["gpu"],
+               case.kwargs["environ"], case.consent, boundary]
+    child = subprocess.run(
+        [sys.executable, "-c",
+         "import json, sys; "
+         "from tests.core.generation.test_comfy_portable_install "
+         "import _interrupt_initial_install; "
+         "_interrupt_initial_install(*json.loads(sys.stdin.read()))"],
+        input=json.dumps(payload), text=True, capture_output=True, timeout=60,
+        cwd=Path(__file__).resolve().parents[3],
+    )
+    assert child.returncode == 73, (child.stdout, child.stderr)
+
+    published = boundary in ("metadata_published", "lock_file_created", "lock_acquired")
+    assert case.destination.is_dir()
+    assert not case.root.exists()
+    assert not case.archive.exists()
+    assert not case.staging.exists()
+    assert case.metadata.exists() == published
+    if published:
+        assert read_journal(case) == {
+            "schema": "astrid.comfy-install-journal.v1",
+            "offer_sha256": case.consent, "release": case.pin["release"],
+            "phase": "started", "renaming": False,
+        }
+    else:
+        assert not list(case.destination.iterdir())
+    if boundary in ("lock_file_created", "lock_acquired"):
+        assert (case.metadata / "lock").is_file()
+    else:
+        assert not (case.metadata / "lock").exists()
+
+    # Pre-publication remnants are separate from the destination. They are
+    # never used as authority or cleaned by the next transaction.
+    remnants = list(case.destination.parent.glob(".astrid-install-init-*"))
+    assert len(remnants) == (0 if published or boundary == "destination_created" else 1)
+    retained = {path: snapshot(path) for path in remnants}
+    before = snapshot(tmp_path)
+    offer = portable.build_offer(case.destination, **case.kwargs)
+    assert offer["status"] == "offered"
+    assert offer["state"] == ("ours" if published else "empty")
+    assert offer["offer_sha256"] == case.consent
+    assert offer["peak_bytes"] == portable.peak_bytes(case.pin["release"])
+    if published:
+        assert offer["resume"] == {"phase": "started", "done_bytes": 0}
+    assert snapshot(tmp_path) == before
+
+    result = apply(case)
+    assert result["status"] == "installed"
+    assert result["resumed_from"] == ("started" if published else None)
+    assert read_journal(case)["phase"] == "complete"
+    assert read_journal(case)["offer_sha256"] == case.consent
+    assert case.fake.work_calls == (1, 1)
+    assert case.fake.missing(case.root, case.pin) == []
+    assert personal.read_bytes() == b"keep me"
+    assert list(case.destination.parent.glob(".astrid-install-init-*")) == remnants
+    for path, contents in retained.items():
+        assert path.is_dir()
+        assert snapshot(path) == contents
+    before = snapshot(tmp_path)
+    assert apply(case)["status"] == "already_installed"
+    assert case.fake.work_calls == (1, 1)
+    assert snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("contents", ["empty", "lock_only", "unpublished_journal", "foreign_journal"])
+def test_unclaimed_initial_metadata_is_never_adopted(tmp_path, case, monkeypatch, contents):
+    case.metadata.mkdir(parents=True)
+    if contents == "lock_only":
+        (case.metadata / "lock").write_bytes(b"foreign lock")
+    elif contents == "unpublished_journal":
+        # Even a complete-looking temporary record is not a published journal.
+        (case.metadata / ".journal.json.foreign.tmp").write_text(json.dumps({
+            "schema": "astrid.comfy-install-journal.v1",
+            "offer_sha256": case.consent, "release": case.pin["release"],
+            "phase": "started", "renaming": False,
+        }), encoding="utf-8")
+    elif contents == "foreign_journal":
+        case.journal.write_text(json.dumps({"schema": "foreign"}), encoding="utf-8")
+    before = snapshot(tmp_path)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("A foreign directory must not acquire a lock or publish a journal.")
+
+    monkeypatch.setattr(portable, "FileLock", unexpected)
+    monkeypatch.setattr(portable, "_write_journal", unexpected)
+    offer = portable.build_offer(case.destination, **case.kwargs)
+    assert offer["status"] == "refused"
+    assert offer["state"] == "foreign"
+    assert offer["refusal"]["code"] == "destination_occupied"
+    assert offer["offer_sha256"] == case.consent
+    with pytest.raises(portable.PortableError) as caught:
+        apply(case)
+    assert caught.value.code == "destination_occupied"
+    assert snapshot(tmp_path) == before
+    assert case.fake.work_calls == (0, 0)
+
+
+@pytest.mark.parametrize("foreign", ["empty_metadata", "personal_file"])
+def test_foreign_content_appearing_during_initial_publication_is_preserved(
+    tmp_path, case, monkeypatch, foreign,
+):
+    write = portable._write_journal
+
+    def introduce_foreign(path, record):
+        write(path, record)
+        if foreign == "empty_metadata":
+            case.metadata.mkdir()
+        else:
+            (case.destination / "personal.txt").write_bytes(b"foreign contents")
+
+    monkeypatch.setattr(portable, "_write_journal", introduce_foreign)
+    with pytest.raises(portable.PortableError) as caught:
+        apply(case)
+    assert caught.value.code == "destination_changed"
+    assert not case.journal.exists()
+    assert not (case.metadata / "lock").exists()
+    assert not case.root.exists()
+    assert case.fake.work_calls == (0, 0)
+    if foreign == "empty_metadata":
+        assert case.metadata.is_dir()
+        assert not list(case.metadata.iterdir())
+    else:
+        assert (case.destination / "personal.txt").read_bytes() == b"foreign contents"
+        assert not case.metadata.exists()
+    assert portable.destination_state(case.destination) == "foreign"
+    before = snapshot(tmp_path)
+    with pytest.raises(portable.PortableError) as caught:
+        apply(case)
+    assert caught.value.code == "destination_occupied"
+    assert snapshot(tmp_path) == before
+    assert case.fake.work_calls == (0, 0)
 
 
 def test_held_filelock_refuses_another_installer(case):

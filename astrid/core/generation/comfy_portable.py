@@ -285,6 +285,7 @@ def default_destination(environ, platform):
 
 
 def destination_state(destination):
+    """An incomplete or absent journal never establishes destination ownership."""
     destination = Path(destination)
     if destination.is_symlink():
         return "foreign"
@@ -489,6 +490,52 @@ def _preserve_broken(root):
         stamp += timedelta(seconds=1)
 
 
+def _publish_initial_journal(destination, release, consent, disk_usage):
+    """Make the journal visible with its metadata directory, never before it.
+
+    A stopped process can leave an empty destination or a private sibling
+    staging directory. Neither requires claiming an unjournaled directory.
+    Only a complete, consent-bound journal is published into the destination.
+    """
+    destination.mkdir(parents=True, exist_ok=True)
+    metadata = destination / ".astrid-install"
+    _check_layout(destination, release)
+    if destination_state(destination) != "empty":
+        raise PortableError("destination_changed", "The destination is no longer empty.")
+
+    needed = peak_bytes(release)
+    free = disk_usage(destination).free
+    if free < needed:
+        raise PortableError(
+            "insufficient_space",
+            f"Only {free} bytes are free; {needed} bytes are needed at the peak.",
+        )
+    # Stage beside the destination, on the same filesystem, not inside it.
+    # An interrupted stage is never consulted or removed by a later attempt.
+    staged = Path(tempfile.mkdtemp(prefix=".astrid-install-init-", dir=destination.parent))
+    journal = {
+        "schema": _JOURNAL_SCHEMA, "offer_sha256": consent,
+        "release": copy.deepcopy(release), "phase": "started", "renaming": False,
+    }
+    _write_journal(staged / "journal.json", journal)
+    _check_layout(destination, release)
+    if destination_state(destination) != "empty":
+        raise PortableError(
+            "destination_changed",
+            f"The destination is no longer empty. Unpublished metadata was kept at {staged}.",
+        )
+    try:
+        # Windows rename refuses an existing target (unlike replace). The
+        # empty-destination check also refuses any pre-existing metadata.
+        os.rename(staged, metadata)
+    except OSError as exc:
+        raise PortableError(
+            "destination_changed",
+            f"Could not publish initial install metadata; it was kept at {staged}: {exc}",
+        ) from exc
+    return journal
+
+
 def install_portable(destination, consent, *, pin=None, steps, platform=None, gpu=None,
                      disk_usage=shutil.disk_usage, environ=None, progress=None) -> InstallResult:
     """Apply one exact offer, resuming only work owned by its destination journal."""
@@ -544,10 +591,12 @@ def install_portable(destination, consent, *, pin=None, steps, platform=None, gp
                 f"Only {free} bytes are free; {needed} bytes are needed at the peak.",
             )
 
-    # Recheck before taking custody of a destination which had no journal.
-    if journal is None and destination_state(destination) not in ("absent", "empty"):
-        raise PortableError("destination_changed")
-    metadata.mkdir(parents=True, exist_ok=True)
+    # Publish a complete initial journal before creating the destination's
+    # lock. A retry never opens a lock inside an unowned metadata directory.
+    if journal is None:
+        if destination_state(destination) not in ("absent", "empty"):
+            raise PortableError("destination_changed")
+        journal = _publish_initial_journal(destination, release, consent, disk_usage)
     lock = FileLock(str(metadata / "lock"), timeout=0)
     try:
         lock.acquire()
@@ -558,12 +607,12 @@ def install_portable(destination, consent, *, pin=None, steps, platform=None, gp
         locked_journal = _read_journal(destination)
         _validate_journal(locked_journal, offer, release)
         _check_final_root(locked_journal, root, staged_root, pin, steps)
-        if journal is not None and locked_journal is None:
+        if locked_journal is None:
             raise PortableError("destination_changed", "The install journal disappeared.")
         journal = locked_journal
         # The pre-lock preview is not authority for a different retained
         # archive or journal phase. Recompute under custody before any
-        # journal publication, preservation rename, cleanup or transfer.
+        # journal advance, preservation rename, cleanup or transfer.
         _, needed = _work_bytes(destination, pin, journal, missing=steps.missing)
         if journal is not None and journal["phase"] == "complete" and needed == 0:
             return result("already_installed")
@@ -573,13 +622,6 @@ def install_portable(destination, consent, *, pin=None, steps, platform=None, gp
                 "insufficient_space",
                 f"Only {free} bytes are free; {needed} bytes are needed at the peak.",
             )
-        if journal is None:
-            journal = {
-                "schema": _JOURNAL_SCHEMA, "offer_sha256": consent,
-                "release": copy.deepcopy(release), "phase": "started", "renaming": False,
-            }
-            _write_journal(journal_path, journal)
-
         def advance(phase, *, renaming=False):
             nonlocal journal
             record = {**journal, "phase": phase, "renaming": renaming}
