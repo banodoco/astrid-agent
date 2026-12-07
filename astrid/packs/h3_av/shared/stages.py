@@ -34,12 +34,9 @@ def stable_digest(value: Any) -> str:
 
 
 def _authoritative_source_asset_id(request: Any) -> str | None:
-    """Return the source baseline asset without projecting v1 keys onto v2."""
+    """Return the single timeline video asset that baselines the job, if any."""
 
     value = request.value
-    if value.get("version") != 2:
-        source = value["source"]
-        return None if source is None else str(source["asset"])
     videos = [
         item
         for item in value["media"]
@@ -259,16 +256,6 @@ def _resolved_job_view(preparation: Mapping[str, Any], compilation: Mapping[str,
             tag_bindings.append({"tag": soundtrack["tag"], "occurrence": row["occurrence"],
                                  "modality": "audio", "soundtrack": True,
                                  "port": soundtrack["port"], "for": declared.get("for")})
-    # The captured continuation reference workflow has two image slots.
-    # Its compiler binds both, duplicating the first when only one is supplied.
-    # Unlike the native builder it does not emit a conditioning row list.
-    workflow_inputs = compilation.get("workflow_inputs", {})
-    if isinstance(continuation, Mapping) and "reference_0" in workflow_inputs and "reference_1" in workflow_inputs:
-        images = [row for row in job["conditioning"] if row["modality"] == "image"]
-        for index, declared in enumerate((images[0], images[-1])):
-            tag_bindings.append({"tag": f"<Picture {index + 1}>", "occurrence": declared["occurrence"],
-                                 "modality": "image", "soundtrack": False,
-                                 "port": f"ref_images.ref_image_{index}", "for": declared.get("for")})
     from .contributions import selected_provider_metadata, snapshot_from_job
     snapshot = snapshot_from_job(job)
     requested_grants = []
@@ -373,11 +360,10 @@ def materialize_file_map(request: H3Request, files: Mapping[str, Any], destinati
     paths: dict[str, str] = {}
     identities: list[dict[str, Any]] = []
     asset_ids = list(_asset_ids(request))
-    if request.value.get("version") == 2:
-        for item in request.value["media"]:
-            alias = f"h3-original:{item['occurrence_id']}"
-            if item.get("role") == "timeline" and item.get("modality") == "video" and alias in files:
-                asset_ids.append(alias)
+    for item in request.value["media"]:
+        alias = f"h3-original:{item['occurrence_id']}"
+        if item.get("role") == "timeline" and item.get("modality") == "video" and alias in files:
+            asset_ids.append(alias)
     for asset_id in dict.fromkeys(asset_ids):
         value = files.get(asset_id)
         if not isinstance(value, str) or not value:
@@ -413,10 +399,9 @@ def compile_stages(request: H3Request, files: Mapping[str, Any], destination: Pa
             previous = load_build_state(destination.parent)
             identities = previous["preparation"]["input_assets"]
             expected_ids = list(_asset_ids(request))
-            if request.value.get("version") == 2:
-                expected_ids.extend(f"h3-original:{item['occurrence_id']}" for item in request.value["media"]
-                                    if item.get("role") == "timeline" and item.get("modality") == "video"
-                                    and f"h3-original:{item['occurrence_id']}" in files)
+            expected_ids.extend(f"h3-original:{item['occurrence_id']}" for item in request.value["media"]
+                                if item.get("role") == "timeline" and item.get("modality") == "video"
+                                and f"h3-original:{item['occurrence_id']}" in files)
             same_inputs = {row["asset"] for row in identities} == set(expected_ids) and all(
                 isinstance(files.get(row["asset"]), str)
                 and _file_sha256(Path(files[row["asset"]]).expanduser().resolve(strict=True)) == row["sha256"]
@@ -574,10 +559,9 @@ def load_build_state(directory: Path, *, execution_context: Mapping[str, Any] | 
         if execution_context is not None:
             state["verified_build_commitment"] = verify_build_execution_context(
                 state, execution_context, compilation=compilation)
-    if preparation["request"].get("version") == 2:
-        preparation["request"] = read_prepared_request(
-            preparation["request"], preparation["request_digest"], require_normalized_v2=True,
-        ).value
+    preparation["request"] = read_prepared_request(
+        preparation["request"], preparation["request_digest"]
+    ).value
     return {**state, "request_object": request}
 
 

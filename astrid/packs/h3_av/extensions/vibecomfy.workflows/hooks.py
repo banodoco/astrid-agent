@@ -469,15 +469,16 @@ def after_outputs(job_dir, inputs, files, outputs, *, engine=None, execution_con
     if "local_admission" in compilation:
         verification["local_admission"] = evidence["local_admission"] = compilation["local_admission"]
     facts.write_json_atomic(work / "verify.json", verification)
-    _continuation_take(work, preparation["intent"], composition, facts)
+    _continuation_take(work, preparation, composition, facts)
     return _SettledOutputs([composition["candidate"]["path"]], evidence,
                            build_commitments={commitment["output_role"]: commitment})
 
 
-def _continuation_take(work, request, composition, facts) -> None:
+def _continuation_take(work, preparation, composition, facts) -> None:
     """Record the verified continuation's range or its derivation error."""
     take = _shared("take")
-    if not take.is_continuation(request):
+    job, request = preparation.get("job"), preparation["intent"]
+    if not isinstance(job, Mapping) or not take.is_continuation(job):
         return
     candidate = Path(composition["candidate"]["path"])
     mode = take.lead_in_of(request)

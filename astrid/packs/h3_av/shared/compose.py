@@ -21,7 +21,6 @@ from .timing import (
     ContinuationTiming,
     ContinuationTimingError,
     plan_continuation,
-    plan_from_preparation,
 )
 
 
@@ -178,20 +177,11 @@ def _audio_coverage(path: Path) -> dict[str, Any]:
 
 
 def _has_continuation_video(preparation: Mapping[str, Any]) -> bool:
+    """A prefix sampled through its own context; full-canvas prefixes compose as timelines."""
+    from .generation import prefix_arrangement
+
     job = preparation.get("job")
-    if isinstance(job, Mapping):
-        video = [row for row in job.get("placed", ()) if row.get("stream") == "video"]
-        return (len(video) == 1 and video[0].get("modality") == "video"
-                and not any(row.get("stream") == "video" and row.get("action") == "generate"
-                            for row in job.get("grants", ()))
-                and video[0].get("source_offset") == 0
-                and video[0]["interval"][0] == 0
-                and video[0]["interval"][1] < job["canvas"]["frames"])
-    request = preparation.get("request", {})
-    return (isinstance(request, Mapping) and request.get("version") == 2
-            and bool(request.get("continuation"))
-            and any(item.get("role") == "timeline" and item.get("modality") == "video"
-                    for item in request.get("media", [])))
+    return isinstance(job, Mapping) and prefix_arrangement(job) == "context"
 
 
 def _has_editable_timeline(preparation: Mapping[str, Any]) -> bool:
@@ -205,9 +195,6 @@ def _has_editable_timeline(preparation: Mapping[str, Any]) -> bool:
 
 def _continuation_timing(preparation: Mapping[str, Any]) -> ContinuationTiming | None:
     try:
-        timing = plan_from_preparation(preparation)
-        if timing is not None:
-            return timing
         request = preparation.get("request")
         schedule = preparation.get("mask_schedule")
         if (
@@ -226,12 +213,12 @@ def _continuation_timing(preparation: Mapping[str, Any]) -> ContinuationTiming |
         ]
         if len(videos) != 1:
             raise ContinuationTimingError(
-                "continuation=true requires exactly one video timeline; remove extra video timelines."
+                "a prefix continuation requires exactly one video timeline; remove extra video timelines."
             )
         source_range = videos[0].get("range")
         if not isinstance(source_range, list) or len(source_range) != 2:
             raise ContinuationTimingError(
-                "continuation=true requires media[].range=[start, end] for its video timeline."
+                "a prefix continuation requires media[].range=[start, end] for its video timeline."
             )
         return plan_continuation(
             source_end=float(source_range[1]) - float(source_range[0]),
@@ -245,8 +232,6 @@ def _is_source_free_generation(preparation: Mapping[str, Any]) -> bool:
     request = preparation.get("request")
     if not isinstance(request, Mapping):
         return False
-    if request.get("operation") == "generate":
-        return True
     schedule = preparation.get("mask_schedule")
     return (
         request.get("version") == 2
@@ -257,10 +242,7 @@ def _is_source_free_generation(preparation: Mapping[str, Any]) -> bool:
 
 
 def _generation_duration(preparation: Mapping[str, Any]) -> float:
-    request = preparation["request"]
-    if request.get("version") == 2:
-        return float(request["duration"])
-    return float(request["output"]["duration"])
+    return float(preparation["request"]["duration"])
 
 
 def _require_decoded_video_size(video: Mapping[str, Any], *, role: str) -> None:
@@ -348,13 +330,11 @@ def _validate_generated_coverage(
             "H3 continuation produced no net new frames "
             f"({video['frames']} observed, {timing.source_frames} source)"
         )
-    # Native assembly returns exactly the requested timeline. Retain the
-    # bounded captured-capacity stand-in until captured workflows retire in
-    # CC-7d; both contracts trim to the same requested delivery.
-    if video["frames"] not in {timing.requested_output_frames, timing.expected_graph_output_frames}:
+    # Native assembly returns exactly the requested timeline.
+    if video["frames"] != timing.requested_output_frames:
         raise CompositionError(
             "H3 continuation frame coverage does not match the compiled raw/context plan: "
-            f"observed {video['frames']}, expected {timing.expected_graph_output_frames}"
+            f"observed {video['frames']}, expected {timing.requested_output_frames}"
         )
     tolerance = 1.0 / timing.fps
     expected_audio_duration = video["frames"] / timing.fps
@@ -433,10 +413,6 @@ def _validate_candidate_coverage(
 
 def _source_offset(preparation: Mapping[str, Any]) -> float:
     request = preparation.get("request")
-    source = request.get("source") if isinstance(request, Mapping) else None
-    value = source.get("range") if isinstance(source, Mapping) else None
-    if isinstance(value, (list, tuple)) and len(value) == 2:
-        return float(value[0])
     if isinstance(request, Mapping) and request.get("version") == 2:
         for item in request.get("media", []):
             if (
@@ -2118,6 +2094,8 @@ def compose_candidate(
     if preparation.get("status") != "prepared":
         raise CompositionError("preparation is not ready")
     _guard_unprepared_static_permissions(preparation)
+    if not isinstance(preparation.get("request"), Mapping) or preparation["request"].get("version") != 2:
+        raise CompositionError("preparation request must be a request v2 document")
     generated_path = Path(generated).expanduser().resolve()
     if not generated_path.is_file():
         raise CompositionError(f"generated candidate does not exist: {generated_path}")

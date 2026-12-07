@@ -73,7 +73,7 @@ def test_h3_contribution_build_and_after_outputs_end_to_end(tmp_path):
 
     hooks = entries.entry_hooks(entry)
     assert set(hooks) == {"build", "after_outputs"}
-    generated = _video(tmp_path / "generated.mp4", seconds=4.5)
+    generated = _video(tmp_path / "generated.mp4", seconds=4)  # exactly the 96 requested frames
     calls = []
 
     class Local:
@@ -127,7 +127,7 @@ def test_the_run_actions_after_outputs_spec_composes_the_candidate(tmp_path):
                        "execution_context": _admitted_context(built["transport"].build_commitment)})
     run = importlib.import_module("astrid.packs.vibecomfy.actions.run.run")
     after_outputs = run._after_outputs(spec)
-    generated = _video(tmp_path / "generated.mp4", seconds=4.5)
+    generated = _video(tmp_path / "generated.mp4", seconds=4)  # exactly the 96 requested frames
     produced = after_outputs([generated])
     assert Path(produced[0]).is_file() and Path(produced[0]) != generated
     evidence = produced.producer_evidence
@@ -158,7 +158,7 @@ def test_settled_hook_refuses_same_digest_resolved_view_corruption(tmp_path):
     spec = json.dumps({"entry": "h3", "job_dir": str(job_dir),
                        "inputs": job["inputs"], "files": job["files"], "execution_context": context})
     run = importlib.import_module("astrid.packs.vibecomfy.actions.run.run")
-    generated = _video(tmp_path / "generated.mp4", seconds=4.5)
+    generated = _video(tmp_path / "generated.mp4", seconds=4)  # exactly the 96 requested frames
     with pytest.raises(ValueError, match="admitted build commitment"):
         run._after_outputs(spec)([generated])
 
@@ -265,7 +265,7 @@ def test_managed_settlement_readback_keeps_exact_resolved_view_after_scratch_rem
                        "inputs": job["inputs"], "files": job["files"], "execution_context": context})
     run = importlib.import_module("astrid.packs.vibecomfy.actions.run.run")
     after_outputs = run._after_outputs(spec)
-    generated = _video(tmp_path / "generated.mp4", seconds=4.5)
+    generated = _video(tmp_path / "generated.mp4", seconds=4)  # exactly the 96 requested frames
     producer_root = tmp_path / "producer"
     payload = _managed_payload(producer_root)
     payload["evidence"]["producer"]["secret"] = "SENSITIVE_SENTINEL"

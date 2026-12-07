@@ -509,9 +509,9 @@ def test_unbound_v2_fields_are_refused(key):
         normalize_request(raw)
 
 
-def _size_request(*, output=None, continuation=False):
-    request = {"version": 2, "prompt": "A scene", "duration": 5, "media": [],
-               "settings": {}, "continuation": continuation}
+def _size_request(*, output=None, media=None):
+    request = {"version": 2, "prompt": "A scene", "duration": 5, "media": media or [],
+               "settings": {}}
     if output is not None:
         request["output"] = output
     return request
@@ -544,7 +544,7 @@ def test_native_output_size_default_identity_and_readback():
     assert implicit.value == explicit.value
     assert implicit.digest == explicit.digest
     assert implicit.digest != smaller.digest
-    restored = read_prepared_request(smaller.value, smaller.digest, require_normalized_v2=True)
+    restored = read_prepared_request(smaller.value, smaller.digest)
     assert restored.value["canvas"] == {"width": 512, "height": 288}
     prepared = prepare.prepare_request(smaller)
     assert (prepared["media"]["width"], prepared["media"]["height"]) == (512, 288)
@@ -559,9 +559,14 @@ def test_native_output_size_default_identity_and_readback():
     assert inputs.canvas == {"width": 512, "height": 288, "frames": 124}
 
 
-def test_native_continuation_refuses_nondefault_size_from_lowering_limit():
-    with pytest.raises(NativeV2Error, match="continuation_canvas"):
-        normalize_v2(_size_request(output={"size": [512, 288]}, continuation=True))
+def test_native_continuation_canvas_follows_output_size():
+    """A prefix continuation is not limited to the old fixed continuation canvas."""
+    prefix = [{"asset": "source.mp4", "role": "timeline", "modality": "video",
+               "at": {"frame": 0}, "range": [0, 2]}]
+    request = normalize_v2(_size_request(output={"size": [512, 288]}, media=prefix))
+    assert request.value["canvas"] == {"width": 512, "height": 288}
+    with pytest.raises(NativeV2Error, match="continuation is not a request field"):
+        normalize_v2({**_size_request(output={"size": [512, 288]}, media=prefix), "continuation": True})
 
 
 def test_legacy_persisted_canvas_override_cannot_change_request_identity():
@@ -570,7 +575,7 @@ def test_legacy_persisted_canvas_override_cannot_change_request_identity():
     normalized = normalize_v2(_size_request())
     legacy = dict(normalized.value)
     del legacy["canvas"]
-    restored = read_prepared_request(legacy, normalized.digest, require_normalized_v2=True)
+    restored = read_prepared_request(legacy, normalized.digest)
     with pytest.raises(prepare.PreparationError, match="cannot override the normalized request canvas"):
         prepare.prepare_request(restored, width=512, height=288)
     prepared = prepare.prepare_request(restored, width=DEFAULT_SIZE[0], height=DEFAULT_SIZE[1])

@@ -19,7 +19,7 @@ def _parser() -> argparse.ArgumentParser:
         ("edit", "Write a validated request spec"),
     ):
         sub = commands.add_parser(name, help=description, description=description)
-        sub.add_argument("--spec", type=Path, help="existing v1/v2 JSON or YAML request")
+        sub.add_argument("--spec", type=Path, help="existing request v2 JSON or YAML document")
         sub.add_argument("--prompt", help="generation prompt, or replacement prompt when editing a spec")
         sub.add_argument("--duration", type=float, help="output duration in seconds")
         sub.add_argument("--reference", help="image asset identifier for a new generation spec")
@@ -31,7 +31,7 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _document(args: argparse.Namespace, parser: argparse.ArgumentParser) -> dict[str, Any]:
-    from .shared.request import _object, load_request_document
+    from .shared.request import load_request_document
 
     if args.spec:
         if args.reference is not None:
@@ -41,17 +41,9 @@ def _document(args: argparse.Namespace, parser: argparse.ArgumentParser) -> dict
         raw = load_request_document(args.spec)
         if args.command == "edit":
             if args.prompt is not None:
-                if raw.get("version") == 2:
-                    raw["prompt"] = args.prompt
-                else:
-                    raw["content"] = _object(raw.get("content", {}), "content") or {}
-                    raw["content"]["prompt"] = args.prompt
+                raw["prompt"] = args.prompt
             if args.duration is not None:
-                if raw.get("version") == 2:
-                    raw["duration"] = args.duration
-                else:
-                    raw["output"] = _object(raw.get("output", {}), "output") or {}
-                    raw["output"]["duration"] = args.duration
+                raw["duration"] = args.duration
         return raw
     if args.prompt is None or args.duration is None or args.reference is None:
         parser.error("provide --spec or --prompt, --duration and --reference")
@@ -86,7 +78,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         document = _document(args, parser)
         request = normalize_request(document)
-        native_stills = request.value.get("version") == 2 and any(
+        native_stills = any(
             item.get("role") == "timeline" and item.get("modality") == "image"
             for item in request.value["media"])
         if native_stills:

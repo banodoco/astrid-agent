@@ -144,9 +144,7 @@ remain required.
 Native models are now admitted as pins, rather than only as filenames.
 `generation.select_native_model_pins` is the single pure selection authority for
 snapshot preparation and the native builder. It receives the selected job and
-host lock values; it performs no I/O or discovery. For the retained captured compatibility path, preparation
-reads the existing native bundle with the existing bundle loader and supplies its
-already-pinned inventory as data to this same helper. The selected built-in
+host lock values; it performs no I/O or discovery. The selected built-in
 `h3_av.settings` contribution carries those model rows in the one snapshot, using
 the emitted graph's existing `name`, `url`, `subdir`, `sha256`, `size_bytes` and
 optional `hf_revision` fields. Provider-declared model requirements retain their
@@ -154,19 +152,17 @@ schema-validated repository/revision identity. Both are selected-only requiremen
 covered by the same snapshot digest. Compilation refuses native lock drift.
 
 The native settings fields also bind `runtime` (the existing worker contract),
-`workflow_sources` (relative source names and SHA256 of the native builder/compiler
-and any selected captured bundle), and `host_lock_identity`. The latter is a
+`workflow_sources` (relative source names and SHA256 of the native builder and
+compiler), and `host_lock_identity`. The latter is a
 separate selected-only provenance view keyed by graph-selected model destination,
 carrying the host lock repository, revision, path, SHA256, byte size and optional
-URL. It never fills in the graph's missing SHA or size: captured continuation
-assets retain their original null fields. A selected model absent from the host
+URL. It never fills in the graph's missing SHA or size. A selected model absent from the host
 lock has null host provenance and continues to admit when still absent; this is
 an explicit limit, not proof of its asset bytes. Unused host models are excluded.
 
 Before graph emission, compilation compares these frozen identities with current
 host facts and selected source bytes, then reconciles actual graph node references,
-used class names, model inventory and worker contract. Captured graphs are checked
-again before their snapshot claims are sealed. Refusals name the claimed and actual
+used class names, model inventory and worker contract. Refusals name the claimed and actual
 values and require preparation again. Remote envelope v2 restores this same snapshot
 and applies the same checks without importing or re-admitting providers.
 
@@ -241,18 +237,26 @@ cover the native kept video intervals on the prepared 24 fps / 48 kHz clocks.
 
 | Recipe | Native arrangement and graph boundary | Timing contract |
 | --- | --- | --- |
-| `continuation` | ExistingVideoMaskedContext at frame zero, then AssembleExtension | Prefix at zero, source trim starting at its origin, then a generated suffix; context 39 + 51k frames. |
+| `continuation` | ExistingVideoMaskedContext at frame zero, then AssembleExtension; a prefix that keeps no source audio uses the full-canvas still binder instead | Prefix at zero from any source offset, then a generated suffix; context 39 + 51k frames. |
 | `bridge` | MaskedAVBridge and AssembleBridgeAudio | Two kept owners at the output endpoints; one shared 39 + 51k frame context count and a nonempty gap; sampled length 5 + 17k. |
 | `insert` | ExistingVideoMaskedContext at a nonzero offset, then AssembleInterior | Positive interior offset on the 51-frame lattice; generated time on both sides; no implicit snapping. |
 
 For example, a 141-frame bridge can keep frames [0, 39) and [102, 141),
 generating 63 frames between them. A 141-frame insert can keep [51, 90),
-generating on both sides. The existing
-`continuation` recipe retains its explicit compatibility flag so existing
-callers can still request the three captured cases retained by the Release 17
-Lead: silent sources, whole-timeline all-channel audio regeneration without
-guides, and a nonzero source-origin offset. Native-only requests use placement
-selection; the captured flag is not a new arrangement selector.
+generating on both sides. A continuation has no request flag: a video timeline
+at frame 0 that ends before `duration` is continued. Prefix continuation
+handles four source cases natively:
+
+- A nonzero source offset (`range` starting after 0) is read from that time on
+  both streams; the context loader seeks to it.
+- A source that is not 48 kHz is conformed to 48 kHz by preparation (build and
+  native-still planning); the prefix context then restores the conformed PCM.
+- A silent source, or a whole-timeline all-channel audio regeneration without
+  guides, keeps no prefix PCM. Such a prefix samples the full canvas through the
+  still binder: a per-frame video mask keeps the prefix pictures and the whole
+  soundtrack is generated. Character Swap needs the prefix context and refuses it.
+- Partial-strength, channel or guided audio grants over a prefix are refused;
+  edit the prefix first and continue the result in a second job.
 
 The `guided-end` and `soft-keyframe` timed-guide recipes and `role: guide`
 capability status are handled by Plan 68 CC-12. Their CPU proof covers admission

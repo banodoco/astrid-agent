@@ -1,6 +1,4 @@
-"""CPU intent view, including the fenced ordered-v1 planner dependencies.
-
-Lead #7253564917 retains ordered v1 until Plan 107 supplies v2 ordering.
+"""CPU intent view of a normalized request v2 document.
 
 The typed input below is an adapter to that validation path, not another JSON
 request grammar. It describes intent and ordered dependencies, never GPU proof.
@@ -200,7 +198,7 @@ def _normalize_spec(
             "input",
             "Canonical input must be a typed H3Spec",
             "spec",
-            "Import a v1/v2 request or construct H3Spec",
+            "Import a request v2 document or construct H3Spec",
         )
     if spec.source is not None and not isinstance(spec.source, Source):
         _fail(
@@ -463,14 +461,13 @@ def _normalize_spec(
         "duration": spec.duration,
         "media": media,
         "settings": dict(spec.settings),
-        "continuation": bool(generators and generators[0].op == "extend"),
     }
     request = normalize_request(document, asset_modalities=modalities)
     if request_document is not None:
         request_document.update(json_times(document))
     result = _from_v2(request)
     return replace(result, prompt=spec.prompt, refs=spec.refs if spec.allow_v2_audio_regeneration else result.refs,
-                   allow_v2_audio_regeneration=spec.allow_v2_audio_regeneration)  # v1's prompt bytes remain significant.
+                   allow_v2_audio_regeneration=spec.allow_v2_audio_regeneration)  # The authored prompt bytes remain significant.
 
 
 def normalize_spec(spec: H3Spec, *, asset_modalities: Mapping[str, str] | None = None) -> H3Spec:
@@ -484,7 +481,7 @@ def normalize_spec(spec: H3Spec, *, asset_modalities: Mapping[str, str] | None =
             "invalid",
             str(exc),
             "spec",
-            "Correct the declared fields using the v1/v2 request contract",
+            "Correct the declared fields using the request v2 contract",
         )
 
 
@@ -528,8 +525,6 @@ def sampling_request(request: H3Request, index: int, *, previous_verified_output
     from .request_v2 import _identity_value
 
     document = sampling_request_document(request, index, previous_verified_output=previous_verified_output)
-    if request.value.get("version") != 2:
-        return normalize_request(document)
     document.pop("_derived_pass_view", None)
     derived = normalize_request(document)
     parent = {item["occurrence_id"]: item for item in request.value["media"]}
@@ -670,7 +665,8 @@ def _from_v2(request: H3Request) -> H3Spec:
         ops = [
             Operation("generate", (Fraction(0), _fraction(value["duration"], "duration")), refs=tuple(names.values()), stream="av")
         ]
-    elif value["continuation"]:
+    elif source.modality == "video" and source.range[1] - source.range[0] < _fraction(value["duration"], "duration"):
+        # A video at frame 0 that ends before duration is continued after it.
         if any(op.op != "preserve" for op in ops):
             _fail(
                 "unsupported_op",
@@ -701,110 +697,11 @@ def _from_v2(request: H3Request) -> H3Spec:
 def canonical_spec(
     request: H3Request, *, asset_modalities: Mapping[str, str] | None = None
 ) -> H3Spec:
-    """Import normalized legacy intent; never replace its schema or digest."""
+    """Import normalized v2 intent; never replace its schema or digest."""
+    if request.value.get("version") != 2:
+        _fail("version", "Unsupported request version", "version", "Normalize a request v2 document")
     try:
-        if request.value.get("version") == 2:
-            return normalize_spec(_from_v2(request), asset_modalities=asset_modalities)
-        value = request.value
-        if value.get("version") != 1:
-            _fail(
-                "version", "Unsupported request version", "version", "Normalize a v1 or v2 request"
-            )
-        source = (
-            Source(value["source"]["asset"], tuple(value["source"]["range"]))
-            if value["source"]
-            else None
-        )
-        refs: list[Reference] = []
-        for ref in value["references"]:
-            if ref["purpose"] != "appearance":
-                _fail(
-                    "unsupported_reference",
-                    "Only appearance image references are equivalent",
-                    "references",
-                    "Use untimed appearance references",
-                )
-            refs.append(Reference(f"ref-{len(refs) + 1}", ref["asset"]))
-        regions: list[Region] = []
-        ops: list[Operation] = []
-        for stream in ("video", "audio"):
-            for change in value["changes"][stream]:
-                if set(change) - ({"during", "action", "area", "mask_asset"} if stream == "video"
-                                  else {"during", "action"}):
-                    _fail(
-                        "unsupported_op",
-                        "These v1 edit fields are unavailable; rewrite the request as request v2",
-                        "changes",
-                        "Use static video permissions or whole-stream preservation",
-                    )
-                area = change.get("area", {})
-                mask = {"asset" if key == "mask_asset" else key: val for key, val in area.items()}
-                if "mask_asset" in change:
-                    mask = {"asset": change["mask_asset"]}
-                region = _region(mask, regions) if stream == "video" else None
-                ops.append(
-                    Operation(
-                        "preserve" if change["action"] == "preserve" else "regenerate",
-                        (Fraction(change["during"][0]), Fraction(change["during"][1])),
-                        region,
-                        tuple(ref.name for ref in refs) if change["action"] != "preserve" else (),
-                        stream,
-                    )
-                )
-        duration = value["output"].get("duration")
-        if duration is None:
-            from .masks import _bounded_duration
-
-            duration = _bounded_duration(request)
-        if value["operation"] == "generate":
-            ops = [
-                Operation(
-                    "generate", (Fraction(0), _fraction(duration, "output.duration")),
-                    refs=tuple(ref.name for ref in refs), stream="av"
-                )
-            ]
-        elif value["operation"] == "continue":
-            if source is None:
-                _fail("source_count", "Continuation requires a source", "source", "Supply a bounded source")
-            start = source.range[1] - source.range[0]
-            edits = [op for op in ops if op.op != "preserve"]
-            if (
-                len(edits) != 2
-                or {op.stream for op in edits} != {"video", "audio"}
-                or any(op.region or op.during != (start, duration) for op in edits)
-            ):
-                _fail(
-                    "unsupported_op",
-                    "Continuation must generate one audiovisual suffix",
-                    "changes",
-                    "Use matching full-frame video/audio suffix permissions",
-                )
-            ops = [op for op in ops if op.op == "preserve"] + [
-                Operation(
-                    "extend", (start, duration), refs=tuple(ref.name for ref in refs), stream="av"
-                )
-            ]
-        from .request_v2 import v1_native_settings
-
-        settings = v1_native_settings(value["overrides"])
-        if value["operation"] == "edit":
-            settings = {
-                "model": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
-                "seed": 0,
-                **settings,
-            }
-        return normalize_spec(
-            H3Spec(
-                value["content"]["prompt"],
-                duration,
-                source,
-                tuple(refs),
-                tuple(regions),
-                tuple(ops),
-                settings,
-            ),
-            asset_modalities=asset_modalities,
-        )
+        return normalize_spec(_from_v2(request), asset_modalities=asset_modalities)
     except H3SpecError:
         raise
     except (H3RequestError, ValueError, TypeError, KeyError) as exc:

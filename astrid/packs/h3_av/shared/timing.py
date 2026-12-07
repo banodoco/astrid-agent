@@ -29,8 +29,8 @@ class ContinuationTimingError(ValueError):
 def frame_index(seconds: Fraction | int | float | str, path: str, *, fps: int = H3_FPS) -> int:
     """Convert frame-aligned seconds to an integer frame index."""
 
-    # Exact request times never pass through the legacy float projection used
-    # by media coverage and v1 callers.
+    # Exact request times never pass through the float projection used by
+    # media coverage callers.
     if not isinstance(seconds, float):
         frame = Fraction(seconds) * fps
         if frame.denominator == 1:
@@ -253,26 +253,6 @@ def plan_continuation(
     )
 
 
-def plan_from_preparation(preparation: Mapping[str, Any]) -> ContinuationTiming | None:
-    """Return timing for a continuation preparation, otherwise ``None``."""
-
-    request = preparation.get("request")
-    if not isinstance(request, Mapping) or request.get("operation") != "continue":
-        return None
-    source = request.get("source")
-    output = request.get("output")
-    if not isinstance(source, Mapping) or not isinstance(output, Mapping):
-        raise ContinuationTimingError("continuation preparation is missing source/output timing")
-    source_range = source.get("range")
-    if not isinstance(source_range, (list, tuple)) or len(source_range) != 2:
-        raise ContinuationTimingError("continuation preparation is missing source.range")
-    if Fraction(str(source_range[0])) != 0:
-        raise ContinuationTimingError("native continuation requires source.range to start at zero")
-    if "duration" not in output:
-        raise ContinuationTimingError("continuation preparation is missing output.duration")
-    return plan_continuation(source_end=source_range[1], output_duration=output["duration"])
-
-
 __all__ = [
     "ContinuationTiming",
     "ContinuationTimingError",
@@ -282,6 +262,5 @@ __all__ = [
     "is_h3_run",
     "is_shared_av_context",
     "plan_continuation",
-    "plan_from_preparation",
     "smallest_h3_run_at_least",
 ]

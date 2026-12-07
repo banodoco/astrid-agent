@@ -30,7 +30,6 @@ def _request(path: Path, *, source_frames: int) -> Path:
     output = f"{source_frames + 1}/24"
     document = {
         "version": 2, "duration": output, "prompt": "Continue the selected audiovisual context.",
-        "continuation": True,
         "media": [{"id": "source", "asset": "source", "role": "timeline", "modality": "video",
                    "at": {"frame": 0}, "range": [start, end]}],
         "settings": {"seed": 7, "steps": 8},
@@ -67,6 +66,10 @@ def test_h3_continuation_requires_39_selected_source_context_frames(
             tmp_path / "worker-39",
         )
         assert built is not None
-        assert built["bindings"]["source_frames"] == 39
+        compilation = json.loads((tmp_path / "worker-39" / "h3" / "plan" / "compile" / "compilation.json").read_text())
+        context = compilation["capabilities"]["prefix_context"]
+        # The build conforms the selected range, so the prefix starts at frame 0 of its copy.
+        assert (context["source_frames"], context["context_frames"], context["source_offset_frames"]) == (39, 39, 0)
+        assert built["bindings"]["source_video"]
     # `entries.build_entry` only runs the CPU build hook; generation submission
     # and machine/pod dispatch are outside this call path.

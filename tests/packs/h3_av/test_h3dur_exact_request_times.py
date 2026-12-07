@@ -112,7 +112,7 @@ def test_exact_times_survive_normalization_preparation_and_vibe_compile(
     prepared = _prepared(raw, tmp_path)
     preparation_path = write_preparation(tmp_path / "preparation.json", prepared)
     stored = json.loads(preparation_path.read_text(encoding="utf-8"))
-    restored = read_prepared_request(stored["request"], stored["request_digest"], require_normalized_v2=True)
+    restored = read_prepared_request(stored["request"], stored["request_digest"])
     restored_spec = restored.canonical
     assert isinstance(restored_spec.duration, Fraction)
     assert restored_spec.duration == expected

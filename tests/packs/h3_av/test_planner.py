@@ -28,21 +28,10 @@ def _continue(*, output_duration: float = 7, prompt: str = "Continue the shot.",
     if overrides and "guidance" in overrides:
         settings["turbo"] = {"strength": overrides["guidance"]}
     return normalize_request({
-        "version": 2, "prompt": prompt, "duration": output_duration, "continuation": True,
+        "version": 2, "prompt": prompt, "duration": output_duration,
         "media": [{"asset": "source.mp4", "role": "timeline", "modality": "video",
                    "at": {"frame": 0}, "range": [0, 4]}],
         "settings": settings,
-    })
-
-
-def _source_edit(*, area=None, prompt="Edit the selected region.", extra_video=()):
-    source = {"asset": "source.mp4", "range": [0, 4]}
-    video = [{"during": [1, 3], "area": area or {"full_frame": True}, "action": "generate"}]
-    video.extend(extra_video)
-    return normalize_request({
-        "version": 1, "operation": "edit", "source": source, "output": {"duration": 4},
-        "content": {"prompt": prompt}, "changes": {"video": video, "audio": []},
-        "references": [], "overrides": {},
     })
 
 
@@ -140,14 +129,17 @@ def test_plan_requested_raw_and_trim_timing(tmp_path: Path, h3_request, assets: 
     assert ("h3.plan.tail_trim" in codes) is bool(trim)
 
 
-def test_plan_orders_multiple_modifying_passes_and_rejects_unresolved_assets(tmp_path: Path) -> None:
-    multiple = _source_edit(extra_video=(
-        {"during": [3, 4], "area": {"full_frame": True}, "action": "generate"},
-    ))
+def test_plan_joins_multiple_modifying_edits_and_rejects_unresolved_assets(tmp_path: Path) -> None:
+    # Compatible edits of one source share one sampler: the joint request is
+    # compiled once, and the plan lists both operations in that single pass.
+    multiple = normalize_request(_authored_source_edit(extra_edits=(
+        {"stream": "video", "during": [3, 4], "mask": {"full_frame": True}},
+    )))
     plan = plan_request(multiple, asset_map=_assets(tmp_path, source=True), out_dir=tmp_path / "multi")
-    assert plan["pass_count"] == 2
-    assert [item["operation"]["during"] for item in plan["passes"]] == [(1.0, 3.0), (3.0, 4.0)]
-    assert [item["reads"] for item in plan["passes"]] == ["source", "previous_verified_output"]
+    assert plan["pass_count"] == 1
+    assert [item["during"] for item in plan["passes"][0]["operations"]] == [(1.0, 3.0), (3.0, 4.0)]
+    assert plan["passes"][0]["reads"] == "source"
+    assert plan["compilation"]["status"] == "compiled"
     assert plan["runtime_submission"] == "eligible"
 
     with pytest.raises(H3RequestError) as caught:
@@ -156,7 +148,7 @@ def test_plan_orders_multiple_modifying_passes_and_rejects_unresolved_assets(tmp
 
 
 @pytest.mark.parametrize("operation", ["continue", "edit"])
-def test_plan_reports_ignored_v1_constant_overrides_and_keeps_supported_controls(tmp_path: Path, operation: str) -> None:
+def test_plan_reports_no_ignored_settings_for_supported_controls(tmp_path: Path, operation: str) -> None:
     if operation == "continue":
         request = _continue(overrides={"sampler": "res_multistep", "guidance": 0.95, "steps": 11, "seed": 42})
         expected_steps, expected_seed = 11, 42
@@ -207,7 +199,7 @@ def test_repeated_identical_v2_planning_preserves_workflow_bytes_and_compilation
 
 def _v2_continue(*, settings=None, prompt="Continue the shot."):
     return normalize_request({
-        "version": 2, "prompt": prompt, "duration": 4, "continuation": True,
+        "version": 2, "prompt": prompt, "duration": 4,
         "media": [{"id": "source", "asset": "source.mp4", "role": "timeline", "modality": "video",
                    "at": {"frame": 0}, "range": [0, 2]}],
         "settings": settings or {},
@@ -239,29 +231,32 @@ def test_plan_continuation_edit_refusal_has_no_internal_route(
 
 
 @pytest.mark.ffmpeg
-def test_plan_continuation_turbo_refusal_names_public_fields(
+def test_plan_silent_prefix_with_turbo_disabled_samples_the_full_canvas(
     tmp_path: Path,
 ) -> None:
+    """A silent prefix plans on the full canvas: no context frames, the whole timeline sampled."""
+    from astrid.packs.h3_av.shared.generation import generation_timing
     from tests.packs.h3_av.test_native_v2_contract import (
         _continuation_refusal_document, _silent_continuation_source,
     )
 
     source = tmp_path / "silent.mkv"
     _silent_continuation_source(source)
-    raw, message = _continuation_refusal_document("turbo", False)
+    raw, _ = _continuation_refusal_document("seed", 0)
+    del raw["media"][0]["edit"]
+    raw["settings"] = {"turbo": {"enabled": False}}
     plan = plan_request(
         normalize_request(raw), asset_map={"source": str(source)}, out_dir=tmp_path / "plan",
     )
-    assert plan["runtime_submission"] == "blocked_until_compilation"
-    assert plan["compilation"]["status"] == "blocked"
-    error = plan["compilation"]["error"]
-    assert error["code"] == "h3.plan.compile_unavailable"
-    assert error["message"] == message
-    warnings = [row for row in plan["warnings"] if row["code"] == "h3.plan.compile_unavailable"]
-    assert warnings == [{"code": "h3.plan.compile_unavailable", "message": message}]
-    assert json.loads(Path(plan["plan_path"]).read_text())["compilation"] == plan["compilation"]
-    assert all(name not in json.dumps(plan["compilation"]).lower()
-               for name in ("native-v2", "lanpaint", "spec-min"))
+    assert plan["runtime_submission"] == "eligible"
+    assert plan["compilation"]["status"] == "compiled"
+    assert "continuation_timing" not in json.loads(Path(plan["compilation"]["manifest_path"]).read_text())
+    expected = generation_timing(2)
+    assert plan["timing"]["requested"]["frames"] == expected["requested_frames"] == 48
+    assert plan["timing"]["raw"]["frames"] == expected["raw_frames"]
+    assert plan["timing"]["raw"]["context_frames"] == 0
+    assert plan["timing"]["trim"]["tail_frames"] == expected["raw_frames"] - 48
+    assert not [row for row in plan["warnings"] if row["code"] == "h3.plan.compile_unavailable"]
 
 
 def _v2_source_backed(*, mask=None, prompt="Edit the source region."):
@@ -358,7 +353,7 @@ def test_plan_rejects_a_preserve_only_spec(tmp_path: Path) -> None:
 
 
 
-def test_v1_named_choice_and_edit_settings_reach_plan_and_graph(tmp_path: Path, valid_h3_av_source: Path) -> None:
+def test_named_choice_and_edit_settings_reach_plan_and_graph(tmp_path: Path, valid_h3_av_source: Path) -> None:
     from vibecomfy.security.provenance import Provenance
     from vibecomfy.workflow_bundle import load_bundle
 
@@ -391,7 +386,7 @@ def test_plan_retains_text_only_and_duration_warnings(tmp_path):
 
 
 @pytest.mark.parametrize("operation", ["continue", "edit"])
-def test_plan_reports_ignored_v1_constant_overrides_and_keeps_supported_controls_plan64(tmp_path: Path, operation: str) -> None:
+def test_plan_reports_no_ignored_settings_for_supported_controls_plan64(tmp_path: Path, operation: str) -> None:
     if operation == "continue":
         request = _continue(overrides={"sampler": "res_multistep", "guidance": 0.95, "steps": 11, "seed": 42})
         expected_steps, expected_seed = 11, 42

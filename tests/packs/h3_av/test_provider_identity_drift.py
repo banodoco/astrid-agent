@@ -32,7 +32,7 @@ def _prepared(tmp_path, case, *, silent=False):
         else:
             _source(source)
         files = {'baseline.mp4': str(source)}
-        document = {'version': 2, 'prompt': 'Continue.', 'duration': 2, 'continuation': True,
+        document = {'version': 2, 'prompt': 'Continue.', 'duration': 2,
                     'media': [{'asset': 'baseline.mp4', 'role': 'timeline', 'modality': 'video',
                                'at': {'frame': 0}, 'range': [0, 1.75]}]}
     return prepare_request(normalize_request(document), asset_map=files, out_dir=tmp_path / 'prepare')
@@ -104,7 +104,7 @@ def test_workflow_source_bytes_drift_refuses_before_loading(tmp_path, monkeypatc
     native = next(row['fields'] for row in prepared['job']['contribution_snapshot']['document']['providers']
                   if row['id'] == 'h3_av.settings')
     claimed = native['workflow_sources']
-    relative = ('workflows/native_h3_continuation/workflow.py' if case == 'continuation' else 'shared/generation.py')
+    relative = ('shared/compile.py' if case == 'continuation' else 'shared/generation.py')
     target = Path(generation.__file__).resolve().parents[1] / relative
     read_bytes = Path.read_bytes
     def changed_bytes(path):
@@ -172,22 +172,30 @@ def test_emitted_graph_drift_cannot_republish_old_claim(tmp_path, monkeypatch, i
 
 
 @pytest.mark.parametrize('missing_base', [False, True])
-def test_continuation_host_lock_provenance_preserves_graph_and_absent_entry_admission(tmp_path, monkeypatch, missing_base):
+def test_prefix_continuation_pins_host_locked_models_and_refuses_absent_entries(tmp_path, monkeypatch, missing_base):
+    """A silent prefix compiles natively, so its models carry host lock pins.
+
+    The retired captured graph kept null model sizes and admitted a base model
+    absent from the host lock; the native selection refuses that absence.
+    """
     host = engine_facts.facts()
     locks = dict(host.locked_models())
     destination = next(name for name in locks if 'minimax_h3_ref2va_pruned' in name)
     if missing_base:
         del locks[destination]
         monkeypatch.setattr(engine_facts, '_FACTS', SimpleNamespace(**{**vars(host), 'locked_models': lambda: locks}))
+        with pytest.raises(ValueError, match=f'H3 model lock is missing destination: {destination}'):
+            _prepared(tmp_path, 'continuation', silent=True)
+        return
     prepared = _prepared(tmp_path, 'continuation', silent=True)
     document = prepared['job']['contribution_snapshot']['document']
     native = next(row['fields'] for row in document['providers'] if row['id'] == 'h3_av.settings')
     selected = {f"{row['subdir']}/{row['name']}" for row in document['model_requirements']}
     assert set(native['host_lock_identity']) == selected
-    assert (native['host_lock_identity'][destination] is None) == missing_base
+    assert native['host_lock_identity'][destination] is not None
     base = next(row for row in document['model_requirements'] if row['name'] == Path(destination).name)
-    assert base['sha256'] is None
-    assert base['size_bytes'] is None
+    assert base['sha256'] == locks[destination].sha256.removeprefix('sha256:')
+    assert base['size_bytes'] == locks[destination].bytes
     compiled = compile_preparation(prepared, out_dir=tmp_path / 'compiled')
     assert compiled['provider_requirements']['models'] == document['model_requirements']
 

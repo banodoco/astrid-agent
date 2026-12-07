@@ -155,7 +155,7 @@ def test_adapter_defaults_aliases_and_legacy_replay_are_canonical_without_mutati
     digest = hashlib.sha256(payload).hexdigest()
     from astrid.packs.h3_av.shared.request_v2 import read_prepared_request
 
-    sealed = read_prepared_request(legacy, digest, require_normalized_v2=True)
+    sealed = read_prepared_request(legacy, digest)
     assert sealed.digest == digest
     assert sealed.value == legacy
     assert effective_settings(sealed)["turbo"] == {"enabled": True, "lora": "pika_flex_8step", "strength": 0.35}
@@ -183,18 +183,16 @@ def test_adapter_defaults_aliases_and_legacy_replay_are_canonical_without_mutati
     identity_payload = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
     assert hashlib.sha256(identity_payload).hexdigest() == normalized.digest
     tampered_replay = copy.deepcopy(normalized.value)
-    tampered_replay["continuation"] = True
-    tampered_identity = copy.deepcopy(identity)
-    tampered_identity["continuation"] = True
-    tampered_payload = json.dumps(tampered_identity, sort_keys=True, separators=(",", ":")).encode()
+    tampered_replay["prompt"] = "A different prompt."
     with pytest.raises(H3RequestError, match="digest does not match"):
-        read_prepared_request(tampered_replay, "0" * 64, require_normalized_v2=True)
-    with pytest.raises(H3RequestError, match="does not support continuation"):
-        read_prepared_request(
-            tampered_replay,
-            hashlib.sha256(tampered_payload).hexdigest(),
-            require_normalized_v2=True,
-        )
+        read_prepared_request(tampered_replay, normalized.digest)
+    # The identity keeps continuation false, so a replay that adds the retired
+    # flag is refused by name even under the sealed digest.
+    flagged_replay = copy.deepcopy(normalized.value)
+    flagged_replay["continuation"] = True
+    for digest in ("0" * 64, normalized.digest):
+        with pytest.raises(H3RequestError, match="^continuation is not a request field"):
+            read_prepared_request(flagged_replay, digest)
 
 
 def test_request_document_loader_preserves_raw_v2_payload_for_child_handoff(tmp_path: Path) -> None:
@@ -288,7 +286,9 @@ def test_adapter_media_and_branch_limits_fail_before_compile(case: str) -> None:
         # The shared limits table allows further references but marks them untested.
         normalize_request(raw)
     else:
-        with pytest.raises(H3RequestError, match="character_swap_v1"):
+        # The retired flag is refused for every request, Character Swap included.
+        message = "^continuation is not a request field" if case == "continuation" else "character_swap_v1"
+        with pytest.raises(H3RequestError, match=message):
             normalize_request(raw)
 
 
@@ -891,7 +891,7 @@ def test_resolved_job_retains_authored_continuation_strength(tmp_path):
     assert explicit["job"]["grants"][0]["strength_authored"] is True
     assert explicit["job"] != ordinary["job"]
     bindings = {key: explicit[key] for key in ("assets", "occurrence_bindings", "request_digest")}
-    with pytest.raises(CompilationError, match=r"continuation=true does not support media\[\]\.edit\[\]\.strength or media\[\]\.edit\[\]\.seed; remove those controls or use separate jobs\."):
+    with pytest.raises(CompilationError, match=r"a prefix continuation does not support media\[\]\.edit\[\]\.strength or media\[\]\.edit\[\]\.seed; remove those controls or use separate jobs\."):
         compile_job(explicit["job"], bindings, tmp_path / "explicit")
     result = compile_job(ordinary["job"], {key: ordinary[key] for key in bindings}, tmp_path / "ordinary")
     assert result["capabilities"]["source_binding"] == "source_video"

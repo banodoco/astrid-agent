@@ -102,7 +102,7 @@ def test_skill_example_is_admitted(name, examples, assets, tmp_path, monkeypatch
         assert any(node["class_type"] == "ImageToMask" for node in graph.values())
 
 
-def test_skill_edit_audio_generation_is_rejected(examples, assets, tmp_path):
+def test_skill_v1_request_is_refused_through_the_public_path(examples, assets, tmp_path):
     document = {
         "version": 1, "operation": "edit",
         "source": {"asset": "bike.mp4", "range": [0.0, 3.0]},

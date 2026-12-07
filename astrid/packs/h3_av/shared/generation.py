@@ -45,18 +45,15 @@ LIMITS = {
                    "hold": {"default": "chunk", "values": ["chunk", "frame"], "when": "timeline image",
                             "source_kind": "astrid_rule", "source_ref": "Plan 68 CC-8",
                             "frame_warning": "A single exact frame uses soft guidance; a small jump is possible."}},
-        "conflicts": [{"pair_kind": "arrangement_limit", "features": ["continuation=true", "media[].edit"], "reason": "a video edit overlaps the continuation prefix", "fix": "Edit the prefix in one job, then continue the result in a second job.", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-2"}],
+        "conflicts": [{"pair_kind": "arrangement_limit", "features": ["prefix continuation", "media[].edit"], "reason": "a video edit overlaps the continuation prefix", "fix": "Edit the prefix in one job, then continue the result in a second job.", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-2"}],
         "node_requirements": [{'when': 'continuation', 'source': 'ComfyUI-H3-Motion-Context-MultiRef', 'repository': 'https://github.com/seitanism/ComfyUI-H3-Motion-Context-MultiRef.git', 'commit': '361624fb406b63eb6694442eac6c895fc1533a70', 'classes': ['MiniMaxH3AudioVAECompatibility', 'MiniMaxH3ExistingVideoMaskedContext', 'MiniMaxH3AssembleExtension'], 'source_kind': 'astrid_rule', 'source_ref': 'Plan 66 CC-2'}, {'when': 'continuation', 'source': 'ComfyUI-VideoHelperSuite', 'repository': 'https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git', 'commit': '4ee72c065db22c9d96c2427954dc69e7b908444b', 'classes': ['VHS_LoadVideoFFmpeg', 'VHS_VideoCombine'], 'source_kind': 'astrid_rule', 'source_ref': 'Plan 66 CC-2'}],
         "source_kind": "astrid_rule",
         "source_ref": "Plan 66 CC-2",
         "status": "compiles",
         "control_rules": {
-            "legacy_continuation": {"pair_kind": "request_validation", "features": ["continuation=true", "media[].edit[].seed or strength"], "reason": "per-operation controls are not bound", "fix": "Remove the per-operation controls or use separate jobs.", "seed": "present", "strength": "present", "boundary": "_compile_continuation_context", "message": "continuation=true does not support media[].edit[].strength or media[].edit[].seed; remove those controls or use separate jobs.", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-1.2"},
-            "sealed_continuation": {"pair_kind": "request_validation", "features": ["continuation=true", "media[].edit[].seed or strength"], "reason": "per-operation controls are not bound", "fix": "Remove the per-operation controls or use separate jobs.", "seed": "authored", "strength": "authored", "boundary": "compile_job", "message": "continuation=true does not support media[].edit[].strength or media[].edit[].seed; remove those controls or use separate jobs.", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-1.2"},
+            "sealed_continuation": {"pair_kind": "request_validation", "features": ["prefix continuation", "media[].edit[].seed or strength"], "reason": "per-operation controls are not bound", "fix": "Remove the per-operation controls or use separate jobs.", "seed": "authored", "strength": "authored", "boundary": "compile_job", "message": "a prefix continuation does not support media[].edit[].strength or media[].edit[].seed; remove those controls or use separate jobs.", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-1.2"},
         },
         "limits": {
-            "continuation_references": {"value": {"image": 2, "video": 0, "audio": 0}, "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"},
-            "continuation_canvas": {"value": list(DEFAULT_SIZE), "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"},
             "timeline_image_frame": {"value": {"min": 0, "max_exclusive": "delivered_frame_count"},
                                      "status": "compiles", "source_kind": "astrid_rule", "source_ref": "Plan 68 CC-8 and CC-11",
                                      "description": "Exact chunk holds at any delivered frame; single-frame holds require timed guide admission."},
@@ -168,13 +165,12 @@ LIMITS = {
             },
         },
         "params": {"id": {"required": True}},
-        "conflicts": [{"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "captured continuation=true"], "reason": "character_swap_v1 does not support continuation", "fix": "Remove settings.adapter or continue the result in a separate job.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "settings.model"], "reason": "settings.adapter requires its supported base model", "fix": "Select the supported settings.model or remove settings.adapter.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "media[].role=timeline with modality=audio"], "reason": "character_swap_v1 does not support an audio-only timeline", "fix": "Remove the adapter or use a supported video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "media[].role=timeline with modality other than video"], "reason": "character_swap_v1 supports at most one video timeline source; separate timeline audio or image anchors are unsupported", "fix": "Remove the adapter or use a single video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "multiple media[].role=timeline videos"], "reason": "character_swap_v1 supports at most one timeline video source", "fix": "Remove the adapter or use a single video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}],
+        "conflicts": [{"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "prefix continuation that keeps no source audio"], "reason": "character_swap_v1 continues a prefix only through the prefix context, which needs the prefix's own soundtrack", "fix": "Keep the prefix's source audio, or continue without the adapter.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "settings.model"], "reason": "settings.adapter requires its supported base model", "fix": "Select the supported settings.model or remove settings.adapter.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "media[].role=timeline with modality=audio"], "reason": "character_swap_v1 does not support an audio-only timeline", "fix": "Remove the adapter or use a supported video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "media[].role=timeline with modality other than video"], "reason": "character_swap_v1 supports at most one video timeline source; separate timeline audio or image anchors are unsupported", "fix": "Remove the adapter or use a single video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}, {"pair_kind": "capability_limit", "features": ["settings.adapter.id=character_swap_v1", "multiple media[].role=timeline videos"], "reason": "character_swap_v1 supports at most one timeline video source", "fix": "Remove the adapter or use a single video timeline.", "source_kind": "astrid_rule", "source_ref": "Plan 64 SR-3"}],
         "node_requirements": [],
         "source_kind": "astrid_rule",
         "source_ref": "Plan 66 CC-2",
         "status": "compiles",
         "control_rules": {
-            "legacy_adapter": {"pair_kind": "request_validation", "features": ["settings.adapter.id=character_swap_v1", "media[].edit[].seed or nondefault strength"], "reason": "per-operation controls are not bound", "fix": "Remove the per-operation controls or remove the adapter.", "seed": "present", "strength": "nondefault", "boundary": "_compile_legacy_native_v2 and _compile_character_swap_v2", "message": "character_swap_v1 does not bind per-operation strength or seed", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-1.2"},
             "sealed_adapter": {"pair_kind": "request_validation", "features": ["settings.adapter.id=character_swap_v1", "media[].edit[].seed or nondefault strength"], "reason": "per-operation controls are not bound", "fix": "Remove the per-operation controls or remove the adapter.", "seed": "authored", "strength": "nondefault", "boundary": "compile_job", "message": "character_swap_v1 does not bind per-operation strength or seed", "source_kind": "astrid_rule", "source_ref": "Plan 66 CC-1.2"},
         },
         "adapters": [CHARACTER_SWAP_ID],
@@ -248,10 +244,6 @@ LIMITS = {
         },
     },
 }
-# The explicit compatibility pass retains the captured graph's class inventory.
-# Runtime pins stay identical; the admitted pass selects one inventory.
-LIMITS["place"]["node_requirements"].extend([{'when': 'captured_continuation', 'source': 'ComfyUI-H3-Motion-Context-MultiRef', 'repository': 'https://github.com/seitanism/ComfyUI-H3-Motion-Context-MultiRef.git', 'commit': '361624fb406b63eb6694442eac6c895fc1533a70', 'classes': ['MiniMaxH3AVExtensionController', 'MiniMaxH3AVSourceAudioModeParam', 'MiniMaxH3AVStartModeParam', 'MiniMaxH3AudioVAECompatibility', 'MiniMaxH3CropTo32', 'MiniMaxH3CustomKeyframes', 'MiniMaxH3FinalizeVHSOutput', 'MiniMaxH3GeneratedAVMaskedContext', 'MiniMaxH3LastActiveVHSPreviewBarrier', 'MiniMaxH3ReferenceToVideo', 'MiniMaxH3SigmaShift', 'MiniMaxH3SourceAudioPolicy', 'MiniMaxH3SourceAudioRegenLength', 'MiniMaxH3SourceAudioRegenMask', 'MiniMaxH3StartCanvasSelector', 'MiniMaxH3StartMaskedContext', 'MiniMaxH3StreamLiveExtensionAVToVHS', 'MiniMaxH3Validate24FPSVideo'], 'source_kind': 'astrid_rule', 'source_ref': 'Plan 66 CC-2'}, {'when': 'captured_continuation', 'source': 'ComfyUI-VideoHelperSuite', 'repository': 'https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git', 'commit': '4ee72c065db22c9d96c2427954dc69e7b908444b', 'classes': ['VHS_LoadVideoFFmpeg', 'VHS_VideoCombine'], 'source_kind': 'astrid_rule', 'source_ref': 'Plan 66 CC-2'}])
-
 # These are compiler-owned operations, not provider patches. The footprint
 # describes managed ComfyUI patch surfaces only; H3 remains the sole mask writer.
 LIMITS["place"]["node_requirements"].extend([
@@ -267,15 +259,11 @@ LIMITS["place"]["node_requirements"].extend([
      "source_kind": "astrid_rule", "source_ref": "Plan 70 CC-7b"},
 ])
 LIMITS["place"]["conflicts"].extend([
-    {"pair_kind": "arrangement_limit", "features": ["continuation=true", "exact end still"],
-     "reason": "the prefix context cannot also preserve an exact end still",
-     "fix": "Use two jobs for the prefix continuation and the exact still placement.",
-     "source_kind": "astrid_rule", "source_ref": "Plan 70 CC-7a"},
-    {"pair_kind": "arrangement_limit", "features": ["continuation=true", "prefix audio edit or replacement"],
+    {"pair_kind": "arrangement_limit", "features": ["prefix continuation", "partial prefix audio edit or replacement"],
      "reason": "prefix continuation keeps both source streams unchanged",
      "fix": "Edit the prefix in one job, then continue that result in a second job.",
      "source_kind": "astrid_rule", "source_ref": "Plan 70 CC-7a"},
-    {"pair_kind": "arrangement_limit", "features": ["continuation=true", "guide outside sampled segment"],
+    {"pair_kind": "arrangement_limit", "features": ["prefix continuation", "guide outside sampled segment"],
      "reason": "a guide outside the retained context and requested new span cannot map to this sample",
      "fix": "Move the guide into the sampled span or use a separate job.",
      "source_kind": "astrid_rule", "source_ref": "Plan 70 CC-7a"},
@@ -293,8 +281,8 @@ del _kind, _row
 # the pinned setter has replacement semantics and cannot restrict them safely.
 LIMITS['place']['conflicts'].append({
     'pair_kind': 'arrangement_limit',
-    'features': ['provider mask_claims', 'captured continuation context'],
-    'reason': 'the captured initializer owns context and feather masks and exposes no mask inlet',
+    'features': ['provider mask_claims', 'prefix continuation context'],
+    'reason': 'the prefix context initializer owns context and feather masks and exposes no mask inlet',
     'fix': 'Use source-free Omni or native masked edit, or remove the provider mask claim.',
     'source_kind': 'astrid_rule', 'source_ref': 'Plan 66 CC-13b; H3 decision 174',
 })
@@ -904,25 +892,15 @@ def _model_asset_record(asset: Any) -> dict[str, Any]:
 
 
 def select_native_model_pins(locked_models: Mapping[str, Any], job: Mapping[str, Any], *,
-                             captured_models: list[Mapping[str, Any]] | None = None,
-                             captured_turbo_name: str | None = None,
                              continuation: bool = False) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Pure single native selection authority for admission and graph building.
 
-    Host lock values and the selected job are explicit inputs. Captured bundle
-    inventory is supplied as data by its existing loader, never loaded here.
+    Host lock values and the selected job are explicit inputs.
     """
     from vibecomfy.templates import ModelAsset
     sampling, model = job['sampling'], job['model']
     turbo_enabled = sampling.get('turbo_enabled', sampling.get('turbo', {}).get('enabled', True))
     turbo_filename = model.get('turbo_filename', PIKA_REF2VA_FILENAME)
-    if captured_models is not None:
-        asset = locked_models['loras/' + turbo_filename]
-        row = {'name': turbo_filename, 'url': _required_locked_url(locked_models, 'loras/' + turbo_filename),
-               'subdir': 'loras', 'sha256': asset.sha256.removeprefix('sha256:'),
-               'size_bytes': asset.bytes, 'hf_revision': asset.revision}
-        return {}, {str(index): dict(row if item.get('name') == captured_turbo_name else item)
-                    for index, item in enumerate(captured_models)}
     adapters = model.get('adapters', [model['adapter']] if model.get('adapter') else [])
     adapter = adapters[0] if adapters else None
     adapter_strength = adapter.get('strength', 1) if adapter else None
@@ -1032,7 +1010,7 @@ def prepare_socket_assembly(snapshot: Any, job: Mapping[str, Any], *,
     claiming = [row['id'] for row in providers if row['fields'].get('mask_claims')]
     if claiming and arrangement == 'continuation':
         conflict = next(row for row in document['capabilities']['place']['conflicts']
-                        if row['features'] == ['provider mask_claims', 'captured continuation context'])
+                        if row['features'] == ['provider mask_claims', 'prefix continuation context'])
         raise ValueError(f"{', '.join(claiming)}: {' and '.join(conflict['features'])}: {conflict['reason']}; {conflict['fix']}")
     for provider in providers:
         owner, fields = provider['id'], provider['fields']
@@ -1496,16 +1474,19 @@ def build_prefix_continuation_workflow(inputs: GenerationInputs):
         raise ValueError(f"{other} and prefix {name}: exact placements cannot share this context; use two jobs")
     if len(video) != 1:
         raise ValueError(f"{name}: prefix continuation requires one picture owner")
-    if prefix.get("source_offset") != 0:
-        raise ValueError(f"{name}: source trim must start at the prefix origin; use an explicit timeline placement")
+    offset = prefix.get("source_offset")
+    if type(offset) is not int or offset < 0:
+        raise ValueError(f"{name}: prefix requires a measured source frame offset")
     frames = prefix["interval"][1]
     if (type(frames) is not int or prefix.get("frame_count") != frames
             or not isinstance(prefix.get("input_binding"), str) or not prefix["input_binding"]):
         raise ValueError(f"{name}: prefix requires a measured complete source binding, without padding")
     audio = [row for row in inputs.placed if row.get("stream") == "audio"]
-    if (len(audio) != 1 or audio[0].get("interval") != [0, frames * 2000]
-            or audio[0].get("source_offset") != 0):
+    if len(audio) != 1 or audio[0].get("interval") != [0, frames * 2000]:
         raise ValueError(f"{name}: prefix continuation requires source audio covering the complete prefix")
+    if audio[0].get("source_offset") != offset * 2000:
+        raise ValueError(f"{name}: prefix continuation reads pictures and audio from one source time; "
+                         "select both streams from the same range")
     if inputs.canvas.get("fps", 24) != 24 or inputs.canvas.get("sample_rate", 48000) != 48000:
         raise ValueError(f"{name}: prefix requires the prepared 24 fps and 48000 Hz clocks")
     for grant in inputs.grants:
@@ -1518,7 +1499,7 @@ def build_prefix_continuation_workflow(inputs: GenerationInputs):
     sockets = inputs.socket_assembly or {}
     if sockets.get("mask_claims"):
         owners = ", ".join(dict.fromkeys(row["provider"] for row in sockets["mask_claims"]))
-        raise ValueError(f"{owners}: provider mask_claims and captured continuation context are unsupported; "
+        raise ValueError(f"{owners}: provider mask_claims and prefix continuation context are unsupported; "
                          "use Omni or native masked edit, or remove the claim")
     try:
         timing = plan_continuation(source_end=Fraction(frames, 24),
@@ -1655,6 +1636,27 @@ def build_insert_workflow(inputs: GenerationInputs):
         replace(inputs, canvas={**inputs.canvas, "frames": context.raw_frames}),
         _placement_context=context,
     )
+
+
+def prefix_arrangement(job: Mapping[str, Any]) -> str | None:
+    """Name how an unchanged video prefix at frame 0 is sampled, if there is one.
+
+    ``context``: the prefix keeps its own PCM, so only its last frames are
+    sampled as context for the generated suffix. ``canvas``: the prefix keeps
+    no PCM (a source without audio, or a soundtrack its audio grants release),
+    so the full canvas is sampled with the prefix pictures frozen and audio
+    generated throughout. Any other placement returns None.
+    """
+    from .prepare import _remaining_ownership
+
+    video = [row for row in job.get("placed", ()) if row.get("stream") == "video"]
+    if not (len(video) == 1 and video[0].get("modality") == "video"
+            and video[0]["interval"][0] == 0 and video[0]["interval"][1] < job["canvas"]["frames"]):
+        return None
+    if any(row.get("stream") == "video" and row.get("action") == "generate" for row in job.get("grants", ())):
+        return None
+    owners = _remaining_ownership(job["placed"], job.get("grants", ()))
+    return "context" if any(row["stream"] == "audio" for row, _ in owners) else "canvas"
 
 
 def _is_insert_job(job: Mapping[str, Any]) -> bool:
@@ -1944,6 +1946,7 @@ def build_generation_workflow(inputs: GenerationInputs, *, _source_context: _Pre
         timing = _source_context.timing
         origin = timing.source_frames - timing.context_frames
         metadata["prefix_context"] = {
+            "source_offset_frames": _source_context.source["source_offset"],
             "source_frames": timing.source_frames, "context_frames": timing.context_frames,
             "raw_frames": timing.raw_extension_frames, "generated_frames": timing.requested_new_frames,
             "delivered_frames": timing.requested_output_frames, "discarded_capacity_frames": timing.trim_tail_frames,
@@ -2041,8 +2044,8 @@ def build_generation_workflow(inputs: GenerationInputs, *, _source_context: _Pre
             for index, branch in enumerate(branches):
                 target_id = "target" if index == 0 else f"target_{index}"
                 if branch["encoder"] == "FirstFrame":
-                    # The captured native workflow describes these ports; its
-                    # schema remains unresolved, so live compatibility is unverified.
+                    # These ports follow the upstream node; its schema remains
+                    # unresolved, so live compatibility is unverified.
                     target = node("MiniMaxH3ImageToVideo", _id=target_id, _outputs=("positive", "LATENT"),
                                   _native_ports={
                                       "native_input_names": ["clip", "vae", "first_frame", "last_frame", "prompt", "width", "height", "length"],
@@ -2090,7 +2093,8 @@ def build_generation_workflow(inputs: GenerationInputs, *, _source_context: _Pre
                 return {**context, "sampling_model": sampling_model, "video_vae": video_vae, "audio": audio}
             if _source_context is not None:
                 context = _existing_video_context(wf, _source_context, inputs, sampling_latent,
-                                                  video_vae.out("VAE"), audio.out("audio_vae"))
+                                                  video_vae.out("VAE"), audio.out("audio_vae"),
+                                                  start_time=_source_context.source["source_offset"] / 24)
                 return {**context, "sampling_model": sampling_model, "video_vae": video_vae, "audio": audio}
             if masked_edit:
                 from vibecomfy.nodes.core import LoadImageMask

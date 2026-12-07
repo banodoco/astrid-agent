@@ -174,11 +174,11 @@ def test_admitted_reload_cannot_downgrade_to_an_uncompiled_proposal(admitted_bui
         stages.load_build_state(root, execution_context=expected)
 
 
-@pytest.mark.parametrize("field", ["continuation", "lead_in"])
+@pytest.mark.parametrize("field", ["prefix", "lead_in"])
 def test_outer_take_controls_cannot_replace_admitted_intent(admitted_build, field):
     root, state = admitted_build
     expected = _context(state)
-    state["request"]["continuation"] = True
+    # A longer duration turns the placed source into a continued prefix.
     state["request"]["duration"] = 2
     state["request"]["output"]["size"] = [1024, 576]
     state["request"]["media"][0]["edit"] = []
@@ -443,17 +443,17 @@ def test_h3_hook_checks_admitted_build_through_output_return(admitted_build, tmp
 
 
 def test_genuine_ordered_child_reloads_under_its_own_admitted_intent(admitted_build, tmp_path):
-    """Child compatibility; retained ordered execution is a separate open claim."""
+    """Each derived pass view reloads under its own admitted intent."""
     from astrid.packs.h3_av.shared.spec import sampling_request, sampling_request_document
 
     root, _state = admitted_build
     parent = normalize_request({
-        "version": 1, "operation": "edit", "source": {"asset": "source", "range": [0, 1]},
-        "output": {"duration": 1}, "content": {"prompt": "Two ordered edits"},
-        "changes": {"video": [
-            {"during": [0, 0.5], "area": {"full_frame": True}, "action": "generate"},
-            {"during": [0.5, 1], "area": {"full_frame": True}, "action": "generate"},
-        ], "audio": []}, "references": [], "overrides": {},
+        "version": 2, "prompt": "Two ordered edits", "duration": 1,
+        "media": [{"asset": "source", "role": "timeline", "modality": "video",
+                   "at": {"frame": 0}, "range": [0, 1], "edit": [
+                       {"stream": "video", "during": [0, 0.5], "mask": {"full_frame": True}},
+                       {"stream": "video", "during": [0.5, 1], "mask": {"full_frame": True}},
+                   ]}],
     })
     children = []
     for index in range(2):

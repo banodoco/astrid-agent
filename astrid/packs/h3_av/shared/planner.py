@@ -15,7 +15,7 @@ from typing import Any, Mapping
 
 from .compile import CompilationError, compile_preparation
 from .engine_facts import facts
-from .generation import DEFAULT_SIZE, generation_timing
+from .generation import generation_timing
 from .prepare import prepare_request, write_preparation
 from .request import H3Request, H3RequestError
 from .request_v2 import json_times
@@ -26,7 +26,9 @@ from .timing import plan_continuation
 
 def _timing(spec: H3Spec, compilation: Mapping[str, Any]) -> dict[str, Any]:
     continuation = compilation.get("continuation_timing")
-    if any(op.op == "extend" for op in spec.ops):
+    # A compiled prefix without context timing samples the full canvas.
+    full_canvas = continuation is None and bool(compilation.get("capabilities", {}).get("generation_timing"))
+    if any(op.op == "extend" for op in spec.ops) and not full_canvas:
         if continuation is None:
             continuation = plan_continuation(
                 source_end=spec.source.range[1] - spec.source.range[0],
@@ -57,14 +59,7 @@ def _ignored_fields(request: H3Request, spec: H3Spec, compilation: Mapping[str, 
     """Expose validated constants and disconnected controls of a compiled route."""
     value = request.value
     ignored = []
-    if value["version"] == 1:
-        supported = compilation.get("capabilities", {}).get("overrides")
-        if supported is not None:
-            for name, setting in value["overrides"].items():
-                if name not in supported:
-                    ignored.append({"field": f"overrides.{name}", "value": setting,
-                                    "reason": "Validated graph constant; no runtime input"})
-    elif value["settings"]["turbo"]["enabled"] is False:
+    if value["settings"]["turbo"]["enabled"] is False:
         ignored.append({"field": "settings.turbo.strength", "value": value["settings"]["turbo"]["strength"],
                         "reason": "Turbo is disabled; its strength is disconnected"})
     return ignored
@@ -104,21 +99,20 @@ def plan_request(
     intent_digest = request.digest
     preparation = None
     preparation_error = None
-    native_stills = request.value.get("version") == 2 and any(
+    native_stills = any(
         item.get("role") == "timeline" and item.get("modality") == "image"
         for item in request.value["media"])
-    if request.value.get("version") == 2:
-        # The planner expands ordered passes above compilation, after the
-        # job's measured clocks have resolved the author's time expressions.
-        try:
-            preparation = prepare_request(request, asset_map=asset_map,
-                                          **({"out_dir": root / "prepare"} if native_stills else {}))
-        except CompilationError as exc:
-            preparation = getattr(exc, "preparation", None)
-            if not isinstance(preparation, Mapping):
-                raise
-            preparation_error = exc
-        request = H3Request(value=preparation["request"], digest=preparation["request_digest"])
+    # The planner expands ordered passes above compilation, after the
+    # job's measured clocks have resolved the author's time expressions.
+    try:
+        preparation = prepare_request(request, asset_map=asset_map,
+                                      **({"out_dir": root / "prepare"} if native_stills else {}))
+    except CompilationError as exc:
+        preparation = getattr(exc, "preparation", None)
+        if not isinstance(preparation, Mapping):
+            raise
+        preparation_error = exc
+    request = H3Request(value=preparation["request"], digest=preparation["request_digest"])
     if native_stills:
         from .stages import _resolved_job_view
         if preparation["unresolved_assets"]:
@@ -176,54 +170,6 @@ def plan_request(
             fix="Use a generate, extend or regenerate operation plus preservation constraints",
         )
     joint_still = spec.source is not None and spec.source.modality == "image"
-    if len(passes) > 1 and not joint_still and request.value["version"] == 1:
-        # Retained v1 ordered path: Lead #7253564917; Plan 107 replaces this
-        # with v2 ordering, then removes the v1 planner and its dependencies.
-        # Every pass uses the existing single-operation planner/compiler. Later
-        # compilation here is an inspectable preview: execution must replace its
-        # source binding with the preceding composed and verified candidate.
-        plans = [plan_request(
-            sampling_request(request, index, previous_verified_output=index > 0),
-            asset_map=asset_map, out_dir=root / "passes" / f"{index + 1:02d}",
-        ) for index in range(len(passes))]
-        preparation = prepare_request(request, asset_map=asset_map)
-        # The root describes orchestration, not a compiled composition handoff.
-        # Each child owns its compiled permission masks and verified candidate.
-        preparation["status"] = "orchestration_only"
-        preparation["runtime_submission"] = "orchestration_only"
-        preparation_path = write_preparation(root / "preparation.json", preparation)
-        compiled = all(item["runtime_submission"] == "eligible" for item in plans)
-        default_canvas = plans[0]["compilation"].get("size") == {
-            "width": DEFAULT_SIZE[0], "height": DEFAULT_SIZE[1],
-        }
-        plan = {
-            "schema_version": 1, "kind": "h3_av_plan", "status": "planned",
-            "request_digest": request.digest, "spec": asdict(spec),
-            "bindings": {"assets": preparation["assets"], "regions": [], "runtime": []},
-            "timing": plans[0]["timing"], "previews": [preview for item in plans for preview in item["previews"]],
-            "pass_count": len(passes), "passes": [
-                {**asdict(sampling_pass), "plan_path": item["plan_path"],
-                 "request_digest": item["request_digest"], "compilation": item["compilation"],
-                 "source_binding": "original_source" if index == 0 else "deferred_until_previous_verified"}
-                for index, (sampling_pass, item) in enumerate(zip(passes, plans))
-            ],
-            "mask_schedule": preparation["mask_schedule"],
-            "warnings": [warning for item in plans for warning in item["warnings"]],
-            "ignored_fields": [field for item in plans for field in item["ignored_fields"]],
-            "compilation": {"status": "compiled" if compiled else "blocked", "ordered_passes": len(passes)},
-            "preparation_path": str(preparation_path),
-            # Historical default-canvas callers treat an eligible multi-pass
-            # plan as an eligible child orchestration. The root preparation
-            # above remains orchestration-only and cannot be composed directly.
-            "runtime_submission": ("eligible" if compiled and default_canvas else
-                                   "orchestration_only" if compiled else "blocked_until_compilation"),
-            "capabilities": spec.capabilities, "plan_path": str(plan_path),
-        }
-        plan = json_times(plan)
-        facts().write_json_atomic(plan_path, plan)
-        return plan
-    if preparation is None:
-        preparation = prepare_request(request, asset_map=asset_map)
     if preparation["unresolved_assets"]:
         raise H3RequestError(
             f"Plan assets are unresolved: {preparation['unresolved_assets']}",
@@ -234,7 +180,7 @@ def plan_request(
     # Derived views retain host-approved use classifications for inspection;
     # the original joint request alone determines compilation and eligibility.
     pass_views = []
-    if request.value["version"] == 2 and len(passes) > 1 and not joint_still:
+    if len(passes) > 1 and not joint_still:
         for index, sampling_pass in enumerate(passes):
             derived = sampling_request(request, index, previous_verified_output=index > 0)
             directory = root / "passes" / f"{index + 1:02d}"
@@ -256,7 +202,7 @@ def plan_request(
     regions, previews = [], []
     for index, region in enumerate(spec.regions):
         media = preparation["media"]
-        if region.mask_asset and request.value["version"] == 2:
+        if region.mask_asset:
             from .compose import probe_mask
             info = probe_mask(Path(assets[region.mask_asset]), mask_id=region.mask_asset)
             if info["kind"] == "video":
@@ -314,10 +260,10 @@ def plan_request(
         "bindings": {"assets": preparation["assets"], "regions": regions,
                      "runtime": _runtime_bindings(compiled)},
         "timing": timing, "previews": previews,
-        "pass_count": 1 if joint_still or (request.value["version"] == 2 and compiled) else len(passes),
+        "pass_count": 1 if joint_still or compiled else len(passes),
         "passes": ([{"operations": [asdict(item.operation) for item in passes],
                      "reads": "source" if spec.source else "none"}]
-                   if joint_still or (request.value["version"] == 2 and compiled)
+                   if joint_still or compiled
                    else (pass_views or [asdict(item) for item in passes])),
         "mask_schedule": preparation["mask_schedule"],
         "warnings": warnings, "ignored_fields": _ignored_fields(request, spec, compiled) if compiled else [],

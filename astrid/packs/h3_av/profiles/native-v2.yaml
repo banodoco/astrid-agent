@@ -5,7 +5,7 @@ fps: 24
 sample_rate: 48000
 # Default working size. The v2 compiler accepts output.size on image-guided
 # generation, masked edit and Character Swap. Each dimension is a multiple of
-# 32 from 32 through 16384 inclusive. Continuation uses the default.
+# 32 from 32 through 16384 inclusive. A prefix continuation uses the default.
 resolution: 1024x576
 reference_audio_default: true
 mask_polarity: black_preserve_white_edit
@@ -19,3 +19,10 @@ defaults:
   video_shift: 12.0
   audio_shift: 3.0
   turbo: {enabled: true, lora: pika_flex_8step, strength: 1.0}
+# Runtime the generated graphs declare (kept in step with the shared ComfyUI recipe).
+runtime:
+  comfy_version: '==0.36.0'
+  torch: '==2.10.0+cu130'
+  comfy-kitchen: '==0.2.35'
+  comfy-aimdo: '==0.5.5'
+  cuda: '13.0'

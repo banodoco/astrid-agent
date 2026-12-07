@@ -21,7 +21,7 @@ from astrid.packs.h3_av.shared.verify import verify_candidate
 
 def _request():
     return normalize_request({
-        "version": 2, "duration": 6, "prompt": "Continue the speaker into the requested end state.", "continuation": True,
+        "version": 2, "duration": 6, "prompt": "Continue the speaker into the requested end state.",
         "media": [{"id": "source", "asset": "source", "role": "timeline", "modality": "video",
                    "at": {"frame": 0}, "range": [0, 5]}],
         "settings": {},
@@ -164,7 +164,10 @@ def test_muxed_continuation_composes_real_suffix_and_rejects_prior_noop(tmp_path
     source = tmp_path / "source.mkv"
     generated = tmp_path / "generated-full-timeline.mkv"
     _av(source, frames=120, color="blue", frequency=440)
-    _av(generated, frames=154, color="red", frequency=880)
+    capacity = tmp_path / "generated-capacity.mkv"
+    # Native assembly returns exactly the requested 144-frame timeline.
+    _av(generated, frames=144, color="red", frequency=880)
+    _av(capacity, frames=154, color="red", frequency=880)
     preparation = prepare_request(_request(), asset_map={"source": str(source)})
 
     with pytest.raises(CompositionError, match="no net new frames"):
@@ -173,6 +176,13 @@ def test_muxed_continuation_composes_real_suffix_and_rejects_prior_noop(tmp_path
             generated=source,
             source=source,
             out_dir=tmp_path / "noop",
+        )
+    with pytest.raises(CompositionError, match="observed 154, expected 144"):
+        compose_candidate(
+            preparation=preparation,
+            generated=capacity,
+            source=source,
+            out_dir=tmp_path / "capacity",
         )
 
     composition = compose_candidate(
@@ -189,7 +199,7 @@ def test_muxed_continuation_composes_real_suffix_and_rejects_prior_noop(tmp_path
 
     candidate = Path(composition["candidate"]["path"])
     assert composition["composition"]["output_roles"] == ["muxed_av"]
-    assert composition["coverage"]["generated"]["video"]["frames"] == 154
+    assert composition["coverage"]["generated"]["video"]["frames"] == 144
     assert composition["coverage"]["candidate"]["video"]["frames"] == 144
     assert composition["coverage"]["candidate"]["requested_duration"] == 6
     assert report["coverage"]["video"]["frames"] == 144

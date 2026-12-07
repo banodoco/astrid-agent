@@ -26,27 +26,14 @@ from astrid.packs.h3_av.shared.spec import (
 PACK = Path(__file__).resolve().parents[3] / "astrid/packs/h3_av"
 CASES = json.loads((Path(__file__).parent / "fixtures/spec_min.json").read_text())
 
-# Generated with the original normalizers read with git show from Agent base
-# 1784da3e903cbe2943039e0c2c9f95cab9827e7d, before adding the canonical view.
-# V2 pins follow the normalized generation defaults introduced by 2c58a6b21.
-LEGACY_DIGESTS = {
-    "source_free_generate": (
-        "de3ab4d9992d03c5b5005fa6134810f878a8f2e9d259d08d6e8e0f08f9bb4b12",
-        "38e6449e0e5e7e89d051f97bac5fdac5ada777d843f1574ca87dd9b45ccc340b",
-    ),
-    "source_backed_regenerate": (
-        "c5017b87fe2a1fba981c067cfe3d57b70824f7f9268a3cd094e27aa257d3919e",
-        "e117dfea50f3ab8e1cb46b211d2fdd84c1b260a52759c8b65dddad9fe10e6a14",
-    ),
-    "source_backed_extend": (
-        "0207316b50a13d1e573cd0f5dc13c9d8a963688076b226d272020a6f6e97009b",
-        "c2661a323a72a23c20353f6c211ee3b34d46d545dda80fe95ca5e0cd505be672",
-    ),
+# Digests of the normalized v2 fixtures, pinned to the normalized generation
+# defaults introduced by 2c58a6b21.
+REQUEST_DIGESTS = {
+    "source_free_generate": "38e6449e0e5e7e89d051f97bac5fdac5ada777d843f1574ca87dd9b45ccc340b",
+    "source_backed_regenerate": "e117dfea50f3ab8e1cb46b211d2fdd84c1b260a52759c8b65dddad9fe10e6a14",
+    "source_backed_extend": "59df552e49200514aad55bcb7b7be8ce1d81e1631b03115c21e5c161ccc39d27",
 }
-SCHEMA_DIGESTS = {
-    1: "bfe29da1691178d78d3c7b6664909fdc7fa707ab1db6acca7e946bd0620b053b",
-    2: "9b56de39b35f7c527c53129116692d14b92e5a3ae1b0f9af3f2f48fb0978390a",
-}
+SCHEMA_DIGEST = "ce42951102adbe54c240c23c94f275b285ec6227469f071698e6aa9b455e8f7e"
 
 
 def _typed_case(name: str) -> H3Spec:
@@ -124,7 +111,7 @@ def test_v2_and_typed_spec_have_equal_semantics_without_changing_identity(case: 
     assert all(spec.sampling_passes() == expected.sampling_passes() for spec in semantics)
     assert normalize_spec(expected) == expected
     assert [request.value for request in requests] == snapshots
-    assert requests[0].digest == LEGACY_DIGESTS[case["name"]][1]
+    assert requests[0].digest == REQUEST_DIGESTS[case["name"]]
     assert requests[0].value["version"] == 2
     assert expected.refs == (Reference("ref-1", "look.png"),)
     if case["name"] == "source_free_generate":
@@ -139,13 +126,12 @@ def test_v2_and_typed_spec_have_equal_semantics_without_changing_identity(case: 
         assert expected.ops == (Operation("extend", (2, 5), refs=("ref-1",), stream="av"),)
 
 
-@pytest.mark.parametrize("version", (1, 2))
-def test_versioned_schema_bytes_and_legacy_fixture_validation(version: int) -> None:
-    data = (PACK / f"schemas/request.v{version}.json").read_bytes()
-    assert hashlib.sha256(data).hexdigest() == SCHEMA_DIGESTS[version]
+def test_schema_bytes_and_fixture_validation() -> None:
+    data = (PACK / "schemas/request.v2.json").read_bytes()
+    assert hashlib.sha256(data).hexdigest() == SCHEMA_DIGEST
     schema = json.loads(data)
     for case in CASES:
-        jsonschema.validate(case[f"v{version}"], schema)
+        jsonschema.validate(case["v2"], schema)
 
 
 def test_canonical_view_preserves_v2_prompt_bytes_and_digest() -> None:

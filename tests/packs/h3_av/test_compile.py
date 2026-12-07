@@ -24,19 +24,22 @@ PROMPT = (
 
 def _request(prompt: str = PROMPT):
     return normalize_request({
-        "version": 2, "duration": 8, "prompt": prompt, "continuation": True,
+        "version": 2, "duration": 8, "prompt": prompt,
         "media": [{"id": "source", "asset": "source", "role": "timeline", "modality": "video",
                    "at": {"frame": 0}, "range": [0, 4]}],
         "settings": {"seed": 42, "steps": 8},
     })
 
 
-def test_compile_freezes_bundle_and_is_deterministic(tmp_path: Path) -> None:
+@pytest.mark.parametrize("audio", [True, False], ids=["context", "silent-canvas"])
+def test_compile_freezes_bundle_and_is_deterministic(tmp_path: Path, audio: bool) -> None:
     from tests.packs.h3_av.test_real_media_preflight import _ffmpeg
 
     source = tmp_path / "source.mp4"
-    _ffmpeg("-f", "lavfi", "-i", "color=c=blue:s=1024x576:r=24",
-            "-frames:v", "96", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-an", str(source))
+    sound = ["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"] if audio else []
+    _ffmpeg("-f", "lavfi", "-i", "color=c=blue:s=1024x576:r=24", *sound,
+            "-frames:v", "96", "-t", "4", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            *(["-c:a", "aac"] if audio else ["-an"]), str(source))
     request = _request()
     preparation = prepare_request(request, asset_map={"source": str(source)})
 
@@ -50,15 +53,23 @@ def test_compile_freezes_bundle_and_is_deterministic(tmp_path: Path) -> None:
     assert inputs["seed"] == 42
     assert inputs["steps"] == 8
     assert inputs["prompt"] == PROMPT
-    assert inputs["duration"] == 141 / 24
-    assert inputs["source_start"] == 0.0
-    assert inputs["source_frames"] == 96
-    assert inputs["source_video"] == next(
-        iter(first["managed_assets"]["manifest"]["assets"])
-    )["member"].split("/")[-1]
-    assert first["continuation_timing"]["requested_new_frames"] == 96
-    assert first["continuation_timing"]["generated_capacity_frames"] == 102
-    assert first["continuation_timing"]["trim_tail_frames"] == 6
+    assert inputs["source_video"] in {
+        row["member"].split("/")[-1] for row in first["managed_assets"]["manifest"]["assets"]}
+    if audio:
+        # The prefix keeps its PCM: only the last 39 frames are sampled as context.
+        assert "audio_time_mask" not in inputs
+        timing = first["continuation_timing"]
+        assert timing["requested_new_frames"] == 96
+        assert timing["raw_extension_frames"] == 141
+        assert timing["generated_capacity_frames"] == 102
+        assert timing["trim_tail_frames"] == 6
+        context = first["capabilities"]["prefix_context"]
+        assert (context["source_offset_frames"], context["source_frames"], context["context_frames"]) == (0, 96, 39)
+    else:
+        # A silent prefix keeps no PCM: the full canvas is sampled with its pictures frozen.
+        assert "continuation_timing" not in first
+        assert {"audio_time_mask", "video_mask_0"} <= set(inputs)
+        assert first["capabilities"]["generation_timing"]["raw_frames"] == 192
     assert first["capabilities"]["output_contract"] == "muxed_av_full_timeline"
     for name in ("workflow.py", "workflow.vibe.json", "source.json"):
         frozen = Path(first["workflow"][name]["path"])

@@ -1,4 +1,4 @@
-"""CPU contracts for the shared imported/native single-operation edit binder."""
+"""CPU contracts for the native single-operation edit binder."""
 
 from __future__ import annotations
 
@@ -57,14 +57,11 @@ def _node(api: dict, class_type: str) -> dict:
 
 @pytest.mark.ffmpeg
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case["name"])
-def test_imported_v1_and_v2_use_the_same_native_lowering(case, tmp_path, monkeypatch):
+def test_edit_fixtures_use_the_native_lowering(case, tmp_path, monkeypatch):
     compiler = importlib.import_module("astrid.packs.h3_av.shared.compile")
 
     assert not hasattr(compiler, "_compile_lanpaint")
     assets = _assets(tmp_path)
-    with pytest.raises(H3RequestError) as refused:
-        normalize_request(case["v1"])
-    assert str(refused.value) == "Request version 1 is no longer supported; rewrite it as request v2."
     compiled = [_compile(case["v2"], tmp_path, assets, "v2")]
     for manifest, api in compiled:
         edit = _node(api, "H3V2VGranularFractionalDenoise")
@@ -236,11 +233,11 @@ def test_per_operation_controls_fail_closed_on_other_native_routes(tmp_path, con
         message = "character_swap_v1 does not bind per-operation strength or seed"
     else:
         raw = copy.deepcopy(CASES[2]["v2"])
-        raw.update(continuation=True, duration=5)
+        raw.update(duration=5)
         raw["media"][0]["edit"][0]["during"] = [4, 5]
         raw["media"][0]["edit"][0][control] = value
         preparation = prepare_request(normalize_request(raw), asset_map=_assets(tmp_path))
-        message = r"^continuation=true does not support media\[\]\.edit\[\]\.strength or media\[\]\.edit\[\]\.seed; remove those controls or use separate jobs\.$"
+        message = r"^a prefix continuation does not support media\[\]\.edit\[\]\.strength or media\[\]\.edit\[\]\.seed; remove those controls or use separate jobs\.$"
     with pytest.raises(CompilationError, match=message):
         compile_preparation(preparation, out_dir=tmp_path / "rejected")
 
