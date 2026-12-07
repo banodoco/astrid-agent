@@ -1,8 +1,6 @@
 """build.mjs --compress writes a prepared package that the import validator accepts."""
 
 import json
-import os
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -14,16 +12,9 @@ REPO = Path(__file__).resolve().parents[3]
 WORLD = REPO / "astrid" / "packs" / "rendering" / "worlds" / "lantern-valley"
 
 
-def _deps_present() -> bool:
-    if os.environ.get("LANTERN_VALLEY_DEPS"):
-        return True
-    return any((folder / "esbuild").is_dir() for folder in (WORLD / "node_modules", REPO / "remotion" / "node_modules"))
-
-
-pytestmark = pytest.mark.skipif(
-    shutil.which("node") is None or not _deps_present(),
-    reason="node or the world's three/esbuild dependencies unavailable",
-)
+# Default-off ``pack_build_tools`` lane (tests/lanes.py): needs Node plus the world's three/esbuild
+# (LANTERN_VALLEY_DEPS=/path/to/node_modules, or node_modules in the world folder). Select it with -m pack_build_tools.
+pytestmark = pytest.mark.pack_build_tools
 
 
 def _build(out: Path, *extra: str) -> dict:
