@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from astrid.sdk.timeline._command_state import ABSENT, CommandError, present
+from astrid.sdk.timeline._command_state import ABSENT, CommandError
 from astrid.sdk.timeline._commit_patch import CommitPatch
 from astrid.sdk.timeline._recording import Recording
 from astrid.sdk.timeline.commit import bundle_from_document
@@ -38,6 +38,24 @@ def test_inverse_stage_input_keeps_original_canonical_revision():
     assert second[0].images == first[1].images
 
 
+def _prepared_inverse_stage(executed, captured):
+    bundle = bundle_from_document(empty_document())
+    call = {'schema_version': 1, 'op': 'timeline.inverse', 'version': '1',
+            'select': None, 'args': {'publications': ['accepted-undo']}}
+    patch = CommitPatch({'label': 'Redo'}, [call], bundle)
+    ctx = Recording(copy.deepcopy(bundle), call, 0)
+    patch.before(ctx)
+
+    ctx.state.bundle['parent'].update(executed)
+    stage = {'key': 'inverse.stage', 'boundary': {}}
+    ctx.record['bindings'].append(stage)
+    ctx.inverse_sources = []
+    ctx.inverse_stages = [(bundle, ctx.state.bundle)]
+    ctx.inverse_effects = [captured]
+    patch.after(ctx)
+    return patch, SimpleNamespace(records=[ctx.record]), stage
+
+
 @pytest.mark.parametrize(('executed', 'sealed', 'accepted'), [
     pytest.param({'from': [0, 2]}, {'from': [0.0, 2]}, True, id='equal-int-float'),
     pytest.param({'from': [1]}, {'from': [1.5]}, False, id='unequal-numbers'),
@@ -47,24 +65,10 @@ def test_inverse_stage_input_keeps_original_canonical_revision():
     pytest.param({'from': [[0, 'clip-a']]}, {'from': [[0.0, 'clip-b']]}, False, id='nested-mismatch'),
 ])
 def test_finish_compares_nested_inverse_effects(executed, sealed, accepted):
-    bundle = bundle_from_document(empty_document())
-    call = {'schema_version': 1, 'op': 'timeline.inverse', 'version': '1',
-            'select': None, 'args': {'publications': ['accepted-undo']}}
-    patch = CommitPatch({'label': 'Redo'}, [call], bundle)
-    ctx = Recording(copy.deepcopy(bundle), call, 0)
-    patch.before(ctx)
-
-    ctx.state.bundle['parent']['control'] = executed
-    stage = {'key': 'inverse.stage', 'boundary': {}}
-    ctx.record['bindings'].append(stage)
     captured = [{'op': 'set', 'ref': 'parent', 'path': ['control'],
                  'before': ABSENT.copy(), 'value': sealed}]
     sealed_bytes = json.dumps(captured).encode()
-    ctx.inverse_sources = []
-    ctx.inverse_stages = [(bundle, ctx.state.bundle)]
-    ctx.inverse_effects = [captured]
-    patch.after(ctx)
-    plan = SimpleNamespace(records=[ctx.record])
+    patch, plan, stage = _prepared_inverse_stage({'control': executed}, captured)
 
     if not accepted:
         with pytest.raises(CommandError, match='nested inverse effects differ from execution') as error:
@@ -74,5 +78,29 @@ def test_finish_compares_nested_inverse_effects(executed, sealed, accepted):
 
     assert patch.finish(plan) is plan
     assert stage['boundary']['effect_range'] == [0, 1]
+    assert json.dumps(plan.steps[0]['patch']).encode() == sealed_bytes
+    assert json.dumps(captured).encode() == sealed_bytes
+
+
+@pytest.mark.parametrize(('sealed', 'accepted'), [
+    pytest.param(2, True, id='exact-permutation'),
+    pytest.param(3, False, id='changed-value-refuses'),
+])
+def test_finish_compares_permuted_inverse_effects(sealed, accepted):
+    captured = [
+        {'op': 'set', 'ref': 'parent', 'path': ['control-b'], 'before': ABSENT.copy(), 'value': sealed},
+        {'op': 'set', 'ref': 'parent', 'path': ['control-a'], 'before': ABSENT.copy(), 'value': 1},
+    ]
+    sealed_bytes = json.dumps(captured).encode()
+    patch, plan, stage = _prepared_inverse_stage({'control-a': 1, 'control-b': 2}, captured)
+
+    if not accepted:
+        with pytest.raises(CommandError, match='nested inverse effects differ from execution') as error:
+            patch.finish(plan)
+        assert error.value.kind == 'capture_mismatch'
+        return
+
+    assert patch.finish(plan) is plan
+    assert stage['boundary']['effect_range'] == [0, 2]
     assert json.dumps(plan.steps[0]['patch']).encode() == sealed_bytes
     assert json.dumps(captured).encode() == sealed_bytes

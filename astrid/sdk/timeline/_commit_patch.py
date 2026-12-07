@@ -19,20 +19,45 @@ def _effect_key(effect):
     return json.dumps(effect, sort_keys=True, separators=(',', ':'))
 
 
-def _nested_effects_equal(left, right):
-    """Compare corresponding JSON values, allowing equal finite numbers."""
+def _nested_effects_equal(left, right, *, exact_numbers=False):
+    """Compare corresponding finite JSON values without coercing booleans."""
     left_type, right_type = type(left), type(right)
     if left_type in (int, float) and right_type in (int, float):
-        return left == right and (left_type is int or math.isfinite(left))
+        return (left == right and (left_type is int or math.isfinite(left))
+                and (not exact_numbers or _effect_key(left) == _effect_key(right)))
     if left_type is not right_type:
         return False
     if isinstance(left, dict):
         return left.keys() == right.keys() and all(
-            _nested_effects_equal(value, right[key]) for key, value in left.items())
+            isinstance(key, str) and _nested_effects_equal(value, right[key], exact_numbers=exact_numbers)
+            for key, value in left.items())
     if isinstance(left, list):
         return len(left) == len(right) and all(
-            _nested_effects_equal(first, second) for first, second in zip(left, right))
-    return _effect_key(left) == _effect_key(right)
+            _nested_effects_equal(first, second, exact_numbers=exact_numbers)
+            for first, second in zip(left, right))
+    return left_type in (str, bool, type(None)) and _effect_key(left) == _effect_key(right)
+
+
+def _inverse_effect_lists_equal(changes, captured):
+    if type(changes) is not list or type(captured) is not list or len(changes) != len(captured):
+        return False
+
+    def by_site(effects):
+        return {(effect['ref'], tuple(effect['path']), effect['op']): effect for effect in effects}
+
+    try:
+        changes_by_site, captured_by_site = by_site(changes), by_site(captured)
+    except (KeyError, TypeError):
+        return False
+    if (len(changes_by_site) != len(changes) or len(captured_by_site) != len(captured)
+            or changes_by_site.keys() != captured_by_site.keys()):
+        return False
+
+    if _nested_effects_equal(changes, captured):
+        return True
+    # Only the outer effect order may differ, with exact JSON at each paired site.
+    return all(_nested_effects_equal(effect, captured_by_site[site], exact_numbers=True)
+               for site, effect in changes_by_site.items())
 
 
 def validate_reads(reads):
@@ -623,7 +648,7 @@ class CommitPatch:
                     inherited = self.inverse_effects.get(ordinal, [])
                     if index < len(inherited) and inherited[index] is not None:
                         captured = inherited[index]
-                        if not _nested_effects_equal(changes, captured):
+                        if not _inverse_effect_lists_equal(changes, captured):
                             raise CommandError('nested inverse effects differ from execution', kind='capture_mismatch')
                         changes = copy.deepcopy(captured)
                     effects.extend(changes)
