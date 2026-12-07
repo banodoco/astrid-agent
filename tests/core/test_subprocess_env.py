@@ -140,3 +140,27 @@ def test_explicit_selected_pack_path_overrides_parent_without_overriding_invaria
 
     with pytest.raises(subprocess_env.SubprocessEnvPolicyError, match="parent-owned"):
         build_child_subprocess_env(base={}, parent=parent, explicit_env={"ASTRID_HOST_EXECUTION_PROFILE": "installed"})
+
+
+
+def test_renderer_transport_carries_only_inherited_pack_custody(monkeypatch):
+    selected, relocations = "ASTRID_SELECTED_PACK_MAP", "ASTRID_VERIFIED_PACK_RELOCATIONS"
+    pair = {selected: '{"fixture":{"root":"/fixture","source_digest":"retained"}}',
+            relocations: "{}"}
+    for key, value in pair.items():
+        monkeypatch.setenv(key, value)
+    child = build_child_subprocess_env()
+    assert {key: child[key] for key in pair} == pair
+    forwarded = rendering_transport._build_environment(child)
+    assert {key: forwarded[key] for key in pair} == pair
+    for key in pair:
+        with pytest.raises(subprocess_env.SubprocessEnvPolicyError, match="parent-owned"):
+            rendering_transport._build_environment({key: "foreign"})
+        with pytest.raises(subprocess_env.SubprocessEnvPolicyError, match="parent-owned"):
+            build_child_subprocess_env(explicit_env={key: "altered"})
+    monkeypatch.delenv(selected)
+    with pytest.raises(subprocess_env.SubprocessEnvPolicyError, match="incomplete"):
+        rendering_transport._build_environment(None)
+    monkeypatch.delenv(relocations)
+    with pytest.raises(subprocess_env.SubprocessEnvPolicyError, match="parent-owned"):
+        rendering_transport._build_environment(pair)

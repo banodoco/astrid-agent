@@ -90,6 +90,11 @@ _WINDOWS_BASE_ENV = frozenset(
     }
 )
 
+# The renderer transport can pass a merged parent/base overlay. These two
+# launch attestations must come from the actual inherited worker environment,
+# not from that overlay (nor from a declared passthrough/secret).
+_PACK_CUSTODY_ENV = ("ASTRID_SELECTED_PACK_MAP", "ASTRID_VERIFIED_PACK_RELOCATIONS")
+
 _ASTRID_PROPAGATED_ENV = frozenset(
     {
         ASTRID_HOME_ENV,
@@ -206,6 +211,17 @@ def build_child_subprocess_env(
                     or any(value != inherited for value in supplied)):
                 raise SubprocessEnvPolicyError("Darwin CF encoding conflicts with its inherited owner pin")
             env[cf_key] = inherited
+
+    custody = {key: os.environ[key] for key in _PACK_CUSTODY_ENV if key in os.environ}
+    if custody and set(custody) != set(_PACK_CUSTODY_ENV):
+        raise SubprocessEnvPolicyError("incomplete inherited selected pack custody pair")
+    for key in _PACK_CUSTODY_ENV:
+        for mapping in (base_env, parent_env, explicit_env or {}, supplied_secrets):
+            if key in mapping and mapping[key] != custody.get(key):
+                raise SubprocessEnvPolicyError(f"{key} is parent-owned selected pack custody")
+        env.pop(key, None)
+        if key in custody:
+            env[key] = custody[key]
 
     env.pop(ASTRID_ACTOR, None)
     # Pack selection is scoped by the caller: an explicit empty or selected
