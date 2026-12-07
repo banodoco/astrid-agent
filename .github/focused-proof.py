@@ -31,7 +31,7 @@ def trailer(message):
         raise ValueError('expected exactly one Proof: trailer')
     return values[0]
 
-def run():
+def run(*, exact_node_marker_override=True):
     explicit = os.environ.get('PROOF_SELECTORS', '')
     message = subprocess.check_output(['git', 'show', '-s', '--format=%B', 'HEAD'], text=True)
     chosen = selectors(explicit if explicit.strip() else trailer(message))
@@ -41,7 +41,11 @@ def run():
     for index, selector in enumerate(chosen):
         report = reports / f'proof-{index + 1}.xml'
         if KIND == 'python':
-            command = [sys.executable, '-m', 'pytest', '-q', '-rA', selector, f'--junitxml={report}']
+            command = [sys.executable, '-m', 'pytest', '-q', '-rA']
+            # Clear default marker deselection only for this explicit node selector.
+            if exact_node_marker_override and '::' in selector:
+                command.extend(['-m', ''])
+            command.extend([selector, f'--junitxml={report}'])
             env = os.environ.copy()
         else:
             env = dict(os.environ, FOCUSED_PROOF_FILE=selector)
