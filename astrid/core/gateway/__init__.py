@@ -91,7 +91,13 @@ def main(argv: list[str] | None = None, *, started_at: float | None = None) -> i
             from contextlib import nullcontext as pack_discovery_scope
 
         with pack_discovery_scope():
-            return _main_impl(raw)
+            result = _main_impl(raw)
+            # Flush now so a reader that closed stdout (for example
+            # `astrid --help | head -3`) raises BrokenPipeError here, inside
+            # the handler below, instead of at interpreter exit.
+            if sys.stdout is not None:
+                sys.stdout.flush()
+            return result
     except SystemExit as exc:
         # Product-family argparse parsers use SystemExit for their normal
         # command-line result. Normalize only integer/empty exit codes at the
@@ -104,6 +110,15 @@ def main(argv: list[str] | None = None, *, started_at: float | None = None) -> i
         raise
     except AstridError as exc:
         return render_astrid_error(exc)
+    except BrokenPipeError:
+        # The reader closed stdout (for example `astrid status | head -3`): this is not a bug. Point stdout at
+        # devnull so the interpreter's exit-time flush cannot raise the same error again.
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        finally:
+            os.close(devnull)
+        return 0
     except Exception as exc:  # noqa: BLE001
         bug = wrap_degraded_error(
             exc,
