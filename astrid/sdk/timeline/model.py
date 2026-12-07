@@ -20,6 +20,7 @@ from astrid.core.timeline.cuts import (
 )
 from astrid.sdk import timeline_intent as intent
 from astrid.sdk.timeline import look as _look
+from astrid.sdk.timeline._status import validate_status, write_status
 from astrid.sdk.timeline import store as _store
 from astrid.sdk.timeline._common import (
     PARENT_SHOT,
@@ -637,12 +638,7 @@ class Clip(_Suggest):
             if value is None:
                 continue
             if key == STATUS_KEY:
-                from astrid.core.timeline.status_vocabulary import load_status_vocabulary
-
-                config = self._tl.bundle["parent"].get("config", {})
-                statuses = load_status_vocabulary(config.get("meta"))
-                if not isinstance(value, str) or value not in statuses:
-                    raise TimelineEditError(f"{self.address}: unknown status {value!r}; allowed: {', '.join(sorted(statuses))}")
+                validate_status(self._tl.bundle, value)
             if key == "role" and value not in ROLE_VOCABULARY:
                 raise TimelineEditError(f"{self.address}: role {value!r} is not in the vocabulary; allowed: {', '.join(ROLE_VOCABULARY)}")
             if key in ("style", "group") and (not isinstance(value, str) or not value.strip()):
@@ -651,10 +647,7 @@ class Clip(_Suggest):
                 raise TimelineEditError(f"{self.address}: duck must be a mapping of the duck rule; got {value!r}")
         for key, value in kv.items():
             if key == STATUS_KEY:
-                if value is None:
-                    self.data.pop(key, None)
-                else:
-                    self.data[key] = value
+                write_status(self.data, value)
             else:
                 intent._set_or_drop(self.data, key, copy.deepcopy(dict(value)) if key == "duck" and value is not None else value)
         return self
@@ -877,12 +870,16 @@ class Clip(_Suggest):
 
 
 class _TrackRef:
-    """A narrow parent-track handle for the existing label command."""
+    """A parent track selected for editing."""
 
     def __init__(self, tl: "Checkout", track_id: str, data: dict[str, Any]):  # noqa: F821
         self._tl = tl
         self.id = track_id
         self.data = data
+
+    def set_status(self, status: str | None) -> "_TrackRef":
+        self._tl.set_track_status(self.id, status)
+        return self
 
     def rename(self, label: str) -> "_TrackRef":
         if not isinstance(label, str) or not label.strip():

@@ -195,6 +195,7 @@ class _PublishMixin:
     def _commit_document(self, stored: Mapping[str, Any], message: str, *,
                          idempotency_key: str | None, client: Any) -> dict[str, Any]:
         from astrid.sdk.timeline._command_state import equal
+        from astrid.sdk.timeline._status import occurrence_status_commands
         from astrid.sdk.timeline.emitter import emit_document_commands
         from astrid.sdk.timeline.sync import TimelineSession
 
@@ -272,9 +273,10 @@ class _PublishMixin:
         base = _store.fetch_bundle(project, timeline, revision_id=base_revision,
                                    publication_id=base_pair["publication_id"], client=client)
         provenance = _strip_derived(base)
+        status_commands = occurrence_status_commands(base, stored)
         if (stored["base_parent"] != base["base_parent"]
                 or set(stored["shots"]) != set(base["shots"])
-                or not equal(stored["placements"], base["placements"])
+                or (not status_commands and not equal(stored["placements"], base["placements"]))
                 or any(not equal(stored.get(field), provenance.get(field))
                        for field in ("source_mapping", "base_parent_payload", "base_placements"))
                 or any(not equal({field: value for field, value in shot.items()
@@ -288,8 +290,8 @@ class _PublishMixin:
         for identity, shot in stored["shots"].items():
             for field in ("payload", "internal_timeline"):
                 candidate["shots"][identity][field] = copy.deepcopy(shot[field])
-        commands = emit_document_commands(base, candidate)
-        captured_helpers = _journal.helper_batch(self, base, candidate)
+        commands = emit_document_commands(base, candidate) + status_commands
+        captured_helpers = None if status_commands else _journal.helper_batch(self, base, candidate)
         if captured_helpers is not None:
             commands = captured_helpers[0]
         authored_command_count = len(commands)
