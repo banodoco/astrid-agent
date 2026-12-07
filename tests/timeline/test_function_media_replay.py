@@ -355,3 +355,156 @@ def test_function_preimported_video_and_audio(realm, tmp_path, free_edit):  # no
     assert len(evaluations) == 1
     timeline.undo(publications=[result["receipt"]["receipt_id"]])
     assert not opened(session).bundle["parent"]["clips"]
+
+
+@pytest.mark.parametrize("start,end", [(0, 0.5), (0.25, 0.75)], ids=["zero", "nonzero"])
+def test_function_audio_before_trimmed_readd_exact_undo(realm, tmp_path, start, end):  # noqa: F811
+    """#2608: the last admission-only step must not borrow a later inverse image."""
+    from runtime_protocol.util import canonical_json
+
+    service, writer, candidate = realm
+    project, timeline_id = candidate["project_id"], "audio-before-trim"
+    service.create_timeline(project, timeline_id, idempotency_key="create-audio-before-trim")
+    session = session_for(service, writer, {**candidate, "timeline_id": timeline_id}, tmp_path / "outbox.json")
+    video = tmp_path / "picture.mp4"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i",
+                    "color=red:s=16x16:d=1", "-c:v", "libx264", str(video)], check=True)
+    audio = wav(tmp_path / "voice.wav")
+    for source in (video, audio):
+        metadata = _metadata(source)
+        service.import_media(
+            project, source.read_bytes(), original_name=source.name,
+            actor_id="author", idempotency_key=source.name,
+            **{key: metadata[key] for key in ("media_type", "duration_seconds", "width", "height")
+               if key in metadata},
+        )
+
+    store = service._timeline_commits()[0]
+    history = writer.list_timeline_commits(project, timeline_id)
+    before = store.revision_closure(project, timeline_id, history["head"]["revision_id"])
+    catalog = service.list_generations(project)["items"]
+    assert len(catalog) == 2
+    evaluations = []
+
+    def place(t):
+        evaluations.append(t.head)
+        t.add(video, at=0, track="V1", id="video")
+        t.add(audio, at=0, track="A1", id="audio")
+        t.add(video, at=2, track="V1", id="video-again").trim(start, end)
+
+    result = opened(session).commit(place, key="audio-before-trim")
+    assert result["data"]["status"] == "accepted"
+    publication = result["receipt"]["receipt_id"]
+    published = result["data"]["canonical_document"]
+    assert canonical_json(store.revision_closure(project, timeline_id,
+                          result["data"]["accepted_revision_id"])) == canonical_json(published)
+    parent = published["parent_revision"]["payload"]
+    clips = {row["id"]: row for row in parent["clips"]}
+    assert list(clips) == ["video", "audio", "video-again"]
+    assert clips["video"]["asset"] == clips["video-again"]["asset"]
+    assert (clips["video-again"]["from"], clips["video-again"]["to"],
+            clips["video-again"]["hold"]) == (start, end, end - start)
+    assert not result.get("imports")
+    assert evaluations == [history["head"]]
+
+    selections = []
+    for clip_id, source in (("video", video), ("audio", audio)):
+        asset_id = clips[clip_id]["asset"]
+        asset = parent["registry"]["assets"][asset_id]
+        query = {"asset": asset_id, "generation_id": asset["generationId"], "variant_id": asset["variantId"]}
+        selection = writer.get_project_media_selection(project, query)
+        assert selection["object_id"] == _metadata(source)["digest"]
+        selections.append((query, selection))
+
+    forward = store.history_entry(project, timeline_id, publication)["records"]
+    commands, steps = forward["commands"], forward["steps"]
+    assert [record["ordinal"] for record in commands] == list(range(len(commands)))
+    assert [ordinal for step in steps for ordinal in step["command_ordinals"]] == list(range(len(commands)))
+    adds = [record["command"]["args"]["row"]["id"] for record in commands
+            if record["command"]["op"] == "clip.add-media"]
+    assert adds == ["video", "audio", "video-again"]
+    admission = steps[-1]
+    assert admission["patch"] == []
+    assert all(commands[ordinal]["command"]["op"] == "media.admit"
+               and not commands[ordinal]["writes"] and not commands[ordinal]["derived_writes"]
+               for ordinal in admission["command_ordinals"])
+
+    def assert_landing(value, expected, count):
+        assert value["data"]["status"] == "accepted"
+        assert canonical_json(value["data"]["canonical_document"]) == canonical_json(expected)
+        page = writer.list_timeline_commits(project, timeline_id)
+        assert len(page["items"]) == len(history["items"]) + count
+        assert page["head"] == {"revision_id": expected["parent_revision"]["revision_id"],
+                                "publication_id": value["receipt"]["receipt_id"]}
+        assert canonical_json(store.revision_closure(project, timeline_id, page["head"]["revision_id"])) == (
+            canonical_json(expected))
+        assert canonical_json(service.list_generations(project)["items"]) == canonical_json(catalog)
+        for query, selection in selections:
+            assert writer.get_project_media_selection(project, query) == selection
+        assert not session.outbox.read().get("pending_changes")
+        assert session.outbox.read()["flight"] is None
+        return page
+
+    accepted_history = assert_landing(result, published, 1)
+    replay = opened(session).commit(place, key="audio-before-trim")
+    assert replay["receipt"] == result["receipt"]
+    assert evaluations == [history["head"]]
+    assert writer.list_timeline_commits(project, timeline_id) == accepted_history
+
+    undone = opened(session).undo(publications=[publication], idempotency_key="audio-before-trim-undo")
+    undo_body = copy.deepcopy(writer.requests[-1])
+    undo_history = assert_landing(undone, before, 2)
+    undo_id = undone["receipt"]["receipt_id"]
+    inverse = store.history_entry(project, timeline_id, undo_id)["records"]
+    assert inverse["undo_of"] == [publication]
+    assert len(inverse["commands"]) == len(inverse["steps"]) == 1
+    record = inverse["commands"][0]
+    assert record["ordinal"] == 0 and inverse["steps"][0]["command_ordinals"] == [0]
+    stages = [binding["boundary"] for binding in record["bindings"] if binding["key"] == "inverse.stage"]
+    assert [(stage["publication_id"], stage["step_id"], stage["command_ordinals"]) for stage in stages] == [
+        (publication, step["id"], step["command_ordinals"]) for step in reversed(steps)]
+    assert stages[0]["native_write_range"] == stages[0]["effect_range"] == [0, 0]
+    for key, size in (("native_write_range", len(record["writes"])),
+                      ("effect_range", len(inverse["steps"][0]["patch"]))):
+        cursor = 0
+        for stage in stages:
+            first, last = stage[key]
+            assert first == cursor and first <= last <= size
+            cursor = last
+        assert cursor == size
+
+    # Replaying the exact inverse request returns its sealed receipt without a new effect.
+    replay = writer.commit_timeline(project, timeline_id, undo_body,
+                                    idempotency_key=undone["receipt"]["idempotency_key"])
+    assert replay["receipt"] == undone["receipt"]
+    assert writer.list_timeline_commits(project, timeline_id) == undo_history
+
+    redone = opened(session).undo(publications=[undo_id], idempotency_key="audio-before-trim-redo")
+    redo_body = copy.deepcopy(writer.requests[-1])
+    redo_history = assert_landing(redone, published, 3)
+    redo = store.history_entry(project, timeline_id, redone["receipt"]["receipt_id"])["records"]
+    assert redo["undo_of"] == [undo_id]
+    assert len(redo["commands"]) == len(redo["steps"]) == 1
+    redo_record = redo["commands"][0]
+    assert redo_record["ordinal"] == 0 and redo["steps"][0]["command_ordinals"] == [0]
+    redo_stages = [binding["boundary"] for binding in redo_record["bindings"] if binding["key"] == "inverse.stage"]
+    assert len(redo_stages) == len(stages)
+    assert all(stage["publication_id"] == undo_id and stage["step_id"] == inverse["steps"][0]["id"]
+               and stage["command_ordinals"] == [0] for stage in redo_stages)
+    for key, size in (("native_write_range", len(redo_record["writes"])),
+                      ("effect_range", len(redo["steps"][0]["patch"]))):
+        cursor = 0
+        for stage in redo_stages:
+            first, last = stage[key]
+            assert first == cursor and first <= last <= size
+            cursor = last
+        assert cursor == size
+        assert redo_stages[-1][key] == [size, size]
+
+    replay = writer.commit_timeline(project, timeline_id, redo_body,
+                                    idempotency_key=redone["receipt"]["idempotency_key"])
+    assert replay["receipt"] == redone["receipt"]
+    assert writer.list_timeline_commits(project, timeline_id) == redo_history
+    assert canonical_json(store.history_entry(project, timeline_id, publication)["records"]) == canonical_json(forward)
+    assert canonical_json(store.history_entry(project, timeline_id, undo_id)["records"]) == canonical_json(inverse)
+    assert evaluations == [history["head"]]
