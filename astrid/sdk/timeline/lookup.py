@@ -177,7 +177,7 @@ class _LookupMixin:
             if kind not in {"visual", "audio"}:
                 raise TimelineEditError("track kind must be 'visual' or 'audio'")
             # The timeline schema requires a label; a new track is labelled with its id.
-            row = label_track_with_id({"id": track, "kind": kind, "role": "output"})
+            row = label_track_with_id({"id": track, "kind": kind})
             stamp_new_track_appearance(row)
             command = getattr(self, "command", None)
             if callable(command):

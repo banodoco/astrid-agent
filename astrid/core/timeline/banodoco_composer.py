@@ -138,7 +138,7 @@ def _exclude_source_tracks(payload: dict[str, Any]) -> None:
     source_ids = {
         track.get("id")
         for track in tracks
-        if isinstance(track, dict) and track.get("role") == "source"
+        if isinstance(track, dict) and (track.get("role") == "source" or track.get("status") == "reference")
     }
     if not source_ids:
         return
