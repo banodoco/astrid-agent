@@ -5,8 +5,12 @@ comfy_extras/nodes_minimax_h3.py, MiniMaxH3ReferenceToVideo.
 """
 import hashlib
 import json
+import math
 import os
 import re
+import struct
+from bisect import bisect_left
+from functools import lru_cache
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from fractions import Fraction
@@ -82,7 +86,10 @@ LIMITS = {
     },
     "guide": {
         "family": "Context",
-        "shared_fields": {"asset": {"required": True}, "at": {"required": True}, "range": {"default": None}},
+        "shared_fields": {"asset": {"required": True}, "at": {"required": True}, "range": {"default": None},
+                          "phase": {"default": [0, 1], "clock": "denoising_progress",
+                                    "status": "compiles", "lowering": "stock_step_quantized_half_open",
+                                    "fix": "Remove phase or use a provable native sampling grid."}},
         "params": {"guides": {"default": "all conditioning references for generated video; otherwise none"},
                    "role": {"value": "guide", "status": "compiles"},
                    "modality": {"default": "inferred"}},
@@ -1029,6 +1036,8 @@ def prepare_socket_assembly(snapshot: Any, job: Mapping[str, Any], *,
         if len(references) != 1 or references[0]['modality'] != 'image':
             raise ValueError('FirstFrame requires exactly one image and no video or audio references')
     providers = _ordered_socket_providers(document)
+    _refuse_opaque_guide_phase(job.get("guides", ()), opaque=len(branches) != 1 or any(
+        row["fields"].get("lowerings") or row["fields"].get("mask_claims") for row in providers))
     claiming = [row['id'] for row in providers if row['fields'].get('mask_claims')]
     if claiming and arrangement == 'continuation':
         conflict = next(row for row in document['capabilities']['place']['conflicts']
@@ -1198,12 +1207,311 @@ def guide_crop(modality: str, frame: int, source_range: list[int], delivered_fra
     return {"retained_image_frames": retained, "audio_crop": None}
 
 
-def chain_guides(wf, guides, positive, latent, video_vae, audio_vae):
+# CS-3: native H3 flow grid, pinned ComfyUI 6bfaacc:
+# model_sampling.py:289-351; samplers.py:645-736,1378-1386;
+# nodes_custom_sampler.py:33-42; k_diffusion/sampling.py.
+# Controller admission must not import worker-only torch or scipy.
+_PHASE_GRID_SAMPLERS = frozenset({
+    "euler", "euler_ancestral", "heun", "heunpp2", "lms", "dpmpp_2m",
+    "ddpm", "lcm", "ipndm", "ipndm_v", "deis", "res_multistep",
+    "res_multistep_ancestral", "gradient_estimation", "ddim",
+})
+# These only evaluate on-grid if offset_first_sigma_for_snr is a no-op.
+_PHASE_OFFSET_SAMPLERS = frozenset({
+    "dpmpp_2m_sde", "dpmpp_2m_sde_gpu", "dpmpp_2m_sde_heun",
+    "dpmpp_2m_sde_heun_gpu", "dpmpp_3m_sde", "dpmpp_3m_sde_gpu",
+    "er_sde", "sa_solver", "sa_solver_pece",
+})
+
+
+def _phase_f32(value: float) -> float:
+    return struct.unpack("<f", struct.pack("<f", value))[0]
+
+
+def _phase_bits(value: float) -> int:
+    return struct.unpack("<I", struct.pack("<f", value))[0]
+
+
+def _phase_from_bits(value: int) -> float:
+    return struct.unpack("<f", struct.pack("<I", value))[0]
+
+
+def _phase_percent_sigma(shift: float, percent: float) -> float:
+    """Scalar percent_to_sigma, rounded as the sampler's float32 comparison."""
+    if percent <= 0:
+        return 1.0
+    if percent >= 1:
+        return 0.0
+    t = 1 - percent
+    return _phase_f32(shift * t / (1 + (shift - 1) * t))
+
+
+def _phase_tensor_sigma(shift: float, timestep: float) -> float:
+    # Each tensor operation rounds to float32, including the separately
+    # cast Python scalar (shift - 1).
+    t = _phase_f32(timestep / 1000)
+    if shift == 1:
+        return t
+    return _phase_f32(_phase_f32(_phase_f32(shift) * t) /
+                      _phase_f32(1 + _phase_f32(_phase_f32(shift - 1) * t)))
+
+
+def _phase_linspace(start: float, end: float, count: int):
+    """Enclose pinned CPU linspace with and without fused multiply-add."""
+    start, end = _phase_f32(start), _phase_f32(end)
+    if count == 1:
+        return [(start,)]
+    step = _phase_f32(_phase_f32(end - start) / (count - 1))
+    result = []
+    for i in range(count):
+        anchor, offset = (start, i) if i < count // 2 else (end, i - count + 1)
+        result.append(tuple(sorted({_phase_f32(anchor + step * offset),
+                                    _phase_f32(anchor + _phase_f32(step * offset))})))
+    return result
+
+
+@lru_cache(maxsize=1)
+def _phase_beta_cuts():
+    # beta_scheduler rounds beta(0.6,0.6) quantiles to 1000 indices.
+    # Invert that rounding decision using its CDF at the half-bin cuts.
+    # On [0, .5] the positive binomial series has a geometric tail.
+    a = 0.6
+    norm = math.gamma(a) ** 2 / math.gamma(2 * a)
+
+    def cdf(x):
+        if x == 0.5:
+            return 0.5
+        if x > 0.5:
+            return 1 - cdf(1 - x)
+        term = 1.0
+        terms = [term / a]
+        for n in range(1, 65):
+            term *= x * (n - a) / n
+            terms.append(term / (a + n))
+        return x ** a * math.fsum(terms) / norm
+
+    return tuple(cdf((i + 0.5) / 999) for i in range(999))
+
+
+def _phase_beta_indices(steps: int):
+    cuts = _phase_beta_cuts()
+    # Exact half-bin tie: numpy.rint(499.5) == 500.
+    return tuple(500 if p == 0.5 else bisect_left(cuts, p)
+                 for p in (1 - i * (1 / steps) for i in range(steps)))
+
+
+def _phase_transcendental_bounds(value: float, *, exact: bool = False):
+    # The pinned 2.10 CPU vector kernels use Sleef *_u10 (one ULP).
+    # Enclose the kernel and reference rounding alternatives. These
+    # discrete bounds are a refusal check, NEVER an epsilon applied to an
+    # authored endpoint. exp(0) and pow(1,7) are exact.
+    rounded = _phase_f32(value)
+    if exact:
+        return rounded, rounded
+    bits = _phase_bits(rounded)
+    return _phase_from_bits(max(0, bits - 2)), _phase_from_bits(bits + 2)
+
+
+def _phase_sigma_grid(sampling: Mapping[str, Any], label: str):
+    """Closed enclosures of actual evaluated float32 grid sigmas.
+
+    BasicScheduler denoise=1 slices the scheduler result to steps+1.
+    Its final entry is not evaluated by the admitted samplers.
+    """
+    steps = sampling.get("steps")
+    shift = sampling.get("video_shift", 12.0)
+    audio_shift = sampling.get("audio_shift", 3.0)
+    scheduler = sampling.get("scheduler", "simple")
+    sampler = sampling.get("sampler", "res_multistep")
+    if type(steps) is not int or not 1 <= steps <= 200:
+        raise ValueError(f"{label}.phase: settings.steps must be 1..200")
+    if any(type(s) not in (int, float) or not 0.01 <= s <= 100 for s in (shift, audio_shift)):
+        raise ValueError(f"{label}.phase: settings.video_shift and audio_shift must be in the pinned node range 0.01..100")
+    if sampler not in _PHASE_GRID_SAMPLERS | _PHASE_OFFSET_SAMPLERS:
+        raise ValueError(f"{label}.phase: settings.sampler {sampler!r} may evaluate off-grid; use euler or res_multistep")
+    base = [_phase_tensor_sigma(shift, _phase_f32(_phase_f32(i / 1000) * 1000))
+            for i in range(1, 1001)]
+    lo, hi = base[0], base[-1]
+
+    def point(value):
+        return value, value
+
+    zero = point(0.0)
+    if scheduler == "simple":
+        grid = [point(base[-1 - int(i * (1000 / steps))]) for i in range(steps)] + [zero]
+    elif scheduler == "ddim_uniform":
+        append_zero = not math.isclose(base[1], 0, abs_tol=0.00001)
+        stride = max(1000 // (steps if append_zero else steps + 1), 1)
+        grid = ([zero] if append_zero else []) + [point(x) for x in base[1::stride]]
+        grid.reverse()
+    elif scheduler == "beta":
+        indices = _phase_beta_indices(steps)
+        grid = [point(base[j]) for i, j in enumerate(indices) if not i or j != indices[i - 1]] + [zero]
+    elif scheduler in ("normal", "sgm_uniform"):
+        start, end = _phase_f32(hi * 1000), _phase_f32(lo * 1000)
+        append_zero = not math.isclose(_phase_tensor_sigma(shift, end), 0, abs_tol=0.00001)
+        if scheduler == "sgm_uniform":
+            ts = _phase_linspace(start, end, steps + 1)[:-1]
+            append_zero = True
+        else:
+            ts = _phase_linspace(start, end, steps if append_zero else steps + 1)
+        grid = []
+        for candidates in ts:
+            values = [_phase_tensor_sigma(shift, t) for t in candidates]
+            grid.append((min(values), max(values)))
+        if append_zero:
+            grid.append(zero)
+    elif scheduler == "linear_quadratic":
+        if steps == 1:
+            raw = [1.0, 0.0]
+        else:
+            linear = steps // 2
+            quadratic = steps - linear
+            delta = linear - 0.025 * steps
+            a = delta / (linear * quadratic ** 2)
+            b = 0.025 / linear - 2 * delta / quadratic ** 2
+            c = a * linear ** 2
+            raw = [1 - x for x in ([i * 0.025 / linear for i in range(linear)]
+                   + [a * i ** 2 + b * i + c for i in range(linear, steps)] + [1.0])]
+        grid = [point(_phase_f32(_phase_f32(x) * hi)) for x in raw]
+    elif scheduler in ("karras", "exponential", "kl_optimal"):
+        if scheduler == "kl_optimal" and steps == 1:
+            raise ValueError(f"{label}.phase: settings.scheduler kl_optimal has no finite one-step grid")
+        grid = []
+        if scheduler == "karras":
+            low_root, high_root = lo ** (1 / 7), hi ** (1 / 7)
+            for candidates in _phase_linspace(0, 1, steps):
+                values = []
+                for r in candidates:
+                    x = _phase_f32(_phase_f32(high_root) + _phase_f32(r * _phase_f32(low_root - high_root)))
+                    values.append(_phase_transcendental_bounds(x ** 7, exact=x == 1))
+                grid.append((min(v[0] for v in values), max(v[1] for v in values)))
+        elif scheduler == "exponential":
+            for candidates in _phase_linspace(math.log(hi), math.log(lo), steps):
+                values = [_phase_transcendental_bounds(math.exp(x), exact=x == 0) for x in candidates]
+                grid.append((min(v[0] for v in values), max(v[1] for v in values)))
+        else:
+            for i in range(steps):
+                r = _phase_f32(i / (steps - 1))
+                x = _phase_f32(_phase_f32(r * _phase_f32(math.atan(lo))) +
+                               _phase_f32(_phase_f32(1 - r) * _phase_f32(math.atan(hi))))
+                grid.append(_phase_transcendental_bounds(math.tan(x)))
+        grid.append(zero)
+    else:
+        raise ValueError(f"{label}.phase: settings.scheduler {scheduler!r} has no proven native grid; use simple")
+
+    grid = grid[-(steps + 1):-1]
+    if not grid:
+        raise ValueError(f"{label}.phase: settings.scheduler has no evaluated steps")
+    for low, high in grid:
+        if not math.isfinite(low) or not math.isfinite(high) or low <= 0 or high > 1:
+            raise ValueError(f"{label}.phase: evaluation sigma [{low!r}, {high!r}] is outside the provable stock range (0, 1]; use a different video_shift or scheduler")
+    if sampler in _PHASE_OFFSET_SAMPLERS and grid[0][1] >= 1:
+        raise ValueError(f"{label}.phase: settings.sampler {sampler!r} may offset the first sigma off-grid; use euler or res_multistep")
+    return grid
+
+
+def guide_phase_segments(guides, sampling: Mapping[str, Any]):
+    """Prove and partition the native half-open per-step active guide sets.
+
+    No phase means the original path, including provider-conditioned rows.
+    A shared cut is a representable float32 sigma strictly in the adjacent
+    grid gap; inverse flow converts it to the stock node's percent input.
+    """
+    phased = [(i, row) for i, row in enumerate(guides) if "phase" in row]
+    if not phased:
+        return None
+
+    def label(row):
+        return row.get("id", row.get("occurrence", row.get("occurrence_id", "guide")))
+
+    first_label = label(phased[0][1])
+    for _, row in phased:
+        phase = row["phase"]
+        if (not isinstance(phase, (list, tuple)) or len(phase) != 2
+                or any(type(p) not in (int, float) for p in phase)
+                or not 0 <= phase[0] < phase[1] <= 1):
+            raise ValueError(f"{label(row)}.phase: expected numeric [start, end] with 0 <= start < end <= 1")
+    grid = _phase_sigma_grid(sampling, first_label)
+    shift = sampling.get("video_shift", 12.0)
+    ranges = {i: (_phase_percent_sigma(shift, row["phase"][0]),
+                  _phase_percent_sigma(shift, row["phase"][1])) for i, row in phased}
+    active_sets = []
+    seen = set()
+    for low, high in grid:
+        active = []
+        for i, row in enumerate(guides):
+            if i not in ranges:
+                active.append(i)
+                continue
+            start, end = ranges[i]
+            # Denoising progress increases as sigma decreases. The authored
+            # start is included, the authored end excluded.
+            if low > start or high <= end:
+                continue
+            if high > start or low <= end:
+                raise ValueError(f"{label(row)}.phase: scheduler rounding does not prove a unique active set; use simple or choose another boundary")
+            active.append(i)
+            seen.add(i)
+        active_sets.append(tuple(active))
+    for i, row in phased:
+        if i not in seen:
+            raise ValueError(f"{label(row)}.phase: interval collapses to zero evaluated steps; widen phase or increase settings.steps")
+    cuts = [0.0]
+    sets = [active_sets[0]]
+    for k in range(1, len(grid)):
+        if active_sets[k] == active_sets[k - 1]:
+            continue
+        upper, lower = grid[k - 1][0], grid[k][1]
+        # Middle representable sigma, not a percent nudge.
+        ub, lb = _phase_bits(upper), _phase_bits(lower)
+        if ub - lb <= 1:
+            raise ValueError(f"{first_label}.phase: adjacent sigma grid values have no strictly representable stock cut")
+        sigma = _phase_from_bits((ub + lb) // 2)
+        percent = shift * (1 - sigma) / (shift - (shift - 1) * sigma)
+        if not (cuts[-1] < percent < 1 and lower < _phase_percent_sigma(shift, percent) < upper):
+            raise ValueError(f"{first_label}.phase: inverse flow cannot express a strict stock cut")
+        cuts.append(percent)
+        sets.append(active_sets[k])
+    cuts.append(1.0)
+    segments = tuple((start, end, active) for start, end, active in zip(cuts[:-1], cuts[1:], sets, strict=True))
+    # Verify both inclusive stock guards for every enclosed evaluation.
+    for (low, high), wanted in zip(grid, active_sets, strict=True):
+        possible, certain = [], []
+        for start, end, active in segments:
+            ceiling, floor = _phase_percent_sigma(shift, start), _phase_percent_sigma(shift, end)
+            if low <= ceiling and high >= floor:
+                possible.append(active)
+            if high <= ceiling and low >= floor:
+                certain.append(active)
+        if possible != [wanted] or certain != [wanted]:
+            raise ValueError(f"{first_label}.phase: stock inclusive ranges cannot represent the per-step active set")
+    return segments
+
+
+def _refuse_opaque_guide_phase(guides, *, opaque):
+    if opaque:
+        for row in guides:
+            if "phase" in row:
+                label = row.get("id", row.get("occurrence", "guide"))
+                raise ValueError(f"{label}.phase: provider/joined conditioning may carry existing ranges H3 cannot preserve; use one native branch without providers or remove phase")
+
+
+def chain_guides(wf, guides, positive, latent, video_vae, audio_vae, *, phase_segments=None):
     """Lower ordered timed soft guides, sharing the same target latent."""
-    from vibecomfy.nodes.core import LoadAudio, LoadImage, TrimAudioDuration
+    from vibecomfy.nodes.core import ConditioningCombine, ConditioningSetTimestepRange, LoadAudio, LoadImage, TrimAudioDuration
     from vibecomfy.nodes.videohelpersuite import VHS_LoadVideoFFmpeg
     from vibecomfy.templates import node
 
+    def attach(guide, conditioning, ident, guide_inputs, names, types):
+        return node("MiniMaxH3AddGuide", _id=ident, _outputs=("positive",),
+                    _native_ports={"native_input_names": ["positive", "latent", "frame_idx", *names],
+                                   "native_input_types": ["CONDITIONING", "LATENT", "INT", *types],
+                                   "native_output_names": ["positive"], "native_output_types": ["CONDITIONING"]},
+                    positive=conditioning, latent=latent, frame_idx=guide["resolved_frame"],
+                    **guide_inputs).out("positive")
+
+    loaded = []
     for index, guide in enumerate(guides):
         binding = guide["binding"]
         modality = guide["modality"]
@@ -1235,13 +1543,27 @@ def chain_guides(wf, guides, positive, latent, video_vae, audio_vae):
         else:
             guide_inputs = {"image": media, "vae": video_vae}
             names, types = ["image", "vae"], ["IMAGE", "VAE"]
-        positive = node("MiniMaxH3AddGuide", _id=f"timed_guide_{index}", _outputs=("positive",),
-                        _native_ports={"native_input_names": ["positive", "latent", "frame_idx", *names],
-                                       "native_input_types": ["CONDITIONING", "LATENT", "INT", *types],
-                                       "native_output_names": ["positive"], "native_output_types": ["CONDITIONING"]},
-                        positive=positive, latent=latent, frame_idx=guide["resolved_frame"],
-                        **guide_inputs).out("positive")
-    return positive
+        if phase_segments is None:
+            positive = attach(guide, positive, f"timed_guide_{index}", guide_inputs, names, types)
+        else:
+            loaded.append((guide_inputs, names, types))
+    if phase_segments is None:
+        return positive
+
+    # Start each active guide chain from the SAME fresh native conditioning;
+    # never set a range on a previously ranged row. Media loaders are shared,
+    # and active guides retain their original authoring order in every segment.
+    combined = None
+    for segment_index, (start, end, active) in enumerate(phase_segments):
+        segment = positive
+        for index in active:
+            segment = attach(guides[index], segment, f"timed_guide_{index}_phase_{segment_index}", *loaded[index])
+        ranged = ConditioningSetTimestepRange(conditioning=segment, start=start, end=end,
+                    _id=f"guide_phase_range_{segment_index}").out("CONDITIONING")
+        combined = ranged if combined is None else ConditioningCombine(
+            conditioning_1=combined, conditioning_2=ranged,
+            _id=f"guide_phase_join_{segment_index}").out("CONDITIONING")
+    return combined
 
 
 @dataclass(frozen=True)
@@ -1806,6 +2128,9 @@ def build_generation_workflow(inputs: GenerationInputs, *, _source_context: _Pre
     audio_references = [dict(row["input_binding"]) for row in inputs.conditioning if row["modality"] == "audio"]
     branches = _branch_specs(inputs.branches)
     sockets = inputs.socket_assembly or {}
+    _refuse_opaque_guide_phase(inputs.guides, opaque=len(branches) != 1 or bool(
+        sockets.get("lowerings") or sockets.get("mask_claims")))
+    phase_segments = guide_phase_segments(inputs.guides, inputs.sampling)
     if any(branch["encoder"] == "FirstFrame" for branch in branches) and (len(references) != 1 or video_references or audio_references):
         raise ValueError("FirstFrame requires exactly one image and no video or audio references")
     prompt = serialize_prompt(inputs.prompt)
@@ -2215,7 +2540,8 @@ def build_generation_workflow(inputs: GenerationInputs, *, _source_context: _Pre
             selected = KSamplerSelect(sampler_name=sampler, _id="sampler")
             noise = RandomNoise(noise_seed=seed, _id="noise")
             positive = chain_guides(wf, inputs.guides, state["positive"], state["target"].out("LATENT"),
-                                    state["video_vae"].out("VAE"), state["audio"].out("audio_vae"))
+                                    state["video_vae"].out("VAE"), state["audio"].out("audio_vae"),
+                                    phase_segments=phase_segments)
             if adapter_phase is not None:
                 start, end = adapter_phase
                 hook = CreateHookLoraModelOnly(

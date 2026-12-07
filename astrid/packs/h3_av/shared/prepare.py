@@ -786,7 +786,9 @@ def _resolved_job(intent: H3Request, resolved: H3Request, assets: list[dict[str,
             guide_positions[position] = name
             timed_guides.append({"occurrence": occurrence, "id": name, "asset": item["asset"],
                            "modality": modality, "status": "soft", "requested_at": json_times(item["at"]),
-                           "resolved_frame": frame, "source_range": list(selected), **crop})
+                           "resolved_frame": frame, "source_range": list(selected), **crop,
+                            **({"phase": list(item["phase"]), "phase_lowering": "stock_step_quantized_half_open"}
+                               if "phase" in item else {})})
             continue
         if item["role"] == "reference":
             conditioning.append({"occurrence": occurrence, "id": name, "asset": item["asset"],

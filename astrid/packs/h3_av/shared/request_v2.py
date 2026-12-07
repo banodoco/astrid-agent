@@ -610,6 +610,8 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
             fields.add("hold")
         if role == "control":
             fields.update({"strength", "phase", "mask", "params"})
+        elif role == "guide":
+            fields.add("phase")
         _unknown(item, fields, path)
         if role not in _ROLES: raise H3RequestError(f"{path}.role must be timeline or reference")
         if "for" in item and role != "reference":
@@ -670,6 +672,14 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
             at = _time_expression(item["at"], f"{path}.at")
             at_frame = guide_frame(at, end=None, path=f"{path}.at")
             occurrence.update(at=at, resolved_at={"unit": "frames", "value": at_frame})
+            if "phase" in item:
+                phase = item["phase"]
+                if (not isinstance(phase, list) or len(phase) != 2
+                        or any(type(p) not in (int, float) for p in phase)
+                        or not 0 <= phase[0] < phase[1] <= 1):
+                    raise H3RequestError(f"{path}.phase must be numeric [start, end] with 0 <= start < end <= 1",
+                                         field=f"{path}.phase")
+                occurrence["phase"] = list(phase)
             if "range" in item:
                 if modality not in {"video", "audio"}:
                     raise H3RequestError(f"{path}.range is unsupported for {modality or 'unresolved'} guides")
@@ -755,6 +765,11 @@ def normalize_v2(raw: Mapping[str, Any], *, asset_modalities: Mapping[str, str] 
                 raise H3RequestError(f"{item['occurrence_id']} cannot be both conditioning and replacement audio")
             item["use"] = next(iter(uses), "conditioning")
     settings = _settings(raw.get("settings", {}))
+    from .generation import guide_phase_segments
+    try:
+        guide_phase_segments([row for row in occurrences if row["role"] == "guide"], settings)
+    except ValueError as exc:
+        raise H3RequestError(str(exc), field="media[].phase") from exc
     if duration_fraction is None:
         ends: list[Fraction] = []
         for item in occurrences:

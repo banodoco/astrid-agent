@@ -2543,3 +2543,27 @@ def test_cc7d_classifier_conform_uses_original_source_facts(tmp_path, monkeypatc
     else:
         assert graph["prefix_context"]["class_type"] == "MiniMaxH3ExistingVideoMaskedContext"
     assert compiled["contribution_snapshot_digest"] == prepared["job"]["contribution_snapshot"]["digest"]
+
+
+@pytest.mark.parametrize("phase", [[0, 1], [0, .2], [.3, 1]])
+def test_cs3_native_v2_phase_is_guide_only_and_retained(phase):
+    schema = json.loads((PACK / "schemas/request.v2.json").read_text())
+    row = {"id": "picture", "asset": "picture", "role": "guide", "modality": "image", "at": 40, "phase": phase}
+    raw = {"version": 2, "prompt": "Scene.", "duration": 3, "settings": {"steps": 5}, "media": [row]}
+    jsonschema.validate(raw, schema)
+    assert normalize_request(raw).value["media"][0]["phase"] == phase
+    for role in ("timeline", "reference"):
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate({**raw, "media": [{**row, "role": role}]}, schema)
+    for field, value in (("strength", 1), ("mask", {}), ("params", {"type": "x"})):
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate({**raw, "media": [{**row, field: value}]}, schema)
+
+
+@pytest.mark.parametrize("phase", [[0, 0], [.8, .2], [-.1, 1], [0, 1.1], [True, 1], [0], "early"])
+def test_cs3_native_v2_invalid_phase_names_field(phase):
+    from astrid.packs.h3_av.shared.request import H3RequestError
+    with pytest.raises(H3RequestError, match=r"media\[0\]\.phase"):
+        normalize_request({"version": 2, "prompt": "Scene.", "duration": 3, "media": [
+            {"asset": "picture", "role": "guide", "modality": "image", "at": 40, "phase": phase}]})
+
