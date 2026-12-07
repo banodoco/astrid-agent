@@ -1097,3 +1097,74 @@ M1 is amended and re-reviewed rather than creating an SDK-only dialect.
     finalizers operate on a validated primary video. Optional named attachments
     are preserved in results and provenance but need not be interpreted by the
     default finalizer.
+
+
+## Pack clip renderer contract v2
+
+The FFmpeg element pass also supports a **per-clip** renderer, distinct from
+the whole-film renderer manifests above. A v3 pack contributes a
+`rendering.<name>` entry of type `clip_renderer`, whose `path` names a
+descriptor with `id: <pack>.<name>`, `entry: <pack-relative .py file>` and
+optional positive finite `timeout_seconds`. Declare the Python implementation
+as a resource of that contribution. An element in the same pack selects
+it with `runtime: {adapter: <pack>.<name>}`. For example:
+
+```yaml
+# pack.yaml (rendering excerpt)
+rendering:
+  square:
+    type: clip_renderer
+    path: rendering/square/renderer.yaml
+    resources:
+      - {kind: implementation, path: rendering/square/render.py}
+# rendering/square/renderer.yaml
+id: mypack.square
+entry: rendering/square/render.py
+timeout_seconds: 30
+# element.yaml (runtime excerpt)
+runtime: {adapter: mypack.square}
+```
+
+```python
+# rendering/square/render.py
+def check():  # optional
+    return "square 1.0"
+
+def render(job):
+    rgba = bytes((0, 255, 0, 255))
+    for _ in range(job.frame_count):
+        yield rgba * (job.width * job.height)
+```
+
+The Python `job` has `params`, `assets` (resolved element asset paths),
+`media` (resolved managed media binding records), `width`, `height`,
+`fps`, `frame_count` and `scratch` (a private absolute `Path`). It is one
+clip's untransformed full canvas for the requested frame count, not the
+whole film. Yield RGBA bytes (or Pillow images) in order; alternatively,
+write a contiguous sequence named `frame_%04d.png` starting at 0 or 1
+and return `None`, or write a video readable by FFmpeg and return its
+scratch-relative/contained absolute path (a sole scratch file also works
+with `None`). Scratch outputs cannot escape the scratch directory. The
+assembler receives one RGBA stream and owns compositing. Clip transforms,
+non-default opacity and effects are refused, not silently discarded.
+
+If supplied, `check()` returns a non-blank external-tool version string or
+raises with its reason. All checks complete before any clip render starts.
+The manifest timeout overrides the default; an explicit host timeout takes
+precedence. The existing `runtime.adapter: python` sequence and per-frame
+functions are compatibility wrappers over this same isolated child job and
+stream, not a second renderer implementation.
+
+Only bundled source and trusted project-local source origins may execute
+clip renderers. An environment-discovered pack remains inspectable, even
+behind the built-in Python adapter. The launch verifies the admitted source
+digest with the selected-pack custody gate and runs a digest-matching private
+capture, without stale pack bytecode. A direct contract request without an
+inherited selected map admits its discovered source once per request; it
+must not silently re-admit changed bytes during launch. This is custody,
+not an operating-system sandbox.
+
+The contract is independently callable by the element adapter. General
+renderer lookup/dispatch, cache version identity, progress and process-tree
+cancellation are the next runner integration; the whole-film protocol v1
+above is unchanged.
