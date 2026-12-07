@@ -16,7 +16,7 @@ The existing document kind `h3_av.recast-checklist` remains the accepted kind.
 | Stage | The question it answers | Workstreams | Ends with |
 | --- | --- | --- | --- |
 | 1. Creative alignment | What will it look and sound like? Agreed between the creator and you | [setup](setup/SKILL.md), [story](story/SKILL.md), [previs](previs/SKILL.md) | The creator approves the full cut (previs + scratch sound) |
-| 2. Guidance assets | What exactly does the model need to make each shot like that? | [shots](shots/SKILL.md), [materials](materials/SKILL.md), [voice](voice/SKILL.md) | Shot plans complete; look plate, sheets, anchors and main words approved |
+| 2. Guidance assets | What exactly does the model need to make each shot like that? | [shots](shots/SKILL.md), [materials](materials/SKILL.md), [edit](edit/SKILL.md), [voice](voice/SKILL.md) | Shot plans complete; look plate, sheets, anchors and main words approved |
 | 3. Generation | Does each take match what was agreed? | [takes](takes/SKILL.md) | Each changed shot has an approved take |
 | 4. Edit | First-pass edit, then picture lock | [finish](finish/SKILL.md) | Picture lock with the main words |
 | 5. Audio finish and delivery | SAM Audio clean-up, sound design, music, mix; deliver | [finish](finish/SKILL.md) | Delivery approved |
@@ -72,6 +72,22 @@ definition, not just media, and the next stage checks its output against it.
   facing, who is visible), the words and sync where it speaks, and the cut
   boundaries. Judge picture, not the model's invented background sound.
 
+## Workstreams
+
+Each workstream is its own skill. Open the one the current stage names.
+
+| Workstream | Stage | What it does |
+| --- | --- | --- |
+| [setup](setup/SKILL.md) | 1 | Project, source, checklist and the creator's placement and consent |
+| [story](story/SKILL.md) | 1 | New beats, characters and lines, agreed with the creator |
+| [previs](previs/SKILL.md) | 1 | One 3D world, the staging sheet and previs shots in the full cut |
+| [shots](shots/SKILL.md) | 2 | One shot plan per shot: method, inputs, check |
+| [materials](materials/SKILL.md) | 2 | The asset list, base references, look plate, character sheets and anchors |
+| [edit](edit/SKILL.md) | 2 | Every still made or changed with Ideogram V4.6 Edit: anchors from previs frames, and masked edits of source plates |
+| [voice](voice/SKILL.md) | 2 | The voice and main words |
+| [takes](takes/SKILL.md) | 3 | Motion takes from approved anchors |
+| [finish](finish/SKILL.md) | 4 and 5 | Edit, picture lock, sound, mix, delivery |
+
 ## Non-negotiables
 
 - Keep real people as real footage or approved takes. New shots can show hands,
@@ -82,6 +98,10 @@ definition, not just media, and the next stage checks its output against it.
 - Reopen the same checklist document, never duplicate it for a scene. Keep
   creator decisions in its feedback log and take approvals in shot plans.
 - Use clean original plates, not an already-processed cut.
+- Start every character from its approved design. Find the owner's approved
+  character sheet (the brand or project assets) before making anything, and use
+  clean cut-outs of its views as the base reference. Previs sprites, older art
+  and model-drawn versions are stand-ins, never references.
 
 ## Flow and loops
 

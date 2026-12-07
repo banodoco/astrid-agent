@@ -18,22 +18,31 @@ An existing take or still (a draft generation, a held still) may guide its unit'
 
 Make the inputs in dependency order, not shot order:
 
-1. Shared references that most units need: the look plate, then the character sheets and any per-world or per-style sheets.
+1. Shared references that most units need: the base references first (below), then the look plate, then the character sheets and any per-world or per-style sheets.
 2. Masks and reflected frames for region replaces.
 3. Anchors in scene order: each one references the previous approved anchor.
 4. Motion takes, then the voice once consent is recorded, picture lock, and sound.
+
+## Base references
+
+Before any still, collect the base references every later image is checked against:
+
+- **Approved character design.** Find the owner's approved character sheet in the brand or project assets and ask the creator if none is found. Cut each view the shots need (side, front, back three-quarter, head detail) out of it onto a transparent or plain dark ground, at whole-number scale, with no halo. Name the view in each file.
+- **People.** Use clean face crops from the source for anyone whose expression changes; they keep identity in edits.
+- **Do not use** previs sprites, older art or a model-drawn version as a reference; they drift from the design.
+
+Import each one and record it as shared scene material in the checklist.
 
 ## Make the assets
 
 Make exactly the assets the shot plans call for (see [shot types](../shots/shot-types.md): one anchor per segment, a speaker frame for lip sync, a reference still for region replaces). Create one approved **look plate**: a hero still of the location in its final
 style. Make character sheets with the views and expressions the shots require,
-at the scale used in previs. Generate anchor frames in scene order using these
-four references, in order:
+at the scale used in previs. Make every still with Ideogram V4.6 Edit, following [edit](../edit/SKILL.md). Generate anchor frames in scene order. The **image** being edited is the previs frame: it is the authority for camera, composition, scale and positions. Up to four **references** go with it, in order:
 
-1. The previs frame: authority for camera, composition, scale and positions.
-2. The approved look plate: set, lighting, grade and grain.
-3. The character sheet: approved design and needed views and expressions.
-4. The previous approved anchor, when one exists: continuity of hands, props and light.
+1. The approved look plate: set, lighting, grade and grain.
+2. The character cut-out for the view this frame needs, from the base references.
+3. The previous approved anchor, when one exists: continuity of hands, props and light.
+4. A face crop, when a real person's expression or identity must hold.
 
 The previs frame comes from the scene's one world and is checked against the
 [staging sheet](../previs/staging.md); do not re-stage here. Check every anchor
@@ -73,8 +82,8 @@ sheet, capture wardrobe, props, lighting, and eyeline as a shared reference.
 
 | Need | Tool | Output | Destination |
 | --- | --- | --- | --- |
-| Reference still, anchor, look plate, character sheet | `astrid generate image --execution codex` with `--input prompt_mode=verbatim`, ordered references (`--edit` + `--ref`), the strongest `codex_model`, and the project's exact `--width/--height` | Generated image file, imported as media | Shot plan `inputs.references`, or shared scene material in the checklist |
-| Edited or composited still | the same Codex route with the source image as the first reference | Edited image file, imported as media | Shot plan `inputs.references`, or shared scene material in the checklist |
+| Reference still, anchor, look plate, character sheet | Ideogram V4.6 Edit, following [edit](../edit/SKILL.md): the previs frame (or source plate) as the image, the base references as `reference_images` | Generated image file, imported as media | Shot plan `inputs.references`, or shared scene material in the checklist |
+| Edited or composited still | Ideogram V4.6 Edit, following [edit](../edit/SKILL.md) | Edited image file, imported as media | Shot plan `inputs.references`, or shared scene material in the checklist |
 | Region to change | `astrid media mask` | Mask media | Shot plan `inputs.masks` |
 | Remove baked-in letterbox bars | `astrid media crop --remove-bars` on the source media | Cropped project media | Use as the shot source or attach as `inputs.references` |
 | Voice reference | Choose and listen to a clean reference clip | Imported audio media | Record the reference as shared scene material, or in the shot plan `inputs.references` |
