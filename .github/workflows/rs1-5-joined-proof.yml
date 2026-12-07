@@ -1,0 +1,414 @@
+# Proof-only harness; never merge. Lead-authorized exact joined candidate; manager reviews before ref activation.
+name: RS1.5 joined candidate focused proof
+on:
+  push:
+    branches: ["proof/94/rs1-5-joined-54c0a55a"]
+    paths: [".github/workflows/rs1-5-joined-proof.yml"]
+permissions:
+  contents: read
+jobs:
+  rs1-5-focused:
+    if: github.repository == 'banodoco/astrid-agent'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      ASTRID_CI_JOB: lanes-integration
+      ASTRID_RUNTIME_CHECKOUT: ${{ github.workspace }}/astrid-runtime
+      ASTRID_VIBECOMFY_CHECKOUT: ${{ github.workspace }}/vibecomfy-checkout
+      ASTRID_TEST_LIFECYCLE_CHECKOUT: ${{ github.workspace }}/runpod-lifecycle-checkout
+      ASTRID_TEST_COMFY_SOURCE: ${{ github.workspace }}/comfyui-checkout
+      ASTRID_PINOKIO_CHECKOUT: ${{ github.workspace }}/astrid-pinokio
+      CUDA_VISIBLE_DEVICES: ""
+      ASTRID_TESTS_ALLOW_LIVE_RUNPOD: ""
+    steps:
+      - name: Check out immutable RS1.5 candidate
+        uses: actions/checkout@v4
+        with:
+          ref: 54c0a55a1b8057b4a923721493b91d4c16f3d0cc
+          persist-credentials: false
+      - name: Verify exact candidate
+        run: test "$(git rev-parse HEAD)" = "54c0a55a1b8057b4a923721493b91d4c16f3d0cc"
+
+      - name: Resolve launcher ref
+        id: launcher-ref
+        shell: bash
+        env:
+          INPUT_LAUNCHER_REF: 1e4c1e77f0d2b1ed322d0112d5f40103c998c5eb
+        run: |
+          ref="${INPUT_LAUNCHER_REF:-main}"
+          if [[ -n "$INPUT_LAUNCHER_REF" && ! "$ref" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "launcher_ref must be a full 40-character commit SHA (or empty for main)" >&2
+            exit 1
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - name: Read the pinned Runtime commit
+        id: runtime-pin
+        run: echo "commit=$(python3 -c 'import json; print(json.load(open("runtime.lock.json"))["source_commit"])')" >> "$GITHUB_OUTPUT"
+
+      # The Runtime sibling the integration tests start daemons from (tests/helpers/runtime.py), at the pinned commit.
+      - name: Check out the Runtime (astrid-runtime)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          repository: banodoco/astrid-runtime
+          ref: ${{ steps.runtime-pin.outputs.commit }}
+          path: astrid-runtime
+
+      # The canonical Pinokio checkout the Pinokio integration tests read (ASTRID_PINOKIO_CHECKOUT).
+      - name: Check out Pinokio (astrid-pinokio)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          repository: banodoco/astrid-pinokio
+          ref: ${{ steps.launcher-ref.outputs.ref }}
+          path: astrid-pinokio
+
+      - name: Fetch historical Agent archive object
+        run: git fetch --no-tags --depth=1 origin a53ef0c257e4b0bbc2a65959b9119e2cb4cff453
+
+      - name: Fetch historical Runtime archive objects
+        run: >-
+          git -C astrid-runtime fetch --no-tags --depth=1 origin
+          11443b0b5b34bd5b36725504fb083146192a759d
+          959ce04fcf91351903c361d03e6b19eb0bbe8587
+          efcb3264e854fc312faa0bc6e702a9034edc2e06
+          d9e2a71e87c827290a3ff58a94f6fb8b4bc11e0b
+          1e6d899efa77a2d6ec247c38250f9748330bb587
+          becfe6db88b2cc034dba3fafa6c050117cdf2b06
+          6634a17f3ffd885567ba3c91b6c7a560df7375a4
+          f103bb46866999c961a8865636f2e66d544e0c9b
+          9ef808711a5207f5be74dc5f267af6fdd7bc9550
+
+      - name: Verify Runtime sources before tests
+        shell: bash
+        env:
+          RUNTIME_LOCK_SHA: ${{ steps.runtime-pin.outputs.commit }}
+          HISTORICAL_RUNTIME_SHA: efcb3264e854fc312faa0bc6e702a9034edc2e06
+        run: |
+          set -euo pipefail
+          locked_runtime="$(git -C "$ASTRID_RUNTIME_CHECKOUT" rev-parse HEAD)"
+          test "$locked_runtime" = "$RUNTIME_LOCK_SHA"
+          historical_runtime="$(git -C "$ASTRID_RUNTIME_CHECKOUT" rev-parse "${HISTORICAL_RUNTIME_SHA}^{commit}")"
+          test "$historical_runtime" = "$HISTORICAL_RUNTIME_SHA"
+          historical_type="$(git -C "$ASTRID_RUNTIME_CHECKOUT" cat-file -t "$HISTORICAL_RUNTIME_SHA")"
+          test "$historical_type" = commit
+          {
+            echo "## Effective Runtime sources"
+            echo "- Runtime checkout: $ASTRID_RUNTIME_CHECKOUT"
+            echo "- Runtime lock source: $RUNTIME_LOCK_SHA (checkout HEAD: $locked_runtime)"
+            echo "- Runtime historical source: $HISTORICAL_RUNTIME_SHA (resolved: $historical_runtime; object: $historical_type)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Record checked-out refs
+        shell: bash
+        run: |
+          {
+            echo "## Effective checked-out refs"
+            echo "- Agent: $(git rev-parse HEAD)"
+            echo "- Runtime: $(git -C astrid-runtime rev-parse HEAD)"
+            echo "- Pinokio: $(git -C astrid-pinokio rev-parse HEAD)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Restore pip cache (C-08)
+        id: c08-agent-lanes-2
+        uses: actions/cache/restore@v4
+        with:
+          path: "${{ runner.os == 'Windows' && '~/AppData/Local/pip/Cache' || runner.os == 'macOS' && '~/Library/Caches/pip' || '~/.cache/pip' }}"
+          key: pip-${{ runner.os }}-${{ runner.arch }}-py3.11-${{ hashFiles('pyproject.toml', 'requirements/*.lock') }}
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up pinned uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.32"
+
+      # The HyperFrames CLI needs Node 22 (tests/fixtures/renderer_packs/hyperframes/render.py finds it in the tool cache);
+      # the step after this one puts the product's pinned Node first on PATH again.
+      - name: Set up Node.js 22 (HyperFrames CLI)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up Node.js from .node-version
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+
+      - name: Install system media tools and a system font
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
+
+      - name: Install package with dev extras
+        run: python -m pip install -e '.[dev]'
+
+      # The tests put the Runtime checkout on sys.path (tests/helpers/runtime.py), so the Runtime and its client are
+      # installed from that same checkout, not from the archive scripts/ci_install_runtime.py installs.
+      - name: Install the Runtime and client from the checkout
+        run: python -m pip install --no-deps -e ./astrid-runtime -e ./astrid-runtime/packages/python
+
+      - name: Read the pinned VibeComfy revision
+        id: vibecomfy-pin
+        run: |
+          rev="$(python3 scripts/vibecomfy_pin.py)"
+          if [[ ! "$rev" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "VibeComfy engine recipe must resolve to a full lowercase 40-hex revision" >&2
+            exit 1
+          fi
+          echo "revision=$rev" >> "$GITHUB_OUTPUT"
+
+      - name: Check out VibeComfy at the pinned engine revision
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          repository: banodoco/VibeComfy
+          ref: ${{ steps.vibecomfy-pin.outputs.revision }}
+          path: vibecomfy-checkout
+
+      - name: Record VibeComfy checkout
+        shell: bash
+        env:
+          VIBECOMFY_REVISION: ${{ steps.vibecomfy-pin.outputs.revision }}
+        run: |
+          set -euo pipefail
+          checked_out="$(git -C "$ASTRID_VIBECOMFY_CHECKOUT" rev-parse HEAD)"
+          test "$checked_out" = "$VIBECOMFY_REVISION"
+          echo "- VibeComfy: $checked_out" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install VibeComfy
+        run: python -m pip install -e ./vibecomfy-checkout
+
+      - name: Install the Remotion dependencies
+        run: |
+          sudo apt-get install -y libnss3 libdbus-1-3 libatk1.0-0 libatk-bridge2.0-0 libgbm1 libasound2t64 libxrandr2 libxkbcommon0 libxfixes3 libxcomposite1 libxdamage1 libpango-1.0-0 libcairo2 libcups2
+          npm ci --prefix remotion
+
+      - name: Provision the Remotion browser
+        run: npx remotion browser ensure
+        working-directory: remotion
+
+      # The RunPod CPU-path integration tests' tuple_sources fixture reads the pinned
+      # runpod-lifecycle checkout (ASTRID_TEST_LIFECYCLE_CHECKOUT), as the unit shards do in ci.yml.
+      - name: Read the pinned RunPod lifecycle revision
+        id: lifecycle-pin
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          from pathlib import Path
+          source = json.loads(Path("astrid/packs/runpod/pins.json").read_text())["sources"]["lifecycle"]
+          print(f"repository={source['repository'].removeprefix('https://github.com/').removesuffix('.git')}")
+          print(f"revision={source['revision']}")
+          PY
+
+      - name: Check out the pinned RunPod lifecycle (test fixtures)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          repository: ${{ steps.lifecycle-pin.outputs.repository }}
+          ref: ${{ steps.lifecycle-pin.outputs.revision }}
+          path: runpod-lifecycle-checkout
+
+      - name: Record RunPod lifecycle checkout
+        shell: bash
+        env:
+          LIFECYCLE_REVISION: ${{ steps.lifecycle-pin.outputs.revision }}
+        run: |
+          set -euo pipefail
+          checked_out="$(git -C "$ASTRID_TEST_LIFECYCLE_CHECKOUT" rev-parse HEAD)"
+          test "$checked_out" = "$LIFECYCLE_REVISION"
+          echo "- RunPod lifecycle: $checked_out" >> "$GITHUB_STEP_SUMMARY"
+
+      # The pinned-source fixture (tests/integrations/_pinned_source.py) needs a real ComfyUI checkout at the engine pin,
+      # because the integrity check verifies the genuine commit; it reads ASTRID_TEST_COMFY_SOURCE, so no test needs network.
+      - name: Read the pinned ComfyUI revision
+        id: comfyui-pin
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          from pathlib import Path
+          source = json.loads(Path("astrid/packs/runpod/pins.json").read_text())["sources"]["comfyui"]
+          print(f"repository={source['repository'].removeprefix('https://github.com/').removesuffix('.git')}")
+          print(f"revision={source['revision']}")
+          PY
+
+      - name: Check out the pinned ComfyUI (test fixtures)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          repository: ${{ steps.comfyui-pin.outputs.repository }}
+          ref: ${{ steps.comfyui-pin.outputs.revision }}
+          path: comfyui-checkout
+
+      - name: Record ComfyUI checkout
+        shell: bash
+        env:
+          COMFYUI_REVISION: ${{ steps.comfyui-pin.outputs.revision }}
+        run: |
+          set -euo pipefail
+          checked_out="$(git -C "$ASTRID_TEST_COMFY_SOURCE" rev-parse HEAD)"
+          test "$checked_out" = "$COMFYUI_REVISION"
+          echo "- ComfyUI: $checked_out" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Execute exact RS1.5 recovery and focused selectors
+        id: focused
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "54c0a55a1b8057b4a923721493b91d4c16f3d0cc"
+          unset RUNPOD_API_KEY RUNPOD_AI_API_KEY RUNPOD_HTTPS_TOKEN ASTRID_TESTS_ALLOW_LIVE_RUNPOD
+          test -z "$CUDA_VISIBLE_DEVICES"
+          export RS15_RECEIPT="$RUNNER_TEMP/rs15-focused-receipt"
+          mkdir -p "$RS15_RECEIPT"
+          git rev-parse HEAD | tee "$RS15_RECEIPT/candidate.sha"
+          for src in astrid-runtime vibecomfy-checkout runpod-lifecycle-checkout comfyui-checkout astrid-pinokio; do
+            printf '%s %s\n' "$src" "$(git -C "$src" rev-parse HEAD)"
+          done | tee "$RS15_RECEIPT/dependencies.txt"
+          git diff --exit-code HEAD -- astrid tests
+          # Override pyproject's default exclusion of integration, keeping all other default-off lanes excluded.
+          # The entire named recovery file includes the six real-Runtime nodes as well as its unit recovery witnesses.
+          set +e
+          printf 'pytest_started=true\n' >> "$GITHUB_OUTPUT" || exit 1
+          python -m pytest -vv -rA -p no:cacheprovider \
+            -m 'not darwin_native and not opt_in and not installed and not remotion and not chrome and not codex_cli and not workstation and not omp and not gpu and not pack_build_tools and not app_checkout and not engine_deps' \
+            tests/core/generation/test_comfy_portable_recovery.py \
+            tests/core/generation/test_install_offer_next_action.py \
+            tests/core/generation/test_engine_cli.py \
+            tests/core/generation/test_engine_fresh_install.py \
+            tests/core/generation/test_engine_recipe.py \
+            tests/core/generation/test_attached_model_download.py \
+            tests/test_setup_skill_branches.py \
+            --basetemp "$RUNNER_TEMP/rs15-focused" \
+            --junitxml="$RS15_RECEIPT/selector.junit.xml" 2>&1 | tee "$RS15_RECEIPT/selector.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          printf '%s\n' "$rc" > "$RS15_RECEIPT/selector.exit"
+          # Fail closed on missing, duplicated, skipped, failed or errored required integration nodes.
+          python - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          path = Path(os.environ["RS15_RECEIPT"]) / "selector.junit.xml"
+          rows = ET.parse(path).findall(".//testcase")
+          prefix = "test_printed_undo_in_fresh_cli_process_uses_real_runtime"
+          expected = {f"{prefix}[{crash}-{present}]" for crash in ("None", "target", "placement") for present in ("False", "True")}
+          matches = [r for r in rows if r.get("classname", "").endswith("test_comfy_portable_recovery") and r.get("name", "").startswith(prefix)]
+          assert len(matches) == 6 and {r.get("name") for r in matches} == expected, [r.get("name") for r in matches]
+          for r in matches:
+              print(r.get("name"), "PASS" if not any(r.find(k) is not None for k in ("skipped", "failure", "error")) else "NOT PASS")
+          assert all(r.find(k) is None for r in matches for k in ("skipped", "failure", "error")), "required real-Runtime nodes did not all pass"
+          PY
+          git diff --exit-code HEAD -- astrid tests
+          exit "$rc"
+
+      - name: Execute only the immutable audio transcribe case; capture read-only diagnostics
+        if: ${{ !cancelled() && steps.focused.outputs.pytest_started == 'true' && (steps.focused.outcome == 'success' || steps.focused.outcome == 'failure') }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "54c0a55a1b8057b4a923721493b91d4c16f3d0cc"
+          unset RUNPOD_API_KEY RUNPOD_AI_API_KEY RUNPOD_HTTPS_TOKEN ASTRID_TESTS_ALLOW_LIVE_RUNPOD
+          test -z "$CUDA_VISIBLE_DEVICES"
+          export ER_P1A_RECEIPT="$RUNNER_TEMP/er-p1a-receipt"
+          mkdir -p "$ER_P1A_RECEIPT" "$RUNNER_TEMP/er-p1a-observer"
+          git rev-parse HEAD > "$ER_P1A_RECEIPT/candidate.sha"
+          for src in astrid-runtime vibecomfy-checkout runpod-lifecycle-checkout comfyui-checkout astrid-pinokio; do
+            printf '%s %s\n' "$src" "$(git -C "$src" rev-parse HEAD)"
+          done > "$ER_P1A_RECEIPT/dependencies.txt"
+          git diff --exit-code HEAD -- astrid tests
+          # One approved public CDN fetch, runner-local only. Verify both stock locks
+          # and the actual bytes before starting pytest; do not cache or upload weights.
+          python - <<'PY' > "$ER_P1A_RECEIPT/checkpoint.lock.txt"
+          import json
+          from pathlib import Path
+          expected = ("stt/whisper/large-v3-turbo.pt", 1617941637,
+                      "aff26ae408abcba5fbf8813c21e62b0941638c5f6eebfb145be0c9839262a19a",
+                      "https://openaipublic.azureedge.net/main/whisper/models/aff26ae408abcba5fbf8813c21e62b0941638c5f6eebfb145be0c9839262a19a/large-v3-turbo.pt")
+          for pack in ("runpod", "vibecomfy"):
+              path = Path("astrid/packs") / pack / "models.lock.json"
+              rows = [r for r in json.loads(path.read_text())["models"] if r["destination"] == expected[0]]
+              assert len(rows) == 1, str(path)
+              row = rows[0]
+              assert tuple(row[k] for k in ("destination", "bytes", "sha256", "url")) == expected, str(path)
+              print(path, *expected)
+          PY
+          cat "$ER_P1A_RECEIPT/checkpoint.lock.txt"
+          checkpoint="$RUNNER_TEMP/er-p1a-verified-model/large-v3-turbo.pt"
+          mkdir -p "$(dirname "$checkpoint")"
+          curl --fail --silent --show-error --proto '=https' --max-time 900 --max-filesize 1617941637 \
+            --output "$checkpoint.partial" 'https://openaipublic.azureedge.net/main/whisper/models/aff26ae408abcba5fbf8813c21e62b0941638c5f6eebfb145be0c9839262a19a/large-v3-turbo.pt'
+          actual_size="$(stat -c %s "$checkpoint.partial")"
+          actual_sha="$(sha256sum "$checkpoint.partial" | cut -d' ' -f1)"
+          printf 'bytes=%s\nsha256=%s\n' "$actual_size" "$actual_sha" | tee "$ER_P1A_RECEIPT/checkpoint.actual.txt"
+          test "$actual_size" = 1617941637
+          test "$actual_sha" = 'aff26ae408abcba5fbf8813c21e62b0941638c5f6eebfb145be0c9839262a19a'
+          mv "$checkpoint.partial" "$checkpoint"
+          export ASTRID_TEST_TRANSCRIPT_CHECKPOINT="$checkpoint"
+          cat > "$RUNNER_TEMP/er-p1a-observer/er_p1a_observe.py" <<'PY'
+          """Read-only diagnostic observer; no change to assertions, return values, or candidate files."""
+          import os
+          import shutil
+          from pathlib import Path
+          import pytest
+
+          @pytest.hookimpl(hookwrapper=True)
+          def pytest_runtest_call(item):
+              from astrid.core.generation.managed_preparation import ManagedEnginePreparation
+              original = ManagedEnginePreparation._keep_step_output
+              target = Path(os.environ["ER_P1A_RECEIPT"])
+              def observe(self, step, result):
+                  kept = original(self, step, result)
+                  if step == "doctor":
+                      try:
+                          (target / "preparation.doctor.stdout").write_text(result.stdout, encoding="utf-8")
+                          (target / "preparation.doctor.stderr").write_text(result.stderr, encoding="utf-8")
+                          (target / "doctor.exit").write_text(str(result.exit_code) + "\n")
+                          canonical = Path(self.scratch) / "canonical"
+                          for name in ("workflow.py", "workflow.vibe.json", "source.json"):
+                              source = canonical / name
+                              if source.is_file() and not source.is_symlink():
+                                  shutil.copyfile(source, target / ("canonical-" + name))
+                          peer = Path(self.root) / "peer-records" / "object-info.json"
+                          if peer.is_file() and not peer.is_symlink():
+                              shutil.copyfile(peer, target / "owned-peer-object-info.json")
+                      except Exception as exc:
+                          print("ER-P1a diagnostic capture error:", type(exc).__name__, str(exc))
+                  return kept
+              ManagedEnginePreparation._keep_step_output = observe
+              try:
+                  yield
+              finally:
+                  ManagedEnginePreparation._keep_step_output = original
+          PY
+          export PYTHONPATH="$RUNNER_TEMP/er-p1a-observer${PYTHONPATH:+:$PYTHONPATH}"
+          set +e
+          python -m pytest -vv -rA -p er_p1a_observe -m "integration and not opt_in and not app_checkout" 'tests/integrations/test_runpod_dry_live_seam.py::test_runpod_dry_live_shipped_t2i[audio/transcribe]' --basetemp "$RUNNER_TEMP/er-p1a-test" --junitxml="$ER_P1A_RECEIPT/selector.junit.xml" 2>&1 | tee "$ER_P1A_RECEIPT/selector.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          printf '%s\n' "$rc" > "$ER_P1A_RECEIPT/selector.exit"
+          ls -l "$ER_P1A_RECEIPT"
+          python - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          rows = ET.parse(Path(os.environ["ER_P1A_RECEIPT"]) / "selector.junit.xml").findall(".//testcase")
+          assert len(rows) == 1, [r.get("name") for r in rows]
+          row = rows[0]
+          assert row.get("classname", "").endswith("test_runpod_dry_live_seam") and row.get("name") == "test_runpod_dry_live_shipped_t2i[audio/transcribe]"
+          assert all(row.find(k) is None for k in ("skipped", "failure", "error")), "required audio node did not pass"
+          PY
+          git diff --exit-code HEAD -- astrid tests
+          exit "$rc"
+      - name: Retain exact case and raw doctor evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rs1-5-joined-54c0a55a-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/rs15-focused-receipt/
+            ${{ runner.temp }}/er-p1a-receipt/
+          if-no-files-found: warn
+          retention-days: 7
