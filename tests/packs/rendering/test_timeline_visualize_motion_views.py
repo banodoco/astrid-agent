@@ -339,7 +339,7 @@ def test_visualize_prints_page_counts_timing_and_next_commands():
     assert lines[1] == "  committed revision R1"
     assert "30 tiles, one per picture cut" in lines[2] and "480x270" in lines[2]
     assert "wall 61 s = queued 3 s + capture 48 s + compose 6 s" in text
-    assert "--view motion --cut N" in text and "timelines lint T1" in text and "timelines show T1" in text
+    assert "--cut N" in text and "--view" not in text and "timelines lint T1" in text and "timelines show T1" in text
     parser_args = cli.build_parser(object()).parse_args(["visualize", "T1", "--project", "demo"])
     assert parser_args.json is False
 

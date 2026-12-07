@@ -224,9 +224,35 @@ def test_show_prints_the_cut_table_by_default(capsys):
     out = capsys.readouterr().out
     assert "Timeline T1 · project demo · current head" in out
     assert "showing 1" in out and 'VO "I invited"' in out
-    assert "see these cuts: python3 -m astrid timelines visualize T1 --project demo --revision-id head-2 --view contact --range 2.00..3.50" in out
+    assert "see these cuts: python3 -m astrid timelines visualize T1 --project demo --revision-id head-2 --preset overview --range 2.00..3.50" in out
     assert "per-track layer rows: --layers" in out
     assert client.timelines.calls == [("demo", "T1", None)]
+
+
+@pytest.mark.parametrize("argv", [
+    ["show", "--project", "demo", "T1"],
+    ["show", "--project", "demo", "T1", "--range", "2..3"],
+])
+def test_show_footer_hints_parse_with_the_visualize_parser(argv, capsys):
+    import shlex
+    from types import SimpleNamespace
+
+    from astrid.packs.timeline.cli import build_parser
+
+    client = _Client({"head-2": _bundle()})
+    assert run_product_family("timelines", argv, client=client) == 0
+    out = capsys.readouterr().out
+    prefix = "python3 -m astrid timelines "
+    suggested = []
+    for line in out.splitlines():
+        for part in line.split("   ·   "):
+            if prefix + "visualize" in part:
+                suggested.append(part[part.index(prefix) + len(prefix):])
+    assert len(suggested) >= 3
+    parser = build_parser(SimpleNamespace())
+    for command in suggested:
+        parser.parse_args(shlex.split(command))  # an unknown flag such as --view exits here
+    assert not any("--view" in command for command in suggested)
 
 
 def test_show_layers_keeps_the_per_track_inspection(capsys):
