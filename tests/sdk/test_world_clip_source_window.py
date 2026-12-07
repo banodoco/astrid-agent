@@ -83,7 +83,7 @@ def _import(monkeypatch, tmp_path, **kwargs):
     class Timeline:
         session = SimpleNamespace(client=client, project_id='project', timeline_id='film')
         bundle = {'parent': {'config': {'tracks': []}, 'clips': []}}
-        def command(self, command, *, label):
+        def _stage_command(self, command, *, label, capture=False):
             row = command['args']['row']
             if command['op'] == 'track.create':
                 self.bundle['parent']['config']['tracks'].append(row)
