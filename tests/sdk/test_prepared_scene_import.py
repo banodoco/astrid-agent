@@ -276,3 +276,92 @@ def test_oversize_commit_is_a_definite_failure_and_leaves_the_timeline_usable(re
         assert state['flight'] is None and state['pending'] == [] and outbox.stat().st_size < 10_000
         # Nothing is left to be re-sent by the next commit on this timeline.
         assert real_open(project, 'film', client=client, outbox_path=outbox).session.outbox.read()['flight'] is None
+
+
+def _fake_world_timeline(monkeypatch, commit):
+    objects = {}
+    class Media:
+        def import_bytes(self, *, data, filename, media_type, project):
+            digest = 'sha256:' + hashlib.sha256(data).hexdigest()
+            objects[digest] = data
+            return SimpleNamespace(ok=True, data={'object_id': digest, 'digest': digest,
+                                   'size': len(data), 'media_type': media_type})
+        def read_bytes(self, object_id):
+            return objects[object_id]
+    client = SimpleNamespace(media=Media())
+    class Timeline:
+        session = SimpleNamespace(client=client, project_id='project', timeline_id='film')
+        bundle = {'parent': {'config': {'tracks': []}, 'clips': []}}
+        def _stage_command(self, command, *, label, capture=False):
+            row = command['args']['row']
+            key = 'tracks' if command['op'] == 'track.create' else 'clips'
+            (self.bundle['parent']['config'] if key == 'tracks' else self.bundle['parent'])[key].append(row)
+        def commit(self, fn, *, label):
+            fn(self)
+            return commit()
+    monkeypatch.setattr('astrid.sdk.timeline.commit_session.open', lambda *a, **k: Timeline())
+    return client
+
+
+def _big_receipt():
+    # The real receipt repeats the inline world html several times over (> 4 MiB).
+    blob = 'x' * (700 * 1024)
+    return {'receipt_id': 'rcpt-1', 'command_kind': 'timeline.commit', 'idempotency_key': 'k1',
+            'result': {'status': 'accepted', 'accepted_revision_id': 'rev-2', 'accepted_publication_id': 'rcpt-1',
+                       'documents': [blob] * 8}, 'commands': [blob] * 2}
+
+
+def _parsed(path, client, **extra):
+    return SimpleNamespace(project='project', timeline='film', path=path, at=0, track='V1',
+                           client=client, json=True, **extra)
+
+
+def test_import_returns_small_summary_not_full_receipt(monkeypatch, tmp_path):
+    client = _fake_world_timeline(monkeypatch, _big_receipt)
+    path = tmp_path / 'scene.json'
+    path.write_bytes(encode(prepared()))
+    result = import_prepared_scene('project', 'film', path, at=2, client=client)
+    assert len(json.dumps(result)) < 4096
+    assert {k: result[k] for k in ('project_id', 'timeline_id', 'clip_id', 'track', 'at', 'hold')} == {
+        'project_id': 'project', 'timeline_id': 'film', 'clip_id': 'live-scene-import',
+        'track': 'V1', 'at': 2, 'hold': 2}
+    assert result['commit']['receipt_id'] == 'rcpt-1'
+    assert result['commit']['accepted_revision_id'] == 'rev-2'
+    assert result['commit']['status'] == 'accepted'
+
+
+def test_cli_reports_committed_world_as_ok_despite_huge_receipt(monkeypatch, tmp_path, capsys):
+    from astrid.packs.timeline.cli import _cmd_import_scene
+    client = _fake_world_timeline(monkeypatch, _big_receipt)
+    path = tmp_path / 'scene.json'
+    path.write_bytes(encode(prepared()))
+    assert _cmd_import_scene(_parsed(path, client)) == 0
+    envelope = json.loads(capsys.readouterr().out)
+    assert envelope['ok'] is True
+    assert envelope['data']['clip_id'] == 'live-scene-import'
+
+
+def test_cli_says_committed_when_printing_fails_after_commit(monkeypatch, tmp_path, capsys):
+    from astrid.packs.timeline import cli
+    client = _fake_world_timeline(monkeypatch, _big_receipt)
+    path = tmp_path / 'scene.json'
+    path.write_bytes(encode(prepared()))
+    def boom(*a, **k):
+        raise ValueError('canonical JSON exceeds 4194304 bytes')
+    monkeypatch.setattr(cli, 'print_result', boom)
+    cli._cmd_import_scene(_parsed(path, client))
+    err = capsys.readouterr().err
+    assert 'live-scene-import' in err and 'WAS committed' in err
+
+
+def test_cli_reports_refused_import_as_failed(monkeypatch, tmp_path, capsys):
+    from astrid.packs.timeline.cli import _cmd_import_scene
+    def refuse():
+        raise ValueError('Prepared scene placement ID collision: x')
+    client = _fake_world_timeline(monkeypatch, refuse)
+    path = tmp_path / 'scene.json'
+    path.write_bytes(encode(prepared()))
+    assert _cmd_import_scene(_parsed(path, client)) != 0
+    envelope = json.loads(capsys.readouterr().out)
+    assert envelope['ok'] is False
+    assert envelope['error']['code'] == 'validation_error'

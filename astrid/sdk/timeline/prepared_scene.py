@@ -103,7 +103,7 @@ def check_commit_size(scene, *, limit=None):
 
 
 def import_prepared_scene(project, timeline, path, *, at=0, track='V1', clip_id=None, client=None):
-    """Validate, ingest and commit a prepared scene; return the placement and receipt."""
+    """Validate, ingest and commit a prepared scene; return the placement and a compact receipt summary."""
     from .commit_session import open as open_timeline
     from astrid.packs.rendering.shared.live_scenes.package import validate_package
 
@@ -162,4 +162,27 @@ def import_prepared_scene(project, timeline, path, *, at=0, track='V1', clip_id=
         selected['clip_id'] = chosen
     receipt = session.commit(place, label='Import prepared scene')
     return {'project_id': project_id, 'timeline_id': session.session.timeline_id, 'clip_id': selected['clip_id'],
-            'revision': package['digest'], 'entry': entry, 'package': package, 'commit': receipt}
+            'track': track, 'at': at, 'hold': prepared['manifest']['duration'],
+            'revision': package['digest'], 'commit': _receipt_summary(receipt)}
+
+
+_RECEIPT_KEYS = ('receipt_id', 'idempotency_key', 'command_kind', 'status', 'outcome',
+                 'accepted_revision_id', 'accepted_publication_id', 'previous_revision_id',
+                 'previous_publication_id')
+
+
+def _receipt_summary(receipt):
+    """Identifying scalars of a commit receipt.
+
+    The full receipt repeats the inline world HTML several times (megabytes), and the
+    caller needs only the identity of what landed.
+    """
+    if not isinstance(receipt, dict):
+        return {}
+    result = receipt.get('result') if isinstance(receipt.get('result'), dict) else {}
+    out = {}
+    for key in _RECEIPT_KEYS:
+        value = receipt.get(key, result.get(key))
+        if isinstance(value, (str, int, float, bool)) and len(str(value)) <= 256:
+            out[key] = value
+    return out
