@@ -574,6 +574,10 @@ class Timeline(Checkout):
         fps = rate(self.bundle.get('parent', {}).get('config', {}).get('output', {}).get('fps'))
         start = frame_snapped_start_ms(at, duration, fps)
         end = frame_snapped_start_ms(at + duration, duration, fps)
+        if end <= start:
+            raise TimelineEditError(
+                f"shot {name!r} is shorter than one frame at {fps} fps once snapped to the frame grid "
+                f"(at={at}, duration={duration}); give it at least one frame")
         duration = (end - start) / 1000  # the stored length is the snapped span, so abutting shots meet exactly
         for row in self.bundle.get('placements', []):
             placement = row.get('placement') or {}

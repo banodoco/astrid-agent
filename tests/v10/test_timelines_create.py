@@ -437,6 +437,29 @@ def test_remote_add_shot_snaps_end_so_abutting_off_grid_shots_meet_at_24fps(runt
     assert first_row["placement"]["start_ms"] + first_row["duration_ms"] == second["start_ms"]
 
 
+def test_remote_add_shot_refuses_a_shot_shorter_than_one_frame(runtime_create_case) -> None:
+    from types import SimpleNamespace
+    import pytest
+    from astrid.sdk.timeline import Timeline
+    from astrid.sdk.timeline._common import TimelineEditError
+
+    result = runtime_create_case.timelines.create_empty(
+        project="render-smoke", timeline_id="tiny-24", fps=24,
+    )
+    assert result.ok, result.error
+    client = SimpleNamespace(
+        timelines=runtime_create_case.timelines,
+        _remote=SimpleNamespace(_transport=runtime_create_case.timelines._client),
+    )
+    tl = Timeline.open(runtime_create_case.project, "tiny-24", client=client)
+
+    def tiny(t):
+        t.add_shot("Tiny", at=1.0, duration=0.01)
+
+    with pytest.raises(TimelineEditError, match="shorter than one frame"):
+        tl.commit(tiny, label="Sub-frame shot")
+
+
 def test_remote_create_empty_emits_guarded_raw_config_and_replays_exact_receipt(runtime_create_case) -> None:
     config = {
         "tracks": [],
