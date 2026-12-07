@@ -1,7 +1,9 @@
 ---
-name: retake-previs
+name: retake-align-previs
 description: Block and review new Retake beats in the full cut.
 ---
+
+[Retake](../../SKILL.md) › [Align](../SKILL.md) › Previs
 
 # Retake previs
 
@@ -13,7 +15,7 @@ sound placement; it is not the final look. See the parent's
 
 ## One world for the scene
 
-Follow the [world authoring guide](../../../../rendering/docs/references/worlds-authoring.md)
+Follow the [world authoring guide](../../../../../rendering/docs/references/worlds-authoring.md)
 to build **one** Three.js world of the real room at real scale: furniture,
 practical lights, people, props and their positions. Every new shot is rendered
 from this world, including points of view and reflections, so all of them agree
@@ -40,7 +42,7 @@ Derive reflections and points of view physically: put a camera at the eyes or
 lens, aim it at what the person sees, and render the world. A reflection keeps
 screen left and right of the matching straight shot from that side; it is not a
 flip of the reverse. For review, show the render inside a lens-shaped mask. The
-final mirrored, curved composite is made in [materials](../materials/SKILL.md).
+final mirrored, curved composite is made in [materials](../../prepare/materials/SKILL.md).
 
 ## Fidelity budget
 
@@ -99,7 +101,10 @@ Review the whole film with the creator, not a shot on its own: most notes come
 from context. Each pass says what changed and asks one specific question.
 Iterate with [story](../story/SKILL.md) until creative alignment. Then record,
 for each new shot, its name, world-time range, a frame and its sound cues for
-[shots](../shots/SKILL.md), and hand the frame to
-[materials](../materials/SKILL.md) as the first reference for its anchor. See
-the [playbook](playbook.md) for a practical route. Follow the parent's
-[look and report rhythm](../SKILL.md#look-report-get-feedback).
+[shots](../../prepare/shots/SKILL.md), and hand the frame to
+[materials](../../prepare/materials/SKILL.md) as the first reference for its anchor. See
+the [playbook](playbook.md) for a practical route. Follow the
+[look and report rhythm](../../run/SKILL.md#look-report-get-feedback) in run.
+
+Next: [prepare](../../prepare/SKILL.md) once the creator approves the full cut.
+Up: [align](../SKILL.md).

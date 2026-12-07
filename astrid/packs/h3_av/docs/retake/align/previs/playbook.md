@@ -1,9 +1,11 @@
+[Retake](../../SKILL.md) › [Align](../SKILL.md) › [Previs](SKILL.md) › Playbook
+
 # Previs playbook: skip to the end
 
 1. Write the [staging sheet](staging.md) from the source footage and agree it
    with the creator: positions, which hand holds what, the line and the camera
    side.
-2. Start from the world template and follow the [world authoring guide](../../../../rendering/docs/references/worlds-authoring.md).
+2. Start from the world template and follow the [world authoring guide](../../../../../rendering/docs/references/worlds-authoring.md).
    Recreate the real room at real scale, including furniture and practical
    lights. This one world makes every new shot, POVs and reflections included.
 3. Place faceless stand-ins and props at their actual positions. Make hands
