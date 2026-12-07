@@ -1046,13 +1046,21 @@ def render_offer(offer):
         refusal = offer["refusal"]
         return f"{refusal['message']}\nWhat works: {refusal['works']}\nNothing was written."
     destination = offer["destination"]
+    argv = ["astrid", "generate", "install-comfyui", "--destination", destination,
+            "--apply", offer["offer_sha256"]]
+    if os.name == "nt":
+        # Match the restore command's PowerShell literal-path convention.
+        argv[4] = "'" + argv[4].replace("'", "''") + "'"
+        confirmation = " ".join(argv)
+    else:
+        confirmation = shlex.join(argv)
     return (
         f"No working ComfyUI here. I can install one in {destination}: about "
         f"{offer['download_bytes'] / 1e9:.1f} GB to download, "
         f"{offer['peak_bytes'] / 1e9:.1f} GB of free disk needed at the peak, "
         f"about {offer['minutes']} minutes, nothing else on your computer touched, no cost. "
         "It becomes the ComfyUI Astrid uses, and your current choice is kept so you can switch back. Go ahead?\n"
-        f"To confirm: astrid generate install-comfyui --destination {destination} --apply {offer['offer_sha256']}"
+        f"To confirm: {confirmation}"
     )
 
 

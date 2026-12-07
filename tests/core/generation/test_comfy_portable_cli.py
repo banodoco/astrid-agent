@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shlex
 import sys
 from types import SimpleNamespace
@@ -85,6 +86,58 @@ def test_offer_and_decline_write_nothing(command, case, capsys, tmp_path):
     assert snapshot(tmp_path) == before
     assert case.fake.work_calls == (0, 0)
     assert targets.read_target() is None
+
+
+@pytest.mark.parametrize("name", ["Comfy UI", "O'Brien", "O'Brien Comfy UI"],
+                         ids=["spaces", "apostrophe", "both"])
+@pytest.mark.parametrize("shell", ["powershell", "posix"])
+def test_printed_confirmation_round_trip(command, case, capsys, tmp_path, monkeypatch, name, shell):
+    destination = case.destination.parent / name
+    before = snapshot(tmp_path)
+    assert command("--destination", str(destination), "--json") == 0
+    output = capsys.readouterr()
+    offer = json.loads(output.out)
+    assert output.err == ""
+    assert offer["status"] == "offered"
+    assert offer["destination"] == str(destination)
+    assert offer["offer_sha256"] == portable.build_offer(destination, **case.kwargs)["offer_sha256"]
+
+    # Exercise Windows rendering on the CPU runner without changing pathlib's
+    # or the process's platform. Only the renderer checks portable.os.name.
+    with monkeypatch.context() as patch:
+        patch.setattr(portable, "os", SimpleNamespace(
+            **{**vars(portable.os), "name": "nt" if shell == "powershell" else "posix"}
+        ))
+        assert command("--destination", str(destination)) == 0
+    output = capsys.readouterr()
+    assert output.err == ""
+    assert str(destination) in output.out
+    confirmation = output.out.split("To confirm: ", 1)[1].strip()
+    if shell == "powershell":
+        # Decode PowerShell's single-quoted literal grammar independently:
+        # only a doubled apostrophe represents an apostrophe in the value.
+        match = re.fullmatch(
+            r"astrid generate install-comfyui --destination '((?:[^']|'')*)' --apply ([0-9a-f]{64})",
+            confirmation,
+        )
+        assert match is not None
+        argv = ["astrid", "generate", "install-comfyui", "--destination",
+                match[1].replace("''", "'"), "--apply", match[2]]
+    else:
+        argv = shlex.split(confirmation)
+    assert argv == ["astrid", "generate", "install-comfyui", "--destination",
+                    str(destination), "--apply", offer["offer_sha256"]]
+    assert snapshot(tmp_path) == before
+    assert case.fake.work_calls == (0, 0)
+    assert targets.read_target() is None
+
+    # Feed the decoded command to the real CLI and fake transfer steps:
+    # the exact preview digest must admit exactly the requested destination.
+    assert command(*argv[3:], "--json") == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "installed"
+    assert payload["root"] == str(destination / case.pin["release"]["inner_directory"])
+    assert case.fake.work_calls == (1, 1)
 
 
 @pytest.mark.parametrize(("reason", "message"), [
