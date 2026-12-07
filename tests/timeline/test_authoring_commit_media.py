@@ -457,6 +457,27 @@ def test_provider_reconciles_native_and_explicit_final_evidence(realm, mode):
     finally:
         port.close()
     assert sum(call['op'] == 'media.admit' for call in calls) == (mode != 'native-only')
+    # A native birth must declare its exact allocations on the wire. Retain
+    # the original uncaptured request as a no-write authentication refusal.
+    _refused_without_writes(service, writer, {**request, 'dry_run': True},
+                            'missing-created-preview', 'provider executed a different command')
+    captured = detached.commands
+    assert len(captured) == len(calls)
+    assert [call['created'] for call in captured if call['op'] == 'clip.add-media'] == [
+        ['parent/asset:' + alias, 'parent/clip:native-first'],
+        ['parent/clip:native-repeat'],
+    ]
+    # Use the actual detached recorder's allocation claims, as the normal
+    # media writer does. Keep the submitted args, order, and explicit inputs
+    # exactly as before; no additional admission or weakened product guard.
+    calls = copy.deepcopy(calls)
+    for submitted, recorded in zip(calls, captured):
+        if submitted['op'] == 'clip.add-media':
+            assert 'created' not in submitted
+            assert all(submitted[key] == recorded[key]
+                       for key in ('schema_version', 'op', 'version', 'select', 'args'))
+            submitted['created'] = copy.deepcopy(recorded['created'])
+    request = {**request, 'commands': calls}
     before = _timeline_state(service)
     preview = writer.commit_timeline(project, timeline, {**request, 'dry_run': True},
                                      idempotency_key='mixed-preview')
