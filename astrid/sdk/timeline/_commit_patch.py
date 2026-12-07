@@ -335,6 +335,28 @@ def inverse_closure(bundle, sources, *, inverse_records=()):
     return Closure(bundle, source_bundles=sources, inverse_records=inverse_records)
 
 
+def _inverse_stage_parent(before, after, bundle, sources, effects, *, inverse_records=()):
+    """Keep a sealed whole-parent stage's raw numeric mirror representation."""
+    parents = [effect for effect in effects or ()
+               if effect['ref'] == 'parent' and not effect['path']]
+    if len(parents) != 1:
+        return after
+    effect = parents[0]
+    if (effect['op'] != 'set' or effect['before'].get('state') != 'present'
+            or _effect_key(before.images['parent']['payload']) != _effect_key(effect['before']['value'])
+            or not equal(after.images['parent']['payload'], effect['value'])):
+        return after  # The ordinary effect comparison retains the refusal.
+    if _effect_key(after.images['parent']['payload']) == _effect_key(effect['value']):
+        return after
+    # Native mirror compilation can synchronize 0 and 0.0. Only an authenticated
+    # root effect with the exact input and an equal complete output may restore
+    # those bytes; unrelated fields, row order and bool/number changes cannot pass.
+    projected = copy.deepcopy(bundle)
+    projected['parent'] = copy.deepcopy(effect['value'])
+    projected['parent'].pop('occurrences', None)  # Placement edges stay derived.
+    return inverse_closure(projected, sources, inverse_records=inverse_records)
+
+
 class CommitPatch:
     def __init__(self, request, calls, bundle, *, evaluated_head=None):
         self.active = request is not None
@@ -552,6 +574,10 @@ class CommitPatch:
                     bundle = ctx.state.bundle
                 after = inverse_closure(bundle, ctx.inverse_sources,
                                         inverse_records=inverse_records if completed else ())
+                inherited = self.inverse_effects[ordinal]
+                if index < len(inherited):
+                    after = _inverse_stage_parent(before, after, bundle, ctx.inverse_sources,
+                        inherited[index], inverse_records=inverse_records if completed else ())
                 if not stage_has_writes[index]:
                     # Compiling a no-write stage can choose an equal historical
                     # parent under another revision id. Preserve the actual input
