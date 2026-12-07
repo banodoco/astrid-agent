@@ -301,7 +301,13 @@ def test_interrupted_download_resumes_the_existing_part(case):
     assert read_journal(case)["phase"] == "started"
     assert case.part.read_bytes() == case.fake.archive_bytes[:6]
     assert case.fake.work_calls == (1, 0)
-    result = apply(case)
+    offer = portable.build_offer(case.destination, **case.kwargs)
+    assert offer["resume"] == {"phase": "started", "done_bytes": 0}
+    assert offer["peak_bytes"] == portable.peak_bytes(case.pin["release"])
+    events = []
+    result = apply(case, progress=lambda *event: events.append(event))
+    release = case.pin["release"]
+    assert events[0] == ("resume_download", 6, release["archive_bytes"] + release["extracted_bytes"])
     assert result["resumed_from"] == "started"
     assert case.fake.work_calls == (2, 1)
     assert case.fake.parts_seen == [b"", case.fake.archive_bytes[:6]]

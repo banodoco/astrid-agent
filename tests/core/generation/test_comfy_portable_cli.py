@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shlex
@@ -311,6 +312,15 @@ def test_wrong_digest_reports_new_offer_and_writes_nothing(command, case, capsys
 
 
 def test_step_error_and_resume_progress(command, case, capsys, monkeypatch):
+    # Keep this witness's original 100-byte download + 300-byte extraction
+    # setup, but supply real matching bytes and a hash for RS1.1 verification.
+    # Do not change the shared fixture or the retained progress assertion.
+    case.fake.archive_bytes = case.fake.archive_bytes.ljust(100, b"\0")
+    release = case.pin["release"]
+    release["archive_bytes"] = len(case.fake.archive_bytes)
+    release["archive_sha256"] = hashlib.sha256(case.fake.archive_bytes).hexdigest()
+    case.consent = portable.build_offer(case.destination, **case.kwargs)["offer_sha256"]
+
     def interrupted(pin, archive_path, part_path, progress):
         part_path.write_bytes(case.fake.archive_bytes[:6])
         raise portable.PortableError("download_interrupted", "Try again.")

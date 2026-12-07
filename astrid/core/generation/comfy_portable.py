@@ -634,6 +634,23 @@ def install_portable(destination, consent, *, pin=None, steps, platform=None, gp
 
         if journal["phase"] == "started":
             archive.parent.mkdir(exist_ok=True)
+            # A resumable prefix is transfer progress, not verified reusable
+            # work or a discount on the remaining peak. Observe it under the
+            # install lock, after the consent, layout and space checks.
+            if progress is not None and locked_journal["phase"] == "started":
+                try:
+                    info = part.lstat()
+                except OSError:
+                    pass  # The downloader handles missing/unreadable parts.
+                else:
+                    if (
+                        stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                        and 0 < info.st_size < release["archive_bytes"]
+                    ):
+                        progress(
+                            "resume_download", info.st_size,
+                            release["archive_bytes"] + release["extracted_bytes"],
+                        )
             steps.download(pin, archive, part, progress)
             _check_layout(destination, release)
             if not archive.is_file():
@@ -1189,7 +1206,9 @@ def main(parsed, *, steps=None, stderr=None):
             attachment_error = exc
 
         def progress(stage, done, total):
-            if stage == "download":
+            if stage == "resume_download":
+                print(f"Picking up where we left off: {done} of {total} done.", file=stderr)
+            elif stage == "download":
                 print(f"Downloading ComfyUI: {done} of {total}", file=stderr)
             elif stage == "extract" and done == 0:
                 print("Unpacking ComfyUI", file=stderr)
