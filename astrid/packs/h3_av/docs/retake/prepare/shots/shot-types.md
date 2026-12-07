@@ -37,7 +37,7 @@ Work down the list; the first rule that fits decides, and rules combine where no
    flow with no real cut (same camera move or continuous action: a touch, a
    transformation, a push-in, a fall through changing worlds) go in **one**
    generation, because the model must make the motion and transitions between
-   beats. Approved anchors become pinned points inside it, not separate shots
+   beats. Approved anchors guide it as references, not separate shots
    (section 4). A single beat from one start still is the simple case.
 6. Split only at a real cut: a change of camera angle, a reverse shot, a jump in
    time or place. Never split just because there are several beats. Where a cut
@@ -56,27 +56,48 @@ Work down the list; the first rule that fits decides, and rules combine where no
 | LM | the real clip, a mouth mask | voice slice (same length as the edit) | `shot-fixed-audio-redub` / `fixed-audio-redub` |
 | R | the shot, a region mask, a reference still of the replacement | none | `regional-mask`, `edit-lens-reference` |
 | M, one beat | one anchor (first frame) | silence or a sound cue only | `first-frame-via-still` |
-| M, continuous run | exact stills pinned at frame 0, mid-shot and the last frame; or up to 9 references (look, worlds, characters) | cues for the whole run | `exact-first-last`, `exact-mid-shot-still`, `references` |
+| M, continuous run | the start and end anchors (and any mid-shot anchor) as references, up to 9 with look, worlds and characters; pin an exact still only where an exact frame is required | cues for the whole run | `references`; `exact-first-last`, `exact-mid-shot-still` only for exact frames |
 | E | the real clip | the line if it speaks | `continuation` |
 
 Every anchor is made in [materials](../materials/SKILL.md) from the previs frame,
 the look plate, the character sheet and the previous anchor.
 
-## 4. One generation, pinned anchors; limits that really split shots
+## 4. One generation, anchors as references; limits that really split shots
 
 A generation should capture the motion, so do not cut continuous action into
 one-beat, one-anchor pieces of 1–2.5 s and stitch them: the model then never
 makes the hard part. H3 jobs run 5.2–15 s and 124–362 frames is the tested
 range, so one-beat shots of 1–2.5 s fall below it. Group the beats into one
-generation and pin the approved anchors inside it:
+generation and guide it with the approved anchors:
 
-- Exact stills go at frame 0, at mid-shot frames on 4-frame chunk boundaries
-  (1+4k, e.g. 37, 57, 113) and at the last frame (`-1`), each with
-  `"hold": "chunk"`. See `exact-first-last.json` and `exact-mid-shot-still.json`
-  in [recipes](../../../recipes/).
-- Or pass anchors as references: up to 9 images for a fresh generation, 2 when
-  continuing placed footage. References guide look and identity; they are not kept exactly.
+- **Prefer references for the anchors.** Give the start and end anchors (and a
+  mid-shot anchor if needed) as reference images, name them in the prompt
+  ("It opens exactly like <Picture 1> … ends as in <Picture 2>") and describe the
+  motion between them. Up to 9 images for a fresh generation, 2 when continuing
+  placed footage. The take lands close to the anchors, not on them exactly.
+- **Pin an exact still only when an exact frame is required**, such as a match
+  across a cut. Exact stills go at frame 0, at mid-shot frames on 4-frame chunk
+  boundaries (1+4k, e.g. 37, 57, 113) or at the last frame (`-1`), with
+  `"hold": "chunk"`; see `exact-first-last.json` and `exact-mid-shot-still.json`
+  in [recipes](../../../recipes/). Expect a colour step after a pinned frame 0
+  (trim that frame in the edit), and a forced ending at a pinned `-1`: the
+  last chunk freezes and the frame before it flashes as the model is pulled in.
+  A pinned mid-shot still whose framing is off the camera path becomes a hard
+  cut.
+- **Do not mix the two for one move.** A pinned start with a reference end
+  weighted them badly: the take kept the start and never reached the end.
+- A single-frame hold (`"hold": "frame"`) is a soft timed anchor; it is
+  admitted but its live behaviour is untested.
+- Light: say that lighting and brightness stay as in the first frame; otherwise
+  a dark room can dim mid-shot.
 - Split only at real cuts (section 2, rule 6).
+
+Live evidence (Minkhole, Dec 2026): s15 palm-to-hole, 3–4 s. Start and end pinned:
+colour step at frame 1, the room darkened by half mid-shot, and the last frames
+froze after a flash. Pinned start with reference end: steady light, but the
+figures never left the palm. Both as references: smooth, steady light, and it
+ended on the hole composition, the best take. s08 with four pinned stills cut
+hard at the two mid-shot pins.
 
 Read current limits with `astrid generate describe --entry h3`; these were true
 for H3 in Release 16:
@@ -86,7 +107,7 @@ for H3 in Release 16:
 | Frame grid | 24 fps | Cut points and ranges on whole frames |
 | Reference clips | video/audio 2–15 s each, 15 s totals | Voice references of 2–15 s; one voice recording ≤ 15 s |
 | Continuation size | 1024×576 | Continuations are upscaled/cropped to the project frame |
-| Timeline still | A 1- or 4-frame still can sit at frame 0, on a chunk boundary (1+4k) or at -1; the rest is generated | Pin first, mid-shot and last anchors in one generation |
+| Timeline still | A 1- or 4-frame still can sit at frame 0, on a chunk boundary (1+4k) or at -1; the rest is generated | Pin only frames that must be exact; give other anchors as references |
 | Length | 5.2–15 s jobs; 124–362 frames tested | Group continuous beats to reach it; do not cut below it |
 | References | ≤ 9 images fresh, 2 when continuing placed footage; ≤ 3 videos, 3 audio, 12 total | Anchors, look plate and sheets for a fresh run; fewer on a continuation |
 
@@ -103,7 +124,7 @@ and then cut on action so the join is invisible.
 | Lip sync on real footage | Guide: "Get out of here! …" over his close-up | speech, mouth visible, frames stay → LM → mask + voice slice, then R for the lenses |
 | Continuation | Extending a real reaction to fit a longer line | edit, can grow → LC/E → clip + line |
 | Still to motion | Guilt close-up: the mink looks up, then down | new, continuous → M → one generation, start still (pin the second pose if it must be exact) |
-| Continuous action | s08: reach → touch → he shrinks into a pixel sprite → lands on the palm → push-in to the mink close-up | new, continuous → M → one 172-frame generation, four pinned stills: reach at 0, touch at 57, landing at 113, close-up at -1 (was 4 steps plus a bridge) |
-| Jump | s15: the jump into the hole | new, continuous → M → one generation, palm still to hole still |
+| Continuous action | s08: reach → touch → he shrinks into a pixel sprite → lands on the palm → push-in to the mink close-up | new, continuous → M → one generation from the touch to the landing, the two anchors as references (four pinned stills cut hard at the mid-shot pins); the close-up is its own shot |
+| Jump | s15: the jump into the hole | new, continuous → M → one generation, palm still and hole still as references |
 | POV / reflection composite | The guide's lenses showing his palm and the two figures | POV → physical previs view → anchor → R composite into both lenses |
 | Worlds in one run | s16–s20: falling and running through four painted worlds | new, continuous → M → one 252-frame generation from an empty first-world plate, the four world anchors as references |

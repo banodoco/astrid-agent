@@ -80,10 +80,12 @@ at a time, and for each shot:
   from the shot's `line`, while the script is stored separately in
   `voiceover_script`. If that line is only a label, use `h3:fixed-audio-redub`
   and fill `prompt` explicitly; keep the selected voice and slice.
-- **Continuous runs.** Make one generation for the whole run, with anchors
-  pinned as exact stills (frame 0, mid-shot on 1+4k, -1, `"hold": "chunk"`) or
-  as references; do not generate beats separately and stitch them. A
-  masked edit opened from frame 0 discards what the start image had in the
+- **Continuous runs.** Make one generation for the whole run; do not generate
+  beats separately and stitch them. Give the start and end anchors as references
+  and describe the motion between them; pin an exact still (`"hold": "chunk"`)
+  only where a frame must be exact, and do not mix a pinned start with a
+  reference end ([shot types](../prepare/shots/shot-types.md#4-one-generation-anchors-as-references-limits-that-really-split-shots)).
+  A masked edit opened from frame 0 discards what the start image had in the
   masked area, so to keep continuity with an anchor start the edit after the
   kept frames (`"during": ["1/6", end]`). A start image alone lets the whole
   picture continue and drift; a start image plus a mask pins everything

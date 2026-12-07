@@ -54,9 +54,9 @@ use voice over. For a visible speaker, prefer continuation when real talking
 footage exists and the cut can grow; use a mouth mask and fixed audio when the
 filmed frames must stay. Add a region edit for other changes. Extend footage
 when words need more time, or animate a still when that is the available picture.
-For new picture, plan one generation per run of continuous action and pin the
-approved anchors inside it; split only at a real cut, never per beat (see
-[shot types](shot-types.md#4-one-generation-pinned-anchors-limits-that-really-split-shots)).
+For new picture, plan one generation per run of continuous action, guided by the
+approved anchors as references; split only at a real cut, never per beat (see
+[shot types](shot-types.md#4-one-generation-anchors-as-references-limits-that-really-split-shots)).
 Combine methods as needed, except `K` must stand alone. Prefer preserving real
 performance and reuse the same character and voice references across shots.
 
@@ -66,7 +66,7 @@ performance and reuse the same character and voice references across shots.
 | **LC** — lip sync by continuation | Real talking footage exists and the cut can grow | Keeps the filmed lead-in and extends the performance | Extra words, a repeated lead-in or a change in likeness | Can this cut grow, and does the performance feel right? | Inspect `h3:continuation`. |
 | **LM** — lip sync by mask | New speech must fit the real shot's frames | Preserves the rest of the filmed performance | Mask edges, sync or a clipped last word | Does the mouth and voice feel right in this length? | Inspect the resolved prompt in `h3:shot-fixed-audio-redub`; if the shot's `line` label does not itself guide the edit, use `h3:fixed-audio-redub` with an explicit prompt from `voiceover_script`. |
 | **R** — region replace | A reflection, object or other region must change | Protects footage outside the mask | Mask or reference may fail across motion | Is the replacement right throughout the shot? | Inspect `h3:regional-mask`; use separate passes if needed. |
-| **M** — still to motion | A still or design frame must move; continuous beats belong in one generation | Makes the motion between pinned anchors | Motion or sound may be unwanted | Is the movement appropriate? | For a silent reaction use the [S4 workaround](../materials/SKILL.md#s4--source-material); otherwise inspect `h3:first-frame-via-still`, or `h3:exact-first-last` / `h3:exact-mid-shot-still` for a run with pinned stills. |
+| **M** — still to motion | A still or design frame must move; continuous beats belong in one generation | Makes the motion between its anchors | Motion or sound may be unwanted | Is the movement appropriate? | For a silent reaction use the [S4 workaround](../materials/SKILL.md#s4--source-material); otherwise inspect `h3:first-frame-via-still`, `h3:references` for a run between anchors, or `h3:exact-first-last` / `h3:exact-mid-shot-still` only where a frame must be exact. |
 | **E** — extend | Real footage is too short for the words or beat | Adds time while retaining a captured prefix | Continuity and timing may drift | How much can the cut grow? | Inspect `h3:continuation`. |
 | **K** — keep | Nothing in the shot changes | Preserves the original | A needed change may be missed | Is this shot ready as it is? | Record `method=K`; no take is needed. |
 
