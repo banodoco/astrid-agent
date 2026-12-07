@@ -522,17 +522,205 @@ def test_broken_complete_install_is_kept_with_all_remaining_contents(case):
     assert read_journal(case)["offer_sha256"] == case.consent
 
 
+@pytest.mark.parametrize("damage", ["missing", "empty"])
+@pytest.mark.parametrize("space", ["zero", "one_below"])
+def test_broken_complete_low_space_refuses_before_any_write(tmp_path, case, monkeypatch, damage, space):
+    apply(case)
+    executable = case.root / "python_embeded" / "python.exe"
+    if damage == "missing":
+        executable.unlink()
+    else:
+        executable.write_bytes(b"")
+    personal = case.root / "personal.txt"
+    personal.write_text("saved by the person", encoding="utf-8")
+    # Even a matching archive cannot reduce the peak of a fresh repair.
+    case.archive.write_bytes(case.fake.archive_bytes)
+    case.part.write_bytes(case.fake.archive_bytes)
+    stale = case.staging / "foreign.txt"
+    stale.write_bytes(b"unverified staging")
+    needed = portable.peak_bytes(case.pin["release"])
+    free = 0 if space == "zero" else needed - 1
+    kwargs = {**case.kwargs, "disk_usage": fake_disk_usage(free)}
+    before = snapshot(tmp_path)
+    journal_before = case.journal.read_bytes()
+    receipt_before = (case.metadata / "receipt.json").read_bytes()
+    calls_before = case.fake.work_calls
+    offer = portable.build_offer(case.destination, **kwargs)
+    assert offer["status"] == "refused"
+    assert offer["refusal"]["code"] == "insufficient_space"
+    assert offer["state"] == "ours"
+    assert offer["resume"] == {"phase": "complete", "done_bytes": 0}
+    assert offer["peak_bytes"] == needed
+    assert offer["offer_sha256"] == case.consent
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Insufficient repair space must refuse before any write.")
+
+    monkeypatch.setattr(portable, "FileLock", unexpected)
+    monkeypatch.setattr(portable, "_write_journal", unexpected)
+    monkeypatch.setattr(portable, "_preserve_broken", unexpected)
+    steps = portable.Steps(case.fake.download, case.fake.extract, portable.missing_files)
+    with pytest.raises(portable.PortableError) as caught:
+        portable.install_portable(case.destination, case.consent, steps=steps, **kwargs)
+    assert caught.value.code == "insufficient_space"
+    assert case.fake.work_calls == calls_before
+    assert case.root.is_dir()
+    assert not list(case.destination.glob(case.root.name + ".broken-*"))
+    assert case.journal.read_bytes() == journal_before
+    assert (case.metadata / "receipt.json").read_bytes() == receipt_before
+    assert personal.read_text(encoding="utf-8") == "saved by the person"
+    assert case.archive.read_bytes() == case.fake.archive_bytes
+    assert snapshot(tmp_path) == before
+
+
+def test_empty_complete_file_repaired_with_adequate_space(case):
+    apply(case)
+    executable = case.root / "python_embeded" / "python.exe"
+    executable.write_bytes(b"")
+    needed = portable.peak_bytes(case.pin["release"])
+    steps = portable.Steps(case.fake.download, case.fake.extract, portable.missing_files)
+    result = apply(case, steps=steps, disk_usage=fake_disk_usage(needed))
+    assert result["status"] == "installed"
+    assert result["resumed_from"] == "complete"
+    assert (Path(result["kept_previous"]) / "python_embeded" / "python.exe").read_bytes() == b""
+    assert not portable.missing_files(case.root, case.pin)
+    assert case.fake.work_calls == (2, 2)
+
+
+@pytest.mark.parametrize("retained", ["started", "absent", "wrong_size", "wrong_hash"])
+def test_unverified_retained_allocations_do_not_reduce_peak(tmp_path, case, monkeypatch, retained):
+    if retained == "started":
+        case.fake.fail_download_once = True
+        with pytest.raises(InterruptedError, match="download interrupted"):
+            apply(case)
+    else:
+        interrupt_extract(case)
+        if retained == "absent":
+            case.archive.unlink()
+        elif retained == "wrong_size":
+            case.archive.write_bytes(case.fake.archive_bytes + b"x")
+        else:
+            case.archive.write_bytes(b"x" + case.fake.archive_bytes[1:])
+    # All of these logical lengths are unrelated or unverified allocations.
+    (case.archive.parent / "foreign.zip").write_bytes(case.fake.archive_bytes)
+    case.part.write_bytes(case.fake.archive_bytes)
+    case.staging.mkdir(exist_ok=True)
+    with (case.staging / "unverified").open("wb") as stream:
+        stream.truncate(4096)
+    needed = portable.peak_bytes(case.pin["release"])
+    kwargs = {**case.kwargs, "disk_usage": fake_disk_usage(needed - 1)}
+    before = snapshot(tmp_path)
+    calls_before = case.fake.work_calls
+    journal_before = case.journal.read_bytes()
+    offer = portable.build_offer(case.destination, **kwargs)
+    assert offer["refusal"]["code"] == "insufficient_space"
+    assert offer["resume"] == {"phase": "started" if retained == "started" else "downloaded",
+                               "done_bytes": 0}
+    assert offer["peak_bytes"] == needed
+    assert offer["offer_sha256"] == case.consent
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Unverified bytes must not admit writes below the full peak.")
+
+    monkeypatch.setattr(portable, "FileLock", unexpected)
+    with pytest.raises(portable.PortableError) as caught:
+        portable.install_portable(case.destination, case.consent, steps=case.fake.steps, **kwargs)
+    assert caught.value.code == "insufficient_space"
+    assert case.fake.work_calls == calls_before
+    assert case.journal.read_bytes() == journal_before
+    assert snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("validation", ["valid", "empty", "step_missing"])
+def test_extracted_resume_budgets_only_validated_promoted_work(tmp_path, case, monkeypatch, validation):
+    original = portable._write_journal
+
+    def interrupt_completion(path, record):
+        if record["phase"] == "complete":
+            raise InterruptedError("before complete journal")
+        return original(path, record)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(portable, "_write_journal", interrupt_completion)
+        with pytest.raises(InterruptedError, match="before complete journal"):
+            apply(case)
+    assert read_journal(case)["phase"] == "extracted"
+    if validation == "empty":
+        (case.root / "python_embeded" / "python.exe").write_bytes(b"")
+    steps = case.fake.steps
+    if validation == "step_missing":
+        steps = portable.Steps(case.fake.download, case.fake.extract, lambda *_: ["step missing"])
+    kwargs = {**case.kwargs, "disk_usage": fake_disk_usage(portable.MARGIN_BYTES)}
+    before = snapshot(tmp_path)
+    journal_before = case.journal.read_bytes()
+    offer = portable.build_offer(case.destination, **kwargs)
+    if validation == "empty":
+        assert offer["refusal"]["code"] == "insufficient_space"
+        assert offer["resume"]["done_bytes"] == 0
+        assert offer["peak_bytes"] == portable.peak_bytes(case.pin["release"])
+    else:
+        assert offer["status"] == "offered"
+        assert offer["resume"] == {"phase": "extracted", "done_bytes": case.pin["release"]["extracted_bytes"]}
+        assert offer["peak_bytes"] == portable.MARGIN_BYTES
+    assert snapshot(tmp_path) == before
+    if validation == "valid":
+        refused = portable.build_offer(
+            case.destination, **{**kwargs, "disk_usage": fake_disk_usage(portable.MARGIN_BYTES - 1)}
+        )
+        assert refused["refusal"]["code"] == "insufficient_space"
+        assert snapshot(tmp_path) == before
+        result = portable.install_portable(case.destination, case.consent, steps=steps, **kwargs)
+        assert result["resumed_from"] == "extracted"
+        assert read_journal(case)["phase"] == "complete"
+    else:
+        def unexpected(*args, **kwargs):
+            pytest.fail("Unvalidated promoted work must not admit writes.")
+
+        monkeypatch.setattr(portable, "FileLock", unexpected)
+        with pytest.raises(portable.PortableError) as caught:
+            portable.install_portable(case.destination, case.consent, steps=steps, **kwargs)
+        assert caught.value.code == "insufficient_space"
+        assert case.journal.read_bytes() == journal_before
+        assert snapshot(tmp_path) == before
+    assert case.fake.work_calls == (1, 1)
+
+
+def test_locked_recheck_refuses_when_verified_archive_changes(tmp_path, case):
+    interrupt_extract(case)
+    needed = case.pin["release"]["extracted_bytes"] + portable.MARGIN_BYTES
+    journal_before = case.journal.read_bytes()
+    staged_before = snapshot(case.staging)
+    calls_before = case.fake.work_calls
+    checked = []
+
+    def usage(path):
+        checked.append(path)
+        if len(checked) == 1:
+            # External change after the preview's verification but before custody.
+            case.archive.write_bytes(b"x" + case.fake.archive_bytes[1:])
+        return fake_disk_usage(needed)(path)
+
+    with pytest.raises(portable.PortableError) as caught:
+        apply(case, disk_usage=usage)
+    assert caught.value.code == "insufficient_space"
+    assert len(checked) == 2
+    assert case.journal.read_bytes() == journal_before
+    assert snapshot(case.staging) == staged_before
+    assert case.fake.work_calls == calls_before
+    assert not case.root.exists()
+
+
 def test_resume_offer_counts_existing_bytes_without_changing_consent(tmp_path, case):
     original = portable.build_offer(case.destination, **case.kwargs)
     interrupt_extract(case)
-    done = sum(
-        child.stat().st_size
-        for directory in (case.metadata / "archive", case.staging)
-        for child in directory.rglob("*")
-        if child.is_file()
-    )
+    # The verified archive is reusable; the part and interrupted staging
+    # are not. The remaining peak is the full extraction budget plus margin.
+    release = case.pin["release"]
+    done = release["archive_bytes"]
+    assert case.archive.stat().st_size == done
+    assert hashlib.sha256(case.archive.read_bytes()).hexdigest() == release["archive_sha256"]
     assert done > 0
-    needed = portable.peak_bytes(case.pin["release"]) - done
+    needed = release["extracted_bytes"] + portable.MARGIN_BYTES
     before = snapshot(tmp_path)
     offer = portable.build_offer(
         case.destination, **{**case.kwargs, "disk_usage": fake_disk_usage(needed)}

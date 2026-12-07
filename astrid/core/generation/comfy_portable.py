@@ -130,28 +130,60 @@ def _check_layout(destination, release):
 
 
 def _required_missing(root, pin):
-    return [
-        relative for relative in pin["release"]["required_files"]
-        if _redirected(root / relative) or not (root / relative).is_file()
-    ]
+    # Preview and apply must agree on empty, redirected and nonregular files.
+    return missing_files(root, pin)
 
 
-def _work_bytes(destination):
-    total = 0
-    for name in ("archive", "staging"):
-        directory = destination / ".astrid-install" / name
-        if not directory.is_dir() or _redirected(directory):
-            continue
-        for folder, subdirs, filenames in os.walk(directory, followlinks=False):
-            subdirs[:] = [name for name in subdirs if not _redirected(Path(folder) / name)]
-            for filename in filenames:
-                try:
-                    info = (Path(folder) / filename).stat(follow_symlinks=False)
-                except FileNotFoundError:
-                    continue  # A running install may just have moved this file.
-                if stat.S_ISREG(info.st_mode):
-                    total += info.st_size
-    return total
+def _work_bytes(destination, pin, journal, *, missing=None):
+    """Return reusable work and the remaining peak for the journal's phase.
+
+    Count completed operations, not the logical sizes of arbitrary files.
+    Staging is discarded on extraction retry, and a partial archive cannot
+    establish its pinned identity. A broken complete tree is preserved, not
+    reclaimed, and starts a fresh download.
+    """
+    release = pin["release"]
+    full_peak = peak_bytes(release)
+    if journal is None:
+        return 0, full_peak
+    phase = journal["phase"]
+    root = destination / release["inner_directory"]
+    metadata = destination / ".astrid-install"
+    staged_root = metadata / "staging" / release["inner_directory"]
+    promoted = phase == "extracted" or (
+        phase == "downloaded" and journal["renaming"] and root.exists()
+        and not staged_root.exists() and not staged_root.is_symlink()
+    )
+    if phase == "complete" or promoted:
+        if not _required_missing(root, pin) and (missing is None or not missing(root, pin)):
+            if phase == "complete":
+                return 0, 0
+            # Only receipt/journal publication and cleanup remain. Keep the
+            # margin for metadata writes; do not assume any archive is reclaimed.
+            return release["extracted_bytes"], MARGIN_BYTES
+        return 0, full_peak
+    if phase != "downloaded" or root.exists():
+        return 0, full_peak
+
+    archive = metadata / "archive" / release["archive_name"]
+    if _redirected(archive):
+        return 0, full_peak
+    try:
+        with archive.open("rb") as stream:
+            info = os.fstat(stream.fileno())
+            verified = (
+                stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                and info.st_size == release["archive_bytes"]
+                and hashlib.file_digest(stream, "sha256").hexdigest()
+                == release["archive_sha256"].lower()
+            )
+    except OSError:
+        return 0, full_peak
+    if not verified:
+        return 0, full_peak
+    # The verified archive needs no further download or copy. Extraction
+    # still needs its whole pinned budget, regardless of discarded staging.
+    return release["archive_bytes"], release["extracted_bytes"] + MARGIN_BYTES
 
 
 def _require(condition, field):
@@ -285,7 +317,8 @@ def build_offer(destination, *, pin=None, platform=None, gpu=None,
                         disk_usage=disk_usage, environ=environ)
 
 
-def _build_offer(destination, *, pin, platform, gpu, disk_usage, environ, consent=None):
+def _build_offer(destination, *, pin, platform, gpu, disk_usage, environ, consent=None,
+                 missing=None):
     """Return the current offer; only the full-scope v2 identity authorizes apply."""
     pin = load_pin() if pin is None else _validate_pin(pin)
     platform = sys.platform if platform is None else platform
@@ -386,17 +419,12 @@ def _build_offer(destination, *, pin, platform, gpu, disk_usage, environ, consen
             _validate_journal(journal, offer, release)
         except PortableError as exc:
             return refuse(exc.code, str(exc), "Keep the existing folder and choose another destination.")
-        done = _work_bytes(destination)
-        offer["resume"] = {"phase": journal.get("phase"), "done_bytes": done}
-        # Only matching, journal-owned work may reduce remaining free space.
+        done, remaining = _work_bytes(destination, pin, journal, missing=missing)
+        offer["resume"] = {"phase": journal["phase"], "done_bytes": done}
         # Neither remaining space nor progress changes the original consent.
-        offer["peak_bytes"] = max(0, peak - done)
-        if (
-            journal.get("phase") == "complete"
-            and not _required_missing(destination / release["inner_directory"], pin)
-        ):
+        offer["peak_bytes"] = remaining
+        if journal["phase"] == "complete" and remaining == 0:
             offer["state"] = "complete"
-            offer["peak_bytes"] = 0
     ancestor = destination
     while not ancestor.exists() and ancestor != ancestor.parent:
         ancestor = ancestor.parent
@@ -471,7 +499,7 @@ def install_portable(destination, consent, *, pin=None, steps, platform=None, gp
     pin = load_pin() if pin is None else _validate_pin(pin)
     offer = _build_offer(
         destination, pin=pin, platform=platform, gpu=gpu,
-        disk_usage=disk_usage, environ=environ, consent=consent,
+        disk_usage=disk_usage, environ=environ, consent=consent, missing=steps.missing,
     )
     if offer["status"] == "refused":
         raise PortableError(offer["refusal"]["code"], offer["refusal"]["message"])
@@ -505,6 +533,17 @@ def install_portable(destination, consent, *, pin=None, steps, platform=None, gp
             # FileLock may create/truncate its file; a completed no-op is read-only.
             return result("already_installed")
 
+    # A previously complete observation may have changed before this
+    # read-only no-op check. Never proceed to a write on its zero-byte budget.
+    if offer["state"] == "complete":
+        _, needed = _work_bytes(destination, pin, journal, missing=steps.missing)
+        free = disk_usage(destination).free
+        if free < needed:
+            raise PortableError(
+                "insufficient_space",
+                f"Only {free} bytes are free; {needed} bytes are needed at the peak.",
+            )
+
     # Recheck before taking custody of a destination which had no journal.
     if journal is None and destination_state(destination) not in ("absent", "empty"):
         raise PortableError("destination_changed")
@@ -522,6 +561,18 @@ def install_portable(destination, consent, *, pin=None, steps, platform=None, gp
         if journal is not None and locked_journal is None:
             raise PortableError("destination_changed", "The install journal disappeared.")
         journal = locked_journal
+        # The pre-lock preview is not authority for a different retained
+        # archive or journal phase. Recompute under custody before any
+        # journal publication, preservation rename, cleanup or transfer.
+        _, needed = _work_bytes(destination, pin, journal, missing=steps.missing)
+        if journal is not None and journal["phase"] == "complete" and needed == 0:
+            return result("already_installed")
+        free = disk_usage(destination).free
+        if free < needed:
+            raise PortableError(
+                "insufficient_space",
+                f"Only {free} bytes are free; {needed} bytes are needed at the peak.",
+            )
         if journal is None:
             journal = {
                 "schema": _JOURNAL_SCHEMA, "offer_sha256": consent,
@@ -536,8 +587,6 @@ def install_portable(destination, consent, *, pin=None, steps, platform=None, gp
             journal = record
 
         if journal["phase"] == "complete":
-            if not _required_missing(root, pin) and not steps.missing(root, pin):
-                return result("already_installed")
             kept_previous = _preserve_broken(root)
             advance("started")
 

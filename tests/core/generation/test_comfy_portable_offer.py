@@ -328,3 +328,38 @@ def test_first_refusal_stops_before_disk(machine, pin, offer_for):
     assert offer_for("relative", pin=unpinned, disk_usage=no_disk)["refusal"]["code"] == "no_verified_release"
     assert offer_for("relative", disk_usage=no_disk)["refusal"]["code"] == "destination_invalid"
     assert not machine.destination.exists()
+
+def test_downloaded_peak_is_extraction_not_another_archive_copy(machine, pin, offer_for):
+    # In a release with a larger archive than extracted payload, a verified
+    # downloaded phase never needs the fresh download's two-copy peak.
+    archive_bytes = b"verified archive"
+    release = pin["release"]
+    release["archive_bytes"] = len(archive_bytes)
+    release["archive_sha256"] = hashlib.sha256(archive_bytes).hexdigest()
+    release["extracted_bytes"] = 1
+    first = offer_for()
+    metadata = machine.destination / ".astrid-install"
+    archive_dir = metadata / "archive"
+    archive_dir.mkdir(parents=True)
+    (archive_dir / release["archive_name"]).write_bytes(archive_bytes)
+    (archive_dir / "foreign.zip").write_bytes(archive_bytes)
+    (archive_dir / (release["archive_name"] + ".part")).write_bytes(archive_bytes)
+    staging = metadata / "staging"
+    staging.mkdir()
+    (staging / "foreign").write_bytes(archive_bytes)
+    (metadata / "journal.json").write_text(json.dumps({
+        "schema": "astrid.comfy-install-journal.v1",
+        "offer_sha256": first["offer_sha256"],
+        "release": release,
+        "phase": "downloaded",
+        "renaming": False,
+    }), encoding="utf-8")
+    needed = release["extracted_bytes"] + MARGIN_BYTES
+    resumed = offer_for(disk_usage=fake_disk_usage(needed))
+    assert resumed["status"] == "offered"
+    assert resumed["resume"] == {"phase": "downloaded", "done_bytes": len(archive_bytes)}
+    assert resumed["peak_bytes"] == needed
+    assert resumed["offer_sha256"] == first["offer_sha256"]
+    refused = offer_for(disk_usage=fake_disk_usage(needed - 1))
+    assert refused["refusal"]["code"] == "insufficient_space"
+    assert refused["offer_sha256"] == first["offer_sha256"]
