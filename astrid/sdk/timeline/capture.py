@@ -168,7 +168,8 @@ def move(ctx, command):
     ctx.dependency('move.quantization', 'time-map', {'numerator': fps.numerator,
                                                    'denominator': fps.denominator,
                                                    'rounding': 'half-toward-positive-infinity'})
-    on = number(command['args']['on'], 'on')
+    authored_on = command['args']['on']
+    on = number(authored_on, 'on')
     if on < 0:
         raise CommandError("on must not be negative")
     try:
@@ -215,6 +216,8 @@ def move(ctx, command):
         if float(quantized) + duration > next_start + 1e-9:
             raise CommandError("moved interval crosses the next occurrence", kind='occurrence_boundary', ref=owner)
     local = float(quantized) - origin
+    if owner == 'parent' and isinstance(authored_on, int) and quantized.denominator == 1:
+        local = quantized.numerator
     if local < 0:
         raise CommandError("moved interval precedes its occurrence", kind='occurrence_boundary', ref=owner)
     _provenance(ctx, owner)
@@ -231,7 +234,10 @@ def move(ctx, command):
             # Preserve exact half-even ties in a legacy fractional occurrence start.
             start_ms = round(Fraction(start_ms) - Fraction(str(origin_ms or 0)))
         if 'at' in clip:
-            ctx.write(ref, ['at'], start_ms / 1000)
+            at_seconds = start_ms / 1000
+            if owner == 'parent' and isinstance(authored_on, int) and start_ms % 1000 == 0:
+                at_seconds = start_ms // 1000
+            ctx.write(ref, ['at'], at_seconds)
         ctx.write(ref, ['at_ms'], start_ms)
     else:
         ctx.write(ref, ['at'], local)
@@ -241,6 +247,10 @@ def move(ctx, command):
         for key in ('on', 'until', 'until_film_end'):
             ctx.clear(ref, prefix + [key])
     ctx.write(ref, ['app', 'astrid', 'fixed_start'], True)
+    authored_hold = clip.get('hold')
+    if (isinstance(authored_hold, (int, float)) and not isinstance(authored_hold, bool)
+            and authored_hold == duration):
+        duration = authored_hold
     ctx.write(ref, ['app', 'astrid', 'for'], duration)
     # Placement's extent check must use the exact frame time, before ms rounding.
     return local

@@ -1202,32 +1202,44 @@ def compile_authoring_candidate(candidate: Mapping[str, Any]) -> CandidateCompil
         )
         if needs_materialization:
             internal_payload = _copy(dict(candidate_internal))
-            internal_revision_id = _identity(
-                "authoring-timeline-revision",
-                project_id,
-                timeline_id,
-                authoring_shot_id,
-                internal_payload,
-            )
-            internal_timeline_id = (
-                timeline_id
-                if authoring_shot_id != source_shot_id
-                else _string(source.get("internal_timeline_id"), "source internal_timeline_id")
-            )
-            internal_digest = _digest(internal_payload)
+            if (authoring_shot_id == source_shot_id
+                    and _canonical_json(candidate_internal) == _canonical_json(base_internal)):
+                internal_revision_id = _string(
+                    source.get("internal_timeline_revision_id"), "source internal_timeline_revision_id"
+                )
+                internal_timeline_id = _string(
+                    source.get("internal_timeline_id"), "source internal_timeline_id"
+                )
+                internal_digest = _string(
+                    source.get("internal_timeline_content_digest"), "source internal timeline digest"
+                )
+            else:
+                internal_revision_id = _identity(
+                    "authoring-timeline-revision",
+                    project_id,
+                    timeline_id,
+                    authoring_shot_id,
+                    internal_payload,
+                )
+                internal_timeline_id = (
+                    timeline_id
+                    if authoring_shot_id != source_shot_id
+                    else _string(source.get("internal_timeline_id"), "source internal_timeline_id")
+                )
+                internal_digest = _digest(internal_payload)
+                internal_revisions.append(
+                    {
+                        "timeline_id": internal_timeline_id,
+                        "revision_id": internal_revision_id,
+                        "payload": internal_payload,
+                        "content_digest": internal_digest,
+                    }
+                )
             shot_payload = _copy(dict(candidate_shot))
             shot_payload["internal_timeline_revision_id"] = internal_revision_id
             shot_digest = _digest(shot_payload)
             shot_revision_id = _identity(
                 "authoring-shot-revision", project_id, authoring_shot_id, shot_payload
-            )
-            internal_revisions.append(
-                {
-                    "timeline_id": internal_timeline_id,
-                    "revision_id": internal_revision_id,
-                    "payload": internal_payload,
-                    "content_digest": internal_digest,
-                }
             )
             shot_revisions.append(
                 {
