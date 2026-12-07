@@ -1760,7 +1760,8 @@ def test_machine_keep_reports_the_limit_that_shortened_it(monkeypatch, capsys):
 
     row = {"id": "pod-keep", "state": "idle", "live": True, "hourly_usd": 1.39,
            "release_at": 2_600.0}
-    lease_calls = iter(([row], [{**row, "release_at": 5_000.0}]))
+    lease_calls = iter(([row], [{**row, "release_at": 5_000.0,
+                                 "lifetime_ends_at": "2026-12-07T21:16:22Z"}]))
     monkeypatch.setattr(machines_cli, "_leases", lambda: next(lease_calls))
     monkeypatch.setattr(machines_cli, "_keep_consent_data", lambda machine_id, rate:
                         (None, "sha256:" + "d" * 64))
@@ -1776,6 +1777,7 @@ def test_machine_keep_reports_the_limit_that_shortened_it(monkeypatch, capsys):
     assert machines_cli.main(["keep", "pod-keep", "--for", "2h", "--max-usd", "4"], keep=keep) == 0
     out = capsys.readouterr().out
     assert "Kept for 90m instead of 2h" in out
+    assert "unless extended; can extend to 2026-12-07T21:16:22Z at most" in out
     assert "RunPod terminates this pod at 2026-12-07T21:16:22Z" in out
     # The consent deadline leaves room for a keep that queues behind a running job.
     deadline = datetime.fromisoformat(captured["consent"].deadline.replace("Z", "+00:00"))
@@ -2175,8 +2177,8 @@ def test_machine_claim_says_when_runpod_ends_the_machine(monkeypatch, capsys):
     assert cli.main(["claim", "--max-usd", "2", "--max-hourly-usd", "2", "--consent", "paid"],
                     claim=claim_with_lifetime, describe=describe) == 0
     out = capsys.readouterr().out
-    assert "RunPod ends this machine by 2026-12-07T21:16:22Z at the latest" in out
-    assert "not beyond" in out
+    assert "claimed manual-pod; stops at " in out
+    assert "UTC unless extended; can extend to 2026-12-07T21:16:22Z at most" in out
 
 
 def test_live_lease_row_reports_the_claim_time_runpod_lifetime():

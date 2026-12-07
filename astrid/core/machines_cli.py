@@ -282,11 +282,17 @@ def _keep_consent_data(machine_id: str, hourly_usd: float):
 
 _KEEP_HANDOFF_GRACE_SECONDS = 900
 
+
+def _extend_limit(machine: dict[str, Any]) -> str:
+    """The furthest `machines keep` can extend this machine: RunPod's backstop, fixed at claim."""
+    ends = machine.get("lifetime_ends_at")
+    return f"; can extend to {ends} at most" if ends else ""
+
 _KEEP_BOUND_TEXT = {
     "usd_cap": "the USD cap covers only that long at this machine's rate",
     "consent_deadline": "the keep reached the host late",
-    "provider_termination": ("RunPod terminates this pod at {when} (set at claim; RunPod cannot "
-                             "extend a live pod). Claim a new machine with a larger --max-usd for longer"),
+    "provider_termination": ("RunPod terminates this pod at {when}, its backstop set at claim from the "
+                             "saved budget ceiling (RunPod cannot extend a live pod). Claim a new machine for longer"),
 }
 
 
@@ -397,7 +403,8 @@ def _keep(machine_id: str, *, for_duration: str | None, until_release: bool,
     payload = {"ok": True, "machine": updated, "max_usd": effective_cap,
                "requested_max_usd": cap, "until_release": until_release, "keep_window": window}
     print(json.dumps(payload, sort_keys=True, default=str) if as_json else
-          f"kept {machine_id}; release scheduled for {cli_shared._when(updated.get('release_at') if updated else None)} UTC "
+          f"kept {machine_id}; stops at {cli_shared._when(updated.get('release_at') if updated else None)} UTC unless extended"
+          f"{_extend_limit(updated or {})} "
           f"(additional spend cap ${effective_cap:.2f}; requested cap ${cap:.2f}).{note} "
           f"Automatic release only happens while the owning Astrid host is running.")
     return 0
@@ -490,12 +497,10 @@ def _claim(*, gpu_types: list[str], datacenter: str | None, max_usd: float, max_
         if machine is None or machine.get("release_at") is None:
             raise TimeoutError("host returned no confirmed machine release time")
         print(json.dumps({"ok": True, "machine": machine, "policy": policy}, sort_keys=True) if as_json else
-              f"claimed {machine_id}; release scheduled for {cli_shared._when(machine['release_at'])} UTC "
-              f"(spend cap ${cap:.2f}; hourly ceiling ${ceiling:.2f}). "
-              + (f"RunPod ends this machine by {machine['lifetime_ends_at']} at the latest: that time is "
-                 "set at claim from the spend cap, and `machines keep` can retain it until then, not beyond. "
-                 if machine.get("lifetime_ends_at") else "")
-              + "Automatic release only happens while the owning Astrid host is running."
+              f"claimed {machine_id}; stops at {cli_shared._when(machine['release_at'])} UTC unless extended"
+              + _extend_limit(machine)
+              + f" (spend cap ${cap:.2f}; hourly ceiling ${ceiling:.2f}). "
+              "Automatic release only happens while the owning Astrid host is running."
               + (" " + _HOST_ONLY_WARNING.format(id=machine_id) if machine.get("self_stop") is False else ""))
         return 0
     except ValueError as exc:

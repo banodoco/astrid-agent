@@ -393,8 +393,12 @@ def test_code_update_restart_keeps_claim_made_without_deadline(machine_case, mon
     monkeypatch.setattr(target_selection, "canonical_claim_path", lambda *args, **kwargs: c.owner.path)
     forbid_allocation(c, monkeypatch)
 
+    from astrid.packs.runpod import worker_owner
+
+    real_owner = worker_owner.RunPodLeaseOwner
     epochs = [record["lease"]["owner_epoch"]]
     for _restart in range(2):
+        monkeypatch.setattr(worker_owner, "RunPodLeaseOwner", real_owner)
         bindings, _ = restart_bindings(c, monkeypatch)
         provider = bindings.get(kind="runpod", engine="comfyui", job=True)
         adopted = c.read()

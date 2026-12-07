@@ -1458,7 +1458,9 @@ def test_manual_claim_retries_after_definite_capacity_rejection(small_lease, mon
     assert not c.pods and not c.deletes
 
 
-@pytest.mark.parametrize("deadline_seconds,expected_seconds", [(7200, 7200), (20000, 10800)])
+# RunPod's terminateAfter is the account backstop (saved $10 ceiling at $1/h),
+# not the claim's $3 cap; an explicit claim deadline still bounds it.
+@pytest.mark.parametrize("deadline_seconds,expected_seconds", [(7200, 7200), (20000, 20000), (None, 36000)])
 def test_capacity_retry_success_carries_and_journals_paid_bound(small_lease, monkeypatch, deadline_seconds, expected_seconds):
     import runpod_lifecycle
     from runpod_lifecycle.errors import ProviderCapacityUnavailable
@@ -1479,7 +1481,7 @@ def test_capacity_retry_success_carries_and_journals_paid_bound(small_lease, mon
         return await launch(config, **kwargs)
 
     monkeypatch.setattr(runpod_lifecycle, "launch_when_available", create)
-    deadline = utc(c.clock() + deadline_seconds)
+    deadline = None if deadline_seconds is None else utc(c.clock() + deadline_seconds)
     grant = manual_claim_grant(c, offer_digest=None, policy_digest=target_selection.policy_consent_digest(c.prefs, 2),
                                max_hourly_usd=2, max_usd=3, deadline=deadline, wait_for_capacity=False)
     with pytest.raises(target_selection.CapacityExhaustedError):
@@ -1526,3 +1528,26 @@ def test_manual_claim_stopped_owner_never_reopens_ambiguous_custody(small_lease)
     with pytest.raises(RunPodWorkerOwnerError, match="live RunPod owner"):
         owner.claim(manual_claim_grant(c, wait_for_capacity=False), requested_idle_seconds=600)
     assert c.owner.path.read_bytes() == before and c.creates == 0 and not c.deletes
+
+
+def test_keep_extends_a_claim_past_its_own_cap_up_to_the_account_backstop(small_lease):
+    """--max-usd/--for set only the first watchdog deadline; keep can extend it."""
+    c = small_lease
+    owner = c.fresh()
+    owner.start_fresh_claim()
+    grant = manual_claim_grant(c, offer_digest=None, policy_digest=target_selection.policy_consent_digest(c.prefs, 2),
+                               max_hourly_usd=2, max_usd=1, deadline=None, wait_for_capacity=False)
+    claimed = owner.claim(grant, requested_idle_seconds=600)
+    first_expiry = claimed["lease"]["paid_expires_at"]
+    assert first_expiry == pytest.approx(c.clock() + 3600)  # $1 at $1/h
+    backstop = provider_bound(c)
+    assert backstop == pytest.approx(c.clock() + 36000)  # saved $10 ceiling at $1/h
+    generation = c.read()["self_stop"]["generation"]
+    kept = owner.keep("pod-1", keep_grant(c, idle_seconds=4 * 3600, max_usd=4,
+                                           deadline=utc(c.clock() + 4 * 3600 + 900)))
+    assert kept["last_keep"]["bound"] == "requested"
+    assert kept["lease"]["idle_expires_at"] == pytest.approx(c.clock() + 4 * 3600)
+    assert first_expiry < kept["lease"]["paid_expires_at"] <= backstop
+    assert kept["self_stop"]["deadline"] == pytest.approx(c.clock() + 4 * 3600)
+    assert kept["self_stop"]["generation"] == generation + 1
+    assert c.creates == 1 and not c.deletes

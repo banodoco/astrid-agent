@@ -142,11 +142,13 @@ def _fit_keep_window(consent: Any, *, rate: float, now: datetime,
     from .target_selection import PaidSelectionError, _number, _utc
 
     requested = _number(consent.idle_seconds, "keep seconds")
-    limits = {"requested": requested,
-              # A hair under the cap, so float rounding never turns the cap's
-              # own window into a "cap cannot cover" refusal.
-              "usd_cap": _number(consent.max_usd, "USD cap") / rate * 3600 * (1 - 1e-9),
-              "provider_termination": (provider_bound - now).total_seconds()}
+    cap_seconds = _number(consent.max_usd, "USD cap") / rate * 3600
+    limits = {"requested": requested, "provider_termination": (provider_bound - now).total_seconds()}
+    if cap_seconds < requested * (1 - 1e-9):
+        # A hair under the cap, so float rounding never turns the cap's own
+        # window into a "cap cannot cover" refusal. A cap computed as exactly
+        # the requested window (as the CLI does) does not bind.
+        limits["usd_cap"] = cap_seconds * (1 - 1e-9)
     if consent.deadline is not None:
         limits["consent_deadline"] = (_utc(consent.deadline) - now).total_seconds()
     bound = min(limits, key=lambda name: (limits[name], name != "requested"))
