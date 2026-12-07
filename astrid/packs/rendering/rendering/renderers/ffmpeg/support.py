@@ -659,6 +659,25 @@ def structural_reasons(
     return _dedupe(reasons)
 
 
+def pack_renderer_clip_reasons(clip: Mapping[str, Any]) -> list[str]:
+    """The per-clip pack contract draws a full canvas, without compositing effects."""
+    label = f"Pack-rendered clip {clip.get('id')!r}"
+    reasons = []
+    transforms = sorted(key for key in (_POSITION_KEYS | _CROP_KEYS |
+                         {"position", "rotation", "rotate", "scale", "scaleX", "scaleY", "transform"})
+                        if key in clip)
+    if transforms:
+        reasons.append(f"{label} uses unsupported transforms: {', '.join(transforms)}")
+    opacity = clip.get("opacity")
+    if opacity is not None and (isinstance(opacity, bool) or not _is_default(opacity, 1)):
+        reasons.append(f"{label} uses unsupported non-default opacity")
+    effects = sorted(key for key in (_EFFECT_KEYS | {"transition"})
+                     if _nonempty(clip.get(key)))
+    if effects:
+        reasons.append(f"{label} uses unsupported effects: {', '.join(effects)}")
+    return reasons
+
+
 def _validate_element_semantics(clip: Mapping[str, Any]) -> list[str]:
     """What the element pass cannot preserve for one element clip."""
 
@@ -1229,6 +1248,11 @@ def support(
                 unresolved[id(clip)] = why
                 reasons.append(f"Clip {clip.get('id')!r}: {why}")
         resolved = [clip for clip in elements if id(clip) not in unresolved]
+        if element_adapter is not None:
+            for clip in resolved:
+                adapter = element_adapter(clip)
+                if isinstance(adapter, str) and (adapter == "python" or "." in adapter):
+                    reasons.extend(pack_renderer_clip_reasons(clip))
         python_clips = [clip for clip in resolved
                         if element_adapter is not None and element_adapter(clip) == "python"]
         remotion_clips = [clip for clip in resolved if clip not in python_clips]
