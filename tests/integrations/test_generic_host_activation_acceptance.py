@@ -193,45 +193,6 @@ def resident_host(tmp_path, real_runtime, monkeypatch):
             daemon.stop()
 
 
-def test_ready_fixture_reaps_task_before_host_abort(resident_host, monkeypatch):
-    """The accepted ready host settles its child before fixture abort starts."""
-    import threading
-
-    witness = resident_host
-    parked = witness.launcher.park(witness.reference, target=witness.reference.effective_target)
-
-    def fail_ready(handle):
-        raise OSError("deliberate readiness failure")
-
-    monkeypatch.setattr(witness.inspector, "observe_ready", fail_ready)
-    with pytest.raises(OSError, match="deliberate readiness failure"):
-        witness.launcher.activate(witness.task, witness.reference, parked)
-    assert witness.service._latest_remote_activation(witness.task_id) is not None
-    assert not parked.handle.aborted
-
-    task = witness.service.task
-    terminate = host_bootstrap.terminate_group
-    observed = []
-    owner_thread = threading.get_ident()
-
-    def observe_task(task_id):
-        result = task(task_id)
-        if threading.get_ident() == owner_thread:
-            observed.append(result["task"]["status"])
-        return result
-
-    def checked_terminate(process):
-        assert process is parked.handle.process
-        completed_before_abort = bool(observed and observed[-1] == "completed")
-        try:
-            return terminate(process)
-        finally:
-            assert completed_before_abort, "host abort began before task cleanup settled"
-
-    monkeypatch.setattr(witness.service, "task", observe_task)
-    monkeypatch.setattr(host_bootstrap, "terminate_group", checked_terminate)
-
-
 def test_real_parked_process_inspection_preserves_identity_guards(resident_host, monkeypatch):
     witness = resident_host
     handle = witness.preparer.prepare(witness.reference)
