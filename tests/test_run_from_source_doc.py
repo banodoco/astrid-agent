@@ -20,3 +20,12 @@ def test_editor_step_does_not_claim_acp_flag_enables_chat():
     editor = DOC[DOC.index("## 5. Run the editor from source"):]
     assert "turns it on" not in editor
     assert "Without `--acp`" not in editor
+
+
+def test_editor_step_matches_the_runtime_hosted_origin_off():
+    # Step 3 starts the Runtime with --hosted-origin off (no browser door). The editor
+    # launcher refuses to attach to a Runtime without a door unless it is told the
+    # hosted origin is off too.
+    assert "--hosted-origin off" in DOC[:DOC.index("## 5. Run the editor from source")]
+    editor = DOC[DOC.index("## 5. Run the editor from source"):]
+    assert "ASTRID_APP_LOOPBACK_ORIGIN=off" in editor

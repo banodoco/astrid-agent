@@ -118,9 +118,14 @@ restart the Runtime.
 cd astrid-app
 export PATH=/absolute/path/to/node-20.19.4/bin:$PATH
 npx -y npm@11 ci
-ASTRID_RUNTIME_PYTHON="$VIRTUAL_ENV/bin/python" npm run dev:local -- \
+ASTRID_APP_LOOPBACK_ORIGIN=off ASTRID_RUNTIME_PYTHON="$VIRTUAL_ENV/bin/python" \
+  npm run dev:local -- \
   --data-root "$DATA" --runtime "$RUNTIME_CHECKOUT" --astrid "$ASTRID_CHECKOUT"
 ```
+
+`ASTRID_APP_LOOPBACK_ORIGIN=off` matches the Runtime's `--hosted-origin off` from
+step 3. Without it the launcher stops with "Astrid's engine is running without a
+door for https://astrid.haus".
 
 `npm ci` may warn that some install scripts were not run. The editor still works.
 Open `http://127.0.0.1:5180/tools/video-editor?connect=1` and confirm it shows
