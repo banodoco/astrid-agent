@@ -51,14 +51,19 @@ class _EditMixin:
     fps: float  # set by Checkout.__init__ and Checkout._refresh
     _parent_clips: Callable[[], list[dict[str, Any]]]  # defined on _LookupMixin; declared so this mixin's readers are typed
 
-    def add_text(self, text: str, *, at: float, hold: float, track: str = "titles", id: str | None = None) -> Clip:
+    def add_text(self, text: str, *, at: float, hold: float, track: str = "titles", id: str | None = None,
+                 subtitle: str | None = None) -> Clip:
         """Add bundled ``text-card`` text with a ``content`` parameter, in timeline seconds.
+
+        ``subtitle`` is stored as the ``subtitle`` parameter when given (a small label above the content).
 
         Motion styling is explicit: add an ``am-type`` element through the clip-add
         API with its ``text`` parameter and the optional ``astrid_motion`` pack installed.
         """
         if not isinstance(text, str) or not text.strip():
             raise TimelineEditError("text must be a nonempty string")
+        if subtitle is not None and (not isinstance(subtitle, str) or not subtitle.strip()):
+            raise TimelineEditError("subtitle must be a nonempty string")
         start, duration = float(at), float(hold)
         if not math.isfinite(start) or start < 0:
             raise TimelineEditError("at must be finite and nonnegative")
@@ -71,8 +76,9 @@ class _EditMixin:
             raise TimelineEditError(f"clip ID {clip_id!r} already exists")
         if self._parent_clip_list() is None:
             raise TimelineEditError("parent text requires a parent clip collection")
+        params = {"content": text} if subtitle is None else {"content": text, "subtitle": subtitle}
         row = {"id": clip_id, "clipType": "text-card", "track": track,
-               "at": self.quantize(start), "hold": self.quantize(duration), "params": {"content": text}}
+               "at": self.quantize(start), "hold": self.quantize(duration), "params": params}
         self.track(track, kind="visual")
         command = getattr(self, "command", None)
         if callable(command):

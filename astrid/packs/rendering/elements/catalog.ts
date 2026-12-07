@@ -1209,7 +1209,7 @@ export const ASTRID_ELEMENT_CATALOG: readonly AstridRenderingElementDescriptor[]
       "preview": "unknown",
       "workerExport": "unknown"
     },
-    "revision": "sha256:ed7082bac33ee7f769fff8bc271b5b0eccd006d984fcaff839c26505a6f04c93",
+    "revision": "sha256:679f12259d3f8535c59b5c55ee668387eb12d2fddd6638c3a55c66388e2f357a",
     "runtime": {},
     "schema": {
       "additionalProperties": true,
@@ -1538,7 +1538,7 @@ export const ASTRID_ELEMENT_CATALOG: readonly AstridRenderingElementDescriptor[]
       "preview": "unknown",
       "workerExport": "unknown"
     },
-    "revision": "sha256:5e8a7ac47f39bc667d1002b69a088cb2771a2752b46c027b2b19e1beac794aee",
+    "revision": "sha256:e9c5a77de59b083cc25f9c265dcbd96549f018837de9f6077d121b324a6cc165",
     "runtime": {},
     "schema": {
       "additionalProperties": true,
@@ -1574,79 +1574,6 @@ export const ASTRID_ELEMENT_CATALOG: readonly AstridRenderingElementDescriptor[]
     "kind": "effect",
     "label": "Text Card",
     "packId": "rendering",
-    "parameters": [
-      {
-        "default": "center",
-        "description": "",
-        "label": "Align",
-        "name": "align",
-        "options": [
-          {
-            "label": "Left",
-            "value": "left"
-          },
-          {
-            "label": "Center",
-            "value": "center"
-          },
-          {
-            "label": "Right",
-            "value": "right"
-          }
-        ],
-        "type": "select"
-      }
-    ],
-    "renderability": {
-      "browserExport": "supported",
-      "preview": "supported",
-      "workerExport": "supported"
-    },
-    "revision": "sha256:6575848081267d8ac02b802f109dd8fedb4bddb94469b914190f83b2e73be56f",
-    "runtime": {
-      "adapter": "remotion"
-    },
-    "schema": {
-      "properties": {
-        "align": {
-          "enum": [
-            "left",
-            "center",
-            "right"
-          ],
-          "type": "string"
-        },
-        "content": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "content"
-      ],
-      "type": "object"
-    },
-    "shortDescription": "Default text card effect for captions and titles.",
-    "source": "pack:rendering"
-  },
-  {
-    "componentPath": "packs/local/rendering/elements/effects/text-card/component.tsx",
-    "defaults": {
-      "align": "center",
-      "content": ""
-    },
-    "description": "Local-pack TextCard with anchor positioning, fade in/out, and styling overrides.",
-    "id": "text-card",
-    "keywords": [
-      "text",
-      "card",
-      "effect",
-      "caption",
-      "title",
-      "overlay"
-    ],
-    "kind": "effect",
-    "label": "Text Card",
-    "packId": "local",
     "parameters": [
       {
         "default": "center",
@@ -1715,8 +1642,88 @@ export const ASTRID_ELEMENT_CATALOG: readonly AstridRenderingElementDescriptor[]
       },
       {
         "description": "",
-        "label": "Border Radius",
-        "name": "borderRadius",
+        "label": "Cta Divider",
+        "name": "ctaDivider",
+        "type": "boolean"
+      },
+      {
+        "description": "",
+        "label": "Cta Label Font Size",
+        "name": "ctaLabelFontSize",
+        "type": "number"
+      },
+      {
+        "description": "",
+        "label": "Cta Spacing",
+        "name": "ctaSpacing",
+        "type": "number"
+      },
+      {
+        "description": "",
+        "label": "Cta Sprite Gap",
+        "name": "ctaSpriteGap",
+        "type": "number"
+      },
+      {
+        "description": "",
+        "label": "Cta Sprite Radius",
+        "name": "ctaSpriteRadius",
+        "type": "number"
+      },
+      {
+        "description": "",
+        "label": "Cta Sprite Size",
+        "name": "ctaSpriteSize",
+        "type": "number"
+      },
+      {
+        "description": "",
+        "label": "Cta Text Font Size",
+        "name": "ctaTextFontSize",
+        "type": "number"
+      },
+      {
+        "description": "",
+        "label": "Cta Text Weight",
+        "name": "ctaTextWeight",
+        "type": "number"
+      },
+      {
+        "description": "",
+        "label": "Decorator",
+        "name": "decorator",
+        "options": [
+          {
+            "label": "Bar",
+            "value": "bar"
+          },
+          {
+            "label": "Dot",
+            "value": "dot"
+          },
+          {
+            "label": "None",
+            "value": "none"
+          }
+        ],
+        "type": "select"
+      },
+      {
+        "description": "",
+        "label": "Left Sprite Gap",
+        "name": "leftSpriteGap",
+        "type": "number"
+      },
+      {
+        "description": "",
+        "label": "Left Sprite Radius",
+        "name": "leftSpriteRadius",
+        "type": "number"
+      },
+      {
+        "description": "",
+        "label": "Left Sprite Size",
+        "name": "leftSpriteSize",
         "type": "number"
       },
       {
@@ -1745,21 +1752,131 @@ export const ASTRID_ELEMENT_CATALOG: readonly AstridRenderingElementDescriptor[]
       },
       {
         "description": "",
+        "label": "Sprite Space",
+        "name": "spriteSpace",
+        "type": "number"
+      },
+      {
+        "description": "",
+        "label": "Subtitle Font Size",
+        "name": "subtitleFontSize",
+        "type": "number"
+      },
+      {
+        "description": "",
+        "label": "Subtitle Position",
+        "name": "subtitlePosition",
+        "options": [
+          {
+            "label": "Above",
+            "value": "above"
+          },
+          {
+            "label": "Below",
+            "value": "below"
+          }
+        ],
+        "type": "select"
+      },
+      {
+        "description": "",
+        "label": "Subtitle Spacing",
+        "name": "subtitleSpacing",
+        "type": "number"
+      },
+      {
+        "description": "",
+        "label": "Subtitle Transform",
+        "name": "subtitleTransform",
+        "options": [
+          {
+            "label": "Uppercase",
+            "value": "uppercase"
+          },
+          {
+            "label": "Lowercase",
+            "value": "lowercase"
+          },
+          {
+            "label": "Capitalize",
+            "value": "capitalize"
+          },
+          {
+            "label": "None",
+            "value": "none"
+          }
+        ],
+        "type": "select"
+      },
+      {
+        "description": "",
+        "label": "Subtitle Weight",
+        "name": "subtitleWeight",
+        "type": "number"
+      },
+      {
+        "description": "",
+        "label": "Top Sprite Cols",
+        "name": "topSpriteCols",
+        "type": "number"
+      },
+      {
+        "description": "",
+        "label": "Top Sprite Fps",
+        "name": "topSpriteFps",
+        "type": "number"
+      },
+      {
+        "description": "",
+        "label": "Top Sprite Frames",
+        "name": "topSpriteFrames",
+        "type": "number"
+      },
+      {
+        "description": "",
+        "label": "Top Sprite Gap",
+        "name": "topSpriteGap",
+        "type": "number"
+      },
+      {
+        "description": "",
+        "label": "Top Sprite Radius",
+        "name": "topSpriteRadius",
+        "type": "number"
+      },
+      {
+        "description": "",
+        "label": "Top Sprite Rows",
+        "name": "topSpriteRows",
+        "type": "number"
+      },
+      {
+        "description": "",
+        "label": "Top Sprite Size",
+        "name": "topSpriteSize",
+        "type": "number"
+      },
+      {
+        "description": "",
         "label": "Weight",
         "name": "weight",
         "type": "number"
       }
     ],
     "renderability": {
-      "browserExport": "unknown",
-      "preview": "unknown",
-      "workerExport": "unknown"
+      "browserExport": "supported",
+      "preview": "supported",
+      "workerExport": "supported"
     },
-    "revision": "sha256:93f94a5b7af04540b53679eb0413fed8babfe2b6ac63537dd0e15507dbba8f50",
-    "runtime": {},
+    "revision": "sha256:e1bbb888329ee7540021ac9abe0d74128614024e31524601aac1313f8ec61f27",
+    "runtime": {
+      "adapter": "remotion"
+    },
     "schema": {
-      "additionalProperties": true,
       "properties": {
+        "accent": {
+          "type": "string"
+        },
         "align": {
           "enum": [
             "left",
@@ -1782,14 +1899,94 @@ export const ASTRID_ELEMENT_CATALOG: readonly AstridRenderingElementDescriptor[]
           ],
           "type": "string"
         },
+        "backdropFilter": {
+          "type": "string"
+        },
         "background": {
           "type": "string"
         },
+        "border": {
+          "type": "string"
+        },
+        "borderLeft": {
+          "type": "string"
+        },
         "borderRadius": {
-          "type": "number"
+          "type": [
+            "number",
+            "string"
+          ]
+        },
+        "boxShadow": {
+          "type": "string"
         },
         "content": {
           "type": "string"
+        },
+        "ctaDivider": {
+          "type": "boolean"
+        },
+        "ctaLabel": {
+          "type": "string"
+        },
+        "ctaLabelColor": {
+          "type": "string"
+        },
+        "ctaLabelFontSize": {
+          "type": "number"
+        },
+        "ctaLabelLetterSpacing": {
+          "type": [
+            "number",
+            "string"
+          ]
+        },
+        "ctaSpacing": {
+          "type": "number"
+        },
+        "ctaSpriteColor": {
+          "type": "string"
+        },
+        "ctaSpriteGap": {
+          "type": "number"
+        },
+        "ctaSpriteRadius": {
+          "type": "number"
+        },
+        "ctaSpriteSize": {
+          "type": "number"
+        },
+        "ctaText": {
+          "type": "string"
+        },
+        "ctaTextColor": {
+          "type": "string"
+        },
+        "ctaTextFontSize": {
+          "type": "number"
+        },
+        "ctaTextWeight": {
+          "type": "number"
+        },
+        "decorator": {
+          "enum": [
+            "bar",
+            "dot",
+            "none"
+          ],
+          "type": "string"
+        },
+        "leftSpriteColor": {
+          "type": "string"
+        },
+        "leftSpriteGap": {
+          "type": "number"
+        },
+        "leftSpriteRadius": {
+          "type": "number"
+        },
+        "leftSpriteSize": {
+          "type": "number"
         },
         "letterSpacing": {
           "type": [
@@ -1815,17 +2012,84 @@ export const ASTRID_ELEMENT_CATALOG: readonly AstridRenderingElementDescriptor[]
             "string"
           ]
         },
+        "spriteSpace": {
+          "type": "number"
+        },
+        "subtitle": {
+          "type": "string"
+        },
+        "subtitleColor": {
+          "type": "string"
+        },
+        "subtitleFontSize": {
+          "type": "number"
+        },
+        "subtitleLetterSpacing": {
+          "type": [
+            "number",
+            "string"
+          ]
+        },
+        "subtitlePosition": {
+          "enum": [
+            "above",
+            "below"
+          ],
+          "type": "string"
+        },
+        "subtitleSpacing": {
+          "type": "number"
+        },
+        "subtitleTransform": {
+          "enum": [
+            "uppercase",
+            "lowercase",
+            "capitalize",
+            "none"
+          ],
+          "type": "string"
+        },
+        "subtitleWeight": {
+          "type": "number"
+        },
         "textShadow": {
           "type": "string"
+        },
+        "topSpriteColor": {
+          "type": "string"
+        },
+        "topSpriteCols": {
+          "type": "number"
+        },
+        "topSpriteFps": {
+          "type": "number"
+        },
+        "topSpriteFrames": {
+          "type": "number"
+        },
+        "topSpriteGap": {
+          "type": "number"
+        },
+        "topSpriteRadius": {
+          "type": "number"
+        },
+        "topSpriteRows": {
+          "type": "number"
+        },
+        "topSpriteSize": {
+          "type": "number"
         },
         "weight": {
           "type": "number"
         }
       },
+      "required": [
+        "content"
+      ],
       "type": "object"
     },
-    "shortDescription": "Anchored text card overlay with built-in fade in/out.",
-    "source": "pack:local"
+    "shortDescription": "Default text card effect for captions and titles.",
+    "source": "pack:rendering"
   },
   {
     "componentPath": "packs/local/rendering/elements/effects/vibe-comfy-asset-overlay/component.tsx",

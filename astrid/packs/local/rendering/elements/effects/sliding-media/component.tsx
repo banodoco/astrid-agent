@@ -4,7 +4,7 @@ import {interpolate, useCurrentFrame, useVideoConfig} from 'remotion';
 import {
   normalizeEffects,
   slideTransform,
-} from '../../../../shared/clip-effects';
+} from '../../../../../rendering/shared/clip-effects';
 import {
   type ElementComponentProps,
   narrowParams,
