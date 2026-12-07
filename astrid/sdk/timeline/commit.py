@@ -1274,7 +1274,10 @@ class RuntimeCommitService:
         from astrid.sdk.timeline._commit_patch import inverse_address_resolver, rebase_patch
         from astrid.sdk.timeline._step_undo import check_later_steps, select_inverse_records
         from astrid.sdk.timeline.commands import CommandError, execute
-        from astrid.sdk.timeline.native_media_admission import capture_media_admissions
+        from astrid.sdk.timeline.native_media_admission import (
+            NATIVE_MEDIA_OPERATIONS, capture_association_boundaries, capture_media_admissions,
+            reconcile_candidate_admissions,
+        )
         from astrid.sdk.timeline.producer import capture_producer
         from astrid.sdk.timeline.rebase import replay
 
@@ -1299,8 +1302,7 @@ class RuntimeCommitService:
             for command_index, call in enumerate(calls):
                 if call['op'] == 'text-binding.set' and 'text' in call['args']:
                     verified_media.append(port.text_selection(copy.deepcopy(call['args']['text'])))
-                if call['op'] in ('clip.add-media', 'clip.duplicate-media', 'clip.swap-media', 'occurrence.add-media', 'occurrence.swap-media', 'placement.create',
-                                'shot.pool'):
+                if call['op'] in NATIVE_MEDIA_OPERATIONS:
                     for key in ('old_media', 'media'):
                         if key in call['args']:
                             if call['op'] == 'clip.duplicate-media':
@@ -1437,11 +1439,32 @@ class RuntimeCommitService:
                                               context=context, through=base)
             from .native_occurrence_shared import resolve_source
             resolve_inputs = resolve_source(port, resolve_inputs, inverse_records)
+            original_boundaries = []
+            resolve_inputs = capture_association_boundaries(resolve_inputs, calls, original_boundaries)
             original = execute(bundle, execution_calls, inverse_records=inverse_records,
                                intervening_records=inverse_intervening, closures=closures,
                                verified_media=verified_media, realm_id=context['realm_id'],
                                resolve_inputs=resolve_inputs, verified_producer=verified_producer,
                                commit_request=request, evaluated_head=base)
+
+            def reconcile(baseline, candidate, boundaries):
+                try:
+                    reconcile_candidate_admissions(baseline["source_mapping"]["_runtime_document"],
+                                                   candidate, calls, verified_media, boundaries=boundaries)
+                except CommandError as exc:
+                    # Missing evidence is a request/candidate refusal, never proof
+                    # that the authenticated head moved. Keep real replay guards
+                    # and the port's capture/acceptance refusals unchanged.
+                    invalid = exc.kind == 'invalid_media_selection'
+                    raise CommitRejected(_failure(exc.kind, str(exc), base, current,
+                                                  path=getattr(exc, 'path', ()), invalid=invalid,
+                                                  status='invalid' if invalid else 'refused')) from exc
+
+            # Even a stale request must have been authorized at its claimed
+            # base. An intervening writer cannot supply missing request evidence.
+            if current != base:
+                reconcile(bundle, document_from_bundle(original.bundle, source_bundles=inverse_sources,
+                                                        inverse_records=inverse_records), original_boundaries)
             for attempt in range(3):
                 bindings = {}
                 if attempt:
@@ -1453,6 +1476,7 @@ class RuntimeCommitService:
                                        kind='not_pristine')
                 if current == base:
                     plan = original
+                    association_boundaries = original_boundaries
                 else:
                     if restore:
                         raise CommitRejected(_failure("stale_head", "restore requires the exact head pair",
@@ -1467,6 +1491,8 @@ class RuntimeCommitService:
                     resolve_inputs = _schema_resolver(port, schema_inputs, inverse_records,
                                                       context=context, through=current)
                     resolve_inputs = resolve_source(port, resolve_inputs, inverse_records)
+                    association_boundaries = []
+                    resolve_inputs = capture_association_boundaries(resolve_inputs, calls, association_boundaries)
                     if undo_of or any(call['op'] == 'doc.patch' for call in calls) or any(
                             key in request for key in ('merge', 'reads', 'steps')):
                         _records(entries, CommitRejected, base, current)
@@ -1567,6 +1593,7 @@ class RuntimeCommitService:
                                                 inverse_records=inverse_records)
                 # What a commit accepts, every reader must be able to open.
                 reader_baseline = (bundle if current == base else head_bundle)
+                reconcile(reader_baseline, document, association_boundaries)
                 baseline_document = reader_baseline["source_mapping"]["_runtime_document"]
                 if len(plan.records) == 1 and plan.records[0]['command']['op'] == 'timeline.duplicate':
                     # A copy is as readable as its source, not as the empty
