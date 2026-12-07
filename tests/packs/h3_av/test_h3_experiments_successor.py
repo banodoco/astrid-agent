@@ -150,7 +150,10 @@ def test_continuation_checkpoint_and_cycle_contract_remains_refused(tmp_path, mo
             p.id: {'cycles': 2, 'save_checkpoints': False}}})
     assert p.id in str(refused.value)
     assert limits['reason'] in str(refused.value)
-    assert capability['source_ref'] in str(refused.value)
+    source = f'https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/{PIN}/sampling/continuation.py'
+    assert capability['source_ref'] == f'{source}#L280-L378'
+    assert f'{source}#L280-L320' in str(refused.value)
+    assert f'{source}#L330-L378' in str(refused.value)
     assert not list(tmp_path.iterdir())
 
 
