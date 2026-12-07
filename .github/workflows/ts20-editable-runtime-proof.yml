@@ -1,0 +1,71 @@
+name: TS-20 shot-plan proof
+on:
+  push:
+    branches: [proof/126/TS-20-visualizer]
+
+permissions:
+  contents: read
+
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ASTRID_CI_JOB: unit-shard-ubuntu-latest
+      ASTRID_RUNTIME_CHECKOUT: ${{ github.workspace }}/astrid-runtime
+      PYTHONUNBUFFERED: 1
+      ASTRID_PYTEST_HARD_EXIT_ON_LEAKED_THREADS: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Verify the card and read its Runtime pin
+        id: card
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD^)" = f782936a4f0548a9dadb5e5db0366f25e783021b
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/ts20-editable-runtime-proof.yml
+          echo "Card $(git rev-parse HEAD^) / proof $(git rev-parse HEAD)"
+          echo "runtime=$(python3 -c 'import json; print(json.load(open("runtime.lock.json"))["source_commit"])')" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: banodoco/astrid-runtime
+          ref: ${{ steps.card.outputs.runtime }}
+          path: astrid-runtime
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Agent and its pinned editable Runtime
+        env:
+          RUNTIME_PIN: ${{ steps.card.outputs.runtime }}
+        run: |
+          set -eu
+          test "$(git -C "$ASTRID_RUNTIME_CHECKOUT" rev-parse HEAD)" = "$RUNTIME_PIN"
+          python -m pip install -e '.[dev]'
+          python -m pip install --no-deps -e "$ASTRID_RUNTIME_CHECKOUT" -e "$ASTRID_RUNTIME_CHECKOUT/packages/python"
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          import runtime_protocol
+          origin = Path(runtime_protocol.__file__).resolve()
+          print("Runtime", os.environ["RUNTIME_PIN"], "loaded from", origin)
+          assert origin.parent.parent == Path(os.environ["ASTRID_RUNTIME_CHECKOUT"]).resolve()
+          PY
+
+      - name: Run all three TS-20 Proof selectors
+        env:
+          REPORT_DIR: ${{ runner.temp }}/focused-proof
+        run: python .github/focused-proof.py
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ts20-focused-proof-${{ github.run_id }}
+          path: ${{ runner.temp }}/focused-proof/*.xml
+          if-no-files-found: warn
