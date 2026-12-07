@@ -9,7 +9,7 @@ description: "Retake prepare (stage 2): shot plans, materials, stills and voice,
 
 **Answers:** what exactly does the model need to make each shot like that?
 
-**Ends with:** shot plans complete; look plate, sheets, anchors and main words approved.
+**Ends with:** shot plans complete, with nothing left to make; look plate, sheets, anchors, masks and main words approved.
 
 Starts once [align](../align/SKILL.md) ends. Shots come first; then materials
 and voice can proceed in parallel, and their approved outputs feed takes.
@@ -36,6 +36,10 @@ and voice can proceed in parallel, and their approved outputs feed takes.
 - *Must pass:* each anchor matches its previs frame and the staging sheet (same
   sides, hands, facing, scale); the strip of anchors in scene order is continuous.
   A disagreement is fixed in the anchor, or returns to stage 1, never left in.
+- *Must pass, per shot:* no input is still marked `make`; every anchor, mask,
+  reference and voice slice is stored media in the shot plan, and each mask is
+  checked over its footage (`astrid media mask --preview-on`). A shot with an
+  input left to make does not go to generate.
 - *Hands on:* complete shot plans that a session can run without asking.
 
 Next: [generate](../generate/SKILL.md), stage 3. Back: [align](../align/SKILL.md).

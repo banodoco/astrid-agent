@@ -86,7 +86,7 @@ sheet, capture wardrobe, props, lighting, and eyeline as a shared reference.
 | --- | --- | --- | --- |
 | Reference still, anchor, look plate, character sheet | Ideogram V4.6 Edit, following [stills](stills/SKILL.md): the previs frame (or source plate) as the image, the base references as `reference_images` | Generated image file, imported as media | Shot plan `inputs.references`, or shared scene material in the checklist |
 | Edited or composited still | Ideogram V4.6 Edit, following [stills](stills/SKILL.md) | Edited image file, imported as media | Shot plan `inputs.references`, or shared scene material in the checklist |
-| Region to change | `astrid media mask` | Mask media | Shot plan `inputs.masks` |
+| Region to change | `astrid media mask --ellipse/--box --grow --preview-on SOURCE --range A,B` for a fixed shape (enough when the subject holds still; check the preview across the range); a painted PNG through `astrid media import` | Mask media | Shot plan input `{"media": ID, "use": "mask", "note": "…", "step": "…"}` |
 | Remove baked-in letterbox bars | `astrid media crop --remove-bars` on the source media | Cropped project media | Use as the shot source or attach as `inputs.references` |
 | Voice reference | Choose and listen to a clean reference clip | Imported audio media | Record the reference as shared scene material, or in the shot plan `inputs.references` |
 | Continuity across shots | Assemble a continuity sheet of agreed looks and details | Imported image media | Mark as shared scene material in the checklist; use as a reference where needed |

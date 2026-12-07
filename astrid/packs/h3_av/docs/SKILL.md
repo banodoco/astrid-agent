@@ -93,6 +93,46 @@ A recipe path can replace its qualified name. For shot-sourced holes supply
 The refusal names a missing hole and its source. Choose the voice slice and
 make the mask deliberately; do not infer them from another shot.
 
+## From a shot plan
+
+The golden path from a planned shot to a take. The shot plan is the only
+source of inputs: never take them from memory or another file. Worked on an
+`M` shot (one anchor, 2.5 s):
+
+1. **Read the plan.** `astrid timelines shots plan show SHOT --project P --timeline T`
+   gives the method, the prompt (on the plan, or per step), the inputs by use
+   (`start`, `end`, `keyframe`, `character`, `mask`, `voice`, `source`) and the
+   check. A shot with any input still marked `make` is not ready: go back to
+   the stage that makes it.
+2. **Pick the recipe** for the method from the table below, then
+   `astrid generate templates show h3:NAME` to see its holes.
+3. **Get files for the media.** The asset map takes file paths, not media ids:
+   `astrid media open MEDIA_ID --project P --materialize` prints a local copy.
+4. **Write the request.** `astrid generate video --entry h3 --template h3:NAME
+   --set prompt='"…"' --write req.json`. Recipes are examples: their
+   `duration`, `range`, `during` and asset names are fixed sample values. Edit
+   `req.json` to the shot: `duration` and `range` to the shot's length, the
+   edit's `during` end to the same, and each `asset` to a name you map below.
+   Skipping this is refused with "range is past the measured end".
+5. **Dry-run it.** `astrid generate video --entry h3 --input request=req.json
+   --input asset_map='{"anchor.mp4":"/path/anchor.mp4"}' --project P
+   --placement runpod --dry-run --json` must say `ready`. Without
+   `--placement runpod` on a machine with no GPU, the dry run offers a local
+   ComfyUI install instead.
+6. **Make the take.** The same command without `--dry-run`. H3 needs a RunPod
+   worker (`RUNPOD_API_KEY` or a [compute profile](../../../../docs/reference/compute-profiles.md)).
+   Add `--no-wait`, follow with `astrid tasks show`, and fetch the take with
+   `astrid media open --materialize`.
+
+| Method | Recipe | Plan inputs → request | Edit in `req.json` |
+| --- | --- | --- | --- |
+| `M` new picture from one anchor | `first-frame-via-still` | `start` → the timeline asset | duration, range, `during` |
+| `LM` lip sync on real footage | `shot-fixed-audio-redub` (or `fixed-audio-redub`) | `source` + range, `mask`, `voice` | `during` over the words |
+| `R` region replace | `regional-mask`, `edit-lens-reference` | `source`, `mask`, `look`/`character` → reference | duration, range, `during` |
+| `LC`/`E` extend real footage | `continuation` | `source` + range | duration |
+| A bridge between two kept clips | `bridge` | `from` the two steps' takes | left/right ranges |
+| A later step of the same shot | per method | `from: {shot, step}` → that step's approved take | as its method |
+
 Choose the recipe that fits the shot. Use `astrid generate video --entry h3 --template h3:NAME`
 with the required fills and `--dry-run`. Supply assets through the entry's
 input contract; see

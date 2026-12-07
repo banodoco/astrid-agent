@@ -77,6 +77,8 @@ resources:
 - kind: skill
   path: docs/retake/generate/SKILL.md
 - kind: skill
+  path: docs/retake/generate/iterate/SKILL.md
+- kind: skill
   path: docs/retake/edit/SKILL.md
 - kind: skill
   path: docs/retake/edit/audio/SKILL.md

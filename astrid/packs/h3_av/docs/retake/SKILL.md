@@ -43,6 +43,8 @@ skill; its first line shows where it sits in this tree and links back up.
   - [Voice](prepare/voice/SKILL.md): record and approve the voice and main words.
 - [Generate](generate/SKILL.md), stage 3: does each take match what was agreed?
   Motion takes from approved anchors; generate, inspect and approve takes.
+  - [Iterate](generate/iterate/SKILL.md): when a take is rejected, name what
+    failed, fix it in the stage that owns it, change approach.
 - [Edit](edit/SKILL.md), stage 4: first-pass edit, then picture lock with the
   main words.
   - [Audio](edit/audio/SKILL.md), stage 5: SAM Audio clean-up, sound design,

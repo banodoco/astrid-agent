@@ -29,46 +29,56 @@ to [story](../align/story/SKILL.md), rather than silently changing the approved 
   facing, who is visible), the words and sync where it speaks, and the cut
   boundaries. Judge picture, not the model's invented background sound.
 
-## S6 — Takes
+## S6 — Takes: the loop
 
-Work in scene order, one shot at a time. First check its planned method. For
-`K`, record the unchanged shot in its shot plan and skip the remaining steps:
-there is no recipe, voice-slice inspection, dry run, take or take approval.
-For a V-only shot, keep the picture unchanged. Inspect the selected audio from
-`inputs.voice.media` over the planned picture and timing, then record it as a
-take with its selected source range and `covers=["V"]`; no recipe, mask,
-generation dry run or GPU is involved. Get explicit take approval and set
-`status=approved` in the shot plan. The take may contain a media ID without a
-generation ID. For example, use
-`timelines shots plan set SHOT --project P --timeline T --add-take
-'{"media":"<voice media id>","range":[START,END],"covers":["V"]}'
---set status=approved`. If rejected, leave the shot unapproved
-(`status=in_progress` or `take_ready`); `plan list` reports it in
-`not_approved` until an approved take is recorded.
+Work in scene order, one shot at a time, and for each shot:
 
-For other changed shots, then:
+1. **Read its plan.** `astrid timelines shots plan show SHOT --project P --timeline T`:
+   method, prompt, inputs and check. If any input is still marked `make`, the
+   shot is not ready: return it to [prepare](../prepare/SKILL.md). For `K`, record
+   the unchanged shot and stop; for a V-only shot, see the method notes below.
+   Select the actual occurrence and cut, the source range, whether the cut can
+   grow, and whether a continuation's lead-in belongs in it. Set
+   `status=in_progress`.
+2. **Make the take** by the H3 golden path,
+   [From a shot plan](../../SKILL.md#from-a-shot-plan): recipe, request fitted to
+   the shot, dry run, take. For a shot with steps, make them in the plan's
+   order; a step that takes `from` another step waits for that step's approved
+   take. Before the dry run, inspect mask edges across the shot and listen to
+   the voice slice, including the last word and syllable.
+3. **Check it** against the plan's `check`, its anchor and the
+   [staging sheet](../align/previs/staging.md) row, with `visualize` (region zoom
+   on the changed area, a strip across the shot) and timed words for speech.
+   Check the final syllable, picture and cut boundaries.
+4. **Record it**, whatever the verdict, with the methods it really covers:
+   `astrid timelines shots plan set SHOT --project P --timeline T --add-take
+   '{"generation": "<run id>", "media": "<media id>", "step": "<step, if any>", "note": "<verdict and why>", "covers": ["M"]}'`.
+   When a take covers every planned method, set `status=take_ready`.
+5. **Get approval or iterate.** A changed-shot take needs the person's explicit
+   approval; show takes in batches with their checks. On approval,
+   `--set status=approved` (and say in the take's `note` which take, if there
+   are several). On a rejection, go to [iterate](iterate/SKILL.md).
 
-1. Select the actual occurrence and cut, source range, whether the cut can grow,
-   and whether a continuation's lead-in belongs in it.
-2. Choose the appropriate recipe with the [H3 shot guide](../../SKILL.md). Inspect
-   its holes with `astrid generate templates show` and record required values and
-   their sources in the shot plan. For redubs, check the resolved prompt before
-   continuing: `h3:shot-fixed-audio-redub` takes it from the shot's `line`, while
-   the script is stored separately in `voiceover_script`. If that line is only
-   a label, use `h3:fixed-audio-redub` and fill `prompt` explicitly from the
-   intended script/edit; keep the selected `inputs.voice.media` and
-   `inputs.voice.range` as the voice and slice. The guide owns request-building.
-3. Inspect mask edges across the shot and listen to the chosen voice slice.
-   Check that it fits, including the last word and syllable. Dry-run the filled
-   recipe and resolve named refusals before making a take.
-4. Inspect the take across the changed region and listen for the exact words,
-   voice and sync. Check the final syllable, picture and cut boundaries. Record
-   the take and its verified method coverage in the shot plan; keep the shot in
-   progress until a take covers every planned method. A combined-method take
-   must cover every planned method. A changed-shot take requires the person's
-   explicit approval in its shot plan, regardless of feedback cadence. At
-   assembly, trim a continuation's lead-in if the
-   preceding line already plays, so it is not heard twice.
+## Method notes
+
+- **K and V.** For `K` there is no recipe, voice-slice inspection, dry run, take
+  or take approval. For a V-only shot, keep the picture unchanged. Inspect the
+  selected voice input over the planned picture and timing, then record it as a
+  take with its source range and `covers=["V"]`; no recipe, mask, dry run or GPU
+  is involved. Get explicit approval and set `status=approved`, for example
+  `timelines shots plan set SHOT --project P --timeline T --add-take
+  '{"media":"<voice media id>","range":[START,END],"covers":["V"]}'
+  --set status=approved`. If rejected, leave the shot unapproved
+  (`status=in_progress` or `take_ready`); `plan list` reports it in
+  `not_approved` until an approved take is recorded.
+- **Redubs.** Check the resolved prompt: `h3:shot-fixed-audio-redub` takes it
+  from the shot's `line`, while the script is stored separately in
+  `voiceover_script`. If that line is only a label, use `h3:fixed-audio-redub`
+  and fill `prompt` explicitly; keep the selected voice and slice.
+- **Combined methods.** A combined-method take must cover every planned method;
+  keep the shot in progress until one does.
+- **Continuations.** At assembly, trim a continuation's lead-in if the preceding
+  line already plays, so it is not heard twice.
 
 **Silent reaction from a still.** Feed silence in as the audio; do not rely on the prompt. A prompt such as “no speech; quiet room tone only” on a plain still-reference generation still produced sound (peak −7 dB on 02b). Fixed silent audio in a source-backed edit produced digital silence (−91 dB).
 
@@ -88,15 +98,15 @@ For other changed shots, then:
 
 The compiled plan binds `source-with-fixed-audio.wav`. Two routes do not work: a still on the timeline with an audio edit is refused (“timeline image lowering does not support explicit edits”), and a silent WAV as a plain audio reference only conditions voice timbre and does not force silence. Describe visible action without sound words: “His lips stay gently together. His gaze shifts and he blinks once.” Watch the jaw and measure the result (`ffmpeg -i take.mp4 -af volumedetect -vn -f null -`); digital silence reads −91 dB.
 
+## Practice
+
 - Snap source ranges to H3’s 24 fps grid. The 02c close-up used `["1945/24","2023/24"]`. If a take’s stream durations prevent reuse as a source, use `astrid media trim` on the usable range first.
 - Start with the riskiest method on its best shot. Make one take per approach. Sweep seeds only when asked.
 - Dry-run each request to check validity. Judge the picture on the returned take. Claim one machine with a spend cap and deadline. Admit jobs with `--no-wait`, follow their IDs with `astrid tasks show`, fetch each take with `astrid media open --materialize`, then release the machine. For a lossless Matroska/FFV1 take, make a browser viewing copy ([astrid-dev#864](https://github.com/banodoco/astrid-dev/issues/864)).
 - Reference images with black letterbox bars baked into the pixels are cleaned before generation: `astrid media crop <media> --project P --remove-bars` (dry run first, see [media crop](../../../../_core/docs/SKILL.md#crop-still-images-and-video)); use the cleaned item as the reference, never the barred original.
 - Check every take with `visualize` (region zoom on the changed area, a strip across the shot), against the staging sheet's row for its camera family, and with timed words for speech. The owner judges look, voice and lip sync.
-- Plan: read the shot's inputs from its plan (`timelines shots plan show <shot> --project P --timeline T`: references, masks, voice slice), never from memory or another file. Set `status=in_progress` when the pass starts. After checking the take in visualize, record the methods it satisfies: `timelines shots plan set <shot> --project P --timeline T --add-take '{"generation": "<run id>", "media": "<media id>", "note": "...", "covers": ["LC"]}'`. Keep the shot in progress until one take covers every planned method, then set `status=take_ready`.
-- When the owner approves a take, run `timelines shots plan set <shot> --project P --timeline T --set status=approved` (and say in a take's `note` which take was approved, if there are several).
 
 **Checklist:** S6.1–S6.2. Inspect and report each shot; get explicit approval
 for each changed-shot take in its shot plan. Then [Look, report, get feedback](../run/SKILL.md#look-report-get-feedback).
 
-Next: [edit](../edit/SKILL.md), stage 4. Back: [prepare](../prepare/SKILL.md).
+Down: [iterate](iterate/SKILL.md), when a take is rejected. Next: [edit](../edit/SKILL.md), stage 4. Back: [prepare](../prepare/SKILL.md).
