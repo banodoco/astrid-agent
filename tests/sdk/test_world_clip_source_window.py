@@ -121,3 +121,97 @@ def test_import_scene_without_a_window_is_unchanged(monkeypatch, tmp_path):
 def test_import_scene_refuses_out_of_range_windows(monkeypatch, tmp_path, window):
     with pytest.raises(ValueError, match='source window'):
         _import(monkeypatch, tmp_path, **window)
+
+
+# -- trim and slip: bounded by the scene's manifest.duration ---------------------------------------
+
+from astrid.sdk.timeline._common import TimelineEditError
+from astrid.sdk.timeline._trim_commands import capture_clip_trim
+from astrid.sdk.timeline_checkout import Clip
+
+
+def world_bundle(**changes):
+    original = bundle()
+    for rows in (original['parent']['clips'], original['parent']['config']['clips']):
+        rows[0].pop('asset', None)
+        rows[0].update({'clipType': WORLD, 'app': {'liveScene': scene()}, 'from': 2, 'to': 6, 'hold': 4,
+                        'speed': 1, 'at': 1, **changes})
+    return original
+
+
+def trimmed(original, **args):
+    return clip(execute(original, [capture_clip_trim(original, REF, **args)]).bundle)
+
+
+def model_clip(row):
+    return Clip(SimpleNamespace(_is_audio=lambda *a: False), None, row)
+
+
+@pytest.mark.parametrize('speed', [1, 2, .5])
+def test_trim_of_a_world_clip_writes_the_window_and_keeps_the_start(speed):
+    original = world_bundle(speed=speed)
+    row = trimmed(original, in_s=1, out_s=5)
+    assert (row['from'], row['to'], row['hold'], row['at'], row['speed']) == (1, 5, 4, 1, speed)
+    assert row['clipType'] == WORLD and row['app'] == clip(original)['app']
+    main = copy.deepcopy(clip(original))
+    model_clip(main).trim(1, 5)
+    assert row == main
+
+
+def test_trim_of_a_world_clip_defaults_to_the_current_window_or_the_scene_end():
+    assert [trimmed(world_bundle(), in_s=3)[key] for key in ('from', 'to', 'hold')] == [3, 6, 3]
+    row = trimmed(world_bundle(to=None), in_s=3)
+    assert (row['from'], row['to'], row['hold']) == (3, DURATION, DURATION - 3)
+
+
+@pytest.mark.parametrize('args', [{'in_s': -1}, {'out_s': DURATION + 1}, {'in_s': 5, 'out_s': 5},
+                                  {'in_s': 7, 'out_s': 3}])
+def test_trim_of_a_world_clip_is_bounded_by_the_manifest_duration(args):
+    original = world_bundle()
+    with pytest.raises(CommandError):
+        execute(original, [capture_clip_trim(original, REF, **args)])
+    with pytest.raises(TimelineEditError, match=r'0.10'):
+        model_clip(copy.deepcopy(clip(original))).trim(args.get('in_s'), args.get('out_s'))
+
+
+def test_trim_of_a_world_clip_without_a_manifest_duration_is_refused():
+    original = world_bundle(app={'liveScene': {}})
+    with pytest.raises(CommandError, match='manifest duration'):
+        execute(original, [capture_clip_trim(original, REF, in_s=1, out_s=2)])
+
+
+def test_slip_of_a_world_clip_moves_the_window_and_keeps_start_and_span():
+    row = copy.deepcopy(clip(world_bundle()))
+    slipped = model_clip(row).slip(3)
+    assert (row['from'], row['to'], row['hold'], row['at']) == (5, 9, 4, 1)
+    assert slipped.duration == pytest.approx(4)
+
+
+@pytest.mark.parametrize('seconds', [-2.5, 4.5, 100])
+def test_slip_of_a_world_clip_is_bounded_by_the_manifest_duration(seconds):
+    row = copy.deepcopy(clip(world_bundle()))
+    with pytest.raises(TimelineEditError, match=r'0.10'):
+        model_clip(row).slip(seconds)
+    assert (row['from'], row['to']) == (2, 6)
+
+
+def test_slip_of_a_world_clip_without_to_uses_the_source_hold():
+    row = copy.deepcopy(clip(world_bundle(speed=2, to=None)))
+    model_clip(row).slip(1)
+    assert (row['from'], row['to']) == (3, 7)
+
+
+def test_media_trim_is_unchanged(monkeypatch):
+    original = bundle()
+    monkeypatch.setattr(Clip, '_source_duration', lambda self: 10)
+    row = trimmed(original, in_s=1, out_s=5)
+    assert (row['from'], row['to'], row['hold'], row['asset'], row['speed']) == (1, 5, 4, 'picture', 2)
+    with pytest.raises(CommandError, match='must fit inside the file'):
+        execute(original, [capture_clip_trim(original, REF, out_s=11)])
+    with pytest.raises(TimelineEditError, match='trim applies to media clips'):
+        model_clip({'clipType': 'am-type', 'asset': None}).trim(0, 1)
+    with pytest.raises(CommandError, match='applies to media clips'):
+        text = world_bundle()
+        for rows in (text['parent']['clips'], text['parent']['config']['clips']):
+            rows[0]['clipType'] = 'am-type'
+        execute(text, [capture_clip_trim(text, REF, in_s=1, out_s=2)])
