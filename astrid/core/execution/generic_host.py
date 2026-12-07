@@ -16782,7 +16782,13 @@ class LocalExecutionPreparation:
         peer = self._retained_relay_actor
         verified = peer.verify() if peer is not None else {}
         if peer is None or any(verified.get(k) != request["runtime_owner"].get(k) for k in ("pid", "uid", "birth_id")):
-            raise HostError("host-only preparation is not from original Runtime peer")
+            raise HostError(
+                "host-only preparation is not from original Runtime peer; peer identity gate: "
+                + ("retained peer is unavailable" if peer is None else
+                   "different fields: " + ", ".join(k for k in ("pid", "uid", "birth_id")
+                       if verified.get(k) != request["runtime_owner"].get(k)))
+                + ". Restart Runtime and start a fresh host.")
+
         for name in ("profile_digest", "release_digest", "session_config_digest", "host_artifact_digest"):
             if not isinstance(profile[name], str) or not _ACTIVATION_DIGEST.fullmatch(profile[name]):
                 raise HostError("host-only selected artifact identity is invalid")
@@ -16798,9 +16804,9 @@ class LocalExecutionPreparation:
             stamped_boot_hash = load_boot_manifest_hash(boot, support_root=profile["support_root"])
             selected_boot_hash = normalize_sha256_digest(launch["boot_manifest_hash"], label="host-only boot pin")
         except (OSError, RuntimeError) as exc:
-            raise HostError("host-only boot input differs") from exc
+            raise HostError("host-only boot input differs: boot manifest or selected stamp could not be verified. Rebuild the boot manifest and reselect the profile.") from exc
         if normalize_sha256_digest(stamped_boot_hash) != selected_boot_hash:
-            raise HostError("host-only boot input differs")
+            raise HostError("host-only boot input differs: boot manifest stamp does not match the selected stamp. Rebuild the boot manifest and reselect the profile.")
         # The existing verified import launcher has already bound the full
         # installed closure before executing this module. Recheck the selected
         # source closure and private profile rather than accepting a ready claim.
@@ -16809,7 +16815,7 @@ class LocalExecutionPreparation:
         if (not isinstance(protocol, Mapping) or set(protocol) != {"version", "module", "source_closure_digest"}
                 or protocol["version"] != CURRENT_ROLES_VERSION or protocol["module"] != "astrid.core.execution.generic_host"
                 or protocol["source_closure_digest"] != closure):
-            raise HostError("host-only admitted import closure differs")
+            raise HostError("host-only admitted import closure differs: host protocol or measured source closure does not match the selected profile. Repair the installed pair and reselect the profile.")
         scope = Path(str(request["custody_scope"]))
         if not scope.is_absolute() or scope.is_symlink() or not self._acquire_handoff_journal(scope):
             raise CleanupUncertainError("host-only custody scope is unresolved")
