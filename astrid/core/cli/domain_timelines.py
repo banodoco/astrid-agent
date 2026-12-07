@@ -673,6 +673,8 @@ def _configure_import_scene(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument("--track", default="V1", help="Visual track ID (default: V1).")
     subparser.add_argument("--clip-id", dest="clip_id", default=None,
                            help="Clip id to give the placed world (default: generated).")
+    subparser.add_argument("--from", dest="from_s", type=float, default=None, help="Start the scene at this second of its own time (default: 0).")
+    subparser.add_argument("--to", dest="to_s", type=float, default=None, help="Stop the scene at this second of its own time (default: its end).")
     _add_json_flag(subparser)
     subparser.set_defaults(handler=_cmd_import_scene)
 

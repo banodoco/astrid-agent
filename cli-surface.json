@@ -2518,6 +2518,9 @@
             "--clip-id": {
               "required": false
             },
+            "--from": {
+              "required": false
+            },
             "--json": {
               "required": false
             },
@@ -2525,6 +2528,9 @@
               "required": true
             },
             "--timeline": {
+              "required": false
+            },
+            "--to": {
               "required": false
             },
             "--track": {

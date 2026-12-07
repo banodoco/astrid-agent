@@ -102,7 +102,8 @@ def check_commit_size(scene, *, limit=None):
     return size
 
 
-def import_prepared_scene(project, timeline, path, *, at=0, track='V1', clip_id=None, client=None):
+def import_prepared_scene(project, timeline, path, *, at=0, track='V1', clip_id=None, client=None,
+                          from_=None, to=None):
     """Validate, ingest and commit a prepared scene; return the placement and a compact receipt summary."""
     from .commit_session import open as open_timeline
     from astrid.packs.rendering.shared.live_scenes.package import validate_package
@@ -119,6 +120,16 @@ def import_prepared_scene(project, timeline, path, *, at=0, track='V1', clip_id=
                        'packageBody': json.dumps({'manifest': prepared['manifest'], 'entry': prepared['entry'],
                                                   'assets': []}, ensure_ascii=False, separators=(',', ':')),
                        'html': prepared['html']})
+    duration = prepared['manifest']['duration']
+    window = {}
+    if from_ is not None or to is not None:
+        start = 0 if from_ is None else from_
+        end = duration if to is None else to
+        if not _finite_number(start) or not _finite_number(end) or not 0 <= start < end <= duration:
+            raise ValueError(f'source window must satisfy 0 <= from < to <= scene duration ({duration:g} s)')
+        window = {'from': start, 'hold': end - start}
+        if to is not None:
+            window['to'] = to
     session = open_timeline(project, timeline, client=client)
     client = session.session.client
     project_id = session.session.project_id
@@ -155,14 +166,15 @@ def import_prepared_scene(project, timeline, path, *, at=0, track='V1', clip_id=
         elif chosen in ids:
             raise ValueError(f'Prepared scene placement ID collision: {chosen}')
         row = {'id': chosen, 'track': track, 'at': at, 'clipType': 'haus.astrid.liveScene',
-               'hold': prepared['manifest']['duration'], 'app': {'liveScene': scene}}
+               'hold': duration, 'app': {'liveScene': scene}}
+        row.update(window)
         t._stage_command({'schema_version': 1, 'op': 'clip.add', 'version': '1',
                           'select': 'parent', 'args': {'row': row}}, label='Add prepared scene',
                          capture=True)
         selected['clip_id'] = chosen
     receipt = session.commit(place, label='Import prepared scene')
     return {'project_id': project_id, 'timeline_id': session.session.timeline_id, 'clip_id': selected['clip_id'],
-            'track': track, 'at': at, 'hold': prepared['manifest']['duration'],
+            'track': track, 'at': at, 'hold': window.get('hold', duration),
             'revision': package['digest'], 'commit': _receipt_summary(receipt)}
 
 

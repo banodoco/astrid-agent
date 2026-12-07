@@ -312,8 +312,10 @@ def _big_receipt():
 
 
 def _parsed(path, client, **extra):
-    return SimpleNamespace(project='project', timeline='film', path=path, at=0, track='V1',
-                           client=client, json=True, **extra)
+    fields = dict(project='project', timeline='film', path=path, at=0, track='V1', clip_id=None,
+                  from_s=None, to_s=None, client=client, json=True)
+    fields.update(extra)
+    return SimpleNamespace(**fields)
 
 
 def test_import_returns_small_summary_not_full_receipt(monkeypatch, tmp_path):
