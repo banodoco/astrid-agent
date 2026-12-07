@@ -104,6 +104,15 @@ def main(argv: list[str] | None = None, *, started_at: float | None = None) -> i
         raise
     except AstridError as exc:
         return render_astrid_error(exc)
+    except BrokenPipeError:
+        # The reader closed stdout (for example `astrid status | head -3`): this is not a bug. Point stdout at
+        # devnull so the interpreter's exit-time flush cannot raise the same error again.
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        finally:
+            os.close(devnull)
+        return 0
     except Exception as exc:  # noqa: BLE001
         bug = wrap_degraded_error(
             exc,
