@@ -233,6 +233,70 @@ def test_confirm_attaches_and_second_apply_is_safe(command, case, capsys, tmp_pa
     assert case.root.is_dir()
 
 
+def test_unrelated_settings_changed_during_install_do_not_block_attachment(
+    command, case, capsys, monkeypatch,
+):
+    from astrid.core.generation import settings
+
+    def extract(archive_path, staging_dir, pin):
+        case.fake.extract(archive_path, staging_dir, pin)
+        targets.update_config(lambda doc: doc.update(library={"path": "during-install"}))
+        settings.update(lambda doc: doc.update(models={"trust_unchanged": False}))
+
+    monkeypatch.setattr(portable, "default_steps", lambda: portable.Steps(
+        case.fake.download, extract, case.fake.missing,
+    ))
+    assert command("--apply", case.consent, "--json") == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "installed"
+    assert targets.read_target().layout == "portable"
+    assert settings.placement_default() == {"kind": "attached", "endpoint": payload["endpoint"]}
+    assert targets.read_config()["library"] == {"path": "during-install"}
+    assert settings.read().content["models"] == {"trust_unchanged": False}
+    assert cli.main(shlex.split(payload["undo"])[2:]) == 0
+    assert targets.read_target() is None
+    assert settings.placement_default() == {}
+    assert targets.read_config()["library"] == {"path": "during-install"}
+    assert settings.read().content["models"] == {"trust_unchanged": False}
+    assert case.fake.work_calls == (1, 1)
+
+
+def test_runtime_unavailable_at_confirmation_does_not_authorize_later_attachment(
+    command, case, capsys, monkeypatch,
+):
+    from astrid.core.generation import settings
+
+    store = settings.current_store
+
+    def download(pin, archive_path, part_path, progress):
+        # Runtime becomes reachable while the confirmed install is in progress.
+        monkeypatch.setattr(settings, "current_store", store)
+        case.fake.download(pin, archive_path, part_path, progress)
+
+    monkeypatch.setattr(settings, "current_store", lambda client=None: None)
+    monkeypatch.setattr(portable, "default_steps", lambda: portable.Steps(
+        download, case.fake.extract, case.fake.missing,
+    ))
+    assert command("--apply", case.consent, "--json") == 1
+    output = capsys.readouterr()
+    assert output.out == ""
+    error = json.loads(output.err.splitlines()[-1])["error"]
+    assert error["code"] == "attachment_unavailable"
+    assert "Confirm attachment again" in error["message"]
+    assert case.root.is_dir()
+    assert json.loads(case.journal.read_text())["phase"] == "complete"
+    assert not (case.metadata / "attachment.json").exists()
+    assert targets.read_target() is None
+    assert settings.placement_default() == {}
+    assert case.fake.work_calls == (1, 1)
+
+    # A new explicitly confirmed invocation may attach the retained install.
+    assert command("--apply", case.consent, "--json") == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "already_installed"
+    assert targets.read_target().layout == "portable"
+    assert case.fake.work_calls == (1, 1)
+
+
 def test_wrong_digest_reports_new_offer_and_writes_nothing(command, case, capsys, tmp_path):
     before = snapshot(tmp_path)
     assert command("--apply", "wrong", "--json") == 1
