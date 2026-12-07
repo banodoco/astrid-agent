@@ -1915,3 +1915,39 @@ def test_other_protocol_errors_stay_unknown_outcome(connected):
     with pytest.raises(CommitOutcomeUnknown):
         session.flush(idempotency_key="not-size")
     assert json.loads(path.read_bytes())["flight"] is not None
+
+
+def _terminal_inputs(current_is_base=True, current=None, reason="identity_collision", kind="function"):
+    base = {"revision_id": "r0", "publication_id": "pub0"}
+    body = {"base_revision_id": "r0", "base_publication_id": "pub0"}
+    moved = {"revision_id": "r9", "publication_id": "pub9"}
+    details = {"status": "conflict", "reason": reason,
+               "current": base if current_is_base else (current or moved)}
+    return details, body, {"evaluation": {"kind": kind}}
+
+
+def test_reserved_id_refusal_at_unmoved_head_is_terminal():
+    from astrid.sdk.timeline import sync
+
+    assert sync._terminal_function_conflict(*_terminal_inputs()) is True
+    details, body, flight = _terminal_inputs()
+    details["current"] = None
+    assert sync._terminal_function_conflict(details, body, flight) is True
+    # a literal (non-function) edit is not affected
+    assert sync._terminal_function_conflict(*_terminal_inputs(kind="literal")) is False
+
+
+def test_reserved_id_collision_with_moved_head_still_re_evaluates():
+    from astrid.sdk.timeline import sync
+
+    assert sync._terminal_function_conflict(*_terminal_inputs(current_is_base=False)) is False
+
+
+def test_reserved_id_message_names_ids():
+    from astrid.sdk.timeline import sync
+
+    one = {"conflicts": [{"ref": "parent/clip:t-a"}, {"ref": "parent/clip:t-a"}]}
+    assert sync._reserved_id_message(one).startswith("Clip id 't-a' was already used")
+    two = {"conflicts": [{"ref": "parent/clip:x"}, {"ref": "parent/clip:y"}]}
+    assert "'x', 'y'" in sync._reserved_id_message(two)
+    assert "A created id" in sync._reserved_id_message({})
