@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Validate focused-proof selectors and run each separately with a JUnit report."""
+import json
 import os
 import re
 import subprocess
@@ -9,8 +10,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 KIND = 'python'
-H3_ENGINE_TEST = 'tests/packs/h3_av/test_pack_testkit.py'
-H3_ENGINE_LANE = ['bash', 'scripts/worker-env/h3-engine-deps.sh']
+ENGINE_DEPS_LANE = ['bash', 'scripts/worker-env/h3-engine-deps.sh']
 
 def selectors(value):
     words = value.split()
@@ -33,8 +33,26 @@ def trailer(message):
         raise ValueError('expected exactly one Proof: trailer')
     return values[0]
 
-def uses_h3_engine(selector):
-    return selector.split('::', 1)[0] == H3_ENGINE_TEST
+def engine_deps_files(root):
+    """Read pack-local test declarations; only files within that pack may route."""
+    declared = set()
+    for path in sorted(root.glob('tests/packs/*/focused-proof.json')):
+        value = json.loads(path.read_text(encoding='utf-8'))
+        if (not isinstance(value, dict) or set(value) != {'engine_deps'}
+                or not isinstance(value['engine_deps'], list)):
+            raise ValueError(f'{path}: expected an engine_deps file list')
+        prefix = path.parent.relative_to(root).as_posix()
+        for filename in value['engine_deps']:
+            if not isinstance(filename, str) or '::' in filename:
+                raise ValueError(f'{path}: engine_deps entries must be relative test files')
+            selector = f'{prefix}/{filename}'
+            if selectors(selector) != [selector] or not (root / selector).is_file():
+                raise ValueError(f'{path}: invalid engine_deps file {filename!r}')
+            declared.add(selector)
+    return declared
+
+def uses_engine_deps(selector, declared):
+    return selector.split('::', 1)[0] in declared
 
 def run():
     explicit = os.environ.get('PROOF_SELECTORS', '')
@@ -42,13 +60,14 @@ def run():
     chosen = selectors(explicit if explicit.strip() else trailer(message))
     reports = Path(os.environ['REPORT_DIR'])
     reports.mkdir(parents=True, exist_ok=True)
-    if any(uses_h3_engine(selector) for selector in chosen):
-        subprocess.run([*H3_ENGINE_LANE, 'setup'], check=True)
+    declared = engine_deps_files(Path(__file__).resolve().parents[1]) if KIND == 'python' else set()
+    if any(uses_engine_deps(selector, declared) for selector in chosen):
+        subprocess.run([*ENGINE_DEPS_LANE, 'setup'], check=True)
     failed = False
     for index, selector in enumerate(chosen):
         report = reports / f'proof-{index + 1}.xml'
         if KIND == 'python':
-            pytest = [*H3_ENGINE_LANE, 'run'] if uses_h3_engine(selector) else [sys.executable, '-m', 'pytest']
+            pytest = [*ENGINE_DEPS_LANE, 'run'] if uses_engine_deps(selector, declared) else [sys.executable, '-m', 'pytest']
             command = [*pytest, '-q', '-rA', selector, f'--junitxml={report}']
             env = os.environ.copy()
         else:
@@ -79,10 +98,13 @@ class SelectorTests(unittest.TestCase):
         self.assertEqual(trailer('Subject\n\nProof: one two\n'), 'one two')
         for message in ('Subject\n\nbody Proof: nope\n', 'Subject\n\nProof: a\nProof: b\n'):
             with self.assertRaises(ValueError): trailer(message)
-    def test_h3_engine_file_and_node(self):
-        self.assertTrue(uses_h3_engine(H3_ENGINE_TEST))
-        self.assertTrue(uses_h3_engine(f'{H3_ENGINE_TEST}::test_real_tiny_h3_one_euler_step_and_receipt'))
-        self.assertFalse(uses_h3_engine('tests/packs/h3_av/test_socket_receipt_labels.py'))
+    def test_pack_engine_file_and_node(self):
+        declared = engine_deps_files(Path(__file__).resolve().parents[1])
+        h3 = 'tests/packs/h3_av/test_pack_testkit.py'
+        self.assertTrue(uses_engine_deps(h3, declared))
+        self.assertTrue(uses_engine_deps(f'{h3}::test_real_tiny_h3_one_euler_step_and_receipt', declared))
+        self.assertFalse(uses_engine_deps('tests/packs/h3_av/test_socket_receipt_labels.py', declared))
+        self.assertTrue(uses_engine_deps('tests/packs/toy_library/test_engine_deps.py', declared))
 
 if __name__ == '__main__':
     if sys.argv[1:] == ['--self-test']:
