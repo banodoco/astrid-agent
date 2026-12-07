@@ -20,12 +20,20 @@ from astrid.sdk.shot_plan import (
 )
 from tests.sdk.test_timeline_restructure import restructure_runtime  # noqa: F401
 
-FULL = {
+LEGACY_FULL = {
     "version": 1, "on_screen": ["Morpheus"], "line": "You have two options.", "intent": "new line, real face",
     "method": ["LM", "R"], "check": "mouth follows the voice track",
     "inputs": {"references": ["sha256:" + "a" * 64], "voice": {"media": "sha256:" + "b" * 64, "range": [5.0, 8.0]},
                "masks": ["sha256:" + "c" * 64]},
     "status": "planned", "takes": [{"generation": "run-1", "media": "sha256:" + "d" * 64, "note": "first"}],
+}
+
+FULL = {
+    **LEGACY_FULL,
+    "inputs": [{"media": "sha256:" + "a" * 64, "note": "Match the lighting."},
+               {"media": "sha256:" + "c" * 64, "use": "mask", "note": "Isolate the face."},
+               {"media": "sha256:" + "b" * 64, "use": "voice", "range": [5.0, 8.0],
+                "note": "Use the original delivery."}],
 }
 
 
@@ -45,15 +53,17 @@ def test_full_plan_validates_and_version_is_filled_in():
     ({"method": ["V", "V"]}, "lists a code twice"),
     ({"status": "done"}, "plan.status must be one of planned, in_progress, take_ready, approved"),
     ({"version": 2}, "plan.version must be 1"),
-    ({"inputs": {"voice": {"media": "m", "range": [8, 5]}}}, "seconds into inputs.voice.media (not timeline time)"),
-    ({"inputs": {"voice": {"range": [1, 2]}}}, "range needs plan.inputs.voice.media"),
+    ({"inputs": [{"media": "m", "note": "Listen.", "use": "voice", "range": [8, 5]}]},
+     "seconds into the input source (not timeline time)"),
+    ({"inputs": [{"use": "voice", "note": "Listen.", "range": [1, 2]}]}, "needs exactly one of"),
     ({"method": []}, "plan.method must name at least one code"),
     ({"method": ["K", "R"]}, "K (keep) stands alone"),
     ({"method": ["LM"], "status": "take_ready"}, "plan.status take_ready needs at least one take"),
     ({"method": ["LM"], "status": "approved", "takes": []}, "plan.status approved needs at least one take"),
     ({"method": ["K"], "status": "take_ready"}, "plan.status take_ready needs at least one take"),
-    ({"inputs": {"refs": []}}, "unknown key(s) under plan.inputs: refs"),
-    ({"inputs": {"voice": {"clip": "x"}}}, "unknown key(s) under plan.inputs.voice: clip"),
+    ({"inputs": [{"refs": []}]}, "unknown key(s) under plan.inputs[0]: refs"),
+    ({"inputs": [{"from": {"shot": "x", "clip": "y"}, "note": "Match."}]},
+     "plan.inputs[0].from must be {shot, take} or {shot, step}"),
     ({"takes": [{"note": "no media"}]}, "needs a generation or a media id"),
     ({"takes": [{"media": "m", "score": 3}]}, "unknown key(s) under plan.takes[0]: score"),
     ({"takes": [{"media": "m", "range": [6.5, 3.25]}]}, "plan.takes[0].range must be [start, end]"),
@@ -75,20 +85,20 @@ def test_take_range_is_optional_and_validated_as_seconds_into_the_take():
 
 
 def test_merge_keeps_other_fields_merges_inputs_unsets_and_appends_takes():
-    current = {"version": 1, "method": ["LM"], "inputs": {"references": ["r1"]}, "status": "planned"}
-    merged = merge_plan(current, {"inputs": {"voice": {"media": "v", "range": [1, 2]}}, "status": "in_progress"})
-    assert merged == {"version": 1, "method": ["LM"], "status": "in_progress",
-                      "inputs": {"references": ["r1"], "voice": {"media": "v", "range": [1, 2]}}}
-    assert merge_plan(merged, {"inputs": {"voice": {"range": [1, 3]}}})["inputs"]["voice"] == {"media": "v", "range": [1, 3]}
-    assert "voice" not in merge_plan(merged, unset=["inputs.voice"])["inputs"]
     from astrid.sdk.shot_plan import combine_patches
-    assert combine_patches({"inputs": {"voice": {"media": "v"}, "references": ["r"]}},
-                           {"inputs": {"voice": {"range": [1, 2]}}}) == {
-        "inputs": {"voice": {"media": "v", "range": [1, 2]}, "references": ["r"]}}
+    ref = {"media": "r1", "note": "Match the look."}
+    voice = {"media": "v", "use": "voice", "range": [1, 2], "note": "Use this delivery."}
+    current = {"version": 1, "method": ["LM"], "inputs": [ref], "status": "planned"}
+    merged = merge_plan(current, {"inputs": [voice], "status": "in_progress"})
+    assert merged == {"version": 1, "method": ["LM"], "status": "in_progress", "inputs": [voice]}
+    revised = {**voice, "range": [1, 3]}
+    assert merge_plan(merged, {"inputs": [revised]})["inputs"] == [revised]
+    assert "inputs" not in merge_plan(merged, unset=["inputs"])
+    assert combine_patches({"inputs": [ref]}, {"inputs": [voice]}) == {"inputs": [voice]}
     taken = merge_plan(merged, {"status": "take_ready"}, add_takes=[{"generation": "g1", "covers": ["LM"]}])
     assert merge_plan(taken, add_takes=[{"media": "m2"}])["takes"] == [{"generation": "g1", "covers": ["LM"]}, {"media": "m2"}]
     assert merge_plan(merged, {"method": ["K"]}, replace=True) == {"version": 1, "method": ["K"]}
-    assert current == {"version": 1, "method": ["LM"], "inputs": {"references": ["r1"]}, "status": "planned"}
+    assert current == {"version": 1, "method": ["LM"], "inputs": [{"media": "r1", "note": "Match the look."}], "status": "planned"}
     with pytest.raises(ShotPlanError, match="unknown key"):
         merge_plan(current, {"owner": "x"})
     with pytest.raises(ShotPlanError, match="cannot unset 'version'"):
@@ -96,13 +106,15 @@ def test_merge_keeps_other_fields_merges_inputs_unsets_and_appends_takes():
 
 
 def test_set_assignments_parse_by_field():
+    inputs = [{"media": "v", "range": [12.2, 16.5], "note": "Use this line."}]
+    steps = [{"name": "redub", "note": "Time the new line."}]
     assert apply_assignments(["method=lm, r", "status=planned", "line=Hello, you.", "on_screen=A,B",
-                              "inputs.voice.range=12.2,16.5", "inputs.voice.media=v"]) == {
+                              "inputs=" + json.dumps(inputs), "steps=" + json.dumps(steps)]) == {
         "method": ["LM", "R"], "status": "planned", "line": "Hello, you.", "on_screen": ["A", "B"],
-        "inputs": {"voice": {"range": [12.2, 16.5], "media": "v"}}}
+        "inputs": inputs, "steps": steps}
     with pytest.raises(ShotPlanError, match="PATH one of"):
         apply_assignments(["owner=me"])
-    with pytest.raises(ShotPlanError, match="START,END"):
+    with pytest.raises(ShotPlanError, match="--set inputs="):
         apply_assignments(["inputs.voice.range=a,b"])
 
 
@@ -185,28 +197,27 @@ def test_cli_sets_merges_shows_and_lists_plans_through_timeline_revisions(restru
 
     plan_file = tmp_path / "plan.json"
     plan_file.write_text(json.dumps({"on_screen": ["Morpheus"], "intent": "re-voice"}), encoding="utf-8")
+    ref = FULL["inputs"][0]
     code, out = _run(parser, ["plan", "set", "FILM", *base, "--json-file", str(plan_file),
                               "--set", "method=LM,R", "--set", "status=planned",
-                              "--set", "inputs.references=sha256:" + "a" * 64], capsys)
+                              "--set", "inputs=" + json.dumps([ref])], capsys)
     assert code == 0, out
     first_revision = out["data"]["revision_id"]
     assert out["data"]["plan"] == {"version": 1, "on_screen": ["Morpheus"], "intent": "re-voice",
-                                   "method": ["LM", "R"], "status": "planned",
-                                   "inputs": {"references": ["sha256:" + "a" * 64]}}
+                                   "method": ["LM", "R"], "status": "planned", "inputs": [ref]}
 
-    # Stage 4 then 5: the voice slice, then a take; earlier fields stay. A --json-file voice media
-    # and a --set range combine (inputs.voice merges key by key).
+    # --set replaces the file's input list, including the voice range. Other fields survive.
+    voice = FULL["inputs"][2]
     voice_file = tmp_path / "voice.json"
-    voice_file.write_text(json.dumps({"inputs": {"voice": {"media": "sha256:" + "b" * 64}}}), encoding="utf-8")
+    voice_file.write_text(json.dumps({"inputs": [voice]}), encoding="utf-8")
     code, out = _run(parser, ["plan", "set", "film", *base, "--json-file", str(voice_file),
-                              "--set", "inputs.voice.range=5,8"], capsys)
+                              "--set", "inputs=" + json.dumps([ref, voice])], capsys)
     assert code == 0, out
-    assert out["data"]["plan"]["inputs"]["voice"] == {"media": "sha256:" + "b" * 64, "range": [5.0, 8.0]}
+    assert out["data"]["plan"]["inputs"] == [ref, voice]
     code, out = _run(parser, ["plan", "set", "occ-film", *base, "--set", "status=take_ready",
                               "--add-take", '{"generation": "run-1", "note": "first", "covers": ["LM", "R"]}'], capsys)
     assert code == 0
-    assert out["data"]["plan"]["inputs"] == {"references": ["sha256:" + "a" * 64],
-                                             "voice": {"media": "sha256:" + "b" * 64, "range": [5.0, 8.0]}}
+    assert out["data"]["plan"]["inputs"] == [ref, voice]
     assert out["data"]["plan"]["takes"] == [{"generation": "run-1", "note": "first", "covers": ["LM", "R"]}]
 
     # Refused before anything is committed.
@@ -455,3 +466,110 @@ def test_unexpected_key_error_is_not_reported_as_conflict(monkeypatch):
     monkeypatch.setattr(Timeline, "open", classmethod(lambda cls, *a, **k: Session()))
     with pytest.raises(KeyError, match="unrelated"):
         shot_plan.set_plan(client, "p", "t", "s1", patch={"method": ["V"]})
+
+
+def test_input_kinds_reference_ordered_steps_and_take_output():
+    steps = [{"name": "block", "note": "Set the camera."}, {"name": "finish", "note": "Grade the shot."}]
+    inputs = [
+        {"media": "paint", "note": "Match the palette.", "use": "look", "for": "Morpheus"},
+        {"clip": "plate", "note": "Use the final frame.", "at": -1},
+        {"from": {"shot": "previous", "take": "approved"}, "note": "Match the incoming light."},
+        {"from": {"shot": "current", "step": "block"}, "note": "Grade this pass.", "step": "finish"},
+        {"make": "A wider plate", "note": "Leave room on the right.", "step": "block"},
+    ]
+    plan = {"steps": steps, "inputs": inputs, "takes": [{"media": "preview", "step": "block"}]}
+    assert validate_plan(plan) == {"version": 1, **plan}
+    replacement = [{"name": "finish", "note": "Regrade the new plate."}]
+    assert merge_plan({"steps": steps}, {"steps": replacement})["steps"] == replacement
+    with pytest.raises(ShotPlanError, match="unknown step 'block'"):
+        merge_plan(plan, {"steps": replacement})
+
+
+@pytest.mark.parametrize("plan,message", [
+    ({"inputs": [{"clip": "c", "media": "m", "note": "Use once."}]}, "exactly one"),
+    ({"inputs": [{"note": "Choose a plate."}]}, "exactly one"),
+    ({"inputs": [{"make": "Plate"}]}, "note must be a non-empty string"),
+    ({"inputs": [{"make": "Plate", "note": " "}]}, "note must be a non-empty string"),
+    ({"inputs": [{"make": "Plate", "note": "Two\nlines"}]}, "note must be one line"),
+    ({"inputs": [{"make": " ", "note": "Create it."}]}, "make must be a non-empty string"),
+    ({"inputs": [{"from": {"shot": "s", "take": "t", "step": "a"}, "note": "Match."}]}, "{shot, take}"),
+    ({"inputs": [{"from": {"shot": "s"}, "note": "Match."}]}, "{shot, take}"),
+    ({"inputs": [{"from": {"shot": "", "step": "a"}, "note": "Match."}]}, "shot must be a non-empty string"),
+    ({"inputs": [{"media": "m", "note": "Match.", "at": True}]}, "at must be a finite number"),
+    ({"inputs": [{"clip": "c", "note": "Match.", "range": [False, 1]}]}, "range must be [start, end]"),
+    ({"inputs": [{"clip": "c", "note": "Match.", "step": "missing"}]}, "unknown step 'missing'"),
+    ({"takes": [{"generation": "g", "step": "missing"}]}, "unknown step 'missing'"),
+    ({"steps": [{"name": "first"}]}, "note must be a non-empty string"),
+    ({"steps": [{"name": "a", "note": "A"}, {"name": "a", "note": "B"}]}, "duplicates step 'a'"),
+    ({"steps": [{"name": "first", "note": "A", "done": True}]}, "unknown key"),
+])
+def test_bad_inputs_and_step_references_are_refused(plan, message):
+    with pytest.raises(ShotPlanError, match=re.escape(message)):
+        validate_plan(plan)
+
+
+def test_old_inputs_require_explicit_conversion():
+    for stored in (True, False):
+        with pytest.raises(ShotPlanError, match="timelines shots plan convert"):
+            validate_plan(LEGACY_FULL, stored=stored)
+    for replace in (True, False):
+        with pytest.raises(ShotPlanError, match="timelines shots plan convert"):
+            merge_plan(LEGACY_FULL, FULL, replace=replace)
+    for path in ("inputs.references", "inputs.masks", "inputs.voice.media", "inputs.voice.range"):
+        with pytest.raises(ShotPlanError, match="--set inputs="):
+            apply_assignments([path + "=value"])
+        with pytest.raises(ShotPlanError, match="--set inputs="):
+            merge_plan(FULL, unset=[path])
+    for assignment in ("inputs={}", "steps=null", "inputs=not-json"):
+        with pytest.raises(ShotPlanError, match="JSON list"):
+            apply_assignments([assignment])
+
+
+def test_cli_converts_stored_legacy_inputs_once(restructure_runtime, tmp_path, capsys, monkeypatch):
+    from astrid.core.cli.domain_shots import build_parser
+    from astrid.sdk import shot_plan
+    from astrid.sdk.timeline import Timeline
+
+    env = restructure_runtime
+    outbox = tmp_path / "outbox.json"
+    timeline = Timeline.open(env.project, "t", client=env.client, outbox_path=outbox)
+
+    def store_legacy(t):
+        t.bundle["shots"]["film"]["payload"]["metadata"].update({"plan": LEGACY_FULL, "keep": "original"})
+
+    old_revision = timeline.commit(store_legacy, label="Historical plan", key="old-plan")["data"]["accepted_revision_id"]
+    parser = build_parser(env.client)
+    args = ["--project", env.project, "--timeline", "t"]
+    convert = shot_plan.convert_plan
+    monkeypatch.setattr(shot_plan, "convert_plan", lambda *a, **k: convert(*a, **k, outbox_path=outbox))
+    for command in (["show", "film"], ["list"], ["set", "film", "--set", "status=planned"]):
+        code, result = _run(parser, ["plan", *command, *args], capsys)
+        assert code != 0 and "timelines shots plan convert" in result["error"]["message"]
+    calls = len(env.calls)
+    code, result = _run(parser, ["plan", "convert", "occ-film", *args], capsys)
+    assert code == 0, result
+    legacy = LEGACY_FULL["inputs"]
+    inputs = result["data"]["plan"]["inputs"]
+    assert all("carried over" in entry["note"].lower() for entry in inputs)
+    assert [{k: v for k, v in entry.items() if k != "note"} for entry in inputs] == [
+        {"media": legacy["references"][0]}, {"media": legacy["masks"][0], "use": "mask"},
+        {"media": legacy["voice"]["media"], "use": "voice", "range": legacy["voice"]["range"]}]
+    expected = {**LEGACY_FULL, "inputs": inputs}
+    metadata = bundle_from_document_(env)["shots"]["film"]["payload"]["metadata"]
+    assert metadata == {"plan": expected, "keep": "original"}
+    assert _run(parser, ["plan", "show", "film", *args], capsys)[1]["data"]["plan"] == expected
+    assert _run(parser, ["plan", "list", *args], capsys)[1]["data"]["shots"][0]["plan"] == expected
+    historical = shot_plan._open(env.client, env.project, "t", old_revision)
+    assert shot_plan.read_plan(historical["shots"]["film"]) == LEGACY_FULL
+    code, again = _run(parser, ["plan", "convert", "film", *args], capsys)
+    assert code == 0 and again["data"]["unchanged"] is True
+    assert again["data"]["revision_id"] == result["data"]["revision_id"] != old_revision
+    assert len(env.calls) == calls + 1
+
+    # A second writer may have read the old plan immediately before the first writer committed.
+    monkeypatch.setattr(shot_plan, "_open", lambda *args: historical)
+    code, raced = _run(parser, ["plan", "convert", "film", *args], capsys)
+    assert code == 0 and raced["data"]["unchanged"] is True
+    assert raced["data"]["plan"] == expected
+    assert raced["data"]["revision_id"] == again["data"]["revision_id"]
+    assert len(env.calls) == calls + 1
