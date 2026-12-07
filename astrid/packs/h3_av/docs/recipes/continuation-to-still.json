@@ -1,0 +1,85 @@
+{
+  "template": {
+    "namespace": "h3",
+    "name": "continuation-to-still",
+    "purpose": "Keep a placed prefix, generate the following span and land exactly on a still as the last frame.",
+    "holes": [
+      {
+        "name": "duration",
+        "type": "number",
+        "help": "Total output duration in seconds, including the placed prefix and the held end still.",
+        "source": {
+          "set": "duration"
+        }
+      },
+      {
+        "name": "prompt",
+        "type": "string",
+        "help": "Describe the new action and sound, ending on the still.",
+        "source": {
+          "set": "prompt"
+        }
+      },
+      {
+        "name": "source",
+        "type": "string",
+        "help": "Asset-map key for the source video.",
+        "source": {
+          "set": "source"
+        }
+      },
+      {
+        "name": "source_range",
+        "type": "array",
+        "help": "Bounded source range, shorter than the output. Its pictures and audio are kept exactly at the start of the output.",
+        "source": {
+          "set": "source_range"
+        }
+      },
+      {
+        "name": "end_image",
+        "type": "string",
+        "help": "Asset-map key for the still that is the exact last frame, held over the final chunk.",
+        "source": {
+          "set": "end_image"
+        }
+      }
+    ]
+  },
+  "request": {
+    "version": 2,
+    "duration": {
+      "$hole": "duration"
+    },
+    "prompt": {
+      "$hole": "prompt"
+    },
+    "media": [
+      {
+        "asset": {
+          "$hole": "source"
+        },
+        "role": "timeline",
+        "modality": "video",
+        "at": {
+          "frame": 0
+        },
+        "range": {
+          "$hole": "source_range"
+        }
+      },
+      {
+        "asset": {
+          "$hole": "end_image"
+        },
+        "role": "timeline",
+        "modality": "image",
+        "at": {
+          "frame": -1
+        },
+        "hold": "chunk"
+      }
+    ],
+    "settings": {}
+  }
+}

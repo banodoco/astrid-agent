@@ -238,6 +238,7 @@ cover the native kept video intervals on the prepared 24 fps / 48 kHz clocks.
 | Recipe | Native arrangement and graph boundary | Timing contract |
 | --- | --- | --- |
 | `continuation` | ExistingVideoMaskedContext at frame zero, then AssembleExtension; a prefix that keeps no source audio uses the full-canvas still binder instead | Prefix at zero from any source offset, then a generated suffix; context 39 + 51k frames. |
+| `continuation-to-still` | Full-canvas still binder: per-frame video mask keeps the prefix, the end still is the exact last frame | Prefix at zero, generated middle, image timeline at frame -1 held for one chunk; generated audio over the whole timeline. |
 | `bridge` | MaskedAVBridge and AssembleBridgeAudio | Two kept owners at the output endpoints; one shared 39 + 51k frame context count and a nonempty gap; sampled length 5 + 17k. |
 | `insert` | ExistingVideoMaskedContext at a nonzero offset, then AssembleInterior | Positive interior offset on the 51-frame lattice; generated time on both sides; no implicit snapping. |
 

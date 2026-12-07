@@ -77,6 +77,7 @@ points, not snippets to copy into the skill:
 - [character-swap](recipes/character-swap.json): use a video performance and
   replacement image with the Character Swap adapter.
 - [continuation](recipes/continuation.json): keep a placed prefix and extend it.
+- [continuation-to-still](recipes/continuation-to-still.json): keep a prefix and end exactly on a still.
 - [temporal-edit](recipes/temporal-edit.json), [first-frame-via-still](recipes/first-frame-via-still.json),
   and [regional-mask](recipes/regional-mask.json): bounded examples of edits.
 - [start-still-speaker](recipes/start-still-speaker.json) and

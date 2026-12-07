@@ -1,4 +1,4 @@
-"""Native prefix continuation: the four source cases.
+"""Native prefix continuation: the four source cases and a prefix that ends on a still.
 
 A video timeline at frame 0 that ends before ``duration`` is continued. A prefix
 that keeps its own soundtrack samples only its context (``context``); a prefix
@@ -12,6 +12,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from PIL import Image
 
 from astrid.packs.h3_av.shared.compile import compile_preparation
 from astrid.packs.h3_av.shared.compose import _decode_exact_pcm, _decoded_rgb, compose_candidate
@@ -138,3 +139,53 @@ def test_prefix_audio_edits_that_cannot_be_lowered_are_refused(tmp_path, edit, m
     with pytest.raises(CompilationError, match=message):
         compile_preparation(preparation, out_dir=tmp_path / "compiled")
     assert not list((tmp_path / "compiled").rglob("workflow.py"))
+
+
+@pytest.mark.ffmpeg
+@pytest.mark.parametrize("audio", [True, False])
+def test_prefix_continuation_ends_exactly_on_a_still(tmp_path, audio):
+    """One job: keep the first 48 source frames and land on the still as the last frame."""
+    source = _av(tmp_path / "source.mkv", 96, audio=audio)
+    still = tmp_path / "end.png"
+    Image.new("RGB", (WIDTH, HEIGHT), (10, 200, 30)).save(still)
+    request = normalize_request({
+        "version": 2, "prompt": "Continue to the end pose.", "duration": 3, "settings": {"seed": 17},
+        "media": [
+            {"id": "prefix", "asset": "source", "role": "timeline", "modality": "video",
+             "at": {"frame": 0}, "range": [{"frame": 24}, {"frame": 72}]},
+            {"id": "end", "asset": "end", "role": "timeline", "modality": "image",
+             "at": {"frame": -1}, "hold": "chunk"},
+        ]})
+    preparation = prepare_request(request, asset_map={"source": str(source), "end": str(still)})
+    job = preparation["job"]
+    assert job["passes"] == [{"id": "pass-1"}]
+    pictures = [row for row in job["placed"] if row["stream"] == "video"]
+    # The still holds the final latent chunk, frames 69..71.
+    assert [(row["id"], row["interval"]) for row in pictures] == [("prefix", [0, 48]), ("end", [69, 72])]
+    compiled = compile_preparation(preparation, out_dir=tmp_path / "compiled")
+    assert "continuation_timing" not in compiled
+    assert compiled["capabilities"]["mask_binding"] == "per-frame video mask"
+    assert compiled["capabilities"]["generation_timing"] == {
+        "fps": 24, "requested_frames": 72, "raw_frames": 73, "trim_tail_frames": 1, "duration": 3.0}
+
+    generated, prepared, composition, verification = _compose(tmp_path, preparation, compiled)
+    assert verification["status"] == "verified"
+    candidate = Path(composition["candidate"]["path"])
+    assert composition["coverage"]["candidate"]["video"]["frames"] == 72
+    # The prefix keeps source frames 24..71; the held chunk ends the shot on the still.
+    assert _rgb(candidate, 0, 48) == _rgb(prepared, 24, 48)
+    end = Image.open(still).convert("RGB").tobytes()
+    assert _rgb(candidate, 71, 1) == end
+    assert [frame for frame in range(48, 72) if _rgb(candidate, frame, 1) == end] == [69, 70, 71]
+    assert _rgb(candidate, 48, 21) == _rgb(generated, 48, 21)
+    assert composition["changed_permissions"]["video"] == [[2.0, 69 / 24]]
+    pcm, channels = _decode_exact_pcm(candidate)
+    generated_pcm, _ = _decode_exact_pcm(generated)
+    boundary = 48 * 2000 * channels * 2
+    if audio:
+        source_pcm, _ = _decode_exact_pcm(prepared)
+        start = 24 * 2000 * channels * 2
+        assert pcm[:boundary] == source_pcm[start:start + boundary]
+        assert pcm[boundary:] == generated_pcm[boundary:len(pcm)]
+    else:
+        assert pcm == generated_pcm[:len(pcm)]
