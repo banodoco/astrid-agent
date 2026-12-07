@@ -135,9 +135,7 @@ def _native_mirror_partition(record, step, nested, *, clip_projection=False):
     from ._command_state import State, present
     from ._doc_patch import replace_at, value_at
 
-    def same_image(a, b):
-        if not clip_projection:
-            return equal(a, b)
+    def same_bytes(a, b):
         return json.dumps(a, sort_keys=True, separators=(',', ':'), ensure_ascii=False) == json.dumps(
             b, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
 
@@ -219,7 +217,10 @@ def _native_mirror_partition(record, step, nested, *, clip_projection=False):
             return
         expected = {'ref': 'parent', 'path': ['config', 'clips'], 'before': before,
                     'after': after, 'cause': record['ordinal']}
-        if cursor == len(writes) or not same_image(writes[cursor], expected):
+        # Only the compiler observation itself is a raw-byte fact here.
+        # Native and effect transition guards retain semantic equality.
+        compare = same_bytes if clip_projection else equal
+        if cursor == len(writes) or not compare(writes[cursor], expected):
             raise CommandError('nested inverse compiler observation differs from native history',
                                kind='history_unavailable')
         cursor += 1
@@ -244,7 +245,7 @@ def _native_mirror_partition(record, step, nested, *, clip_projection=False):
                 if (effect['op'] != 'set' or effect['before'].get('state') != 'present'
                         or not isinstance(effect['before'].get('value'), dict)
                         or not isinstance(effect.get('value'), dict)
-                        or not same_image(image, projection(effect['before']['value']))):
+                        or not equal(image, projection(effect['before']['value']))):
                     raise CommandError('nested inverse mirror effects differ from history',
                                        kind='history_unavailable')
                 image = projection(effect['value'])
@@ -254,12 +255,12 @@ def _native_mirror_partition(record, step, nested, *, clip_projection=False):
                 path = ['config', *path]
             if path != ['config'] and path[:2] != ['config', 'clips']:
                 continue
-            if effect['op'] not in ('set', 'remove') or not same_image(
+            if effect['op'] not in ('set', 'remove') or not equal(
                     value_at(image, 'parent', path), effect['before']):
                 raise CommandError('nested inverse mirror effects differ from history',
                                    kind='history_unavailable')
             if clip_projection and not root_effect and not clip_effect and 'clips' in image and (
-                    'clips' in image.get('config', {})) and not same_image(
+                    'clips' in image.get('config', {})) and not same_bytes(
                     image['clips'], image['config']['clips']):
                 raise CommandError('nested inverse divergent mirrors require a whole-parent effect',
                                    kind='history_unavailable')
@@ -269,7 +270,7 @@ def _native_mirror_partition(record, step, nested, *, clip_projection=False):
         if clip_projection and clip_effect and not root_effect:
             if 'clips' in image and 'clips' in image.get('config', {}):
                 image['clips'] = copy.deepcopy(image['config']['clips'])
-        if clip_projection and same_image(image, state.bundle['parent']) and not any(
+        if clip_projection and same_bytes(image, state.bundle['parent']) and not any(
                 write['ref'].startswith('parent/clip:') or (write['ref'] == 'parent'
                     and write['path'] in (['clips'], ['config', 'clips'], ['config']))
                 for write in record['writes'][start:end]):
@@ -313,12 +314,12 @@ def _native_mirror_partition(record, step, nested, *, clip_projection=False):
             desired = State({'parent': image})
             actual_rows = state.collection('parent', 'clip')
             desired_rows = desired.collection('parent', 'clip')
-            if not same_image(actual_rows, desired_rows):
+            if not equal(actual_rows, desired_rows):
                 actual_order = order(state, 'parent', 'clip', check_mirrors=False, literal=True)
                 desired_order = order(desired, 'parent', 'clip', check_mirrors=False, literal=True)
                 if (set(actual_order) != set(desired_order)
-                        or not same_image(dict(zip(actual_order, actual_rows)),
-                                          dict(zip(desired_order, desired_rows)))):
+                        or not equal(dict(zip(actual_order, actual_rows)),
+                                     dict(zip(desired_order, desired_rows)))):
                     raise CommandError('nested inverse structural rows differ from effects',
                                        kind='history_unavailable')
                 arrange(state, 'parent', 'clip', desired_order, literal=True)
@@ -332,7 +333,7 @@ def _native_mirror_partition(record, step, nested, *, clip_projection=False):
         observed = (state.bundle['parent'] if root_effect or clip_projection
                     else state.get('parent', ['config', 'clips']))
         expected = image if root_effect or clip_projection else value_at(image, 'parent', ['config', 'clips'])
-        if not same_image(observed, expected):
+        if not equal(observed, expected):
             raise CommandError('nested inverse observations omit accepted effects', kind='history_unavailable')
         result.append((writes[mirror_start:cursor], (before, after)))
     if cursor != len(writes):
