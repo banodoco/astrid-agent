@@ -395,7 +395,8 @@ def describe_intent_index(snapshot: Any) -> list[dict[str, Any]]:
                     'templates': fields['templates'], 'provenance': provider['provenance'],
                     'capabilities': [{'kind': kind, 'status': row['status']}
                                      for kind, row in sorted(fields.get('capabilities', {}).items())],
-                    'actions': fields.get('actions', [])}
+                    'actions': fields.get('actions', []),
+                    'nodes': fields.get('nodes', [])}
             groups.setdefault(intent['line'], []).append(item)
     return [{'intent': line, 'contributions': sorted(items, key=lambda item: item['id'])}
             for line, items in sorted(groups.items())]
