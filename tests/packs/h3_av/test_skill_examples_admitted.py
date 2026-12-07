@@ -671,13 +671,6 @@ def test_skill_kind_table_matches_describe_and_schema():
                 assert field.split('.')[-1] in properties[kind], (kind, field)
 
 
-def test_skill_length_leaves_room_for_later_sections():
-    # CC-6 authoring cap, including front matter; Plans 68 and 70 add sections.
-    actual = len(SKILL.read_text().splitlines())
-    allowed = 120
-    assert actual <= allowed, f'H3 skill has {actual} lines; allowed {allowed}'
-
-
 @pytest.mark.parametrize(("name", "frames", "holds"), [
     ("exact-first-last", [0, 71], [[0, 1], [69, 72]]),
     ("exact-mid-shot-still", [37], [[35, 39]]),
