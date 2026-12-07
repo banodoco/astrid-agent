@@ -2828,3 +2828,14 @@ def test_projects_list_default_matches_explicit_json(capsys) -> None:
     envelope = json.loads(capsys.readouterr().out)
     assert envelope["ok"] is True
     assert envelope["data"] == [{"slug": "demo", "name": "Demo"}]
+
+
+def test_timelines_list_without_project_names_the_current_project(capsys) -> None:
+    client = _FakeClient()
+
+    assert _run("timelines", ["list"], client=client) == 0
+
+    assert ("timelines.list", {"project": None}) in client.calls
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "TIMELINE  NAME  PROJECT"
+    assert lines[1] == "main  Main  demo"
