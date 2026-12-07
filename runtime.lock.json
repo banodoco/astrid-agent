@@ -1,5 +1,9 @@
 {
   "files": {
+    "astrid/core/execution/host-source-closure-v1.json": {
+      "from": "runtime_protocol/schemas/host-source-closure-v1.json",
+      "sha256": "sha256:5bf56adc79b3b5c3bf1c04698776b7ead17d85e3c32b2e5538d16ecc4290377c"
+    },
     "astrid/core/timeline/schema/timeline-config.schema.json": {
       "from": "contract/schemas/timeline-config.schema.json",
       "sha256": "sha256:599f6fc2ff76a3385f99427f5861a81f3eb1b5c4232a5017fc143f0a154741cf"
