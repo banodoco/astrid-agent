@@ -178,6 +178,27 @@ def _utc(value: str) -> datetime:
     return result
 
 
+# RunPod's terminateAfter backstop when no account spend ceiling is saved.
+PROVIDER_BACKSTOP_DEFAULT_SECONDS = 24 * 3600
+
+
+def provider_backstop(preferences: "RunPodPreferences", hourly_usd: float, now: datetime) -> datetime:
+    """The loose provider-side lifetime sent to RunPod as terminateAfter at create.
+
+    RunPod cannot move a live pod's terminateAfter, so it is derived from the
+    saved account spend ceiling (what one machine may cost at its hourly rate),
+    or a 24-hour maximum without one, never from the claim's own --max-usd or
+    --for. The re-armable pod watchdog and paid expiry are the real control;
+    ``machines keep`` extends them up to this backstop within fresh spend caps.
+    A claim's explicit --deadline still bounds it at create.
+    """
+    rate = _number(hourly_usd, "hourly USD rate")
+    ceiling = preferences.budget_cap_usd
+    seconds = (PROVIDER_BACKSTOP_DEFAULT_SECONDS if ceiling is None
+               else _number(ceiling, "saved RunPod budget ceiling") / rate * 3600)
+    return now + timedelta(seconds=seconds)
+
+
 def _require_allocation_bound(record: Mapping[str, Any]) -> None:
     """Reuse only a claim whose original provider deadline still covers it."""
     try:
@@ -982,6 +1003,7 @@ class RunPodSelectionOwner:
                             if cancelled is not None:
                                 cancelled()
                             return {**pending, "paid_limits": paid, "consented_offer": asdict(offer),
+                                    "provider_backstop_at": provider_backstop(p, offer.hourly_usd, stamp).isoformat(),
                                     "last_create_started_at": stamp.isoformat(),
                                     **({"lease": {**pending["lease"], "started_at": stamp.timestamp()}}
                                        if "lease" in pending else {})}

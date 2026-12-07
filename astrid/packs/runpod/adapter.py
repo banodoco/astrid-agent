@@ -326,6 +326,10 @@ class RunPodAdapter:
             if operation in {"keep", "claim"}:
                 result["paid_limits"] = {key: record["paid_limits"].get(key) for key in
                                          ("hourly_usd", "max_usd", "expires_at", "offer_digest")}
+            if operation == "keep":
+                # Which limit set the kept window: requested, usd_cap,
+                # consent_deadline or provider_termination (fixed at claim).
+                result["keep_window"] = record.get("last_keep")
             if operation == "status":
                 notice = saved_policy_notice(record)
                 if notice is not None:
@@ -778,6 +782,10 @@ class TargetProviderBindings:
             provider, self.provider = self.provider, None
         if provider is not None:
             try:
-                provider.lease_owner.release(reason="host_shutdown")
+                # A verified idle claim outlives a host restart (code update,
+                # supervisor restart): its pod watchdog and the provider's
+                # termination bound still end it, and the next host adopts it.
+                if not provider.lease_owner.can_hand_off():
+                    provider.lease_owner.release(reason="host_shutdown")
             finally:
                 provider.lease_owner.close()

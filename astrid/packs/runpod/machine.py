@@ -1834,6 +1834,8 @@ def lease_row(record: Mapping[str, Any]) -> dict[str, Any]:
             "live": live, "idle_timeout_s": lease.get("idle_seconds"),
             "idle_expires_at": lease.get("idle_expires_at") if state == "idle" else None,
             "release_at": release_at, "minutes_left": minutes_left,
+            # The RunPod termination time sent at create; no keep can pass it.
+            "lifetime_ends_at": record.get("allocation_terminate_after") if live else None,
             "cost_usd": round(cost_usd, 4), "hourly_usd": hourly_usd,
             "preparation_state": (lease.get("preparation") or {}).get("state"),
             "release_reason": lease.get("release_reason") if state == "releasing" else None,

@@ -280,6 +280,40 @@ def _keep_consent_data(machine_id: str, hourly_usd: float):
     return preferences, limits["offer_digest"]
 
 
+_KEEP_HANDOFF_GRACE_SECONDS = 900
+
+
+def _extend_limit(machine: dict[str, Any]) -> str:
+    """The furthest `machines keep` can extend this machine: RunPod's backstop, fixed at claim."""
+    ends = machine.get("lifetime_ends_at")
+    return f"; can extend to {ends} at most" if ends else ""
+
+_KEEP_BOUND_TEXT = {
+    "usd_cap": "the USD cap covers only that long at this machine's rate",
+    "consent_deadline": "the keep reached the host late",
+    "provider_termination": ("RunPod terminates this pod at {when}, its backstop set at claim from the "
+                             "saved budget ceiling (RunPod cannot extend a live pod). Claim a new machine for longer"),
+}
+
+
+def _keep_window_note(result: Any) -> tuple[dict[str, Any] | None, str]:
+    """The host's account of which limit set the kept window, and a plain sentence for it."""
+    raw = getattr(result, "raw_result", None)
+    settled = raw.get("result", {}) if isinstance(raw, dict) else {}
+    payload = settled.get("payload", settled) if isinstance(settled, dict) else {}
+    window = payload.get("keep_window") if isinstance(payload, dict) else None
+    if not isinstance(window, dict) or window.get("bound") in {None, "requested"}:
+        return (window if isinstance(window, dict) else None), ""
+    try:
+        granted = _duration_text(float(window["granted_seconds"]))
+        requested = _duration_text(float(window["requested_seconds"]))
+    except (KeyError, TypeError, ValueError):
+        return window, ""
+    reason = _KEEP_BOUND_TEXT.get(str(window["bound"]), str(window["bound"])).format(
+        when=window.get("provider_terminate_after") or "its claim-time limit")
+    return window, f" Kept for {granted} instead of {requested}: {reason}."
+
+
 def _keep(machine_id: str, *, for_duration: str | None, until_release: bool,
           max_usd: float, as_json: bool, keep: Callable[..., Any] | None) -> int:
     rows = _leases()
@@ -309,9 +343,12 @@ def _keep(machine_id: str, *, for_duration: str | None, until_release: bool,
             raise ValueError("keep limit is out of range; choose a different duration or USD cap")
         effective_cap = min(cap, requested_seconds * rate / 3600)
         consent_seconds = min(requested_seconds, effective_cap / rate * 3600)
-        # Host-side consent validation happens after the task reaches the retained host.
-        # Give that handoff a short grace period; the paid cap still bounds the expiry.
-        deadline = (now + timedelta(seconds=consent_seconds + 60)).isoformat().replace("+00:00", "Z")
+        # Host-side consent validation happens after the task reaches the retained host,
+        # which can queue behind a running job or host startup. The grace keeps the
+        # full window across that wait; the effective cap still bounds the expiry, and
+        # a later arrival is shortened to fit, not refused.
+        deadline = (now + timedelta(seconds=consent_seconds + _KEEP_HANDOFF_GRACE_SECONDS)
+                    ).isoformat().replace("+00:00", "Z")
         consent = PaidRunConsent(
             invocation_id=f"astrid-machines-keep-{uuid.uuid4().hex}",
             offer_digest=offer_digest,
@@ -362,11 +399,13 @@ def _keep(machine_id: str, *, for_duration: str | None, until_release: bool,
         message = "keep result is unknown; check `astrid machines` before retrying"
         print(json.dumps({"ok": False, "error": message, "unknown": True}) if as_json else message)
         return 1
+    window, note = _keep_window_note(result)
     payload = {"ok": True, "machine": updated, "max_usd": effective_cap,
-               "requested_max_usd": cap, "until_release": until_release}
+               "requested_max_usd": cap, "until_release": until_release, "keep_window": window}
     print(json.dumps(payload, sort_keys=True, default=str) if as_json else
-          f"kept {machine_id}; release scheduled for {cli_shared._when(updated.get('release_at') if updated else None)} UTC "
-          f"(additional spend cap ${effective_cap:.2f}; requested cap ${cap:.2f}). "
+          f"kept {machine_id}; stops at {cli_shared._when(updated.get('release_at') if updated else None)} UTC unless extended"
+          f"{_extend_limit(updated or {})} "
+          f"(additional spend cap ${effective_cap:.2f}; requested cap ${cap:.2f}).{note} "
           f"Automatic release only happens while the owning Astrid host is running.")
     return 0
 
@@ -458,8 +497,9 @@ def _claim(*, gpu_types: list[str], datacenter: str | None, max_usd: float, max_
         if machine is None or machine.get("release_at") is None:
             raise TimeoutError("host returned no confirmed machine release time")
         print(json.dumps({"ok": True, "machine": machine, "policy": policy}, sort_keys=True) if as_json else
-              f"claimed {machine_id}; release scheduled for {cli_shared._when(machine['release_at'])} UTC "
-              f"(spend cap ${cap:.2f}; hourly ceiling ${ceiling:.2f}). "
+              f"claimed {machine_id}; stops at {cli_shared._when(machine['release_at'])} UTC unless extended"
+              + _extend_limit(machine)
+              + f" (spend cap ${cap:.2f}; hourly ceiling ${ceiling:.2f}). "
               "Automatic release only happens while the owning Astrid host is running."
               + (" " + _HOST_ONLY_WARNING.format(id=machine_id) if machine.get("self_stop") is False else ""))
         return 0
