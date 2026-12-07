@@ -28,7 +28,7 @@
   "metadata": {
     "description": "Default text card effect.",
     "label": "Text Card",
-    "whenToUse": "Use for simple rendered text cards and captions.",
+    "whenToUse": "Use for captions, titles, and persistent text overlays. Position via params.anchor (top-left|top|top-right|left|center|right|bottom-left|bottom|bottom-right) plus offsetX/offsetY, or via clip.x/y/width/height. Fades read clip.effects.fade_in/fade_out (seconds).",
     "pack_id": "rendering"
   },
   "pack_id": "rendering",
@@ -47,6 +47,203 @@
       },
       "content": {
         "type": "string"
+      },
+      "anchor": {
+        "enum": [
+          "top-left",
+          "top",
+          "top-right",
+          "left",
+          "center",
+          "right",
+          "bottom-left",
+          "bottom",
+          "bottom-right"
+        ],
+        "type": "string"
+      },
+      "accent": {
+        "type": "string"
+      },
+      "backdropFilter": {
+        "type": "string"
+      },
+      "background": {
+        "type": "string"
+      },
+      "border": {
+        "type": "string"
+      },
+      "borderLeft": {
+        "type": "string"
+      },
+      "borderRadius": {
+        "type": [
+          "number",
+          "string"
+        ]
+      },
+      "boxShadow": {
+        "type": "string"
+      },
+      "ctaDivider": {
+        "type": "boolean"
+      },
+      "ctaLabel": {
+        "type": "string"
+      },
+      "ctaLabelColor": {
+        "type": "string"
+      },
+      "ctaLabelFontSize": {
+        "type": "number"
+      },
+      "ctaLabelLetterSpacing": {
+        "type": [
+          "number",
+          "string"
+        ]
+      },
+      "ctaSpacing": {
+        "type": "number"
+      },
+      "ctaSpriteColor": {
+        "type": "string"
+      },
+      "ctaSpriteGap": {
+        "type": "number"
+      },
+      "ctaSpriteRadius": {
+        "type": "number"
+      },
+      "ctaSpriteSize": {
+        "type": "number"
+      },
+      "ctaText": {
+        "type": "string"
+      },
+      "ctaTextColor": {
+        "type": "string"
+      },
+      "ctaTextFontSize": {
+        "type": "number"
+      },
+      "ctaTextWeight": {
+        "type": "number"
+      },
+      "decorator": {
+        "enum": [
+          "bar",
+          "dot",
+          "none"
+        ],
+        "type": "string"
+      },
+      "leftSpriteColor": {
+        "type": "string"
+      },
+      "leftSpriteGap": {
+        "type": "number"
+      },
+      "leftSpriteRadius": {
+        "type": "number"
+      },
+      "leftSpriteSize": {
+        "type": "number"
+      },
+      "letterSpacing": {
+        "type": [
+          "number",
+          "string"
+        ]
+      },
+      "lineHeight": {
+        "type": "number"
+      },
+      "maxWidth": {
+        "type": "number"
+      },
+      "offsetX": {
+        "type": "number"
+      },
+      "offsetY": {
+        "type": "number"
+      },
+      "padding": {
+        "type": [
+          "number",
+          "string"
+        ]
+      },
+      "spriteSpace": {
+        "type": "number"
+      },
+      "subtitle": {
+        "type": "string"
+      },
+      "subtitleColor": {
+        "type": "string"
+      },
+      "subtitleFontSize": {
+        "type": "number"
+      },
+      "subtitleLetterSpacing": {
+        "type": [
+          "number",
+          "string"
+        ]
+      },
+      "subtitlePosition": {
+        "enum": [
+          "above",
+          "below"
+        ],
+        "type": "string"
+      },
+      "subtitleSpacing": {
+        "type": "number"
+      },
+      "subtitleTransform": {
+        "enum": [
+          "uppercase",
+          "lowercase",
+          "capitalize",
+          "none"
+        ],
+        "type": "string"
+      },
+      "subtitleWeight": {
+        "type": "number"
+      },
+      "textShadow": {
+        "type": "string"
+      },
+      "topSpriteColor": {
+        "type": "string"
+      },
+      "topSpriteCols": {
+        "type": "number"
+      },
+      "topSpriteFps": {
+        "type": "number"
+      },
+      "topSpriteFrames": {
+        "type": "number"
+      },
+      "topSpriteGap": {
+        "type": "number"
+      },
+      "topSpriteRadius": {
+        "type": "number"
+      },
+      "topSpriteRows": {
+        "type": "number"
+      },
+      "topSpriteSize": {
+        "type": "number"
+      },
+      "weight": {
+        "type": "number"
       }
     },
     "required": [

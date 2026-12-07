@@ -118,7 +118,7 @@ verified file; an existing track of the wrong kind refuses.
   audio file plays source seconds 0 to N (read it back);
   without `hold` a video or audio file plays its verified duration.
   `.trim(in, out)` then sets the source window.
-- **`t.add_text(text, at=, hold=, track="titles", id=)`**: plain text at `at`
+- **`t.add_text(text, at=, hold=, track="titles", id=, subtitle=)`**: plain text at `at`
   timeline seconds for `hold` seconds. A missing track is created above
   the top picture track, so the text paints over the picture; an existing
   track is used where it is, never moved. It takes no position or style

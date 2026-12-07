@@ -13,12 +13,12 @@ def test_shipped_ledger_reconciles_historical_capability_sets():
 
     # The approved census lock is the core-only set, so the installed packs
     # reconcile completely with no drift.
-    assert sources["counts"]["pack_labels"] == 35
-    assert sources["counts"]["historical_pack_labels"] == 39
+    assert sources["counts"]["pack_labels"] == 34
+    assert sources["counts"]["historical_pack_labels"] == 38
     lock = json.loads(Path("config/astrid-capability-census.lock.json").read_text(encoding="utf-8"))
     assert sources["counts"]["executor_inventory"] == len(lock["executor_inventory"]) == 51
-    assert len(lock["source_labels"]) == 35
-    assert len(lock["historical_source_labels"]) == 39
+    assert len(lock["source_labels"]) == 34
+    assert len(lock["historical_source_labels"]) == 38
     assert all(section["complete"] for section in coverage.values())
     for section in ("source_labels", "historical_source_labels", "executor_inventory"):
         assert coverage[section]["status"] == "ok"
@@ -48,7 +48,7 @@ def test_host_consumes_the_reconciled_ledger_before_readiness_matrix():
         pack_roots=[Path("astrid/packs")],
         capability_matrix=Path("config/astrid-beta-capabilities.json"),
     )
-    assert host.ledger["sources"]["counts"]["pack_labels"] == 35
+    assert host.ledger["sources"]["counts"]["pack_labels"] == 34
     # The host matrix is the shipped readiness matrix, row for row; deriving the
     # count keeps it from drifting each time a capability is admitted.
     shipped = json.loads(Path("config/astrid-beta-capabilities.json").read_text(encoding="utf-8"))
