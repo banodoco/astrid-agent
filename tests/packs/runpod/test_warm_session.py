@@ -673,18 +673,63 @@ def test_keep_lowered_saved_budget_refuses_before_extending_old_owner(small_leas
     assert c.creates == 1 and not c.deletes
 
 
-def test_small_lease_keep_refuses_to_exceed_provider_termination(small_lease):
+def provider_bound(c):
+    return datetime.fromisoformat(c.read()["allocation_terminate_after"].replace("Z", "+00:00")).timestamp()
+
+
+def test_small_lease_keep_past_provider_termination_keeps_until_it_and_says_so(small_lease):
     c = small_lease
     owner = c.fresh()
     invocation = owner.acquire(c.grant, requested_idle_seconds=10)
     owner.settle(invocation)
     c.clock.advance(5)
+    bound = provider_bound(c)
+    generation = c.read()["self_stop"]["generation"]
+    requested = bound - c.clock() + 1800
+    kept = owner.keep("pod-1", keep_grant(c, idle_seconds=requested, max_usd=2,
+                                           deadline=utc(c.clock() + requested + 60)))
+    assert kept["lease"]["paid_expires_at"] == kept["lease"]["idle_expires_at"] == bound
+    assert kept["last_keep"]["bound"] == "provider_termination"
+    assert kept["last_keep"]["granted_seconds"] == pytest.approx(bound - c.clock())
+    assert kept["last_keep"]["requested_seconds"] == requested
+    assert kept["self_stop"] == {"acknowledged": True, "deadline": bound, "generation": generation + 1}
+    assert not c.deletes and c.creates == 1
+
+
+def test_small_lease_keep_at_provider_termination_refuses_plainly(small_lease):
+    c = small_lease
+    owner = c.fresh()
+    invocation = owner.acquire(c.grant, requested_idle_seconds=10)
+    owner.settle(invocation)
+    record = c.read()
+    record["allocation_terminate_after"] = utc(c.clock())
+    worker_preparation.write_target_record(c.owner.path, record)
     before = c.owner.path.read_bytes()
-    timers = [(timer, timer.cancelled) for timer in c.clock.timers]
-    with pytest.raises(target_selection.PaidSelectionError, match="provider termination deadline"):
+    with pytest.raises(target_selection.PaidSelectionError, match="RunPod cannot extend a live pod"):
         owner.keep("pod-1", keep_grant(c))
-    assert c.owner.path.read_bytes() == before
-    assert [(timer, timer.cancelled) for timer in c.clock.timers] == timers
+    assert c.owner.path.read_bytes() == before and not c.deletes
+
+
+@pytest.mark.parametrize("bound", ["consent_deadline", "usd_cap"])
+def test_small_lease_keep_shortens_to_the_binding_limit_instead_of_refusing(small_lease, bound):
+    c = small_lease
+    owner = c.fresh()
+    invocation = owner.acquire(c.grant)
+    owner.settle(invocation)
+    # A keep stamped by the CLI and queued behind a running job reaches the
+    # host after part of its window passed; a small cap covers less than asked.
+    stamped = c.clock()
+    grant = (keep_grant(c, idle_seconds=1200, max_usd=1, deadline=utc(stamped + 1260))
+             if bound == "consent_deadline" else
+             keep_grant(c, idle_seconds=1200, max_usd=600 / 3600, deadline=utc(stamped + 1260)))
+    c.clock.advance(300)
+    kept = owner.keep("pod-1", grant)
+    expected = 960 if bound == "consent_deadline" else 600
+    assert kept["last_keep"]["bound"] == bound
+    assert kept["last_keep"]["granted_seconds"] == pytest.approx(expected)
+    assert kept["lease"]["idle_expires_at"] == pytest.approx(c.clock() + expected)
+    assert kept["lease"]["idle_seconds"] == pytest.approx(expected)
+    assert kept["lease"]["paid_expires_at"] <= provider_bound(c)
     assert not c.deletes and c.creates == 1
 
 
@@ -724,6 +769,52 @@ def test_legacy_claim_without_provider_bound_cannot_reuse_but_can_release(small_
     assert c.creates == 1 and not c.deletes
     owner.release()
     assert c.read()["state"] == "cleanup_complete" and c.deletes == ["pod-1"]
+
+
+@pytest.mark.parametrize("deadline", ["absolute", "none"])
+def test_idle_claim_survives_host_restart_and_is_adopted(small_lease, deadline):
+    c = small_lease
+    owner = c.fresh()
+    invocation = owner.acquire(c.grant)
+    owner.settle(invocation)
+    if deadline == "none":
+        # `machines claim --for` without --deadline records no absolute deadline.
+        record = c.read()
+        record["paid_limits"]["deadline"] = None
+        worker_preparation.write_target_record(c.owner.path, record)
+    before = c.read()
+    assert owner.can_hand_off()
+    owner.close()
+    restored = c.fresh()
+    restored.recover_job()
+    adopted = c.read()
+    assert adopted["state"] == "claimed" and adopted["pod_id"] == "pod-1"
+    assert adopted["lease"]["owner_epoch"] == restored.epoch != before["lease"]["owner_epoch"]
+    assert adopted["lease"]["paid_expires_at"] == before["lease"]["paid_expires_at"]
+    assert adopted["paid_limits"] == before["paid_limits"]
+    assert restored.started and not c.deletes and c.creates == 1
+    # The adopted machine is reused without a new create.
+    reused = restored.acquire(replace(c.grant, invocation_id="after-restart"))
+    restored.settle(reused)
+    assert c.creates == 1 and not c.deletes
+
+
+@pytest.mark.parametrize("condition", ["active", "unacknowledged", "idle_expired", "beyond_provider"])
+def test_only_a_verified_idle_claim_is_handed_off(small_lease, condition):
+    c = small_lease
+    owner = c.fresh()
+    invocation = owner.acquire(c.grant)
+    if condition != "active":
+        owner.settle(invocation)
+        record = c.read()
+        if condition == "unacknowledged":
+            record["self_stop"]["acknowledged"] = False
+        elif condition == "idle_expired":
+            c.clock.now = record["lease"]["idle_expires_at"]
+        else:
+            record["self_stop"]["deadline"] = provider_bound(c) + 1
+        worker_preparation.write_target_record(c.owner.path, record)
+    assert not owner.can_hand_off()
 
 
 def test_recovery_releases_legacy_idle_claim_instead_of_adopting(small_lease):
@@ -829,7 +920,7 @@ def test_small_lease_keep_rejects_older_consent_after_two_keeps(small_lease):
 
 
 @pytest.mark.parametrize("change", [{"consent": ()}, {"offer_digest": "changed"},
-                                   {"max_usd": 0.001}, {"deadline": "2026-11-01T00:00:01Z"}])
+                                   {"max_usd": 0}, {"deadline": "2026-10-31T23:59:59Z"}])
 def test_small_lease_keep_validates_paid_consent_before_mutating(small_lease, change):
     c = small_lease
     owner = c.fresh()

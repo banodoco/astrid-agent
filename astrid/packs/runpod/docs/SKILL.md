@@ -230,11 +230,20 @@ astrid machines release MACHINE_ID
 ```
 
 Both keep forms require a fresh additional spend cap. `--for` keeps for up to
-that duration, shortened by the cap. `--until-release` disables idle release
+that duration, shortened by the cap or by the RunPod termination time fixed at
+claim (RunPod cannot extend a live pod); keep reports which limit shortened it
+instead of refusing. That termination time is the claim's `--max-usd` divided
+by the hourly rate (or `--deadline` if earlier), so claim with the cap that
+covers the longest session you may want to keep. `--until-release` disables idle release
 until explicit release or the cap's expiry; it is never uncapped. Keep needs
 the live owner and refuses an ended machine, a different pod, a stale owner,
 a release already in progress or replayed consent. If its result is unknown,
 check `astrid machines` before sending another keep.
+
+A host restart (for example onto updated Astrid code) keeps a verified idle
+machine: the stopping host leaves it claimed, its pod watchdog still ends it at
+its release time, and the next host adopts it on its first RunPod operation.
+A machine that is preparing or running a job is released on host shutdown.
 
 **Automatic release only happens while the owning Astrid host is running.**
 If it stops or the computer sleeps, the timer cannot enforce the cap on time
