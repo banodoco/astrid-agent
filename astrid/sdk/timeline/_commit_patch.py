@@ -510,6 +510,14 @@ class CommitPatch:
                     bundle = ctx.state.bundle
                 after = inverse_closure(bundle, ctx.inverse_sources,
                                         inverse_records=inverse_records if completed else ())
+                if not stage_has_writes[index]:
+                    # Compiling a no-write stage can choose an equal historical
+                    # parent under another revision id. Preserve the actual input
+                    # pin only when the complete canonical closure is unchanged.
+                    parent = after.document['parent_revision']
+                    pinned = {**parent, 'revision_id': before.images['parent']['revision_id']}
+                    if _effect_key({**after.document, 'parent_revision': pinned}) == _effect_key(before.document):
+                        parent['revision_id'] = pinned['revision_id']
                 stages.append((before, after))
                 before = after
         for binding in ctx.record['bindings']:
