@@ -36,7 +36,7 @@ def trailer(message):
 def uses_h3_engine(selector):
     return selector.split('::', 1)[0] == H3_ENGINE_TEST
 
-def run():
+def run(*, exact_node_marker_override=True):
     explicit = os.environ.get('PROOF_SELECTORS', '')
     message = subprocess.check_output(['git', 'show', '-s', '--format=%B', 'HEAD'], text=True)
     chosen = selectors(explicit if explicit.strip() else trailer(message))
@@ -49,7 +49,11 @@ def run():
         report = reports / f'proof-{index + 1}.xml'
         if KIND == 'python':
             pytest = [*H3_ENGINE_LANE, 'run'] if uses_h3_engine(selector) else [sys.executable, '-m', 'pytest']
-            command = [*pytest, '-q', '-rA', selector, f'--junitxml={report}']
+            command = [*pytest, '-q', '-rA']
+            # Clear default marker deselection only for this explicit node selector.
+            if exact_node_marker_override and '::' in selector:
+                command.extend(['-m', ''])
+            command.extend([selector, f'--junitxml={report}'])
             env = os.environ.copy()
         else:
             env = dict(os.environ, FOCUSED_PROOF_FILE=selector)
