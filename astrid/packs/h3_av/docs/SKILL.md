@@ -103,25 +103,26 @@ from memory or another file. Worked on an `M` shot (one anchor, 2.5 s):
    `astrid timelines shots plan show SHOT --project P --timeline T` gives the
    method, the prompt (on the plan, or per step), the inputs and the check.
    An input is stored `media` only once it is approved; until then it is
-   `make`. A step is ready when none of its inputs (its own, and those with no
-   `step`) is `make`, and every `from` points to a take that is approved. Make
-   the ready steps; send the rest back to the stage that makes their inputs.
-   Inputs by `use`:
-   - `start` / `end`: the first / last frame, kept exactly; `keyframe` (with
+   still a "make" entry on the shot plan. A step is ready when none of its
+   inputs (its own, and those with no "step") is a "make" entry, and every
+   "from" points to a take that is approved. Make the ready steps; send the
+   rest back to the stage that makes their inputs.
+   Inputs by "use":
+   - "start" / `end`: the first / last frame, kept exactly; "keyframe" (with
      `at`): a frame kept at that moment.
-   - `source` (with `range`): real footage that is placed and edited.
-   - `mask`: where the edit may change the picture; `voice`: the fixed audio.
-   - `character` (with `for`), `look`, `layout`: soft references for who, the
+   - "source" (with `range`): real footage that is placed and edited.
+   - `mask`: where the edit may change the picture; "voice": the fixed audio.
+   - "character" (with `for`), "look", "layout": soft references for who, the
      style, and the framing; never kept exactly.
    - `from: {shot, step}` or `from: {shot, take}`: the approved take of another
-     step or shot, used as `start` (continue it) or as a kept end.
+     step or shot, used as "start" (continue it) or as a kept end.
 2. **Pick the recipe** from the table below, then
    `astrid generate templates show h3:NAME` to see its holes. `--from-shot`
    fills only holes whose source is the shot; most recipes have one hole,
    `prompt`, and get their media through the request and asset map below.
 3. **Get files for the media.** The asset map takes file paths, not media ids:
    `astrid media open MEDIA_ID --project P --materialize` prints `local path:`.
-   A still (`start`, `end` or `keyframe` PNG) is placed as a clip: hold it for
+   A still ("start", `end` or "keyframe" PNG) is placed as a clip: hold it for
    the shot's length,
    `ffmpeg -loop 1 -framerate 24 -i still.png -frames:v FRAMES -vf "scale=1024:576:force_original_aspect_ratio=increase,crop=1024:576,setsar=1,format=yuv420p" -c:v libx264 -crf 16 held.mp4`.
 4. **Write the request.** `astrid generate video --entry h3 --template h3:NAME
@@ -135,7 +136,7 @@ from memory or another file. Worked on an `M` shot (one anchor, 2.5 s):
    representable on the native clock".
 5. **Dry-run it.** `astrid generate video --entry h3 --input request=req.json
    --input asset_map='{"held.mp4":"/path/held.mp4"}' --project P
-   --placement runpod --dry-run --json` must say `ready`. Without
+   --placement runpod --dry-run --json` must say "ready". Without
    `--placement runpod` on a machine with no GPU, the dry run offers a local
    ComfyUI install instead. A warning that the length is outside the tested
    frame range is expected for short shots; judge the take.
@@ -146,14 +147,14 @@ from memory or another file. Worked on an `M` shot (one anchor, 2.5 s):
 
 | Plan | Recipe | Plan inputs → request | Edit in `req.json` |
 | --- | --- | --- | --- |
-| `M`, one `start` | `first-frame-via-still` | `start` → the held clip | duration, range, `during` |
-| `M`, `start` and `end` (or a `from` and an `end`) | `bridge` | `start`/`from` → `left`, `end` → `right` (held clips) | left/right ranges, gap |
-| `M` continuing another shot or step (`from` as `start`) | `continuation` | the approved take → `source`, its last frames | duration, source range |
-| `LM` lip sync on real footage | `fixed-audio-redub` | `source` + range, `mask`, `voice`; the plan's `prompt` | `during` over the words |
-| `R` region replace | `regional-mask`, `edit-lens-reference` | `source`, `mask`; `look`/`character` → reference | duration, range, `during` |
-| `LC`/`E` extend real footage | `continuation` | `source` + range | duration |
+| `M`, one "start" | `first-frame-via-still` | "start" → the held clip | duration, range, `during` |
+| `M`, "start" and `end` (or a "from" and an `end`) | "bridge" | "start"/"from" → "left", `end` → "right" (held clips) | left/right ranges, gap |
+| `M` continuing another shot or step ("from" as "start") | `continuation` | the approved take → "source", its last frames | duration, source range |
+| `LM` lip sync on real footage | `fixed-audio-redub` | "source" + range, `mask`, "voice"; the plan's `prompt` | `during` over the words |
+| `R` region replace | `regional-mask`, `edit-lens-reference` | "source", `mask`; "look"/"character" → reference | duration, range, `during` |
+| `LC`/`E` extend real footage | `continuation` | "source" + range | duration |
 
-`character`, `look` and `layout` inputs go in as references (`role: reference`)
+"character", "look" and "layout" inputs go in as references (`role: reference`)
 on any of these.
 
 Choose the recipe that fits the shot. Use `astrid generate video --entry h3 --template h3:NAME`
