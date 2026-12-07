@@ -2605,7 +2605,6 @@ def test_ordinary_update_applies_saved_skill_policy(tmp_path, monkeypatch, reque
     from tests.installer_skill_fixtures import skill_installation
 
     env = skill_installation(tmp_path, monkeypatch)
-    candidate = env.version("new", 12)
     policy = resolve_choices(saved=requested, existing_install=True)
     record = env.backend.service.recorded()
     write_json(env.backend.service.selection, {**record, "choices": policy})
@@ -2618,7 +2617,9 @@ def test_ordinary_update_applies_saved_skill_policy(tmp_path, monkeypatch, reque
         return execute(argv, **kwargs)
 
     monkeypatch.setattr(env.backend, "run", run)
-    monkeypatch.setattr(env.backend, "stage", lambda *_: candidate)
+    # Staged on demand, as the real backend does, after stale versions are pruned.
+    staged = []
+    monkeypatch.setattr(env.backend, "stage", lambda *_: staged.append(env.version("new", 12)) or staged[0])
     monkeypatch.setattr(env.backend, "validate_candidate", lambda *_: None)
     monkeypatch.setattr(env.backend, "stop", lambda *_: None)
     monkeypatch.setattr(env.backend, "register", lambda version, _data: env.backend.persist_identity(version))
@@ -2627,7 +2628,7 @@ def test_ordinary_update_applies_saved_skill_policy(tmp_path, monkeypatch, reque
     monkeypatch.setattr(env.backend, "open", lambda: None)
     installer = Installer(env.root, env.data, env.backend, say=lambda _: None)
     installer.run("update", {"release": 12})
-    assert current(env.root) == candidate
+    assert current(env.root) == staged[0]
     assert installer.outcomes["skills"]["ok"]
     assert env.backend.service.recorded()["choices"] == policy
     assert env.sentinel.read_bytes() == b"workspace bytes\r\n"

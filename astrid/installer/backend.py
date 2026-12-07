@@ -2147,6 +2147,57 @@ print(json.dumps({'prefix':sys.prefix,'purelib':sysconfig.get_path('purelib'),'o
             result["conflicts"] = conflicts
         return result
 
+    def discard_candidate(self, candidate: Version | None, old: Version | None = None) -> bool:
+        """Remove a failed update's staged version (3 GB+); a retry stages a fresh one.
+
+        Only a directory directly under ``versions`` that is neither the
+        selected program (``current``) nor ``old`` is ever removed.
+        """
+        if candidate is None:
+            return False
+        folder = absolute(candidate.root)
+        if folder.parent != absolute(self.root / "versions"):
+            return False
+        active = current(self.root)
+        protected = {absolute(v.root) for v in (active, old) if v is not None}
+        if folder in protected or not folder.is_dir() or folder.is_symlink():
+            return False
+        try:
+            remove_pack_tree(folder)
+        except OSError as exc:
+            self.say(f"Failed update candidate remains at {folder}: {exc}")
+            return False
+        return True
+
+    def prune_unreferenced_versions(self, old: Version | None) -> None:
+        """Drop inactive version folders no selection, rollback or journal refers to.
+
+        Runs under the installer lock after interrupted-update recovery, so a
+        folder that is neither selected, the previous program, retained for an
+        R0 rollback nor named by a pending transaction is residue.
+        """
+        versions = self.root / "versions"
+        if not versions.is_dir():
+            return
+        keep = {absolute(v.root) for v in (current(self.root), old) if v is not None}
+        pending = read_json(absolute(self.root / "update-transaction.json"))
+        if pending:
+            for key in ("old", "candidate"):
+                document = pending.get(key)
+                root = document.get("root") if isinstance(document, dict) else None
+                if root:
+                    keep.add(absolute(Path(root)))
+        if self.managed_by != "pinokio":
+            from .installation import retained_versions
+
+            keep |= {absolute(path) for path in retained_versions(self.service, self.root)}
+        for path in versions.iterdir():
+            if absolute(path) not in keep and path.is_dir() and not path.is_symlink():
+                try:
+                    remove_pack_tree(path)
+                except OSError:
+                    pass
+
     def finish(self, old: Version | None, candidate: Version, backup: dict | None) -> None:
         # Keep the immediately previous program and backup. Failures cleaning an
         # older locked version are residue, not grounds to roll back a good update.

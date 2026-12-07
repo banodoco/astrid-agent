@@ -6,6 +6,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import uuid
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -220,10 +221,22 @@ def inspect_schema(backend, version: Version, realm: dict, *, require_current: b
         "value=inspect_canonical_schema(Path(sys.argv[1]), expected_realm_id=sys.argv[2]); "
         "print(json.dumps({'identity':value,'target':SCHEMA_VERSION}))"
     )
-    value = json.loads(backend.run(
-        [version.python, "-X", "utf8", "-I", "-c", script, realm["realm_root"], realm["realm_id"]],
-        extra_env=version.env, timeout=120,
-    ))
+    try:
+        output = backend.run(
+            [version.python, "-X", "utf8", "-I", "-c", script, realm["realm_root"], realm["realm_id"]],
+            extra_env=version.env, timeout=120,
+        )
+    except subprocess.CalledProcessError as exc:
+        # The Runtime is still writing while the update is only preparing; the
+        # schema check cannot take a stable copy. Starting and stopping the
+        # owner here would sit outside the update's durable stop/rollback.
+        if "changed during preflight" in (exc.output or ""):
+            raise ValueError(
+                "Astrid's workspace changed while the update checked it because the Runtime is "
+                "running. Run `astrid-runtime down --profile astrid`, then run the update again."
+            ) from exc
+        raise
+    value = json.loads(output)
     if require_current and value["identity"]["version"] != value["target"]:
         raise ValueError("This release needs a workspace migration. Choose Pinokio's Update button.")
     return value
@@ -446,6 +459,15 @@ class Installer:
         elif self.backend.workspace(version, self.data)["realm_id"] != realm_id:
             raise VerificationError("The installed workspace identity changed.")
 
+    def _discard_candidate(self, candidate: Version | None, old: Version | None) -> None:
+        discard = getattr(self.backend, "discard_candidate", None)
+        if discard is None:
+            return
+        try:
+            discard(candidate, old)
+        except Exception:  # noqa: BLE001 - cleanup must not mask the update failure
+            pass
+
     def _phase(self, text: str):
         """One slow step a person cares about: a line, alive while it runs on a terminal."""
         return phase(self.say, text)
@@ -617,6 +639,9 @@ class Installer:
                         save=lambda step, **details: self._save_update(
                             transaction, step, **details),
                     )
+                    # The old release is selected and running again; the failed
+                    # candidate is dead weight a retry never reuses.
+                    self._discard_candidate(candidate, old)
                 except (Exception, KeyboardInterrupt) as recovery:
                     if is_lifecycle_refusal(recovery):
                         raise
@@ -631,6 +656,7 @@ class Installer:
                 if is_lifecycle_refusal(failure):
                     try:
                         self._save_update(transaction, "complete", outcome="stop_refused")
+                        self._discard_candidate(candidate, old)
                     except (Exception, KeyboardInterrupt) as journal_failure:  # noqa: BLE001 - note the journal failure on the original refusal
                         failure.add_note(
                             f"Could not durably cancel the staged update after the stop refusal: {journal_failure!r}")
@@ -824,11 +850,20 @@ class Installer:
                 nonlocal prepared_candidate, same_schema
                 if prepared_candidate is not None:
                     return prepared_candidate
+                prune = getattr(self.backend, "prune_unreferenced_versions", None)
+                if prune is not None:
+                    prune(old)
                 with self._phase(f"Downloading {new}"):
                     candidate = self.backend.stage(manifest, self.root, self.data)
-                with self._phase("Checking it"):
-                    self.backend.validate_candidate(candidate, self.data, realm)
-                    same_schema = schema_unchanged(self.backend, old, candidate, realm)
+                try:
+                    with self._phase("Checking it"):
+                        self.backend.validate_candidate(candidate, self.data, realm)
+                        same_schema = schema_unchanged(self.backend, old, candidate, realm)
+                except BaseException:
+                    # Nothing has been selected or stopped yet; the retry stages
+                    # a fresh directory and never reuses this one.
+                    self._discard_candidate(candidate, old)
+                    raise
                 prepared_candidate = candidate
                 return candidate
 
