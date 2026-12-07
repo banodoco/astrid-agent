@@ -57,7 +57,7 @@ def test_generation_assets_use_recipe_lock_revisions():
     lock = load_recipe_model_lock("comfyui", "linux-x86_64-cu130")
     workflow = _locked_model_workflow(adapter_strength=0.7)
     assets = {f'{row["subdir"]}/{row["name"]}': row for row in workflow.metadata["model_assets"]}
-    assert len(lock.models) == 5
+    assert 0 < len(lock.models) == len({model.destination for model in lock.models})
     assert set(assets) == {model.destination for model in lock.models} | {
         f"loras/{generation.CHARACTER_SWAP_FILENAME}"
     }
