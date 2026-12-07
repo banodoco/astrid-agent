@@ -670,6 +670,8 @@ def _configure_import_scene(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument("--timeline", default=None, help="Timeline ID or slug (default: selected timeline).")
     subparser.add_argument("--at", type=float, default=0, help="Placement time in seconds.")
     subparser.add_argument("--track", default="V1", help="Visual track ID (default: V1).")
+    subparser.add_argument("--clip-id", dest="clip_id", default=None,
+                           help="Clip id to give the placed world (default: generated).")
     _add_json_flag(subparser)
     subparser.set_defaults(handler=_cmd_import_scene)
 
