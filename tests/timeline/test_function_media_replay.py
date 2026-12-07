@@ -479,7 +479,64 @@ def test_function_audio_before_trimmed_readd_exact_undo(realm, tmp_path, start, 
     assert replay["receipt"] == undone["receipt"]
     assert writer.list_timeline_commits(project, timeline_id) == undo_history
 
-    redone = opened(session).undo(publications=[undo_id], idempotency_key="audio-before-trim-redo")
+    import json
+    import math
+    from astrid.sdk.timeline import _commit_patch
+
+    original_nested_effects_equal = _commit_patch._nested_effects_equal
+    inside_diagnostic = False
+
+    def differences(changes, captured, path=()):
+        change_type, captured_type = type(changes), type(captured)
+        if change_type in (int, float) and captured_type in (int, float):
+            equal = changes == captured and (change_type is int or math.isfinite(changes))
+            return [] if equal else [(path, changes, captured)]
+        if change_type is not captured_type:
+            return [(path, changes, captured)]
+        if isinstance(changes, dict):
+            if changes.keys() != captured.keys():
+                return [(path, changes, captured)]
+            found = []
+            for key in changes:
+                found.extend(differences(changes[key], captured[key], path + (key,)))
+            return found
+        if isinstance(changes, list):
+            if len(changes) != len(captured):
+                return [(path, changes, captured)]
+            found = []
+            for index, (left, right) in enumerate(zip(changes, captured)):
+                found.extend(differences(left, right, path + (index,)))
+            return found
+        return [] if changes == captured else [(path, changes, captured)]
+
+    def diagnostic_nested_effects_equal(changes, captured):
+        nonlocal inside_diagnostic
+        if inside_diagnostic:
+            return original_nested_effects_equal(changes, captured)
+        found = differences(changes, captured)
+        if found:
+            print("CC13-14 NESTED EFFECT OPERANDS " + json.dumps({
+                "changes": changes,
+                "captured": captured,
+                "mismatches": [{
+                    "path": list(path),
+                    "changes": left,
+                    "captured": right,
+                    "changes_type": type(left).__name__,
+                    "captured_type": type(right).__name__,
+                } for path, left, right in found],
+            }, sort_keys=True, allow_nan=False), flush=True)
+        inside_diagnostic = True
+        try:
+            return original_nested_effects_equal(changes, captured)
+        finally:
+            inside_diagnostic = False
+
+    _commit_patch._nested_effects_equal = diagnostic_nested_effects_equal
+    try:
+        redone = opened(session).undo(publications=[undo_id], idempotency_key="audio-before-trim-redo")
+    finally:
+        _commit_patch._nested_effects_equal = original_nested_effects_equal
     redo_body = copy.deepcopy(writer.requests[-1])
     redo_history = assert_landing(redone, published, 3)
     redo = store.history_entry(project, timeline_id, redone["receipt"]["receipt_id"])["records"]
