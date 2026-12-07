@@ -13,6 +13,7 @@ import os
 import subprocess
 import sys
 import traceback
+from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -62,6 +63,7 @@ def _file_frames(result: object, job: dict, out) -> None:
             for index, path in enumerate(pngs):
                 with Image.open(_scratch_file(scratch, path)) as image:
                     out.write(_frame_bytes(image, index, width, height))
+                    out.flush()
             return
         files = [path for path in scratch.iterdir() if path.is_file()]
         if len(files) != 1:
@@ -72,12 +74,19 @@ def _file_frames(result: object, job: dict, out) -> None:
     video = _scratch_file(scratch, result)
     probe = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
-         "stream=width,height", "-of", "json", str(video)],
+         "stream=width,height,avg_frame_rate,r_frame_rate", "-of", "json", str(video)],
         check=True, stdout=subprocess.PIPE,
     )
     streams = json.loads(probe.stdout).get("streams", [])
     if not streams or (streams[0].get("width"), streams[0].get("height")) != (width, height):
         _fail(f"renderer video must have canvas size {width}x{height}")
+    for field in ("avg_frame_rate", "r_frame_rate"):
+        try:
+            rate = Fraction(streams[0][field])
+        except (KeyError, ValueError, ZeroDivisionError, TypeError):
+            _fail("renderer video has no valid source frame rate")
+        if rate != job["fps"]:
+            _fail(f"renderer video source frame rate {rate} differs from requested {job['fps']} fps")
     out.flush()
     subprocess.run(
         [job["ffmpeg"], "-nostdin", "-v", "error", "-i", str(video), "-map", "0:v:0",
@@ -152,6 +161,7 @@ def main() -> None:
             if count >= frames:
                 _fail(f"the element yielded more than the {frames} frames requested")
             out.write(_frame_bytes(value, count, width, height))
+            out.flush()
             count += 1
     except SystemExit:
         raise

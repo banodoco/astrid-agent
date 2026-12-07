@@ -442,6 +442,7 @@ def structural_reasons(
     *,
     allow_audio_reactive: bool = True,
     allow_elements: bool = False,
+    element_adapter: Callable[[Mapping[str, Any]], str] | None = None,
 ) -> list[str]:
     """Return semantic rejections that do not require filesystem probing.
 
@@ -572,7 +573,27 @@ def structural_reasons(
         )
         cursor = 0
         previous_element = False
+        active_elements: list[tuple[int, Mapping[str, Any]]] = []
         for start, end, clip, is_element in spans:
+            active_elements = [item for item in active_elements if item[0] > start]
+            if is_element:
+                if active_elements:
+                    if element_adapter is None:
+                        from astrid.packs.rendering.rendering.renderers.ffmpeg.elements import clip_adapter
+
+                        element_adapter = clip_adapter
+                    try:
+                        adapter = element_adapter(clip)
+                        for _, other in active_elements:
+                            other_adapter = element_adapter(other)
+                            if adapter != other_adapter:
+                                reasons.append(
+                                    f"Visual overlap on track {track_id!r}: clip {other.get('id')!r} "
+                                    f"({other_adapter}) and {clip.get('id')!r} ({adapter}) use different renderers"
+                                )
+                    except Exception as exc:  # noqa: BLE001 - support returns refusal evidence
+                        reasons.append(f"Clip {clip.get('id')!r}: {exc}")
+                active_elements.append((end, clip))
             if start < cursor and not (is_element and previous_element):
                 reasons.append(
                     f"Visual overlap at clip {clip.get('id')!r}: starts at frame {start}, previous visual ends at frame {cursor}"
@@ -1198,7 +1219,7 @@ def support(
         reasons.append(str(exc))
     else:
         reasons.extend(_theme_canvas_reasons(request, timeline_data))
-    reasons.extend(structural_reasons(timeline_data, allow_elements=True))
+    reasons.extend(structural_reasons(timeline_data, allow_elements=True, element_adapter=element_adapter))
     elements = element_clips(timeline_data)
     if elements:
         unresolved = {}
@@ -1208,14 +1229,19 @@ def support(
                 unresolved[id(clip)] = why
                 reasons.append(f"Clip {clip.get('id')!r}: {why}")
         resolved = [clip for clip in elements if id(clip) not in unresolved]
-        if element_adapter is not None:
-            for clip in resolved:
-                adapter = element_adapter(clip)
-                if isinstance(adapter, str) and (adapter == "python" or "." in adapter):
-                    reasons.extend(pack_renderer_clip_reasons(clip))
-        python_clips = [clip for clip in resolved
-                        if element_adapter is not None and element_adapter(clip) == "python"]
-        remotion_clips = [clip for clip in resolved if clip not in python_clips]
+        python_clips = []
+        remotion_clips = []
+        for clip in resolved:
+            try:
+                adapter = element_adapter(clip) if element_adapter is not None else "remotion"
+            except Exception as exc:  # noqa: BLE001 - report invalid renderer claims
+                reasons.append(f"Clip {clip.get('id')!r}: {exc}")
+                continue
+            if adapter == "python" or "." in adapter:
+                reasons.extend(pack_renderer_clip_reasons(clip))
+                python_clips.append(clip)
+            else:
+                remotion_clips.append(clip)
         problem = (
             None if not remotion_clips
             else "rendering.ffmpeg was given no Remotion runtime for its element pass"
