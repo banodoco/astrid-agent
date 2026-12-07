@@ -21,7 +21,7 @@ from astrid.sdk.timeline.capture import capture_move
 from astrid.sdk.timeline.commands import execute
 from astrid.sdk.timeline.outbox import Outbox, request_bytes
 from astrid.sdk.timeline.rebase import replay
-from astrid.sdk.timeline.sync import CommitConflict, CommitOutcomeUnknown, CommitRefused, TimelineSession
+from astrid.sdk.timeline.sync import CommitConflict, CommitOutcomeUnknown, CommitRefused, CommitTooLarge, TimelineSession
 from astrid.sdk.workspace_client import WorkspaceClient, WorkspaceClientError
 from astrid_runtime_client import ApiError
 
@@ -1874,3 +1874,44 @@ def test_accepted_batch_key_retries_original_bytes_and_refuses_changed_metadata(
     with pytest.raises(TimelineEditError, match='fresh key'):
         session.commit_many([command], label='Changed', idempotency_key='batch-key')
     assert len(generated.calls) == calls and path.read_bytes() == before
+
+
+@pytest.mark.parametrize("refusal", [
+    ApiError(413, "payload_too_large", "request body exceeds 1048576 byte limit",
+             details={"limit_bytes": 1048576, "size_bytes": 1400000}),
+    ApiError(400, "protocol_error", "request body exceeds 1048576 byte limit"),
+], ids=["structured-413", "legacy-400"])
+def test_body_too_large_is_a_definite_refusal_and_is_not_kept(connected, refusal):
+    session = open_session(connected)
+    _, generated, path = connected
+    session.queue_move("parent/clip:a", 5)
+    generated.refusal = refusal
+
+    with pytest.raises(CommitTooLarge) as error:
+        session.flush(idempotency_key="too-big")
+
+    assert not isinstance(error.value, CommitOutcomeUnknown)
+    assert error.value.outcome == "not_applied"
+    assert (error.value.status, error.value.code, error.value.limit) == (413, "timeline_commit_too_large", 1048576)
+    assert "1,048,576" in str(error.value) and "--minify" in str(error.value)
+    assert "may or may not" not in str(error.value) and "tl.commit()" not in str(error.value)
+    state = json.loads(path.read_bytes())
+    assert state["flight"] is None and state["pending"] == []
+    assert not state.get("pending_changes")
+
+    # The timeline is not poisoned: the next edit is sent on its own.
+    generated.refusal = None
+    later = open_session(connected).queue_move("parent/clip:b", 7)
+    open_session(connected).flush(idempotency_key="later-edit")
+    assert json.loads(generated.calls[-1][0])["commands"] == [later]
+    assert len(generated.calls) == 2
+
+
+def test_other_protocol_errors_stay_unknown_outcome(connected):
+    session = open_session(connected)
+    _, generated, path = connected
+    session.queue_move("parent/clip:a", 5)
+    generated.refusal = ApiError(400, "protocol_error", "request body must be valid JSON")
+    with pytest.raises(CommitOutcomeUnknown):
+        session.flush(idempotency_key="not-size")
+    assert json.loads(path.read_bytes())["flight"] is not None
