@@ -209,3 +209,46 @@ def test_import_preserves_created_parent_mirrors(runtime_create_case, connected,
     assert updated['clips'] == updated['config']['clips']
     assert [row['id'] for row in updated['clips']] == (['existing'] if with_media else []) + [result['clip_id']]
     validate_package(updated['clips'][-1]['app']['liveScene'])
+
+
+def test_cli_clip_id_reaches_import_and_help_lists_it(monkeypatch, tmp_path, capsys):
+    from astrid.packs.timeline import cli as timeline_cli
+    import astrid.sdk.timeline as sdk_timeline
+
+    seen = {}
+    def fake_import(project, timeline, path, **kwargs):
+        seen.update(kwargs, project=project, timeline=timeline)
+        return {'clip_id': kwargs['clip_id']}
+    monkeypatch.setattr(sdk_timeline, 'import_prepared_scene', fake_import)
+    path = tmp_path / 'scene.json'
+    path.write_bytes(encode(prepared()))
+    parser = timeline_cli.build_parser(None)
+
+    parsed = parser.parse_args(['import-scene', '--project', 'p1', '--timeline', 'film', str(path), '--clip-id', 'hero'])
+    assert parsed.handler(parsed) == 0
+    assert seen['clip_id'] == 'hero'
+    assert (seen['project'], seen['timeline']) == ('p1', 'film')
+
+    parsed = parser.parse_args(['import-scene', '--project', 'p1', str(path)])
+    assert parsed.handler(parsed) == 0
+    assert seen['clip_id'] is None
+
+    with pytest.raises(SystemExit) as excinfo:
+        parser.parse_args(['import-scene', '--help'])
+    assert excinfo.value.code == 0
+    assert '--clip-id' in capsys.readouterr().out
+
+
+def test_cli_reports_clip_id_collision_cleanly(monkeypatch, tmp_path, capsys):
+    from astrid.packs.timeline import cli as timeline_cli
+    import astrid.sdk.timeline as sdk_timeline
+
+    def collide(*_args, **_kwargs):
+        raise ValueError('Prepared scene placement ID collision: hero')
+    monkeypatch.setattr(sdk_timeline, 'import_prepared_scene', collide)
+    path = tmp_path / 'scene.json'
+    path.write_bytes(encode(prepared()))
+    parsed = timeline_cli.build_parser(None).parse_args(
+        ['import-scene', '--project', 'p1', str(path), '--clip-id', 'hero', '--json'])
+    assert parsed.handler(parsed) != 0
+    assert 'ID collision: hero' in capsys.readouterr().out
