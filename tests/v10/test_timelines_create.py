@@ -409,6 +409,34 @@ def test_remote_create_empty_fps_sets_parent_output_used_for_shot_snapping(runti
     assert tl.bundle["placements"][0]["placement"]["start_ms"] == 42
 
 
+def test_remote_add_shot_snaps_end_so_abutting_off_grid_shots_meet_at_24fps(runtime_create_case) -> None:
+    from types import SimpleNamespace
+    from astrid.sdk.timeline import Timeline
+
+    result = runtime_create_case.timelines.create_empty(
+        project="render-smoke", timeline_id="abut-24", fps=24,
+    )
+    assert result.ok, result.error
+    client = SimpleNamespace(
+        timelines=runtime_create_case.timelines,
+        _remote=SimpleNamespace(_transport=runtime_create_case.timelines._client),
+    )
+    tl = Timeline.open(runtime_create_case.project, "abut-24", client=client)
+
+    def two_shots(t):
+        t.add_shot("First", at=16.99, duration=11.53)
+        t.add_shot("Second", at=28.52, duration=15.33)
+
+    committed = tl.commit(two_shots, label="Abut off-grid shots at 24")
+    assert committed["status"] == "accepted"
+    first, second = sorted((row["placement"] for row in tl.bundle["placements"]), key=lambda p: p["start_ms"])
+    assert first["start_ms"] == 17000
+    assert second["start_ms"] == 28500
+    first_row, second_row = sorted(tl.bundle["placements"], key=lambda r: r["placement"]["start_ms"])
+    assert first_row["duration_ms"] == 11500
+    assert first_row["placement"]["start_ms"] + first_row["duration_ms"] == second["start_ms"]
+
+
 def test_remote_create_empty_emits_guarded_raw_config_and_replays_exact_receipt(runtime_create_case) -> None:
     config = {
         "tracks": [],
