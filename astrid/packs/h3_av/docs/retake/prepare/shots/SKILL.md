@@ -1,5 +1,5 @@
 ---
-name: retake-shots
+name: retake-prepare-shots
 description: Retake shots workstream.
 ---
 
@@ -12,16 +12,16 @@ to the corresponding previs and, as they are approved, material references.
 
 ## S2 — Map the cut and structure
 
-Look at the approved timeline with [visualize](../../../../timeline/docs/visualize/SKILL.md):
+Look at the approved timeline with [visualize](../../../../../timeline/docs/visualize/SKILL.md):
 map each cut's time, picture, who is on screen, whose mouth shows, and the
 words and their times. Inspect speaking cuts and details such as reflections;
-use [transcripts](../../../../timeline/docs/transcripts/SKILL.md) for timed words.
+use [transcripts](../../../../../timeline/docs/transcripts/SKILL.md) for timed words.
 Note which cuts can grow and what still needs the creator's judgment.
 
-Turn the cut into shot occurrences with the [shots skill](../../../../timeline/docs/shots/SKILL.md).
+Turn the cut into shot occurrences with the [shots skill](../../../../../timeline/docs/shots/SKILL.md).
 Find reused shots: occurrences share a stored shot and its plan, so decide which
 need independent shots and plans because their intended changes differ. For each
-shot write a [shot plan](../../../../timeline/docs/shots/SKILL.md#shot-plans) with
+shot write a [shot plan](../../../../../timeline/docs/shots/SKILL.md#shot-plans) with
 the on-screen people, line label, intent, check and inputs (references, masks
 and voice slice as available). The `line` is a label; put the actual script in
 the shot's `voiceover_script` text. For a redub, choose its prompt from the
@@ -35,10 +35,10 @@ contains that plan. After all writes, use the `data.revision_id` from the last
 successful plan write (B) to read the complete set with
 `timelines shots plan list --project P --timeline T --revision-id B`. Do not
 list at A: plan writes create new revisions, so A does not contain them. The
-[shots skill](../../../../timeline/docs/shots/SKILL.md#shot-plans) documents the
+[shots skill](../../../../../timeline/docs/shots/SKILL.md#shot-plans) documents the
 plan fields and commands.
 
-**Checklist:** S2.1–S2.4. Then [Look, report, get feedback](../SKILL.md#look-report-get-feedback).
+**Checklist:** S2.1–S2.4. Then [Look, report, get feedback](../../SKILL.md#look-report-get-feedback).
 
 ## S3 — Choose a method
 
@@ -68,7 +68,7 @@ performance and reuse the same character and voice references across shots.
 
 For a replacement performance, also consider `h3:character-swap`. Discover and
 inspect recipes with `astrid generate templates list` and `astrid generate templates
-show h3:NAME`; follow the [H3 guide](../../SKILL.md#choose-a-recipe) to fill them.
+show h3:NAME`; follow the [H3 guide](../../../SKILL.md#choose-a-recipe) to fill them.
 For a speaking shot without real footage, first consider extending the nearest
 real footage of the speaker, then change the mouth or regions as needed; discuss
 the tradeoff with the creator.
@@ -82,4 +82,4 @@ take must cover **every** planned method before `take_ready` or approval; record
 its verified `covers` in the plan. Review the S3 choices with the creator and
 ask for the gate decision.
 
-**Checklist:** S3.1–S3.2; gate S3. Then [Look, report, get feedback](../SKILL.md#look-report-get-feedback).
+**Checklist:** S3.1–S3.2; gate S3. Then [Look, report, get feedback](../../SKILL.md#look-report-get-feedback).

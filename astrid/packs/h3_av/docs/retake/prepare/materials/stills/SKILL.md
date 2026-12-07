@@ -1,11 +1,11 @@
 ---
-name: retake-edit
-description: Retake edit workstream. Make every still with Ideogram V4.6 Edit - new anchors from previs frames, and masked changes to source plates.
+name: retake-prepare-materials-stills
+description: Retake stills workstream. Make every still with Ideogram V4.6 Edit - new anchors from previs frames, and masked changes to source plates.
 ---
 
 # Retake edit: stills with Ideogram
 
-Every still in a Retake is made with Ideogram V4.6 Edit: anchors, look plates, character placements, reflections, expression changes and removals. It follows reference images closely, and with a mask it keeps everything outside the mask exactly as it was. Most stills land in one or two tries when they are set up as below. [Materials](../materials/SKILL.md) decides which stills are needed; this workstream makes them.
+Every still in a Retake is made with Ideogram V4.6 Edit: anchors, look plates, character placements, reflections, expression changes and removals. It follows reference images closely, and with a mask it keeps everything outside the mask exactly as it was. Most stills land in one or two tries when they are set up as below. [Materials](../SKILL.md) decides which stills are needed; this workstream makes them.
 
 There are two kinds of still:
 
@@ -30,7 +30,7 @@ Ideogram's text-to-image model takes no reference images, so do not use it for c
 6. **Never describe a character in words alone.** Pass the approved character sheet and a clean cut-out of the exact view needed (side, front, back three-quarter) as references. Name the view in the prompt ("seen from behind, its back-three-quarter view").
 7. **Clean references only.** A halo, a stray outline or a cream fringe on a reference comes back in the result. Cut views out on plain transparent or dark ground, at whole-number scale.
 8. **Every word can appear in the mask.** "Sunglasses" in a prompt about eyes put glasses on the man. Describe only what belongs inside the mask, and say plainly what must not be added: "no circle, frame, glow or new background".
-9. **Direction comes from the staging sheet.** Write facing and eyelines relative to the camera and to the other characters: "back to the camera, facing the man", "eyes down and to his left". Check the [staging sheet](../previs/staging.md) first; do not decide it here.
+9. **Direction comes from the staging sheet.** Write facing and eyelines relative to the camera and to the other characters: "back to the camera, facing the man", "eyes down and to his left". Check the [staging sheet](../../../align/previs/staging.md) first; do not decide it here.
 10. **Same subject, same pass.** A face seen twice (two lenses, a mirror) is edited in one pass with both regions masked, and the prompt says both are identical.
 11. **Say how much.** Give the strength: "faint", "subtle, not wide-eyed", "slightly lowered brows". Without it, expressions come out too strong.
 12. **Know when to paste instead.** A tiny or flat graphic (a pixel sprite a few dozen pixels high in a reflection) is more accurate pasted from the approved sheet than generated. Generate when the character must take light, cast a shadow or sit behind something: a hand, fingers, a table edge.
@@ -78,4 +78,4 @@ Authorization: Bearer $WAVESPEED_API_KEY
 - **Don't retry the submit:** each submit is billed.
 - **Output size:** with a mask, the output keeps the source's size.
 
-**Checklist:** record each approved edit under S4 with the rest of the materials. Then go to [Look, report, get feedback](../SKILL.md#look-report-get-feedback).
+**Checklist:** record each approved edit under S4 with the rest of the materials. Then go to [Look, report, get feedback](../../../SKILL.md#look-report-get-feedback).

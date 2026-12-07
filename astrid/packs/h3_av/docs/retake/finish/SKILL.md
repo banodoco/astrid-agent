@@ -8,7 +8,7 @@ description: Retake finish workstream.
 
 Own the first-pass edit, picture lock with the main words in place, the audio
 finish (SAM Audio clean-up and mix), final delivery and close-out. Return story changes to
-[story](../story/SKILL.md); reopen affected gates.
+[story](../align/story/SKILL.md); reopen affected gates.
 
 ## S7 — Edit
 

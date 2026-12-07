@@ -1,5 +1,5 @@
 ---
-name: retake-setup
+name: retake-run
 description: Retake setup workstream.
 ---
 

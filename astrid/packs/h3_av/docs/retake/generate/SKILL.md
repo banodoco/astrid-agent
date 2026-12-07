@@ -1,5 +1,5 @@
 ---
-name: retake-takes
+name: retake-generate
 description: Retake takes workstream.
 ---
 
@@ -8,10 +8,10 @@ description: Retake takes workstream.
 
 Own approval of every changed-shot take in its shot plan. A take answers one
 question: does it match what was agreed? Check it against its anchor, the
-[staging sheet](../previs/staging.md) (sides, hands, facing, who is visible) and
+[staging sheet](../align/previs/staging.md) (sides, hands, facing, who is visible) and
 its words; anything that needs a new story, staging or look decision goes back
 to the stage that owns it. Return story changes
-to [story](../story/SKILL.md), rather than silently changing the approved cut.
+to [story](../align/story/SKILL.md), rather than silently changing the approved cut.
 
 ## S6 — Takes
 

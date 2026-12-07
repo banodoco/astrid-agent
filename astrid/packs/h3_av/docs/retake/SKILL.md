@@ -8,16 +8,16 @@ description: "Retake: rework an existing scene shot by shot — new story beats,
 Retake reworks an existing scene with the creator, shot by shot. It can add
 story beats, characters and dialogue while preserving the source's visual
 language. Use one project checklist for the scene and shot plans for the
-shot-specific decisions, inputs and approvals. Start with [setup](setup/SKILL.md).
+shot-specific decisions, inputs and approvals. Start with [setup](run/SKILL.md).
 The existing document kind `h3_av.recast-checklist` remains the accepted kind.
 
 ## Stages
 
 | Stage | The question it answers | Workstreams | Ends with |
 | --- | --- | --- | --- |
-| 1. Creative alignment | What will it look and sound like? Agreed between the creator and you | [setup](setup/SKILL.md), [story](story/SKILL.md), [previs](previs/SKILL.md) | The creator approves the full cut (previs + scratch sound) |
-| 2. Guidance assets | What exactly does the model need to make each shot like that? | [shots](shots/SKILL.md), [materials](materials/SKILL.md), [edit](edit/SKILL.md), [voice](voice/SKILL.md) | Shot plans complete; look plate, sheets, anchors and main words approved |
-| 3. Generation | Does each take match what was agreed? | [takes](takes/SKILL.md) | Each changed shot has an approved take |
+| 1. Creative alignment | What will it look and sound like? Agreed between the creator and you | [setup](run/SKILL.md), [story](align/story/SKILL.md), [previs](align/previs/SKILL.md) | The creator approves the full cut (previs + scratch sound) |
+| 2. Guidance assets | What exactly does the model need to make each shot like that? | [shots](prepare/shots/SKILL.md), [materials](prepare/materials/SKILL.md), [edit](prepare/materials/stills/SKILL.md), [voice](prepare/voice/SKILL.md) | Shot plans complete; look plate, sheets, anchors and main words approved |
+| 3. Generation | Does each take match what was agreed? | [takes](generate/SKILL.md) | Each changed shot has an approved take |
 | 4. Edit | First-pass edit, then picture lock | [finish](finish/SKILL.md) | Picture lock with the main words |
 | 5. Audio finish and delivery | SAM Audio clean-up, sound design, music, mix; deliver | [finish](finish/SKILL.md) | Delivery approved |
 
@@ -34,7 +34,7 @@ definition, not just media, and the next stage checks its output against it.
   who is in it, that the subject can be seen); where everything is (which hand
   holds what, screen direction, eyelines); where each line and sound lands.
 - *Make:* one 3D world of the scene, a staging sheet, previs shots rendered from
-  that world, scratch voice and sound cues, all in the full cut. See [previs](previs/SKILL.md).
+  that world, scratch voice and sound cues, all in the full cut. See [previs](align/previs/SKILL.md).
 - *Enough:* stand-ins, sprites, flat light, a plain scale-down for a shrink, a
   reflection rendered from the world inside a lens-shaped mask. If the creator
   can tell what happens, where, when and to what sound, it is enough.
@@ -52,7 +52,7 @@ definition, not just media, and the next stage checks its output against it.
 
 - *Decides:* the final look and every input to each take: method, anchors,
   references, masks, voice slices.
-- *Make:* start from each shot's answers and [shot types](shots/shot-types.md),
+- *Make:* start from each shot's answers and [shot types](prepare/shots/shot-types.md),
   which give the method, the assets and any splitting; then, with materials and
   voice in parallel, the look plate, character sheets, one anchor per segment,
   masks, reflection composites and main words. The previs frame from the same world is the first
@@ -78,14 +78,14 @@ Each workstream is its own skill. Open the one the current stage names.
 
 | Workstream | Stage | What it does |
 | --- | --- | --- |
-| [setup](setup/SKILL.md) | 1 | Project, source, checklist and the creator's placement and consent |
-| [story](story/SKILL.md) | 1 | New beats, characters and lines, agreed with the creator |
-| [previs](previs/SKILL.md) | 1 | One 3D world, the staging sheet and previs shots in the full cut |
-| [shots](shots/SKILL.md) | 2 | One shot plan per shot: method, inputs, check |
-| [materials](materials/SKILL.md) | 2 | The asset list, base references, look plate, character sheets and anchors |
-| [edit](edit/SKILL.md) | 2 | Every still made or changed with Ideogram V4.6 Edit: anchors from previs frames, and masked edits of source plates |
-| [voice](voice/SKILL.md) | 2 | The voice and main words |
-| [takes](takes/SKILL.md) | 3 | Motion takes from approved anchors |
+| [setup](run/SKILL.md) | 1 | Project, source, checklist and the creator's placement and consent |
+| [story](align/story/SKILL.md) | 1 | New beats, characters and lines, agreed with the creator |
+| [previs](align/previs/SKILL.md) | 1 | One 3D world, the staging sheet and previs shots in the full cut |
+| [shots](prepare/shots/SKILL.md) | 2 | One shot plan per shot: method, inputs, check |
+| [materials](prepare/materials/SKILL.md) | 2 | The asset list, base references, look plate, character sheets and anchors |
+| [edit](prepare/materials/stills/SKILL.md) | 2 | Every still made or changed with Ideogram V4.6 Edit: anchors from previs frames, and masked edits of source plates |
+| [voice](prepare/voice/SKILL.md) | 2 | The voice and main words |
+| [takes](generate/SKILL.md) | 3 | Motion takes from approved anchors |
 | [finish](finish/SKILL.md) | 4 and 5 | Edit, picture lock, sound, mix, delivery |
 
 ## Non-negotiables
@@ -155,13 +155,13 @@ revision or media; later changes reopen any affected gate.
 
 | You are here | Read this workstream |
 | --- | --- |
-| Find source, permissions, references and checklist | [Setup](setup/SKILL.md) |
-| Script, scratch voice, full cut and creative alignment | [Story](story/SKILL.md) |
-| Block and splice new beats into the full cut | [Previs](previs/SKILL.md); [playbook](previs/playbook.md) |
-| Map cuts, plan shots and choose methods | [Shots](shots/SKILL.md) |
-| Prepare look plate, sheets, masks and anchors | [Materials](materials/SKILL.md) |
-| Record and approve main words | [Voice](voice/SKILL.md) |
-| Generate, inspect and approve takes | [Takes](takes/SKILL.md) |
+| Find source, permissions, references and checklist | [Setup](run/SKILL.md) |
+| Script, scratch voice, full cut and creative alignment | [Story](align/story/SKILL.md) |
+| Block and splice new beats into the full cut | [Previs](align/previs/SKILL.md); [playbook](align/previs/playbook.md) |
+| Map cuts, plan shots and choose methods | [Shots](prepare/shots/SKILL.md) |
+| Prepare look plate, sheets, masks and anchors | [Materials](prepare/materials/SKILL.md) |
+| Record and approve main words | [Voice](prepare/voice/SKILL.md) |
+| Generate, inspect and approve takes | [Takes](generate/SKILL.md) |
 | Lock picture, finish sound, deliver and close | [Finish](finish/SKILL.md) |
 
 ## Look, report, get feedback

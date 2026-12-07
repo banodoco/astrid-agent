@@ -39,7 +39,7 @@ def test_generic_sync_name_preserves_existing_targets(tmp_path):
     units = [d for d in [*mains, *list_extras(mains)] if d.pack_id != "setup"]
     # Plan 59 declared the six added skills (01ced7b73, b2fe72bbe, 22b75ed34).
     expected_ids = {"_core", "developer", "developer-fast-iteration",
-                    "developer-releasing", "generation", "h3_av", "h3_av-retake", "h3_av-retake-setup", "h3_av-retake-story", "h3_av-retake-previs", "h3_av-retake-shots", "h3_av-retake-materials", "h3_av-retake-edit", "h3_av-retake-voice", "h3_av-retake-takes", "h3_av-retake-finish", "local", "rendering",
+                    "developer-releasing", "generation", "h3_av", "h3_av-retake", "h3_av-retake-run", "h3_av-retake-align-story", "h3_av-retake-align-previs", "h3_av-retake-prepare-shots", "h3_av-retake-prepare-materials", "h3_av-retake-prepare-materials-stills", "h3_av-retake-prepare-voice", "h3_av-retake-generate", "h3_av-retake-finish", "local", "rendering",
                     "runpod", "timeline", "timeline-editing", "timeline-narrated", "timeline-review",
                     "timeline-series", "timeline-shots", "timeline-show", "timeline-transcripts",
                     "timeline-visualize", "timeline-visualize-advanced", "training", "vibecomfy", "wan2gp"}

@@ -57,33 +57,33 @@ resources:
 - kind: skill
   path: docs/retake/SKILL.md
 - kind: skill
-  path: docs/retake/setup/SKILL.md
+  path: docs/retake/run/SKILL.md
 - kind: skill
-  path: docs/retake/story/SKILL.md
+  path: docs/retake/align/story/SKILL.md
 - kind: skill
-  path: docs/retake/previs/SKILL.md
+  path: docs/retake/align/previs/SKILL.md
 - kind: skill
-  path: docs/retake/shots/SKILL.md
+  path: docs/retake/prepare/shots/SKILL.md
 - kind: skill
-  path: docs/retake/materials/SKILL.md
+  path: docs/retake/prepare/materials/SKILL.md
 - kind: skill
-  path: docs/retake/edit/SKILL.md
+  path: docs/retake/prepare/materials/stills/SKILL.md
 - kind: skill
-  path: docs/retake/voice/SKILL.md
+  path: docs/retake/prepare/voice/SKILL.md
 - kind: skill
-  path: docs/retake/takes/SKILL.md
+  path: docs/retake/generate/SKILL.md
 - kind: skill
   path: docs/retake/finish/SKILL.md
 - kind: documentation
-  path: docs/retake/previs/playbook.md
+  path: docs/retake/align/previs/playbook.md
 - kind: documentation
-  path: docs/retake/previs/staging.md
+  path: docs/retake/align/previs/staging.md
 - kind: documentation
-  path: docs/retake/shots/shot-types.md
+  path: docs/retake/prepare/shots/shot-types.md
 - kind: documentation
   path: docs/reference.md
 - kind: documentation
-  path: docs/retake/checklist.md
+  path: docs/retake/run/checklist.md
 - kind: documentation
   path: README.md
 - kind: implementation
