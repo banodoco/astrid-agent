@@ -170,9 +170,12 @@ def _vibecomfy_invocation_preflight(
         # An H3 archive may bind source_video to a model-only derivative (e.g.
         # prepared-silent-source.mkv for an audio-less clip); its lineage names the
         # prepared source the worker is actually handed.
+        managed_source_digest = None
         managed_source_digests = set()
         for record in (managed_manifest or {}).get("assets", []):
             if isinstance(record, Mapping) and record.get("binding") == "source_video":
+                if managed_source_digest is None:
+                    managed_source_digest = "sha256:" + str(record["sha256"])
                 managed_source_digests.add("sha256:" + str(record["sha256"]))
                 lineage = record.get("lineage")
                 if isinstance(lineage, Mapping) and lineage.get("kind") == "h3_source_conform":
