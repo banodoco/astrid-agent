@@ -440,7 +440,7 @@ def test_d72_runtime_and_composition_pins_have_no_obsolete_externals():
     assert schema_pin["sha256"] == "sha256:" + hashlib.sha256(canonical_schema.read_bytes()).hexdigest()
     # Runtime appearance contract refresh, 5fb14bc27; F7 option B.
     assert schema_pin["sha256"] == (
-        "sha256:599f6fc2ff76a3385f99427f5861a81f3eb1b5c4232a5017fc143f0a154741cf"
+        "sha256:e2a9e2704f6966d050bd17f650b3e48059af6c410e0cd4d2ff65ba43bada5f2c"
     )
 
     assert not _contains_obsolete_external(package)
