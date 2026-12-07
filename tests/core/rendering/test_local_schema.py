@@ -170,8 +170,8 @@ def test_retained_container_validator_refuses_nonfinite_json(value):
         banodoco_schema.validate_timeline_config_for_container(payload)
 
 
-def test_role_aware_canonical_contract_is_shared_and_does_not_mutate_payload():
-    payload = {"tracks": [{"id": "source", "kind": "visual", "label": "Source", "role": "source"}],
+def test_status_aware_canonical_contract_is_shared_and_does_not_mutate_payload():
+    payload = {"tracks": [{"id": "source", "kind": "visual", "label": "Source", "status": "reference"}],
                "clips": []}
     before = copy.deepcopy(payload)
     schema = _local_schema.load_verified_schema(REPO_ROOT, str(REPO_ROOT / _local_schema.SCHEMA_RELATIVE_PATH))

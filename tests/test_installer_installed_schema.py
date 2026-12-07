@@ -242,10 +242,10 @@ reads.clear()
 reader._shared_timeline_validator.cache_clear()
 validator = reader._shared_timeline_validator()
 assert validator.schema == schema and reads  # Compilation read that same file.
-good = {'tracks': [{'id': 'v', 'kind': 'visual', 'label': 'Video', 'role': 'source'}], 'clips': []}
+good = {'tracks': [{'id': 'v', 'kind': 'visual', 'label': 'Video', 'status': 'reference'}], 'clips': []}
 assert reader.validate_timeline_config_for_container(good) == good
 for bad in ({'tracks': [], 'clips': 'invalid'},
-            {'tracks': [{'id': 'v', 'kind': 'visual', 'label': 'Video', 'role': 'invalid'}], 'clips': []}):
+            {'tracks': [{'id': 'v', 'kind': 'visual', 'label': 'Video', 'status': 'invalid'}], 'clips': []}):
     try:
         reader.validate_timeline_config_for_container(bad)
     except (ValueError, jsonschema.ValidationError):

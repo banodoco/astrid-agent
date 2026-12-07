@@ -4,7 +4,7 @@
 TimelineConfig / TimelineClip / ThemeOverrides / TimelineOutput / AssetEntry /
 Theme are re-exported from `banodoco_timeline_schema` (the Python package in
 the external banodoco-workspace repo's `packages/timeline-schema/python/` tree).
-The role-aware Runtime JSON Schema vendored beside this module is the canonical
+The Runtime JSON Schema vendored beside this module is the canonical
 shape check. Everything else in this file (pool/arrangement/metadata/registry
 types, transition validation, element registry checks) is Banodoco-only.
 """
@@ -359,7 +359,7 @@ _LEGACY_CONTAINER_KEYS = frozenset({"schema_version", "assembly", "pool", "arran
 _THEME_OVERRIDES_ALLOWED = frozenset({"visual", "generation", "voice", "audio", "pacing"})
 _CLIP_ALLOWED = frozenset(
     {
-        "id", "at", "track", "clipType", "label", "asset", "from", "to", "speed", "hold",
+        "id", "at", "track", "clipType", "label", "status", "asset", "from", "to", "speed", "hold",
         "volume", "fit", "x", "y", "width", "height", "cropTop", "cropBottom",
         "cropLeft", "cropRight", "opacity", "params", "text", "entrance", "exit",
         "continuous", "transition", "effects", "source_uuid", "generation",
@@ -375,7 +375,7 @@ _CLIP_ALLOWED = frozenset(
     }
 )
 _TRACK_ALLOWED = frozenset(
-    {"id", "kind", "label", "scale", "fit", "opacity", "volume", "muted", "blendMode", "app", "meta", "role"}
+    {"id", "kind", "label", "scale", "fit", "opacity", "volume", "muted", "blendMode", "app", "meta", "status"}
 )
 _ASSET_ENTRY_ALLOWED = frozenset(
     {
@@ -520,10 +520,8 @@ _VENDORED_SCHEMA = Path(__file__).with_name("schema") / "timeline-config.schema.
 def load_vendored_timeline_schema() -> dict[str, Any]:
     """Load the TimelineConfig JSON Schema vendored from the Runtime contract.
 
-    The pinned ``banodoco_timeline_schema`` package does not define
-    ``tracks[].role``. The Runtime's role-aware ``contract/schemas`` artifact
-    is copied here by ``scripts/vendor_lock.py update`` (see
-    ``runtime.lock.json``) and is the validation source.
+    ``scripts/vendor_lock.py update`` copies the validation schema, including
+    track and clip statuses, from the Runtime commit in ``runtime.lock.json``.
     """
     configured = os.environ.get(ASTRID_TIMELINE_SCHEMA_PYTHONPATH)
     if configured is not None:
