@@ -366,7 +366,7 @@ def _cmd_lint(parsed: argparse.Namespace) -> int:
         f"; info hidden ({', '.join(f'{c} {n}' for c, n in sorted(info.items()))}; --all shows them)" if info and not parsed.all else ""))
     project = str(parsed.project or "<project>")
     lines.append("see one: " + shlex.join(["python3", "-m", "astrid", "timelines", "visualize", str(parsed.ref), "--project", project,
-                                           "--view", "motion", "--cut", "N"])
+                                           "--cut", "N"])
                  + "   ·   machine-applicable fixes: --json")
     print("\n".join(lines))
     errors = sum(1 for _cut, fs in results for f in fs if f.severity == "error") + sum(
