@@ -5,9 +5,7 @@
   "example": "See the Continuation Sampler section in docs/SKILL.md.",
   "effects": "none",
   "status": "experimental",
-  "sockets": [
-    "loop"
-  ],
+  "sockets": [],
   "nodes": [
     {
       "repository": "https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment.git",
@@ -115,7 +113,8 @@
         "source_seed_rule": "Cycle i seed is (initial seed+i) modulo 2**64, zero-based; source retains last_seed. No observed per-cycle seed receipt. https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/continuation.py#L341-L369",
         "checkpoint_policy": "No checkpoint prefix or resume_state exposed; save_checkpoints must be false if a future lowering is admitted. Source defaults true and can write files at output_path/save_state. https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/continuation.py#L213-L248 https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/continuation.py#L292-L315 https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/continuation.py#L366-L378",
         "live_only": "Native PackedLayout, joint AV shape, schedule and protected-prefix equality, actual seed receipts, clock map and file-write isolation. No live execution.",
-        "admitted_footprint": "No writes, no evaluations and no execution are claimed; source surfaces above are prospective only."
+        "admitted_footprint": "No writes, no evaluations and no execution are claimed; source surfaces above are prospective only.",
+        "representation": "Unavailable capability metadata only (Option B, orchestrator ruling https://github.com/banodoco/astrid-dev/issues/2825#issuecomment-7483620151). No loop socket is exposed, no executable arrangement or length/time_map is declared, and the source-specific admit rule refuses before claim."
       },
       "conflicts": [],
       "node_requirements": [],

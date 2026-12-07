@@ -23,7 +23,7 @@ from tests.packs.h3_av.test_socket_assembly import _api, _class_id, _prepared
 
 FIXTURE = ROOT / 'tests/fixtures/h3_experiments_successor'
 PACK = FIXTURE / 'h3_experiments'
-SOURCE = '086cf3483d3c833d42810f014fa09745f5d89645'
+SOURCE = 'c21d15b03899ae71d201743a01b91eb5fa303b2f'
 U5 = {
     'masked_conditioning_guider': 'H3ExperimentsMaskedConditioningGuider',
     'regional_attention_guider': 'H3ExperimentsRegionalAttentionGuider',
@@ -127,6 +127,11 @@ def test_successor_refuses_before_claim_no_files(key, reason, tmp_path, monkeypa
 def test_continuation_checkpoint_and_cycle_contract_remains_refused(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     p = _provider('continuation_sampler')
+    assert p.fields['sockets'] == ()
+    assert 'loop' not in p.fields and not p.fields.get('lowerings')
+    capability = p.fields['capabilities'][p.id]
+    assert capability['status'] == 'unavailable' and not capability['node_requirements']
+    assert '7483620151' in capability['limits']['representation']
     parameters = p.fields['parameters_schema']['properties']
     assert thaw(parameters['save_checkpoints']) == {'type': 'boolean', 'const': False, 'default': False}
     assert 'checkpoint_prefix' not in parameters and 'resume_state' not in parameters
@@ -140,9 +145,12 @@ def test_continuation_checkpoint_and_cycle_contract_remains_refused(tmp_path, mo
     with pytest.raises(ValueError, match='job parameters'):
         _snapshot([p], selected=[p.id], job_facts={'parameters': {
             p.id: {'save_checkpoints': True}}})
-    with pytest.raises(ValueError, match='construct a joint noise_mask'):
+    with pytest.raises(ValueError, match='construct a joint noise_mask') as refused:
         _snapshot([p], selected=[p.id], job_facts={'parameters': {
             p.id: {'cycles': 2, 'save_checkpoints': False}}})
+    assert p.id in str(refused.value)
+    assert limits['reason'] in str(refused.value)
+    assert capability['source_ref'] in str(refused.value)
     assert not list(tmp_path.iterdir())
 
 

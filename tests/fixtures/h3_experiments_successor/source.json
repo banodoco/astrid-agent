@@ -1,15 +1,15 @@
 {
   "repository": "banodoco/poms_packs",
-  "commit": "086cf3483d3c833d42810f014fa09745f5d89645",
+  "commit": "c21d15b03899ae71d201743a01b91eb5fa303b2f",
   "subpath": "h3_experiments",
   "blobs": {
     "actions/mask_profile.py": "526f77dd555c158c540b2740b55bcd35ebf8b58c",
     "admit.py": "a6c09d5e7f406053c3aeb4ca8bfbea1a80c0f511",
     "admit_u5.py": "bc57392f8b2214a3b2046bca609cb3b261122695",
-    "docs/SKILL.md": "c92c66a4eb03e4ff298bbc54dc8e506955fdba9d",
+    "docs/SKILL.md": "a8cad68b910f450b518e2ad719222961fc4ccd0e",
     "docs/templates/steer-generated-timeline.md": "d92329ba175530f395f9e8c12f83b9a7e4e14066",
     "docs/templates/steer-regional-shot.md": "1c44ead4d74904fa1755427e394022b03ce9c98b",
-    "extensions/h3_av.provider/continuation_sampler.yaml": "cdb5c004d7714a5f66f7933c54b2b3e4556e8971",
+    "extensions/h3_av.provider/continuation_sampler.yaml": "5196224b7145cdf74ac248187b9c2709dd6cfcda",
     "extensions/h3_av.provider/mask_profile.yaml": "d8bd6e99289a8f69e9cca91c21d13bc9ae2bcda7",
     "extensions/h3_av.provider/masked_conditioning_guider.yaml": "0ba45a73e07464609e5d70c1dbcff5902b681469",
     "extensions/h3_av.provider/omni_reference_blend.yaml": "386eeccf97c837d09b0055e9c25b9b7ecfbf9be2",
