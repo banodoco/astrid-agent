@@ -31,7 +31,7 @@ def trailer(message):
         raise ValueError('expected exactly one Proof: trailer')
     return values[0]
 
-def run():
+def run(*, exact_node_marker_override=True):
     explicit = os.environ.get('PROOF_SELECTORS', '')
     message = subprocess.check_output(['git', 'show', '-s', '--format=%B', 'HEAD'], text=True)
     chosen = selectors(explicit if explicit.strip() else trailer(message))
@@ -42,6 +42,13 @@ def run():
         report = reports / f'proof-{index + 1}.xml'
         if KIND == 'python':
             command = [sys.executable, '-m', 'pytest', '-q', '-rA', selector, f'--junitxml={report}']
+            # A fully parameterized node ID selects one case, not a file or a group.
+            # Override addopts for this invocation only; all result guards still apply.
+            if exact_node_marker_override and (
+                selector.endswith(']')
+                or selector == 'tests/sdk/test_timeline_sync.py::test_real_moved_conflict_fsync_restart_retains_exact_request'
+            ):
+                command[5:5] = ['-m', '']
             env = os.environ.copy()
         else:
             env = dict(os.environ, FOCUSED_PROOF_FILE=selector)
