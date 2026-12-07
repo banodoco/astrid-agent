@@ -192,6 +192,15 @@ def test_real_import_checker_refusal(repo, root, payload):
     assert snapshot(root / "hello_ext") == before
 
 
+def test_packs_validate_names_the_same_import_violation(repo, capsys):
+    from astrid.core.pack.cli import main as packs_main
+
+    (repo.pack / "unsafe.py").write_text("import astrid.core.audit\n")
+    assert packs_main(["validate", str(repo.pack)]) != 0
+    output = capsys.readouterr()
+    assert "unsafe.py:1 imports astrid.core.audit" in output.out + output.err
+
+
 def test_shallow_clone_source_is_named_not_called_ambiguous(repo, root, tmp_path):
     shallow = tmp_path / "shallow"
     git(tmp_path, "clone", "-q", "--depth", "1", repo.bare.as_uri(), str(shallow))

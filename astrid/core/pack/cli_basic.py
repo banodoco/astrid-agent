@@ -23,6 +23,7 @@ from astrid.core.pack import (
     discover_packs,
     packs_root,
 )
+from astrid.core.pack.install import _with_violations
 from astrid.core.pack.loader import scan_packs
 from astrid.core.pack.personal import resolve_personal_packs_root
 from astrid.core.pack.validate import (
@@ -508,7 +509,7 @@ def _validation_errors(pack_root: Path, schema_errors: list[str]) -> list[str]:
         None,
     )
     if incompatible is not None and incompatible.error not in errors:
-        errors.append(incompatible.error)
+        errors.append(_with_violations(incompatible.error, incompatible.import_violations))
     return errors
 
 

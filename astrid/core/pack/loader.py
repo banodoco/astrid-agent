@@ -51,6 +51,9 @@ class QuarantinedPack:
     pack_dir: Path
     manifest_path: Path | None
     error: str
+    # The undeclared imports behind an ``import_violation`` refusal, so the
+    # validator can name them the way ``packs add`` does.
+    import_violations: tuple[Any, ...] = ()
 
     @property
     def fix(self) -> str:
@@ -420,11 +423,12 @@ def _isolate_incompatible_packs(
                 continue
             manifest = pack.to_dict()
             manifest["schema_version"] = int(pack.schema_version)
+            violations = check_pack_imports(pack.root, contract=contract, manifest=manifest)
             result = validate_pack_compatibility(
                 mode="inventory", manifest=manifest, candidate=selected[pack.id],
                 selected=selected, core_api=PACK_API_VERSION, release_pins=release_pins,
                 python_packages=python_packages,
-                import_violations=check_pack_imports(pack.root, contract=contract, manifest=manifest),
+                import_violations=violations,
                 canonical_personal_root=canonical_personal_root,
                 # The inventory is judged for this interpreter (the one that
                 # executes admitted packs): supply its PEP 508 marker facts.
@@ -435,6 +439,7 @@ def _isolate_incompatible_packs(
                 rejected[pack.id] = QuarantinedPack(
                     pack_id=pack.id, pack_dir=pack.root, manifest_path=pack.manifest_path,
                     error=" ".join(reason.split()),
+                    import_violations=(tuple(violations) if result["code"] == "import_violation" else ()),
                 )
         if not rejected:
             return active, quarantined
