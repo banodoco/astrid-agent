@@ -94,3 +94,17 @@ def test_host_read_progress_file_feeds_lifetime(tmp_path):
     path.write_text(json.dumps({"phase": "render", "completed_units": 4, "total_units": 9}))
     payload = json.loads(path.read_text())
     assert _report(life, payload)
+
+
+def test_observed_progress_reports_known_fields_and_slides_the_deadline():
+    life = _lifetime()
+    before = life.deadline()
+    payload = {"phase": "render", "percent": 10, "current": 1, "total": 9, "extra": "x"}
+    later = time.monotonic() + WINDOW / 2
+    view = life.observe_progress(payload, None)
+    assert view == {"phase": "render", "percent": 10, "current": 1, "total": 9}
+    assert life.observe_progress(["not", "a", "mapping"], view) is view
+    assert life.observe_progress(json.loads("null"), None) is None
+    assert life.progress_deadline is not None and life.deadline() >= before
+    assert life.note_progress({"phase": "render", "current": 2}, now=later)
+    assert life.deadline() >= later + WINDOW - 1e-9

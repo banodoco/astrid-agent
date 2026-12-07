@@ -185,6 +185,7 @@ from astrid.core.execution.guards import (
     EvidenceCapError,
     ExecutionGuardError,
     ExecutionGuardPolicy,
+    ProgressDeadline,
     write_evidence_status,
 )
 from astrid.core.execution.host_log import log_lease_diagnostic, start_stdio_rotator
@@ -2779,11 +2780,8 @@ class _ReviewIntervalAccounting:
             self.previous_end = cycle_end if executing else None
 
 
-_UNSEEN = object()
-
-
 @dataclass
-class _AttemptLifetime:
+class _AttemptLifetime(ProgressDeadline):
     """One host-owned decision; only admitted execution can outlive setup."""
 
     policy: ExecutionGuardPolicy
@@ -2795,37 +2793,9 @@ class _AttemptLifetime:
     collection_seconds: float | None = None
     review: _ReviewIntervalAccounting | None = None
     absolute_deadline: float | None = None
-    progress_deadline: float | None = None
-    _progress_seen: dict = field(default_factory=dict, repr=False)
-
-    def note_progress(self, payload: Mapping[str, Any] | None, now: float | None = None) -> bool:
-        """Slide the ordinary deadline when the attempt reports new progress.
-
-        Only a phase not seen before, or a strictly greater ``completed_units``
-        (``current`` for the Remotion relay) within a phase, extends. Repeats do
-        not. The slide is ``now + deadline_seconds``, never past the ceiling.
-        """
-        if not isinstance(payload, Mapping):
-            return False
-        phase = str(payload.get("phase", ""))
-        units = payload.get("completed_units", payload.get("current"))
-        units = float(units) if isinstance(units, (int, float)) and not isinstance(units, bool) else None
-        previous = self._progress_seen.get(phase, _UNSEEN)
-        advanced = previous is _UNSEEN or (units is not None and (previous is None or units > previous))
-        if not advanced:
-            return False
-        self._progress_seen[phase] = units
-        now = time.monotonic() if now is None else now
-        candidate = min(now + self.policy.deadline_seconds,
-                        self.started_at + self.policy.progress_ceiling_seconds)
-        if self.progress_deadline is None or candidate > self.progress_deadline:
-            self.progress_deadline = candidate
-        return True
 
     def deadline(self) -> float | None:
-        ordinary = self.started_at + self.policy.deadline_seconds
-        if self.progress_deadline is not None:
-            ordinary = max(ordinary, self.progress_deadline)
+        ordinary = self.slid_deadline(self.started_at + self.policy.deadline_seconds)
         if self.review is not None and self.phase != "setup":
             ordinary += self.review.credited_seconds
         if self.authority is not None and self.phase == "execution":
@@ -11745,10 +11715,7 @@ class GenericPackHost:
             if root is not None:
                 try:
                     payload = json.loads((root / ".astrid-progress.json").read_text(encoding="utf-8"))
-                    if isinstance(payload, Mapping):
-                        terminal["progress"] = {str(k): v for k, v in payload.items()
-                                                if str(k) in {"phase", "percent", "current", "total"}}
-                    lifetime.note_progress(payload)
+                    terminal["progress"] = lifetime.observe_progress(payload, terminal.get("progress"))
                 except (OSError, ValueError):
                     pass
             return terminal.get("progress")

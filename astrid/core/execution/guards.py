@@ -51,6 +51,8 @@ DEFAULT_DEADLINE_SECONDS = 3600.0
 DEFAULT_PROGRESS_CEILING_SECONDS = 24 * 60 * 60.0
 # Written by the pack host after each task and read by ``astrid doctor``.
 EVIDENCE_STATUS_NAME = "generic-host.evidence.json"
+_UNSEEN = object()
+_REPORTED_PROGRESS_KEYS = frozenset({"phase", "percent", "current", "total"})
 
 
 def write_evidence_status(path: str | Path, payload: Mapping[str, Any]) -> None:
@@ -193,6 +195,53 @@ class EvidenceBudget:
                 "attempt_delta_bytes": observed - previous,
                 "run_observed_bytes": others + observed,
             }
+
+
+class ProgressDeadline:
+    """Slides an attempt's ordinary deadline while the attempt reports new progress.
+
+    Mixed into the pack host's attempt lifetime, which supplies ``policy`` (an
+    :class:`ExecutionGuardPolicy`) and ``started_at`` (a monotonic time).
+    """
+
+    progress_deadline: float | None = None
+
+    def note_progress(self, payload: Mapping[str, Any] | None, now: float | None = None) -> bool:
+        """Slide the ordinary deadline when the attempt reports new progress.
+
+        Only a phase not seen before, or a strictly greater ``completed_units``
+        (``current`` for the Remotion relay) within a phase, extends. Repeats do
+        not. The slide is ``now + deadline_seconds``, never past the ceiling.
+        """
+        if not isinstance(payload, Mapping):
+            return False
+        seen = self.__dict__.setdefault("_progress_seen", {})
+        phase = str(payload.get("phase", ""))
+        units = payload.get("completed_units", payload.get("current"))
+        units = float(units) if isinstance(units, (int, float)) and not isinstance(units, bool) else None
+        previous = seen.get(phase, _UNSEEN)
+        advanced = previous is _UNSEEN or (units is not None and (previous is None or units > previous))
+        if not advanced:
+            return False
+        seen[phase] = units
+        now = time.monotonic() if now is None else now
+        candidate = min(now + self.policy.deadline_seconds,
+                        self.started_at + self.policy.progress_ceiling_seconds)
+        if self.progress_deadline is None or candidate > self.progress_deadline:
+            self.progress_deadline = candidate
+        return True
+
+    def observe_progress(self, payload: Any, current: Any = None) -> Any:
+        """Note ``payload`` and return the progress fields it reports, else ``current``."""
+        view = current
+        if isinstance(payload, Mapping):
+            view = {str(k): v for k, v in payload.items() if str(k) in _REPORTED_PROGRESS_KEYS}
+        self.note_progress(payload)
+        return view
+
+    def slid_deadline(self, ordinary: float) -> float:
+        """``ordinary``, extended to the latest progress slide."""
+        return ordinary if self.progress_deadline is None else max(ordinary, self.progress_deadline)
 
 
 @dataclass(frozen=True, slots=True)
