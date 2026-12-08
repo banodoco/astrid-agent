@@ -1082,10 +1082,16 @@ def test_ts18_cli_places_previs_anchor_and_two_takes_atomically(tmp_path, realm,
     assert assets[clips[take_ids[1]]["asset"]]["media_id"] == second["asset_id"]
     assert _serialize_admitted_timeline(internal)["clips"] == []
 
-    # Replay of the same key cannot create duplicate take clips or records.
+    # Runtime deliberately replays the acknowledged body. This is a second
+    # transport request, not a second accepted revision.
+    history = writer.list_timeline_commits(project, timeline)
     code, result = _run(parser, command, capsys)
     assert code == 0, result
-    assert len(writer.requests) == before + 1 and snapshot() == shot
+    assert len(writer.requests) == before + 2
+    assert writer.requests[-1] == writer.requests[-2]
+    assert writer.list_timeline_commits(project, timeline) == history
+    assert snapshot() == shot
+    after_replay = len(writer.requests)
 
     # A missing explicit clip and an unmatched generation/media pair cannot
     # create a clip, take record or revision, even beside a valid new take.
@@ -1094,7 +1100,8 @@ def test_ts18_cli_places_previs_anchor_and_two_takes_atomically(tmp_path, realm,
         code, result = _run(parser, [*set_args, "--add-take", json.dumps(first_take),
                                      "--add-take", json.dumps(bad)], capsys)
         assert code != 0, result
-        assert len(writer.requests) == before + 1 and snapshot() == shot
+        assert len(writer.requests) == after_replay and snapshot() == shot
+        assert writer.list_timeline_commits(project, timeline) == history
 
     for selected, other in (take_ids, take_ids[::-1]):
         code, result = _run(parser, [*set_args, "--approve-take", selected], capsys)
