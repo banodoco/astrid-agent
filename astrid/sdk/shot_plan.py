@@ -31,7 +31,7 @@ Shape (``version`` 1; every other key optional; unknown keys are refused)::
                  {"from": {"shot": "intro", "take": "approved"}, "note": "Match the lighting."}],
       "status": "planned",                       # planned | in_progress | take_ready | approved
                                                  #   (take_ready/approved need one fully checked take, except a K shot)
-      "takes": [{"generation": "run-…", "media": "sha256:…", "note": "…", "covers": ["LM", "R"]}]
+      "takes": [{"generation": "run-…", "media": "sha256:…", "clip": "take-clip", "note": "…", "covers": ["LM", "R"]}]
     }
 """
 from __future__ import annotations
@@ -50,7 +50,7 @@ STATUSES = ("planned", "in_progress", "take_ready", "approved")
 FIELDS = ("version", "on_screen", "line", "intent", "method", "check", "inputs", "steps", "status", "takes")
 THING_FIELDS = ("media", "clip", "from", "make")
 INPUT_FIELDS = (*THING_FIELDS, "note", "use", "for", "at", "range", "step")
-TAKE_FIELDS = ("generation", "media", "note", "range", "covers", "step")
+TAKE_FIELDS = ("generation", "media", "clip", "note", "range", "covers", "step")
 CONVERT_HINT = "plan.inputs uses the old object shape; run timelines shots plan convert"
 SET_PATHS = {
     "line": "text", "intent": "text", "check": "text", "status": "status",
@@ -256,6 +256,7 @@ def validate_plan(plan: Any, *, stored: bool = False) -> dict[str, Any]:
         takes = out["takes"]
         if not isinstance(takes, list):
             raise ShotPlanError("plan.takes must be a list")
+        clip_ids: set[str] = set()
         for index, take in enumerate(takes):
             if not isinstance(take, Mapping):
                 raise ShotPlanError(f"plan.takes[{index}] must be an object")
@@ -273,6 +274,10 @@ def validate_plan(plan: Any, *, stored: bool = False) -> dict[str, Any]:
                         raise ShotPlanError(f"plan.takes[{index}].covers names {code} outside plan.method")
             if "range" in take:
                 _validate_range(take["range"], f"plan.takes[{index}]", "that take's media")
+            clip_id = _required_text(take, "clip", f"plan.takes[{index}]")
+            if clip_id in clip_ids:
+                raise ShotPlanError(f"plan.takes[{index}].clip duplicates take clip {clip_id!r}")
+            clip_ids.add(clip_id)
     if out.get("status") in ("take_ready", "approved"):
         keep = out.get("method") == ["K"]
         if not out.get("takes") and not (keep and out["status"] == "approved"):
@@ -418,9 +423,10 @@ def _linked_takes(bundle: Mapping[str, Any], link: Mapping[str, Any]) -> list[di
     if link["take"] == "approved":
         if plan.get("status") != "approved":
             return []
-        methods = set(plan.get("method", []))
-        return [take for take in takes if methods.issubset(take.get("covers", [])) or _legacy_coverage(plan)]
-    return [take for take in takes if link["take"] in (take.get("media"), take.get("generation"))]
+        clips = (bundle["shots"][sid].get("internal_timeline") or {}).get("clips", [])
+        output = {clip["id"] for clip in clips if clip.get("status") == "output"}
+        return [take for take in takes if take["clip"] in output]
+    return [take for take in takes if link["take"] in (take.get("media"), take.get("generation"), take.get("clip"))]
 
 
 def _bundle_config(bundle: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -622,11 +628,49 @@ def canonical_plan_media(client: Any, project: str, plan: Mapping[str, Any]) -> 
     return out
 
 
+def _approval_updates(shot: Mapping[str, Any], plan: Mapping[str, Any], *,
+                      selected: str | None = None, explicit: bool = False) -> list[tuple[dict[str, Any], str]]:
+    """Validate all take identities in this shot before returning any status edits."""
+    if plan.get("status") != "approved":
+        return []
+    takes = plan.get("takes", [])
+    if not takes and plan.get("method") == ["K"] and selected is None:
+        return []
+    clips = (shot.get("internal_timeline") or {}).get("clips", [])
+    bound = {}
+    for take in takes:
+        cid = take["clip"]
+        matches = [clip for clip in clips if clip.get("id") == cid]
+        if len(matches) != 1:
+            raise ShotPlanError(f"take clip {cid!r} is missing or ambiguous in this shot")
+        bound[cid] = matches[0]
+    eligible = [take["clip"] for take in takes
+                if set(plan.get("method", [])).issubset(take.get("covers", []))]
+    if selected is None:
+        # An unrelated edit to an already-approved plan must retain the choice.
+        existing = [cid for cid in eligible if bound[cid].get("status") == "output"]
+        choices = existing if not explicit and existing else eligible
+        if len(choices) != 1:
+            raise ShotPlanError("approval needs one eligible take; select its clip with --approve-take CLIP")
+        selected = choices[0]
+    if selected not in bound:
+        raise ShotPlanError(f"take clip {selected!r} is not recorded on this shot")
+    if selected not in eligible:
+        raise ShotPlanError(f"take clip {selected!r} does not cover every planned method")
+    return [(clip, "output" if cid == selected else "draft") for cid, clip in bound.items()
+            if clip.get("status") != ("output" if cid == selected else "draft")]
+
+
 def set_plan(client: Any, project: str, timeline: str, shot: str, *, patch: Mapping[str, Any] | None = None,
              replace: bool = False, unset: Sequence[str] = (), add_takes: Sequence[Mapping[str, Any]] = (),
-             message: str | None = None, idempotency_key: str | None = None, outbox_path: Any = None):
-    """Merge a change into one shot's plan and commit it as a new timeline revision."""
+             message: str | None = None, idempotency_key: str | None = None, outbox_path: Any = None,
+             approve_take: str | None = None):
+    """Merge a change into one shot's plan and commit approval with its clip statuses."""
     try:
+        if approve_take is not None:
+            if patch and patch.get("status", "approved") != "approved" or "status" in unset:
+                raise ShotPlanError("--approve-take requires status=approved")
+            patch = {**(patch or {}), "status": "approved"}
         if patch:
             patch = canonical_plan_media(client, project, patch)
         takes = canonical_plan_media(client, project, {"takes": list(add_takes)})["takes"]
@@ -636,7 +680,8 @@ def set_plan(client: Any, project: str, timeline: str, shot: str, *, patch: Mapp
     def apply(current: Any) -> dict[str, Any]:
         return merge_plan(current, patch, replace=replace, unset=unset, add_takes=takes)
 
-    return _write_plan(client, project, timeline, shot, apply, "set", message, idempotency_key, outbox_path)
+    return _write_plan(client, project, timeline, shot, apply, "set", message, idempotency_key, outbox_path,
+                       approve_take=approve_take, explicit=bool(patch and patch.get("status") == "approved"))
 
 
 def _converted_plan(current: Any) -> dict[str, Any]:
@@ -674,7 +719,8 @@ def convert_plan(client: Any, project: str, timeline: str, shot: str, *,
 
 
 def _write_plan(client: Any, project: str, timeline: str, shot: str, transform: Callable[[Any], dict[str, Any]], verb: str,
-                message: str | None, idempotency_key: str | None, outbox_path: Any):
+                message: str | None, idempotency_key: str | None, outbox_path: Any, *,
+                approve_take: str | None = None, explicit: bool = False):
     from astrid.sdk.contracts import DomainResult
     from astrid.sdk.timeline import Timeline, TimelineEditError
 
@@ -683,6 +729,8 @@ def _write_plan(client: Any, project: str, timeline: str, shot: str, transform: 
         sid = resolve_shot(bundle, shot)
         current = read_plan(bundle["shots"][sid])
         preview = transform(current)
+        updates = (_approval_updates(bundle["shots"][sid], preview, selected=approve_take, explicit=explicit)
+                   if verb == "set" else [])
     except ShotPlanError as exc:
         return _failure("validation_error", f"shot {shot}: {exc}", {"shot": shot})
 
@@ -690,7 +738,7 @@ def _write_plan(client: Any, project: str, timeline: str, shot: str, transform: 
         return DomainResult.success({"shot_id": sid, "revision_id": revision, "label": None,
                                      "unchanged": True, "plan": plan})
 
-    if preview == current:
+    if preview == current and not updates:
         return unchanged(preview, (bundle.get("base_parent") or {}).get("revision_id"))
 
     written: dict[str, Any] = {}
@@ -705,8 +753,12 @@ def _write_plan(client: Any, project: str, timeline: str, shot: str, transform: 
             metadata = payload["metadata"] = {}
         current = metadata.get(PLAN_KEY)
         plan = transform(current)
-        if current == plan:
+        updates = (_approval_updates(t.bundle["shots"][sid], plan, selected=approve_take, explicit=explicit)
+                   if verb == "set" else [])
+        if current == plan and not updates:
             raise _PlanUnchanged(plan, (t.bundle.get("base_parent") or {}).get("revision_id"))
+        for clip, status in updates:
+            clip["status"] = status
         metadata[PLAN_KEY] = plan
         written.clear()
         written.update(plan)
@@ -770,10 +822,14 @@ def set_plans(client: Any, project: str, timeline: str, plans: Mapping[str, Mapp
                 raise ShotPlanError(f"plan for shot {selector!r} must be a JSON object")
             canonical = canonical_plan_media(client, project, patch)
             current = read_plan(bundle["shots"][sid])
-            resolved[str(selector)] = (sid, canonical, merge_plan(current, canonical))
+            plan = merge_plan(current, canonical)
+            _approval_updates(bundle["shots"][sid], plan, explicit=canonical.get("status") == "approved")
+            resolved[str(selector)] = (sid, canonical, plan)
     except ShotPlanError as exc:
         return _failure("validation_error", str(exc), {})
-    if all(plan == read_plan(bundle["shots"][sid]) for sid, _, plan in resolved.values()):
+    if all(plan == read_plan(bundle["shots"][sid]) and
+           not _approval_updates(bundle["shots"][sid], plan, explicit=patch.get("status") == "approved")
+           for sid, patch, plan in resolved.values()):
         return DomainResult.success({"revision_id": (bundle.get("base_parent") or {}).get("revision_id"),
                                      "unchanged": True,
                                      "plans": {selector: plan for selector, (_, _, plan) in resolved.items()}})
@@ -789,8 +845,12 @@ def set_plans(client: Any, project: str, timeline: str, plans: Mapping[str, Mapp
             metadata = payload.get("metadata")
             if not isinstance(metadata, dict):
                 metadata = payload["metadata"] = {}
-            metadata[PLAN_KEY] = merge_plan(metadata.get(PLAN_KEY), patch)
-            final[selector] = metadata[PLAN_KEY]
+            plan = merge_plan(metadata.get(PLAN_KEY), patch)
+            for clip, status in _approval_updates(t.bundle["shots"][sid], plan,
+                                                  explicit=patch.get("status") == "approved"):
+                clip["status"] = status
+            metadata[PLAN_KEY] = plan
+            final[selector] = plan
 
     label = message or f"Plan {len(resolved)} shots"
     key = idempotency_key or f"shot-plans-{uuid.uuid4().hex}"

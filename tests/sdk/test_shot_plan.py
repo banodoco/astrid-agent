@@ -26,7 +26,7 @@ LEGACY_FULL = {
     "method": ["LM", "R"], "check": "mouth follows the voice track",
     "inputs": {"references": ["sha256:" + "a" * 64], "voice": {"media": "sha256:" + "b" * 64, "range": [5.0, 8.0]},
                "masks": ["sha256:" + "c" * 64]},
-    "status": "planned", "takes": [{"generation": "run-1", "media": "sha256:" + "d" * 64, "note": "first"}],
+    "status": "planned", "takes": [{"generation": "run-1", "media": "sha256:" + "d" * 64, "clip": "take-1", "note": "first"}],
 }
 
 FULL = {
@@ -80,7 +80,7 @@ def test_invalid_plans_are_refused_with_a_clear_message(plan, message):
 
 def test_take_range_is_optional_and_validated_as_seconds_into_the_take():
     plan = {"method": ["LC"], "status": "take_ready",
-            "takes": [{"media": "m", "range": [3.25, 6.5], "covers": ["LC"], "note": "LC take, new line only"}, {"media": "n"}]}
+            "takes": [{"media": "m", "clip": "take-1", "range": [3.25, 6.5], "covers": ["LC"], "note": "LC take, new line only"}, {"media": "n", "clip": "take-2"}]}
     assert validate_plan(plan)["takes"][0]["range"] == [3.25, 6.5]
     assert "range" not in validate_plan(plan)["takes"][1]
 
@@ -96,8 +96,8 @@ def test_merge_keeps_other_fields_merges_inputs_unsets_and_appends_takes():
     assert merge_plan(merged, {"inputs": [revised]})["inputs"] == [revised]
     assert "inputs" not in merge_plan(merged, unset=["inputs"])
     assert combine_patches({"inputs": [ref]}, {"inputs": [voice]}) == {"inputs": [voice]}
-    taken = merge_plan(merged, {"status": "take_ready"}, add_takes=[{"generation": "g1", "covers": ["LM"]}])
-    assert merge_plan(taken, add_takes=[{"media": "m2"}])["takes"] == [{"generation": "g1", "covers": ["LM"]}, {"media": "m2"}]
+    taken = merge_plan(merged, {"status": "take_ready"}, add_takes=[{"generation": "g1", "clip": "take-1", "covers": ["LM"]}])
+    assert merge_plan(taken, add_takes=[{"media": "m2", "clip": "take-2"}])["takes"] == [{"generation": "g1", "clip": "take-1", "covers": ["LM"]}, {"media": "m2", "clip": "take-2"}]
     assert merge_plan(merged, {"method": ["K"]}, replace=True) == {"version": 1, "method": ["K"]}
     assert current == {"version": 1, "method": ["LM"], "inputs": [{"media": "r1", "note": "Match the look."}], "status": "planned"}
     with pytest.raises(ShotPlanError, match="unknown key"):
@@ -239,10 +239,10 @@ def test_cli_sets_merges_shows_and_lists_plans_through_timeline_revisions(restru
     assert code == 0, out
     assert out["data"]["plan"]["inputs"] == [ref, voice]
     code, out = _run(parser, ["plan", "set", "occ-film", *base, "--set", "status=take_ready",
-                              "--add-take", '{"generation": "run-1", "note": "first", "covers": ["LM", "R"]}'], capsys)
+                              "--add-take", '{"generation": "run-1", "clip": "p1", "note": "first", "covers": ["LM", "R"]}'], capsys)
     assert code == 0
     assert out["data"]["plan"]["inputs"] == [ref, voice]
-    assert out["data"]["plan"]["takes"] == [{"generation": "run-1", "note": "first", "covers": ["LM", "R"]}]
+    assert out["data"]["plan"]["takes"] == [{"generation": "run-1", "clip": "p1", "note": "first", "covers": ["LM", "R"]}]
 
     # Refused before anything is committed.
     head = env.client.timelines.history(env.project, "t", limit=1).data["head"]
@@ -323,7 +323,6 @@ def test_shot_plan_survives_astrid_export_and_import(tmp_path, real_runtime, cap
     from astrid.sdk.timeline import Timeline
     from astrid.sdk.timeline.capture import capture_track_create
     from astrid.sdk.timeline.commit import bundle_from_document
-    from astrid.sdk.timeline.native_occurrence_create import capture_occurrence_create
     from astrid.sdk.timeline_checkout import Checkout
     from tests.editing_conformance.test_commit_runtime_m1 import open_client
     from tests.helpers.runtime import runtime_checkout, use_runtime
@@ -347,10 +346,13 @@ def test_shot_plan_survives_astrid_export_and_import(tmp_path, real_runtime, cap
     tl = opened()
     tl.commit([capture_track_create(snapshot(tl), "parent", {"id": "picture", "kind": "visual"})],
               label="Picture track", key="plan-track")
+    from PIL import Image
+    still = tmp_path / "take.png"
+    Image.new("RGB", (32, 32), "red").save(still)
     tl = opened()
-    tl.commit([capture_occurrence_create(snapshot(tl), "occ-ms", "morpheus-ms", name="Morpheus MS",
-                                         track="picture", on=0, duration=3)], label="Shot", key="plan-shot")
-    plan = {**FULL, "takes": [{"generation": "run-1", "note": "first"}]}
+    tl.commit(lambda t: t.add_shot("Morpheus MS", at=0, duration=3, track="picture", id="morpheus-ms").add(
+        still, at=0, hold=3, id="take-1"), label="Take clip")
+    plan = {**FULL, "takes": [{"generation": "run-1", "clip": "take-1", "note": "first"}]}
     written = shot_plan.set_plan(source, source_id, "main", "Morpheus MS", patch=plan,
                                  outbox_path=tmp_path / "outbox.json")
     assert written.ok, written.as_dict()
@@ -501,7 +503,7 @@ def test_input_kinds_reference_ordered_steps_and_take_output():
         {"from": {"shot": "current", "step": "block"}, "note": "Grade this pass.", "step": "finish"},
         {"make": "A wider plate", "note": "Leave room on the right.", "step": "block"},
     ]
-    plan = {"steps": steps, "inputs": inputs, "takes": [{"media": "preview", "step": "block"}]}
+    plan = {"steps": steps, "inputs": inputs, "takes": [{"media": "preview", "clip": "preview-clip", "step": "block"}]}
     assert validate_plan(plan) == {"version": 1, **plan}
     replacement = [{"name": "finish", "note": "Regrade the new plate."}]
     assert merge_plan({"steps": steps}, {"steps": replacement})["steps"] == replacement
@@ -838,7 +840,7 @@ def test_ts22_plan_list_assets_derived_from_step_scoped_inputs_and_linked_takes(
             {"from": {"shot": "s", "step": "block"}, "step": "finish", "note": "Use the block."},
             {"from": {"shot": "previous", "take": "p-take"}, "note": "Match the take."}],
         "takes": []}
-    previous = {"version": 1, "takes": [{"media": "previous-media", "generation": "p-take"}]}
+    previous = {"version": 1, "takes": [{"media": "previous-media", "generation": "p-take", "clip": "previous-clip"}]}
     bundle = {"shots": {"s": {"payload": {"metadata": {"plan": plan}}},
                         "previous": {"payload": {"metadata": {"plan": previous}}}},
               "placements": [{"shot_id": "s", "occurrence_id": "o", "duration_ms": 1000}]}
@@ -860,14 +862,14 @@ def test_ts22_plan_list_assets_derived_from_step_scoped_inputs_and_linked_takes(
     assert [row["status"] for row in first["steps"]] == ["ready", "waiting"]
     assert first["warnings"] == ["method M: missing start input"]
     assert "assets" not in plan and "status" not in plan["inputs"][0]
-    plan["takes"].append({"media": "blocked", "step": "block"})
+    plan["takes"].append({"media": "blocked", "clip": "block-clip", "step": "block"})
     second = checklist()
     assert [row["status"] for row in second["steps"]] == ["done", "waiting"]
     assert second["inputs"][2]["linked_takes"] == plan["takes"]
     plan["inputs"][1].pop("make")
     plan["inputs"][1]["media"] = "matte"
     assert [row["status"] for row in checklist()["steps"]] == ["done", "ready"]
-    plan["takes"].append({"media": "final", "step": "finish"})
+    plan["takes"].append({"media": "final", "clip": "final-clip", "step": "finish"})
     assert [row["status"] for row in checklist()["steps"]] == ["done", "done"]
 
 
@@ -887,3 +889,107 @@ def test_ts22_method_and_use_warnings_are_advisory(monkeypatch):
     warnings = asset_checklist({}, "s", plan)["warnings"]
     assert warnings == ["plan.inputs[0]: use 'source' asks for 'range'",
                         "plan.inputs[1]: use 'keyframe' asks for 'at'"]
+
+
+@pytest.fixture
+def approval_port(monkeypatch):
+    """In-memory commit port: publish the callback's complete bundle only on success."""
+    import copy
+    from astrid.sdk.timeline import Timeline
+
+    clips = [{"id": cid, "track": "takes", "clipType": "text", "at": 0.0, "hold": 2.0,
+              "text": {"content": cid}, "params": {}, "status": "draft"} for cid in ("one", "two")]
+    internal = {"tracks": [{"id": "takes", "kind": "visual", "status": "draft"}], "clips": clips}
+    state = {"base_parent": {"revision_id": "r0"}, "placements": [],
+             "shots": {"s": {"payload": {"metadata": {}}, "internal_timeline": internal},
+                       "other": {"payload": {}, "internal_timeline": {"clips": [{"id": "elsewhere"}]}}}}
+    history = []
+
+    class Port:
+        def commit(self, fn, *, label, key):
+            candidate = copy.deepcopy(state)
+            fn(SimpleNamespace(bundle=candidate))
+            candidate["base_parent"]["revision_id"] = f"r{len(history) + 1}"
+            history.append(copy.deepcopy(candidate))
+            state.clear()
+            state.update(candidate)
+            return {"data": {"accepted_revision_id": state["base_parent"]["revision_id"]}}
+
+    client = SimpleNamespace(timelines=SimpleNamespace(
+        open_bundle=lambda *a, **k: DomainResult.success({"bundle": copy.deepcopy(state)})))
+    monkeypatch.setattr(Timeline, "open", classmethod(lambda cls, *a, **k: Port()))
+    return client, state, history
+
+
+def test_ts17_approval_and_reapproval_export_only_selected_take(approval_port, capsys):
+    from astrid.core.cli.domain_shots import build_parser
+    from astrid.packs.rendering.shared.rendering_backend import _serialize_admitted_timeline
+    from astrid.sdk.shot_plan import read_plan
+
+    client, state, history = approval_port
+    parser = build_parser(client)
+    args = ["plan", "set", "s", "--project", "p", "--timeline", "t"]
+    takes = [{"generation": "g1", "clip": "one", "covers": ["V"]},
+             {"generation": "g2", "clip": "two", "covers": ["V"]}]
+    code, out = _run(parser, args + ["--set", "method=V", "--set", "status=take_ready",
+                                     "--add-take", json.dumps(takes[0])], capsys)
+    assert code == 0, out
+    code, out = _run(parser, args + ["--set", "status=approved"], capsys)
+    assert code == 0, out
+    assert len(history) == 2
+
+    def witness(selected, other):
+        shot = state["shots"]["s"]
+        plan = read_plan(shot)
+        assert plan["status"] == "approved"
+        statuses = {c["id"]: c["status"] for c in shot["internal_timeline"]["clips"]}
+        assert statuses == {selected: "output", other: "draft"}
+        assert [c["id"] for c in _serialize_admitted_timeline(shot["internal_timeline"])["clips"]] == [selected]
+
+    witness("one", "two")
+    code, out = _run(parser, args + ["--approve-take", "two", "--add-take", json.dumps(takes[1])], capsys)
+    assert code == 0, out
+    assert len(history) == 3
+    assert read_plan(state["shots"]["s"])["takes"] == takes
+    witness("two", "one")
+    assert history[1]["shots"]["s"]["internal_timeline"]["clips"][0]["status"] == "output"
+    code, out = _run(parser, args + ["--approve-take", "two"], capsys)
+    assert code == 0 and out["data"]["unchanged"] is True
+    assert len(history) == 3
+
+
+@pytest.mark.parametrize("clip,selected,message", [
+    (None, None, "clip must be a non-empty string"),
+    ("absent", None, "take clip 'absent' is missing"),
+    ("elsewhere", None, "take clip 'elsewhere' is missing"),
+    ("one", "elsewhere", "not recorded on this shot"),
+])
+def test_ts17_approval_refuses_missing_or_wrong_shot_clip(approval_port, clip, selected, message):
+    import copy
+    from astrid.sdk.shot_plan import set_plan
+
+    client, state, history = approval_port
+    before = copy.deepcopy(state)
+    take = {"generation": "g1", "covers": ["V"]}
+    if clip is not None:
+        take["clip"] = clip
+    result = set_plan(client, "p", "t", "s", patch={"method": ["V"], "status": "approved"},
+                      add_takes=[take], approve_take=selected)
+    assert not result.ok and message in result.error.message
+    assert state == before and not history
+
+
+def test_ts17_approval_refuses_ambiguous_or_incomplete_take(approval_port):
+    import copy
+    from astrid.sdk.shot_plan import set_plan
+
+    client, state, history = approval_port
+    takes = [{"generation": cid, "clip": cid, "covers": ["V"]} for cid in ("one", "two")]
+    before = copy.deepcopy(state)
+    result = set_plan(client, "p", "t", "s", patch={"method": ["V"], "status": "approved"}, add_takes=takes)
+    assert not result.ok and "--approve-take" in result.error.message
+    assert state == before and not history
+    takes[1]["covers"] = []
+    result = set_plan(client, "p", "t", "s", patch={"method": ["V"]}, add_takes=takes, approve_take="two")
+    assert not result.ok and "does not cover every planned method" in result.error.message
+    assert state == before and not history
