@@ -204,6 +204,9 @@ class ProgressDeadline:
     :class:`ExecutionGuardPolicy`) and ``started_at`` (a monotonic time).
     """
 
+    # Supplied by the concrete class (``_AttemptLifetime`` dataclass fields).
+    policy: ExecutionGuardPolicy
+    started_at: float
     progress_deadline: float | None = None
 
     def note_progress(self, payload: Mapping[str, Any] | None, now: float | None = None) -> bool:
