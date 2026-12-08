@@ -734,6 +734,10 @@ class Backend:
         version = current(self.root)
         if version is not None:
             return version if version.python.is_file() else None
+        # An interrupted first install is not a selected legacy interpreter.
+        # Restage and attach the existing workspace instead of invoking it as R0.
+        if self._interrupted_default_install(data):
+            return None
         profile = data / "runtime" / "source-profiles" / "astrid.json"
         value = read_json(profile)
         if not value:
@@ -752,9 +756,10 @@ class Backend:
 
     def reinstallable(self, data: Path) -> bool:
         record = self.service.recorded()
-        return (record.get("owner") == "haus.astrid.runtime"
-                and record.get("data_root") == str(data)
-                and (data / "runtime" / "catalog.json").is_file())
+        return ((record.get("owner") == "haus.astrid.runtime"
+                 and record.get("data_root") == str(data)
+                 and (data / "runtime" / "catalog.json").is_file())
+                or self._interrupted_default_install(data))
 
     @staticmethod
     def _prior_chat_settings(old: Version | None, retained: dict | None = None) -> tuple[Path | None, dict[str, str]]:
@@ -976,6 +981,125 @@ print(json.dumps({'prefix':sys.prefix,'purelib':sysconfig.get_path('purelib'),'o
             raise RuntimeError("Runtime discovery owner identity changed; refusing to change it.")
         return "live"
 
+    def _interrupted_default_install(self, data: Path, profile=None) -> bool:
+        """Recognize only a first install interrupted after default publication.
+
+        This is ownership evidence, not pack admission. The normal fresh
+        candidate/attach/apply path still checks the collection and its pins.
+        In particular, never execute a retained, unselected interpreter.
+        """
+        from astrid_runtime.bootstrap import SourceProfile
+        from astrid_runtime.paths import RuntimePaths
+
+        def record(path: Path) -> dict:
+            path = absolute(path)
+            info = path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or not platform.is_current_user(info)
+                    or (os.name != "nt" and info.st_mode & 0o022)):
+                raise ValueError("Untrusted interrupted install record.")
+
+            def unique(pairs):
+                result = {}
+                for key, value in pairs:
+                    if key in result:
+                        raise ValueError("Duplicate interrupted install record field.")
+                    result[key] = value
+                return result
+
+            value = json.loads(path.read_bytes(), object_pairs_hook=unique)
+            if not isinstance(value, dict):
+                raise ValueError("Invalid interrupted install record.")
+            return value
+
+        try:
+            root = absolute(self.root)
+            paths = RuntimePaths.current(data_root=data)
+            if (os.path.lexists(root / "current")
+                    or os.path.lexists(paths.discovery_path)
+                    or self.service.recorded()
+                    or not paths.catalog_path.is_file()):
+                return False
+            marker = record(root / "install.json")
+            if marker.get("owner") != LABEL or marker.get("data_root") != str(absolute(data)):
+                return False
+            retained = SourceProfile.from_mapping(
+                record(paths.source_profiles_dir / "astrid.json"), expected_profile="astrid")
+            if profile is not None and retained != profile:
+                return False
+            runtime = absolute(retained.runtime_checkout)
+            folder = runtime.parent
+            if (folder.parent != root / "versions" or runtime != folder / "r"
+                    or not re.fullmatch(r"[0-9a-f]{12}", folder.name)):
+                return False
+            staged = SourceProfile.from_mapping(record(folder / "profile.json"), expected_profile="astrid")
+            if staged != retained:
+                return False
+            environment = absolute(retained.runtime_environment)
+            product = absolute(retained.source_checkout)
+            declaration = absolute(retained.service_declaration)
+            if (environment != folder / "py" or product == environment
+                    or not product.is_relative_to(environment)
+                    or declaration != folder / "services.json"
+                    or not all(path.is_dir() for path in (runtime, environment, product))
+                    or not declaration.is_file()
+                    or not retained.source_digest
+                    or any(os.path.lexists(path / ".git") for path in (runtime, product))):
+                return False
+            document = record(folder / "version.json")
+            version = Version.load(document)
+            manifest_path = folder / "manifest.json"
+            manifest = record(manifest_path)
+            if (version.document() != document or version.root != folder
+                    or version.profile != folder / "profile.json"
+                    or version.python != venv_python(environment) or not version.python.is_file()
+                    or version.release <= 0 or version.release != install_release(manifest)
+                    or version.managed_by != marker.get("managed_by")
+                    or version.env.get("ASTRID_RUNTIME_DATA_ROOT") != str(absolute(data))
+                    or version.env.get("ASTRID_HOST_EXECUTION_PROFILE") != "installed"
+                    or version.env.get("ASTRID_SOURCE_PROVENANCE_ROOT") != str(folder / "a")):
+                return False
+            packs = manifest.get("packs")
+            if not isinstance(packs, dict) or not packs:
+                return False
+            manifest_hash = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+            prepared = record(folder / "default-packs-prepared.json")
+            receipt = record(folder / "default-packs.json")
+            collection = absolute(self.service.home / "Astrid" / "packs")
+            if (any(item.get("schema") != "astrid-installed-defaults/v1"
+                    or item.get("manifest_sha256") != manifest_hash for item in (prepared, receipt))
+                    or receipt.get("status") not in {"prepared", "applied"}
+                    or receipt.get("collection") != str(collection)
+                    or "previous" not in receipt or receipt["previous"] is not None
+                    or "previous_manifest_sha256" not in receipt or receipt["previous_manifest_sha256"] is not None):
+                return False
+            publication = receipt["publication"]
+            ids = publication["pack_ids"]
+            pins = publication["pins"]
+            transaction = publication["transaction_id"]
+            revision = publication["revision"]
+            if (not isinstance(ids, list) or not ids or not isinstance(pins, dict)
+                    or set(ids) != set(pins) or not set(ids) <= set(packs)
+                    or not isinstance(transaction, str) or not re.fullmatch(r"[0-9a-f]{32}", transaction)
+                    or type(revision) is not int or revision < 1
+                    or type(publication["previous_revision"]) is not int
+                    or revision != publication["previous_revision"] + 1):
+                return False
+            for pack_id in ids:
+                pin, expected = pins[pack_id], packs[pack_id]
+                if (pin["origin"] != "default" or pin["commit"] != expected["commit"]
+                        or pin["digest"] != expected["digest"]):
+                    return False
+            # The write-ahead receipt alone also exists *before* publication.
+            # Corroborate it with the committed group, but leave all actual
+            # pack/tree admission and repair to the canonical default adapter.
+            group = record(collection / ".group.json")
+            return (group.get("transaction_id") == transaction
+                    and type(group.get("revision")) is int and group["revision"] == revision
+                    and all(group.get("pins", {}).get(pack_id) == pins[pack_id] for pack_id in ids))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
+            return False
+
     def source_checkout_ownership(self, data: Path, installed: Version | None = None) -> bool:
         """Resolve whether the selected workspace belongs to source checkouts.
 
@@ -985,7 +1109,8 @@ print(json.dumps({'prefix':sys.prefix,'purelib':sysconfig.get_path('purelib'),'o
         validator and its two paths must be Git checkout roots. A managed
         profile names the venv's installed product tree (``source_checkout``)
         and an unpacked Runtime archive (``runtime_checkout``); neither is a
-        Git checkout root, so it cannot pass that check.
+        Git checkout root. An independently corroborated interrupted default
+        publication is the only unselected managed-profile exception.
         """
         from astrid_runtime.bootstrap import SourceProfile
         from astrid_runtime.identity import validate_live_owner_identity
@@ -1049,6 +1174,9 @@ print(json.dumps({'prefix':sys.prefix,'purelib':sysconfig.get_path('purelib'),'o
             return False
         try:
             profile = SourceProfile.load(profile_path, expected_profile="astrid")
+            if state == "stopped" and self._interrupted_default_install(data, profile):
+                check_discovery_unchanged()
+                return False
             for raw in (profile.runtime_checkout, profile.source_checkout):
                 validate_checkout_root(absolute(raw))
         except Exception as exc:
