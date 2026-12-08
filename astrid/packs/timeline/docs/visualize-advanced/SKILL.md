@@ -38,4 +38,4 @@ Each run prints the page path last; the other pages (the motion map, the plain m
 Shot 02c, the Morpheus close-up (cut 8, 12.17-16.46 s, canvas 1280x720): `--cut 8 --region 300,0,980,450 --mask <lens mask>` says *tight: it moves up to 8 px (most at 13.67 s)*, so a fixed lens mask needs about 8 px of feather; the motion map puts the strongest change on the mouth (lower centre), not the lenses. After the masked edit, `--cut 8 --region 300,0,980,450 --mask <lens mask> --compare-media <take>` shows whether the take leaves the face alone and whether the edit spills over the mask's edge; then check the mouth against the words with `lipsync`.
 
 ## Next
-Back to `timeline-visualize` for whole-film looks; `retake-shots` for the shot methods these views judge.
+Back to `timeline-visualize` for whole-film looks; `retake-prepare-shots` for the shot methods these views judge.

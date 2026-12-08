@@ -30,17 +30,20 @@ BASE = dict(account="acct", gpu_type="NVIDIA RTX 5090", image="img@sha256:" + "1
             source_digest="0123456789abcdef")
 
 
-def test_host_shutdown_releases_before_closing_owner():
+@pytest.mark.parametrize("hand_off", [False, True])
+def test_host_shutdown_hands_off_verified_idle_claim_or_releases_before_closing(hand_off):
     from types import SimpleNamespace
     from astrid.packs.runpod.adapter import TargetProviderBindings
 
     calls = []
     bindings = TargetProviderBindings(pack_roots=(), holds=None, credentials=None, environ={})
     owner = SimpleNamespace(release=lambda **kw: calls.append(("release", kw)),
-                            close=lambda: calls.append(("close", None)))
+                            close=lambda: calls.append(("close", None)),
+                            can_hand_off=lambda: hand_off)
     bindings.provider = SimpleNamespace(lease_owner=owner)
     bindings.close()
-    assert calls == [("release", {"reason": "host_shutdown"}), ("close", None)]
+    assert calls == ([("close", None)] if hand_off else
+                     [("release", {"reason": "host_shutdown"}), ("close", None)])
 
 
 # ----------------------------------------------------------------------------
@@ -1751,6 +1754,36 @@ def test_machine_keep_for_uses_recorded_consent_data_and_reports_new_limit(monke
     assert captured["consent"].idle_seconds == 7200
 
 
+def test_machine_keep_reports_the_limit_that_shortened_it(monkeypatch, capsys):
+    from types import SimpleNamespace
+    from astrid.core import machines_cli
+
+    row = {"id": "pod-keep", "state": "idle", "live": True, "hourly_usd": 1.39,
+           "release_at": 2_600.0}
+    lease_calls = iter(([row], [{**row, "release_at": 5_000.0,
+                                 "lifetime_ends_at": "2026-12-07T21:16:22Z"}]))
+    monkeypatch.setattr(machines_cli, "_leases", lambda: next(lease_calls))
+    monkeypatch.setattr(machines_cli, "_keep_consent_data", lambda machine_id, rate:
+                        (None, "sha256:" + "d" * 64))
+    captured = {}
+    window = {"bound": "provider_termination", "requested_seconds": 7200.0,
+              "granted_seconds": 5_400.0, "provider_terminate_after": "2026-12-07T21:16:22Z"}
+
+    def keep(**kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(ok=True, raw_result={"result": {"payload": {"keep_window": window}}})
+
+    started = datetime.now(timezone.utc)
+    assert machines_cli.main(["keep", "pod-keep", "--for", "2h", "--max-usd", "4"], keep=keep) == 0
+    out = capsys.readouterr().out
+    assert "Kept for 90m instead of 2h" in out
+    assert "unless extended; can extend to 2026-12-07T21:16:22Z at most" in out
+    assert "RunPod terminates this pod at 2026-12-07T21:16:22Z" in out
+    # The consent deadline leaves room for a keep that queues behind a running job.
+    deadline = datetime.fromisoformat(captured["consent"].deadline.replace("Z", "+00:00"))
+    assert (deadline - started).total_seconds() >= 7200 + 600
+
+
 def test_machine_keep_until_release_requires_cap_and_refuses_unknown_or_ended(monkeypatch, capsys):
     from astrid.core import machines_cli
 
@@ -2131,6 +2164,31 @@ def test_machine_claim_prompt_and_default_retention_and_one_attempt(monkeypatch,
     assert grant.idle_seconds == saved["idle_timeout_seconds"] == 120
     assert grant.wait_for_capacity is False
     assert "claimed manual-pod" in capsys.readouterr().out
+
+
+def test_machine_claim_says_when_runpod_ends_the_machine(monkeypatch, capsys):
+    cli, saved, rows, calls, describe, claim = _claim_cli_case(monkeypatch)
+
+    def claim_with_lifetime(**kwargs):
+        result = claim(**kwargs)
+        rows[-1]["lifetime_ends_at"] = "2026-12-07T21:16:22Z"
+        return result
+
+    assert cli.main(["claim", "--max-usd", "2", "--max-hourly-usd", "2", "--consent", "paid"],
+                    claim=claim_with_lifetime, describe=describe) == 0
+    out = capsys.readouterr().out
+    assert "claimed manual-pod; stops at " in out
+    assert "UTC unless extended; can extend to 2026-12-07T21:16:22Z at most" in out
+
+
+def test_live_lease_row_reports_the_claim_time_runpod_lifetime():
+    from astrid.packs.runpod.machine import lease_row
+
+    record = {"pod_id": "pod-1", "state": "claimed", "operation_id": "a" * 32,
+              "allocation_terminate_after": "2026-12-07T21:16:22Z",
+              "lease": {"state": "idle", "idle_expires_at": 1.0, "paid_expires_at": 2.0}}
+    assert lease_row(record)["lifetime_ends_at"] == "2026-12-07T21:16:22Z"
+    assert lease_row({**record, "state": "cleanup_complete"})["lifetime_ends_at"] is None
 
 
 def test_machine_claim_refuses_missing_paid_consent_or_stockless_missing_ceiling(monkeypatch, capsys):

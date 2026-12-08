@@ -68,9 +68,6 @@ out/
 *.jpg
 *.jpeg
 *.png
-# Required LanPaint workflow resources are release inputs.
-!astrid/packs/h3_av/workflows/lanpaint_h3_av_generalized/mask_full_frame.png
-!astrid/packs/h3_av/workflows/lanpaint_h3_av_generalized/mask_preserve.png
 # Required local effect resources are release inputs.
 !astrid/packs/local/elements/effects/frame-overlay/assets/frame.png
 !astrid/packs/local/elements/effects/end-spanning-layer/assets/card-0.png

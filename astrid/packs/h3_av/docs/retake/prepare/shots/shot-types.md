@@ -1,3 +1,5 @@
+[Retake](../../SKILL.md) › [Prepare](../SKILL.md) › [Shots](SKILL.md) › Shot types
+
 # Retake shot types: from a shot's answers to its method and assets
 
 Every shot is a few answers. Record them in the shot plan, then read the method,

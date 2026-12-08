@@ -145,16 +145,21 @@ can disclose this policy even when no matching GPU is in stock. An optional
 `--deadline` on claim adds a hard absolute UTC limit and must cover the
 disclosed idle retention.
 
-Paid creation sends the earlier of the cap-derived expiry and the requested
-deadline to RunPod as an allocation-time termination bound. The claim also
-requires an acknowledged pod-side watchdog; if it cannot be established,
-the claim is refused and cleanup retains custody until release is verified.
-Acknowledgement means the watchdog is armed and can read its own pod; it does
-not establish permission to delete the pod. The provider deadline remains the
-independent bound.
-Provider termination and billing timing are controlled by RunPod.
-The allocation-time deadline cannot be extended by `machines keep`; release
-and claim a new machine when a longer paid lifetime is needed.
+Paid creation sends RunPod a loose allocation-time termination backstop
+(`terminateAfter`): the saved account budget ceiling divided by the machine's
+hourly rate (24 hours when no ceiling is saved), never earlier than the claim's
+own paid expiry and never later than an explicit `--deadline`. RunPod cannot
+move it on a live pod, so it is the furthest `machines keep` can extend that
+machine. The claim's `--max-usd` and `--for` do not set it; they set the first
+paid expiry and the pod-side watchdog deadline, which `machines keep` re-arms.
+The claim requires an acknowledged pod-side watchdog; if it cannot be
+established, the claim is refused and cleanup retains custody until release
+is verified. Acknowledgement means the watchdog is armed and can read its own
+pod; it does not establish permission to delete the pod.
+The spend caps (`--max-usd` on claim and on each keep, within the saved
+ceiling) are what bound cost; the backstop only limits a pod whose host and
+watchdog both stopped. Provider termination and billing timing are controlled
+by RunPod.
 
 For example, after approval of these illustrative limits:
 
@@ -230,11 +235,18 @@ astrid machines release MACHINE_ID
 ```
 
 Both keep forms require a fresh additional spend cap. `--for` keeps for up to
-that duration, shortened by the cap. `--until-release` disables idle release
+that duration, shortened by the cap or by the RunPod backstop fixed at claim;
+keep reports which limit shortened it instead of refusing. Claim and keep
+print both times: "stops at X unless extended; can extend to Y at most". `--until-release` disables idle release
 until explicit release or the cap's expiry; it is never uncapped. Keep needs
 the live owner and refuses an ended machine, a different pod, a stale owner,
 a release already in progress or replayed consent. If its result is unknown,
 check `astrid machines` before sending another keep.
+
+A host restart (for example onto updated Astrid code) keeps a verified idle
+machine: the stopping host leaves it claimed, its pod watchdog still ends it at
+its release time, and the next host adopts it on its first RunPod operation.
+A machine that is preparing or running a job is released on host shutdown.
 
 **Automatic release only happens while the owning Astrid host is running.**
 If it stops or the computer sleeps, the timer cannot enforce the cap on time

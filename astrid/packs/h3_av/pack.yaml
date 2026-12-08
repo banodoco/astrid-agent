@@ -57,31 +57,41 @@ resources:
 - kind: skill
   path: docs/retake/SKILL.md
 - kind: skill
-  path: docs/retake/setup/SKILL.md
+  path: docs/retake/run/SKILL.md
 - kind: skill
-  path: docs/retake/story/SKILL.md
+  path: docs/retake/align/SKILL.md
 - kind: skill
-  path: docs/retake/previs/SKILL.md
+  path: docs/retake/align/story/SKILL.md
 - kind: skill
-  path: docs/retake/shots/SKILL.md
+  path: docs/retake/align/previs/SKILL.md
 - kind: skill
-  path: docs/retake/materials/SKILL.md
+  path: docs/retake/prepare/SKILL.md
 - kind: skill
-  path: docs/retake/voice/SKILL.md
+  path: docs/retake/prepare/shots/SKILL.md
 - kind: skill
-  path: docs/retake/takes/SKILL.md
+  path: docs/retake/prepare/materials/SKILL.md
 - kind: skill
-  path: docs/retake/finish/SKILL.md
+  path: docs/retake/prepare/materials/stills/SKILL.md
+- kind: skill
+  path: docs/retake/prepare/voice/SKILL.md
+- kind: skill
+  path: docs/retake/generate/SKILL.md
+- kind: skill
+  path: docs/retake/generate/iterate/SKILL.md
+- kind: skill
+  path: docs/retake/edit/SKILL.md
+- kind: skill
+  path: docs/retake/edit/audio/SKILL.md
 - kind: documentation
-  path: docs/retake/previs/playbook.md
+  path: docs/retake/align/previs/playbook.md
 - kind: documentation
-  path: docs/retake/previs/staging.md
+  path: docs/retake/align/previs/staging.md
 - kind: documentation
-  path: docs/retake/shots/shot-types.md
+  path: docs/retake/prepare/shots/shot-types.md
 - kind: documentation
   path: docs/reference.md
 - kind: documentation
-  path: docs/retake/checklist.md
+  path: docs/retake/run/checklist.md
 - kind: documentation
   path: README.md
 - kind: implementation
@@ -110,16 +120,6 @@ resources:
   path: shared/request_v2.py
 - kind: implementation
   path: shared/timing.py
-- kind: asset
-  path: workflows/lanpaint_h3_av_generalized/mask_full_frame.png
-- kind: asset
-  path: workflows/lanpaint_h3_av_generalized/mask_preserve.png
-- kind: workflow
-  path: workflows/lanpaint_h3_av_generalized/source.json
-- kind: workflow
-  path: workflows/lanpaint_h3_av_generalized/workflow.py
-- kind: workflow
-  path: workflows/lanpaint_h3_av_generalized/workflow.vibe.json
 - kind: workflow
   path: workflows/native_h3_continuation/source.json
 - kind: workflow

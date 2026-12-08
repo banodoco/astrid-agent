@@ -1545,7 +1545,22 @@ async def acquire_target(
                             raise ValueError("invalid paid expiry")
                     except (KeyError, TypeError, ValueError, OverflowError) as exc:
                         raise ValueError("RunPod paid claim cannot establish an allocation-time termination bound") from exc
-                    bound = expiry.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+                    # A claim sends the looser account backstop (never shorter than
+                    # its paid expiry, never past its explicit deadline); the
+                    # re-armable pod watchdog enforces the paid expiry itself.
+                    backstop = expiry
+                    if pending.get("provider_backstop_at") is not None:
+                        try:
+                            backstop = datetime.fromisoformat(
+                                str(pending["provider_backstop_at"]).replace("Z", "+00:00"))
+                            if backstop.utcoffset() is None:
+                                raise ValueError("missing timezone")
+                        except (TypeError, ValueError) as exc:
+                            raise ValueError("RunPod paid claim cannot establish an allocation-time termination bound") from exc
+                        backstop = max(expiry, backstop)
+                        if deadline is not None:
+                            backstop = min(backstop, deadline)
+                    bound = backstop.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
                     config = copy.copy(config)
                     config.terminate_after = bound
                     pending["allocation_terminate_after"] = bound

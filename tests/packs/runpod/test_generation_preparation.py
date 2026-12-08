@@ -308,7 +308,13 @@ def test_paid_create_posts_the_journalled_bound_even_if_reply_is_lost(retained, 
         assert record["state"] == "allocation_pending" and not record.get("pod_id")
         bound = record["allocation_terminate_after"]
         assert f'terminateAfter: "{bound}"' in mutation
-        assert datetime.fromisoformat(bound.replace("Z", "+00:00")) == datetime.fromisoformat(record["paid_limits"]["expires_at"])
+        # The provider backstop comes from the saved account ceiling, never shorter
+        # than the claim's paid expiry and never past its explicit deadline.
+        expected = max(datetime.fromisoformat(record["paid_limits"]["expires_at"]),
+                       datetime.fromisoformat(record["provider_backstop_at"]))
+        if record["paid_limits"]["deadline"] is not None:
+            expected = min(expected, datetime.fromisoformat(record["paid_limits"]["deadline"].replace("Z", "+00:00")))
+        assert datetime.fromisoformat(bound.replace("Z", "+00:00")) == expected
         seen.append(bound)
         raise TimeoutError("lost create response")
 

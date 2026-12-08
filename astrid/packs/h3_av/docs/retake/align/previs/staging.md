@@ -1,3 +1,5 @@
+[Retake](../../SKILL.md) › [Align](../SKILL.md) › [Previs](SKILL.md) › Staging sheet
+
 # Staging sheet
 
 One source of truth for where things are in a scene. Every previs shot, anchor

@@ -128,6 +128,45 @@ class _RecordedPaidOffer:
         return self.offer_digest
 
 
+def _fit_keep_window(consent: Any, *, rate: float, now: datetime,
+                     provider_bound: datetime) -> tuple[Any, dict[str, Any]]:
+    """Fit a keep's "for up to" window to the limits that bind it, instead of refusing.
+
+    The window is the requested retention, shortened by the consent's spend cap
+    (at the recorded rate), by its absolute deadline (which a queued keep can
+    reach after the CLI stamped it), and by the RunPod termination time that
+    was fixed at claim. RunPod cannot move a live pod's termination time, so
+    that bound is reported, never extended. Only an empty window refuses, and
+    the refusal names the bound that left nothing to keep.
+    """
+    from .target_selection import PaidSelectionError, _number, _utc
+
+    requested = _number(consent.idle_seconds, "keep seconds")
+    cap_seconds = _number(consent.max_usd, "USD cap") / rate * 3600
+    limits = {"requested": requested, "provider_termination": (provider_bound - now).total_seconds()}
+    if cap_seconds < requested * (1 - 1e-9):
+        # A hair under the cap, so float rounding never turns the cap's own
+        # window into a "cap cannot cover" refusal. A cap computed as exactly
+        # the requested window (as the CLI does) does not bind.
+        limits["usd_cap"] = cap_seconds * (1 - 1e-9)
+    if consent.deadline is not None:
+        limits["consent_deadline"] = (_utc(consent.deadline) - now).total_seconds()
+    bound = min(limits, key=lambda name: (limits[name], name != "requested"))
+    granted = limits[bound]
+    if granted <= 0:
+        when = provider_bound.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        raise PaidSelectionError({
+            "provider_termination": f"this machine reaches its RunPod termination time {when}, "
+                                    "fixed at claim; RunPod cannot extend a live pod. Claim a new machine",
+            "consent_deadline": "the keep consent expired before the host received it; run keep again",
+            "usd_cap": "keep needs a USD cap greater than zero",
+        }.get(bound, "keep needs a duration greater than zero"))
+    window = {"requested_seconds": requested, "granted_seconds": granted, "bound": bound,
+              "provider_terminate_after": provider_bound.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")}
+    # Keep only retains a prepared machine: its whole window is idle retention.
+    return replace(consent, idle_seconds=granted, preparation_seconds=0, execution_seconds=0), window
+
+
 class RunPodLeaseOwner:
     """Small attached-engine lease owned by the existing long-lived host.
 
@@ -379,8 +418,13 @@ class RunPodLeaseOwner:
             authorized = _utc(paid["authorized_at"]).timestamp()
             rate = _number(paid["hourly_usd"], "hourly USD rate")
             cap = _number(paid["max_usd"], "USD cap")
-            expiry = min(lease["paid_expires_at"], _utc(paid["deadline"]).timestamp(),
-                         _utc(paid["expires_at"]).timestamp(), authorized + cap / rate * 3600)
+            # A claim made with --for and no --deadline records deadline None;
+            # its paid bound is then the cap-derived expires_at alone.
+            bounds = [lease["paid_expires_at"], _utc(paid["expires_at"]).timestamp(),
+                      authorized + cap / rate * 3600]
+            if paid.get("deadline") is not None:
+                bounds.append(_utc(paid["deadline"]).timestamp())
+            expiry = min(bounds)
             if not authorized <= now < expiry:
                 return False
             if lease["state"] == "idle":
@@ -787,7 +831,6 @@ class RunPodLeaseOwner:
                 record["provider_account_ref"], record["gpu_type"], rate, "retained-keep",
                 record.get("network_volume_datacenter_id"), record.get("accepted_gpu_type_id")))
             current = datetime.fromtimestamp(now, timezone.utc)
-            expiry = consent.validate(_RecordedPaidOffer(rate, digest), self.selection.preferences, current)
             if (consent.invocation_id == limits.get("invocation_id")
                     or consent.invocation_id in self._paid_consent_ids):
                 raise PaidSelectionError("paid consent was already used; keep requires fresh consent")
@@ -797,8 +840,9 @@ class RunPodLeaseOwner:
                     raise ValueError("missing timezone")
             except (KeyError, TypeError, ValueError, AttributeError) as exc:
                 raise PaidSelectionError("provider termination deadline cannot be confirmed; release and claim again") from exc
-            if expiry > provider_bound:
-                raise PaidSelectionError("keep exceeds the provider termination deadline; release and claim again")
+            consent, window = _fit_keep_window(consent, rate=rate, now=current, provider_bound=provider_bound)
+            expiry = min(consent.validate(_RecordedPaidOffer(rate, digest), self.selection.preferences, current),
+                         provider_bound)
             cost = (_number(lease.get("estimated_cost_usd", 0), "estimated USD cost", zero=True)
                     + max(0, now - lease.get("accounted_at", lease["started_at"])) * rate / 3600)
             lease.update(paid_expires_at=expiry.timestamp(),
@@ -810,7 +854,8 @@ class RunPodLeaseOwner:
                            "hourly_usd": rate, "max_usd": consent.max_usd,
                            "deadline": consent.deadline, "expires_at": expiry.isoformat(),
                            "authorized_at": current.isoformat(), "idle_seconds": consent.idle_seconds}
-            record = self._save(record, lease, paid_limits=paid_limits, estimated_cost_usd=cost)
+            record = self._save(record, lease, paid_limits=paid_limits, estimated_cost_usd=cost,
+                                last_keep={**window, "expires_at": expiry.isoformat()})
             record = self._sync_deadline(record)
             self._paid_consent_ids.add(consent.invocation_id)
             self._arm(record)
@@ -1209,6 +1254,42 @@ class RunPodLeaseOwner:
                   and self.clock() >= self_stop["deadline"] else "provider_terminated")
         self.release(reason=reason, _expected_operation=operation)
         return reason
+
+    def can_hand_off(self) -> bool:
+        """Whether host shutdown may leave this claim for the next host to adopt.
+
+        Only a verified idle claim qualifies: its pod watchdog has acknowledged a
+        self-stop deadline that is no later than the provider's allocation-time
+        termination bound, so the pod stays bounded while no host runs. A
+        restarted host adopts it through ``recover_job``; anything else
+        (preparing, active, releasing, unacknowledged watchdog) is released.
+        """
+        from .target_selection import _utc
+
+        with self.lock:
+            if self._release_inflight or self.closed or not self.started:
+                return False
+            record = self._read()
+            if record is None or record.get("state") != "claimed" or not record.get("pod_id"):
+                return False
+            lease = record.get("lease") or {}
+            self_stop = record.get("self_stop") or {}
+            now = self.clock()
+            try:
+                bound = _utc(record["allocation_terminate_after"]).timestamp()
+                deadline = float(self_stop["deadline"])
+                idle_until = float(lease["idle_expires_at"])
+            except Exception:  # noqa: BLE001 - unproven bounds keep the release-on-shutdown default.
+                return False
+            job = lease.get("job")
+            preparation = lease.get("preparation")
+            return (lease.get("state") == "idle"
+                    and lease.get("owner_epoch") == self.epoch
+                    and self_stop.get("acknowledged") is True
+                    and now < idle_until and deadline <= bound
+                    and record.get("observer_unreaped") is not True
+                    and (preparation is None or preparation.get("state") == "prepared")
+                    and (job is None or job.get("state") in {"exited", "cancelled"}))
 
     def close(self) -> None:
         """Host shutdown; saved custody is cleaned before the next admission."""

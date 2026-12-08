@@ -1,3 +1,5 @@
+Retake › Run › Checklist
+
 # Retake checklist
 
 ## Maintain and improve this checklist
@@ -24,7 +26,7 @@ plans.
 | --- | --- | --- | --- | --- |
 |  |  |  |  | after every change |
 
-Cadence and gates: see Retake skill, Look, report, get feedback.
+Cadence and gates: see Retake › Run, Look, report, get feedback.
 
 ### Scene questions
 
@@ -54,8 +56,7 @@ revision or media ID and write `App` or `render`.
 |  |  |  |  |  |  |  |
 
 ## Setup
-Guide: Retake skill S0 — Start.
-
+Guide: Retake › Run, S0 — Start.
 
 | ID | Task | Done when | Progress |
 | --- | --- | --- | --- |
@@ -69,8 +70,7 @@ Guide: Retake skill S0 — Start.
 | S0.8 | Gather character and brand references | Reference media IDs, including mascot sheet if relevant, are noted | [ ] |
 
 ## Story
-Guide: Retake skill S1 — Sequencing.
-
+Guide: Retake › Align › Story, S1 — Sequencing.
 
 | ID | Task | Done when | Progress |
 | --- | --- | --- | --- |
@@ -82,6 +82,7 @@ Guide: Retake skill S1 — Sequencing.
 **Creative alignment gate:** The creator explicitly approves the full cut including previs and scratch audio; see the decision in the feedback log.
 
 ## Previs
+Guide: Retake › Align › Previs and its staging sheet.
 
 | ID | Task | Done when | Progress |
 | --- | --- | --- | --- |
@@ -92,8 +93,7 @@ Guide: Retake skill S1 — Sequencing.
 | P.4 | Hand on each new shot | Name, world-time range, frame and sound cues are recorded for shots and materials | [ ] |
 
 ## Shots — map the cut
-Guide: Retake skill S2 — Map the cut and structure.
-
+Guide: Retake › Prepare › Shots, S2 — Map the cut and structure.
 
 | ID | Task | Done when | Progress |
 | --- | --- | --- | --- |
@@ -103,8 +103,7 @@ Guide: Retake skill S2 — Map the cut and structure.
 | S2.4 | Link shot plans to previs | Each new beat records previs shot name, world-time range and frame | [ ] |
 
 ## Shots — choose a method
-Guide: Retake skill S3 — Choose a method.
-
+Guide: Retake › Prepare › Shots, S3 — Choose a method, and its shot types.
 
 | ID | Task | Done when | Progress |
 | --- | --- | --- | --- |
@@ -114,11 +113,11 @@ Guide: Retake skill S3 — Choose a method.
 **S3 gate:** See the method decision in the feedback log.
 
 ## Materials
-Guide: Retake skill S4 — Source material.
+Guide: Retake › Prepare › Materials, S4 — Source material; stills in Retake › Prepare › Materials › Stills.
 
 | ID | Task | Done when | Progress |
 | --- | --- | --- | --- |
-| S4.1 | List the source material this scene needs, backwards from the shot plans (see [Start from the asset list](materials/SKILL.md#start-from-the-asset-list)) | Every unit shows its current first frame and each input its recipe needs, marked have or make, with a source and destination; the creator has seen the list | [ ] |
+| S4.1 | List the source material this scene needs, backwards from the shot plans (see [Start from the asset list](../prepare/materials/SKILL.md#start-from-the-asset-list)) | Every unit shows its current first frame and each input its recipe needs, marked have or make, with a source and destination; the creator has seen the list | [ ] |
 | S4.2 | Prepare and check the source material | Placement is recorded in S0.6; the media is attached to its shot plan or marked as shared scene material here | [ ] |
 | S4.3 | Optional default — make a continuity sheet | Wardrobe, props, lighting, and eyeline are captured in a shared reference | [ ] |
 | S4.4 | Approve look plate | Approved hero still is recorded | [ ] |
@@ -129,8 +128,7 @@ Guide: Retake skill S4 — Source material.
 **S4 gate:** See the source-material decision in the feedback log.
 
 ## Voice
-Guide: Retake skill S5 — Voice track.
-
+Guide: Retake › Prepare › Voice, S5 — Voice track.
 
 | ID | Task | Done when | Progress |
 | --- | --- | --- | --- |
@@ -140,8 +138,7 @@ Guide: Retake skill S5 — Voice track.
 **S5 gate:** See the voice-track decision in the feedback log.
 
 ## Takes
-Guide: Retake skill S6 — Takes.
-
+Guide: Retake › Generate, S6 — Takes.
 
 | ID | Task | Done when | Progress |
 | --- | --- | --- | --- |
@@ -152,8 +149,7 @@ Take approval lives in shot plans. See `timelines shots plan list` for the
 scene's shot-plan status; do not add a checklist sign-off here.
 
 ## Finish — picture lock
-Guide: Retake skill S7 — Edit.
-
+Guide: Retake › Edit, S7 — Edit.
 
 | ID | Task | Done when | Progress |
 | --- | --- | --- | --- |
@@ -165,8 +161,7 @@ Guide: Retake skill S7 — Edit.
 **S7 gate:** See the edit-lock decision in the feedback log.
 
 ## Finish — audio
-Guide: Retake skill S8 — Sound.
-
+Guide: Retake › Edit › Audio, S8 — Sound.
 
 | ID | Task | Done when | Progress |
 | --- | --- | --- | --- |
@@ -177,8 +172,7 @@ Guide: Retake skill S8 — Sound.
 **S8 gate:** See the mix decision in the feedback log.
 
 ## Finish — delivery
-Guide: Retake skill S9 — Final review and delivery.
-
+Guide: Retake › Edit › Audio, S9 — Final review and delivery.
 
 | ID | Task | Done when | Progress |
 | --- | --- | --- | --- |
@@ -190,8 +184,7 @@ Guide: Retake skill S9 — Final review and delivery.
 **S9 gate:** See the final-review decision in the feedback log.
 
 ## Finish — close-out
-Guide: Retake skill S10 — Close-out.
-
+Guide: Retake › Run, S10 — Close-out.
 
 | ID | Task | Done when | Progress |
 | --- | --- | --- | --- |

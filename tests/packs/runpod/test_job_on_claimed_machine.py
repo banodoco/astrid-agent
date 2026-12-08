@@ -377,6 +377,46 @@ def test_restart_recovers_claim_from_journal_through_provider_bindings(machine_c
     bindings.close()
 
 
+def test_code_update_restart_keeps_claim_made_without_deadline(machine_case, monkeypatch):
+    """A host restart (e.g. onto updated code) keeps using the claimed machine."""
+    from astrid.core.generation import settings
+    from astrid.packs.runpod import target_selection, machine as rm
+    from astrid.packs.runpod.worker_preparation import write_target_record
+
+    c = machine_case
+    claim(c)
+    record = c.read()
+    record["paid_limits"]["deadline"] = None  # `machines claim --for 120m` without --deadline
+    write_target_record(c.owner.path, record)
+    c.host.close()
+    monkeypatch.setattr(settings, "machine_policy", lambda *args, **kwargs: c.prefs.as_mapping())
+    monkeypatch.setattr(target_selection, "canonical_claim_path", lambda *args, **kwargs: c.owner.path)
+    forbid_allocation(c, monkeypatch)
+
+    from astrid.packs.runpod import worker_owner
+
+    real_owner = worker_owner.RunPodLeaseOwner
+    epochs = [record["lease"]["owner_epoch"]]
+    for _restart in range(2):
+        monkeypatch.setattr(worker_owner, "RunPodLeaseOwner", real_owner)
+        bindings, _ = restart_bindings(c, monkeypatch)
+        provider = bindings.get(kind="runpod", engine="comfyui", job=True)
+        adopted = c.read()
+        assert adopted["state"] == "claimed" and adopted["pod_id"] == "pod-1"
+        assert adopted["lease"]["owner_epoch"] == provider.lease_owner.epoch not in epochs
+        assert adopted["paid_limits"] == record["paid_limits"]
+        epochs.append(provider.lease_owner.epoch)
+        provider.placement = c.adapter.placement
+        provider.validate = c.adapter.validate
+        provider.observe_mounts = c.adapter.observe_mounts
+        c.machine = rm.MACHINE.for_host(provider, begin=lambda lease: None, done=lambda lease: None)
+        run(c, job(c, len(epochs)))
+        # Graceful host shutdown hands the verified idle claim to the next host.
+        bindings.close()
+        assert c.read()["state"] == "claimed"
+        assert c.creates == 1 and not c.deletes
+
+
 def test_missing_claim_preferences_refuses_and_release_reconciles(machine_case, monkeypatch):
     from astrid.core.generation import settings
     from astrid.packs.runpod import target_selection

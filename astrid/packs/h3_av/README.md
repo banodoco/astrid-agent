@@ -87,8 +87,7 @@ keyframes. `edit` and `continue` still require a source.
 The compiler targets the packaged native Seitanism MiniMax H3 AV continuation
 graph, the native `H3V2VGranularFractionalDenoise` spatial/temporal mask route
 for ordinary source-backed edits, and the opt-in native-v2 Character Swap graph.
-The LanPaint helper remains in `shared/compile.py` but is not on the active
-edit dispatch. It fails closed when a request asks for a graph or composition
+It fails closed when a request asks for a graph or composition
 feature the selected route cannot represent.
 Runtime admission and RunPod lifecycle remain Astrid/VibeComfy
 responsibilities.

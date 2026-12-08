@@ -167,14 +167,19 @@ def _vibecomfy_invocation_preflight(
                 run_inputs = resolve_inputs(managed_manifest, supplied_workflow_inputs)
             except AssetManifestError as exc:
                 raise ValueError(str(exc)) from exc
-        managed_source_digest = next(
-            (
-                "sha256:" + str(record["sha256"])
-                for record in (managed_manifest or {}).get("assets", [])
-                if isinstance(record, Mapping) and record.get("binding") == "source_video"
-            ),
-            None,
-        )
+        # An H3 archive may bind source_video to a model-only derivative (e.g.
+        # prepared-silent-source.mkv for an audio-less clip); its lineage names the
+        # prepared source the worker is actually handed.
+        managed_source_digest = None
+        managed_source_digests = set()
+        for record in (managed_manifest or {}).get("assets", []):
+            if isinstance(record, Mapping) and record.get("binding") == "source_video":
+                if managed_source_digest is None:
+                    managed_source_digest = "sha256:" + str(record["sha256"])
+                managed_source_digests.add("sha256:" + str(record["sha256"]))
+                lineage = record.get("lineage")
+                if isinstance(lineage, Mapping) and lineage.get("kind") == "h3_source_conform":
+                    managed_source_digests.add(str(lineage.get("sha256")))
         if source_descriptor is not None:
             # Match GenericPackHost._materialize_inputs exactly; the original
             # filename is descriptor evidence, not the worker's input basename.
@@ -184,7 +189,7 @@ def _vibecomfy_invocation_preflight(
                 "source_video", source_descriptor[2], source_descriptor[1],
             )
             source_video_path.write_bytes(read_object(source_descriptor[0], "source_video"))
-            if managed_source_digest is not None and source_descriptor[0] != managed_source_digest:
+            if managed_source_digests and source_descriptor[0] not in managed_source_digests:
                 raise ValueError("managed assets conflict with workflow inputs: source_video")
             if "source_video" not in run_inputs:
                 run_inputs["source_video"] = source_video_path.name

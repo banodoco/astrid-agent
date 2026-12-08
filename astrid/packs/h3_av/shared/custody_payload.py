@@ -38,7 +38,8 @@ class CustodyPayload(TypedDict):
 # Task and attempt identity are host authority, not part of this admission
 # digest: a retry uses the same admission and a distinct host attempt.
 _SECTIONS = frozenset(CustodyPayload.__annotations__)
-_LOCATOR_KEYS = frozenset({"path", "local_path", "job_dir", "build_dir", "out_dir", "bundle", "manifest_path"})
+_LOCATOR_KEYS = frozenset({"path", "local_path", "job_dir", "build_dir", "out_dir", "bundle", "manifest_path",
+                           "bound_file"})
 
 
 def canonical_bytes(document: Mapping[str, Any]) -> bytes:
@@ -272,6 +273,27 @@ def build_payload(state: Mapping[str, Any], compilation: Mapping[str, Any], *,
             del projected["member"]
             staged.append(projected)
         prepared["input_assets"] = staged
+    if "conditioning_measurements" in prepared:
+        # A measurement's bound_file is the job-local path the planner read,
+        # e.g. <job>/h3/plan/assets/..., so it differs between the admitting
+        # controller and the worker. Bind the measured bytes instead.
+        measured = []
+        for row in prepared["conditioning_measurements"]:
+            if not isinstance(row, Mapping):
+                raise ValueError("H3 conditioning measurement must be an object")
+            row = dict(row)
+            if "bound_file" in row:
+                if "bound_identity" in row:
+                    raise ValueError("H3 conditioning bound identity collides")
+                bound = row.pop("bound_file")
+                if bound is not None and not isinstance(bound, str):
+                    raise ValueError("H3 conditioning bound file is malformed")
+                try:
+                    row["bound_identity"] = None if bound is None else identity(Path(bound))
+                except OSError as exc:
+                    raise ValueError("H3 conditioning bound file is missing") from exc
+            measured.append(row)
+        prepared["conditioning_measurements"] = measured
     prepared = project(prepared)
     prepared["assets"] = [project_permission(row) if str(row.get("binding", "")).startswith("permission_mask_")
                           else project(row) for row in assets]

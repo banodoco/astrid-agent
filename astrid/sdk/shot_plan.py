@@ -44,13 +44,17 @@ PLAN_KEY = "plan"
 PLAN_VERSION = 1
 METHOD_CODES = ("V", "LC", "LM", "R", "M", "E", "K")
 STATUSES = ("planned", "in_progress", "take_ready", "approved")
-FIELDS = ("version", "on_screen", "line", "intent", "method", "check", "inputs", "status", "takes")
+FIELDS = ("version", "on_screen", "line", "intent", "prompt", "method", "check", "steps", "inputs", "status", "takes")
+# Inputs as one list, ordered steps, and a step reference on takes (Plan 126 TS-20, astrid-dev#3323).
+INPUT_THINGS = ("media", "clip", "from", "make")
+INPUT_ENTRY_FIELDS = INPUT_THINGS + ("note", "use", "for", "at", "range", "step")
+STEP_FIELDS = ("name", "note", "prompt")
 INPUT_FIELDS = ("references", "voice", "masks")
 VOICE_FIELDS = ("media", "range")
-TAKE_FIELDS = ("generation", "media", "note", "range", "covers")
+TAKE_FIELDS = ("generation", "media", "note", "range", "covers", "step")
 # ``--set`` paths and how their text is read.
 SET_PATHS = {
-    "line": "text", "intent": "text", "check": "text", "status": "status",
+    "line": "text", "intent": "text", "prompt": "text", "check": "text", "status": "status",
     "method": "methods", "on_screen": "list",
     "inputs.references": "list", "inputs.masks": "list",
     "inputs.voice.media": "text", "inputs.voice.range": "range",
@@ -126,7 +130,7 @@ def validate_plan(plan: Any, *, stored: bool = False) -> dict[str, Any]:
     version = out.setdefault("version", PLAN_VERSION)
     if isinstance(version, bool) or version != PLAN_VERSION:
         raise ShotPlanError(f"plan.version must be {PLAN_VERSION}")
-    for key in ("line", "intent", "check"):
+    for key in ("line", "intent", "prompt", "check"):
         if key in out:
             _text(out[key], key)
     if "on_screen" in out:
@@ -145,7 +149,46 @@ def validate_plan(plan: Any, *, stored: bool = False) -> dict[str, Any]:
             raise ShotPlanError("plan.method K (keep) stands alone: a kept shot has no other method")
     if "status" in out and out["status"] not in STATUSES:
         raise ShotPlanError(f"plan.status must be one of {', '.join(STATUSES)}")
-    if "inputs" in out:
+    step_names: set[str] = set()
+    if "steps" in out:
+        if not isinstance(out["steps"], list) or not out["steps"]:
+            raise ShotPlanError("plan.steps must be a non-empty list of {name, note}")
+        for index, step in enumerate(out["steps"]):
+            if not isinstance(step, Mapping):
+                raise ShotPlanError(f"plan.steps[{index}] must be an object")
+            _unknown(step, STEP_FIELDS, f"plan.steps[{index}]")
+            name = _text(step.get("name"), f"steps[{index}].name")
+            if name in step_names:
+                raise ShotPlanError(f"plan.steps names {name!r} twice")
+            step_names.add(name)
+            if "note" in step:
+                _text(step["note"], f"steps[{index}].note")
+            if "prompt" in step:
+                _text(step["prompt"], f"steps[{index}].prompt")
+    if isinstance(out.get("inputs"), list):
+        for index, entry in enumerate(out["inputs"]):
+            where = f"plan.inputs[{index}]"
+            if not isinstance(entry, Mapping):
+                raise ShotPlanError(f"{where} must be an object")
+            _unknown(entry, INPUT_ENTRY_FIELDS, where)
+            things = [key for key in INPUT_THINGS if key in entry]
+            if len(things) != 1:
+                raise ShotPlanError(f"{where} needs exactly one of {', '.join(INPUT_THINGS)}; has {things or 'none'}")
+            if things == ["from"]:
+                source = entry["from"]
+                if not isinstance(source, Mapping) or not source.get("shot") or len([k for k in ("take", "step") if k in source]) != 1:
+                    raise ShotPlanError(f"{where}.from must be {{shot, take}} or {{shot, step}}")
+            elif things == ["make"]:
+                _text(entry["make"], f"inputs[{index}].make")
+            else:
+                _text(entry[things[0]], f"inputs[{index}].{things[0]}")
+            _text(entry.get("note"), f"inputs[{index}].note")
+            use = entry.get("use")
+            if use is not None and use not in ("start", "end", "keyframe", "character", "look", "motion", "source", "mask", "voice", "layout") and not str(use).startswith("x-"):
+                raise ShotPlanError(f"{where}.use {use!r} is not a built-in tag; prefix a custom one with x-")
+            if "step" in entry and entry["step"] not in step_names:
+                raise ShotPlanError(f"{where}.step {entry['step']!r} is not one of plan.steps")
+    elif "inputs" in out:
         inputs = out["inputs"]
         if not isinstance(inputs, Mapping):
             raise ShotPlanError("plan.inputs must be an object")
@@ -180,6 +223,8 @@ def validate_plan(plan: Any, *, stored: bool = False) -> dict[str, Any]:
             _unknown(take, TAKE_FIELDS, f"plan.takes[{index}]")
             if not take.get("generation") and not take.get("media"):
                 raise ShotPlanError(f"plan.takes[{index}] needs a generation or a media id")
+            if "step" in take and take["step"] not in step_names:
+                raise ShotPlanError(f"plan.takes[{index}].step {take['step']!r} is not one of plan.steps")
             for key in ("generation", "media", "note"):
                 if key in take:
                     _text(take[key], f"takes[{index}].{key}")
@@ -218,7 +263,7 @@ def combine_patches(first: Mapping[str, Any] | None, second: Mapping[str, Any] |
 def _merged(plan: dict[str, Any], patch: Mapping[str, Any]) -> dict[str, Any]:
     plan = copy.deepcopy(plan)
     for key, value in patch.items():
-        if key == "inputs" and isinstance(value, Mapping) and isinstance(plan.get("inputs"), Mapping):
+        if key == "inputs" and isinstance(value, Mapping) and isinstance(plan.get("inputs"), Mapping):  # list inputs replace whole
             inputs = dict(plan["inputs"])
             for name, item in value.items():
                 if name == "voice" and isinstance(item, Mapping) and isinstance(inputs.get("voice"), Mapping):

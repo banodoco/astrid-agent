@@ -1247,7 +1247,7 @@ def _compose_media(
 
 
 def _mux_generated(video: Path, audio: Path, destination: Path) -> None:
-    """Create one candidate container without dropping LanPaint's audio role."""
+    """Create one candidate container without dropping the generated audio role."""
 
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None or _probe(video) is None or _probe(audio) is None:
@@ -2244,7 +2244,7 @@ def compose_candidate(
                 duration=float(schedule["duration"]),
             )
         elif generated_audio is not None:
-            # A paired LanPaint result must never silently discard its audio
+            # A paired generated result must never silently discard its audio
             # stream, even when no protected source interval needs splicing.
             candidate = destination / f"{generated_video.stem}.muxed.mkv"
             _mux_generated(generated_video, generated_audio, candidate)

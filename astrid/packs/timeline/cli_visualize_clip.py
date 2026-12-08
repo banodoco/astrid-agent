@@ -64,7 +64,8 @@ def prepare(parsed: argparse.Namespace) -> dict[str, Any]:
     plan = (shot_row or {}).get("plan") or {}
     mask, mask_from = getattr(parsed, "mask", None), "--mask"
     if not mask and shot_row is not None:
-        masks = list(((plan.get("inputs") or {}).get("masks")) or [])
+        _ins = plan.get("inputs") or {}
+        masks = ([e["media"] for e in _ins if isinstance(e, dict) and e.get("use") == "mask" and e.get("media")] if isinstance(_ins, list) else list(_ins.get("masks") or []))
         if masks:
             mask, mask_from = str(masks[0]), f"the shot plan's inputs.masks ({shot_row.get('name')})"
     take, take_from = getattr(parsed, "compare_media", None), "--compare-media"
