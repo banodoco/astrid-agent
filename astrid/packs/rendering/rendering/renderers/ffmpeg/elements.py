@@ -305,6 +305,9 @@ class _ElementLookup:
         # A registry with the timeline's pinned project element snapshots staged in.
         self._registry: Any = registry
         self.renderers = ClipRendererRegistry()
+        from astrid.packs.rendering.rendering.renderers.threejs.element import CLAIM
+
+        self.renderers.claim(CLAIM)
 
     def find(self, clip: Mapping[str, Any]) -> tuple[Any, str]:
         """``(element definition, label)``; raises ``ValueError`` for an unregistered element."""
@@ -339,6 +342,10 @@ def renderer_for(clip: Mapping[str, Any], *, theme_path: Path | None = None,
                  lookup: _ElementLookup | None = None) -> ClipRendererClaim:
     """One renderer claim for an element clip, including its qualified owner."""
     lookup = lookup or _ElementLookup(theme_path)
+    from astrid.packs.rendering.rendering.renderers.threejs.element import CLAIM, CLIP_TYPE
+
+    if clip.get("clipType") == CLIP_TYPE:
+        return lookup.renderers.resolve(CLAIM.id)
     try:
         element, _label = lookup.find(clip)
     except Exception:  # noqa: BLE001
@@ -409,6 +416,11 @@ def _element_digests(
     lookup = _ElementLookup(theme_path, registry=registry)
     digests: dict[str, str] = {}
     for clip in clips:
+        from astrid.packs.rendering.rendering.renderers.threejs import element as threejs
+
+        if clip.get("clipType") == threejs.CLIP_TYPE:
+            digests[f"{threejs.CLIP_TYPE}:{clip.get('id')}"] = threejs.source_digest(clip)
+            continue
         element, label = lookup.find(clip)
         if label not in digests:
             if element_adapter_id(element) != REMOTION_ADAPTER:
@@ -506,7 +518,11 @@ def resolve_element_clips(
     def rendered_by_adapter(adapter: str) -> str:
         # The Remotion project is only inspected when a Remotion window exists.
         if adapter not in digests_by_adapter:
-            if lookup.renderers.resolve(adapter).runner == "pack":
+            if lookup.renderers.resolve(adapter).runner == "threejs":
+                from astrid.packs.rendering.rendering.renderers.threejs import element as threejs
+
+                digests_by_adapter[adapter] = threejs.renderer_digest()
+            elif lookup.renderers.resolve(adapter).runner == "pack":
                 from astrid.packs.rendering.rendering.renderers.ffmpeg import python_adapter
 
                 digests_by_adapter[adapter] = python_adapter.renderer_digest()
@@ -560,7 +576,13 @@ def resolve_element_clips(
                 prepared.verify()
             hit = cached.is_file()
             if not hit:
-                if pack_runner:
+                if claim.runner == "threejs":
+                    from astrid.packs.rendering.rendering.renderers.threejs import element as threejs
+
+                    produced = threejs.render_window(
+                        request, sub, workspace=pass_dir / f"window-{index}", config=config,
+                    )
+                elif pack_runner:
                     produced = (python_render_window or _render_with_python)(
                         request, sub, workspace=pass_dir / f"window-{index}", config=config,
                         elements=definitions, assets=resolved_assets, assets_dir=assets_path.parent,

@@ -59,6 +59,7 @@ class RenderCommandInputs:
     # Set (by the caller, who owns the file) to stream-copy a conformant cut
     # list through this ffconcat list instead of running the filter graph.
     concat_list_path: Path | None = None
+    theme_path: Path | None = None
 
 
 def timeline_canvas(timeline_data: Mapping[str, Any]) -> tuple[int, int, int]:
@@ -164,12 +165,15 @@ def resolve_render_command_inputs(
         raise ValueError("timeline must contain a JSON object")
     registry = load_registry(assets_path)
     validate_ffmpeg_media_timeline(timeline_data)
+    settings = normalized.backend_config.get("rendering.ffmpeg", {}).get("remotion", {})
+    theme = settings.get("theme_path") or normalized.backend_config.get("rendering.remotion", {}).get("theme_path")
     return RenderCommandInputs(
         timeline_path=timeline_path,
         assets_path=assets_path,
         output_path=(root / "outputs" / normalized.output_name).resolve(),
         timeline_data=timeline_data,
         registry=dict(registry),
+        theme_path=Path(str(theme)) if theme is not None else None,
     )
 
 
@@ -275,8 +279,17 @@ def build_filter_graph(
         track.get("id"): track for track in timeline_data.get("tracks", [])
     }
     video_clips, overlay_clips, audio_clips = _media_clip_groups(timeline_data)
-    if not video_clips and not overlay_clips:
-        raise ValueError("ffmpeg engine needs at least one visual media clip")
+    from astrid.packs.rendering.rendering.renderers.ffmpeg.support import picture_frames
+    from astrid.packs.rendering.rendering.renderers.ffmpeg.text import _parse_color
+    from astrid.packs.rendering.shared.rendering_backend import _resolved_theme_for_render
+
+    visual_end = picture_frames(timeline_data)
+    theme = _resolved_theme_for_render(inputs.timeline_path, inputs.theme_path, timeline_config=timeline_data)
+    visual_theme = theme["visual"]
+    red, green, blue, _alpha = _parse_color(
+        visual_theme.get("background") or visual_theme.get("color", {}).get("bg", "#000000")
+    )
+    background = f"0x{red:02x}{green:02x}{blue:02x}"
 
     concat_copy = inputs.concat_list_path is not None
     asset_keys: list[str] = []
@@ -374,16 +387,18 @@ def build_filter_graph(
                    and registry["assets"][str(overlay_clips[0]["asset"])].get("resolution") == f"{width}x{height}")))
     # An element window is ProRes 4444 with alpha. The single-spine path below drops alpha
     # (whatever RGB sits under a transparent pixel would show), so a timeline with one is
-    # composed over black on the layered path, which keeps the alpha.
+    # composed over the theme background on the layered path, which keeps the alpha.
     from astrid.packs.rendering.rendering.renderers.ffmpeg.elements import INTERMEDIATE_PREFIX
     if any(str(clip.get("asset", "")).startswith(INTERMEDIATE_PREFIX) for clip in all_visual):
+        legacy = False
+    if cursor != visual_end:
         legacy = False
     if not legacy:
         copy_video_input = None
     layered_spine = copy_video_input is None and not legacy
     if copy_video_input is None and not legacy:
-        duration = max(clip_end_frame(c, fps) for c in all_visual) / fps
-        filters.append(f"color=c=black:s={width}x{height}:r={fps}:d={duration:.6f},format=rgba[layer0]")
+        duration = visual_end / fps
+        filters.append(f"color=c={background}:s={width}x{height}:r={fps}:d={duration:.9f},format=rgba,trim=end_frame={visual_end}[layer0]")
         spine = "layer0"
         layer = 0
         # The first authored track is topmost, matching Remotion.
@@ -471,14 +486,13 @@ def build_filter_graph(
             )
             spine = spine_out
         if layered_spine and inputs.text_overlays:
-            filters.append(f"[{spine}]{_RGB_TO_TV_709},format=yuv420p,{_COLOUR_FRAMES}[vout]")
+            filters.append(f"[{spine}]fps={fps},trim=end_frame={visual_end},{_RGB_TO_TV_709},format=yuv420p,{_COLOUR_FRAMES}[vout]")
 
     if audio_clips:
         # A silent first input fixes the mix's duration to the picture and
         # covers leading, inter-clip and trailing gaps without serializing
         # overlapping clips. amix is a float sum: no normalization or limiter.
         rate = inputs.audio_sample_rate
-        visual_end = max(clip_end_frame(clip, fps) for clip in all_visual)
         samples = math.floor(visual_end * rate / fps + 0.5)
         filters.append(f"anullsrc=r={rate}:cl=stereo,atrim=end_sample={samples}[asilence]")
         audio_labels = ["[asilence]"]
@@ -541,8 +555,9 @@ def _asset_input_argv(inputs: RenderCommandInputs) -> list[str]:
         else:
             argv.extend(["-i", str(asset_path)])
     for overlay in inputs.text_overlays:
+        _width, _height, fps = timeline_canvas(timeline_data)
         argv.extend(
-            ["-loop", "1", "-t", f"{overlay.end:.6f}", "-i", str(overlay.path)]
+            ["-loop", "1", "-framerate", str(fps), "-t", f"{overlay.end:.6f}", "-i", str(overlay.path)]
         )
     return argv
 
@@ -598,17 +613,22 @@ def build_render_command_from_inputs(inputs: RenderCommandInputs) -> list[str]:
     """Return FFmpeg argv for already-resolved, strictly supported inputs."""
     filters, copy_video_input = build_filter_graph(inputs)
     has_audio = _has_audio_clips(inputs.timeline_data)
+    input_argv = _asset_input_argv(inputs)
+    generated_picture = not input_argv
+    if generated_picture:
+        # An empty film's theme canvas is its sole video source. Give that
+        # finite graph to the lavfi demuxer, just as file-backed films have
+        # explicit video inputs (also preserving render-path provenance).
+        input_argv = ["-f", "lavfi", "-i", ";".join(filters).replace("[vout]", "[out0]")]
     return [
         "ffmpeg",
         "-hide_banner",
         "-y",
-        *_asset_input_argv(inputs),
-        *(["-filter_complex", ";".join(filters)] if filters else []),
+        *input_argv,
+        *(["-filter_complex", ";".join(filters)] if filters and not generated_picture else []),
         "-map",
-        (
-            f"{copy_video_input}:v:0"
-            if copy_video_input is not None
-            else "[vout]"
+        "0:v:0" if generated_picture else (
+            f"{copy_video_input}:v:0" if copy_video_input is not None else "[vout]"
         ),
         *(["-map", "[aout]"] if has_audio else []),
         "-c:v",

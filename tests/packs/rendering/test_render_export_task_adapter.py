@@ -36,6 +36,7 @@ from astrid.packs.rendering.actions.render.task_adapter import (
 from astrid.packs.rendering.rendering.renderers.remotion import run as remotion_run
 from astrid.sdk import workspace_client
 from astrid.sdk.workspace_client import WorkspaceClient
+from tests.packs.rendering.test_ffmpeg_elements import registered_chapter_card
 
 FIXTURE_VIDEO = Path(__file__).resolve().parents[2] / "fixtures" / "reshape" / "hype_regression" / "broll.mp4"
 TS = "2026-08-25T00:00:00.000000+00:00"
@@ -213,7 +214,7 @@ def test_media_timeline_selects_ffmpeg_without_remotion_configuration(
 
 
 def test_media_with_element_clip_takes_the_ffmpeg_element_pass(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, registered_chapter_card
 ) -> None:
     """Only the element clip needs Remotion: FFmpeg renders, with the Remotion project configured."""
 

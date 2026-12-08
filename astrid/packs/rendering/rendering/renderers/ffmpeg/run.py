@@ -135,7 +135,7 @@ def _probe_identity(path: Path) -> list[Any]:
 
 def _support_with_probe(request: RenderRequest, *, workspace: Path, probe) -> SupportReport:
     if request.metadata.get("review") is not None:
-        return _support_load_failure("Review overlay requires rendering.remotion or rendering.threejs")
+        return _support_load_failure("Review overlay requires --backend rendering.remotion; for worlds use --backend rendering.threejs")
     timeline_path = _input_path(request.timeline_path, workspace)
     if request.assets_registry_path is None:
         return _support_load_failure("rendering.ffmpeg requires an assets registry")

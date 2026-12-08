@@ -416,7 +416,9 @@ def support(request: RenderRequest, *, workspace: Path) -> SupportReport:
     )
 
 
-def _protocol_render(request: RenderRequest, *, workspace: Path) -> RenderResult:
+def _protocol_render(
+    request: RenderRequest, *, workspace: Path, _settings: _ThreeSettings | None = None,
+) -> RenderResult:
     # Render re-validates everything itself; it never trusts a prior support
     # verdict.
     if request.audio not in (None, AudioOwnership.RENDERED):
@@ -445,7 +447,7 @@ def _protocol_render(request: RenderRequest, *, workspace: Path) -> RenderResult
             details={"backend_config": dict(own_config)},
         )
     try:
-        settings = _default_settings()
+        settings = _settings or _default_settings()
     except ValueError as exc:
         raise_unsupported_error(
             backend=BACKEND_ID,

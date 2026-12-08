@@ -179,15 +179,15 @@ def is_media_clip(clip: Mapping[str, Any], track: Mapping[str, Any]) -> bool:
 # Clip kinds that are not Remotion elements: FFmpeg draws them itself, or
 # refuses them for reasons the element pass cannot remove (media spellings
 # FFmpeg does not read, adjustment layers that filter what lies beneath them,
-# live scenes that need another composition, its own audio-reactive path).
+# its own audio-reactive path). Worlds use the built-in three.js element renderer.
 _NON_ELEMENT_CLIP_TYPES = frozenset({
     "media", "video", "image", "audio", "hold", "text",
-    "effect-layer", "haus.astrid.liveScene", audio_reactive_colour.EFFECT_ID,
+    "effect-layer", audio_reactive_colour.EFFECT_ID,
 })
 
 
 def is_element_clip(clip: Mapping[str, Any], track: Mapping[str, Any]) -> bool:
-    """A Remotion element on a visual track: its frames come from the element pass."""
+    """A rendered element on a visual track: its frames come from the element pass."""
 
     clip_type = clip.get("clipType")
     return (
@@ -652,32 +652,30 @@ def structural_reasons(
     if element_ranges:
         reasons.extend(_text_below_element_reasons(clips, tracks, visual_track_ids, element_ranges, fps))
 
-    if not base_ranges and not element_ranges:
-        reasons.append("rendering.ffmpeg needs at least one visual media clip")
-    else:
-        # Element windows become media clips, so they extend the picture, and a
-        # timeline made of elements alone gets its picture from them.
-        cursor = max([bounds.end for bounds in base_ranges] + [end for _, end, _ in element_ranges])
-        for bounds in audio_ranges:
-            clip_id = bounds.clip.get("id")
-            if bounds.end > cursor:
-                reasons.append(
-                    f"Audio clip {clip_id!r} ends outside the visual frame bounds"
-                )
-        media_coverage_end = cursor
-        for clip in clips:
-            if clip.get("clipType") != "text":
-                continue
-            try:
-                _, text_end = _text_window(clip)
-            except ValueError:
-                continue
-            if math.floor(text_end * fps + 0.5) > media_coverage_end:
-                reasons.append(
-                    f"Text clip {clip.get('id')!r} ends at {text_end:.6f}, beyond "
-                    f"the visual media coverage end {media_coverage_end / fps:.6f}"
-                )
+    # Native titles extend the picture just like media and element windows.
+    # Empty timelines still draw one frame of the theme background.
+    cursor = picture_frames(timeline_data)
+    for bounds in audio_ranges:
+        clip_id = bounds.clip.get("id")
+        if bounds.end > cursor:
+            reasons.append(f"Audio clip {clip_id!r} ends outside the visual frame bounds")
     return _dedupe(reasons)
+
+
+def picture_frames(timeline_data: Mapping[str, Any]) -> int:
+    """Canonical visual extent shared by support and the background compositor."""
+    fps = _canvas(timeline_data)[2]
+    tracks = {track.get("id"): track for track in timeline_data.get("tracks", [])
+              if isinstance(track, Mapping)}
+    end = 1
+    for clip in timeline_data.get("clips", []):
+        if not isinstance(clip, Mapping) or tracks.get(clip.get("track"), {}).get("kind") != "visual":
+            continue
+        try:
+            end = max(end, clip_end_frame(clip, fps))
+        except ValueError:
+            pass  # The semantic check reports malformed timing separately.
+    return end
 
 
 def pack_renderer_clip_reasons(clip: Mapping[str, Any]) -> list[str]:
@@ -1262,6 +1260,14 @@ def support(
     reasons.extend(structural_reasons(timeline_data, allow_elements=True, element_adapter=element_adapter))
     elements = element_clips(timeline_data)
     if elements:
+        from astrid.packs.rendering.rendering.renderers.threejs import element as threejs
+        from astrid.packs.rendering.shared.rendering_backend import _timeline_alpha
+
+        worlds = [clip for clip in elements if clip.get("clipType") == threejs.CLIP_TYPE]
+        if worlds:
+            reasons.extend(threejs.support_reasons(timeline_data))
+            if _timeline_alpha(timeline_data):
+                reasons.append("World alpha output requires --backend rendering.threejs")
         unresolved = {}
         for clip in elements:
             why = element_resolution_problem(clip) if element_resolution_problem is not None else None

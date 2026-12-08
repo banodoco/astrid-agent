@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, cast
 
 from astrid.core.env_vars import ASTRID_REMOTION_PROJECT_DIR
-from astrid.core.rendering.routing import choose_renderer, remotion_routing_reasons
+from astrid.core.rendering.routing import choose_renderer, remotion_requirements, remotion_routing_reasons
 from astrid.pack_api import load_default_registry
 from astrid.core.execution.executor.runner import ExecutorRunRequest, run_executor
 from astrid.pack_api import require_runtime_materialized_file
@@ -34,12 +34,9 @@ _LOG = logging.getLogger(__name__)
 
 PACK_ID = "rendering.render"
 FAMILY = "render_export"
-# The paired/local worker owns backend selection.  Ordinary media timelines
-# use the canonical FFmpeg renderer; timelines the FFmpeg backend's structural
-# check rejects (see ``remotion_routing_reasons``) require the server-owned
-# Remotion runtime: for element clips only (FFmpeg's element pass), else for
-# the whole timeline (``choose_renderer``).  This is fixed policy, never a
-# task/browser parameter.
+# The worker owns backend selection. FFmpeg assembles admitted clip renderers;
+# only browser-backed windows or a whole-film Remotion fallback need the
+# server-owned capture runtime. This is fixed policy, never a task parameter.
 FFMPEG_SELECTOR = "rendering.ffmpeg"
 REMOTION_SELECTOR = "rendering.remotion"
 DEFAULT_OUTPUT_NAME = "render.mp4"
@@ -335,7 +332,11 @@ class RenderExportTaskAdapter:
         project_slug, config, registry, params = _decode_spec(task)
         from astrid.core.rendering.remotion_runtime import remotion_runtime_status
 
-        remotion_reasons = remotion_routing_reasons(config)
+        try:
+            selector, _selector_reason = choose_renderer(config, remotion_ok=True)
+            remotion_reasons = remotion_requirements(config, selector)
+        except ValueError as exc:
+            raise RenderExportRefused(str(exc)) from exc
         requires_remotion = bool(remotion_reasons)
         if requires_remotion:
             _LOG.info("Remotion runtime needed because: %s", remotion_reasons[0])
@@ -445,11 +446,6 @@ class RenderExportTaskAdapter:
             output_path = staging_dir / output_name
             # Element-only refusals stay on FFmpeg, which renders just those
             # clips with the Remotion runtime configured below.
-            selector = (
-                choose_renderer(config, remotion_ok=True)[0]
-                if requires_remotion
-                else FFMPEG_SELECTOR
-            )
             renderer_inputs: dict[str, Any] = {
                 "timeline": str(owned_timeline_path),
                 # The canonical executor manifest requires the immutable

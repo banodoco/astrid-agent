@@ -1039,7 +1039,6 @@ def test_support_accepts_text_window_boundaries(
 @pytest.mark.parametrize(
     ("case", "reason"),
     [
-        ("text_only_no_media", "needs at least one visual media clip"),
         ("text_from", "must not declare from"),
         ("text_position", "unsupported transforms"),
         ("text_audio_track", "must sit on a visual track"),
@@ -1052,7 +1051,6 @@ def test_support_accepts_text_window_boundaries(
         ("text_bad_color", "color"),
         ("text_bad_shadow", "textShadow"),
         ("missing_font", "no TTF font"),
-        ("text_past_media", "beyond the visual media coverage"),
         ("text_fade_envelope_too_long", "fade envelope"),
     ],
 )
@@ -1065,10 +1063,7 @@ def test_support_fails_closed_for_text_semantics(
     _with_font(monkeypatch, "font.ttf")
     timeline_data = _timeline()
 
-    if case == "text_only_no_media":
-        timeline_data = _timeline(include_audio=False)
-        timeline_data["clips"] = [_text_clip()]
-    elif case == "extra_visual_media_track":
+    if case == "extra_visual_media_track":
         timeline_data["tracks"].append({"id": "v2", "kind": "visual", "label": "B"})
         timeline_data["clips"].append(
             {
@@ -1107,8 +1102,6 @@ def test_support_fails_closed_for_text_semantics(
         )
     elif case == "text_bad_shadow":
         timeline_data["clips"].append(_text_clip(params={"textShadow": "1 2"}))
-    elif case == "text_past_media":
-        timeline_data["clips"].append(_text_clip(at=3.5, hold=2))
     elif case == "text_fade_envelope_too_long":
         timeline_data["clips"].append(
             _text_clip(effects={"fade_in": 0.75, "fade_out": 0.5})
@@ -1122,6 +1115,45 @@ def test_support_fails_closed_for_text_semantics(
     assert report.supported is False
     assert any(reason in item for item in report.reasons)
     assert report.alternatives == ["rendering.remotion"]
+
+
+@pytest.mark.parametrize("case", ["text_only_no_media", "text_past_media"])
+def test_text_extends_picture_on_theme_background(tmp_path: Path, case: str) -> None:
+    """Titles own their picture duration, including after the last media frame."""
+    timeline = _timeline(include_audio=False, duration=1)
+    timeline["theme_overrides"]["visual"]["background"] = "#1a1a2e"
+    title = _text_clip(at=0 if case == "text_only_no_media" else 0.5, hold=1.5)
+    assets = {"assets": {}}
+    if case == "text_only_no_media":
+        timeline["clips"] = [title]
+        duration = 1.5
+    else:
+        _lavfi(tmp_path, "video.mp4", "-f", "lavfi", "-i", "color=red:s=640x360:r=30:d=1",
+               "-c:v", "libx264", "-pix_fmt", "yuv420p")
+        assets = {"assets": {"video": {"file": "video.mp4", "type": "video/mp4"}}}
+        timeline["clips"].append(title)
+        duration = 2
+    (tmp_path / "timeline.json").write_text(json.dumps(timeline))
+    (tmp_path / "assets.json").write_text(json.dumps(assets))
+    request = _request(tmp_path)
+    report = ffmpeg.support(request, workspace=tmp_path)
+    assert report.supported, report.reasons
+    result = ffmpeg._protocol_render(request, workspace=tmp_path)
+    output = tmp_path / result.video.path
+    probe = json.loads(subprocess.run(
+        ["ffprobe", "-v", "error", "-count_frames", "-select_streams", "v:0",
+         "-show_entries", "stream=nb_read_frames", "-of", "json", str(output)],
+        check=True, capture_output=True, text=True,
+    ).stdout)
+    assert int(probe["streams"][0]["nb_read_frames"]) == round(duration * 30)
+    frame = subprocess.run(
+        ["ffmpeg", "-v", "error", "-ss", str(duration - 0.25), "-i", str(output),
+         "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+        check=True, capture_output=True,
+    ).stdout
+    assert tuple(frame[:3]) == pytest.approx((26, 26, 46), abs=3)
+    assert sum(all(frame[n + channel] > 170 for channel in range(3))
+               for n in range(0, len(frame), 3)) > 100
 
 
 def test_clip_fit_refusal_names_clip_and_property():
