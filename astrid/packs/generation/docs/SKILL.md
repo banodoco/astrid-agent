@@ -107,7 +107,9 @@ The CLI has the same shape:
 
 `--dry-run` prints the plan without running it. With `--placement runpod` and no
 claimed machine it stays ready and adds a `warnings` entry naming the claim the
-real run needs (see the RunPod machine skill). `--out` puts the result in a
+real run needs (see the RunPod machine skill). It adds an `insufficient_storage`
+warning, with free and needed bytes, when the Runtime's disk is below the free-space
+floor that would refuse the real run. `--out` puts the result in a
 folder you name; without it, files land in `./outputs/<task-id>/`.
 
 Until first-frame conditioning lands, image-to-video uses the image as a style and subject reference, not as the exact first frame; the first frame is not guaranteed to match the picture.

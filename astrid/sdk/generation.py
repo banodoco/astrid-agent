@@ -542,6 +542,53 @@ def _claimed_machine_warning(kind, machine=None):
     return None
 
 
+def _runtime_disk_floor_warning():
+    """A dry-run warning when the Runtime would refuse the submit for want of free disk.
+
+    Runtime admission keeps a free-disk floor (``ASTRID_RUNTIME_FREE_DISK_FLOOR_BYTES``, 1 GiB by
+    default) on its data root and refuses a task that would leave less, or the executor fails with
+    ``insufficient_storage``. This reads the same root, floor and free space. None when there is
+    room or nothing can be measured."""
+    import math
+    import os
+    import shutil
+
+    try:
+        from astrid.sdk.storage_root import resolve_runtime_data_root
+
+        root = resolve_runtime_data_root()
+        if root is None:
+            return None
+        try:
+            from runtime_protocol.storage import free_disk_floor_bytes
+
+            floor = int(free_disk_floor_bytes())
+        except ImportError:
+            floor = int(os.environ.get('ASTRID_RUNTIME_FREE_DISK_FLOOR_BYTES', str(1024 ** 3)))
+        probe = Path(root)
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        available = int(shutil.disk_usage(probe).free)
+    except Exception:  # noqa: BLE001 - a dry run never fails on a disk probe
+        return None
+    if available >= floor:
+        return None
+    shortfall = floor - available
+    return {
+        'code': 'insufficient_storage',
+        'message': (
+            f'the Runtime data root {root} has {available / 1e6:,.0f} MB free, below the '
+            f'{floor / 1e6:,.0f} MB free-space floor that task admission keeps, so submitting this '
+            f'request would be refused: free at least {max(1, math.ceil(shortfall / 1e6)):,} MB on that '
+            'disk first (`astrid doctor` reports reclaimable Astrid storage, and `astrid dev reclaim` '
+            'removes expired media-open copies, media views and visualize previews; old generation '
+            'outputs and other files on the disk count too)'),
+        'available_bytes': available,
+        'floor_bytes': floor,
+        'path': str(root),
+    }
+
+
 def _runpod_placement_policy(*, engine, machine=None, consent=(), idle_timeout_s=None):
     """A job may shorten its warm hold; the claim owns its paid bounds."""
     return {'kind': 'runpod', 'engine': engine,
@@ -2378,12 +2425,15 @@ class GenerationFacade:
             readiness['entry'].update(preview)
             if align == 'trust':
                 readiness['alignment'] = {'mode': 'trust', 'verified': False}
+            # Kept out of ``issues`` so the dry run still reads ready: the request is admissible,
+            # and claiming a machine or freeing disk are separate steps taken after the dry run.
+            warnings = []
             if is_remote_target:
-                # Kept out of ``issues`` so the dry run still reads ready: the request is admissible,
-                # and the claim is a separate step the person may take after the dry run.
-                warning = _claimed_machine_warning(placement.kind, placement.machine)
-                if warning is not None:
-                    readiness['warnings'] = [warning]
+                warnings.append(_claimed_machine_warning(placement.kind, placement.machine))
+            warnings.append(_runtime_disk_floor_warning())
+            warnings = [warning for warning in warnings if warning is not None]
+            if warnings:
+                readiness['warnings'] = warnings
             return readiness
 
         from vibecomfy.workflow_bundle import emit_bundle
