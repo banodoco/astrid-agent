@@ -2725,3 +2725,35 @@ def test_cc7d_classifier_conform_uses_original_source_facts(tmp_path, monkeypatc
         assert graph["99"]["inputs"]["start_time"] == 0
         assert graph["99"]["inputs"]["frame_load_cap"] == 48
     assert compiled["contribution_snapshot_digest"] == prepared["job"]["contribution_snapshot"]["digest"]
+
+
+@pytest.mark.ffmpeg
+def test_bridge_accepts_the_picture_bounded_aac_tail_of_the_generated_mux(tmp_path):
+    """Live failure: a 158-frame bridge (39 + 80 + 39) was refused after generation as
+    "bridge generated audio is short". The workflow muxes AAC with -shortest, so the
+    file stops at the last whole codec frame before the final picture. That tail lies
+    under the protected right owner, whose own PCM is delivered there."""
+    from tests.packs.h3_av.test_handle_build_compose import _bridge_media_fixture
+    from astrid.packs.h3_av.shared.compose import _decode_exact_pcm, _muxed_audio_tail_floor
+
+    prepared, source_a, source_b, _, _ = _bridge_prepared_fixture(tmp_path)  # 39 + 63 + 39 = 141, the 5 + 17k grid
+    total, left, gap = 141, 39, 63
+    lossless = tmp_path / "standin.mkv"
+    _bridge_media_fixture(lossless, total, 101)
+    generated = tmp_path / "generated.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pixel_format", "rgb24", "-video_size", "64x32",
+                    "-framerate", "24", "-i", str(lossless.with_suffix(".rgb")), "-i", str(lossless.with_suffix(".wav")),
+                    "-map", "0:v:0", "-map", "1:a:0", "-c:v", "libx264rgb", "-qp", "0", "-pix_fmt", "rgb24",
+                    "-c:a", "aac", "-ar", "32000", "-af", f"apad=whole_dur={total / 24 + 1}", "-shortest", str(generated)],
+                   check=True, capture_output=True, timeout=30)
+    generated_pcm, channels = _decode_exact_pcm(generated, generated=True)
+    floor = _muxed_audio_tail_floor(generated, total * 2000)
+    assert channels == 2 and floor is not None and len(generated_pcm) == floor * 4 < total * 2000 * 4
+
+    composition = compose_candidate(preparation=prepared, source=source_a, generated=generated, out_dir=tmp_path / "composed")
+    pcm, _ = _decode_exact_pcm(Path(composition["candidate"]["path"]))
+    pcm_a, _ = _decode_exact_pcm(source_a)
+    pcm_b, _ = _decode_exact_pcm(source_b)
+    stride = 2000 * 4
+    assert len(pcm) == total * stride
+    assert pcm == pcm_a[:left * stride] + generated_pcm[left * stride:(left + gap) * stride] + pcm_b[:(total - left - gap) * stride]
