@@ -152,6 +152,7 @@ def _vibecomfy_invocation_preflight(
             from astrid.packs.vibecomfy.asset_manifest import (
                 AssetManifestError,
                 read_archive_bytes,
+                require_asset_placement,
                 resolve_inputs,
             )
 
@@ -162,6 +163,8 @@ def _vibecomfy_invocation_preflight(
             except AssetManifestError as exc:
                 raise ValueError(str(exc)) from exc
             managed_manifest = resolved.manifest
+            require_asset_placement("local_server" if inputs.get("comfy_url") else "managed",
+                                    managed_manifest["assets"])
             managed_members = resolved.members
             try:
                 run_inputs = resolve_inputs(managed_manifest, supplied_workflow_inputs)
