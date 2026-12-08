@@ -158,3 +158,92 @@ def test_write_refuses_marker_in_supplied_array(tmp_path):
         cli.main(['video', '--entry', 'h3', '--template', 'h3:references', '--set', 'duration=1',
                   '--set', 'prompt="hello"', '--set', 'references=[{"$hole":"unknown"}]', '--write', str(path)])
     assert not path.exists()
+
+
+def defaulted():
+    return {'template': {'name': 'defaulted', 'purpose': 'test', 'holes': [
+        {'name': 'line', 'type': 'string', 'help': 'dialogue', 'source': {'set': 'line'}},
+        {'name': 'duration', 'type': 'number', 'help': 'seconds', 'source': {'set': 'duration'},
+         'default': 3},
+        {'name': 'tags', 'type': 'array', 'help': 'tags', 'source': {'shot': 'inputs.tags'},
+         'default': ['plain']},
+    ]}, 'request': {'prompt': {'$hole': 'line'}, 'duration': {'$hole': 'duration'},
+                    'tags': {'$hole': 'tags'}}}
+
+
+def test_hole_default_fills_an_unfilled_hole_and_a_fill_overrides_it():
+    document = defaulted()
+    first = templates.fill(document, ['line="a"'])
+    assert first == {'prompt': 'a', 'duration': 3, 'tags': ['plain']}
+    first['tags'].append('mutated')
+    assert document['template']['holes'][2]['default'] == ['plain']
+    assert templates.fill(document, ['line="a"', 'duration=4.5'],
+                          {'shot': {'inputs': {'tags': ['shot']}}, 'occurrence': {}}) == {
+        'prompt': 'a', 'duration': 4.5, 'tags': ['shot']}
+    assert templates.fill(document, ['line="a"'], {'shot': {'inputs': {}}, 'occurrence': {}})['tags'] == ['plain']
+    with pytest.raises(ValueError, match="missing fill.*line.*set"):
+        templates.fill(document, ['duration=4'])
+
+
+@pytest.mark.parametrize('default, message', [
+    ('3', "hole 'duration'.*default.*number"),
+    (True, "hole 'duration'.*default.*number"),
+    ({'$hole': 'line'}, "hole 'duration'.*default.*number"),
+])
+def test_hole_default_must_match_its_type_even_when_filled(default, message):
+    document = defaulted()
+    document['template']['holes'][1]['default'] = default
+    with pytest.raises(ValueError, match=message):
+        templates.fill(document, ['line="a"', 'duration=4'])
+
+
+def test_hole_default_may_not_carry_a_marker():
+    document = defaulted()
+    document['template']['holes'][2]['default'] = [{'$hole': 'line'}]
+    with pytest.raises(ValueError, match="leftover marker 'line'.*hole 'tags'"):
+        templates.fill(document, ['line="a"'])
+
+
+EXACT_FIRST_LAST_BEFORE = {
+    'version': 2, 'duration': 3, 'prompt': 'p',
+    'media': [
+        {'asset': 'first', 'role': 'timeline', 'modality': 'image', 'at': {'frame': 0}, 'hold': 'chunk'},
+        {'asset': 'last', 'role': 'timeline', 'modality': 'image', 'at': {'frame': -1}, 'hold': 'chunk'},
+    ],
+}
+
+
+def test_exact_first_last_duration_defaults_to_the_previous_request():
+    fills = ['prompt="p"', 'first_image="first"', 'last_image="last"']
+    document = templates.fill(templates.find('h3:exact-first-last'), fills)
+    # Same value and same serialized key order as the recipe produced when
+    # duration was a literal 3.
+    assert json.dumps(document) == json.dumps(EXACT_FIRST_LAST_BEFORE)
+    longer = templates.fill(templates.find('h3:exact-first-last'), [*fills, 'duration=5'])
+    assert longer == {**EXACT_FIRST_LAST_BEFORE, 'duration': 5}
+
+
+def test_templates_show_prints_hole_defaults(capsys):
+    assert cli.main(['templates', 'show', 'h3:exact-first-last']) == 0
+    shown = json.loads(capsys.readouterr().out)
+    holes = {hole['name']: hole for hole in shown['template']['holes']}
+    assert holes['duration']['default'] == 3
+    assert 'default' not in holes['prompt']
+
+
+def test_exact_first_middle_last_fills_three_chunk_stills():
+    template = templates.find('h3:exact-first-middle-last')
+    holes = {hole['name']: hole for hole in template['template']['holes']}
+    assert holes['duration']['default'] == 4
+    assert 'default' not in holes['middle_frame']
+    assert holes['middle_frame']['type'] == 'integer'
+    document = templates.fill(template, ['prompt="p"', 'first_image="a"', 'middle_image="b"',
+                                         'last_image="c"', 'middle_frame=45'])
+    assert document == {'version': 2, 'duration': 4, 'prompt': 'p', 'media': [
+        {'asset': 'a', 'role': 'timeline', 'modality': 'image', 'at': {'frame': 0}, 'hold': 'chunk'},
+        {'asset': 'b', 'role': 'timeline', 'modality': 'image', 'at': {'frame': 45}, 'hold': 'chunk'},
+        {'asset': 'c', 'role': 'timeline', 'modality': 'image', 'at': {'frame': -1}, 'hold': 'chunk'},
+    ]}
+    with pytest.raises(ValueError, match="hole 'middle_frame'.*integer"):
+        templates.fill(template, ['prompt="p"', 'first_image="a"', 'middle_image="b"',
+                                  'last_image="c"', 'middle_frame=45.5'])

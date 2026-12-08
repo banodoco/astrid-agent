@@ -224,9 +224,15 @@ and delivered hold. Exact delivery is checked against the composed media,
 not inferred from conditioning.
 
 [exact-first-last](recipes/exact-first-last.json) holds frame 0 and the
-last delivered chunk (frames 69–71 of the three-second shot).
+last delivered chunk (frames 69–71 of a three-second shot; `duration` is a
+hole that defaults to 3).
 [exact-mid-shot-still](recipes/exact-mid-shot-still.json) requests frame 37
-and holds frames 35–38. The other picture frames and all audio are generated.
+and holds frames 35–38.
+[exact-first-middle-last](recipes/exact-first-middle-last.json) holds frame 0,
+the chunk containing its `middle_frame` hole (45 holds 43–46) and the last
+delivered chunk of a shot whose `duration` defaults to 4 (frames 94–95). A
+middle frame sharing the first or last chunk, or outside the shot, is refused.
+The other picture frames and all audio are generated.
 These are CPU admission and compilation examples, not evidence of live
 model quality. A single-frame hold (`hold: frame`) requires soft timed guide
 admission and can produce a small jump. Timed-guide recipes and their

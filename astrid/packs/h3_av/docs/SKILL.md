@@ -84,10 +84,16 @@ points, not snippets to copy into the skill:
 - [fixed-audio-redub](recipes/fixed-audio-redub.json): edit a mouth against a
   supplied audio slice; [shot-fixed-audio-redub](recipes/shot-fixed-audio-redub.json)
   gets the source occurrence, line and selected voice slice from a shot plan.
+- [exact-first-last](recipes/exact-first-last.json),
+  [exact-first-middle-last](recipes/exact-first-middle-last.json) and
+  [exact-mid-shot-still](recipes/exact-mid-shot-still.json): keep exact stills.
+  Each still holds its whole latent chunk (chunks of 1,4,4,4,4 frames repeat
+  every 17 frames), so a middle frame must not share the first or last chunk.
 
 Recipes are JSON files with a `template` and a v2 `request`; each hole marker
 is a whole value, `{"$hole": "name"}`. Fill `--set NAME=JSON` with JSON values,
-including quoted strings. There are no implicit defaults or string interpolation.
+including quoted strings. A hole may declare a default, used when it is not
+filled and shown by `templates show`; there is no string interpolation.
 A recipe path can replace its qualified name. For shot-sourced holes supply
 `--from-shot`, `--project` and `--timeline`; select the intended occurrence.
 The refusal names a missing hole and its source. Choose the voice slice and

@@ -51,7 +51,18 @@ def find(name):
     return matches[0][2]
 
 
+_TYPE_CHECKS = {
+    'string': lambda v: isinstance(v, str),
+    'number': lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v),
+    'integer': lambda v: isinstance(v, int) and not isinstance(v, bool),
+    'boolean': lambda v: isinstance(v, bool),
+    'object': lambda v: isinstance(v, dict),
+    'array': lambda v: isinstance(v, list),
+}
+
+
 def fill(document, assignments=(), shot=None):
+    """Fill a recipe's holes; an unfilled hole takes its declared ``default``."""
     holes = {}
     for hole in document['template']['holes']:
         if not isinstance(hole, dict) or not isinstance(hole.get('name'), str):
@@ -62,8 +73,12 @@ def fill(document, assignments=(), shot=None):
         source = hole.get('source')
         if not isinstance(source, dict) or len(source) != 1 or next(iter(source)) not in ('set', 'shot', 'occurrence'):
             raise ValueError(f'hole {name!r} needs exactly one set, shot or occurrence source')
-        if not isinstance(next(iter(source.values())), str) or hole.get('type') not in ('string', 'number', 'integer', 'boolean', 'object', 'array') or not isinstance(hole.get('help'), str):
+        if not isinstance(next(iter(source.values())), str) or hole.get('type') not in _TYPE_CHECKS or not isinstance(hole.get('help'), str):
             raise ValueError(f'hole {name!r} has an invalid declaration; source {source!r}')
+        # A declared default is checked even when a fill replaces it, so a bad
+        # recipe fails for every caller rather than only for those who omit it.
+        if 'default' in hole and not _TYPE_CHECKS[hole['type']](hole['default']):
+            raise ValueError(f"hole {name!r} (source {source!r}) default {hole['default']!r} requires {hole['type']}")
         holes[name] = hole
     values = {}
     def label(name):
@@ -89,14 +104,17 @@ def fill(document, assignments=(), shot=None):
                 for part in key.split('.'):
                     value = value[part]
             except (KeyError, TypeError):
-                raise ValueError(f'missing fill for {label(name)}') from None
-            values[name] = value
+                if 'default' not in hole:
+                    raise ValueError(f'missing fill for {label(name)}') from None
+            else:
+                values[name] = value
         if name not in values:
-            raise ValueError(f'missing fill for {label(name)}')
+            if 'default' not in hole:
+                raise ValueError(f'missing fill for {label(name)}')
+            values[name] = copy.deepcopy(hole['default'])
         value = values[name]
         typ = hole['type']
-        good = {'string': lambda v: isinstance(v, str), 'number': lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v), 'integer': lambda v: isinstance(v, int) and not isinstance(v, bool), 'boolean': lambda v: isinstance(v, bool), 'object': lambda v: isinstance(v, dict), 'array': lambda v: isinstance(v, list)}[typ](value)
-        if not good:
+        if not _TYPE_CHECKS[typ](value):
             raise ValueError(f'{label(name)} requires {typ}')
     def reject_nested_markers(value, name):
         if isinstance(value, dict):
