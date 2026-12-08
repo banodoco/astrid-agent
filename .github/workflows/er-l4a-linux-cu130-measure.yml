@@ -37,6 +37,12 @@ jobs:
           venv="$RUNNER_TEMP/er-l4a-agent-venv"
           python -m venv "$venv"
           "$venv/bin/python" -m pip install --no-cache-dir -e .
+          # Engine custody and install locking require runtime_protocol, which
+          # is not in the Agent project dependencies. Use the existing pinned
+          # Runtime installer (no daemon, credentials, or provider required).
+          "$venv/bin/python" -c 'import json; print("Runtime pin:", json.load(open("runtime.lock.json"))["source_commit"])'
+          PIP_NO_CACHE_DIR=1 "$venv/bin/python" scripts/ci_install_runtime.py
+          "$venv/bin/python" -I -c 'from runtime_protocol import platform; from astrid.core.generation.engine_custody import LinuxEngineServiceClient; assert callable(platform.lock_file); print("Runtime custody prerequisite:", platform.__file__)'
           echo "MEASURE_VENV=$venv" >> "$GITHUB_ENV"
           echo "Pinned Agent source: $(git rev-parse HEAD)"
           "$venv/bin/python" --version
@@ -56,7 +62,14 @@ jobs:
           test "$(command -v astrid)" = "$MEASURE_VENV/bin/astrid"
           uname -a
           df -B1 "$ASTRID_ENGINE_ROOT" "$HOME" /tmp /var/tmp
+          astrid engines --help | tee "$MEASURE_EVIDENCE/engines-help.txt"
+          astrid engines install --help | tee "$MEASURE_EVIDENCE/install-help.txt"
+          # Bare manual install is the supported path; --apply is exclusively
+          # the managed measured-offer route, not a required consent flag.
           astrid engines install comfyui --platform linux-x86_64-cu130 --dry-run > "$MEASURE_EVIDENCE/plan.json"
+          # Read-only backend construction verifies the remaining prerequisites
+          # before the measurement begins, without invoking the install twice.
+          python -I -c 'import os, time; from astrid.core.generation.engine_execution import create_local_backend; create_local_backend(engine="comfyui", platform="linux-x86_64-cu130", placement="local", root=os.environ["ASTRID_ENGINE_ROOT"], deadline=time.monotonic()+60); print("Local backend construction succeeded")'
           python -u - <<'PY'
           import hashlib
           import json
@@ -146,7 +159,7 @@ jobs:
                       capture_output=True, text=True, timeout=4.5,
                   )
                   stdout = result.stdout
-                  error = result.stderr[:1000] if result.returncode else None
+                  error = result.stderr if result.returncode else None
               except subprocess.TimeoutExpired as exc:
                   stdout = exc.stdout or b""
                   if isinstance(stdout, bytes):
@@ -188,6 +201,13 @@ jobs:
                          unpack_bytes=(source + uv_cache if source is not None and uv_cache is not None else None),
                          environment_bytes=environment, bootstrap_allocated_bytes=sizes.get(str(bootstrap)),
                          du_error=error, du_duration_seconds=round(time.monotonic() - started - elapsed, 3))
+              # Unrelated system-owned private temp trees are inaccessible to
+              # the runner. Preserve the actual stderr, label those entries
+              # explicitly, and rely on df for device-wide usage.
+              benign = [line for line in (error or "").splitlines()
+                        if re.fullmatch(r"du: cannot read directory \'/(?:var/)?tmp/(?:systemd-private-[^\']+|snap-private-tmp)\': Permission denied", line)]
+              row["du_benign_private_temp_errors"] = benign
+              row["du_other_errors"] = [line for line in (error or "").splitlines() if line not in benign]
               return row
 
           command = ["astrid", "engines", "install", "comfyui", "--platform", "linux-x86_64-cu130"]
@@ -223,6 +243,12 @@ jobs:
           stderr = (out / "install.stderr").read_text(errors="replace")
           print("INSTALL STDOUT\n" + stdout, flush=True)
           print("INSTALL STDERR\n" + stderr, flush=True)
+          # Preserve the full public CLI error, not merely its code/reason.
+          try:
+              cli_error = json.loads(stderr)
+          except ValueError:
+              cli_error = None
+          print("CLI ERROR JSON " + json.dumps(cli_error, sort_keys=True), flush=True)
           receipt_path = root / ".astrid-engine/install.json"
           receipt = None
           receipt_sha = None
@@ -272,6 +298,9 @@ jobs:
               "sample_interval_seconds": 5,
               "samples": len(samples),
               "du_incomplete_samples": sum(s["du_error"] is not None for s in samples),
+              "before_du_benign_private_temp_errors": before["du_benign_private_temp_errors"],
+              "before_du_other_errors": before["du_other_errors"],
+              "cli_error": cli_error,
               "download_bytes": max(0, samples[-1]["wire_rx_bytes"] - before["wire_rx_bytes"]),
               "download_basis": "non-loopback wire RX delta, includes overhead/background; not exact compressed package payload",
               "unpack_bytes": maximum("unpack_bytes"),
