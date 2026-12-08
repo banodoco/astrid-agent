@@ -80,5 +80,34 @@ The compiled plan binds `source-with-fixed-audio.wav`. Two routes do not work: a
 - Plan: read the shot's inputs from its plan (`timelines shots plan show <shot> --project P --timeline T`: references, masks, voice slice), never from memory or another file. Set `status=in_progress` when the pass starts. After checking the take in visualize, record the methods it satisfies: `timelines shots plan set <shot> --project P --timeline T --add-take '{"generation": "<run id>", "media": "<media id>", "note": "...", "covers": ["LC"]}'`. Keep the shot in progress until one take covers every planned method, then set `status=take_ready`.
 - When the owner approves a take, run `timelines shots plan set <shot> --project P --timeline T --set status=approved` (and say in a take's `note` which take was approved, if there are several).
 
+### Re-say a line in a close-up
+
+To change what someone says in an existing close-up, in their own voice and with matching lips, make one masked edit on the shot's own picture that regenerates the mouth and generates the audio together, guided by their real voice. On Minkhole s14 (78 frames, 3.25 s) one seed gave the exact words, mouth motion through the whole line, glasses and reflections untouched, and a speaker similarity of 0.80 to the original; the owner approved it. It is the [`mouth-mask-speaker`](../../recipes/mouth-mask-speaker.json) shape with the edit over the whole shot.
+
+1. **Check the source for frozen frames first.** Measure frame-to-frame change over the mouth region (s14: the mask's bounding box): `ffmpeg -i source.mp4 -vf "crop=430:216:290:360,signalstats,metadata=print:key=lavfi.signalstats.YDIF" -f null - 2>&1 | grep YDIF`. A run of values near zero is a freeze. The s14 footage froze 1.75 s in, so anything synced to the old picture stalled there; this edit regenerates motion inside the mask, which is why it fixed it.
+2. **Mask the mouth only.** A still mask at the frame size ([materials](../materials/SKILL.md)): an ellipse over the lips, jaw and chin whose top stays below the glasses. Everything outside it keeps the original pixels.
+3. **Voice reference.** 12 s of the speaker's clean original dialogue from elsewhere in the film, as audio media (`role: reference`, `modality: audio`, `range: [0, 12]`; limits in [shot types](../shots/shot-types.md#4-model-limits-that-split-shots)).
+4. **One request over the shot's full span:** a video edit with the mask and `guides: ["voice"]`, and an audio edit over the same span with `action: generate`. Dry-run it, then make one take; seed 42 was enough.
+5. **Prompt:** say the camera and head stay still; name the voice reference; quote the exact line; ask for lips, mouth and jaw to form every word in sync, then close and hold; end with "exactly these words and nothing else" and "Quiet room, no music."
+
+```json
+{"version": 2, "duration": "78/24", "settings": {"steps": 8, "seed": 42, "turbo": {"enabled": true}},
+ "prompt": "Extreme close-up of …; the camera and his head stay still. <Audio 1> is the voice reference: he speaks in exactly this deep, calm, resonant man's voice. Cold and commanding, he says exactly: \"Get out of here, you crazy sons of bitches!\" His lips, mouth and jaw clearly form every word in sync with the speech, then he closes his lips and holds still. He says exactly these words and nothing else. Do not add any other words. Quiet room, no music.",
+ "media": [
+  {"id": "shot", "asset": "sha256:…source.mp4", "role": "timeline", "modality": "video", "at": {"frame": 0}, "range": [0, "78/24"],
+   "edit": [{"stream": "video", "during": [0, "78/24"], "mask": {"asset": "sha256:…mouth-mask.png"}, "guides": ["voice"]},
+            {"stream": "audio", "during": [0, "78/24"], "action": "generate"}]},
+  {"id": "voice", "asset": "sha256:…voice.wav", "role": "reference", "modality": "audio", "range": [0, 12]}]}
+```
+
+Before showing the take, check: the words, by transcribing it (faster-whisper or `timelines transcripts`); the voice, by speaker similarity against the original (resemblyzer); the mouth, with the same per-frame measurement, so nothing freezes; and a frame sheet, to confirm nothing outside the mask changed.
+
+Do not:
+
+- **Redub the audio only** over the old picture: even with the exact words and a similarity of 0.85, the lips do not match.
+- **Time-warp the original take's audio** onto the picture (DTW alignment plus rubberband): it sounds stretched and stalls.
+- **Make an audio-only masked edit:** it is refused ("native masked edit requires modifying video operations"). For audio only, add a tiny corner video mask; for lips, use the mouth mask above.
+- **Continue from an earlier clip of them speaking** for a line inside an existing close-up: use this mouth-mask edit.
+
 **Checklist:** S6.1–S6.2. Inspect and report each shot; get explicit approval
 for each changed-shot take in its shot plan. Then [Look, report, get feedback](../SKILL.md#look-report-get-feedback).
