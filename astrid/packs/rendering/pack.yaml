@@ -999,6 +999,76 @@ actions:
       output_result_manifest: true
       estimated_scratch_bytes: 67108864
       estimated_output_bytes: 67108864
+  clip_check:
+    name: Check Clip Renderer
+    short_description: Check the renderer for a frozen clip.
+    version: '1.0'
+    inputs:
+    - {name: clip, type: string, required: true, description: Exact clip ID.}
+    - {name: renderer_pack, type: string, required: true, description: Declared renderer owner.}
+    - {name: timeline_snapshot, type: json, required: true, description: Frozen resolved timeline.}
+    - {name: timeline_authority, type: json, required: true, description: Runtime revision authority.}
+    - {name: timeline, type: file, required: false, description: Host materialized timeline.}
+    - {name: assets_registry, type: file, required: false, description: Host materialized registry.}
+    outputs:
+    - {name: clip_identity, type: file, mode: create_or_replace, path_template: '{out}/clip-identity.json', artifact_type: metadata/provenance, description: Managed clip_identity.}
+    cache:
+      mode: none
+    isolation:
+      mode: subprocess
+      network: false
+      binaries: [ffmpeg]
+      requirements: []
+    metadata:
+      visibility: internal
+      requires_timeline: false
+      output_result_manifest: true
+      runtime_entrypoint: main
+      runtime_file: actions/render/task_adapter.py
+      runtime_module: astrid.packs.rendering.actions.render.task_adapter
+      auto_forward_skip: [timeline_snapshot, timeline_authority, renderer_pack]
+    invocation:
+      kind: command
+      command:
+        argv: ['{python_exec}', -m, astrid.packs.rendering.actions.render.task_adapter, --clip-mode, check, --timeline, '{timeline}', --assets, '{assets_registry}', --clip, '{clip}', --out, '{out}']
+    resources:
+    - {kind: implementation, path: actions/render/task_adapter.py}
+  clip_copy:
+    name: Render Clip Copy
+    short_description: Render a frozen clip to transparent WebM and a contact sheet.
+    version: '1.0'
+    inputs:
+    - {name: clip, type: string, required: true, description: Exact clip ID.}
+    - {name: renderer_pack, type: string, required: true, description: Declared renderer owner.}
+    - {name: timeline_snapshot, type: json, required: true, description: Frozen resolved timeline.}
+    - {name: timeline_authority, type: json, required: true, description: Runtime revision authority.}
+    - {name: timeline, type: file, required: false, description: Host materialized timeline.}
+    - {name: assets_registry, type: file, required: false, description: Host materialized registry.}
+    - {name: expected_identity, type: string, required: true, description: Checked render identity.}
+    outputs:
+    - {name: clip_copy, type: file, mode: create_or_replace, path_template: '{out}/clip.webm', artifact_type: clip/visual, description: Managed clip_copy.}
+    - {name: contact_sheet, type: file, mode: create_or_replace, path_template: '{out}/contact-sheet.png', artifact_type: image, description: Managed contact_sheet.}
+    cache:
+      mode: none
+    isolation:
+      mode: subprocess
+      network: false
+      binaries: [ffmpeg]
+      requirements: []
+    metadata:
+      visibility: internal
+      requires_timeline: false
+      output_result_manifest: true
+      runtime_entrypoint: main
+      runtime_file: actions/render/task_adapter.py
+      runtime_module: astrid.packs.rendering.actions.render.task_adapter
+      auto_forward_skip: [timeline_snapshot, timeline_authority, renderer_pack]
+    invocation:
+      kind: command
+      command:
+        argv: ['{python_exec}', -m, astrid.packs.rendering.actions.render.task_adapter, --clip-mode, render, --timeline, '{timeline}', --assets, '{assets_registry}', --clip, '{clip}', --out, '{out}', --expected-identity, '{expected_identity}']
+    resources:
+    - {kind: implementation, path: actions/render/task_adapter.py}
   render:
     cache:
       always_run: false
