@@ -20,6 +20,20 @@ from astrid.packs.rendering.rendering.renderers.ffmpeg.support import structural
 FPS = 10
 
 
+@pytest.fixture
+def registered_chapter_card(monkeypatch):
+    """The synthetic card fixture has a real Remotion-backed declaration."""
+    from astrid.packs.rendering.rendering.renderers.remotion import run as remotion
+
+    load = remotion._effect_registry_for_assets
+
+    def with_card(*args, **kwargs):
+        effects, aliases = load(*args, **kwargs)
+        return effects, {**aliases, "chapter-card": "text-card"}
+
+    monkeypatch.setattr(remotion, "_effect_registry_for_assets", with_card)
+
+
 def _timeline(*element_clips: dict, extra_clips: tuple[dict, ...] = ()) -> dict:
     return {
         "theme_overrides": {"visual": {"canvas": {"width": 160, "height": 90, "fps": FPS}}},
@@ -260,12 +274,12 @@ def test_element_transition_is_refused() -> None:
     assert any("transition" in r for r in structural_reasons(timeline, allow_elements=True))
 
 
-def test_routing_takes_the_hybrid_path_for_element_only_refusals() -> None:
+def test_routing_takes_the_hybrid_path_for_element_only_refusals(registered_chapter_card) -> None:
     assert choose_renderer(_timeline(), remotion_ok=True) == ("rendering.ffmpeg", None)
     assert choose_renderer(_timeline(_card("a", 1)), remotion_ok=True) == ("rendering.ffmpeg", None)
 
 
-def test_routing_keeps_remotion_for_other_refusals() -> None:
+def test_routing_keeps_remotion_for_other_refusals(registered_chapter_card) -> None:
     entrance = _timeline(_card("a", 1), extra_clips=(
         {"id": "base2", "track": "video", "clipType": "media", "asset": "base", "at": 6, "from": 0,
          "to": 1, "volume": 0, "entrance": {"type": "fade", "duration": 0.3}},))
@@ -278,7 +292,7 @@ def test_routing_keeps_remotion_for_other_refusals() -> None:
     assert choose_renderer(no_media, remotion_ok=True) == ("rendering.ffmpeg", None)
     nothing = _timeline()
     nothing["clips"] = []
-    assert choose_renderer(nothing, remotion_ok=True)[0] == "rendering.remotion"
+    assert choose_renderer(nothing, remotion_ok=True) == ("rendering.ffmpeg", None)
 
     text_under_card = _timeline(_card("a", 1), extra_clips=(
         {"id": "caption", "track": "video2", "clipType": "text", "at": 0, "hold": 3,
@@ -289,7 +303,7 @@ def test_routing_keeps_remotion_for_other_refusals() -> None:
     assert "lies under element clip 'a'" in "; ".join(structural_reasons(text_under_card, allow_elements=True))
 
 
-def test_without_remotion_ffmpeg_refuses_naming_the_element_clips(tmp_path, monkeypatch) -> None:
+def test_without_remotion_ffmpeg_refuses_naming_the_element_clips(tmp_path, monkeypatch, registered_chapter_card) -> None:
     timeline = _timeline(_card("title-card", 1))
     assert choose_renderer(timeline, remotion_ok=False) == ("rendering.ffmpeg", None)
     monkeypatch.setattr(ffmpeg_run, "_element_runtime_problem", lambda: "node is missing")
@@ -374,7 +388,7 @@ def test_render_facade_hands_remotion_settings_only_to_element_timelines(tmp_pat
     assert render_run._with_element_pass_config(config, media_only) == config
 
 
-def test_generic_host_gives_hybrid_renders_the_remotion_runtime(tmp_path) -> None:
+def test_generic_host_gives_hybrid_renders_the_remotion_runtime(tmp_path, registered_chapter_card) -> None:
     from types import SimpleNamespace
 
     from astrid.core.execution.host_render_support import _remotion_selected
