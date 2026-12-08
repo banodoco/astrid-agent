@@ -189,3 +189,125 @@ def test_prefix_continuation_ends_exactly_on_a_still(tmp_path, audio):
         assert pcm[boundary:] == generated_pcm[boundary:len(pcm)]
     else:
         assert pcm == generated_pcm[:len(pcm)]
+
+
+def _aac_prefix_source(path: Path, frames: int = 41, audio_seconds: float = 1.708) -> Path:
+    """A camera-style prefix: H.264 pictures and an AAC stereo 48 kHz track that
+    stops a few samples short of its pictures (1.708000 s against 41/24 s)."""
+    subprocess.run(["ffmpeg", "-v", "error", "-y",
+                    "-f", "lavfi", "-i", f"color=c=blue:s={WIDTH}x{HEIGHT}:r=24:d={frames / 24}",
+                    "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=48000:d={audio_seconds}",
+                    "-ac", "2", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-ar", "48000", str(path)], check=True, capture_output=True)
+    return path
+
+
+def _vhs_aac_mux(tmp_path: Path, standin: Path, frames: int) -> Path:
+    """Mux a stand-in the way the H3 workflow's VHS_VideoCombine does.
+
+    Pictures are encoded first; the decoded model audio then arrives as 32 kHz
+    f32le on stdin and is muxed as AAC with ``apad`` and ``-shortest`` over the
+    copied pictures.
+    """
+    pictures = tmp_path / "vhs-pictures.mp4"
+    muxed = tmp_path / "vhs-generated.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(standin), "-map", "0:v:0", "-c:v", "libx264",
+                    "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(pictures)], check=True, capture_output=True)
+    audio = subprocess.run(["ffmpeg", "-v", "error", "-i", str(standin), "-map", "0:a:0", "-ar", "32000", "-ac", "2",
+                            "-f", "f32le", "-"], check=True, capture_output=True).stdout
+    subprocess.run(["ffmpeg", "-v", "error", "-n", "-i", str(pictures), "-ar", "32000", "-ac", "2", "-f", "f32le",
+                    "-i", "-", "-c:v", "copy", "-c:a", "aac", "-movflags", "use_metadata_tags",
+                    "-af", f"apad=whole_dur={frames / 24 + 1}",
+                    "-shortest", str(muxed)], input=audio, check=True, capture_output=True)
+    return muxed
+
+
+def _live_continuation(tmp_path: Path, frames: int):
+    """The live LC request: a 41-frame AAC prefix at frame 0, continued to ``frames``."""
+    source = _aac_prefix_source(tmp_path / "source.mp4")
+    request = normalize_request({"version": 2, "prompt": "He keeps talking.", "duration": f"{frames}/24",
+                                 "settings": {"steps": 8, "seed": 42, "turbo": {"enabled": True}},
+                                 "media": [{"id": "source", "asset": "source", "role": "timeline",
+                                            "modality": "video", "at": {"frame": 0}, "range": [0, "41/24"]}]})
+    preparation = prepare_request(request, asset_map={"source": str(source)}, out_dir=tmp_path / "prepare")
+    compiled = compile_preparation(preparation, out_dir=tmp_path / "compiled")
+    return preparation, compiled
+
+
+@pytest.mark.ffmpeg
+def test_prepare_normalises_a_slightly_short_aac_prefix_to_its_video_range(tmp_path):
+    """Fail fast: a prefix soundtrack a few samples short of its pictures is
+    padded to the exact video range when preparing (no GPU), so composition
+    never depends on samples the source does not have."""
+    preparation, compiled = _live_continuation(tmp_path, 121)
+    timing = preparation["source_conform"]["timing"]
+    assert timing["target_audio_samples"] == 41 * 2000
+    assert timing["tail_pad_samples"] == 41 * 2000 - round(1.708 * 48000) == 16
+    prepared_pcm, channels = _decode_exact_pcm(_prepared_source(preparation))
+    assert channels == 2 and len(prepared_pcm) >= 41 * 2000 * 4
+    assert compiled["continuation_timing"]["requested_output_frames"] == 121
+
+
+@pytest.mark.ffmpeg
+@pytest.mark.parametrize(("frames", "mux_cut"), [(119, 236544), (121, 241152)])
+def test_prefix_continuation_composes_the_picture_bounded_aac_tail(tmp_path, frames, mux_cut):
+    """Live failures 4818678b (119 frames) and b0553a5b (121 frames).
+
+    MiniMaxH3AssembleExtension returns exactly frames * 4000 / 3 samples at
+    32 kHz, but VHS_VideoCombine's -shortest AAC mux keeps only the whole
+    1024-sample frames that end by the last picture, so the generated file
+    stops short of the timeline end (119: 1456, 121: 848 samples at 48 kHz).
+    The continuation check required the full timeline and refused every such
+    take with "prefix continuation generated audio is short". Composition now
+    accepts audio that reaches the mux's own cut, keeps every sample at its
+    index, and records the silent sub-frame tail.
+    """
+    from astrid.packs.h3_av.shared.compose import _muxed_audio_tail_floor
+
+    preparation, compiled = _live_continuation(tmp_path, frames)
+    assert compiled["continuation_timing"]["expected_graph_output_frames"] == frames
+    standin = _av(tmp_path / "standin.mkv", frames, color="red", frequency=880)
+    generated = _vhs_aac_mux(tmp_path, standin, frames)
+    total, kept = frames * 2000, 41 * 2000
+    generated_pcm, _ = _decode_exact_pcm(generated, generated=True)
+    assert len(generated_pcm) == mux_cut * 4 < total * 4
+    assert _muxed_audio_tail_floor(generated, total) == mux_cut
+
+    source = _prepared_source(preparation)
+    composition = compose_candidate(preparation=preparation, source=source, generated=generated,
+                                    out_dir=tmp_path / "composition")
+    verification = verify_candidate(preparation=preparation, composition=composition, source=source)
+    assert verification["status"] == "verified"
+    candidate = Path(composition["candidate"]["path"])
+    assert composition["coverage"]["candidate"]["video"]["frames"] == frames
+    assert _rgb(candidate, 0, 41) == _rgb(source, 0, 41)
+    assert _rgb(candidate, 41, frames - 41) == _rgb(generated, 41, frames - 41)
+    pcm, channels = _decode_exact_pcm(candidate)
+    source_pcm, _ = _decode_exact_pcm(source)
+    assert channels == 2 and len(pcm) == total * 4
+    assert pcm[:kept * 4] == source_pcm[:kept * 4]
+    assert pcm[kept * 4:mux_cut * 4] == generated_pcm[kept * 4:mux_cut * 4]
+    assert pcm[mux_cut * 4:] == bytes((total - mux_cut) * 4)
+    assert composition["composition"]["exact_audio"]["delivered_spans"] == [
+        {"samples": [0, kept], "source": "source"},
+        {"samples": [kept, total], "source": "generated", "generated_mux_tail_silence": [mux_cut, total]},
+    ]
+
+
+@pytest.mark.ffmpeg
+def test_prefix_continuation_refuses_short_generated_audio_that_is_not_the_mux_cut(tmp_path):
+    """Only the AAC mux's own sub-frame cut is accepted. A generated file whose
+    audio is not such a mux (here lossless PCM) and stops 900 samples early was
+    really truncated, so it stays refused rather than padded."""
+    from astrid.packs.h3_av.shared.compose import CompositionError
+
+    preparation, _ = _live_continuation(tmp_path, 121)
+    standin = _av(tmp_path / "standin.mkv", 121, color="red", frequency=880)
+    generated = tmp_path / "truncated.mkv"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(standin), "-map", "0:v:0", "-map", "0:a:0",
+                    "-c:v", "copy", "-af", f"atrim=end_sample={121 * 2000 - 900}", "-c:a", "pcm_s16le",
+                    str(generated)], check=True, capture_output=True)
+    assert len(_decode_exact_pcm(generated, generated=True)[0]) == (121 * 2000 - 900) * 4
+    with pytest.raises(CompositionError, match="prefix continuation generated audio is short"):
+        compose_candidate(preparation=preparation, source=_prepared_source(preparation), generated=generated,
+                          out_dir=tmp_path / "composition")
