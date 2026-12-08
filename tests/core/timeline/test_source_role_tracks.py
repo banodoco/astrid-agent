@@ -136,11 +136,11 @@ def test_export_custom_status_requires_document_declaration(tmp_path, monkeypatc
         "renders": True, "description": "Approved by the pack.",
     }
     root = tmp_path / "packs"
-    pack = root / "rs17-projection-proof"
+    pack = root / "rs17_projection_proof"
     pack.mkdir(parents=True)
     (pack / "pack.yaml").write_text(json.dumps({
         "schema_version": 3,
-        "id": "rs17-projection-proof",
+        "id": "rs17_projection_proof",
         "name": "Projection proof",
         "version": "1.0.0",
         "pack_api": "2.0",
