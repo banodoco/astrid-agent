@@ -1293,6 +1293,25 @@ def test_machines_table_and_json_show_lifetime_fields(monkeypatch, capsys):
     assert payload[0]["hourly_usd"] == 1.2
 
 
+def test_machines_status_lists_the_same_rows_as_plain_machines(monkeypatch, capsys):
+    import json
+
+    from astrid.core import machines_cli
+
+    row = {"id": "pod-idle", "kind": "runpod", "gpu": "RTX 5090", "state": "idle",
+           "live": True, "release_at": 2_600.0, "minutes_left": 10.0,
+           "cost_usd": 2.8, "hourly_usd": 1.2, "ended": None}
+    monkeypatch.setattr(machines_cli, "_leases", lambda: [row])
+
+    assert "status" in machines_cli._parser().format_help()
+    assert machines_cli.main(["status"]) == 0
+    assert capsys.readouterr().out == machines_cli.render([row]) + "\n"
+    assert machines_cli.main(["status", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == [row]
+    assert machines_cli.main(["--json", "status"]) == 0
+    assert json.loads(capsys.readouterr().out) == [row]
+
+
 def test_machines_setup_saves_ordered_choices_and_volume(monkeypatch, capsys):
     from astrid.core import machines_cli
     from astrid.core.generation import settings

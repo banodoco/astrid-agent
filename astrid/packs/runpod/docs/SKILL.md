@@ -16,7 +16,8 @@ and tear down with a composite session that guarantees cleanup.
 
 Use `astrid machines` for the retained RunPod machine that ordinary generation
 uses. A claim and a later compatible generation share the same pod, custody
-journal and paid limit. The older `runpod.provision` handle belongs to the
+journal and paid limit. `astrid machines status` (or plain `astrid machines`)
+lists live and recently ended machines. The older `runpod.provision` handle belongs to the
 individual actions below; it is not a retained generation machine.
 
 Generation path: approve paid limits with `astrid machines claim`, then run
