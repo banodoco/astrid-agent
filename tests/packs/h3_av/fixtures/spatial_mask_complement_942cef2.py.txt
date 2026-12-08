@@ -1,0 +1,154 @@
+# Reference from astrid/packs/h3_av/shared/compose.py at
+# 942cef2a0dd31aed680926fde219e3a4284698a9, before CT-7 vectorisation.
+# Loaded with the current composition helpers; keep the scalar check frozen.
+
+def _verify_spatial_mask_complement(
+    *,
+    source: Path,
+    candidate: Path,
+    masks: list[Mapping[str, Any]],
+    source_offset: float,
+    fps: float = 24.0,
+    tolerance: int = 0,
+) -> list[dict[str, Any]]:
+    """Compare every fully protected pixel in masked generated intervals."""
+
+    if not masks:
+        return []
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        raise CompositionError("ffmpeg is required to verify regional video preservation")
+    source_probe = _probe(source)
+    candidate_probe = _probe(candidate)
+    width, height = _video_dimensions(source_probe, role="source")
+    if _video_dimensions(candidate_probe, role="candidate") != (width, height):
+        raise CompositionError("regional preservation candidate dimensions do not match the source")
+    try:
+        from PIL import Image
+
+        resampling = getattr(Image, "Resampling", Image).NEAREST
+    except ImportError as exc:
+        raise CompositionError("Pillow is required to verify regional video preservation") from exc
+
+    results: list[dict[str, Any]] = []
+    duration = max(float(mask["during"][1]) for mask in masks)
+    segments = _segments_with_spatial_masks(duration, [list(mask["during"]) for mask in masks], masks)
+    for start, end, _generated, original_mask in segments:
+        if original_mask is None:
+            continue
+        mask = {**original_mask, "during": [start, end]}
+        members = _mask_members(mask)
+        duration = end - start
+        exact_frames = duration * fps
+        frame_count = round(exact_frames)
+        if frame_count <= 0 or abs(exact_frames - frame_count) > 1e-6:
+            raise CompositionError("regional mask interval is not aligned to the native frame grid")
+        is_video = any(member.get("kind") == "video" for member in members)
+        mask_frame_iters = []
+        static_pixels = []
+        for member in members:
+            mask_path = Path(str(member["path"]))
+            if member.get("kind") == "video":
+                if _video_dimensions(_probe(mask_path), role="mask") != (width, height):
+                    raise CompositionError("regional video mask dimensions do not match the source")
+                mask_frame_iters.append(iter_mask_frames(
+                    mask_path, start_frame=round(start * fps), count=frame_count,
+                    width=width, height=height,
+                ))
+            else:
+                with Image.open(mask_path) as opened:
+                    channel = opened.convert("RGB").getchannel("R")
+                    static_pixels.append((channel if member.get("prepared") else channel.resize((width, height), resampling)).tobytes())
+        protected_pixels = [
+            index for index in range(width * height)
+            if all(pixels[index] == 0 for pixels in static_pixels)
+        ]
+        mask_evidence = _mask_segment_evidence(mask)
+        frame_bytes = width * height * 3
+
+        def start_decoder(path: Path, decode_start: float):
+            video_filter = (
+                f"trim=start={decode_start}:duration={duration},setpts=PTS-STARTPTS,"
+                f"fps={fps},{_CANONICAL_RGB_FILTER.format(size=f'{width}:{height}')}"
+            )
+            return subprocess.Popen(
+                [
+                    ffmpeg, "-hide_banner", "-loglevel", "error", "-i", str(path),
+                    "-vf", video_filter, "-an", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+
+        decoders = [
+            start_decoder(source, source_offset + start),
+            start_decoder(candidate, start),
+        ]
+        max_difference = 0
+        observed_frames = 0
+        per_frame_counts: list[int] = []
+        try:
+            for frame_index in range(frame_count):
+                if mask_frame_iters:
+                    mask_frames = [next(iterator) for iterator in mask_frame_iters]
+                    protected_pixels = [
+                        pixel for pixel in range(width * height)
+                        if all(pixels[pixel] == 0 for pixels in static_pixels)
+                        and all(frame[pixel * 3] == 0 for frame in mask_frames)
+                    ]
+                    per_frame_counts.append(len(protected_pixels))
+                frames: list[bytes] = []
+                for decoder in decoders:
+                    assert decoder.stdout is not None
+                    frame = decoder.stdout.read(frame_bytes)
+                    if len(frame) != frame_bytes:
+                        raise CompositionError("regional preservation media ended before the requested frames")
+                    frames.append(frame)
+                source_frame, candidate_frame = frames
+                observed_frames += 1
+                for pixel_index in protected_pixels:
+                    offset = pixel_index * 3
+                    difference = max(
+                        abs(source_frame[offset + channel] - candidate_frame[offset + channel])
+                        for channel in range(3)
+                    )
+                    max_difference = max(max_difference, difference)
+                    if difference > tolerance:
+                        x, y = pixel_index % width, pixel_index // width
+                        source_rgb = list(source_frame[offset:offset + 3])
+                        candidate_rgb = list(candidate_frame[offset:offset + 3])
+                        raise CompositionError(
+                            "candidate changes source pixels outside the declared regional video mask "
+                            f"at frame {frame_index}, pixel ({x}, {y}): "
+                            f"source={source_rgb}, candidate={candidate_rgb}, max_delta={difference}"
+                        )
+            for decoder in decoders:
+                assert decoder.stdout is not None
+                if decoder.stdout.read(1):
+                    raise CompositionError("regional preservation decoder returned extra frames")
+        finally:
+            for mask_frame_iter in mask_frame_iters:
+                mask_frame_iter.close()
+            for decoder in decoders:
+                if decoder.stdout is not None:
+                    decoder.stdout.close()
+                try:
+                    decoder.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    decoder.kill()
+                    decoder.wait()
+                if decoder.stderr is not None:
+                    decoder.stderr.close()
+        results.append({
+            "during": [start, end],
+            "asset": members[0].get("asset") if len(members) == 1 else None,
+            "mask_sha256": mask_evidence.get("mask_sha256"),
+            **({"mask_union": mask_evidence["mask_union"]} if "mask_union" in mask_evidence else {}),
+            "frame_count": observed_frames,
+            "protected_pixel_count_per_frame": len(protected_pixels),
+            "max_abs_channel_difference": max_difference,
+            "tolerance": tolerance,
+            **({"mask_kind": "video", "protected_pixel_count_per_frame": per_frame_counts}
+               if is_video else {}),
+        })
+    return results

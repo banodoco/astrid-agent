@@ -805,6 +805,8 @@ def _verify_spatial_mask_complement(
     except ImportError as exc:
         raise CompositionError("Pillow is required to verify regional video preservation") from exc
 
+    import numpy as np
+
     results: list[dict[str, Any]] = []
     duration = max(float(mask["during"][1]) for mask in masks)
     segments = _segments_with_spatial_masks(duration, [list(mask["during"]) for mask in masks], masks)
@@ -834,10 +836,10 @@ def _verify_spatial_mask_complement(
                 with Image.open(mask_path) as opened:
                     channel = opened.convert("RGB").getchannel("R")
                     static_pixels.append((channel if member.get("prepared") else channel.resize((width, height), resampling)).tobytes())
-        protected_pixels = [
-            index for index in range(width * height)
-            if all(pixels[index] == 0 for pixels in static_pixels)
-        ]
+        static_protected = np.ones(width * height, dtype=bool)
+        for pixels in static_pixels:
+            static_protected &= np.frombuffer(pixels, dtype=np.uint8, count=width * height) == 0
+        protected_pixels = np.flatnonzero(static_protected)
         mask_evidence = _mask_segment_evidence(mask)
         frame_bytes = width * height * 3
 
@@ -866,11 +868,10 @@ def _verify_spatial_mask_complement(
             for frame_index in range(frame_count):
                 if mask_frame_iters:
                     mask_frames = [next(iterator) for iterator in mask_frame_iters]
-                    protected_pixels = [
-                        pixel for pixel in range(width * height)
-                        if all(pixels[pixel] == 0 for pixels in static_pixels)
-                        and all(frame[pixel * 3] == 0 for frame in mask_frames)
-                    ]
+                    protected = static_protected.copy()
+                    for frame in mask_frames:
+                        protected &= np.frombuffer(frame, dtype=np.uint8, count=frame_bytes)[::3] == 0
+                    protected_pixels = np.flatnonzero(protected)
                     per_frame_counts.append(len(protected_pixels))
                 frames: list[bytes] = []
                 for decoder in decoders:
@@ -881,22 +882,27 @@ def _verify_spatial_mask_complement(
                     frames.append(frame)
                 source_frame, candidate_frame = frames
                 observed_frames += 1
-                for pixel_index in protected_pixels:
+                source_pixels = np.frombuffer(source_frame, dtype=np.uint8).reshape(-1, 3)
+                candidate_pixels = np.frombuffer(candidate_frame, dtype=np.uint8).reshape(-1, 3)
+                # Widen before subtraction so both 0->255 and 255->0 have delta 255.
+                channel_differences = np.abs(np.subtract(source_pixels, candidate_pixels, dtype=np.int16))
+                differences = channel_differences.max(axis=1)[protected_pixels]
+                max_difference = max(max_difference, int(differences.max(initial=0)))
+                failures = np.flatnonzero(differences > tolerance)
+                if failures.size:
+                    # flatnonzero retains the scalar loop's row-major first failure.
+                    first = int(failures[0])
+                    pixel_index = int(protected_pixels[first])
                     offset = pixel_index * 3
-                    difference = max(
-                        abs(source_frame[offset + channel] - candidate_frame[offset + channel])
-                        for channel in range(3)
+                    difference = int(differences[first])
+                    x, y = pixel_index % width, pixel_index // width
+                    source_rgb = list(source_frame[offset:offset + 3])
+                    candidate_rgb = list(candidate_frame[offset:offset + 3])
+                    raise CompositionError(
+                        "candidate changes source pixels outside the declared regional video mask "
+                        f"at frame {frame_index}, pixel ({x}, {y}): "
+                        f"source={source_rgb}, candidate={candidate_rgb}, max_delta={difference}"
                     )
-                    max_difference = max(max_difference, difference)
-                    if difference > tolerance:
-                        x, y = pixel_index % width, pixel_index // width
-                        source_rgb = list(source_frame[offset:offset + 3])
-                        candidate_rgb = list(candidate_frame[offset:offset + 3])
-                        raise CompositionError(
-                            "candidate changes source pixels outside the declared regional video mask "
-                            f"at frame {frame_index}, pixel ({x}, {y}): "
-                            f"source={source_rgb}, candidate={candidate_rgb}, max_delta={difference}"
-                        )
             for decoder in decoders:
                 assert decoder.stdout is not None
                 if decoder.stdout.read(1):
