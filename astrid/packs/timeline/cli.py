@@ -2931,13 +2931,13 @@ def _parse_set(items: list[str] | None) -> dict[str, Any]:
 def _edit_label(parsed: argparse.Namespace) -> str:
     """What one `timelines edit` did, for undo: ``edit --clip c30.cover --until Astrid``."""
     parts = []
-    for name in ("clip", "cut", "add_media", "add_layer", "layer", "layer_asset", "track", "clip_id", "trim_in", "trim_out", "slip", "on", "until",
+    for name in ("clip", "cut", "add_media", "add_layer", "layer", "layer_asset", "track", "status_occurrence", "status", "clip_id", "trim_in", "trim_out", "slip", "on", "until",
                  "for_seconds", "at_word", "at", "nudge", "nudge_frames", "extend", "swap_asset", "replace_asset",
                  "beats", "split", "cut_id", "picture", "why", "hold", "replace_line", "insert_line", "remove_line",
                  "from_script", "close_gap_before", "film_end", "insert", "crossfade"):
         value = getattr(parsed, name, None)
         if value not in (None, False, "", [], ()):
-            flag = {"for_seconds": "for", "replace_line": "line"}.get(name, name).replace("_", "-")
+            flag = {"for_seconds": "for", "replace_line": "line", "status_occurrence": "shot"}.get(name, name).replace("_", "-")
             parts.append(f"--{flag} {' '.join(map(str, value)) if isinstance(value, (list, tuple)) else value}")
     for name in ("remove", "keep", "clear_asset", "retime", "add_cut", "fit_sequence"):
         if getattr(parsed, name, False):
@@ -2973,6 +2973,20 @@ def _cmd_edit(parsed: argparse.Namespace) -> int:
     from astrid.packs.timeline.cli_film import film_end_requested
     from astrid.packs.timeline.cli_look import has_look
     from astrid.sdk.timeline_checkout import Checkout
+
+    if parsed.status_occurrence is not None and parsed.status is None:
+        raise _VerbError("--shot requires --status", 2)
+    if parsed.status is not None:
+        targets = bool(parsed.clip), bool(parsed.track or parsed.status_occurrence)
+        if sum(targets) != 1:
+            raise _VerbError("--status requires one target: --clip, --track or --shot OCCURRENCE_ID", 2)
+        allowed = {"project", "ref", "file", "draft", "status", "status_occurrence", "clip", "track",
+                   "verify", "sweep", "no_sweep", "labels", "timings"}
+        if parsed.clip:
+            allowed.update(("near", "cut"))
+        for name, default in parsed.native_trim_defaults.items():
+            if name not in allowed and name != "help" and getattr(parsed, name) != default:
+                raise _VerbError(f"--status cannot be combined with --{name.replace('_', '-')}", 2)
 
     if getattr(parsed, "operations", None) is not None:
         from astrid.packs.timeline.cli_native import dispatch_ordinary_edit
@@ -3014,7 +3028,7 @@ def _cmd_edit(parsed: argparse.Namespace) -> int:
     if selector and timeline_level:
         raise _VerbError("a clip edit and a timeline-level edit (--retime, --close-gap-before, --insert, or a voice "
                          "op) are separate: run one per command", 2)
-    if not selector and not timeline_level and not add_media and not add_layer:
+    if not selector and not timeline_level and not add_media and not add_layer and parsed.status is None:
         if has_look(parsed):
             raise _VerbError("look flags require --clip", 2)
         raise _VerbError("name a clip (--clip QUERY or --cut N) or a timeline-level edit (--retime, "
@@ -3023,7 +3037,7 @@ def _cmd_edit(parsed: argparse.Namespace) -> int:
     if selector and not any(v is not None for v in (
             parsed.at, parsed.at_word, parsed.nudge, parsed.nudge_frames, parsed.extend, parsed.swap_asset,
             parsed.on, parsed.until, parsed.for_seconds, parsed.trim_in, parsed.trim_out, parsed.slip,
-            parsed.why, parsed.picture)) \
+            parsed.why, parsed.picture, parsed.status)) \
             and not parsed.set_values and not parsed.remove and not parsed.keep and not parsed.clear_asset \
             and not parsed.beats and not parsed.hold and not parsed.fit_sequence and not has_look(parsed):
         raise _VerbError("say what to do to the clip: --on, --until, --for, --at-word, --at, --nudge, --nudge-frames, "
@@ -3119,6 +3133,15 @@ def _cmd_edit(parsed: argparse.Namespace) -> int:
 def _apply_edit(tl: Any, parsed: argparse.Namespace) -> None:
     """Apply the operations in order: timeline-level ops first, then the selected clip (move, length, set, look, swap)."""
     from astrid.sdk.timeline_editing import TimelineEditError
+
+    if parsed.status is not None:
+        if parsed.track:
+            tl.set_track_status(parsed.track, parsed.status, occurrence=parsed.status_occurrence)
+        elif parsed.status_occurrence:
+            tl.set_shot_status(parsed.status_occurrence, parsed.status)
+        else:
+            tl.clip(parsed.clip, near=parsed.near, cut=parsed.cut).tag(status=parsed.status)
+        return
 
     line_only_args = bool(
         parsed.take or parsed.words or parsed.after or parsed.insert_gap_after is not None

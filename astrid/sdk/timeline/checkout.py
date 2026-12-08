@@ -827,7 +827,8 @@ for _name in ("on", "until", "enter_at", "nudge", "hold_for", "set_duration", "e
 for _name in ("nudge", "set"):
     setattr(Clip, _name, _capture_local_scalar(getattr(Clip, _name)))
 for _name in ("add", "ripple_delete", "close_gap", "insert_time", "insert_line", "remove_line", "apply_script",
-              "fill_slot", "fill_standins", "declare_gaps", "adopt", "add_cut", "set_cut_note"):
+              "fill_slot", "fill_standins", "declare_gaps", "adopt", "add_cut", "set_cut_note",
+              "set_track_status", "set_shot_status"):
     setattr(Checkout, _name, _store._journaled(getattr(Checkout, _name), "checkout"))
 Cut.split = _store._journaled(Cut.split, "cut")
 StepSequence.fit = _store._journaled(StepSequence.fit, "cut")

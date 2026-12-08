@@ -889,6 +889,8 @@ class Timeline(Checkout):
 
     def _capture_free_edits_once(self):
         if self.bundle != self._command_bundle:
+            from ._status import occurrence_status_commands
+
             before, after = copy.deepcopy(self._command_bundle), copy.deepcopy(self.bundle)
             # Native deletes preserve the occurrence closure and its inverse.
             old_rows, new_rows = before.get("placements"), after.get("placements")
@@ -901,6 +903,11 @@ class Timeline(Checkout):
                         command = capture_occurrence_delete(self._execution_bundle(self._command_bundle), "occurrence:" + row["occurrence_id"])
                         self._append([command], label="Delete occurrence")
                     before = copy.deepcopy(self._command_bundle)
+            status_commands = occurrence_status_commands(before, after)
+            if status_commands:
+                # The guarded status command carries the entire placement delta.
+                # Leave the other payloads for the normal document emitter.
+                after["placements"] = before["placements"]
             desired, occurrence_writes = _occurrence_timing_candidate(before, after)
             if desired is not None or self._runtime_document is not None or before.get("shots") != after.get("shots"):
                 before, after = self._execution_bundle(before), self._execution_bundle(after)
@@ -955,7 +962,7 @@ class Timeline(Checkout):
                 verified_media=self._verified_media,
                 hydrate_retained=hydrate_retained,
             )
-            commands = emit_document_commands(remaining, after)
+            commands = emit_document_commands(remaining, after) + status_commands
             if not commands and not swaps:
                 raise TimelineEditError("document emitter omitted local edits")
             from .publish import _media_admission_inputs
@@ -998,6 +1005,8 @@ class Timeline(Checkout):
                              label="Capture document media", verified_media=preview_media,
                              hydrate_retained=hydrate_retained)
             self._verified_media = preview_media
+            for command in status_commands:
+                self._occurrence_timing_writes.extend(command["args"]["changes"])
             self._free_edits = True
 
     def _submission_batch(self):
