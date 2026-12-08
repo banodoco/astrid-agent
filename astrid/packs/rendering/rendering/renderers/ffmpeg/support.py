@@ -22,6 +22,7 @@ from astrid.core.rendering.assets import AssetMaterializer
 from astrid.core.rendering.contracts import SCHEMA_VERSION
 from astrid.core.rendering.contracts import AudioOwnership, RenderRequest, SupportReport
 from astrid.core.rendering.profile import _mp4_time_base
+from astrid.core.timeline import audio_curves
 from astrid.core.timeline.duration import (
     clip_end_frame,
     clip_source_duration,
@@ -87,24 +88,31 @@ def _number(value: Any, label: str) -> float:
     return result
 
 
-def _gain(value: Any, label: str, *, default: float = 1.0) -> float:
+def _gain(
+    value: Any, label: str, *, default: float = 1.0, allow_boost: bool = False,
+) -> float:
     resolved = default if value is None else _number(value, label)
-    if not 0.0 <= resolved <= 1.0:
-        raise ValueError(f"{label} must be between 0 and 1")
+    if resolved < 0.0 or (not allow_boost and resolved > 1.0):
+        allowed = "between 0 and 1 or a finite boost above 1" if allow_boost else "between 0 and 1"
+        raise ValueError(f"{label} must be {allowed}")
     return resolved
 
 
 def effective_gain(track: Mapping[str, Any], clip: Mapping[str, Any]) -> float:
     """Return the exact timeline gain for one media clip.
 
-    Track mute is authoritative; otherwise track and clip gains multiply.  A
-    missing gain means unity, while malformed or out-of-range values are
-    rejected instead of clamped.
+    Track and clip gain multiply, unless either is muted. Audio media clips
+    allow finite boosts above unity; keep the existing track and visual gain
+    bounds and reject malformed values even on muted tracks.
     """
 
     muted = track.get("muted", False)
     if not isinstance(muted, bool):
         raise ValueError(f"Track {track.get('id')!r} muted must be a boolean")
+    audio = track.get("kind") == "audio"
+    clip_muted = clip.get("muted", False) if audio else False
+    if not isinstance(clip_muted, bool):
+        raise ValueError(f"Clip {clip.get('id')!r} muted must be a boolean")
     track_gain = _gain(
         track.get("volume"),
         f"Track {track.get('id')!r} volume",
@@ -112,8 +120,37 @@ def effective_gain(track: Mapping[str, Any], clip: Mapping[str, Any]) -> float:
     clip_gain = _gain(
         clip.get("volume"),
         f"Clip {clip.get('id')!r} volume",
+        allow_boost=audio,
     )
-    return 0.0 if muted else track_gain * clip_gain
+    return 0.0 if muted or clip_muted else track_gain * clip_gain
+
+
+def audio_fades(clip: Mapping[str, Any]) -> list[tuple[str, float, str]]:
+    """Read the authored fade lengths and curve names for the media mixer.
+
+    Frame quantization belongs to command construction, which has the resolved
+    canvas FPS. Both directions use the same canonical curve registry.
+    """
+    params = clip.get("params")
+    if not isinstance(params, Mapping):
+        return []
+    fades = []
+    for name in ("fadeIn", "fadeOut"):
+        raw = params.get(name)
+        if raw is None or raw is False:
+            continue
+        length = _number(raw, f"Clip {clip.get('id')!r} {name}")
+        if length < 0:
+            raise ValueError(f"Clip {clip.get('id')!r} {name} must not be negative")
+        if not length:
+            continue
+        curve = params.get(f"{name}Curve")
+        curve = "linear" if curve is None else curve
+        if not isinstance(curve, str):
+            raise ValueError(f"Clip {clip.get('id')!r} {name} curve must be a string")
+        audio_curves.validate(curve)
+        fades.append((name, length, curve))
+    return fades
 
 
 def _has_hold(clip: Mapping[str, Any]) -> bool:
@@ -261,6 +298,7 @@ def _validate_clip_semantics(
     reasons: list[str] = []
     clip_id = clip.get("id")
     is_text = clip.get("clipType") == "text"
+    is_audio = track.get("kind") == "audio" and is_media_clip(clip, track)
     # FFmpeg's media filter implements contain only.
     fit = clip.get("fit", track.get("fit", "contain"))
     app = track.get("app") if isinstance(track.get("app"), Mapping) else {}
@@ -269,15 +307,16 @@ def _validate_clip_semantics(
         reasons.append(f"Clip {clip_id!r} property fit is unresolved on an unnormalized track")
     if not is_text and fit not in (None, "contain"):
         reasons.append(f"Clip {clip_id!r} property fit {fit!r} is unsupported by rendering.ffmpeg")
-    if "muted" in clip:
+    if "muted" in clip and not is_audio:
         reasons.append(
             f"Clip {clip_id!r} uses unsupported clip-level muted; use volume: 0"
         )
     try:
         speed = _number(clip.get("speed", 1), f"Clip {clip_id!r} speed")
-        if speed != 1.0:
+        if speed <= 0 or (not is_audio and speed != 1.0):
             reasons.append(
-                f"Clip {clip_id!r} uses unsupported speed {speed}; rendering.ffmpeg requires 1.0"
+                f"Clip {clip_id!r} uses unsupported speed {speed}; "
+                + ("audio speed must be positive" if is_audio else "rendering.ffmpeg requires 1.0")
             )
     except ValueError as exc:
         reasons.append(str(exc))
@@ -320,16 +359,24 @@ def _validate_clip_semantics(
     if params is not None and not isinstance(params, Mapping):
         reasons.append(f"Clip {clip_id!r} params must be an object")
     elif isinstance(params, Mapping):
-        fades = [
-            name
-            for name in ("fadeIn", "fadeOut")
-            if name in params and _nonempty(params.get(name))
-        ]
-        if fades:
-            reasons.append(
-                f"Clip {clip_id!r} uses unsupported audio fades: {', '.join(fades)}"
-            )
-        other_params = sorted(set(params) - {"fadeIn", "fadeOut"})
+        fade_keys = {"fadeIn", "fadeOut"}
+        if is_audio:
+            fade_keys.update({"fadeInCurve", "fadeOutCurve"})
+            try:
+                audio_fades(clip)
+            except ValueError as exc:
+                reasons.append(str(exc))
+        else:
+            fades = [
+                name
+                for name in ("fadeIn", "fadeOut")
+                if name in params and _nonempty(params.get(name))
+            ]
+            if fades:
+                reasons.append(
+                    f"Clip {clip_id!r} uses unsupported audio fades: {', '.join(fades)}"
+                )
+        other_params = sorted(set(params) - fade_keys)
         if other_params and is_media_clip(clip, track):
             reasons.append(
                 f"Clip {clip_id!r} uses unsupported media params: {', '.join(other_params)}"
@@ -611,19 +658,12 @@ def structural_reasons(
         # Element windows become media clips, so they extend the picture, and a
         # timeline made of elements alone gets its picture from them.
         cursor = max([bounds.end for bounds in base_ranges] + [end for _, end, _ in element_ranges])
-        audio_ranges.sort(key=lambda item: item.start)
-        audio_cursor = 0
         for bounds in audio_ranges:
             clip_id = bounds.clip.get("id")
-            if bounds.start < audio_cursor:
-                reasons.append(
-                    f"Overlapping audio at clip {clip_id!r}: starts at frame {bounds.start}, previous audio ends at frame {audio_cursor}"
-                )
             if bounds.end > cursor:
                 reasons.append(
                     f"Audio clip {clip_id!r} ends outside the visual frame bounds"
                 )
-            audio_cursor = max(audio_cursor, bounds.end)
         media_coverage_end = cursor
         for clip in clips:
             if clip.get("clipType") != "text":

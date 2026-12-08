@@ -4,6 +4,7 @@ import copy
 import dataclasses
 import importlib
 import json
+import math
 import shutil
 import struct
 import subprocess
@@ -496,8 +497,6 @@ def test_png_overlay_command_preserves_current_text_audio_input_order(tmp_path: 
         ("transition", "unsupported transition"),
         ("opacity", "non-default opacity"),
         ("discarded_visual_audio", "embedded audio"),
-        ("overlapping_audio", "Overlapping audio"),
-        ("fade", "audio fades"),
         ("missing_source", "source is missing"),
         ("missing_video_stream", "no video stream"),
         ("missing_audio_stream", "no audio stream"),
@@ -560,19 +559,6 @@ def test_support_fails_closed_for_every_unsupported_semantic(
     elif case == "discarded_visual_audio":
         timeline_data["clips"][0]["volume"] = 1
         probes["video.mp4"] = _video_probe(audio=True)
-    elif case == "overlapping_audio":
-        timeline_data["clips"][1]["to"] = 2
-        timeline_data["clips"].append(
-            {
-                **copy.deepcopy(timeline_data["clips"][1]),
-                "id": "audio_2",
-                "at": 1.5,
-                "from": 2,
-                "to": 4,
-            }
-        )
-    elif case == "fade":
-        timeline_data["clips"][1]["params"] = {"fadeIn": 0.2}
     elif case == "missing_source":
         missing_files.add("video.mp4")
     elif case == "missing_video_stream":
@@ -613,7 +599,6 @@ def test_support_fails_closed_for_every_unsupported_semantic(
         ("track", -0.1),
         ("track", 1.1),
         ("clip", -0.1),
-        ("clip", 1.1),
     ],
 )
 def test_support_rejects_malformed_gains(
@@ -659,7 +644,7 @@ def test_track_mute_and_clip_zero_force_silence(
 def test_non_overlapping_audio_clips_concat_with_positional_silence(
     tmp_path: Path,
 ) -> None:
-    timeline_data = _timeline()
+    timeline_data, assets = _cr7_fixture(tmp_path)
     timeline_data["clips"][1]["to"] = 1
     timeline_data["clips"].append(
         {
@@ -671,14 +656,12 @@ def test_non_overlapping_audio_clips_concat_with_positional_silence(
         }
     )
 
-    report = _evaluate(tmp_path, timeline_data, _assets(tmp_path))
-    argv = command.build_render_command(_request(tmp_path), tmp_path)
-    filters = argv[argv.index("-filter_complex") + 1]
-
-    assert report.supported is True
-    assert "anullsrc=r=48000:cl=stereo,atrim=duration=1.000000" in filters
-    assert filters.count("volume=0.200000") == 2
-    assert "concat=n=3:v=0:a=1[aout]" in filters
+    samples = _cr7_render(tmp_path, timeline_data, assets)
+    assert _cr7_amplitude(samples, 400, 0.2, 0.4) == pytest.approx(0.02, abs=0.005)
+    assert _cr7_amplitude(samples, 400, 0.7, 0.9) == pytest.approx(0.04, abs=0.005)
+    assert _cr7_amplitude(samples, 400, 2.2, 2.4) == pytest.approx(0.04, abs=0.005)
+    assert _cr7_peak(samples, 1.2, 1.8) < 0.005
+    assert len(samples) / _CR7_RATE == pytest.approx(4, abs=0.025)
 
 
 def test_visual_only_command_has_no_synthesized_audio_and_reports_none(
@@ -1161,3 +1144,217 @@ def test_explicit_output_canvas_wins_over_theme_override():
                 'theme_overrides': {'visual': {'canvas': {'width': 1920, 'height': 1080, 'fps': 30}}}}
     assert timeline_canvas(timeline) == _canvas(timeline) == (1280, 720, 24)
     assert _remotion_canvas(timeline, {}) == {'width': 1280, 'height': 720, 'fps': 24}
+
+
+# CR-7: decoded audio witnesses. Stereo sources are independently identifiable
+# by frequency; the first half-second has a different amplitude to expose a
+# lost source trim. The 4s picture is deliberately longer than the sound.
+_CR7_RATE = 48000
+
+
+def _cr7_fixture(tmp_path: Path) -> tuple[dict, dict]:
+    assert shutil.which("ffmpeg") and shutil.which("ffprobe")
+    data = _timeline()
+    data["theme_overrides"]["visual"]["canvas"].update(width=320, height=180)
+    assets = _assets(tmp_path)
+    assets["assets"]["video"]["resolution"] = "320x180"
+    _lavfi(tmp_path, "video.mp4", "-f", "lavfi", "-i", "color=c=gray:size=320x180:rate=30:duration=4",
+           "-c:v", "libx264", "-pix_fmt", "yuv420p")
+    for key, hz in (("audio", 400), ("narration", 700)):
+        expression = f"if(lt(t,0.5),0.1,0.2)*sin(2*PI*{hz}*t)"
+        _lavfi(tmp_path, f"{key}.wav", "-f", "lavfi", "-i",
+               f"aevalsrc=exprs='{expression}|{expression}':s={_CR7_RATE}:d=8",
+               "-c:a", "pcm_s16le")
+        assets["assets"][key] = {"file": f"{key}.wav", "type": "audio/wav", "duration": 8}
+    return data, assets
+
+
+def _cr7_decode(path: Path) -> tuple[float, ...]:
+    raw = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:a:0",
+         "-ac", "2", "-ar", str(_CR7_RATE), "-f", "f32le", "-"],
+        capture_output=True, check=True, timeout=30,
+    ).stdout
+    return struct.unpack(f"<{len(raw) // 4}f", raw)[::2]
+
+
+def _cr7_render(tmp_path: Path, data: dict, assets: dict) -> tuple[float, ...]:
+    (tmp_path / "timeline.json").write_text(json.dumps(data), encoding="utf-8")
+    (tmp_path / "assets.json").write_text(json.dumps(assets), encoding="utf-8")
+    report = ffmpeg.support(_request(tmp_path), workspace=tmp_path)
+    assert report.supported is True, report.reasons
+    result = ffmpeg._protocol_render(_request(tmp_path), workspace=tmp_path)
+    return _cr7_decode(tmp_path / result.video.path)
+
+
+def _cr7_amplitude(samples: tuple[float, ...], hz: int, start: float, stop: float) -> float:
+    segment = samples[round(start * _CR7_RATE):round(stop * _CR7_RATE)]
+    assert segment
+    step = 2 * math.pi * hz / _CR7_RATE
+    real = sum(value * math.cos(index * step) for index, value in enumerate(segment))
+    imag = sum(value * math.sin(index * step) for index, value in enumerate(segment))
+    return 2 * math.hypot(real, imag) / len(segment)
+
+
+def _cr7_peak(samples: tuple[float, ...], start: float, stop: float) -> float:
+    return max(abs(value) for value in samples[round(start * _CR7_RATE):round(stop * _CR7_RATE)])
+
+
+def _cr7_overlap(data: dict, *, same_track: bool = False) -> None:
+    music = data["clips"][1]
+    music.update(at=0.5, **{"from": 0.5, "to": 2.5})
+    if not same_track:
+        data["tracks"].append({"id": "voice", "kind": "audio", "label": "Narration", "volume": 0.8})
+    data["clips"].append({
+        **music, "id": "narration", "asset": "narration", "at": 1.5,
+        "track": "a" if same_track else "voice", "volume": 1.5,
+    })
+
+
+@pytest.mark.parametrize("same_track", [False, True])
+def test_cr7_overlapping_audio_decoded_authored_gains(tmp_path: Path, same_track: bool) -> None:
+    data, assets = _cr7_fixture(tmp_path)
+    _cr7_overlap(data, same_track=same_track)
+    samples = _cr7_render(tmp_path, data, assets)
+    music, voice = 0.2 * 0.5 * 0.4, 0.2 * (0.5 if same_track else 0.8) * 1.5
+    for start, expected in ((0.8, (music, 0)), (1.8, (music, voice)), (2.8, (0, voice))):
+        for hz, gain in zip((400, 700), expected, strict=True):
+            assert _cr7_amplitude(samples, hz, start, start + 0.2) == pytest.approx(gain, abs=0.009)
+    assert _cr7_peak(samples, 0.1, 0.3) < 0.005
+    assert _cr7_peak(samples, 3.7, 3.9) < 0.005
+    assert len(samples) / _CR7_RATE == pytest.approx(4, abs=0.025)
+
+
+@pytest.mark.parametrize("curve", ["linear", "equal-power", "exponential-fast", "exponential-slow", "s-curve"])
+@pytest.mark.parametrize("direction", ["fadeIn", "fadeOut"])
+def test_cr7_decoded_audio_fade_curve(tmp_path: Path, curve: str, direction: str) -> None:
+    from astrid.core.timeline.audio_curves import gain
+
+    data, assets = _cr7_fixture(tmp_path)
+    data["clips"][1].update(at=0.5, volume=1.5, **{"from": 0.5, "to": 2.5})
+    data["clips"][1]["params"] = {direction: 1, f"{direction}Curve": curve}
+    samples = _cr7_render(tmp_path, data, assets)
+    for progress in (0.25, 0.5, 0.75):
+        center = 0.5 + progress + (1 if direction == "fadeOut" else 0)
+        expected = 0.15 * gain(curve, progress, fade_in=direction == "fadeIn")
+        assert _cr7_amplitude(samples, 400, center - 0.02, center + 0.02) == pytest.approx(expected, abs=0.009)
+    steady = 1.75 if direction == "fadeIn" else 0.75
+    assert _cr7_amplitude(samples, 400, steady - 0.05, steady + 0.05) == pytest.approx(0.15, abs=0.009)
+
+
+def test_cr7_overlapping_fades_multiply_and_round_lengths(tmp_path: Path) -> None:
+    from astrid.core.timeline.audio_curves import gain
+
+    data, assets = _cr7_fixture(tmp_path)
+    data["clips"][1].update(at=0.5, volume=1.5, **{"from": 0.5, "to": 2.5})
+    data["clips"][1]["params"] = {"fadeIn": 1.49, "fadeOut": 1.49,
+                                  "fadeInCurve": "equal-power", "fadeOutCurve": "s-curve"}
+    samples = _cr7_render(tmp_path, data, assets)
+    # 1.49 s rounds to 45 frames at 30 fps, so both gains are active at 1s.
+    expected = 0.15 * gain("equal-power", 1 / 1.5) * gain("s-curve", 0.5 / 1.5, fade_in=False)
+    assert _cr7_amplitude(samples, 400, 1.48, 1.52) == pytest.approx(expected, abs=0.009)
+
+
+@pytest.mark.parametrize("gain", [1.1, 1.5])
+def test_cr7_decoded_clip_gain_above_unity(tmp_path: Path, gain: float) -> None:
+    data, assets = _cr7_fixture(tmp_path)
+    data["clips"][1].update(at=0.5, volume=gain, **{"from": 0.5, "to": 2.5})
+    samples = _cr7_render(tmp_path, data, assets)
+    assert _cr7_amplitude(samples, 400, 0.8, 1) == pytest.approx(0.2 * 0.5 * gain, abs=0.008)
+
+
+@pytest.mark.parametrize("target", ["clip", "track"])
+def test_cr7_decoded_mute(tmp_path: Path, target: str) -> None:
+    data, assets = _cr7_fixture(tmp_path)
+    data["clips"][1].update(volume=1.5)
+    (data["clips"][1] if target == "clip" else data["tracks"][1])["muted"] = True
+    samples = _cr7_render(tmp_path, data, assets)
+    assert _cr7_peak(samples, 0.2, 3.8) < 0.001
+    assert len(samples) / _CR7_RATE == pytest.approx(4, abs=0.025)
+
+
+@pytest.mark.parametrize("speed", [0.5, 1.5, 3.0])
+def test_cr7_audio_speed_preserves_pitch_trim_and_position(tmp_path: Path, speed: float) -> None:
+    data, assets = _cr7_fixture(tmp_path)
+    data["clips"][1].update(at=0.5, speed=speed, **{"from": 0.5, "to": 0.5 + 2 * speed})
+    samples = _cr7_render(tmp_path, data, assets)
+    for start in (0.8, 2.1):
+        assert _cr7_amplitude(samples, 400, start, start + 0.2) == pytest.approx(0.04, abs=0.009)
+        assert _cr7_amplitude(samples, int(400 * speed), start, start + 0.2) < 0.009
+    assert _cr7_peak(samples, 0.1, 0.3) < 0.005
+    assert _cr7_peak(samples, 2.7, 3.8) < 0.005
+    assert len(samples) / _CR7_RATE == pytest.approx(4, abs=0.025)
+
+
+def test_cr7_malformed_audio_semantics_still_refused(tmp_path: Path) -> None:
+    for fields in ({"speed": 0}, {"speed": -1}, {"muted": "yes"},
+                   {"params": {"fadeIn": 1, "fadeInCurve": "unknown"}},
+                   {"params": {"fadeOut": -1}}, {"volume": -0.1}):
+        data = _timeline()
+        data["clips"][1].update(fields)
+        assert not _evaluate(tmp_path, data, _assets(tmp_path)).supported, fields
+
+
+@pytest.mark.remotion
+@pytest.mark.timeout(600)
+def test_cr7_ffmpeg_remotion_audio_parity(tmp_path: Path, remotion_runtime_environment: None) -> None:
+    """Two actual encodes of the same four-second picture and audio timeline."""
+    import hashlib
+    import os
+    import sys
+
+    from astrid.packs.rendering.rendering.renderers.remotion import run as remotion
+
+    data, assets = _cr7_fixture(tmp_path)
+    _cr7_overlap(data)
+    data["clips"][1]["params"] = {"fadeIn": 0.5, "fadeOut": 0.5,
+                                  "fadeInCurve": "equal-power", "fadeOutCurve": "exponential-slow"}
+    data["clips"][2]["params"] = {"fadeIn": 0.5, "fadeOut": 0.5,
+                                  "fadeInCurve": "s-curve", "fadeOutCurve": "exponential-fast"}
+    ff_samples = _cr7_render(tmp_path, data, assets)
+
+    # Remotion's normal path requires managed source identity; these are the
+    # same local bytes FFmpeg just read, not a second authored fixture.
+    records, objects = {}, {}
+    for key, entry in assets["assets"].items():
+        path = tmp_path / entry["file"]
+        identity = f"object-{key}"
+        objects[identity] = str(path)
+        records[key] = {k: v for k, v in entry.items() if k != "file"}
+        records[key].update(media_id=identity, content_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    registry = tmp_path / "remotion.assets.json"
+    registry.write_text(json.dumps({"assets": records}), encoding="utf-8")
+    request = RenderRequest(
+        schema_version=SCHEMA_VERSION, timeline_path=str(tmp_path / "timeline.json"),
+        assets_registry_path=str(registry), output_name="remotion-parity.mp4",
+        materialized_root=str(tmp_path), materialized_objects=objects,
+    )
+    request_path, result_path = tmp_path / "remotion-request.json", tmp_path / "remotion-result.json"
+    request_path.write_text(json.dumps(request.to_dict()), encoding="utf-8")
+    root = Path(__file__).resolve().parents[3]
+    completed = subprocess.run(
+        [sys.executable, remotion.__file__, "render", "--request", str(request_path), "--result", str(result_path)],
+        cwd=root, env=dict(os.environ), capture_output=True, text=True, timeout=540,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    remotion_samples = _cr7_decode(tmp_path / json.loads(result_path.read_text())["video"]["path"])
+
+    # AAC encoders and their frame padding differ. Compare per-tone amplitude
+    # with a 0.015 absolute tolerance, onset/offset with a 50 ms tolerance,
+    # and decoded duration with 25 ms (about one AAC frame at 48 kHz).
+    assert len(ff_samples) / _CR7_RATE == pytest.approx(4, abs=0.025)
+    assert len(remotion_samples) / _CR7_RATE == pytest.approx(4, abs=0.025)
+    for hz, start, stop in ((400, 0.5, 2.5), (700, 1.5, 3.5)):
+        for t in (start + 0.25, start + 0.75, start + 1.25, stop - 0.25):
+            actual = _cr7_amplitude(ff_samples, hz, t - 0.025, t + 0.025)
+            expected = _cr7_amplitude(remotion_samples, hz, t - 0.025, t + 0.025)
+            assert actual == pytest.approx(expected, abs=0.015), (hz, t, actual, expected)
+        def active_span(samples: tuple[float, ...]) -> tuple[float, float]:
+            active = [i / 50 for i in range(200)
+                      if _cr7_amplitude(samples, hz, i / 50, (i + 1) / 50) > 0.012]
+            assert active
+            return active[0], active[-1]
+        assert active_span(ff_samples) == pytest.approx(active_span(remotion_samples), abs=0.05)
+    for samples in (ff_samples, remotion_samples):
+        assert _cr7_peak(samples, 0.1, 0.3) < 0.005
+        assert _cr7_peak(samples, 3.7, 3.9) < 0.005
