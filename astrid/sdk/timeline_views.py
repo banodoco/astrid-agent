@@ -174,8 +174,9 @@ _EPS=1e-6
 
 def render_at(bundle,table,seconds,*,changed=None,show_command=""):
     """Show the clips and spoken word visible at one timeline moment."""
+    from astrid.sdk.media_display import asset_label, bundle_media_shorts, internal_asset_entry
     from astrid.sdk.timeline_checkout import Checkout
-    rows=list(table.get("rows") or []); fps=float(table.get("fps") or 30)
+    rows=list(table.get("rows") or []); fps=float(table.get("fps") or 30); shorts=bundle_media_shorts(bundle)
     index=next((i for i,row in enumerate(rows) if row["start"]-_EPS<=seconds<row["end"]-_EPS),None)
     if index is None:return None
     row=rows[index]; lines=[f"at {seconds:.2f} s ({timecode(seconds,fps)}) · cut {row['index']} of {len(rows)} · {row['start']:.2f}–{row['end']:.2f} s · {row['shot']}","on screen:"]
@@ -189,7 +190,7 @@ def render_at(bundle,table,seconds,*,changed=None,show_command=""):
             if duration<=0:continue
             begin=start+_num(clip.get("at")); end=begin+duration
             if begin-_EPS<=seconds<end-_EPS:
-                what=clip.get("asset") if isinstance(clip.get("asset"),str) else (_clip_text(clip,40) or "-")
+                what=asset_label(clip["asset"],internal_asset_entry(internal,clip["asset"]),shorts) if isinstance(clip.get("asset"),str) else (_clip_text(clip,40) or "-")
                 mark="✎ " if changed and str(clip.get("id")) in changed else "  "
                 visible.append((begin,f"  {mark}{str(clip.get('id')):<30} {str(clip.get('clipType')):<18} {str(clip.get('track')):<10} {str(what):<28} {begin:7.2f}–{end:7.2f} s"))
     lines.extend(line for _,line in sorted(visible))

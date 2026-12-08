@@ -23,6 +23,7 @@ from .media_ids import MIN_PREFIX, canonical_digest, short_media_ids
 
 __all__ = [
     "asset_label",
+    "clip_asset_text",
     "bundle_media_shorts",
     "entry_digest",
     "entry_short",
@@ -151,10 +152,24 @@ def entry_short(entry: Any, shorts: Mapping[str, str]) -> str | None:
     return shorts.get(digest) if digest else None
 
 
+def clip_asset_text(key: Any, short: str | None, sep: str = "  ") -> str:
+    """What a clip line shows for its asset: ``media <short id>``, after the key when the key is a name.
+
+    A key that embeds a whole digest (``initial-<64 hex>``) is left out when the media id is known:
+    the Runtime makes those digests from the variant, not the content, so shortened beside the media
+    id they read as a second media id that resolves to nothing. The key stays in the asset views,
+    where it is the address."""
+    text = str(key if key is not None else "")
+    if not short:
+        return short_key(text)
+    if _EMBEDDED.search(text):
+        return f"media {short}"
+    return f"{text}{sep}media {short}"
+
+
 def asset_label(key: Any, entry: Any, shorts: Mapping[str, str]) -> str:
-    """An asset key for a clip line: the key (shortened if it embeds a digest) and ``media <short id>``."""
-    short = entry_short(entry, shorts)
-    return f"{short_key(key)}  media {short}" if short else short_key(key)
+    """An asset key for a clip line: see :func:`clip_asset_text`."""
+    return clip_asset_text(key, entry_short(entry, shorts))
 
 
 def internal_asset_entry(internal: Any, key: Any) -> Mapping[str, Any] | None:

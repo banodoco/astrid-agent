@@ -34,7 +34,7 @@ import re
 from typing import Any, Mapping, Sequence
 
 from astrid.core.timeline.astrid_ns import read_app
-from astrid.sdk.media_display import entry_digest, internal_asset_entry, short_key
+from astrid.sdk.media_display import clip_asset_text, entry_digest, internal_asset_entry
 from astrid.sdk.media_ids import short_media_ids
 
 __all__ = [
@@ -608,9 +608,12 @@ def render_summary(
 
 
 def _asset_text(item: Mapping[str, Any], shorts: Mapping[str, str]) -> str:
-    """An asset key as shown: shortened if it embeds a digest, then ``media <short id>`` when it has media."""
-    short = shorts.get(str(item.get("media_id") or ""))
-    return short_key(item["asset"]) + (f" media {short}" if short else "")
+    """An asset as shown on a clip line (see :func:`astrid.sdk.media_display.clip_asset_text`)."""
+    text = clip_asset_text(item["asset"], shorts.get(str(item.get("media_id") or "")), sep=" ")
+    # A row whose element is already "media" needs no second "media" label before a lone id.
+    if item.get("type") == "media" and text.startswith("media "):
+        return text[len("media "):]
+    return text
 
 
 def _layer_label(layer: Mapping[str, Any], shorts: Mapping[str, str] | None = None) -> str:

@@ -21,7 +21,7 @@ Before you look at pixels or change anything, read what the timeline *is*. Show 
 | What each shot is meant to achieve | `run-astrid timelines shots plan list --project P --timeline T` |
 | What changed, and when | `run-astrid timelines history T --project P` |
 
-Clip lines print the clip's media as `media <id>` (for example `media 7f8ca79f`): the short id of its file. An asset key that has a whole digest inside it is shortened on screen (`initial-40da36c6`); the stored key is unchanged, and `timelines show` and `timelines find` accept the shortened form. Pass the id to anything that takes media: `shots add`, `generate --ref`, `--swap-asset KEY=<id>`. Ids are project-specific; `--json` carries the full digest.
+Clip lines print the clip's media as `media <id>` (for example `media 7f8ca79f`): the short id of its file. A key with a whole digest inside it (`initial-<64 hex>`) is left off clip lines; its digest is not the media id. Asset views show it shortened (`initial-40da36c6`); the stored key is unchanged, and `timelines show` and `timelines find` accept the shortened form. Pass the id to anything that takes media: `shots add`, `generate --ref`, `--swap-asset KEY=<id>`. Ids are project-specific; `--json` carries the full digest.
 
 ## Example (Into the Minkhole)
 Track names describe today's media, not the target: the approved cut's voice track is "Temporary voiceover — Daniel" (a system voice), while each shot's plan says what the final voice must be (Morpheus).
