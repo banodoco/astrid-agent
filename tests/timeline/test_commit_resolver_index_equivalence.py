@@ -19,8 +19,8 @@ def _reference_resolver(entries, head_bundle, *, load_boundary, load_history=Non
     """Normalize inverse captures at their accepted boundary through R1 edge proofs."""
     from types import SimpleNamespace
 
-    from ._command_state import logical_address
-    from ._step_undo import validate_nested_history
+    from astrid.sdk.timeline._command_state import logical_address
+    from astrid.sdk.timeline._step_undo import validate_nested_history
 
     landing = Closure(head_bundle)
     transitions, missing, contexts, owners = [], set(), {}, {}
