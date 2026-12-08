@@ -1,0 +1,311 @@
+name: ER-L4a Linux cu130 CPU measurement
+on:
+  push:
+    branches:
+      - proof/94/er-l4a-linux-cu130
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: /bin/bash --noprofile --norc -eo pipefail {0}
+jobs:
+  measure:
+    if: github.repository == 'banodoco/astrid-agent'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: e1577610824d2c6b1406058c9fc0bca150f49c08
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Prepare clean Agent venv and evidence directory
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = e1577610824d2c6b1406058c9fc0bca150f49c08
+          test "$(uname -m)" = x86_64
+          test "$(uname -s)" = Linux
+          if compgen -G '/dev/nvidia[0-9]*' >/dev/null || test -e /dev/kfd; then
+            echo "GPU device present; refusing this CPU-only proof" >&2
+            exit 1
+          fi
+          # Keep the small receipt and raw logs off the measured disk, even on ENOSPC.
+          evidence="$(mktemp -d /dev/shm/er-l4a.XXXXXXXX)"
+          echo "MEASURE_EVIDENCE=$evidence" >> "$GITHUB_ENV"
+          venv="$RUNNER_TEMP/er-l4a-agent-venv"
+          python -m venv "$venv"
+          "$venv/bin/python" -m pip install --no-cache-dir -e .
+          echo "MEASURE_VENV=$venv" >> "$GITHUB_ENV"
+          echo "Pinned Agent source: $(git rev-parse HEAD)"
+          "$venv/bin/python" --version
+          "$venv/bin/python" -m pip --version
+      - name: Run real install and sample disk at five-second intervals
+        run: |
+          set -euo pipefail
+          export PATH="$MEASURE_VENV/bin:$PATH"
+          export HOME="$RUNNER_TEMP/er-l4a-clean-home"
+          export ASTRID_ENGINE_ROOT="$RUNNER_TEMP/er-l4a-engine"
+          export CUDA_VISIBLE_DEVICES=""
+          unset TMPDIR TMP TEMP UV_PYTHON_INSTALL_DIR XDG_CACHE_HOME XDG_DATA_HOME PIP_CACHE_DIR ASTRID_ENGINE_SANITY_CMD ASTRID_INSTALL_UV UV_CACHE_DIR
+          test ! -e "$HOME"
+          test ! -e "$ASTRID_ENGINE_ROOT"
+          mkdir -m 700 "$HOME" "$ASTRID_ENGINE_ROOT"
+          command -v astrid
+          test "$(command -v astrid)" = "$MEASURE_VENV/bin/astrid"
+          uname -a
+          df -B1 "$ASTRID_ENGINE_ROOT" "$HOME" /tmp /var/tmp
+          astrid engines install comfyui --platform linux-x86_64-cu130 --dry-run > "$MEASURE_EVIDENCE/plan.json"
+          python -u - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import time
+          from pathlib import Path
+
+          out = Path(os.environ["MEASURE_EVIDENCE"])
+          root = Path(os.environ["ASTRID_ENGINE_ROOT"])
+          home = Path.home()
+          doc = json.loads((out / "plan.json").read_text())
+          plan, recipe = doc["plan"], doc["recipe"]
+          assert plan["root"] == str(root)
+          assert plan["platform"] == "linux-x86_64-cu130" and plan["placement"] == "local"
+          assert plan["engine"] == "comfyui"
+          assert not os.environ.get("ASTRID_INSTALL_UV")
+          identity = {
+              "source_commit": "e1577610824d2c6b1406058c9fc0bca150f49c08",
+              "workflow_commit": os.environ["GITHUB_SHA"],
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              "recipe_sha256": plan["recipe_sha256"],
+              "models_lock_sha256": plan["models_lock_sha256"],
+              "bootstrap_kind": "system_pip",
+              "bootstrap_python": sys.executable,
+              "python_version": sys.version,
+              "environment_pins": [
+                  {k: e[k] for k in ("name", "relative_path", "python_version", "uv_version")}
+                  for e in recipe["environments"]
+              ],
+              "source_pins": recipe["sources"],
+              "cost_usd": 0,
+              "gpu": False,
+          }
+          print("IDENTITY " + json.dumps(identity, sort_keys=True), flush=True)
+          roles = {
+              "root": root, "temp": Path("/tmp"), "var_temp": Path("/var/tmp"),
+              "home_other": home, "home_cache": home / ".cache",
+              "pip_cache": home / ".cache/pip",
+              "managed_python": home / ".local/share/uv/python",
+              "registration": home / ".astrid-data/engines",
+          }
+          # The isolated HOME is separate from the root, but every role must be
+          # on the sampled device. Do not quietly omit a second volume.
+          def anchor(path):
+              while not path.exists():
+                  path = path.parent
+              return path
+          devices = {k: anchor(v).stat().st_dev for k, v in roles.items()}
+          assert len(set(devices.values())) == 1, devices
+          sources = [root / s["relative_path"] for s in recipe["sources"]]
+          source_roots = [p for p in sources if not any(q in p.parents for q in sources)]
+          git_dirs = [p / ".git" for p in sources]
+          env_dirs = [root / e["relative_path"] for e in recipe["environments"]]
+          cache = root / "runtime/uv-cache"
+          bootstrap = root / "runtime/bootstrap"
+          paths = list(dict.fromkeys([*roles.values(), *source_roots, *git_dirs, *env_dirs, cache, bootstrap]))
+
+          def disk():
+              row = subprocess.check_output(
+                  ["df", "-B1", "--output=size,used,avail", str(root)], text=True
+              ).splitlines()[-1].split()
+              return dict(zip(("capacity_bytes", "used_bytes", "free_bytes"), map(int, row)))
+
+          def receive():
+              # This is observed wire RX on the isolated hosted runner, not
+              # exact compressed payload bytes; it includes protocol overhead
+              # and any unrelated runner traffic. Record the distinction.
+              total = 0
+              for path in Path("/sys/class/net").glob("*/statistics/rx_bytes"):
+                  if path.parent.parent.name != "lo":
+                      total += int(path.read_text())
+              return total
+
+          def directory_sizes():
+              existing = [p for p in paths if p.exists()]
+              sizes = {str(p): 0 for p in paths if p not in existing}
+              # -l counts hardlinked bytes for each role/path independently.
+              # These logical component observations are NEVER summed as a
+              # physical peak (uv may hardlink its cache into the venv).
+              try:
+                  result = subprocess.run(
+                      ["du", "-x", "-s", "-l", "-B1", "--", *map(str, existing)],
+                      capture_output=True, text=True, timeout=4.5,
+                  )
+                  stdout = result.stdout
+                  error = result.stderr[:1000] if result.returncode else None
+              except subprocess.TimeoutExpired as exc:
+                  stdout = exc.stdout or b""
+                  if isinstance(stdout, bytes):
+                      stdout = stdout.decode("utf-8", "replace")
+                  error = "du exceeded 4.5 s; missing observations are unknown"
+              for line in stdout.splitlines():
+                  if "\t" in line:
+                      size, name = line.split("\t", 1)
+                      if size.isdigit():
+                          sizes[name] = int(size)
+              return sizes, error
+
+          def total(sizes, items):
+              vals = [sizes.get(str(p)) for p in items]
+              return sum(vals) if all(v is not None for v in vals) else None
+
+          def difference(a, *b):
+              return max(0, a - sum(b)) if a is not None and all(x is not None for x in b) else None
+
+          started = time.monotonic()
+          def sample():
+              # Read df first; bounded du scans may take most of the interval.
+              elapsed = time.monotonic() - started
+              row = {"elapsed_seconds": round(elapsed, 3), **disk(), "wire_rx_bytes": receive()}
+              sizes, error = directory_sizes()
+              role_bytes = {k: sizes.get(str(p)) for k, p in roles.items()}
+              role_bytes["home_other"] = difference(
+                  role_bytes["home_other"], role_bytes["home_cache"],
+                  role_bytes["managed_python"], role_bytes["registration"]
+              )
+              role_bytes["home_cache"] = difference(role_bytes["home_cache"], role_bytes["pip_cache"])
+              git = total(sizes, git_dirs)
+              source = difference(total(sizes, source_roots), git)
+              uv_cache = sizes.get(str(cache))
+              environment = total(sizes, env_dirs)
+              row.update(role_allocated_bytes_counting_links=role_bytes,
+                         source_git_allocated_bytes=git, source_checkout_allocated_bytes=source,
+                         uv_cache_allocated_bytes=uv_cache,
+                         unpack_bytes=(source + uv_cache if source is not None and uv_cache is not None else None),
+                         environment_bytes=environment, bootstrap_allocated_bytes=sizes.get(str(bootstrap)),
+                         du_error=error, du_duration_seconds=round(time.monotonic() - started - elapsed, 3))
+              return row
+
+          command = ["astrid", "engines", "install", "comfyui", "--platform", "linux-x86_64-cu130"]
+          samples = []
+          with (out / "samples.ndjson").open("w") as stream:
+              def append(row):
+                  samples.append(row)
+                  stream.write(json.dumps(row, sort_keys=True) + "\n")
+                  stream.flush()
+              before = sample()
+              append(before)
+              print("BEFORE " + json.dumps(before, sort_keys=True), flush=True)
+              start_install = time.monotonic()
+              with (out / "install.stdout").open("w") as stdout, (out / "install.stderr").open("w") as stderr:
+                  proc = subprocess.Popen(command, stdout=stdout, stderr=stderr)
+                  due = start_install + 5.0
+                  while proc.poll() is None:
+                      try:
+                          proc.wait(timeout=max(0.0, due - time.monotonic()))
+                      except subprocess.TimeoutExpired:
+                          row = sample()
+                          append(row)
+                          if len(samples) % 12 == 0:
+                              print("SAMPLE " + json.dumps(row, sort_keys=True), flush=True)
+                          due += 5.0
+                          if due < time.monotonic():
+                              due = time.monotonic()
+                  rc = proc.wait()
+              elapsed = time.monotonic() - start_install
+              append(sample())
+
+          stdout = (out / "install.stdout").read_text(errors="replace")
+          stderr = (out / "install.stderr").read_text(errors="replace")
+          print("INSTALL STDOUT\n" + stdout, flush=True)
+          print("INSTALL STDERR\n" + stderr, flush=True)
+          receipt_path = root / ".astrid-engine/install.json"
+          receipt = None
+          receipt_sha = None
+          if receipt_path.is_file():
+              raw = receipt_path.read_bytes()
+              (out / "install-receipt.json").write_bytes(raw)
+              receipt_sha = hashlib.sha256(raw).hexdigest()
+              print("INSTALL RECEIPT JSON\n" + raw.decode("utf-8", "replace"), flush=True)
+              try:
+                  receipt = json.loads(raw)
+              except (ValueError, UnicodeError):
+                  pass
+          else:
+              print("INSTALL RECEIPT JSON unavailable (not published)", flush=True)
+
+          def maximum(field):
+              values = [s[field] for s in samples[1:] if s[field] is not None]
+              return max(values) if values else None
+          initial_free = before["free_bytes"]
+          min_free = min(s["free_bytes"] for s in samples)
+          used_delta = max(0, max(s["used_bytes"] for s in samples) - before["used_bytes"])
+          free_delta = max(0, initial_free - min_free)
+          observed_peak = max(used_delta, free_delta)
+          floor_refusal = "ENGINE_INSTALL_INSUFFICIENT_DISK" in stderr
+          enospc_reported = bool(re.search(r"no space left on device|ENOSPC", stdout + "\n" + stderr, re.I))
+          near_exhaustion = min_free <= 64 * 1024**2
+          complete = rc == 0 and isinstance(receipt, dict) and receipt.get("status") == "installed"
+          capacity_limited = rc != 0 and (floor_refusal or enospc_reported or near_exhaustion)
+          role_peaks = {}
+          for name, path in roles.items():
+              baseline = before["role_allocated_bytes_counting_links"][name]
+              values = [s["role_allocated_bytes_counting_links"][name] for s in samples[1:]
+                        if s["role_allocated_bytes_counting_links"][name] is not None]
+              role_peaks[name] = {"path": str(path), "device": devices[name],
+                                  "baseline_bytes": baseline,
+                                  "sampled_peak_additional_bytes": (
+                                      max(0, max(values) - baseline) if baseline is not None and values else None
+                                  )}
+          summary = {
+              "schema": "astrid.engine-install-measurement.v1",
+              **identity, "command": command,
+              "status": "completed" if complete else "capacity_limited" if capacity_limited else "failed",
+              "initial_free_bytes": initial_free, "minimum_free_bytes": min_free,
+              "final_free_bytes": samples[-1]["free_bytes"],
+              "capacity_bytes": before["capacity_bytes"],
+              "install_exit_code": rc, "elapsed_seconds": round(elapsed, 3),
+              "sample_interval_seconds": 5,
+              "samples": len(samples),
+              "du_incomplete_samples": sum(s["du_error"] is not None for s in samples),
+              "download_bytes": max(0, samples[-1]["wire_rx_bytes"] - before["wire_rx_bytes"]),
+              "download_basis": "non-loopback wire RX delta, includes overhead/background; not exact compressed package payload",
+              "unpack_bytes": maximum("unpack_bytes"),
+              "unpack_basis": "sampled allocated source checkout excluding git plus uv cache, counting hardlinks; not physical aggregate",
+              "environment_bytes": maximum("environment_bytes"),
+              "environment_basis": "sampled allocated environment directories, counting links",
+              "peak_additional_bytes": observed_peak if complete else None,
+              "observed_peak_lower_bound_bytes": observed_peak,
+              "peak_basis": "sampled df high-water additional used/free consumption on shared install device; between-sample transients may be missed",
+              "retained_working_copy_sample_bytes": (
+                  samples[-1]["role_allocated_bytes_counting_links"]["root"] if complete else None
+              ),
+              "retained_copy_basis": "root allocation counting links; conservative, excludes external cache/temp",
+              "model_bytes": 0,
+              "locations": role_peaks,
+              "install_receipt_sha256": receipt_sha,
+              "install_receipt_status": receipt.get("status") if isinstance(receipt, dict) else None,
+              "requirements_locks": receipt.get("requirements_locks") if isinstance(receipt, dict) else None,
+              "floor_refusal": floor_refusal,
+              "enospc_reported": enospc_reported,
+              "near_exhaustion_observed": near_exhaustion,
+              "capacity_lower_bound_is_not_complete_peak": not complete,
+          }
+          (out / "measurement.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
+          print("MEASUREMENT " + json.dumps(summary, sort_keys=True), flush=True)
+          # Only a successful install or actual observed capacity refusal is
+          # an acceptable result. Other install errors remain red.
+          raise SystemExit(0 if complete or capacity_limited else 1)
+          PY
+      - name: Upload raw install measurement and receipt
+        if: always() && env.MEASURE_EVIDENCE != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: er-l4a-linux-cu130-measurement
+          path: ${{ env.MEASURE_EVIDENCE }}
+          if-no-files-found: error
+          retention-days: 7
