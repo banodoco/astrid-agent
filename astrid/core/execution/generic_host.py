@@ -185,6 +185,7 @@ from astrid.core.execution.guards import (
     EvidenceCapError,
     ExecutionGuardError,
     ExecutionGuardPolicy,
+    ProgressDeadline,
     write_evidence_status,
 )
 from astrid.core.execution.host_log import log_lease_diagnostic, start_stdio_rotator
@@ -2780,7 +2781,7 @@ class _ReviewIntervalAccounting:
 
 
 @dataclass
-class _AttemptLifetime:
+class _AttemptLifetime(ProgressDeadline):
     """One host-owned decision; only admitted execution can outlive setup."""
 
     policy: ExecutionGuardPolicy
@@ -2794,7 +2795,7 @@ class _AttemptLifetime:
     absolute_deadline: float | None = None
 
     def deadline(self) -> float | None:
-        ordinary = self.started_at + self.policy.deadline_seconds
+        ordinary = self.slid_deadline(self.started_at + self.policy.deadline_seconds)
         if self.review is not None and self.phase != "setup":
             ordinary += self.review.credited_seconds
         if self.authority is not None and self.phase == "execution":
@@ -11717,9 +11718,7 @@ class GenericPackHost:
             if root is not None:
                 try:
                     payload = json.loads((root / ".astrid-progress.json").read_text(encoding="utf-8"))
-                    if isinstance(payload, Mapping):
-                        terminal["progress"] = {str(k): v for k, v in payload.items()
-                                                if str(k) in {"phase", "percent", "current", "total"}}
+                    terminal["progress"] = lifetime.observe_progress(payload, terminal.get("progress"))
                 except (OSError, ValueError):
                     pass
             return terminal.get("progress")
