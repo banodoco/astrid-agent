@@ -197,6 +197,14 @@ class _LookupMixin:
 
         return _TrackRef(self, track, row)
 
+    def _place_new_visual_track_on_top(self, track: str) -> None:
+        """Put a visual track that an add is about to create above the top visual track, so the added
+        content paints over the picture. An existing track keeps its place; with no visual track yet, nothing moves."""
+        tracks = self._parent_track_list() or []
+        top = next((str(row.get("id")) for row in tracks if row.get("kind") == "visual"), None)
+        if top is not None and not any(str(row.get("id")) == track for row in tracks):
+            self.track(track, above=top)
+
     def _status_occurrence(self, occurrence: str) -> dict[str, Any]:
         rows = [row for row in self.bundle.get("placements", []) if row.get("occurrence_id") == occurrence]
         if len(rows) != 1:

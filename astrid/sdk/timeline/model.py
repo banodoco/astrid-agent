@@ -27,6 +27,7 @@ from astrid.sdk.timeline._common import (
     TIME_RE,
     TimelineEditError,
     _length_seconds,
+    _media_kind,
     _norm,
     _num,
     _r,
@@ -496,9 +497,19 @@ class Clip(_Suggest):
 
     def trim(self, in_s: float | None = None, out_s: float | None = None) -> "Clip":
         """Set the source in/out in seconds. The film start stays put and its length follows the source window."""
+        still = TimelineEditError(f"{self.address}: still images have no source duration to trim; set its length "
+                                  f"with hold= (e.g. clip.hold_for(2) / add(..., hold=2))")
+        if self.element == "image":
+            raise still
         if not self.is_audio and self.element != "media":
             raise TimelineEditError(f"{self.address}: trim applies to media clips")
-        limit = self._source_duration()
+        try:
+            limit = self._source_duration()
+        except TimelineEditError:
+            entry = self._tl._registry(self.shot_id).get(str(self.data.get("asset"))) or {}
+            if _media_kind(entry) == "image":
+                raise still from None
+            raise
         source_in = self.data.get("from") if in_s is None else in_s
         source_out = self.data.get("to") if out_s is None else out_s
         # Preserve raw numbers for range checks, especially integers above 2**53.

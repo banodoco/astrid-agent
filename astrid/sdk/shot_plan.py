@@ -61,7 +61,7 @@ SET_PATHS = {
 __all__ = [
     "FIELDS", "METHOD_CODES", "PLAN_KEY", "PLAN_VERSION", "STATUSES", "ShotPlanError",
     "apply_assignments", "convert_plan", "list_plans", "merge_plan", "plan_label", "plan_rows", "read_plan",
-    "resolve_shot", "set_plan", "show_plan", "validate_plan",
+    "resolve_shot", "set_plan", "set_plans", "show_plan", "validate_plan",
 ]
 
 
@@ -671,3 +671,65 @@ def _write_plan(client: Any, project: str, timeline: str, shot: str, transform: 
     revision = data.get("accepted_revision_id") if isinstance(data, Mapping) else None
     return DomainResult.success({"shot_id": sid, "revision_id": revision, "label": label,
                                  "idempotency_key": key, "plan": json.loads(json.dumps(written))})
+
+
+def set_plans(client: Any, project: str, timeline: str, plans: Mapping[str, Mapping[str, Any]], *,
+              message: str | None = None, idempotency_key: str | None = None, outbox_path: Any = None):
+    """Merge plans for multiple shot names/ids and publish them in one timeline commit."""
+    from astrid.sdk.contracts import DomainResult
+    from astrid.sdk.timeline import Timeline, TimelineEditError
+    from astrid.sdk.timeline.sync import CommitConflict, CommitOutcomeUnknown
+
+    if not isinstance(plans, Mapping) or not plans:
+        return _failure("validation_error", "--json-file must hold a nonempty object keyed by shot name or id", {})
+    try:
+        bundle = _open(client, project, timeline)
+        resolved: dict[str, tuple[str, dict[str, Any], dict[str, Any]]] = {}
+        for selector, patch in plans.items():
+            sid = resolve_shot(bundle, str(selector))
+            if sid in (entry[0] for entry in resolved.values()):
+                raise ShotPlanError(f"shot {selector!r} is listed more than once")
+            if not isinstance(patch, Mapping):
+                raise ShotPlanError(f"plan for shot {selector!r} must be a JSON object")
+            canonical = canonical_plan_media(client, project, patch)
+            current = read_plan(bundle["shots"][sid])
+            resolved[str(selector)] = (sid, canonical, merge_plan(current, canonical))
+    except ShotPlanError as exc:
+        return _failure("validation_error", str(exc), {})
+    if all(plan == read_plan(bundle["shots"][sid]) for sid, _, plan in resolved.values()):
+        return DomainResult.success({"revision_id": (bundle.get("base_parent") or {}).get("revision_id"),
+                                     "unchanged": True,
+                                     "plans": {selector: plan for selector, (_, _, plan) in resolved.items()}})
+
+    final: dict[str, dict[str, Any]] = {}
+
+    def edit(t: Any) -> None:
+        final.clear()
+        for selector, (sid, patch, _) in resolved.items():
+            if sid not in (t.bundle.get("shots") or {}):
+                raise _ShotGone(f"shot {sid} is no longer on timeline {timeline!r}")
+            payload = t.bundle["shots"][sid].setdefault("payload", {})
+            metadata = payload.get("metadata")
+            if not isinstance(metadata, dict):
+                metadata = payload["metadata"] = {}
+            metadata[PLAN_KEY] = merge_plan(metadata.get(PLAN_KEY), patch)
+            final[selector] = metadata[PLAN_KEY]
+
+    label = message or f"Plan {len(resolved)} shots"
+    key = idempotency_key or f"shot-plans-{uuid.uuid4().hex}"
+    tl = None
+    try:
+        tl = Timeline.open(project, timeline, client=client, outbox_path=outbox_path)
+        result = tl.commit(edit, label=label, key=key)
+    except CommitOutcomeUnknown as exc:
+        return _failure("outcome_unknown", f"the plan write was sent but its outcome is unknown; re-run with `--idempotency-key {key}` to confirm",
+                        {"idempotency_key": key, "cause": str(exc)})
+    except (ShotPlanError, TimelineEditError, CommitConflict) as exc:
+        dropped = _drop_saved_edits(tl, getattr(exc, "pending_id", None), "set")
+        code = "conflict" if isinstance(exc, (CommitConflict, _ShotGone)) else "validation_error" if isinstance(exc, ShotPlanError) else "commit_failed"
+        return _failure(code, f"{exc}. Nothing was committed; run the same plan set command again.",
+                        {"dropped_saved_edits": dropped})
+    data = result.get("data") if isinstance(result, Mapping) else None
+    revision = data.get("accepted_revision_id") if isinstance(data, Mapping) else None
+    return DomainResult.success({"revision_id": revision, "label": label, "idempotency_key": key,
+                                 "plans": json.loads(json.dumps(final))})

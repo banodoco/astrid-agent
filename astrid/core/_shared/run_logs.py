@@ -40,6 +40,7 @@ class LogDecl:
     since: str | None = None
     until: str | None = None
     line_time: str = "iso8601"
+    durability: str = "durable"
 
 
 def _inside(root: Path, path: Path) -> bool:
@@ -86,6 +87,8 @@ def declare(root: Path, decl: LogDecl) -> None:
     root = Path(root)
     if not _NAME.fullmatch(decl.name) or decl.role not in ROLES:
         raise ValueError("invalid log name or role")
+    if decl.durability not in {"durable", "temporary"}:
+        raise ValueError("log durability must be durable or temporary")
     if not isinstance(decl.path, str) or not decl.path:
         raise ValueError("path must be a non-empty string")
     if not isinstance(decl.start, int) or isinstance(decl.start, bool) or decl.start < 0:
@@ -220,7 +223,8 @@ def collect(root: Path, *, cap_bytes: int = CAP_BYTES, extra_root: Path | None =
                 count += 1
                 try:
                     decl = LogDecl(**{k: item[k] for k in LogDecl.__dataclass_fields__ if k in item})
-                    if not _NAME.fullmatch(decl.name) or decl.role not in ROLES:
+                    if (not _NAME.fullmatch(decl.name) or decl.role not in ROLES
+                            or decl.durability not in {"durable", "temporary"}):
                         raise ValueError("invalid declaration")
                     source = Path(decl.path)
                     source = source if source.is_absolute() else directory / source
@@ -257,7 +261,9 @@ def collect(root: Path, *, cap_bytes: int = CAP_BYTES, extra_root: Path | None =
                     destination = root / LOGS_DIR / filename
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     destination.write_bytes(payload)
-                    rows.append({"name": name, "role": decl.role, "file": filename, "bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest(), "truncated": truncated, "missing": False, "source": str(source)})
+                    rows.append({"name": name, "role": decl.role, "durability": decl.durability,
+                                 "file": filename, "bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest(),
+                                 "truncated": truncated, "missing": False, "source": str(source)})
                 except Exception as exc:  # noqa: BLE001 - collection must not raise
                     name = item.get("name", "unknown") if isinstance(item, dict) else "unknown"
                     ordinal = seen_names.get(name, 0) + 1
