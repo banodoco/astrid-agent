@@ -142,6 +142,7 @@ revision or media; later changes reopen any affected gate.
 | Prepare look plate, sheets, masks and anchors | [Materials](materials/SKILL.md) |
 | Record and approve main words | [Voice](voice/SKILL.md) |
 | Generate, inspect and approve takes | [Takes](takes/SKILL.md) |
+| Re-say one line in a close-up, own voice, matching lips | [Re-say a line](takes/SKILL.md#re-say-a-line-in-a-close-up) |
 | Lock picture, finish sound, deliver and close | [Finish](finish/SKILL.md) |
 
 ## Look, report, get feedback
