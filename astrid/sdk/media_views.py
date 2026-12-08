@@ -91,4 +91,65 @@ def clone_or_copy(source: Path, destination: Path, *, digest: str) -> str:
             pass
 
 
-__all__ = ["clone_or_copy", "verified_cas_path"]
+DEFAULT_VIEW_CACHE_MB = 1024
+VIEW_CACHE_MB_ENV = "ASTRID_MEDIA_VIEW_CACHE_MB"
+OPEN_CACHE_MB_ENV = "ASTRID_MEDIA_OPEN_CACHE_MB"
+# Files touched this recently may still be mid-write or just handed to a caller.
+_PRUNE_GUARD_SECONDS = 60.0
+
+
+def view_cache_cap_bytes(env_var: str, env: Mapping[str, str] | None = None) -> int:
+    """Byte cap for a regenerable view cache; 0 disables the cap, junk falls back to the default."""
+    raw = (os.environ if env is None else env).get(env_var, "").strip()
+    try:
+        megabytes = float(raw) if raw else float(DEFAULT_VIEW_CACHE_MB)
+    except ValueError:
+        megabytes = float(DEFAULT_VIEW_CACHE_MB)
+    return int(max(megabytes, 0.0) * 1024 * 1024)
+
+
+def prune_view_cache(root: Path, *, max_bytes: int, keep: Path | None = None, now: float | None = None) -> int:
+    """Evict least-recently-used regular files until ``root`` fits ``max_bytes``.
+
+    These caches only hold regenerable copies of Runtime CAS objects, so only
+    plain files directly under ``root`` are candidates; dot-files (in-progress
+    writes), symlinks, ``keep`` and anything touched within the guard window
+    are never evicted. Returns the bytes freed. Never raises.
+    """
+    import time
+
+    if max_bytes <= 0:
+        return 0
+    clock = time.time() if now is None else now
+    entries: list[tuple[float, int, Path]] = []
+    total = 0
+    try:
+        with os.scandir(root) as scan:
+            for entry in scan:
+                try:
+                    if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                        continue
+                    info = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                total += info.st_size
+                if entry.name.startswith("."):
+                    continue
+                entries.append((info.st_mtime, info.st_size, Path(entry.path)))
+    except OSError:
+        return 0
+    freed = 0
+    for mtime, size, path in sorted(entries):
+        if total - freed <= max_bytes:
+            break
+        if clock - mtime < _PRUNE_GUARD_SECONDS or (keep is not None and path == keep):
+            continue
+        try:
+            path.unlink()
+        except OSError:
+            continue
+        freed += size
+    return freed
+
+
+__all__ = ["clone_or_copy", "prune_view_cache", "verified_cas_path", "view_cache_cap_bytes"]

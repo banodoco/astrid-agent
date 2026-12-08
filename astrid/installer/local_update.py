@@ -465,8 +465,14 @@ def run_update(root: Path, backend: Backend, manifest: dict, app: dict,
 
     def prepare() -> Version:
         candidate = old if repair else _at_step("stage-runtime", backend.stage, manifest, root, data)
-        _at_step("validate-candidate", backend.validate_candidate, candidate, data, realm)
-        _at_step("validate-selection", _assert_selection, root, backend, (old,), data, identity, realm)
+        try:
+            _at_step("validate-candidate", backend.validate_candidate, candidate, data, realm)
+            _at_step("validate-selection", _assert_selection, root, backend, (old,), data, identity, realm)
+        except BaseException:
+            # Nothing is selected or stopped yet and a retry stages a fresh
+            # directory, so the failed candidate is only dead weight.
+            installer._discard_candidate(candidate, old)
+            raise
         candidate_holder["value"] = candidate
         return candidate
 

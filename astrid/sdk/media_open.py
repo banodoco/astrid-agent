@@ -158,6 +158,7 @@ def _materialize(data: bytes, *, filename: str, media_type: str, cache_root: str
                     strategy = "verified-reuse"
             else:
                 strategy = "verified-reuse"
+            _touch_and_prune(target, default_cache)
             return str(target), strategy
         if default_cache:
             target = target.with_name(f"{target.stem}-{digest[:12]}{target.suffix}")
@@ -171,7 +172,21 @@ def _materialize(data: bytes, *, filename: str, media_type: str, cache_root: str
         temporary = target.with_name(f".{target.name}.tmp")
         temporary.write_bytes(data)
         os.replace(temporary, target)
+    _touch_and_prune(target, default_cache)
     return str(target), strategy
+
+
+def _touch_and_prune(target: Path, default_cache: bool) -> None:
+    """Keep the default (regenerable) open cache under its LRU size cap."""
+    if not default_cache:
+        return  # a caller-chosen directory is the caller's to manage
+    from .media_views import OPEN_CACHE_MB_ENV, prune_view_cache, view_cache_cap_bytes
+
+    try:
+        os.utime(target)  # reuse counts as use for LRU
+    except OSError:
+        pass
+    prune_view_cache(target.parent, max_bytes=view_cache_cap_bytes(OPEN_CACHE_MB_ENV), keep=target)
 
 
 def _definition(client: Any, ref: Mapping[str, Any], *, project: str) -> DomainResult[Any]:

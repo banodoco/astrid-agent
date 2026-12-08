@@ -456,6 +456,9 @@ def annotate_output_rows(client: Any, project: str | None, rows: list[Any]) -> l
                 project_scope = str(row.get("project_id") or project)
                 source = verified_cas_path(client, project_scope, digest, size=size)
                 row["path"] = str(save_media(client, digest, target, project=project_scope))
+                from .media_views import VIEW_CACHE_MB_ENV, prune_view_cache, view_cache_cap_bytes
+
+                prune_view_cache(target.parent, max_bytes=view_cache_cap_bytes(VIEW_CACHE_MB_ENV), keep=target)
                 row["path_storage"] = "apfs-clone" if source is not None and sys.platform == "darwin" else "verified-copy"
             except Exception:  # noqa: BLE001 - a view copy is a convenience, never a failure
                 pass
