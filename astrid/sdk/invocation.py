@@ -1257,6 +1257,7 @@ def _reject_uncaptured_legacy_theme(snapshot, values):
 
 def _prepare_clip_render_inputs(
     inputs: Mapping[str, Any], *, project: str | None, client: Any,
+    project_root: str | Path | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     from astrid.packs.rendering.actions.render.managed_timeline import resolve_managed_render_snapshot
     from astrid.packs.rendering.actions.render.task_adapter import RenderExportRefused, select_clip
@@ -1289,10 +1290,13 @@ def _prepare_clip_render_inputs(
             "clip must name a renderer-owned element; use timelines show --clip "
             "or timelines render --range for native clips"
         )
+    from astrid.core.foundation.paths import REPO_ROOT
     from astrid.core.pack.discovery import discover_pack_metadata
     from astrid.core.pack.identity import pack_digest
 
-    discovered = [row for row in discover_pack_metadata() if row.id == owner and row.source_kind in {"source", "local"}]
+    root = Path(project_root).expanduser().resolve() if project_root is not None else REPO_ROOT
+    discovered = [row for row in discover_pack_metadata(project_root=root)
+                  if row.id == owner and row.source_kind in {"source", "local"}]
     if len(discovered) != 1:
         raise CapabilityValidationError(f"clip renderer owner {owner!r} is not an admitted source pack")
     authority = snapshot.authority()
@@ -1402,12 +1406,15 @@ def _clip_copy_result(client: Any, project: str, copy: Mapping[str, Any], *, reu
 
 def _invoke_clip_render(client: Any, *, inputs: Mapping[str, Any], project: str | None,
                         wait: bool, timeout_seconds: float, poll_seconds: float,
-                        idempotency_key: str | None) -> InvocationResult:
+                        idempotency_key: str | None,
+                        project_root: str | Path | None = None) -> InvocationResult:
     from astrid.packs.rendering.actions.render.task_adapter import CLIP_CHECK_CAPABILITY, CLIP_COPY_CAPABILITY
 
-    frozen, authority = _prepare_clip_render_inputs(inputs, project=project, client=client)
+    frozen, authority = _prepare_clip_render_inputs(
+        inputs, project=project, client=client, project_root=project_root,
+    )
     project = authority["project_id"]
-    options = dict(kind="executor", client=client, project=project,
+    options = dict(kind="executor", client=client, project=project, project_root=project_root,
                    timeout_seconds=timeout_seconds, poll_seconds=poll_seconds,
                    read_managed_outputs=True)
     check = _invoke_internal_result(CLIP_CHECK_CAPABILITY, inputs=frozen, wait=True,
@@ -4720,7 +4727,7 @@ def invoke(
         return _invoke_clip_render(
             client, inputs=inputs or {}, project=project, wait=wait,
             timeout_seconds=timeout_seconds, poll_seconds=poll_seconds,
-            idempotency_key=idempotency_key,
+            idempotency_key=idempotency_key, project_root=project_root,
         )
     sdk_module = _sdk_module()
     include_elements = kind == "element"

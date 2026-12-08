@@ -147,6 +147,7 @@ def _host_selection(pack, payload):
 
     root = Path(task_adapter.__file__).resolve().parents[2]
     host = object.__new__(GenericPackHost)
+    host.pack_roots = ()
     host._pack_source_roots = {"rendering": root, "py_fixture": pack.resolve()}
     host.client = SimpleNamespace(get_object=lambda digest: payload)
     record = SimpleNamespace(id=CLIP_COPY_CAPABILITY, definition=SimpleNamespace(
