@@ -12507,7 +12507,7 @@ class GenericPackHost:
         try:
             selected_generation = _selected_pack_generation(record)
             clip_selected = (self._selected_pack_map(record, task_data=task_data)
-                             if record.id in {"rendering.clip_check", "rendering.clip_copy"} else None)
+                             if record.id in {"rendering.clip_check", "rendering.clip_copy", "rendering.render"} else None)
             if self._pack_capture is _portable_pack_capture and selected_generation is not None:
                 from astrid.core.pack.identity import pack_digest
 
