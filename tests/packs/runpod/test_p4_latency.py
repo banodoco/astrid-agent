@@ -133,3 +133,46 @@ def test_poll_sleep_clamped_to_deadline(tmp_path):
         runner._run_job(state, 'command', 'job')
     assert sleeps == [1.0, 1.0]
     assert ops.polls == 2
+
+
+def _commit_all(repo):
+    subprocess.run(['git', '-C', str(repo), 'init', '-q'], check=True)
+    subprocess.run(['git', '-C', str(repo), 'add', '-A'], check=True)
+    subprocess.run(['git', '-C', str(repo), '-c', 'user.email=t@example.invalid',
+                    '-c', 'user.name=t', 'commit', '-qm', 'init'], check=True)
+
+
+def test_git_keyed_second_digest_reads_no_source_file(tree, monkeypatch):
+    for directory in rp.SOURCE_DIRS:
+        _commit_all(tree / directory)
+    expected = old_digest(tree)
+    assert rp.source_digest(tree) == expected
+    rp._SOURCE_DIGEST_MEMO.clear()
+    statted = []
+    original_stat = Path.stat
+    def counting_stat(self, *args, **kwargs):
+        statted.append(self)
+        return original_stat(self, *args, **kwargs)
+    monkeypatch.setattr(Path, 'stat', counting_stat)
+    reads = []
+    original_read = rp.sha256_file
+    def counting_read(path):
+        reads.append(path)
+        return original_read(path)
+    monkeypatch.setattr(rp, 'sha256_file', counting_read)
+    assert rp.source_digest(tree) == expected
+    assert not reads
+    assert not [path for path in statted if path.name == 'file']
+    target = tree / rp.SOURCE_DIRS[0] / 'file'
+    target.write_text('changed content')
+    changed = rp.source_digest(tree)
+    assert changed != expected
+    assert len(reads) == 4
+    repo = tree / rp.SOURCE_DIRS[0]
+    (repo / '.gitignore').write_text('ignored\n')
+    ignored = repo / 'ignored'
+    ignored.write_text('one')
+    after_ignored = rp.source_digest(tree)
+    assert after_ignored != changed
+    ignored.write_text('two two')
+    assert rp.source_digest(tree) != after_ignored
