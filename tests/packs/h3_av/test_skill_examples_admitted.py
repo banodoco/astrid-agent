@@ -494,7 +494,8 @@ def test_installed_template_occurrence_dry_run_and_replay(tmp_path, monkeypatch,
     _ffmpeg('-f', 'lavfi', '-i', 'sine=frequency=660:sample_rate=48000:duration=3', voice)
     Image.new('L', (1024, 576), 255).save(mask)
     shot = {'payload': {'metadata': {'plan': {'line': 'She says, "Hello."',
-            'inputs': {'voice': {'media': 'voice', 'range': [0, 3]}}}}},
+            'inputs': [{'media': 'voice', 'use': 'voice', 'range': [0, 3],
+                        'note': 'Delivery.'}]}}},
             'internal_timeline': {'tracks': [{'id': 'plate', 'kind': 'visual'}],
               'clips': [{'id': 'clip', 'clipType': 'media', 'track': 'plate', 'asset': 'a',
                          'at': 0, 'from': 0, 'to': 4}],
@@ -520,15 +521,17 @@ def test_installed_template_occurrence_dry_run_and_replay(tmp_path, monkeypatch,
     monkeypatch.setattr(entries, 'build_entry', capture)
     common = ['video', '--entry', 'h3', '--template', 'h3:shot-fixed-audio-redub', '--from-shot', 'o2',
               '--project', 'p', '--timeline', 't', '--set', 'duration=3', '--set', 'during=[0,3]']
-    with pytest.raises(GenerationReadinessError, match="missing fill.*mask.*set"):
+    with pytest.raises(GenerationReadinessError, match=r"shot 's'.*tag 'mask'.*missing tagged input"):
         cli.main([*common, '--dry-run'])
     assert not observed
+    shot['payload']['metadata']['plan']['inputs'].append(
+        {'media': 'mask', 'use': 'mask', 'note': 'Mouth.'})
     mapping = {'source': str(source), 'voice': str(voice), 'mask': str(mask)}
     asset_map = tmp_path / 'asset-map.json'
     asset_map.write_text(json.dumps(mapping))
     inputs = tmp_path / 'inputs.json'
     inputs.write_text(json.dumps({'asset_map': str(asset_map)}))
-    filled = [*common, '--set', 'mask="mask"']
+    filled = common
     assert cli.main([*filled, '--inputs-json', str(inputs), '--placement', 'runpod', '--dry-run']) == 0
     dry = json.loads(capsys.readouterr().out)
     assert dry['status'] == 'ready'
@@ -541,6 +544,8 @@ def test_installed_template_occurrence_dry_run_and_replay(tmp_path, monkeypatch,
     capsys.readouterr()
     request = json.loads(written.read_text())
     assert request['media'][0]['asset'] == 'source' and request['media'][0]['range'] == [1, 4]
+    assert request['media'][0]['edit'][0]['mask']['asset'] == 'mask'
+    assert request['media'][1]['asset'] == 'voice' and request['media'][1]['range'] == [0, 3]
     assert request['prompt'] == 'She says, "Hello."'
     inputs.write_text(json.dumps({'request': str(written), 'asset_map': str(asset_map)}))
     assert cli.main(['video', '--entry', 'h3', '--inputs-json', str(inputs), '--placement', 'runpod', '--dry-run']) == 0

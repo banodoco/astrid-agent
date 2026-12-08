@@ -46,6 +46,11 @@
               "field": "media"
             },
             "role": "reference",
+            "modality": {
+              "field": "range",
+              "optional": true,
+              "literal": "video"
+            },
             "for": {
               "field": "for"
             },

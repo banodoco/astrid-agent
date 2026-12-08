@@ -87,6 +87,10 @@ def _tagged_value(hole, shot, selector):
                 or len(set(positions)) != n):
             raise ValueError(f"{label}: ambiguous tagged inputs; distinct at positions are required")
         matches = [sorted(matches, key=lambda row: row['at'])[i]]
+    for row in matches:
+        for kind in ('clip', 'from'):
+            if kind in row:
+                raise ValueError(f"{label}: tag {row['use']!r}: {kind} input cannot be resolved by this path")
     if field is not None:
         if len(matches) != 1:
             raise ValueError(f"{label}: ambiguous tagged input ({len(matches)} matches)")
@@ -106,7 +110,9 @@ def _tagged_value(hole, shot, selector):
                 key = spec['field']
                 if key not in row:
                     raise ValueError(f"{label}: missing tagged input field {key!r} for {row.get('use')!r}")
-                return row[key]
+                # An optional field can gate a recipe-owned literal as well
+                # as supply its own value (e.g. a ranged reference modality).
+                return spec['literal'] if 'literal' in spec else row[key]
             return {key: project(value, row) for key, value in spec.items()
                     if not (isinstance(value, dict) and value.get('optional') is True
                             and value.get('field') not in row)}

@@ -216,6 +216,36 @@ def test_reference_array_is_projected_from_tagged_inputs():
         templates.fill(doc, ['duration=3', 'prompt="Move."'], context)
 
 
+@pytest.mark.parametrize('name', ['character-swap', 'references'])
+def test_character_reference_modality_is_conditional_on_range(name):
+    doc = templates.find(f'h3:{name}')
+    context = {'shot': {'inputs': [
+        {'use': 'character', 'media': 'actor-video', 'for': 'Mink',
+         'range': [1, 3], 'note': 'Moving reference.'},
+        {'use': 'character', 'media': 'actor-still', 'for': 'Mink', 'note': 'Still reference.'},
+        {'use': 'voice', 'media': 'recording', 'range': [0, 2], 'note': 'Line.'}]},
+        'occurrence': {'shot_id': 'refs'}}
+    media = templates.fill(doc, ['duration=3', 'prompt="Move."'], context)['media']
+    assert media == [
+        {'asset': 'actor-video', 'role': 'reference', 'modality': 'video',
+         'for': 'Mink', 'range': [1, 3]},
+        {'asset': 'actor-still', 'role': 'reference', 'for': 'Mink'},
+        {'asset': 'recording', 'role': 'reference', 'modality': 'audio', 'range': [0, 2]}]
+
+
+@pytest.mark.parametrize('kind, value', [('clip', 'clip-id'),
+                                        ('from', {'shot': 'other', 'take': 'chosen'})])
+@pytest.mark.parametrize('name, tag', [('continuation', 'source'), ('references', 'character')])
+def test_tagged_clip_and_from_inputs_are_refused_without_bundle_context(kind, value, name, tag):
+    doc = templates.find(f'h3:{name}')
+    row = {'use': tag, kind: value, 'range': [0, 2], 'note': 'Linked input.'}
+    if tag == 'character':
+        row['for'] = 'Mink'
+    context = {'shot': {'inputs': [row]}, 'occurrence': {'shot_id': 'linked'}}
+    with pytest.raises(ValueError, match=rf"shot 'linked'.*tag '{tag}': {kind} input cannot be resolved by this path"):
+        templates.fill(doc, ['duration=3', 'prompt="Move."'], context)
+
+
 def test_example_recipe_preserves_standalone_assets_and_uses_tagged_assets_with_shot():
     doc = templates.find('h3:regional-mask')
     assert templates.fill(doc, ['prompt="Move."'])['media'][0]['asset'] == 'bike.mp4'
