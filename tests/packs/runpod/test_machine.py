@@ -1784,6 +1784,34 @@ def test_machine_keep_reports_the_limit_that_shortened_it(monkeypatch, capsys):
     assert (deadline - started).total_seconds() >= 7200 + 600
 
 
+def test_machine_keep_prints_old_and_new_deadline_and_total_cap(monkeypatch, capsys):
+    from types import SimpleNamespace
+    from astrid.core import machines_cli
+
+    row = {"id": "pod-keep", "state": "idle", "live": True, "hourly_usd": 1.39, "release_at": 5_000.0}
+    monkeypatch.setattr(machines_cli, "_leases", lambda: iter([[row], [{**row, "release_at": 8_600.0}]]).__next__())
+    monkeypatch.setattr(machines_cli, "_keep_consent_data", lambda machine_id, rate: (None, "sha256:" + "e" * 64))
+    window = {"bound": "requested", "total_max_usd": 3.1, "added_usd": 1.1, "carried_usd": 2.0}
+    keep = lambda **kwargs: SimpleNamespace(ok=True, raw_result={"result": {"payload": {"keep_window": window}}})
+    assert machines_cli.main(["keep", "pod-keep", "--for", "2h", "--max-usd", "1.1"], keep=keep) == 0
+    out = capsys.readouterr().out
+    assert "deadline" in out and " -> " in out and "total spend cap $3.10" in out
+    assert "WARNING" not in out
+
+
+def test_machine_keep_warns_when_the_deadline_moved_earlier(monkeypatch, capsys):
+    from types import SimpleNamespace
+    from astrid.core import machines_cli
+
+    row = {"id": "pod-keep", "state": "idle", "live": True, "hourly_usd": 1.39, "release_at": 5_000.0}
+    seq = iter([[row], [{**row, "release_at": 4_000.0}]])
+    monkeypatch.setattr(machines_cli, "_leases", lambda: next(seq))
+    monkeypatch.setattr(machines_cli, "_keep_consent_data", lambda machine_id, rate: (None, "sha256:" + "e" * 64))
+    assert machines_cli.main(["keep", "pod-keep", "--for", "2h", "--max-usd", "1.1"],
+                             keep=lambda **kw: SimpleNamespace(ok=True)) == 0
+    assert "WARNING: the deadline moved earlier" in capsys.readouterr().out
+
+
 def test_machine_keep_until_release_requires_cap_and_refuses_unknown_or_ended(monkeypatch, capsys):
     from astrid.core import machines_cli
 

@@ -542,10 +542,16 @@ def test_failed_job_keep_until_release_still_ends_at_paid_cap(small_lease):
     c = small_lease
     owner = c.fresh()
     invocation = owner.acquire(c.grant, requested_idle_seconds=600)
+    claimed_end = c.read()["lease"]["paid_expires_at"]
     owner.keep("pod-1", keep_grant(c, max_usd=20 / 3600, idle_seconds=20), until_release=True)
     owner.settle(invocation, outcome="failed", failure={"exception": "MachineError"})
-    assert c.read()["lease"]["idle_expires_at"] == c.read()["lease"]["paid_expires_at"]
-    c.clock.advance(20)
+    # The keep adds 20 s to the claim's remaining window, and idle never outlives it.
+    end = c.read()["lease"]["paid_expires_at"]
+    assert end == pytest.approx(claimed_end + 20)
+    assert c.read()["lease"]["idle_expires_at"] == end
+    c.clock.advance(end - c.clock() - 1)
+    assert not c.deletes
+    c.clock.advance(1)
     assert c.deletes == ["pod-1"]
 
 
@@ -727,8 +733,9 @@ def test_small_lease_keep_shortens_to_the_binding_limit_instead_of_refusing(smal
     expected = 960 if bound == "consent_deadline" else 600
     assert kept["last_keep"]["bound"] == bound
     assert kept["last_keep"]["granted_seconds"] == pytest.approx(expected)
-    assert kept["lease"]["idle_expires_at"] == pytest.approx(c.clock() + expected)
-    assert kept["lease"]["idle_seconds"] == pytest.approx(expected)
+    # The keep's window is added to what remains, so the release is never earlier.
+    assert kept["lease"]["idle_expires_at"] >= c.clock() + expected
+    assert kept["lease"]["paid_expires_at"] >= c.clock() + expected
     assert kept["lease"]["paid_expires_at"] <= provider_bound(c)
     assert not c.deletes and c.creates == 1
 
@@ -742,18 +749,43 @@ def test_small_lease_keep_within_provider_ceiling_accounts_and_rearms(small_leas
     owner.keep("pod-1", keep_grant(c, max_usd=1200 / 3600, deadline=utc(c.clock() + 1200)))
     old_timers = list(c.clock.timers)
     c.clock.advance(5)
+    before = c.read()["lease"]["paid_expires_at"]
     kept = owner.keep("pod-1", keep_grant(c, invocation_id="keep-2", max_usd=1800 / 3600,
                                            deadline=utc(c.clock() + 1800)))
-    assert kept["lease"]["paid_expires_at"] == c.clock() + 1800 < ceiling
+    # The second keep adds its 1800 s to what the first one left, never replaces it.
+    assert kept["lease"]["paid_expires_at"] == min(before + 1800, ceiling) >= before
     assert kept["lease"]["idle_expires_at"] == c.clock() + 60
     assert kept["lease"]["estimated_cost_usd"] == pytest.approx(5 / 3600)
     assert kept["lease"]["accounted_at"] == c.clock()
     assert kept["lease"]["invocation_id"] == invocation.invocation_id
     assert kept["paid_limits"]["invocation_id"] == "keep-2"
     assert all(timer.cancelled for timer in old_timers)
-    assert any(not timer.cancelled and timer.due == c.clock() + 1800 for timer in c.clock.timers)
+    assert any(not timer.cancelled and timer.due == min(before + 1800, ceiling) for timer in c.clock.timers)
     c.clock.advance(5)
     assert not c.deletes and c.creates == 1
+
+
+def test_keep_adds_to_the_unspent_authorization_and_never_moves_the_deadline_earlier(small_lease):
+    c = small_lease
+    owner = c.fresh()
+    invocation = owner.acquire(c.grant)
+    owner.settle(invocation)
+    first = owner.keep("pod-1", keep_grant(c, max_usd=1800 / 3600, idle_seconds=1800,
+                                           deadline=utc(c.clock() + 1800)))
+    old_deadline = first["lease"]["paid_expires_at"]
+    c.clock.advance(60)
+    # A much smaller keep must not replace the later deadline with an earlier one.
+    small = owner.keep("pod-1", keep_grant(c, invocation_id="keep-2", max_usd=300 / 3600,
+                                           idle_seconds=300, deadline=utc(c.clock() + 300)))
+    assert small["lease"]["paid_expires_at"] >= old_deadline
+    assert small["lease"]["paid_expires_at"] == pytest.approx(old_deadline + 300)
+    assert small["lease"]["idle_expires_at"] >= first["lease"]["idle_expires_at"]
+    window = small["last_keep"]
+    assert window["added_usd"] == pytest.approx(300 / 3600)
+    assert window["carried_usd"] == pytest.approx((old_deadline - c.clock()) / 3600 * c.read()["paid_limits"]["hourly_usd"])
+    assert small["paid_limits"]["max_usd"] == pytest.approx(window["carried_usd"] + window["added_usd"])
+    assert datetime.fromisoformat(window["previous_expires_at"]).timestamp() == pytest.approx(old_deadline)
+    assert not c.deletes
 
 
 def test_legacy_claim_without_provider_bound_cannot_reuse_but_can_release(small_lease):
@@ -839,12 +871,14 @@ def test_small_lease_keep_until_release_disables_idle_but_releases_at_cap(small_
     invocation = owner.acquire(c.grant, requested_idle_seconds=2)
     if state == "idle":
         owner.settle(invocation)
+    claimed_end = c.read()["lease"]["paid_expires_at"]
     grant = keep_grant(c, max_usd=20 / 3600, deadline=utc(c.clock() + 100), idle_seconds=20)
     owner.keep("pod-1", grant, until_release=True)
     if state == "active":
         owner.settle(invocation)
-    assert c.read()["lease"]["idle_expires_at"] == c.read()["lease"]["paid_expires_at"] == c.clock() + 20
-    c.clock.advance(2)
+    end = c.read()["lease"]["paid_expires_at"]
+    assert c.read()["lease"]["idle_expires_at"] == end == pytest.approx(claimed_end + 20)
+    c.clock.advance(end - c.clock() - 18)
     assert not c.deletes
     c.clock.advance(18)
     assert c.deletes == ["pod-1"] and c.read()["state"] == "cleanup_complete"
@@ -855,13 +889,15 @@ def test_small_lease_keep_until_release_survives_a_reused_job(small_lease):
     owner = c.fresh()
     first = owner.acquire(c.grant, requested_idle_seconds=2)
     owner.settle(first)
+    claimed_end = c.read()["lease"]["paid_expires_at"]
     owner.keep("pod-1", keep_grant(c, max_usd=20 / 3600,
                                  deadline=utc(c.clock() + 100), idle_seconds=20), True)
     second = owner.acquire(replace(c.grant, invocation_id="reused", preparation_seconds=1,
                                     execution_seconds=1, idle_seconds=2), requested_idle_seconds=2)
     owner.settle(second)
-    assert c.read()["lease"]["idle_expires_at"] == c.clock() + 20
-    c.clock.advance(2)
+    end = c.read()["lease"]["paid_expires_at"]
+    assert c.read()["lease"]["idle_expires_at"] == end == pytest.approx(claimed_end + 20)
+    c.clock.advance(end - c.clock() - 18)
     assert not c.deletes
     c.clock.advance(18)
     assert c.deletes == ["pod-1"]

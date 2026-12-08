@@ -281,6 +281,8 @@ def _keep_consent_data(machine_id: str, hourly_usd: float):
 
 
 _KEEP_HANDOFF_GRACE_SECONDS = 900
+# Keep rides its own host lane, so this only covers a busy or restarting host.
+_KEEP_WAIT_SECONDS = 900.0
 
 
 def _extend_limit(machine: dict[str, Any]) -> str:
@@ -365,11 +367,11 @@ def _keep(machine_id: str, *, for_duration: str | None, until_release: bool,
 
             def keep(**kwargs):
                 with AstridClient.open_from_launcher() as client:
-                    return GenerationFacade().keep(client=client, wait=True, timeout_seconds=300.0, **kwargs)
+                    return GenerationFacade().keep(client=client, wait=True, timeout_seconds=_KEEP_WAIT_SECONDS, **kwargs)
 
         result = keep(machine_id=machine_id, consent=consent, until_release=until_release)
     except TimeoutError as exc:
-        message = f"keep result is unknown after a timeout; check `astrid machines` before retrying ({exc})"
+        message = f"keep result is unknown after a timeout; check `astrid machines` before retrying; follow with `astrid machines` ({exc})"
         print(json.dumps({"ok": False, "error": message, "unknown": True}) if as_json else message)
         return 1
     except ValueError as exc:
@@ -400,13 +402,22 @@ def _keep(machine_id: str, *, for_duration: str | None, until_release: bool,
         print(json.dumps({"ok": False, "error": message, "unknown": True}) if as_json else message)
         return 1
     window, note = _keep_window_note(result)
+    old_release, new_release = machine.get("release_at"), updated.get("release_at")
+    total_cap = (window or {}).get("total_max_usd")
+    summary = (f"deadline {cli_shared._when(old_release)} -> {cli_shared._when(new_release)} UTC"
+               + (f"; total spend cap ${float(total_cap):.2f}" if isinstance(total_cap, (int, float)) else ""))
+    shortened = (isinstance(old_release, (int, float)) and isinstance(new_release, (int, float))
+                 and new_release < old_release - 1)
     payload = {"ok": True, "machine": updated, "max_usd": effective_cap,
-               "requested_max_usd": cap, "until_release": until_release, "keep_window": window}
+               "requested_max_usd": cap, "until_release": until_release, "keep_window": window,
+               "previous_release_at": old_release, "release_at": new_release, "total_max_usd": total_cap}
     print(json.dumps(payload, sort_keys=True, default=str) if as_json else
-          f"kept {machine_id}; stops at {cli_shared._when(updated.get('release_at') if updated else None)} UTC unless extended"
+          f"kept {machine_id}; stops at {cli_shared._when(new_release)} UTC unless extended"
           f"{_extend_limit(updated or {})} "
-          f"(additional spend cap ${effective_cap:.2f}; requested cap ${cap:.2f}).{note} "
-          f"Automatic release only happens while the owning Astrid host is running.")
+          f"({summary}; additional spend cap ${effective_cap:.2f} is added to what is still unspent; "
+          f"requested cap ${cap:.2f}).{note} "
+          f"Automatic release only happens while the owning Astrid host is running."
+          + (" WARNING: the deadline moved earlier; check `astrid machines`." if shortened else ""))
     return 0
 
 
