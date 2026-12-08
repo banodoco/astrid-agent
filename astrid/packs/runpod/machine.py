@@ -1189,7 +1189,11 @@ class RunPodMachine:
         each log once; only verified log bytes are installed in the destination.
         """
         manifest_local = scratch / MANIFEST_NAME
-        ops.get(f"{remote_dir}/{MANIFEST_NAME}", manifest_local)
+        try:
+            ops.get(f"{remote_dir}/{MANIFEST_NAME}", manifest_local)
+        except BaseException:
+            manifest_local.unlink(missing_ok=True)
+            raise
         if sha256_file(manifest_local) != manifest_digest:
             manifest_local.unlink(missing_ok=True)
             raise DigestMismatch("downloaded manifest does not match the digest the job reported")
@@ -1199,6 +1203,22 @@ class RunPodMachine:
         destination = Path(destination)
         destination.mkdir(parents=True, exist_ok=True)
 
+        def discard(path: Path) -> None:
+            try:
+                relative = path.relative_to(destination)
+            except ValueError:
+                return
+            if ".." in relative.parts:  # an unsafe manifest path never wrote here
+                return
+            path.unlink(missing_ok=True)
+            parent = path.parent
+            while parent != destination:
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+                parent = parent.parent
+
         def fetch_file(relative: str, root: Path) -> Path:
             entry = recorded[relative]
             parts = Path(relative).parts
@@ -1207,10 +1227,14 @@ class RunPodMachine:
                 raise DigestMismatch(f"pod manifest names an unsafe path: {relative!r}")
             local = root / relative
             local.parent.mkdir(parents=True, exist_ok=True)
-            ops.get(f"{remote_dir}/{relative}", local)
-            if sha256_file(local) != entry.get("sha256") or local.stat().st_size != entry.get("size"):
+            try:
+                ops.get(f"{remote_dir}/{relative}", local)
+                if sha256_file(local) != entry.get("sha256") or local.stat().st_size != entry.get("size"):
+                    raise DigestMismatch(f"downloaded {relative} does not match the pod manifest")
+            except BaseException:
+                # A failed transfer leaves nothing at its landing file.
                 local.unlink(missing_ok=True)
-                raise DigestMismatch(f"downloaded {relative} does not match the pod manifest")
+                raise
             return local
 
         files: dict[str, str] = {}
@@ -1230,7 +1254,14 @@ class RunPodMachine:
                 except Exception as exc:  # noqa: BLE001 - optional logs cannot change a completed result
                     logs_unavailable[relative] = type(exc).__name__
             else:
-                files[relative] = str(fetch_file(relative, destination))
+                try:
+                    files[relative] = str(fetch_file(relative, destination))
+                except BaseException:
+                    # A failed output fetch leaves nothing at the destination.
+                    for installed in list(files.values()):
+                        discard(Path(installed))
+                    discard(destination / relative)
+                    raise
         return files
 
     @staticmethod
