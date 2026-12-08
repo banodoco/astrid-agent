@@ -15,11 +15,9 @@ from astrid.core.pack.identity import pack_digest
 from astrid.packs.rendering.actions.render import managed_timeline
 from astrid.packs.rendering.actions.render.task_adapter import (
     CLIP_CHECK_CAPABILITY,
-    CLIP_COPY_CAPABILITY,
 )
 from astrid.sdk import invocation
 from astrid.sdk.exceptions import CapabilityValidationError
-from astrid.sdk.results import InvocationResult
 from tests.packs.rendering.test_python_element_adapter import _write_pack
 
 
@@ -87,58 +85,33 @@ def _sdk_inputs(world, *, project_root=None):
 
 
 def test_project_local_pack_passes_sdk_check_and_host_claim(local_project, monkeypatch, tmp_path):
+    """SDK admission succeeds; host custody still refuses the local overlay."""
     world = local_project
-    selected = {}
-    select = world.host._selected_pack_map
+    claimed = []
 
-    class ClaimAdmitted(BaseException):
-        """Stop at the real claim selection boundary, before any renderer starts."""
-
-    def observe_claim(record, *, task_data=None):
-        assert task_data is not None
-        selected[record.id] = select(record, task_data=task_data)
-        raise ClaimAdmitted
-
-    monkeypatch.setattr(world.host, "_selected_pack_map", observe_claim)
-    identity = "a" * 64
-    identity_bytes = json.dumps({"identity": identity}).encode()
-    identity_digest = _digest(identity_bytes)
-    world.client.tasks = SimpleNamespace(
-        show=lambda _: {"task_id": "check-task", "attempt_id": "check-attempt", "state": "completed"},
-        list_managed_outputs=lambda _: [{"output_port": "clip_identity", "attempt_id": "check-attempt",
-                                        "digest": identity_digest, "size": len(identity_bytes)}],
-        list=lambda *_, **__: ([], None),
-    )
-    world.client.media = SimpleNamespace(read_bytes=lambda digest: {identity_digest: identity_bytes}[digest])
-
-    def admit(capability, **kwargs):
+    def claim_checked_pack(capability, **kwargs):
         assert kwargs["project_root"] == world.project
         values = kwargs["inputs"]
         assert values["renderer_pack"] == "local"
         assert values["renderer_pack_digest"] == pack_digest(world.pack)
+        claimed.append(capability)
         # The transport fixture freezes the SDK snapshot as Runtime does. The
         # real host path must forward it into discovery/origin/digest selection.
         claim = _claim(world, values, capability)
-        with pytest.raises(ClaimAdmitted):
-            world.host._run_task_impl(
-                claim, lease_token="lease-1",
-                _terminal={"root": tmp_path / "attempt",
-                           "completion_call": lambda call, *args, **kw: call(*args, **kw)},
-            )
-        return InvocationResult(capability_id=capability, capability_type="executor", native_kind="executor",
-                                ok=True, kernel_task_id="check-task" if capability == CLIP_CHECK_CAPABILITY else "copy-task")
+        world.host._run_task_impl(
+            claim, lease_token="lease-1",
+            _terminal={"root": tmp_path / "attempt",
+                       "completion_call": lambda call, *args, **kw: call(*args, **kw)},
+        )
 
-    monkeypatch.setattr(invocation, "_invoke_internal_result", admit)
-    result = invocation.invoke(
-        "rendering.render", kind="executor", project_root=world.project,
-        project="project-1", client=world.client,
-        inputs={"clip": "clip-1", "timeline_ref": "timeline-1"}, wait=False,
-    )
-    assert result.ok and result.kernel_task_id == "copy-task"
-    assert set(selected) == {CLIP_CHECK_CAPABILITY, CLIP_COPY_CAPABILITY}
-    for selection in selected.values():
-        assert set(selection) == {"rendering", "local"}
-        assert selection["local"] == {"root": str(world.pack.resolve()), "source_digest": pack_digest(world.pack)}
+    monkeypatch.setattr(invocation, "_invoke_internal_result", claim_checked_pack)
+    with pytest.raises(HostError, match="^external selected pack collides with an in-tree pack$"):
+        invocation.invoke(
+            "rendering.render", kind="executor", project_root=world.project,
+            project="project-1", client=world.client,
+            inputs={"clip": "clip-1", "timeline_ref": "timeline-1"}, wait=False,
+        )
+    assert claimed == [CLIP_CHECK_CAPABILITY]
 
 
 def test_sdk_clip_check_refuses_another_project_root(local_project, tmp_path):

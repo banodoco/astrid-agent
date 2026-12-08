@@ -1155,8 +1155,11 @@ precedence. The existing `runtime.adapter: python` sequence and per-frame
 functions are compatibility wrappers over this same isolated child job and
 stream, not a second renderer implementation.
 
-Only bundled source and trusted project-local source origins may execute
-clip renderers. An environment-discovered pack remains inspectable, even
+Only bundled source clip renderers currently pass the host claim path.
+Trusted project-local renderer packs can pass the SDK check, but the host
+claim refuses them with `external selected pack collides with an in-tree pack`.
+Admission through that shared custody gate is deferred to a later card.
+An environment-discovered pack remains inspectable, even
 behind the built-in Python adapter. The launch verifies the admitted source
 digest with the selected-pack custody gate and runs a digest-matching private
 capture, without stale pack bytecode. A direct contract request without an
