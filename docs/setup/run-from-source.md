@@ -26,6 +26,10 @@ every terminal you use for these commands.
 
 ## 2. Install the Remotion renderer
 
+Get exactly Node 20.19.4 first (the repo's `.node-version` pins it), for example
+with `fnm install 20.19.4` or `nvm install 20.19.4`, or by unpacking the
+v20.19.4 tarball from nodejs.org and using its `bin` folder. Then check:
+
 ```sh
 cd astrid-agent/remotion
 node -v && npm -v    # must print v20.19.4 and 10.8.2
@@ -91,6 +95,27 @@ variable above, restart it. If you see "An older Astrid is still running. Restar
 it after its running tasks finish.", run the same environment and
 `python -m astrid_runtime restart --profile astrid --data-root "$DATA" --source-manifest "$DATA/source-manifest.json"`
 once running tasks finish, or stop with Ctrl+C and start `run` again.
+
+**Restart after installing Remotion packages.** The Runtime validates Remotion
+when it launches. If you run `npm ci` in `remotion/` while it is running, renders
+fail with "missing or invalid launch validation" until you restart it as above.
+
+**A second checkout beside an existing Astrid.** To try a branch without touching
+an installed or already-running Astrid, give the second checkout its own Runtime:
+
+- its own `remotion/node_modules`, installed with `npm ci` as in step 2. A symlink
+  to another checkout's copy is refused when the render starts ("installed
+  Remotion package escapes the project");
+- its own empty `DATA`, with its own source manifest and `workspace create`, as
+  above;
+- optionally, on Linux, its own `XDG_STATE_HOME` (for example
+  `export XDG_STATE_HOME=$DATA/state`), so the two Runtimes don't write to the
+  same `runtime.log`.
+
+Then start it with `run` as above and point the CLI at that `DATA` (step 4). The
+CLI refuses a Runtime started from other checkouts ("An older Astrid is still
+running"), so don't reuse the existing data root. The second Runtime starts with
+an empty workspace: copying an existing workspace into it is not supported yet.
 
 ## 4. Use the CLI
 
