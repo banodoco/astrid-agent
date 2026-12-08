@@ -1566,7 +1566,7 @@ def vary_entry_inputs(entry: Mapping[str, Any], inputs: Mapping[str, Any], *, fi
                       scratch: str | Path, registry: Any = None) -> dict[str, Any]:
     """One ``generate --vary`` variant: ``inputs`` with exactly ``field`` set to ``value``.
 
-    An entry whose inputs carry the field inside a document (H3's request) declares a
+    An entry whose inputs carry the field inside a document (a pack's request document) declares a
     ``vary_inputs`` hook that writes the variant into ``scratch``; otherwise ``field`` must
     be one of the entry's declared inputs.
     """

@@ -178,26 +178,20 @@ _V2_SCALAR_SETTINGS = frozenset({"model", "steps", "seed", "sampler", "scheduler
 
 
 def with_request_field(document: Mapping[str, Any], field: str, value: Any) -> dict[str, Any]:
-    """A copy of a public request document with exactly one field replaced.
+    """A copy of a public request v2 document with exactly one field replaced.
 
-    ``prompt`` is the generation prompt; any other name is a scalar setting
-    (``settings`` in v2, ``overrides`` in v1). Validation stays with
-    :func:`normalize_request`, which every admission runs.
+    ``prompt`` is the generation prompt; any other name is a scalar ``settings``
+    entry. A version 1 document is refused as admission refuses it. Validation
+    stays with :func:`normalize_request`, which every admission runs.
     """
+    _refuse_retired_version(document)
     raw = json.loads(json.dumps(dict(document)))
-    v2 = raw.get("version") == 2
     if field == "prompt":
-        if v2:
-            raw["prompt"] = value
-        else:
-            raw["content"] = _object(raw.get("content", {}), "content") or {}
-            raw["content"]["prompt"] = value
+        raw["prompt"] = value
         return raw
-    allowed = _V2_SCALAR_SETTINGS if v2 else _OVERRIDES
-    key = "settings" if v2 else "overrides"
-    if field not in allowed:
-        raise H3RequestError(f"cannot vary {field!r}; vary prompt or one of {key}: {', '.join(sorted(allowed))}",
-                             field=field)
-    raw[key] = _object(raw.get(key, {}), key) or {}
-    raw[key][field] = value
+    if field not in _V2_SCALAR_SETTINGS:
+        raise H3RequestError(f"cannot vary {field!r}; vary prompt or one of settings: "
+                             f"{', '.join(sorted(_V2_SCALAR_SETTINGS))}", field=field)
+    raw["settings"] = _object(raw.get("settings", {}), "settings") or {}
+    raw["settings"][field] = value
     return raw

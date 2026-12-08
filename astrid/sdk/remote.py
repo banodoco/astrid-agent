@@ -167,9 +167,10 @@ def _vibecomfy_invocation_preflight(
                 run_inputs = resolve_inputs(managed_manifest, supplied_workflow_inputs)
             except AssetManifestError as exc:
                 raise ValueError(str(exc)) from exc
-        # An H3 archive may bind source_video to a model-only derivative (e.g.
-        # prepared-silent-source.mkv for an audio-less clip); its lineage names the
-        # prepared source the worker is actually handed.
+        # A pack's archive may bind source_video to a model-only derivative (e.g.
+        # prepared-silent-source.mkv for an audio-less clip); the binding's lineage,
+        # part of the same managed manifest, names the prepared source the worker is
+        # actually handed.
         managed_source_digest = None
         managed_source_digests = set()
         for record in (managed_manifest or {}).get("assets", []):
@@ -178,8 +179,8 @@ def _vibecomfy_invocation_preflight(
                     managed_source_digest = "sha256:" + str(record["sha256"])
                 managed_source_digests.add("sha256:" + str(record["sha256"]))
                 lineage = record.get("lineage")
-                if isinstance(lineage, Mapping) and lineage.get("kind") == "h3_source_conform":
-                    managed_source_digests.add(str(lineage.get("sha256")))
+                if isinstance(lineage, Mapping) and isinstance(lineage.get("sha256"), str):
+                    managed_source_digests.add(lineage["sha256"])
         if source_descriptor is not None:
             # Match GenericPackHost._materialize_inputs exactly; the original
             # filename is descriptor evidence, not the worker's input basename.

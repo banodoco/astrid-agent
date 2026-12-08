@@ -150,13 +150,13 @@ from memory or another file. Worked on a simple `M` shot (one anchor); continuou
 | --- | --- | --- | --- |
 | `M`, one "start" | `first-frame-via-still` | "start" → the held clip | duration, range, `during` |
 | `M`, "start" and `end` (or a "from" and an `end`) | "bridge" | "start"/"from" → "left", `end` → "right" (held clips) | left/right ranges, gap |
-| `M`, continuous run, anchors approved | `references` | "start", "keyframe" and "end" anchors as references, named in the prompt (`<Picture 1>` opens, `<Picture 2>` ends); a previs as a `<Video 1>` reference for camera move and timing, with the move also written out ("pushes in continuously, no cut") | one generation of 124–362 frames; reference list |
+| `M`, continuous run, anchors approved | "references" | "start", "keyframe" and "end" anchors as references, named in the prompt (`<Picture 1>` opens, `<Picture 2>` ends); a previs as a `<Video 1>` reference for camera move and timing, with the move also written out ("pushes in continuously, no cut") | one generation of 124–362 frames; reference list |
 | `M`, a frame must be exact | `exact-first-last`, `exact-mid-shot-still` | that anchor at frame 0, 1+4k or -1 with `hold: chunk`; expect a colour step or forced end there, so pin only what must match | `at.frame` per still |
-| `M` through changing worlds or looks | `references` | "look"/"character"/world anchors (up to 9) as references, an empty first plate as "start" | duration, reference list |
-| `M` continuing another shot or step ("from" as "start") | `continuation` | the approved take → "source", its last frames | duration, source range |
+| `M` through changing worlds or looks | "references" | "look"/"character"/world anchors (up to 9) as references, an empty first plate as "start" | duration, reference list |
+| `M` continuing another shot or step ("from" as "start") | "continuation" | the approved take → "source", its last frames | duration, source range |
 | `LM` lip sync on real footage | `fixed-audio-redub` | "source" + range, `mask`, "voice"; the plan's `prompt` | `during` over the words |
 | `R` region replace | `regional-mask`, `edit-lens-reference` | "source", `mask`; "look"/"character" → reference | duration, range, `during` |
-| `LC`/`E` extend real footage | `continuation` | "source" + range | duration |
+| `LC`/`E` extend real footage | "continuation" | "source" + range | duration |
 
 "character", "look" and "layout" inputs go in as references (`role: reference`)
 on any of these.

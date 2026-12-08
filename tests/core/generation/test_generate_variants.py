@@ -83,8 +83,8 @@ def test_request_field_replacement_changes_only_that_field():
     assert with_request_field(base, "prompt", "A busy cafe.") == {**base, "prompt": "A busy cafe."}
     assert with_request_field(base, "steps", 12)["settings"] == {"steps": 12}
     v1 = {"version": 1, "content": {"prompt": "old"}, "overrides": {"steps": 8}}
-    assert with_request_field(v1, "prompt", "new") == {**v1, "content": {"prompt": "new"}}
-    assert with_request_field(v1, "seed", 3) == {**v1, "overrides": {"steps": 8, "seed": 3}}
+    with pytest.raises(H3RequestError, match="Request version 1 is no longer supported"):
+        with_request_field(v1, "prompt", "new")
     with pytest.raises(H3RequestError, match="cannot vary 'media'"):
         with_request_field(base, "media", [])
 
