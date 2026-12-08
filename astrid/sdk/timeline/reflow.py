@@ -699,6 +699,21 @@ class _ReflowMixin:
 
         return _phrase_address(self, moment, run)
 
+    def _check_plain_on(self, clip: "Clip", moment: Any) -> None:
+        """Refuse a plain-number ``on`` before the clip's shot, naming the clock it was read on.
+
+        A plain number is timeline time, never shot-local; without this the edit only fails at
+        commit as a negative shot-local ``at``, which names no clock."""
+        if not isinstance(moment, (int, float)) or isinstance(moment, bool):
+            return
+        nearest = _r(math.floor(float(moment) * self.fps + 0.5) / self.fps)
+        shot_start = self._shot_start(clip.shot_id)
+        if nearest < shot_start - 0.5 / self.fps:
+            raise TimelineEditError(
+                f"{clip.address}: on({moment:g}) is timeline time (seconds from the start of the film), "
+                f"which is before this clip's shot starts at {shot_start:g} s; to start {moment:g} s into "
+                f"the shot use on({shot_start + float(moment):g})")
+
     def _place_on(self, clip: "Clip", moment: Any) -> None:
         if isinstance(moment, (int, float)) and not isinstance(moment, bool):
             nearest = _r(math.floor(float(moment) * self.fps + 0.5) / self.fps)

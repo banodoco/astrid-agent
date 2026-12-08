@@ -245,3 +245,31 @@ def test_timeline_asset_resolver_skips_video_probe_over_view_limit() -> None:
 
     assert not read_called
     assert "resolution" not in entry
+
+
+def test_generated_take_handle_resolves_to_a_registry_entry_readers_accept() -> None:
+    """#3471: a handle to a generated take (an H3 mkv) must give a registry entry whose
+    content_sha256 is the bare 64-hex digest the readers' asset registry schema requires."""
+    import hashlib
+
+    from astrid.core.timeline.validators.registry import validate_registry
+    from astrid.sdk.media_handles import VIEW_MAX_BYTES, resolve_timeline_asset
+
+    payload = b"generated take"
+    digest = "sha256:" + hashlib.sha256(payload).hexdigest()
+    runtime = SimpleNamespace(
+        references=SimpleNamespace(show=lambda *_args: _ok({})),
+        media=SimpleNamespace(
+            show=lambda _project, _digest: _ok({"digest": digest, "filename": "generated_00001-audio.mkv",
+                                                "media_type": "video/x-matroska", "size": VIEW_MAX_BYTES + 1}),
+            read_bytes=lambda _digest: payload,
+        ),
+    )
+
+    entry = resolve_timeline_asset(runtime, "demo", digest)
+
+    assert (entry["key"], entry["filename"]) == ("generated_00001-audio", "generated_00001-audio.mkv")
+    assert entry["media_id"] == digest
+    assert entry["content_sha256"] == digest.removeprefix("sha256:")
+    registered = {key: value for key, value in entry.items() if key not in {"key", "handle", "filename"}}
+    validate_registry({"assets": {entry["key"]: registered}})
