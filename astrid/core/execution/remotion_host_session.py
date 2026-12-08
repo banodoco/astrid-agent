@@ -19,6 +19,11 @@ from contextvars import copy_context
 from pathlib import Path
 from typing import Mapping
 
+from astrid.core.env_vars import (
+    ASTRID_REMOTION_VALIDATION_LAUNCH,
+    ASTRID_REMOTION_VALIDATION_PATH,
+    ASTRID_REMOTION_VALIDATION_SHA256,
+)
 from astrid.core.subprocess_env import build_child_subprocess_env
 
 from .pipe_io import PipeReader, PipeWriter, close_pipe_workers
@@ -40,6 +45,10 @@ _ADMITTED_RENDER_ENVIRONMENT = frozenset({
     "TMPDIR", "TMP", "TEMP", "ASTRID_TIMELINE_COMPOSITION_SRC", "PYTHONPATH",
     "ASTRID_RENDER_PACK_ROOTS", "ASTRID_RENDER_REGISTRY_ROOT",
 })
+# The launch reference a deferred host validation publishes. A visualize worker
+# admitted before that validation finished was spawned without it.
+PUBLISHED_VALIDATION_KEYS = (ASTRID_REMOTION_VALIDATION_PATH, ASTRID_REMOTION_VALIDATION_SHA256)
+RENDER_SETUP_PENDING = "render setup is still finishing; retry in a moment"
 
 
 def frame_owner_idle_seconds(environment: Mapping[str, str] | None = None, *,
@@ -587,8 +596,11 @@ class DeferredRemotionLease:
     The factory and all renderer authority stay in the host. No task-selected
     source or environment is accepted by the preparation handshake.
     """
-    def __init__(self, acquire):
+    def __init__(self, acquire, published=None):
         self.acquire = acquire
+        # The host's launch reference once acquisition completed the deferred
+        # launch validation; never a task-selected value.
+        self.published = published
         self.context = copy_context()
         self.lease = None
         self.parent, self.child = socket.socketpair()
@@ -610,6 +622,9 @@ class DeferredRemotionLease:
                         if self.lease is None:
                             self.lease = self.context.run(self.acquire)
                         response = {"ok": True}
+                        reference = self.published() if self.published is not None else None
+                        if reference:
+                            response["validation_reference"] = dict(reference)
                     elif self.lease is None:
                         raise ValueError("renderer lease must be prepared before taking the render lock")
                     else:
@@ -643,15 +658,41 @@ class HostRemotionClient:
             if self.prepared:
                 return
             _write(self.channel, {"type": "prepare"})
-            response = _read(self.channel)
+            try:
+                # The host completes any deferred launch validation first.
+                response = _read(self.channel)
+            except TimeoutError as error:
+                raise RuntimeError(RENDER_SETUP_PENDING) from error
             if response.get("ok") is not True:
                 raise RuntimeError(response.get("error", "renderer lease preparation failed"))
+            adopt_validation_reference(response.get("validation_reference"))
             self.prepared = True
 
     def request(self, identity, request, parser):
         with self.lock:
             _write(self.channel, {"identity": identity, "request": request})
             return parser(self.channel)
+
+
+def adopt_validation_reference(reference, environment=None):
+    """Bind this worker to the launch reference its host just published.
+
+    A worker spawned while the host's deferred validation was pending carries
+    the launch id but not the reference. The reference itself is still fully
+    checked (ownership, digest, launch id, context) by every consumer; a
+    reference that differs from one already held is refused.
+    """
+    if not reference:
+        return
+    environment = os.environ if environment is None else environment
+    if (not isinstance(reference, dict) or set(reference) != set(PUBLISHED_VALIDATION_KEYS)
+            or any(not isinstance(value, str) or not value for value in reference.values())):
+        raise RuntimeError("renderer lease returned an invalid launch validation reference")
+    if ASTRID_REMOTION_VALIDATION_LAUNCH not in environment:
+        return  # Not a launch-bound consumer; it never reads the reference.
+    if any(environment.get(key, value) != value for key, value in reference.items()):
+        raise RuntimeError("renderer lease launch validation reference differs from this worker's")
+    environment.update(reference)
 
 
 def install_host_remotion_client(fd):

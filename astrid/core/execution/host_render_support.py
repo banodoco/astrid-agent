@@ -85,6 +85,14 @@ def _defer_readiness(self, record, attempt, deferred_readiness, local_values):
     deferred_readiness.append(prepare_readiness)
 
 
+def _published_validation(env):
+    from .remotion_host_session import PUBLISHED_VALIDATION_KEYS
+
+    # The worker was spawned with ``env``; acquisition below adds the launch
+    # reference once the host's deferred validation has completed.
+    return lambda: {key: env[key] for key in PUBLISHED_VALIDATION_KEYS if env.get(key)}
+
+
 def _command_visualize_lease(self, env, attempt, prepared_inputs, deferred_readiness):
     from .remotion_host_session import DeferredRemotionLease
 
@@ -92,7 +100,7 @@ def _command_visualize_lease(self, env, attempt, prepared_inputs, deferred_readi
         ready_env = deferred_readiness[0]()
         env.update({k: v for k, v in ready_env.items() if k.startswith("ASTRID_REMOTION_VALIDATION_")})
         return self._renderer_task_lease(env, attempt, source=getattr(prepared_inputs, "timeline_source", None))
-    return DeferredRemotionLease(acquire_visualize_lease)
+    return DeferredRemotionLease(acquire_visualize_lease, _published_validation(env))
 
 
 def _invoke_visualize_lease(self, env, attempt_path, deferred_readiness):
@@ -103,7 +111,7 @@ def _invoke_visualize_lease(self, env, attempt_path, deferred_readiness):
             ready_env = deferred_readiness[0]()
             env.update({k: v for k, v in ready_env.items() if k.startswith("ASTRID_REMOTION_VALIDATION_")})
         return self._renderer_task_lease(env, attempt_path)
-    return DeferredRemotionLease(acquire_visualize_lease)
+    return DeferredRemotionLease(acquire_visualize_lease, _published_validation(env))
 
 
 def _render_preflight(self, capability_id, record, task_data, _task_selector):

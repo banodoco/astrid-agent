@@ -6,6 +6,7 @@ import pytest
 
 from astrid.core.execution import remotion_host_session as host
 from tests.core.execution.test_remotion_host_session import environment, owner
+from tests.core.rendering.test_remotion_runtime import installed_runtime  # noqa: F401
 
 
 @pytest.mark.parametrize('misses', [0, 1, 2])
@@ -223,3 +224,159 @@ def test_visualize_defers_worker_readiness_until_first_miss(tmp_path, monkeypatc
             channel.close()
     assert calls == {'ffmpeg': [], 'miss': ['validation', 'lease'], 'failure': ['validation']}[mode]
     secrets.clear()
+
+
+def _pending_launch_world(installed_runtime, monkeypatch):
+    """A host just after a managed start: readiness is published, the
+    deferred launch validation has not run, and the launch reference
+    (path + digest) is not yet in the host environment."""
+    from astrid.core.env_vars import ASTRID_REMOTION_VALIDATION_PATH, ASTRID_REMOTION_VALIDATION_SHA256
+    from astrid.core.rendering import remotion_runtime as runtime
+    from tests.packs.rendering.test_render_export_task_adapter import remotion_runtime_context_worker
+
+    world = installed_runtime
+    published = {key: world.reference[key]
+                 for key in (ASTRID_REMOTION_VALIDATION_PATH, ASTRID_REMOTION_VALIDATION_SHA256)}
+    host_env = {**world.environment,
+                **{key: value for key, value in world.reference.items() if key not in published}}
+    runs = []
+
+    def publish():
+        # Mirrors generic_host's launch preparation: the reference reaches
+        # the host environment only when the deferred validation completes.
+        runs.append('validation')
+        os.environ.update(published)
+
+    monkeypatch.setattr(os, 'environ', host_env)
+    monkeypatch.setattr(runtime, '_deferred_validation', runtime.DeferredRemotionValidation(publish))
+    # The worker environment is fixed when the visualize worker is spawned.
+    worker_env = remotion_runtime_context_worker(dict(host_env))
+    worker_env['ASTRID_REMOTION_VALIDATION_ROLE'] = 'worker'
+    return world, host_env, worker_env, published, runs
+
+
+def _visualize_channel(host_env, deferred_env, attempt, monkeypatch):
+    """The production deferred visualize lease, served from the host's environment."""
+    from types import SimpleNamespace
+
+    from astrid.core.execution.host_render_support import _invoke_visualize_lease
+    from astrid.core.rendering import remotion_runtime as runtime
+    from tests.packs.rendering.test_render_export_task_adapter import remotion_runtime_context_worker
+
+    def prepare_readiness():
+        # The non-deferred child environment: validation first, then projection.
+        runtime.ensure_remotion_validation()
+        ready = remotion_runtime_context_worker(dict(os.environ))
+        ready['ASTRID_REMOTION_VALIDATION_ROLE'] = 'worker'
+        return ready
+
+    class Lease:
+        def close(self):
+            pass
+
+    pack_host = SimpleNamespace(_renderer_task_lease=lambda env, attempt: Lease())
+    channel = _invoke_visualize_lease(pack_host, deferred_env, attempt, [prepare_readiness])
+    acquire = channel.acquire
+
+    def in_host_process():
+        # Host and worker are separate processes in production; the worker is
+        # blocked on this handshake, so swapping the process view is exact.
+        worker_view = os.environ
+        os.environ = host_env
+        try:
+            return acquire()
+        finally:
+            os.environ = worker_view
+    channel.acquire = in_host_process
+    return channel
+
+
+def test_first_visualize_after_start_waits_for_pending_launch_validation(installed_runtime, tmp_path, monkeypatch):
+    """astrid-dev#3435: the first visualize after a Runtime start is admitted
+    while the deferred launch validation is pending. Its worker must render
+    once preparation completes, never fail with "explicit owned validation
+    required" because its environment predates the launch reference."""
+    from astrid.core.rendering import remotion_runtime as runtime
+
+    world, host_env, worker_env, published, runs = _pending_launch_world(installed_runtime, monkeypatch)
+    # Admission: readiness accepts the task while validation is still pending.
+    assert runtime.remotion_validation_deferred() and not runtime._deferred_validation.done
+    assert not set(published) & set(worker_env)
+    assert 'ASTRID_REMOTION_VALIDATION_LAUNCH' in worker_env
+    channel = _visualize_channel(host_env, dict(worker_env), tmp_path, monkeypatch)
+    monkeypatch.setattr(os, 'environ', worker_env)
+    client = host.install_host_remotion_client(os.dup(channel.inherited_fd()))
+    channel.launched()
+    try:
+        client.prepare()  # waits for the host's deferred validation
+        assert runs == ['validation'] and runtime._deferred_validation.done
+        entry = runtime._validated_runtime(world.project)
+        assert entry['node_version'] == 'v20.19.4'
+        assert {key: os.environ[key] for key in published} == published
+    finally:
+        client.close()
+        channel.close()
+    assert host_env[runtime.ASTRID_REMOTION_VALIDATION_PATH] == published[runtime.ASTRID_REMOTION_VALIDATION_PATH]
+
+
+def test_failed_deferred_validation_stays_fail_closed_for_first_visualize(installed_runtime, tmp_path, monkeypatch):
+    """A validation that published no reference is a real refusal, not a pending one."""
+    from astrid.core.rendering import remotion_runtime as runtime
+
+    world, host_env, worker_env, published, runs = _pending_launch_world(installed_runtime, monkeypatch)
+    monkeypatch.setattr(runtime, '_deferred_validation',
+                        runtime.DeferredRemotionValidation(lambda: runs.append('validation')))
+    channel = _visualize_channel(host_env, dict(worker_env), tmp_path, monkeypatch)
+    monkeypatch.setattr(os, 'environ', worker_env)
+    client = host.install_host_remotion_client(os.dup(channel.inherited_fd()))
+    channel.launched()
+    try:
+        client.prepare()
+        assert runs == ['validation'] and not set(published) & set(os.environ)
+        with pytest.raises(runtime.RemotionValidationError, match='explicit owned validation required'):
+            runtime._validated_runtime(world.project)
+    finally:
+        client.close()
+        channel.close()
+
+
+@pytest.mark.parametrize('reference', [
+    {'ASTRID_REMOTION_VALIDATION_PATH': '/other/reference.json', 'ASTRID_REMOTION_VALIDATION_SHA256': 'b' * 64},
+    {'ASTRID_REMOTION_VALIDATION_PATH': '/held/reference.json'},
+    {'ASTRID_REMOTION_VALIDATION_PATH': '/held/reference.json', 'ASTRID_REMOTION_VALIDATION_SHA256': 'a' * 64,
+     'ASTRID_REMOTION_VALIDATION_LAUNCH': 'c' * 32},
+])
+def test_worker_refuses_a_differing_or_malformed_published_reference(reference):
+    held = {'ASTRID_REMOTION_VALIDATION_LAUNCH': 'a' * 32,
+            'ASTRID_REMOTION_VALIDATION_PATH': '/held/reference.json',
+            'ASTRID_REMOTION_VALIDATION_SHA256': 'a' * 64}
+    environment = dict(held)
+    with pytest.raises(RuntimeError, match='launch validation reference'):
+        host.adopt_validation_reference(reference, environment)
+    assert environment == held
+
+
+def test_still_pending_render_setup_fails_with_a_retryable_message():
+    from threading import Event
+
+    release = Event()
+
+    class Lease:
+        def close(self):
+            pass
+
+    def acquire():
+        assert release.wait(10)
+        return Lease()
+    channel = host.DeferredRemotionLease(acquire)
+    client = host.install_host_remotion_client(os.dup(channel.inherited_fd()))
+    client.channel.settimeout(0.2)
+    channel.launched()
+    try:
+        with pytest.raises(RuntimeError, match='render setup is still finishing; retry in a moment'):
+            client.prepare()
+        assert not client.prepared
+    finally:
+        release.set()
+        client.close()
+        channel.close()
