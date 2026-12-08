@@ -185,9 +185,38 @@ class SyncGatewayTest(unittest.TestCase):
             source.parent.mkdir(parents=True)
             source.write_text("# SDK\n", encoding="utf-8")
             links = _ViewLinks(fx.tmp / "sdk-view", source.parent, {}, frozenset())
-            with mock.patch.dict("os.environ", {"ASTRID_INSTALL_PROGRAM_ROOT": "/tmp/astrid-program"}):
+            program = fx.tmp / "astrid program"
+            launcher = program / ("run-astrid.cmd" if sys.platform == "win32" else "run-astrid")
+            with mock.patch.dict("os.environ", {"ASTRID_INSTALL_PROGRAM_ROOT": str(program)}):
                 _materialise(source, target, links)
-            self.assertIn("Run SDK scripts with `run-astrid python`.", target.read_text())
+            # The install's own launcher, by absolute path: it survives an update, while the
+            # versioned interpreter folder does not, and it need not be on PATH.
+            quoted = f'"{launcher}"' if sys.platform == "win32" else f"'{launcher}'"  # the folder has a space
+            self.assertIn(f"Run SDK scripts with `{quoted} python`.", target.read_text())
+        finally:
+            fx.close()
+
+    def test_skill_view_synced_by_a_versioned_interpreter_names_the_stable_launcher(self) -> None:
+        import os
+
+        from astrid.skills.view import _sdk_runner_command
+        fx = _Tmp()
+        try:
+            program = fx.tmp / "program"
+            prefix = program / "versions" / "381f7f7eceeb" / "py"
+            launcher = program / ("run-astrid.cmd" if sys.platform == "win32" else "run-astrid")
+            environ = {key: value for key, value in os.environ.items() if key != "ASTRID_INSTALL_PROGRAM_ROOT"}
+            with mock.patch.dict("os.environ", environ, clear=True), \
+                    mock.patch("astrid.skills.view.sys.prefix", str(prefix)), \
+                    mock.patch("astrid.skills.view.sys.executable", str(prefix / "bin" / "python")):
+                # No launcher beside the versions folder: not an install, keep the interpreter.
+                self.assertEqual(_sdk_runner_command(), str(prefix / "bin" / "python"))
+                launcher.parent.mkdir(parents=True, exist_ok=True)
+                launcher.write_text("", encoding="utf-8")
+                command = _sdk_runner_command()
+            self.assertNotIn("381f7f7eceeb", command)
+            self.assertTrue(command.endswith(" python"))
+            self.assertIn(str(launcher), command)
         finally:
             fx.close()
 

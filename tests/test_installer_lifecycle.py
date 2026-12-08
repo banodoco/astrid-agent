@@ -985,7 +985,7 @@ def test_backend_skill_sync_names_the_program_root_so_views_advertise_run_astrid
                       {"ASTRID_RUNTIME_DATA_ROOT": str(tmp_path / "data")})
     assert backend.sync_skills(version)["ok"] is True
 
-    # astrid.skills.view writes "Run SDK scripts with `run-astrid python`" only when this is set.
+    # astrid.skills.view writes "Run SDK scripts with `<program root>/run-astrid python`" from this.
     assert calls[0]["ASTRID_INSTALL_PROGRAM_ROOT"] == str(tmp_path / "program")
     assert calls[0]["ASTRID_RUNTIME_DATA_ROOT"] == str(tmp_path / "data")
 
