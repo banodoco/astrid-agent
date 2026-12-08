@@ -511,8 +511,8 @@ def _explicit_workflow_needs(needs):
     return [need for need in needs if need.get('code') != 'audio_mode_unknown']
 
 
-def _require_claimed_machine(kind, machine=None):
-    """Read local custody only; the owning host rechecks it before running."""
+def _claimed_machines(kind, machine=None):
+    """The usable claimed machines in local custody; the owning host rechecks them before running."""
     import time
 
     from astrid.core.generation.placement import _runpod_leases
@@ -523,23 +523,30 @@ def _require_claimed_machine(kind, machine=None):
             and (row.get('release_at') is None or row['release_at'] > now)]
     if machine is not None:
         live = [row for row in live if machine in {row.get('machine'), row.get('id')}]
-    if not live:
+    return live
+
+
+def _require_claimed_machine(kind, machine=None):
+    """Read local custody only; the owning host rechecks it before running."""
+    if not _claimed_machines(kind, machine):
         raise GenerationInputError(_NO_MACHINE)
 
 
 def _claimed_machine_warning(kind, machine=None):
     """A dry-run warning when the real submit would stop for want of a claimed machine.
 
-    The dry run proves admission and stays ready; this names the one step it does not cover.
-    It reads the same local custody as ``_require_claimed_machine``."""
+    The dry run proves admission and stays ready, and never requires a machine; this names the
+    one step it does not cover. It reads the same local custody as ``_require_claimed_machine``."""
     try:
-        _require_claimed_machine(kind, machine)
-    except GenerationInputError:
-        return {'code': 'no_machine_claimed',
-                'message': 'no machine is claimed, so submitting this request would be refused: '
-                           'run `astrid machines claim` first',
-                'argv': ['astrid', 'machines', 'claim']}
-    return None
+        claimed = _claimed_machines(kind, machine)
+    except Exception:  # noqa: BLE001 - a dry run never fails on reading custody
+        return None
+    if claimed:
+        return None
+    return {'code': 'no_machine_claimed',
+            'message': 'no machine is claimed, so submitting this request would be refused: '
+                       'run `astrid machines claim` first',
+            'argv': ['astrid', 'machines', 'claim']}
 
 
 def _runtime_disk_floor_warning():
