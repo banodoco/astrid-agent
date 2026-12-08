@@ -351,6 +351,37 @@ def _prepare_execution_admission(
     return normalized_request, submitted_spec, admitted_manifest
 
 
+
+def resolve_media_option(client: Any, project: Any, value: Any) -> tuple[Any, "DomainResult[Any] | None"]:
+    """Resolve a ``--media`` style input to the canonical digest before it is sent: ``(digest, None)``,
+    or ``(None, failure)`` carrying the refusal. Text that is not a media id passes through unchanged
+    (a verbatim Runtime id), and :func:`_unstorable_media` still guards the write."""
+    from .media_ids import MediaIdError, is_media_id_text, resolve_media_digest
+
+    if not is_media_id_text(value):
+        return value, None
+    try:
+        return resolve_media_digest(client, str(project or ""), value), None
+    except MediaIdError as exc:
+        return None, DomainResult.failure(ErrorObject(exc.code, exc.message, {"kind": exc.kind, "ref": str(value)}))
+
+
+def _unstorable_media(media_id: Any, key: str) -> "tuple[Any, DomainResult[Any] | None]":
+    """The write-boundary guard: a prefix, short id or handle is never stored. Returns the canonical
+    digest for any digest spelling, a verbatim Runtime id unchanged, or a failure for the rest."""
+    from .media_ids import canonical_digest, is_media_id_text
+
+    canonical = canonical_digest(media_id)
+    if canonical is not None:
+        return canonical, None
+    if is_media_id_text(media_id):
+        return None, DomainResult.failure(ErrorObject(
+            "validation_error",
+            f"media id {media_id!r} is a prefix or handle; resolve it to the full sha256 digest before writing",
+            {"field": "media_id"}), idempotency_key=key)
+    return media_id, None
+
+
 class _RemoteFamily:
     def __init__(self, client: WorkspaceClient):
         self._client = client
@@ -1972,7 +2003,8 @@ class RemoteMedia(_RemoteFamily):
         try:
             match = resolve_project_media(rows, project, ref)
         except MediaIdError as exc:
-            return DomainResult.failure(ErrorObject(exc.code, exc.message, {"project": str(project), "ref": str(ref)}))
+            return DomainResult.failure(ErrorObject(exc.code, exc.message, {"project": str(project), "ref": str(ref), "kind": exc.kind,
+                                                                         **({"matches": exc.matches, "total": exc.total} if exc.matches else {})}))
         # ``get_object`` is the byte-download endpoint. ``media show`` is a
         # metadata read and must remain JSON-safe; returning the download
         # response would put raw bytes in the stable product envelope and make
@@ -2497,6 +2529,8 @@ class RemoteReferences(_RemoteFamily):
         key = idempotency_key or uuid.uuid4().hex
         if not project:
             return DomainResult.failure(ErrorObject("validation_error", "reference creation requires a project", {}), idempotency_key=key)
+        media_id, refused = _unstorable_media(media_id, key)
+        if refused is not None: return refused
         reference_id = reference_id or str(uuid.uuid5(uuid.NAMESPACE_URL, f"astrid:reference:{key}"))
         body = {"reference_id": reference_id, "kind": kind, "name": name or reference_id, "media_id": media_id, "description": description, "metadata": metadata or {}}
         return self._typed("create_project_reference", project, body, key=key, idempotency_key=key)
@@ -2563,6 +2597,8 @@ class RemoteReferences(_RemoteFamily):
             return DomainResult.failure(ErrorObject("unsupported_operation", "project-scoped references are required", {"operation": "associate_reference"}), idempotency_key=key)
         ref, failure = self._resolve(project, ref)
         if failure is not None: return failure
+        media_id, refused = _unstorable_media(media_id, key)
+        if refused is not None: return refused
         metadata = dict(metadata or {})
         if context_task:
             metadata.setdefault("context_task", str(context_task))
@@ -2643,6 +2679,8 @@ class RemoteShots(_RemoteFamily):
         key = idempotency_key or uuid.uuid4().hex
         if project is None:
             return DomainResult.failure(ErrorObject("unsupported_operation", "project-scoped shots are required", {"operation": "add_shot_item"}), idempotency_key=key)
+        media_id, refused = _unstorable_media(media_id, key)
+        if refused is not None: return refused
         return self._typed("add_shot_item", project, shot_id, {"media_id": media_id, "position": position, "source_frame": source_frame, "metadata": metadata or {}}, key=key, idempotency_key=key)
     def remove_item(self, project, shot_id, item_id, *, expected_version=None, idempotency_key=None):
         key = idempotency_key or uuid.uuid4().hex

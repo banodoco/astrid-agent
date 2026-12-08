@@ -125,12 +125,22 @@ def _add_project_arg(subparser: argparse.ArgumentParser) -> None:
 # -- handlers (one SDK call each, no domain rules) -------------------------
 
 
+def _media_option(parsed: argparse.Namespace):
+    """``(canonical digest, None)`` or ``(None, failure)``: a short id, prefix or handle is resolved before it is written."""
+    from astrid.sdk.remote import resolve_media_option
+
+    return resolve_media_option(parsed.client, parsed.project, parsed.media)
+
+
 def _cmd_create(parsed: argparse.Namespace) -> int:
+    media_id, refused = _media_option(parsed)
+    if refused is not None:
+        return print_result(refused, as_json=parsed.json)
     result = parsed.client.references.create(
         project=parsed.project,
         kind=parsed.kind,
         name=parsed.name,
-        media_id=parsed.media,
+        media_id=media_id,
         description=parsed.description,
         metadata=parsed.metadata,
         idempotency_key=parsed.idempotency_key,
@@ -184,10 +194,13 @@ def _cmd_associate(parsed: argparse.Namespace) -> int:
         for key, value in (("metadata", parsed.metadata), ("context_task", parsed.context_task))
         if value is not None
     }
+    media_id, refused = _media_option(parsed)
+    if refused is not None:
+        return print_result(refused, as_json=parsed.json)
     result = parsed.client.references.associate(
         parsed.project,
         parsed.ref,
-        media_id=parsed.media,
+        media_id=media_id,
         role=parsed.role,
         idempotency_key=parsed.idempotency_key,
         **extra,

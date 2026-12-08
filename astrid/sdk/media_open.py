@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from .contracts import DomainResult, ErrorObject
-from .media_ids import MediaIdError, media_id_text, resolve_project_media
+from .media_ids import MediaIdError, canonical_digest, media_id_text, resolve_project_media
 from .pagination import paged_rows
 from .workspace_client import WorkspaceClientError
 
@@ -53,10 +53,8 @@ def _ref_id(ref: Mapping[str, Any]) -> str | None:
 
 
 def _normalized_digest(value: Any) -> str | None:
-    if not isinstance(value, str):
-        return None
-    digest = value.removeprefix("sha256:").lower()
-    return digest if len(digest) == 64 and all(c in "0123456789abcdef" for c in digest) else None
+    canonical = canonical_digest(value)
+    return canonical.removeprefix("sha256:") if canonical else None
 
 
 def _safe_filename(value: Any, *, fallback: str) -> str:

@@ -266,10 +266,15 @@ def _cmd_create(parsed: argparse.Namespace) -> int:
 
 
 def _cmd_add(parsed: argparse.Namespace) -> int:
+    from astrid.sdk.remote import resolve_media_option
+
+    media_id, refused = resolve_media_option(parsed.client, parsed.project, parsed.media)
+    if refused is not None:
+        return print_result(refused, as_json=parsed.json)
     result = parsed.client.shots.add_item(
         parsed.project,
         parsed.shot,
-        media_id=parsed.media,
+        media_id=media_id,
         position=parsed.position,
         source_frame=parsed.source_frame,
         metadata=parsed.metadata,

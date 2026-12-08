@@ -499,10 +499,48 @@ def _parse_codex_ref(value):
         role = " ".join((annotations[0][5:], *annotations[1:])).strip()
         if not role:
             raise ValueError("--ref role must be non-empty text")
-    descriptor = {"digest": source, "role": role or "additional reference"}
-    if not source.startswith("sha256:") and not (len(source) == 64 and all(c in "0123456789abcdef" for c in source)):
-        descriptor = {"path": str(Path(source).expanduser()), "role": role or "additional reference"}
-    return descriptor
+    role = role or "additional reference"
+    from astrid.sdk.media_ids import canonical_digest, is_media_id_text
+    from astrid.sdk.media_ids import HEX_ID_RE
+
+    full = canonical_digest(source)
+    if full is not None:  # a bare 64-hex string is always a digest
+        return {"digest": full, "role": role}
+    path = Path(source).expanduser()
+    if path.exists():
+        if HEX_ID_RE.fullmatch(source) and not source.lower().startswith("sha256:"):
+            raise ValueError(f"--ref {source!r} is both a file here and a media id prefix; "
+                             f"write ./{source} for the file or sha256:{source} for the media")
+        return {"path": str(path), "role": role}
+    if is_media_id_text(source):  # short id, prefix, run:/task:/ref: handle; resolved against --project later
+        return {"handle": source, "role": role}
+    return {"path": str(path), "role": role}
+
+
+def _resolve_media_options(parsed, values, stack) -> None:
+    """Resolve ``--ref`` handles to digests, and ``--image-ref``/``--video-ref`` media ids to files, in place.
+
+    A file is tried first; anything else shaped like a media id is resolved in ``--project``."""
+    from astrid.sdk.media_ids import MediaIdError, is_media_id_text, resolve_media_digest
+
+    handles = [item for item in values.get("extra_refs") or [] if isinstance(item, dict) and "handle" in item]
+    ids = [name for name in ("image_ref", "video_ref")
+           if isinstance(values.get(name), str) and not Path(values[name]).expanduser().exists()
+           and is_media_id_text(values[name])]
+    if (handles or ids) and not parsed.project:
+        raise ValueError("a media id in --ref/--image-ref/--video-ref needs --project")
+    if handles:
+        with _open_client() as client:
+            for item in handles:
+                try:
+                    item["digest"] = resolve_media_digest(client, parsed.project, item.pop("handle"))
+                except MediaIdError as exc:
+                    raise ValueError(f"--ref: {exc}") from exc
+    for name in ids:
+        try:
+            values[name], _ = _media_ref_file(parsed, values[name], stack)
+        except Exception as exc:  # noqa: BLE001 - a bad media reference is a usage error
+            raise ValueError(f"--{name.replace('_', '-')} {values[name]!r} is neither a file nor a readable project media id: {exc}") from exc
 
 
 def _controls(parsed):
@@ -982,6 +1020,10 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
             path = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='astrid-template-'))) / 'request.json'
             path.write_text(serialized, encoding='utf-8')
             values['request'] = str(path)
+    try:
+        _resolve_media_options(parsed, values, stack)
+    except ValueError as exc:
+        parser.error(str(exc))
     media_id = None
     audio_ref = values.get('audio_ref')
     if parsed.modality == 'audio' and audio_ref is not None and not Path(str(audio_ref)).expanduser().is_file():

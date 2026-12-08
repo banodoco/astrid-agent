@@ -461,12 +461,12 @@ def list_plans(client: Any, project: str, timeline: str, *, revision_id: str | N
 def _canonical_media(client: Any, project: str, value: Any) -> Any:
     """One media id in canonical form. A full digest (bare or labelled) needs no lookup; a prefix is
     resolved in *project* by the shared resolver and refused when it names nothing or is ambiguous."""
-    from astrid.sdk.media_ids import MediaIdError, resolve_media_id
+    from astrid.sdk.media_ids import MediaIdError, require_canonical_digest, resolve_media_digest
 
     if not isinstance(value, str):
         return value  # validate_plan refuses a non-string id
     try:
-        return resolve_media_id(client, project, value)
+        return require_canonical_digest(resolve_media_digest(client, project, value))
     except MediaIdError as exc:
         raise ShotPlanError(exc.message) from exc
 

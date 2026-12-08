@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from .exceptions import CapabilityValidationError
-from .media_ids import MIN_PREFIX, canonical_digest
+from .media_ids import DIGEST_RE, HEX_ID_RE, MIN_PREFIX, OUTPUT_HANDLE_RE, canonical_digest
 from .pagination import page_pair
 
 __all__ = [
@@ -53,9 +53,9 @@ REFERENCE_ROLES: dict[str, str] = {
     "mask": "mask_ref",
 }
 
-_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
-_MEDIA_ID = re.compile(r"(?:sha256:)?[0-9a-fA-F]{8,64}")  # canonical, bare digest, or a prefix (media_ids)
-_OUTPUT_HANDLE = re.compile(r"(run|task):([0-9A-Za-z_-]+)(?:/([A-Za-z0-9_.-]+))?(?:#(\d+))?")
+_DIGEST = DIGEST_RE
+_MEDIA_ID = HEX_ID_RE  # canonical, bare digest, or a prefix (media_ids)
+_OUTPUT_HANDLE = OUTPUT_HANDLE_RE
 _THUMBNAIL_ROLES = frozenset({"thumbnail"})
 
 

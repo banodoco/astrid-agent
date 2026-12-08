@@ -100,7 +100,7 @@ def test_ambiguous_prefix_is_refused_and_lists_the_matches() -> None:
     assert caught.value.code == "validation_error"
     message = str(caught.value)
     assert "ambiguous" in message and "matches 2 media" in message
-    assert D1 in message and D2 in message and "a.png" in message
+    assert "74b9c3d7a  a.png" in message and "74b9c3d7b  b.png" in message and "a" * 56 not in message
 
 
 def test_a_longer_prefix_resolves_the_ambiguity() -> None:
@@ -150,7 +150,7 @@ def test_media_show_no_match_is_the_shared_message() -> None:
 def test_media_show_ambiguous_prefix_fails_with_matches() -> None:
     result = _media(_Transport()).show("demo", "74b9c3d7")
     assert not result.ok and result.error.code == "validation_error"
-    assert D1 in result.error.message and D2 in result.error.message
+    assert "74b9c3d7a  a.png" in result.error.message and "74b9c3d7b  b.png" in result.error.message
 
 
 def test_media_verify_checks_and_reports_the_canonical_object() -> None:

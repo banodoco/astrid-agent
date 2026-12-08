@@ -414,13 +414,13 @@ def _configure_transcripts_sync(subparser: argparse.ArgumentParser) -> None:
 
 @guard(2)
 def _cmd_transcripts_import(parsed: argparse.Namespace) -> int:
-    from astrid.sdk.media_ids import media_id_text, resolve_media_id
+    from astrid.sdk.media_ids import media_id_text, resolve_media_digest
     from astrid.sdk.media_transcript import import_transcript_words
 
     if bool(parsed.file) == bool(parsed.from_run):
         raise ValueError("provide exactly one words file or --from-run")
     project = need_project(parsed)
-    media_id = resolve_media_id(parsed.client, project, parsed.media_id)
+    media_id = resolve_media_digest(parsed.client, project, parsed.media_id)
     if parsed.from_run:
         from astrid.sdk.transcript_run import import_transcription_run
         status = import_transcription_run(parsed.client, project, media_id, parsed.from_run,

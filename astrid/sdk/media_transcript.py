@@ -8,7 +8,7 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .media_ids import canonical_digest, resolve_media_id
+from .media_ids import canonical_digest, resolve_media_digest
 
 SCHEMA = "media.transcript/v1"
 NARRATION_SOURCE = "astrid.narration"
@@ -86,7 +86,7 @@ def _project_id(client: Any, project: str) -> str:
 
 
 def read_transcript(client: Any, project: str, media_id: str, source: str) -> Mapping[str, Any] | None:
-    media_id = resolve_media_id(client, project, media_id)
+    media_id = resolve_media_digest(client, project, media_id)
     document, _pin = _read_transcript_result(client, project, media_id, source)
     return document
 
@@ -106,7 +106,7 @@ def _read_transcript_result(
 def write_transcript(client: Any, project: str, media_id: str, source: str,
                      content: Mapping[str, Any]) -> str:
     """Return created, updated, or unchanged; update with Runtime version CAS."""
-    media_id = resolve_media_id(client, project, media_id)
+    media_id = resolve_media_digest(client, project, media_id)
     status, _pin = _write_transcript_result(client, project, media_id, source, content)
     return status
 
@@ -125,7 +125,7 @@ def import_transcript_words(
     """
     if not isinstance(media_id, str):
         raise ValueError("media id must be a sha256 digest")
-    media_id = resolve_media_id(client, project, media_id)
+    media_id = resolve_media_digest(client, project, media_id)
     if _DOCUMENT_DIGEST.fullmatch(media_id) is None:
         raise ValueError("media id must be a sha256 digest")
     if not isinstance(source, str) or not source.strip():
