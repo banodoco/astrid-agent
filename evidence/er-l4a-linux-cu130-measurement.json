@@ -1,0 +1,55 @@
+{
+  "schema": "astrid.engine-install-measurement.v1",
+  "task": "94/ER-L4a",
+  "status": "unmeasured",
+  "note": "Work in progress; no hosted install has run. This document is a collection contract, not capacity evidence, and must not enable an offer.",
+  "source_commit": "54c0a55a1b8057b4a923721493b91d4c16f3d0cc",
+  "engine": "comfyui",
+  "platform": "linux-x86_64-cu130",
+  "placement": "local",
+  "command": [
+    "astrid",
+    "engines",
+    "install",
+    "comfyui",
+    "--platform",
+    "linux-x86_64-cu130"
+  ],
+  "venue": {
+    "runner": "GitHub Actions standard hosted Linux x86_64 CPU (public repository)",
+    "cost_usd": 0,
+    "run_id": null,
+    "run_url": null,
+    "actual_initial_free_bytes": null
+  },
+  "observed": {
+    "recipe_sha256": null,
+    "models_lock_sha256": null,
+    "bootstrap_kind": null,
+    "install_exit_code": null,
+    "install_receipt_sha256": null,
+    "download_bytes": null,
+    "unpack_bytes": null,
+    "environment_bytes": null,
+    "peak_additional_bytes": null,
+    "measured_seconds": null,
+    "retained_working_copy_sample_bytes": null,
+    "locations": null
+  },
+  "collection_requirements": [
+    "Run the real local install command from the exact pinned Agent source with a supported interpreter and installed dependencies, on a fresh isolated runner account/engine root. Do not select a provider or GPU or use a sanity-command substitution. Confirm the dry-run plan resolves the production recipe and the real CLI entrypoint; save the plan, install output, exit code and exact install receipt.",
+    "Record OS/architecture, selected bootstrap kind and executable, resolved recipe and model-lock digests, initial free bytes on each actual destination device, timestamps and the exact command. Do not count preinstalled Agent dependencies or other runner setup as engine install bytes.",
+    "Observe compressed download bytes (source archives/git packs and wheel/package downloads, including bytes for transient archives before cleanup); distinguish this from network protocol overhead. Observe unpack/cache bytes and environment installed bytes separately. Capture the method, path/phase attribution, and observations; a final du alone is not a measurement of transient downloads or peak.",
+    "During the install, sample filesystem free bytes and allocated bytes by nonoverlapping destination role (root, temp, var_temp, home_other, home_cache, pip_cache, managed_python, registration), retaining timestamps, device IDs and raw high-water samples. Avoid double-counting nested paths and hardlinked uv cache/venv files when determining actual allocated peak. Include unlinked temporary files and other transient allocations via device free-space high-water observations; document sampling interval and any interference. Measure the retained installed working-copy sample. Record the observed peak separately from conservative per-destination capacity bounds.",
+    "Record model_bytes as zero for the model-free engine install; never download model weights or start/qualify a GPU generation journey.",
+    "If a capacity refusal or ENOSPC prevents completion, retain exact initial/last/minimum free bytes, observed lower bound, failed step, exit code and receipt; do not call a partial high-water sample a complete measured peak. Do not bypass the production floor or assert an unobserved peak.",
+    "An accepted complete measurement must populate the existing source-owned offer profile with the recipe digest, bootstrap kind, receipt identity, elapsed and conservative estimated seconds, retained copy sample, and all eight destination budgets (download_bytes, unpack_bytes, environment_bytes, model_bytes, cleanup_reserve_bytes, concurrent_bytes). Derive reserves and conservative bounds explicitly from the observations; keep the observed physical peak distinct from the existing summed offer bound.",
+    "Run the real CLI dry-run on a fresh target and verify its measured/receipt-derived size basis, measurement hash, component allocations, peak bound, and capacity refusal where applicable. Existing fixture test expects receipt_derived_bounds, not the literal string measured; do not weaken that assertion without a ruling. A repository-only evidence path must not become an installed-wheel runtime dependency; keep source-owned data pinned to the accepted receipt.",
+    "Until complete evidence is accepted, retain _LINUX_MANAGED_MEASUREMENT = None and the unmeasured refusal. Do not substitute the 10 GiB policy floor, the nominal hosted-runner free space, or a fixture profile."
+  ],
+  "claims_left": [
+    "hosted real CPU install and observations",
+    "source-owned measured offer and exact hosted dry-run proof",
+    "ER-L4 Linux journey to an image remains deferred to Plan 124 Q2"
+  ]
+}
