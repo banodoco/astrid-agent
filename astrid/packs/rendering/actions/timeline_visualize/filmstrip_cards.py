@@ -1446,7 +1446,7 @@ def _png_shot_label(card):
         label = clip.get('shot_name') or clip.get('shot_id')
         if label and str(label) not in labels:
             labels.append(str(label))
-    return ' · '.join(labels) if labels else 'Unlabelled shot'
+    return ' · '.join(labels)  # no shot name: say nothing rather than "Unlabelled shot"
 
 
 def _png_script_lines(draw, card, font, *, show_text=True):

@@ -680,3 +680,18 @@ def test_workflow_no_run_does_not_require_a_machine(monkeypatch):
     assert cli.main(['workflow', 'workflow.json', '--as-entry', 'example',
                      '--no-run', '--placement', 'runpod']) == 0
     assert len(saved) == 1 and saved[0].no_run and saved[0].as_entry == 'example'
+
+
+@pytest.mark.parametrize('flag', ['--edit', '--image-ref'])
+@pytest.mark.parametrize('value', ['', '  '])
+def test_empty_edit_reference_is_rejected_before_sdk(monkeypatch, capsys, flag, value):
+    monkeypatch.setattr(cli, '_generate_facade', lambda: pytest.fail('empty --edit reached SDK'))
+    monkeypatch.setattr(cli, '_open_client', lambda: pytest.fail('empty --edit opened Runtime'))
+    assert cli.main(['image', 'make the sky blue', flag, value, '--json']) == 2
+    issue = json.loads(capsys.readouterr().out)['issues'][0]
+    assert issue['code'] == 'input_rejected'
+    assert f'{flag} needs a non-empty file path or media id' in issue['message']
+    with pytest.raises(SystemExit) as stopped:
+        cli.main(['image', 'make the sky blue', flag, value])
+    assert stopped.value.code == 2
+    assert f'{flag} needs a non-empty file path or media id' in capsys.readouterr().err
