@@ -34,6 +34,7 @@ entries:
 build: hooks.py:build
 after_outputs: hooks.py:after_outputs
 inspect_inputs: hooks.py:inspect_inputs
+vary_inputs: hooks.py:vary_inputs
 capabilities: hooks.py:capabilities
 producer_evidence:
   capability: h3.resolved-job-view.v1

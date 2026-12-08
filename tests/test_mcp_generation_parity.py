@@ -226,6 +226,7 @@ def test_generate_schema_and_argv_for_all_leaves():
                 "template": "string", "set": "array", "from_shot": "string",
                 "timeline": "string", "write": "string",
             })  # Plan 66 CC-5: template fill and write
+            expected_types["vary"] = "string"  # one job per value of one input
         assert {key: value["type"] for key, value in props.items()} == expected_types
         consent_item = props["consent"]["items"]
         assert "enum" not in consent_item

@@ -170,3 +170,34 @@ def load_request(
     return normalize_request(
         load_request_document(path), asset_modalities=asset_modalities
     )
+
+
+#: The scalar settings one request field can be replaced with (``prompt`` aside).
+_V2_SCALAR_SETTINGS = frozenset({"model", "steps", "seed", "sampler", "scheduler", "guidance_scale",
+                                 "guidance", "cfg", "video_shift", "audio_shift"})
+
+
+def with_request_field(document: Mapping[str, Any], field: str, value: Any) -> dict[str, Any]:
+    """A copy of a public request document with exactly one field replaced.
+
+    ``prompt`` is the generation prompt; any other name is a scalar setting
+    (``settings`` in v2, ``overrides`` in v1). Validation stays with
+    :func:`normalize_request`, which every admission runs.
+    """
+    raw = json.loads(json.dumps(dict(document)))
+    v2 = raw.get("version") == 2
+    if field == "prompt":
+        if v2:
+            raw["prompt"] = value
+        else:
+            raw["content"] = _object(raw.get("content", {}), "content") or {}
+            raw["content"]["prompt"] = value
+        return raw
+    allowed = _V2_SCALAR_SETTINGS if v2 else _OVERRIDES
+    key = "settings" if v2 else "overrides"
+    if field not in allowed:
+        raise H3RequestError(f"cannot vary {field!r}; vary prompt or one of {key}: {', '.join(sorted(allowed))}",
+                             field=field)
+    raw[key] = _object(raw.get(key, {}), key) or {}
+    raw[key][field] = value
+    return raw

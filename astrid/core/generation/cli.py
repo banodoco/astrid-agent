@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import io
 import json
 import logging
 import sys
@@ -11,6 +12,7 @@ import tempfile
 import time
 from contextlib import nullcontext
 from contextvars import ContextVar
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -294,6 +296,9 @@ def _parser(
             command.add_argument('--from-shot', action=_Once, metavar='SHOT')
             command.add_argument('--timeline', action=_Once)
             command.add_argument('--write', action=_Once, metavar='FILE')
+            command.add_argument('--vary', action=_Once, metavar='NAME=VALUES',
+                                 help='One job per value of one input, every one dry-run first: seed=random:4, '
+                                      'seed=1,7,42, prompt=@prompts.txt (one per line, or a JSON array), steps=8,12.')
         command.add_argument("--mode", action=_Once,
                              choices=(spec.get('audio_modes', ()) + spec.get('transcribe_modes', ()) + spec.get('workflow_modes', ())) or None,
                              required='audio_modes' in spec, help=("Audio mode: music, tts, or sfx. Use transcribe with --audio-ref FILE for word timings; workflow with --entry NAME for a saved raw audio graph." if 'audio_modes' in spec
@@ -912,6 +917,14 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
         if output is sys.stdout:
             return _workflow_command(parsed)
         return _workflow_command(parsed, output=output)
+    if getattr(parsed, 'vary', None) is not None:
+        return _vary_command(parsed, parser, stack, output=output)
+    return _generate_request(parsed, parser, stack, output=output)
+
+
+def _generate_request(parsed, parser, stack, *, output, values=None) -> int:
+    """Run one parsed image, video or audio request; ``values`` replaces the parsed inputs."""
+    from astrid.core.generation.placement import is_runpod_placement
     if parsed.model and parsed.entry and parsed.model != parsed.entry:
         parser.error("--model and --entry select different generation entries")
     if parsed.modality == 'audio' and parsed.mode == 'workflow' and not parsed.entry:
@@ -922,11 +935,13 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
         parser.error("--width and --height must be supplied together")
     if parsed.width is not None and (parsed.width <= 0 or parsed.height <= 0):
         parser.error("--width and --height must be positive")
-    try:
-        from astrid.sdk.command_timing import timed_call
-        values = timed_call("input reads", _values, parsed)
-    except (ValueError, OSError) as exc:
-        parser.error(str(exc))
+    if values is None:
+        try:
+            from astrid.sdk.command_timing import timed_call
+            values = timed_call("input reads", _values, parsed)
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
+    values = dict(values)
     codex_inputs = {}
     if parsed.modality == "image" and parsed.execution == "codex":
         for source, destination in (("model", "codex_model"), ("reasoning", "reasoning")):
@@ -1134,6 +1149,66 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
             media = payload.get('media_id') or '<media-id>'
             print(f"import: astrid timelines transcripts import {media} --project <project> --from-run {payload['run_id']}", file=output)
     return 0
+
+
+def _vary_command(parsed, parser, stack, *, output) -> int:
+    """``--vary``: dry-run every variant, then admit each one as its own task through the one path."""
+    from . import variants as variation
+    from .entries import find_entry, vary_entry_inputs
+
+    if not parsed.entry:
+        parser.error('--vary requires --entry')
+    for flag, value in (('--template', getattr(parsed, 'template', None)),
+                        ('--recovery-path', parsed.recovery_path)):
+        if value:
+            parser.error(f'--vary cannot be combined with {flag}')
+    if parsed.out and Path(parsed.out).suffix:
+        parser.error('--vary needs --out to be a directory; each variant writes a folder in it')
+    try:
+        spec = variation.parse_vary(parsed.vary)
+        values = _values(parsed)
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
+    if spec.field in values:
+        parser.error(f'--vary {spec.field} conflicts with a fixed {spec.field} input')
+    entry = find_entry(parsed.entry)
+    if entry is None:
+        parser.error(f'unknown generation entry {parsed.entry!r}')
+    scratch = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='astrid-variants-')))
+    try:
+        rows = variation.build_variants(spec, values, partial(vary_entry_inputs, entry), scratch)
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
+
+    def configure(item):
+        # A variant's refusal is reported against it, never as a usage exit.
+        item.json_errors = True
+        for action in item._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                for child in action.choices.values():
+                    configure(child)
+    configure(parser)
+
+    def run(variant, *, dry_run):
+        request = argparse.Namespace(**{**vars(parsed), 'vary': None, 'json': True, 'dry_run': dry_run,
+                                        'no_wait': parsed.no_wait and not dry_run})
+        if parsed.out and not dry_run:
+            request.out = str(Path(parsed.out).expanduser() / variation.folder_name(variant.label))
+        buffer = io.StringIO()
+        _generate_request(request, parser, stack, output=buffer, values=variant.inputs)
+        return json.loads(buffer.getvalue())
+
+    from astrid.core.pack.discovery import pack_discovery_scope
+    with pack_discovery_scope():
+        ready = variation.dry_run_all(rows, partial(run, dry_run=True))
+    if not ready or parsed.dry_run:
+        variation.render(spec, rows, as_json=parsed.json, output=output)
+        if not ready:
+            print('not submitted: every variant must be ready first', file=sys.stderr)
+        return 0 if ready else 2
+    ok = variation.submit_all(rows, partial(run, dry_run=False), wait=not parsed.no_wait)
+    variation.render(spec, rows, as_json=parsed.json, output=output)
+    return 0 if ok else 1
 
 
 def _transcription_run_id(client, result):

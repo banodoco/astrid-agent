@@ -98,6 +98,7 @@ def contributed_entries(*, exclude: Any = ()) -> list[dict[str, Any]]:
                                     if isinstance(data.get("producer_evidence"), Mapping) else {}),
                                  **({"hooks_declared": declared} if declared else {}),
                                  **({"inspect_inputs_declared": True} if data.get("inspect_inputs") else {}),
+                                 **({"vary_inputs_declared": True} if data.get("vary_inputs") else {}),
                                  **({"capabilities_declared": True} if data.get("capabilities") else {}),
                                  "bundle": str(bundle if bundle.is_absolute() else (ready / bundle).resolve()),
                                  "contribution": f"{pack.name}.{manifest.stem}", "contribution_scope": root.scope,
@@ -1559,6 +1560,30 @@ def inspect_entry_inputs(
                 )):
             raise ValueError('workflow input inspection requires a declared handle-compatible file map and receipt port')
     return inspected
+
+
+def vary_entry_inputs(entry: Mapping[str, Any], inputs: Mapping[str, Any], *, field: str, value: Any,
+                      scratch: str | Path, registry: Any = None) -> dict[str, Any]:
+    """One ``generate --vary`` variant: ``inputs`` with exactly ``field`` set to ``value``.
+
+    An entry whose inputs carry the field inside a document (H3's request) declares a
+    ``vary_inputs`` hook that writes the variant into ``scratch``; otherwise ``field`` must
+    be one of the entry's declared inputs.
+    """
+    if entry.get('vary_inputs_declared'):
+        contribution = _entry_contribution(entry, registry)
+        from astrid.core.generation import workflows
+        hook = workflows.hook(registry, contribution, 'vary_inputs') if contribution is not None else None
+        if hook is None:
+            raise ValueError(f"input variation is unavailable for entry {entry['id']!r}")
+        varied = hook(dict(inputs), field=field, value=value, scratch=Path(scratch))
+        if not isinstance(varied, Mapping):
+            raise ValueError('workflow input variation returned no inputs')
+        return dict(varied)
+    declared = {port.get('name') for port in entry.get('inputs', []) if isinstance(port, Mapping)}
+    if field not in declared:
+        raise ValueError(f"entry {entry['id']!r} has no {field!r} input to vary")
+    return {**inputs, field: value}
 
 
 def publishes_source(entry: Mapping[str, Any], *, registry: Any = None) -> bool:

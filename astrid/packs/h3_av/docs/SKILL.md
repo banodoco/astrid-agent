@@ -166,3 +166,12 @@ resolved assets, boundaries and warnings. `--write FILE` saves a filled request;
 reopen it through normal request admission with the same asset map before
 submitting through the same entry without `--dry-run` when ready. A dry run proves admission, not visual or voice quality. H3 inference
 requires a qualified RunPod worker; see [compute profiles](../../../../docs/reference/compute-profiles.md).
+
+## Variants of one request
+
+`--vary` makes one job per value of one field (`prompt`, `seed`, or a scalar
+setting such as `steps`). All variants are dry-run first and none is submitted
+unless all are ready; the table maps each variant (random seeds included) to its
+task, state and media, and each task's request records its value. Seeds:
+`astrid generate video --entry h3 --input request=req.json --input asset_map=assets.json --project P --placement runpod --vary seed=random:4 --no-wait`
+(or `seed=1,7,42`). Prompts: the same with `--vary prompt=@prompts.txt`, one per line or a JSON array.

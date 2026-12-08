@@ -5,7 +5,8 @@ A contribution declares a ready root, a list of VibeComfy thin entries, and opti
 hands the hooks to the engine; it never calls them. The comfyui engine's run site is the
 one place that does (``comfyui_engine.ComfyUIEngine.prepare`` and ``.finish``). The optional
 ``inspect_inputs`` hook is called by the controller before preparing a job. An optional
-``capabilities`` hook returns a mapping for entry description using injected engine facts.
+``capabilities`` hook returns a mapping for entry description using injected engine facts. An
+optional ``vary_inputs`` hook writes one ``generate --vary`` variant of the entry's inputs.
 
 ``after_outputs`` is not VibeComfy's template finalize (templates.py:1381). It runs once, on
 the machine that executed the job, after execute and before copy-back.
@@ -21,7 +22,7 @@ from typing import Any, Callable
 
 POINT = "vibecomfy.workflows"
 HOOKS = ("build", "after_outputs")
-CONTROLLER_HOOKS = ("inspect_inputs", "capabilities")
+CONTROLLER_HOOKS = ("inspect_inputs", "capabilities", "vary_inputs")
 ASTRID_ENTRY_FIELDS = frozenset({"default_for", "inputs", "default_mode"})
 
 

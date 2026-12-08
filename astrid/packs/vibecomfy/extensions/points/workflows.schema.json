@@ -53,6 +53,7 @@
     "build": {"type": "string", "pattern": "^[^:]+\\.py:[A-Za-z_]\\w*$"},
     "after_outputs": {"type": "string", "pattern": "^[^:]+\\.py:[A-Za-z_]\\w*$"},
     "inspect_inputs": {"type": "string", "pattern": "^[^:]+\\.py:[A-Za-z_]\\w*$"},
+    "vary_inputs": {"type": "string", "pattern": "^[^:]+\\.py:[A-Za-z_]\\w*$"},
     "capabilities": {"type": "string", "pattern": "^[^:]+\\.py:[A-Za-z_]\\w*$"},
     "producer_evidence": {
       "type": "object",
