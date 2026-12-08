@@ -1,19 +1,44 @@
-"""The one media-id contract: canonical spelling, accepted spellings, and project resolution.
+"""The one media-id contract: how a media id is shown, accepted, stored and classified.
 
-A media id names one managed media object. Its canonical form is
-``sha256:<64 lowercase hex>``; that is the only form a command prints.
+A media item is identified by its content digest, ``sha256:<64 lowercase hex>``. That
+canonical digest is the identity; people see and type a short id for it.
 
-Accepted on input, within one project:
+Display
+    The *short id* is the shortest prefix of the digest's hex that is unique among the
+    project's media digests, and at least ``MIN_PREFIX`` (8) characters: lowercase, with no
+    ``sha256:`` label. When another digest shares the prefix, the display grows until it is
+    unique, as git does. Compute it with :func:`short_media_ids` (a set) or
+    :func:`short_media_id` (one digest). The full 64-hex digest is shown to people nowhere;
+    it appears only in ``--json`` output and in receipts.
 
-* the canonical ``sha256:<64 hex>``;
-* the bare 64-hex digest (any letter case);
-* a unique hex prefix of at least ``MIN_PREFIX`` characters, optionally with the
-  ``sha256:`` label, like a git short hash. An ambiguous prefix is refused and
-  lists its matches.
+Input
+    :func:`resolve_media_ref` is the one resolver. Scoped to one project, it accepts:
 
-Every command that takes a media id resolves it here: ``RemoteMedia.show`` (and
-through it ``verify``, ``relate``, crop, handles and transcripts), ``media open``
-and the shot-plan writer. Nothing else matches digests by hand.
+    * a short id, or any unique prefix of 8 or more hex characters (with or without the
+      ``sha256:`` label);
+    * the full ``sha256:<64 hex>`` or the bare 64-hex digest (any letter case);
+    * ``run:<run>[/<port>][#n]`` and ``task:<task>[/<port>][#n]``, the n-th output of a run
+      or task;
+    * ``ref:<name or id>[#n]``, a reference's primary image or its n-th media.
+
+    Refusals are distinct (:class:`MediaIdError.kind`): an *ambiguous* prefix lists its
+    matches by short id and filename; a *miss* says no media in the project matches; a
+    *malformed* id says the text is not any media id form; a prefix under 8 characters is
+    *too_short*.
+
+Storage
+    Never persist a prefix, a short id or a handle (``run:``, ``task:``, ``ref:``). Every
+    write stores the canonical full digest. :func:`resolve_media_ref` returns only that, and
+    :func:`require_canonical_digest` is the guard it applies to its own return value; call it
+    (or resolve first) before any write that records a media id.
+
+Classification
+    Media rows are real media (image, video, audio) or run files (logs, JSON receipts,
+    zips, code). :func:`is_placeable_media` decides by the row's ``media_type`` for now. A
+    Runtime-side classification will replace it in a follow-up project; callers should use
+    the helper, never test ``media_type`` themselves.
+
+Every command that takes a media id resolves it here. Nothing else matches digests by hand.
 """
 
 from __future__ import annotations
