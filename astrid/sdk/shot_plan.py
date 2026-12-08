@@ -667,6 +667,7 @@ def _stage_requested_takes(bundle, sid, takes, allocated, *, working=None, selec
     clips = (shot.get("internal_timeline") or {}).get("clips", [])
     current = read_plan(shot)
     recorded = current.get("takes", []) if isinstance(current, Mapping) else []
+    recorded = [row for row in recorded if isinstance(row, Mapping)] if isinstance(recorded, list) else []
     pending = []
     for take in takes:
         cid = take["clip"]
@@ -683,7 +684,7 @@ def _stage_requested_takes(bundle, sid, takes, allocated, *, working=None, selec
             raise ShotPlanError(f"new take clip {cid!r} already exists without its record")
         else:
             pending.append(take)
-    if working is None:
+    if working is None or not pending:
         return bool(pending)
 
     from astrid.sdk.pagination import paged_rows
@@ -755,6 +756,7 @@ def set_plan(client: Any, project: str, timeline: str, shot: str, *, patch: Mapp
         # A retry with the same key can already have landed. Only automatically
         # allocated records are deduplicated; explicit append validation stays.
         existing = current.get("takes", []) if isinstance(current, Mapping) else []
+        existing = existing if isinstance(existing, list) else []
         append = [take for take in takes if not (
             isinstance(take, Mapping) and take.get("clip") in allocated and take in existing
             and not replace and "takes" not in (patch or {}) and "takes" not in unset)]

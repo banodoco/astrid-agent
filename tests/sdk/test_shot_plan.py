@@ -1132,3 +1132,45 @@ def test_ts18_alternate_still_uses_native_birth_at_snapped_time(tmp_path, realm)
     assert "from" not in clips["alternate"] and "to" not in clips["alternate"]
     native = [c["op"] for c in writer.requests[-1]["commands"]]
     assert "placement.create" in native and "occurrence.add-media" in native
+
+
+
+def test_ts18_new_voice_take_can_be_approved_in_its_birth_commit(tmp_path, realm, capsys, monkeypatch):
+    from astrid.core.cli.domain_shots import build_parser
+    from astrid.sdk.timeline import Timeline
+    from astrid.sdk.shot_plan import read_plan
+    from tests.timeline.test_audio_import_runtime import session_for, wav
+
+    service, writer, candidate = realm
+    project, timeline = candidate["project_id"], candidate["timeline_id"]
+    outbox = tmp_path / "outbox.json"
+    session = session_for(service, writer, candidate, outbox)
+    client = session.client
+    original_open = Timeline.open
+    monkeypatch.setattr(Timeline, "open", classmethod(
+        lambda cls, *a, **k: original_open(*a, **{**k, "outbox_path": outbox})))
+    tl = Timeline.open(project, timeline, client=client)
+    assert tl.commit(lambda t: t.add_shot("Voice", at=0, duration=2, id="voice-shot"),
+                     label="Fixture shot")["status"] == "accepted"
+    audio = wav(tmp_path / "voice.wav")
+    imported = service.import_media(project, audio.read_bytes(), media_type="audio/wav",
+                                    original_name=audio.name, duration_seconds=2,
+                                    idempotency_key="voice-import", actor_id="author")["data"]
+    parser = build_parser(client)
+    before = len(writer.requests)
+    take = {"generation": imported["generation_id"], "media": imported["asset_id"], "covers": ["V"]}
+    code, result = _run(parser, ["plan", "set", "voice-shot", "--project", project, "--timeline", timeline,
+                                 "--set", "method=V", "--set", "status=approved",
+                                 "--add-take", json.dumps(take)], capsys)
+    assert code == 0, result
+    assert len(writer.requests) == before + 1
+    assert "occurrence.add-media" in [row["op"] for row in writer.requests[-1]["commands"]]
+    shot = Timeline.open(project, timeline, client=client).bundle["shots"]["voice-shot"]
+    plan = read_plan(shot)
+    assert plan["status"] == "approved"
+    assert plan == result["data"]["plan"]
+    clip = shot["internal_timeline"]["clips"][0]
+    assert (clip["id"], clip["track"], clip["clipType"], clip["status"]) == (
+        plan["takes"][0]["clip"], "takes-audio", "audio", "output")
+    track = next(row for row in shot["internal_timeline"]["tracks"] if row["id"] == "takes-audio")
+    assert (track["kind"], track["status"]) == ("audio", "draft")
