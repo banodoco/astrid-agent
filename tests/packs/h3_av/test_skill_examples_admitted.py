@@ -681,20 +681,25 @@ def test_skill_kind_table_matches_describe_and_schema():
                 assert field.split('.')[-1] in properties[kind], (kind, field)
 
 
-@pytest.mark.parametrize(("name", "frames", "holds"), [
-    ("exact-first-last", [0, 71], [[0, 1], [69, 72]]),
-    ("exact-mid-shot-still", [37], [[35, 39]]),
+@pytest.mark.parametrize(("name", "fills", "frames", "holds", "delivered"), [
+    ("exact-first-last", {}, [0, 71], [[0, 1], [69, 72]], 72),
+    ("exact-first-last", {"duration": 4}, [0, 95], [[0, 1], [94, 96]], 96),
+    ("exact-mid-shot-still", {}, [37], [[35, 39]], 72),
+    ("exact-first-middle-last", {"middle_frame": 45}, [0, 45, 95], [[0, 1], [43, 47], [94, 96]], 96),
+    ("exact-first-middle-last", {"middle_frame": 37, "duration": 3}, [0, 37, 71],
+     [[0, 1], [35, 39], [69, 72]], 72),
 ])
-def test_exact_chunk_still_recipes_compile(name, frames, holds, tmp_path, monkeypatch):
+def test_exact_chunk_still_recipes_compile(name, fills, frames, holds, delivered, tmp_path, monkeypatch):
     from astrid.core.generation.templates import fill, find
     from astrid.packs.h3_av.shared.generation import describe_capabilities
 
     template = find(f"h3:{name}")
     assets = {}
-    values = {"prompt": "The scene changes gradually, with quiet room tone."}
+    values = {"prompt": "The scene changes gradually, with quiet room tone.", **fills}
     for index, hole in enumerate(template["template"]["holes"]):
         key = hole["name"]
-        if key == "prompt":
+        # Image holes get a generated still; the others take the case's fill or their default.
+        if key == "prompt" or key in fills or "default" in hole:
             continue
         image = tmp_path / f"{key}.png"
         Image.new("RGB", (1024, 576), (30 + index * 50, 90, 180)).save(image)
@@ -715,16 +720,41 @@ def test_exact_chunk_still_recipes_compile(name, frames, holds, tmp_path, monkey
                             request=_request_file(tmp_path, document), asset_map=assets)
     assert result["status"] == "ready" and result["issues"] == [] and result["fixes"] == [], result
     view = observed["view"]
-    assert view["delivered_frame_count"] == 72
+    assert view["delivered_frame_count"] == delivered
     assert not view.get("guides")
     assert [row["requested_frame"] for row in view["stills"]] == frames
     assert [row["delivered_hold"] for row in view["stills"]] == holds
     assert all(row["hold"] == "chunk" for row in view["stills"])
-    assert view["delivered_ownership"]["audio_samples"] == {"protected": [], "generated": [[0, 144000]]}
+    assert view["delivered_ownership"]["audio_samples"] == {
+        "protected": [], "generated": [[0, delivered * 2000]]}
     graph = observed["graph"]
     assert not any(node["class_type"] == "MiniMaxH3AddGuide" for node in graph.values())
     assert any(node["class_type"] == "SamplerCustomAdvanced" for node in graph.values())
     assert describe_capabilities()["place"]["limits"]["timeline_image_frame"]["status"] == "compiles"
+
+
+@pytest.mark.parametrize(("middle_frame", "message"), [
+    (94, r"share H3 latent chunk \[94,98\)"),
+    (-2, r"share H3 latent chunk \[94,98\)"),
+    (96, r"occurrence-2\.at is past the measured end"),
+])
+def test_exact_first_middle_last_refuses_a_middle_frame_without_its_own_chunk(
+        middle_frame, message, tmp_path):
+    """A middle still sharing the last still's chunk, or outside the shot, is refused by the dry run."""
+    from astrid.core.generation.templates import fill, find
+
+    assets = {}
+    for index, key in enumerate(("first_image", "middle_image", "last_image")):
+        image = tmp_path / f"{key}.png"
+        Image.new("RGB", (1024, 576), (30 + index * 50, 90, 180)).save(image)
+        assets[key] = str(image)
+    fills = {"prompt": "A slow push in.", "first_image": "first_image", "middle_image": "middle_image",
+             "last_image": "last_image", "middle_frame": middle_frame}
+    document = fill(find("h3:exact-first-middle-last"),
+                    [key + "=" + json.dumps(value) for key, value in fills.items()])
+    with pytest.raises(GenerationReadinessError, match=message):
+        generate.video(entry="h3", placement="runpod", dry_run=True,
+                       request=_request_file(tmp_path, document), asset_map=assets)
 
 
 @pytest.mark.parametrize(("name", "frames"), [

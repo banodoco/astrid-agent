@@ -126,6 +126,81 @@ def test_valid_remote_request_still_requires_a_claimed_machine(monkeypatch, tmp_
                        audio_ref=str(_wav(tmp_path / "input.wav")), placement="runpod")
 
 
+_LIVE_LEASE = {"machine": "machine-1", "id": "machine-1", "state": "idle", "live": True,
+               "release_at": 4102444800.0}
+
+
+@pytest.mark.parametrize("leases", [[], [_LIVE_LEASE]], ids=["unclaimed", "claimed"])
+def test_runpod_dry_run_warns_when_the_submit_would_need_a_claim(monkeypatch, tmp_path, leases):
+    """The dry run stays ready, but says the real submit is blocked until a machine is claimed."""
+    from astrid.core.generation import placement
+    from astrid.sdk.generation import generate
+
+    monkeypatch.setattr(placement, "_runpod_leases", lambda kind: leases)
+    monkeypatch.setenv("ASTRID_RUNTIME_DATA_ROOT", str(tmp_path))
+    monkeypatch.setenv("ASTRID_RUNTIME_FREE_DISK_FLOOR_BYTES", "0")
+
+    result = generate.audio(entry="transcription", mode="transcribe",
+                            audio_ref=str(_wav(tmp_path / "input.wav")),
+                            placement="runpod", dry_run=True)
+
+    assert result["status"] == "ready"
+    assert result["issues"] == []
+    if leases:
+        assert "warnings" not in result
+    else:
+        assert result["warnings"] == [{
+            "code": "no_machine_claimed",
+            "message": "no machine is claimed, so submitting this request would be refused: "
+                       "run `astrid machines claim` first",
+            "argv": ["astrid", "machines", "claim"],
+        }]
+
+
+def test_dry_run_reports_the_runtime_disk_floor_admission_would_refuse(monkeypatch, tmp_path):
+    """Below the Runtime's free-disk floor the submit is refused; the dry run says so, with the numbers."""
+    import shutil
+
+    from astrid.core.generation import placement
+    from astrid.sdk.generation import generate
+
+    monkeypatch.setattr(placement, "_runpod_leases", lambda kind: [_LIVE_LEASE])
+    monkeypatch.setenv("ASTRID_RUNTIME_DATA_ROOT", str(tmp_path / "data"))
+    monkeypatch.setenv("ASTRID_RUNTIME_FREE_DISK_FLOOR_BYTES", str(1024**3))
+    real_usage = shutil.disk_usage
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: real_usage(path)._replace(free=930_000_000))
+
+    result = generate.audio(entry="transcription", mode="transcribe",
+                            audio_ref=str(_wav(tmp_path / "input.wav")),
+                            placement="runpod", dry_run=True)
+
+    assert result["status"] == "ready"
+    assert result["issues"] == []
+    [warning] = [row for row in result["warnings"] if row["code"] == "insufficient_storage"]
+    assert warning["available_bytes"] == 930_000_000
+    assert warning["floor_bytes"] == 1024**3
+    assert warning["path"] == str(tmp_path / "data")
+    message = warning["message"]
+    assert "930 MB free" in message
+    assert "1,074 MB" in message
+    assert "144 MB" in message  # the shortfall to clear
+    assert "astrid dev reclaim" in message
+
+    monkeypatch.setattr(placement, "_runpod_leases", lambda kind: [])
+    result = generate.audio(entry="transcription", mode="transcribe",
+                            audio_ref=str(_wav(tmp_path / "input.wav")),
+                            placement="runpod", dry_run=True)
+    assert result["status"] == "ready"
+    assert [row["code"] for row in result["warnings"]] == ["no_machine_claimed", "insufficient_storage"]
+
+    monkeypatch.setattr(placement, "_runpod_leases", lambda kind: [_LIVE_LEASE])
+    monkeypatch.setenv("ASTRID_RUNTIME_FREE_DISK_FLOOR_BYTES", "0")
+    result = generate.audio(entry="transcription", mode="transcribe",
+                            audio_ref=str(_wav(tmp_path / "input.wav")),
+                            placement="runpod", dry_run=True)
+    assert "warnings" not in result
+
+
 def _transcripts_namespace(client, consent=()):
     return argparse.Namespace(
         media_id="sha256:" + "0" * 64, project="minkhole", client=client,

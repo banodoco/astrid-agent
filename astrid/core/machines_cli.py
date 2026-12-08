@@ -1,6 +1,7 @@
 """``astrid machines``: rented generation machines (Plan 32 T5d).
 
     astrid machines [--json]          live and recently ended leases
+    astrid machines status [--json]   the same listing, by name
     astrid machines release <id>      release one live machine (through the host's lease owner)
 
 Each row: id (the machine id; RunPod: pod id), kind, gpu, state, release time,
@@ -467,7 +468,10 @@ def _claim(*, gpu_types: list[str], datacenter: str | None, max_usd: float, max_
         if ceiling is None:
             ceiling = (description.get("offer") or {}).get("hourly_usd")
             if ceiling is None:
-                raise ValueError("no current hourly quote; supply --max-hourly-usd to approve waiting for capacity")
+                raise ValueError(
+                    "no current hourly quote: add --max-hourly-usd with the most you will pay per hour "
+                    "while waiting for capacity, for example "
+                    f"`astrid machines claim --max-usd {cap:g} --max-hourly-usd 1.5`")
         ceiling = _number(ceiling, "hourly USD ceiling")
         seconds = _duration_seconds(for_duration) if for_duration else float(preferences.idle_timeout_seconds)
         if seconds <= 0:
@@ -771,6 +775,8 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="astrid machines", description="Rented generation machines. Automatic release only happens while the owning Astrid host is running.")
     parser.add_argument("--json", action="store_true")
     sub = parser.add_subparsers(dest="command")
+    status = sub.add_parser("status", help="List live and recently ended machines (the same as plain `astrid machines`).")
+    status.add_argument("--json", action="store_true", dest="status_json")
     stop = sub.add_parser("release", help="Release one live machine.")
     stop.add_argument("machine_id")
     stop.add_argument("--json", action="store_true", dest="release_json")
@@ -813,7 +819,7 @@ def main(argv: Sequence[str] | None = None, *, release: Callable[[], Any] | None
          show_location: Callable[[], dict[str, Any]] | None = None,
          input_fn: Callable[[str], str] = input) -> int:
     parsed = _parser().parse_args(list(argv or ()))
-    as_json = parsed.json or bool(getattr(parsed, "release_json", False))
+    as_json = parsed.json or bool(getattr(parsed, "release_json", False)) or bool(getattr(parsed, "status_json", False))
     if parsed.command == "release":
         return _release(parsed.machine_id, as_json=as_json, release=release)
     if parsed.command == "keep":

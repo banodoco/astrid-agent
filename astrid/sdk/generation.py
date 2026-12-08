@@ -511,8 +511,8 @@ def _explicit_workflow_needs(needs):
     return [need for need in needs if need.get('code') != 'audio_mode_unknown']
 
 
-def _require_claimed_machine(kind, machine=None):
-    """Read local custody only; the owning host rechecks it before running."""
+def _claimed_machines(kind, machine=None):
+    """The usable claimed machines in local custody; the owning host rechecks them before running."""
     import time
 
     from astrid.core.generation.placement import _runpod_leases
@@ -523,8 +523,77 @@ def _require_claimed_machine(kind, machine=None):
             and (row.get('release_at') is None or row['release_at'] > now)]
     if machine is not None:
         live = [row for row in live if machine in {row.get('machine'), row.get('id')}]
-    if not live:
+    return live
+
+
+def _require_claimed_machine(kind, machine=None):
+    """Read local custody only; the owning host rechecks it before running."""
+    if not _claimed_machines(kind, machine):
         raise GenerationInputError(_NO_MACHINE)
+
+
+def _claimed_machine_warning(kind, machine=None):
+    """A dry-run warning when the real submit would stop for want of a claimed machine.
+
+    The dry run proves admission and stays ready, and never requires a machine; this names the
+    one step it does not cover. It reads the same local custody as ``_require_claimed_machine``."""
+    try:
+        claimed = _claimed_machines(kind, machine)
+    except Exception:  # noqa: BLE001 - a dry run never fails on reading custody
+        return None
+    if claimed:
+        return None
+    return {'code': 'no_machine_claimed',
+            'message': 'no machine is claimed, so submitting this request would be refused: '
+                       'run `astrid machines claim` first',
+            'argv': ['astrid', 'machines', 'claim']}
+
+
+def _runtime_disk_floor_warning():
+    """A dry-run warning when the Runtime would refuse the submit for want of free disk.
+
+    Runtime admission keeps a free-disk floor (``ASTRID_RUNTIME_FREE_DISK_FLOOR_BYTES``, 1 GiB by
+    default) on its data root and refuses a task that would leave less, or the executor fails with
+    ``insufficient_storage``. This reads the same root, floor and free space. None when there is
+    room or nothing can be measured."""
+    import math
+    import os
+    import shutil
+
+    try:
+        from astrid.sdk.storage_root import resolve_runtime_data_root
+
+        root = resolve_runtime_data_root()
+        if root is None:
+            return None
+        try:
+            from runtime_protocol.storage import free_disk_floor_bytes
+
+            floor = int(free_disk_floor_bytes())
+        except ImportError:
+            floor = int(os.environ.get('ASTRID_RUNTIME_FREE_DISK_FLOOR_BYTES', str(1024 ** 3)))
+        probe = Path(root)
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        available = int(shutil.disk_usage(probe).free)
+    except Exception:  # noqa: BLE001 - a dry run never fails on a disk probe
+        return None
+    if available >= floor:
+        return None
+    shortfall = floor - available
+    return {
+        'code': 'insufficient_storage',
+        'message': (
+            f'the Runtime data root {root} has {available / 1e6:,.0f} MB free, below the '
+            f'{floor / 1e6:,.0f} MB free-space floor that task admission keeps, so submitting this '
+            f'request would be refused: free at least {max(1, math.ceil(shortfall / 1e6)):,} MB on that '
+            'disk first (`astrid doctor` reports reclaimable Astrid storage, and `astrid dev reclaim` '
+            'removes expired media-open copies, media views and visualize previews; old generation '
+            'outputs and other files on the disk count too)'),
+        'available_bytes': available,
+        'floor_bytes': floor,
+        'path': str(root),
+    }
 
 
 def _runpod_placement_policy(*, engine, machine=None, consent=(), idle_timeout_s=None):
@@ -2363,6 +2432,15 @@ class GenerationFacade:
             readiness['entry'].update(preview)
             if align == 'trust':
                 readiness['alignment'] = {'mode': 'trust', 'verified': False}
+            # Kept out of ``issues`` so the dry run still reads ready: the request is admissible,
+            # and claiming a machine or freeing disk are separate steps taken after the dry run.
+            warnings = []
+            if is_remote_target:
+                warnings.append(_claimed_machine_warning(placement.kind, placement.machine))
+            warnings.append(_runtime_disk_floor_warning())
+            warnings = [warning for warning in warnings if warning is not None]
+            if warnings:
+                readiness['warnings'] = warnings
             return readiness
 
         from vibecomfy.workflow_bundle import emit_bundle

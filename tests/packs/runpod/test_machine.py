@@ -1296,6 +1296,25 @@ def test_machines_table_and_json_show_lifetime_fields(monkeypatch, capsys):
     assert payload[0]["hourly_usd"] == 1.2
 
 
+def test_machines_status_lists_the_same_rows_as_plain_machines(monkeypatch, capsys):
+    import json
+
+    from astrid.core import machines_cli
+
+    row = {"id": "pod-idle", "kind": "runpod", "gpu": "RTX 5090", "state": "idle",
+           "live": True, "release_at": 2_600.0, "minutes_left": 10.0,
+           "cost_usd": 2.8, "hourly_usd": 1.2, "ended": None}
+    monkeypatch.setattr(machines_cli, "_leases", lambda: [row])
+
+    assert "status" in machines_cli._parser().format_help()
+    assert machines_cli.main(["status"]) == 0
+    assert capsys.readouterr().out == machines_cli.render([row]) + "\n"
+    assert machines_cli.main(["status", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == [row]
+    assert machines_cli.main(["--json", "status"]) == 0
+    assert json.loads(capsys.readouterr().out) == [row]
+
+
 def test_machines_setup_saves_ordered_choices_and_volume(monkeypatch, capsys):
     from astrid.core import machines_cli
     from astrid.core.generation import settings
@@ -2227,6 +2246,16 @@ def test_machine_claim_refuses_missing_paid_consent_or_stockless_missing_ceiling
     stockless = lambda **kwargs: {"waiting_policy": {"preferences": saved}}
     assert cli.main(["claim", "--max-usd", "2", "--consent", "paid", "--json"], claim=claim, describe=stockless) == 2
     assert "--max-hourly-usd" in capsys.readouterr().out and not rows
+
+
+def test_machine_claim_without_a_quote_names_the_hourly_flag_with_an_example(monkeypatch, capsys):
+    cli, saved, rows, calls, describe, claim = _claim_cli_case(monkeypatch)
+    stockless = lambda **kwargs: {"waiting_policy": {"preferences": saved}}
+    assert cli.main(["claim", "--max-usd", "3", "--consent", "paid", "--json"], claim=claim, describe=stockless) == 2
+    out = capsys.readouterr().out
+    assert "no current hourly quote: add --max-hourly-usd" in out
+    assert "`astrid machines claim --max-usd 3 --max-hourly-usd 1.5`" in out
+    assert not rows and all(name != "claim" for name, _ in calls)
 
 
 def test_machine_claim_stockless_policy_and_cap_shortens_retention(monkeypatch, capsys):

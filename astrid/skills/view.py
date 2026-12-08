@@ -150,9 +150,36 @@ def _write_view_file(target: Path, text: str) -> None:
     target.write_text(text, encoding="utf-8")
 
 
+def _install_launcher(program_root: Path) -> Path:
+    return program_root / ("run-astrid.cmd" if sys.platform == "win32" else "run-astrid")
+
+
 def _sdk_runner_command() -> str:
-    """Return the installed launcher passthrough, or this checkout's Python."""
-    return "run-astrid python" if os.environ.get("ASTRID_INSTALL_PROGRAM_ROOT") else sys.executable
+    """The command an installed skill gives for SDK scripts.
+
+    In an install this is the program root's own ``run-astrid`` launcher with its ``python``
+    passthrough, by absolute path: the launcher reads the ``current`` version pointer each time,
+    so the command survives a self-update (the versioned interpreter folder does not), and it
+    need not be on PATH. A sync started by a versioned interpreter without the installer's
+    environment finds the launcher beside its ``versions`` folder. A source checkout keeps its
+    own Python.
+    """
+    configured = os.environ.get("ASTRID_INSTALL_PROGRAM_ROOT", "").strip()
+    if configured:
+        launcher = _install_launcher(Path(configured))
+    else:
+        # An installed interpreter lives at <program root>/versions/<id>/py.
+        prefix = Path(sys.prefix)
+        launcher = _install_launcher(prefix.parent.parent.parent)
+        if prefix.parent.parent.name != "versions" or not launcher.is_file():
+            return sys.executable
+    if sys.platform == "win32":
+        import subprocess
+
+        return f"{subprocess.list2cmdline([str(launcher)])} python"
+    import shlex
+
+    return f"{shlex.quote(str(launcher))} python"
 
 
 def _materialise(source: Path, target: Path, links: _ViewLinks, *, pre: dict[str, str] | None = None) -> None:

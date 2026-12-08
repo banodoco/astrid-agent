@@ -1,0 +1,104 @@
+{
+  "template": {
+    "namespace": "h3",
+    "name": "exact-first-middle-last",
+    "purpose": "Keep exact first, middle and last images in a shot of `duration` seconds (default 4), generating the other picture frames and all audio. Each image holds its whole H3 latent chunk.",
+    "holes": [
+      {
+        "name": "prompt",
+        "type": "string",
+        "help": "Describe the desired audiovisual shot.",
+        "source": {
+          "set": "prompt"
+        }
+      },
+      {
+        "name": "first_image",
+        "type": "string",
+        "help": "Asset ID of the exact first image, held at frame 0.",
+        "source": {
+          "set": "first_image"
+        }
+      },
+      {
+        "name": "middle_image",
+        "type": "string",
+        "help": "Asset ID of the exact middle image.",
+        "source": {
+          "set": "middle_image"
+        }
+      },
+      {
+        "name": "middle_frame",
+        "type": "integer",
+        "help": "Output frame (24 fps, from 0) of the exact middle image. H3 holds the whole latent chunk containing it: chunks are 1,4,4,4,4 frames, repeating every 17 frames, so 45 holds frames 43-46 and 37 holds 35-38. It must be inside the shot and must not share a chunk with frame 0 or with the last frame's chunk; at the default 4 s (96 frames) use 1-93. A frame that breaks this is refused by the dry run.",
+        "source": {
+          "set": "middle_frame"
+        }
+      },
+      {
+        "name": "last_image",
+        "type": "string",
+        "help": "Asset ID of the exact last image, held at the last frame.",
+        "source": {
+          "set": "last_image"
+        }
+      },
+      {
+        "name": "duration",
+        "type": "number",
+        "help": "Shot length in seconds (24 fps); defaults to 4.",
+        "source": {
+          "set": "duration"
+        },
+        "default": 4
+      }
+    ]
+  },
+  "request": {
+    "version": 2,
+    "duration": {
+      "$hole": "duration"
+    },
+    "prompt": {
+      "$hole": "prompt"
+    },
+    "media": [
+      {
+        "asset": {
+          "$hole": "first_image"
+        },
+        "role": "timeline",
+        "modality": "image",
+        "at": {
+          "frame": 0
+        },
+        "hold": "chunk"
+      },
+      {
+        "asset": {
+          "$hole": "middle_image"
+        },
+        "role": "timeline",
+        "modality": "image",
+        "at": {
+          "frame": {
+            "$hole": "middle_frame"
+          }
+        },
+        "hold": "chunk"
+      },
+      {
+        "asset": {
+          "$hole": "last_image"
+        },
+        "role": "timeline",
+        "modality": "image",
+        "at": {
+          "frame": -1
+        },
+        "hold": "chunk"
+      }
+    ]
+  }
+}

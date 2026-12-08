@@ -659,6 +659,56 @@ def test_shot_media_rounds_only_sub_half_frame_boundary_overruns(tmp_path, realm
             video, at=0, range=(0, 1 + 1 / 30), id='overrun'), label='One frame over')
 
 
+def test_shot_clip_trim_to_exact_frames_clamps_sub_half_frame_overrun(tmp_path, realm):
+    import subprocess
+    from astrid.sdk.timeline import Timeline
+    from astrid.sdk.timeline._common import TimelineEditError
+    from tests.timeline.test_audio_import_runtime import session_for
+
+    service, writer, candidate = realm
+    session = session_for(service, writer, candidate, tmp_path / 'outbox.json')
+    video = tmp_path / 'video.mp4'
+    subprocess.run(['ffmpeg', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=red:s=32x32:r=30:d=4',
+                    '-pix_fmt', 'yuv420p', str(video)], check=True)
+    tl = Timeline.open(candidate['project_id'], candidate['timeline_id'], client=session.client,
+                       outbox_path=tmp_path / 'outbox.json')
+
+    def build(t):
+        # Realm timelines use 30 fps: a 61-frame shot stores 2033 ms.
+        t.add_shot('Trim', at=0, duration=61 / 30, id='trim-shot').add(video, at=0, range=(0, 1), id='take')
+        t.add_shot('Extend', at=3, duration=61 / 30, id='extend-shot').add(
+            video, at=0, range=(0, 1), id='grow')
+
+    assert tl.commit(build, label='Shots')['status'] == 'accepted'
+
+    def clip(t, name):
+        return next(c for c in t.clips if c.id == name or c.address.endswith(name))
+
+    def exact(t):
+        # Frames 1..62 are 61 frames (2.033334 s at six decimals), against a 2033 ms shot.
+        clip(t, 'take').trim(1 / 30, 62 / 30)
+        clip(t, 'grow').extend(frames=31)
+
+    result = tl.commit(exact, label='Trim to exact frames')
+    assert result['status'] == 'accepted'
+    shots = tl.bundle['shots']
+    take = shots['trim-shot']['internal_timeline']['clips'][0]
+    grow = shots['extend-shot']['internal_timeline']['clips'][0]
+    for row in (take, grow):
+        assert row['at'] + row['hold'] <= 2.033
+        assert row['to'] - row['from'] == pytest.approx(row['hold'])
+    assert take['from'] == pytest.approx(1 / 30, abs=1e-6)
+    assert take['hold'] == pytest.approx(2.033, abs=1e-6)
+    assert grow['hold'] == pytest.approx(2.033, abs=1e-6)
+
+    tl = Timeline.open(candidate['project_id'], candidate['timeline_id'], client=session.client,
+                       outbox_path=tmp_path / 'outbox.json')
+    with pytest.raises(TimelineEditError, match=r'ends 33\.\d{3} ms after its 2\.033 s shot'):
+        tl.commit(lambda t: clip(t, 'take').trim(0, 62 / 30), label='One frame over')
+    with pytest.raises(TimelineEditError, match=r'ends 33\.\d{3} ms after its 2\.033 s shot'):
+        tl.commit(lambda t: clip(t, 'grow').extend(frames=1), label='One frame longer')
+
+
 @pytest.mark.parametrize('kind', ['audio', 'image'])
 def test_same_local_media_can_be_placed_twice_in_one_commit(tmp_path, realm, kind):
     import subprocess

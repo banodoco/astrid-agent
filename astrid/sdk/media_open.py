@@ -31,6 +31,22 @@ def _failure(code: str, message: str, **details: Any) -> DomainResult[Any]:
     return DomainResult.failure(ErrorObject(code, message, details))
 
 
+def _megabytes(size: int) -> str:
+    return f"{size / 1_000_000:.1f} MB"
+
+
+def _size_limit_failure(size_bytes: int, max_bytes: int) -> DomainResult[Any]:
+    """Refuse an oversize materialization with the numbers needed to retry."""
+    return _failure(
+        "size_limit",
+        f"requested materialization is {size_bytes:,} bytes ({_megabytes(size_bytes)}), "
+        f"over the {max_bytes:,} bytes ({_megabytes(max_bytes)}) limit; "
+        "pass --max-bytes N (SDK: max_bytes=N) with N at least the size to raise it",
+        size_bytes=size_bytes,
+        max_bytes=max_bytes,
+    )
+
+
 def _kind(ref: Mapping[str, Any]) -> str:
     value = ref.get("kind") or ref.get("type") or ref.get("ref_kind") or "media"
     return str(value).strip().lower().replace("-", "_")
@@ -394,7 +410,7 @@ def open_reference(
             "next_actions": [{"action": "materialize", "max_bytes": DEFAULT_MATERIALIZE_BYTES}],
         })
     if isinstance(expected_size, int) and expected_size > max_bytes and materialize:
-        return _failure("size_limit", "requested materialization exceeds its byte limit", size_bytes=expected_size, max_bytes=max_bytes)
+        return _size_limit_failure(expected_size, max_bytes)
     data, failure = _read_bytes(client, str(metadata.get("object_id") or object_id))
     if failure:
         return failure
@@ -409,7 +425,7 @@ def open_reference(
     local_path_storage = None
     if materialize:
         if len(data) > max_bytes:
-            return _failure("size_limit", "requested materialization exceeds its byte limit", size_bytes=len(data), max_bytes=max_bytes)
+            return _size_limit_failure(len(data), max_bytes)
         from .media_views import verified_cas_path
 
         source = verified_cas_path(client, str(project), str(metadata.get("object_id") or object_id), size=len(data))

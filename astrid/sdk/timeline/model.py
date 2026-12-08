@@ -10,6 +10,7 @@ import re
 from contextlib import contextmanager
 from dataclasses import dataclass
 from dataclasses import replace as _dc_replace
+from fractions import Fraction
 from typing import Any, Mapping, Sequence
 
 from astrid.core.timeline import clip_fields as cf
@@ -47,6 +48,14 @@ from astrid.sdk.timeline.units import (
 )
 
 # ----------------------------------------------------------------------- views
+
+
+def _exact_number(value: Any) -> Fraction | None:
+    """The exact decimal value Runtime validation reads for a JSON number, or None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return Fraction(str(value))
+
 
 @dataclass(frozen=True)
 class Word:
@@ -464,7 +473,15 @@ class Clip(_Suggest):
         self._check_source_fits(new)
         has_duration_intent = (intent.cut_of(self.data) is not None or intent.until(self.data) is not None
                                or intent.for_s(self.data) is not None)
+        before = dict(self.data)
         _set_length(self.data, new)
+        try:
+            if self._fit_shot_end(before):
+                new = clip_duration(self.data)
+        except TimelineEditError:
+            self.data.clear()
+            self.data.update(before)
+            raise
         if has_duration_intent:
             intent.set_until(self.data, None)
             intent.set_for(self.data, new)
@@ -536,11 +553,76 @@ class Clip(_Suggest):
             source_in, source_out, hold = trim_source_interval(source_in, source_out, limit)
         except TimelineEditError as exc:
             raise TimelineEditError(f"{self.address}: {exc}") from exc
+        before = dict(self.data)
         self.data["from"], self.data["to"], self.data["hold"] = source_in, source_out, hold
+        try:
+            self._fit_shot_end(before)
+        except TimelineEditError:
+            self.data.clear()
+            self.data.update(before)
+            raise
         intent.set_until(self.data, None)
         intent.set_for(self.data, None)
         self._tl._mcache = None
         return self
+
+    def _shot_overrun(self, data: Mapping[str, Any]) -> tuple[Fraction, Fraction] | None:
+        """How far ``data`` ends past the shortest occurrence of its shot, and that bound.
+
+        Numbers are read as Runtime validation reads them (the decimal value of each JSON number), so
+        a value that passes here passes there. None when the clip is not a literal shot clip."""
+        bundle = getattr(self._tl, "bundle", None)
+        if self.shot_id in (PARENT_SHOT, "parent") or not isinstance(bundle, Mapping):
+            return None
+        bounds = [row.get("duration_ms") for row in bundle.get("placements") or []
+                  if isinstance(row, Mapping) and str(row.get("shot_id")) == self.shot_id]
+        exact = _exact_number
+        if not bounds or any(exact(value) is None for value in bounds):
+            return None
+        bound = min(exact(value) for value in bounds) / 1000
+        at, speed = exact(data.get("at")), exact(1 if data.get("speed") is None else data.get("speed"))
+        if data.get("hold") is not None:
+            length = exact(data.get("hold"))
+        elif data.get("to") is not None:
+            to, start = exact(data.get("to")), exact(0 if data.get("from") is None else data.get("from"))
+            length = None if to is None or start is None else to - start
+        else:
+            return None
+        if at is None or speed is None or length is None or speed <= 0:
+            return None
+        return at + length / speed - bound, bound
+
+    def _fit_shot_end(self, before: Mapping[str, Any]) -> bool:
+        """Clamp an edited shot clip that ends up to half a frame past its shot to the shot end.
+
+        An exact frame count can land a hair past a millisecond shot length: ``trim(8/24, 70/24)`` gives
+        2.583334 s against a 2583 ms shot. That end is clamped to the shot end, as adding media does.
+        A larger overrun is left as authored: the last shot follows its picture, check() reports a
+        middle shot, and commit validation refuses it naming the overrun in ms. An overrun the edit
+        did not make worse is left too (commit validation accepts one retained from an earlier
+        revision). Returns True when it clamped."""
+        measured = self._shot_overrun(self.data)
+        if measured is None or measured[0] <= 0:
+            return False
+        overrun, bound = measured
+        previous = self._shot_overrun(before)
+        if previous is not None and previous[0] >= overrun:
+            return False
+        if overrun > Fraction(1, 2) / Fraction(str(self._tl.fps)) + Fraction(1, 10**12):
+            # Not a rounding hair: the last shot may follow its picture, check() reports a middle
+            # shot, and commit validation names the overrun in ms.
+            return False
+        at = _exact_number(self.data.get("at"))
+        speed = _exact_number(1 if self.data.get("speed") is None else self.data.get("speed"))
+        # The longest six-decimal source length that still ends inside the shot.
+        length = Fraction(math.floor((bound - at) * speed * 1_000_000), 1_000_000)
+        if length <= 0:
+            raise TimelineEditError(f"{self.address}: the clip starts at the end of its shot")
+        if self.data.get("hold") is not None:
+            self.data["hold"] = float(length)
+        if self.data.get("to") is not None:
+            self.data["to"] = float(_exact_number(0 if self.data.get("from") is None else self.data["from"]) + length)
+        return True
 
     def slip(self, seconds: float) -> "Clip":
         """Move the source window while keeping the clip's film position and duration fixed."""
