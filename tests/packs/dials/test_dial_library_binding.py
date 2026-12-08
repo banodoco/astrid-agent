@@ -85,15 +85,11 @@ def library_and_provider(tmp_path, monkeypatch):
     sidecar = consumer / "extensions/h3_av.provider/rack.yaml"
     sidecar.parent.mkdir(parents=True)
     shutil.copyfile(FIXTURE / "rack.yaml", sidecar)
-    local_loader = consumer / "comfy_nodes/__init__.py"
-    local_loader.parent.mkdir(parents=True)
-    shutil.copyfile(FIXTURE / "loader/__init__.py", local_loader)
     (consumer / "docs/templates").mkdir(parents=True)
     (consumer / "docs/SKILL.md").write_text("# Dial Rack\nFixture only.\n")
     (consumer / "docs/templates/steer-a-shot-with-a-dial.md").write_text("Fixture only.\n")
     manifest = yaml.safe_load((consumer / "pack.yaml").read_text())
-    manifest["resources"] = [{"kind": "implementation", "path": "comfy_nodes/__init__.py"},
-                             {"kind": "extension", "path": "extensions/h3_av.provider/rack.yaml"},
+    manifest["resources"] = [{"kind": "extension", "path": "extensions/h3_av.provider/rack.yaml"},
                              {"kind": "documentation", "path": "docs/SKILL.md"},
                              {"kind": "documentation", "path": "docs/templates/steer-a-shot-with-a-dial.md"}]
     _write_json(consumer / "pack.yaml", manifest)
