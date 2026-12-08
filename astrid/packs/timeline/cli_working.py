@@ -83,30 +83,48 @@ def _connected_outbox(parsed: argparse.Namespace, project_id: str, timeline_id: 
         from astrid.sdk.timeline.sync import _default_outbox_path
 
         scope = {**identity, "project_id": project_id, "timeline_id": timeline_id}
-        path = _default_outbox_path(scope, caller_session=os.environ.get("ASTRID_SESSION"),
-                                    data_root=resolve_runtime_data_root())
+        caller_session = os.environ.get("ASTRID_SESSION")
+        data_root = resolve_runtime_data_root()
+        legacy_path = _default_outbox_path(scope, caller_session=caller_session,
+                                          data_root=data_root, legacy_flight_only=True)
+        path = legacy_path or _default_outbox_path(scope, caller_session=caller_session,
+                                                  data_root=data_root)
         if not path.is_file():
             return None, None, scope
         outbox = Outbox(path)
+        # Read the old flight for visibility, but never give implicit discard
+        # custody of it. The historical writer cannot be authenticated.
+        selected = outbox if legacy_path is None else None
+        recovery = {}
+        if legacy_path is not None:
+            recovery = {
+                "legacy_outbox": str(legacy_path),
+                "recovery": (
+                    "Legacy actor-wide outbox requires explicit recovery; its historical writer "
+                    "is unknown. Inspect and retry the original request/key with ASTRID_SESSION "
+                    "explicitly set to empty. Named-session discard leaves it untouched."
+                ),
+            }
+            print(recovery["recovery"], file=sys.stderr)
         try:
             with outbox.locked():
                 state = outbox.read()
         except (OSError, ValueError, TypeError):
-            return outbox, {"status": "invalid"}, scope
+            return selected, {"status": "invalid", **recovery}, scope
         if not isinstance(state, dict) or state.get("scope") != scope:
-            return outbox, {"status": "invalid"}, scope
+            return selected, {"status": "invalid", **recovery}, scope
         pending, rejected = state.get("pending"), state.get("rejected")
         if not isinstance(pending, list) or (rejected is not None and (
             not isinstance(rejected, Mapping) or not isinstance(rejected.get("commands"), list)
         )):
-            return outbox, {"status": "invalid"}, scope
+            return selected, {"status": "invalid", **recovery}, scope
         pending_changes = state.get("pending_changes", {})
         if not isinstance(pending_changes, Mapping):
-            return outbox, {"status": "invalid"}, scope
+            return selected, {"status": "invalid", **recovery}, scope
         flight = state.get("flight")
         if flight is not None:
             if not _valid_replay_flight(state, scope, outbox):
-                return outbox, {"status": "invalid"}, scope
+                return selected, {"status": "invalid", **recovery}, scope
             count = flight.get("count") if isinstance(flight, Mapping) else None
             status = {
                 "status": "in_flight",
@@ -135,7 +153,8 @@ def _connected_outbox(parsed: argparse.Namespace, project_id: str, timeline_id: 
         )
         if rejected and status["status"] != "rejected":
             status["rejected_command_count"] = len(rejected["commands"])
-        return outbox, status, scope
+        status.update(recovery)
+        return selected, status, scope
     except (AttributeError, OSError, ValueError, TypeError):
         return None, None, None
 

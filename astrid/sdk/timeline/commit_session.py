@@ -1074,7 +1074,12 @@ class Timeline(Checkout):
         while True:
             if function:
                 if self._commands or self.bundle != self._command_bundle:
-                    raise TimelineEditError("commit(fn) requires a clean local session")
+                    message = "commit(fn) requires a clean local session"
+                    if retry_lease is not None:
+                        from .retry import _complete_local_function_failure
+                        _complete_local_function_failure(self.session, pending_path, lease_record,
+                                                         retry_lease, message)
+                    raise TimelineEditError(message)
                 from .store import fetch_bundle
 
                 bundle = fetch_bundle(self.session.project_id, self.session.timeline_id,
@@ -1091,7 +1096,12 @@ class Timeline(Checkout):
                 working = self
             working._capture_free_edits()
             if not working._commands:
-                raise TimelineEditError("no pending timeline edits")
+                message = "no pending timeline edits"
+                if retry_lease is not None:
+                    from .retry import _complete_local_function_failure
+                    _complete_local_function_failure(self.session, pending_path, lease_record,
+                                                     retry_lease, message)
+                raise TimelineEditError(message)
             commands, steps = working._submission_batch()
             effective_merge = merge
             if working._occurrence_timing_writes or (reads is None and (

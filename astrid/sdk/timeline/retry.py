@@ -177,6 +177,35 @@ def _complete_saved_lease(session, path, record, token, result, *, phases=("prob
     return result
 
 
+def _complete_local_function_failure(session, path, record, token, message):
+    """Complete only a proven local failure before a replacement flight exists.
+
+    The caller invokes this at explicit validation boundaries, never from an
+    exception handler. Keep the saved part and its exact owner binding; a
+    later explicit retry may acquire a new token, or the owner may drop it.
+    """
+    with _retry_outbox_locks(session.outbox, path):
+        owner, state, saved = _lease_context(session, path, record["id"])
+        marker = _checked_lease(session, path, state, saved, token=token,
+                               phases={"function", "commit"})
+        # A previous evaluation may already have staged a durable request.
+        # Even a definitive local failure of this evaluation cannot retire it.
+        caller = state if owner is session.outbox else session._state()
+        flight = caller.get("flight")
+        if (marker["phase"] != "function" or "fence" in marker
+                or (isinstance(flight, dict) and flight.get("pending_id") == saved["id"])
+                or any(isinstance(ack, dict) and ack.get("pending_id") == saved["id"]
+                       for ack in caller.get("acknowledged", {}).values())):
+            return
+        _store_completed_lease(marker, {
+            "status": "refused", "pending_id": saved["id"],
+            "data": {"code": "saved_function_local_failure", "message": message},
+            "summary": f"{message}. The saved edit remains pending; retry the function or drop it.",
+            "next": f'tl.retry({saved["id"]!r}, your_function)',
+        })
+        owner.write(state)
+
+
 def _recover_completed_preview(session, path, caller, saved, marker):
     """Finish caller cleanup after the owner's completed result was durable first."""
     flight = caller.get("flight")
