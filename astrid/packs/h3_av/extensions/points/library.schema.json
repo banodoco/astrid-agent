@@ -77,9 +77,7 @@
             "type": "object",
             "properties": {
               "asset_type": {
-                "description": "Typed bindings require this port type on the selected entry.",
-                "type": "string",
-                "pattern": "^[A-Z][A-Z0-9_]{0,63}$"
+                "description": "For a selected binding this value must exactly match the provider-declared port type. Describe-only entries need no binding metadata."
               }
             }
           }

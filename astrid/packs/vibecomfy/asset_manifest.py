@@ -140,6 +140,10 @@ def build_asset_manifest(
             character if character.isalnum() or character in "._-" else "-"
             for character in path.stem
         ).strip(".-") or binding.replace("/", "-") or "asset"
+        origin = (lineage or {}).get(binding)
+        typed = binding in (binding_types or {}) or (isinstance(origin, Mapping) and origin.get("kind") == "typed_input")
+        if typed:
+            safe_stem = safe_stem.removeprefix(digest[:16] + "-")
         member = f"assets/{digest[:16]}-{safe_stem}{path.suffix.lower()}"
         record: dict[str, Any] = {
             "binding": binding,
@@ -150,7 +154,12 @@ def build_asset_manifest(
         if binding_types and binding in binding_types:
             record["binding_type"] = binding_types[binding]
         if isinstance(lineage, Mapping) and binding in lineage:
-            record["lineage"] = lineage[binding]
+            if isinstance(origin, Mapping) and origin.get("kind") == "typed_input":
+                if (origin.get("size") != len(data) or origin.get("sha256") != digest
+                        or ("binding_type" in record and record["binding_type"] != origin.get("binding_type"))):
+                    raise AssetManifestError(f"managed asset {binding!r} differs from its admitted receipt")
+                record["binding_type"] = origin.get("binding_type")
+            record["lineage"] = origin
         else:
             # Even an un-derived input gets a stable origin witness.  A later
             # preparation step can replace this with a derived record that

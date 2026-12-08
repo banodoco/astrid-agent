@@ -431,6 +431,14 @@ def run_named_entry(described: dict[str, Any], named: str, inputs: dict[str, Any
 
         build_entry = {**described, "hooks": {**hooks, "build": partial(
             hooks["build"], local_native_bindings=bindings or {})}}
+    elif named == "h3" and execution_context is not None and files.get("managed_assets"):
+        from functools import partial
+        from astrid.packs.vibecomfy.asset_manifest import read_archive
+
+        archive = read_archive(files["managed_assets"])
+        if any("binding_type" in row for row in archive.manifest["assets"]):
+            build_entry = {**described, "hooks": {**hooks, "build": partial(
+                hooks["build"], archived_bindings=archive)}}
     run_files = dict(files)
     if named == "h3":
         # The managed source was verified above. The hook binds its identical

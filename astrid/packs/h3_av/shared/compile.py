@@ -1950,6 +1950,7 @@ def _add_typed_bindings(path: Path, previous: Any,
 
 
 def _bind_snapshot_files(manifest, snapshot, assets, assembly, destination):
+    import tempfile
     import wave
     from .compose import _decode_exact_pcm
 
@@ -1961,7 +1962,13 @@ def _bind_snapshot_files(manifest, snapshot, assets, assembly, destination):
             raise CompilationError(f'{name}: prepared file differs from its admitted asset')
         digest, size = receipt['sha256'], receipt['size']
         if receipt['kind'] == 'audio':
-            pcm, channels = _decode_exact_pcm(path, model_context=True)
+            # Probe and decode one private, verified copy even if the original media changes.
+            with tempfile.TemporaryDirectory(dir=destination) as scratch:
+                isolated = Path(scratch) / 'source'
+                shutil.copyfile(path, isolated)
+                if _sha256(isolated) != digest or isolated.stat().st_size != size:
+                    raise CompilationError(f'{name}: audio changed before decoding')
+                pcm, channels = _decode_exact_pcm(isolated, model_context=True)
             first, end = receipt['source_samples']
             if end * channels * 2 > len(pcm):
                 raise CompilationError(f'{name}: selected audio range exceeds verified samples')
