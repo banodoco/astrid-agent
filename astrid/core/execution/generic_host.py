@@ -17324,9 +17324,11 @@ class LocalExecutionPreparation:
         if descriptor < 3:
             raise HostError("local host-control descriptor is invalid")
         def serve():
-            control = socket.socket(fileno=descriptor)
+            control = None
             actor = None
             try:
+                control = (platform.handoff_adopt_socket(descriptor) if sys.platform == "win32"
+                           else socket.socket(fileno=descriptor))
                 from astrid.core.execution import custody_broker as custody_module
 
                 # This is the retained Runtime relay -> host channel. It does
@@ -17336,7 +17338,7 @@ class LocalExecutionPreparation:
                 self._retained_relay_actor = actor
                 while True:
                     frame = _read_activation_frame(control, limit=1024 * 1024)
-                    if sys.platform.startswith("linux"):
+                    if sys.platform.startswith("linux") or sys.platform == "win32":
                         self._verify_linux_control_peer(actor, frame)
                     if frame.get("command") == "abort_local_execution":
                         # Every cleanup protocol owns the CLI exit barrier,
@@ -17373,7 +17375,7 @@ class LocalExecutionPreparation:
                 self.control_error = exc
             finally:
                 try:
-                    if actor is not None and sys.platform.startswith("linux"):
+                    if actor is not None and (sys.platform.startswith("linux") or sys.platform == "win32"):
                         actor.close()
                 except BaseException as exc:
                     if self.control_error is None:
@@ -17381,7 +17383,8 @@ class LocalExecutionPreparation:
                     else:
                         self.control_error.add_note(f"native peer close also failed: {exc}")
                 finally:
-                    control.close()
+                    if control is not None:
+                        control.close()
         thread = threading.Thread(target=serve, name="astrid-host-control", daemon=True)
         thread.start()
         return thread
@@ -17890,8 +17893,13 @@ def _await_worker_activation(
     if not actual_birth:
         raise HostError("parked host process birth identity is unavailable")
 
-    control = socket.socket(fileno=descriptor)
+    control = (platform.handoff_adopt_socket(descriptor) if sys.platform == "win32"
+               else socket.socket(fileno=descriptor))
+    retained_peer = None
     try:
+        if sys.platform == "win32":
+            from runtime_protocol import process_binding
+            retained_peer = process_binding.retain_peer(control)
         control.settimeout(timeout_seconds)
         grant = _read_activation_frame(control)
         identified_grant = "acceptance_mode" in grant
@@ -17962,6 +17970,8 @@ def _await_worker_activation(
         }
         if identified_grant:
             accepted["activation_id"] = grant["activation_id"]
+        if retained_peer is not None:
+            retained_peer.verify()
         try:
             _send_activation_frame(control, accepted)
         except OSError:
@@ -17973,7 +17983,11 @@ def _await_worker_activation(
     except (OSError, socket.timeout) as exc:
         raise HostError("parked activation channel failed") from exc
     finally:
-        control.close()
+        try:
+            if retained_peer is not None:
+                retained_peer.close()
+        finally:
+            control.close()
 
 
 def _await_worker_activation_socket(

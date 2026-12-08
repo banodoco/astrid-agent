@@ -922,6 +922,43 @@ class AuthenticatedCleanupActor:
     @classmethod
     def private_peer(cls, channel: socket.socket,
                      *, identity_provider: Callable[[int], Mapping[str, object] | None] | None = None) -> AuthenticatedCleanupActor:
+        if sys.platform == "win32":
+            from runtime_protocol import process_binding
+            from runtime_protocol.errors import ConflictError
+
+            try:
+                retained = process_binding.retain_peer(channel)
+            except (process_binding.ProcessBindingError, ConflictError, OSError) as exc:
+                raise CustodyError(str(exc)) from exc
+            try:
+                def verified_token():
+                    try:
+                        return retained.verify()
+                    except (process_binding.ProcessBindingError, ConflictError, OSError) as exc:
+                        raise CustodyError(str(exc)) from exc
+
+                def original_identity(pid):
+                    verified_token()
+                    observed = retained.identity
+                    if pid != observed["pid"]:
+                        raise CustodyError("cleanup actor differs from original retained peer")
+                    return observed
+
+                # Socket adoption already captured the original Runtime handle.
+                # Never replace it with a new process reference opened by PID.
+                actor = cls(verified_token, identity_provider or original_identity)
+                try:
+                    retained.verify(actor._pinned)
+                except (process_binding.ProcessBindingError, ConflictError, OSError) as exc:
+                    raise CustodyError(str(exc)) from exc
+                actor._native_close = weakref.finalize(actor, retained.close)
+                return actor
+            except BaseException as error:
+                try:
+                    retained.close()
+                except BaseException as close_error:
+                    error.add_note(f"native peer close also failed: {close_error}")
+                raise
         if not sys.platform.startswith("linux"):
             return cls(lambda: _peer_token(channel), identity_provider or default_process_identity)
         retained = _linux_binding_call("retain_peer", channel)
