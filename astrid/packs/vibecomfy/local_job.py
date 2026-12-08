@@ -528,11 +528,7 @@ def run_named_entry(described: dict[str, Any], named: str, inputs: dict[str, Any
                 import zipfile
 
                 from astrid.packs.vibecomfy.asset_manifest import build_asset_manifest
-                if named == "h3":
-                    from astrid.packs.h3_av.shared.stages import source_asset_lineage
-                    lineage = source_asset_lineage(built.get("plan") or {})
-                else:
-                    lineage = None
+                lineage = getattr(built.get("transport"), "lineage", None) if named == "h3" else None
                 binding_types = {name: row["binding_type"] for name, row in admitted_assets.items()
                                  if "binding_type" in row} if named == "h3" and execution_context is not None else {}
                 asset_manifest = build_asset_manifest(assets, lineage=lineage, binding_types=binding_types)

@@ -333,8 +333,7 @@ def build(inputs, files, out, *, engine=None, check_runtime=False, publish_sourc
         for record in resolved.manifest["assets"]:
             target = work / "managed" / record["member"]
             if "binding_type" in record:
-                lineage[record["binding"]] = {"kind": "typed_input", "binding_type": record["binding_type"],
-                                              "sha256": record["sha256"], "size": record["size"]}
+                lineage[record["binding"]] = dict(record["lineage"])
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(resolved.members[record["member"]])
             assets[record["binding"]] = target

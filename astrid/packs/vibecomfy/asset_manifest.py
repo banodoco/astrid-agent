@@ -15,7 +15,7 @@ import re
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 from astrid.core.path_utils import is_network_share_path
 
@@ -179,6 +179,25 @@ def build_asset_manifest(
             "workflow_inputs": dict(workflow_inputs or {}),
         }
     )
+
+
+def require_asset_placement(placement: str, records: Iterable[Mapping[str, Any]]) -> None:
+    """Attached Comfy servers cannot consume a worker-local library file."""
+    if placement not in {"attached", "local_server"}:
+        return
+    from astrid.core.generation.engine_contracts import UnsupportedPlacement
+
+    for record in records:
+        wire = record.get("binding_type") if isinstance(record, Mapping) else None
+        if wire is None:
+            continue
+        origin = record.get("lineage", record)
+        if wire == "AUDIO" and isinstance(origin, Mapping) and origin.get("source_kind") == "audio":
+            continue
+        raise UnsupportedPlacement(
+            f"local_server (attached) placement, asset kind {wire}: "
+            "attached-server delivery of library assets is not supported"
+        )
 
 
 def execution_asset_identity(record: Mapping[str, Any]) -> dict[str, Any]:

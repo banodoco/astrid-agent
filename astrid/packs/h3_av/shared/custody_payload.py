@@ -252,6 +252,22 @@ def build_payload(state: Mapping[str, Any], compilation: Mapping[str, Any], *,
     # It may be added at controller publication or worker restoration; neither
     # its presence nor its filename may change the compilation's authority.
     prepared = {key: value for key, value in preparation.items() if key != "managed_source"}
+    selected = preparation["job"]["contribution_snapshot"]["document"].get("asset_bindings", {})
+    if any(receipt["kind"] == "library" for receipt in selected.values()):
+        occurrences = {row["occurrence"]: row for row in preparation["occurrence_bindings"]}
+        prepared_assets = {row["asset"]: row for row in assets if row.get("status") == "resolved"}
+        measurements = []
+        for measurement in prepared["conditioning_measurements"]:
+            occurrence = occurrences.get(measurement["occurrence"])
+            asset = prepared_assets.get(occurrence["prepared_asset"]) if occurrence else None
+            if (asset is None or asset["sha256"] != occurrence["prepared_sha256"]
+                    or measurement.get("bound_file") != asset["path"]):
+                raise ValueError("H3 conditioning measurement differs from its admitted prepared file")
+            # verify_file checked the bytes above. Preserve the occurrence's file identity
+            # across controller and worker directories without sealing a machine-local path.
+            measurements.append({**measurement, "bound_file": {
+                key: asset[key] for key in ("asset", "sha256", "size")}})
+        prepared["conditioning_measurements"] = measurements
     if "input_assets" in prepared:
         staged = []
         conform = preparation.get("source_conform") or {}

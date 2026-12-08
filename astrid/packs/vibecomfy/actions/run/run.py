@@ -39,6 +39,7 @@ from astrid.packs.vibecomfy.asset_manifest import (  # noqa: E402
     AssetManifestError,
     ResolvedAssetManifest,
     read_archive,
+    require_asset_placement,
     resolve_inputs,
 )
 from astrid.packs.vibecomfy.shared.bundle_inputs import (  # noqa: E402
@@ -165,14 +166,16 @@ def _stage_managed_asset_manifest(
     *,
     readiness_profile: dict[str, Any] | None,
     output_root: Path,
+    placement: str = "managed",
 ) -> ResolvedAssetManifest:
     """Verify and stage one canonical managed-asset/input manifest."""
 
-    input_directory = _source_video_input_directory(readiness_profile, output_root)
     try:
         resolved = read_archive(archive_path)
     except AssetManifestError as exc:
         raise AstridValueError(str(exc)) from exc
+    require_asset_placement(placement, resolved.manifest["assets"])
+    input_directory = _source_video_input_directory(readiness_profile, output_root)
     for record in resolved.manifest["assets"]:
         member = str(record["member"])
         data = resolved.members[member]
@@ -985,6 +988,7 @@ def _run_and_settle(
             managed_assets,
             readiness_profile=readiness_profile,
             output_root=output_root,
+            placement="local_server" if comfy_url and prepared is None else "managed",
         )
         try:
             workflow_input_bindings = resolve_inputs(

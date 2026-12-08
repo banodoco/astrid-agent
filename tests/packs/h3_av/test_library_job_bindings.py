@@ -200,6 +200,67 @@ def test_worker_rebuilds_from_admitted_archive_after_uninstall(tmp_path, toy_inp
                   archived_bindings=archive, execution_context=context)
     assert worker["transport"].build_commitment == proposal
 
+    if with_audio:
+        from astrid.packs.h3_av.shared.custody_payload import build_payload
+        from astrid.packs.h3_av.shared.stages import load_build_state
+
+        root = tmp_path / "worker/h3"
+        state = load_build_state(root, execution_context=context)
+        compilation = json.loads((root / "retained-compilation/compilation.json").read_text())
+        preparation = state["preparation"]
+        audio = next(row for row in preparation["assets"] if row["asset"] == "track")
+        payload = build_payload(state, compilation)
+        measurement, = payload["resolved_job"]["preparation"]["conditioning_measurements"]
+        assert measurement["bound_file"] == {key: audio[key] for key in ("asset", "sha256", "size")}
+        duplicate = tmp_path / "different.wav"
+        shutil.copyfile(audio["path"], duplicate)
+        preparation["conditioning_measurements"][0]["bound_file"] = str(duplicate)
+        with pytest.raises(ValueError, match="differs from its admitted prepared file"):
+            build_payload(state, compilation)
+
+
+def test_attached_placement_refuses_library_before_claim(tmp_path, toy_inputs, monkeypatch):
+    from astrid.core.generation.engine_contracts import UnsupportedPlacement
+    from astrid.packs.vibecomfy.asset_manifest import require_asset_placement
+
+    job, preparation = _admit(_audio_job(tmp_path), toy_inputs.inputs, tmp_path)
+    compiled = compile_job(job, preparation, tmp_path / "compiled")
+    archive = compiled["managed_assets"]
+    rows = archive["manifest"]["assets"]
+    lineage = [row["lineage"] for row in rows]
+    error = "local_server .*asset kind PALETTE: attached-server delivery of library assets is not supported"
+    with pytest.raises(UnsupportedPlacement, match=error) as refused:
+        require_asset_placement("attached", lineage)
+    assert refused.value.code == "unsupported_placement"
+    require_asset_placement("managed", rows)
+    # A library can itself declare AUDIO; only an occurrence uses the normal audio upload.
+    with pytest.raises(UnsupportedPlacement, match="asset kind AUDIO"):
+        require_asset_placement("attached", [{"source_kind": "library", "binding_type": "AUDIO"}])
+    require_asset_placement("attached", [row for row in rows if row.get("binding_type") != "PALETTE"])
+    with pytest.raises(UnsupportedPlacement, match=error):
+        _stage_managed_asset_manifest(archive["path"], readiness_profile=None,
+                                      output_root=tmp_path / "worker", placement="local_server")
+    assert not (tmp_path / "worker/engine-input").exists()
+
+    from astrid.packs.vibecomfy import invocation_preflight
+    from astrid.sdk.remote import _vibecomfy_invocation_preflight
+
+    # Feed the exact archive to the public submission preflight via immutable object IDs.
+    # A refused placement must never reach engine preflight or its attached endpoint.
+    objects, inputs = {}, {"comfy_url": "http://127.0.0.1:8188"}
+    files = {key: compiled["workflow"][filename]["path"] for key, filename in (
+        ("python", "workflow.py"), ("companion", "workflow.vibe.json"), ("source", "source.json"))}
+    for key, file in {**files, "managed_assets": archive["path"]}.items():
+        data = Path(file).read_bytes()
+        digest = "sha256:" + hashlib.sha256(data).hexdigest()
+        inputs[key] = {"object_id": digest, "filename": Path(file).name}
+        objects[digest] = data
+    monkeypatch.setattr(invocation_preflight, "preflight_invocation",
+                        lambda *a, **kw: pytest.fail("attached PALETTE reached engine preflight"))
+    with pytest.raises(UnsupportedPlacement, match=error):
+        _vibecomfy_invocation_preflight(SimpleNamespace(get_object=objects.__getitem__),
+                                        {"inputs": inputs}, strict=True)
+
 
 def test_controller_inspects_selected_audio_occurrence_as_a_project_media_dependency(tmp_path):
     from astrid.core.generation import entries

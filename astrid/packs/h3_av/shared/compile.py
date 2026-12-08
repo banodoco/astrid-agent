@@ -1913,13 +1913,14 @@ def _validate_snapshot_graph(snapshot: Any, graph: Any) -> None:
 
 def _add_typed_bindings(path: Path, previous: Any,
                        paths: Mapping[str, Path], identities: Mapping[str, Mapping[str, Any]],
-                       workflow_inputs: Mapping[str, Any]) -> dict[str, Any]:
+                       workflow_inputs: Mapping[str, Any], receipts: Mapping[str, Any]) -> dict[str, Any]:
     """Append checked files to a job's verified archive, preserving original members."""
     import tempfile
     import zipfile
 
-    types = {name: identity["binding_type"] for name, identity in identities.items()}
-    manifest = facts().build_asset_manifest(paths, binding_types=types)
+    lineage = {name: {"kind": "typed_input", "source_kind": receipts[name]["kind"], **identity}
+               for name, identity in identities.items()}
+    manifest = facts().build_asset_manifest(paths, lineage=lineage)
     records = manifest["assets"]
     members = dict(previous.members) if previous else {}
     inputs = dict(workflow_inputs)
@@ -1989,7 +1990,8 @@ def _bind_snapshot_files(manifest, snapshot, assets, assembly, destination):
     if paths:
         path = destination / 'managed-assets.zip'
         previous = facts().read_archive(manifest['managed_assets']['path']) if 'managed_assets' in manifest else None
-        archive = _add_typed_bindings(path, previous, paths, identities, manifest['workflow_inputs'])
+        archive = _add_typed_bindings(path, previous, paths, identities, manifest['workflow_inputs'],
+                                      snapshot.document['asset_bindings'])
         manifest['managed_assets'] = {'path': str(path), 'manifest': archive, 'sha256': _sha256(path)}
         manifest['workflow_inputs'] = archive['workflow_inputs']
 
