@@ -17324,11 +17324,11 @@ class LocalExecutionPreparation:
         if descriptor < 3:
             raise HostError("local host-control descriptor is invalid")
         def serve():
-            control = None
+            control = None if sys.platform == "win32" else socket.socket(fileno=descriptor)
             actor = None
             try:
-                control = (platform.handoff_adopt_socket(descriptor) if sys.platform == "win32"
-                           else socket.socket(fileno=descriptor))
+                if sys.platform == "win32":
+                    control = platform.handoff_adopt_socket(descriptor)
                 from astrid.core.execution import custody_broker as custody_module
 
                 # This is the retained Runtime relay -> host channel. It does
