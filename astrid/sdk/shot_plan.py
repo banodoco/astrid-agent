@@ -661,11 +661,77 @@ def _approval_updates(shot: Mapping[str, Any], plan: Mapping[str, Any], *,
             if clip.get("status") != ("output" if cid == selected else "draft")]
 
 
+def _stage_requested_takes(bundle, sid, takes, allocated, *, working=None, selections=None):
+    """Check exact shot-local bindings; stage only newly allocated clips in the commit."""
+    shot = bundle["shots"][sid]
+    clips = (shot.get("internal_timeline") or {}).get("clips", [])
+    current = read_plan(shot)
+    recorded = current.get("takes", []) if isinstance(current, Mapping) else []
+    pending = []
+    for take in takes:
+        cid = take["clip"]
+        matches = [clip for clip in clips if clip.get("id") == cid]
+        if cid not in allocated:
+            if len(matches) != 1:
+                raise ShotPlanError(f"take clip {cid!r} is missing or ambiguous in this shot")
+            continue
+        prior = [row for row in recorded if row.get("clip") == cid]
+        if prior:
+            if prior != [take] or len(matches) != 1:
+                raise ShotPlanError(f"take clip {cid!r} differs from its recorded placement")
+        elif matches:
+            raise ShotPlanError(f"new take clip {cid!r} already exists without its record")
+        else:
+            pending.append(take)
+    if working is None:
+        return bool(pending)
+
+    from astrid.sdk.pagination import paged_rows
+    from astrid.sdk.timeline_media_replacement import _plain
+
+    transport = working.session.client._remote._transport
+    project = working.session.project_id
+    for take in pending:
+        cid = take["clip"]
+        if cid not in selections:
+            # Generation and media are exact catalog constraints, not guesses
+            # about a run's first output. Multiple variants require a media ID.
+            generations = paged_rows(transport.list_generations, project)
+            if generations is None:
+                raise ShotPlanError("could not read the project's generation catalog")
+            matches = []
+            for generation in generations:
+                gid = generation["generation_id"]
+                if take.get("generation") and gid != take["generation"]:
+                    continue
+                variants = paged_rows(transport.list_variants, gid)
+                if variants is None:
+                    raise ShotPlanError(f"could not read variants of generation {gid!r}")
+                for variant in variants:
+                    if not variant.get("object_id") or (take.get("media") and variant["object_id"] != take["media"]):
+                        continue
+                    matches.append((gid, variant["variant_id"], variant["object_id"]))
+            if len(matches) != 1:
+                raise ShotPlanError("take needs one exact project catalog variant; give its generation and media IDs")
+            gid, vid, digest = matches[0]
+            pin = _plain(transport.get_project_media_selection(project, {
+                "asset": vid, "generation_id": gid, "variant_id": vid}))
+            if not isinstance(pin, Mapping) or any(pin.get(k) != v for k, v in (
+                    ("generation_id", gid), ("variant_id", vid), ("object_id", digest), ("asset", vid))):
+                raise ShotPlanError("take catalog selection changed its identity")
+            # Retain this immutable selection through guarded callback reruns.
+            selections[cid] = pin
+        working.add_shot_material(sid, selections[cid], status="draft", at=0,
+                                  range=take.get("range"), id=cid)
+    return bool(pending)
+
+
 def set_plan(client: Any, project: str, timeline: str, shot: str, *, patch: Mapping[str, Any] | None = None,
              replace: bool = False, unset: Sequence[str] = (), add_takes: Sequence[Mapping[str, Any]] = (),
              message: str | None = None, idempotency_key: str | None = None, outbox_path: Any = None,
-             approve_take: str | None = None):
-    """Merge a change into one shot's plan and commit approval with its clip statuses."""
+             approve_take: str | None = None, place_takes: bool = False):
+    """Merge a shot plan; CLI --add-take requests native placement for records without a clip."""
+    allocated: set[str] = set()
     try:
         if approve_take is not None:
             if patch and patch.get("status", "approved") != "approved" or "status" in unset:
@@ -674,14 +740,29 @@ def set_plan(client: Any, project: str, timeline: str, shot: str, *, patch: Mapp
         if patch:
             patch = canonical_plan_media(client, project, patch)
         takes = canonical_plan_media(client, project, {"takes": list(add_takes)})["takes"]
+        if place_takes:
+            idempotency_key = idempotency_key or f"shot-plan-{uuid.uuid4().hex}"
+            for index, take in enumerate(takes):
+                if isinstance(take, dict) and "clip" not in take:
+                    cid = "clip-" + uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(
+                        [project, timeline, shot, idempotency_key, index])).hex
+                    take["clip"] = cid
+                    allocated.add(cid)
     except ShotPlanError as exc:
         return _failure("validation_error", f"shot {shot}: {exc}", {"shot": shot})
 
     def apply(current: Any) -> dict[str, Any]:
-        return merge_plan(current, patch, replace=replace, unset=unset, add_takes=takes)
+        # A retry with the same key can already have landed. Only automatically
+        # allocated records are deduplicated; explicit append validation stays.
+        existing = current.get("takes", []) if isinstance(current, Mapping) else []
+        append = [take for take in takes if not (
+            isinstance(take, Mapping) and take.get("clip") in allocated and take in existing
+            and not replace and "takes" not in (patch or {}) and "takes" not in unset)]
+        return merge_plan(current, patch, replace=replace, unset=unset, add_takes=append)
 
     return _write_plan(client, project, timeline, shot, apply, "set", message, idempotency_key, outbox_path,
-                       approve_take=approve_take, explicit=bool(patch and patch.get("status") == "approved"))
+                       approve_take=approve_take, explicit=bool(patch and patch.get("status") == "approved"),
+                       requested_takes=takes if place_takes else (), allocated=allocated)
 
 
 def _converted_plan(current: Any) -> dict[str, Any]:
@@ -720,7 +801,8 @@ def convert_plan(client: Any, project: str, timeline: str, shot: str, *,
 
 def _write_plan(client: Any, project: str, timeline: str, shot: str, transform: Callable[[Any], dict[str, Any]], verb: str,
                 message: str | None, idempotency_key: str | None, outbox_path: Any, *,
-                approve_take: str | None = None, explicit: bool = False):
+                approve_take: str | None = None, explicit: bool = False,
+                requested_takes=(), allocated=()):
     from astrid.sdk.contracts import DomainResult
     from astrid.sdk.timeline import Timeline, TimelineEditError
 
@@ -729,8 +811,11 @@ def _write_plan(client: Any, project: str, timeline: str, shot: str, transform: 
         sid = resolve_shot(bundle, shot)
         current = read_plan(bundle["shots"][sid])
         preview = transform(current)
+        pending = _stage_requested_takes(bundle, sid, requested_takes, allocated) if requested_takes else False
+        # The new clip identities cannot be approved against the old snapshot.
+        # All of TS-17's checks run against the staged bundle below instead.
         updates = (_approval_updates(bundle["shots"][sid], preview, selected=approve_take, explicit=explicit)
-                   if verb == "set" else [])
+                   if verb == "set" and not pending else [])
     except ShotPlanError as exc:
         return _failure("validation_error", f"shot {shot}: {exc}", {"shot": shot})
 
@@ -738,27 +823,33 @@ def _write_plan(client: Any, project: str, timeline: str, shot: str, transform: 
         return DomainResult.success({"shot_id": sid, "revision_id": revision, "label": None,
                                      "unchanged": True, "plan": plan})
 
-    if preview == current and not updates:
+    no_change = preview == current and not updates and not pending
+    if no_change and not allocated:
         return unchanged(preview, (bundle.get("base_parent") or {}).get("revision_id"))
 
     written: dict[str, Any] = {}
+    selections: dict[str, Any] = {}
 
     def edit(t: Any) -> None:
         if sid not in (t.bundle.get("shots") or {}):
             raise _ShotGone(f"shot {sid} is no longer on timeline {timeline!r} (it changed while the plan "
                             "was being written)")
+        current = read_plan(t.bundle["shots"][sid])
+        plan = transform(current)
+        staged = (_stage_requested_takes(t.bundle, sid, requested_takes, allocated,
+                                         working=t, selections=selections) if requested_takes else False)
+        updates = (_approval_updates(t.bundle["shots"][sid], plan, selected=approve_take, explicit=explicit)
+                   if verb == "set" else [])
+        if current == plan and not updates and not staged:
+            raise _PlanUnchanged(plan, (t.bundle.get("base_parent") or {}).get("revision_id"))
+        for clip, status in updates:
+            clip["status"] = status
+        # Native staging replaces the bundle; obtain metadata from the new
+        # working image, never from a pre-placement reference.
         payload = t.bundle["shots"][sid].setdefault("payload", {})
         metadata = payload.get("metadata")
         if not isinstance(metadata, dict):
             metadata = payload["metadata"] = {}
-        current = metadata.get(PLAN_KEY)
-        plan = transform(current)
-        updates = (_approval_updates(t.bundle["shots"][sid], plan, selected=approve_take, explicit=explicit)
-                   if verb == "set" else [])
-        if current == plan and not updates:
-            raise _PlanUnchanged(plan, (t.bundle.get("base_parent") or {}).get("revision_id"))
-        for clip, status in updates:
-            clip["status"] = status
         metadata[PLAN_KEY] = plan
         written.clear()
         written.update(plan)
@@ -798,6 +889,13 @@ def _write_plan(client: Any, project: str, timeline: str, shot: str, transform: 
                         {"shot": sid, "dropped_saved_edits": dropped})
     data = result.get("data") if isinstance(result, Mapping) else None
     revision = data.get("accepted_revision_id") if isinstance(data, Mapping) else None
+    if allocated and not written:
+        # A durable replay can acknowledge the original request without
+        # executing its callback. Report the accepted plan, not an empty dict.
+        if no_change:
+            return unchanged(preview, (bundle.get("base_parent") or {}).get("revision_id"))
+        from astrid.sdk.timeline.commit import bundle_from_document
+        written = read_plan(bundle_from_document(data["canonical_document"])["shots"][sid])
     return DomainResult.success({"shot_id": sid, "revision_id": revision, "label": label,
                                  "idempotency_key": key, "plan": json.loads(json.dumps(written))})
 

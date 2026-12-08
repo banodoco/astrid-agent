@@ -20,6 +20,7 @@ Verbs (one SDK call each):
 - ``text list/show/set`` — read immutable shot text and edit it with expected-head protection;
 - ``plan set/show/list/convert`` — the per-shot plan at ``payload.metadata.plan`` on a timeline's
   shots (:mod:`astrid.sdk.shot_plan`): validated, merged, committed as a timeline revision;
+- ``place`` — place verified previs/guide media in a timeline shot's dedicated child lane;
 
 - ``list`` — ``client.shots.list(project)`` (sort_key, then id order);
 - ``show`` — ``client.shots.show(project, shot_id)`` (ordered items, media ids,
@@ -199,7 +200,8 @@ def _cmd_plan_set(parsed: argparse.Namespace) -> int:
     return print_result(shot_plan.set_plan(
         parsed.client, parsed.project, parsed.timeline, parsed.shot, patch=patch, replace=parsed.replace,
         unset=parsed.unset or (), add_takes=takes, message=parsed.message,
-        idempotency_key=parsed.idempotency_key, approve_take=parsed.approve_take), as_json=parsed.json)
+        idempotency_key=parsed.idempotency_key, approve_take=parsed.approve_take,
+        place_takes=bool(takes)), as_json=parsed.json)
 
 
 def _cmd_plan_show(parsed: argparse.Namespace) -> int:
@@ -258,13 +260,41 @@ def _configure_plan(subparser: argparse.ArgumentParser) -> None:
         command.add_argument("--unset", action="append", default=None, metavar="FIELD",
                              help="Remove a whole field, for example inputs or steps (repeatable).")
         command.add_argument("--add-take", dest="add_take", action="append", type=_parse_json_object, default=None,
-                             metavar="JSON", help='Append a take: \'{"generation": "...", "media": "...", "clip": "...", "note": "..."}\'.')
+                             metavar="JSON", help='Place and record a draft take: \'{"generation": "...", "media": "...", "note": "..."}\'. '
+                             'Give an explicit "clip" only to bind an existing clip in this shot.')
         command.add_argument("--approve-take", metavar="CLIP",
                              help="Approve this recorded take clip and demote other takes in the same commit.")
         command.add_argument("--replace", action="store_true", default=False,
                              help="Replace the whole plan instead of merging into it.")
         command.add_argument("--message", default=None, help="Revision label (default: Plan shot <name>).")
         _add_idempotency_key(command)
+
+
+def _cmd_place(parsed: argparse.Namespace) -> int:
+    from astrid.sdk.timeline import Timeline
+
+    return print_result(Timeline.place_shot_material(
+        parsed.client, parsed.project, parsed.timeline, parsed.shot, parsed.media,
+        status=parsed.status, at=parsed.at, hold=parsed.hold, range=parsed.range,
+        id=parsed.clip_id, key=parsed.idempotency_key), as_json=parsed.json)
+
+
+def _configure_place(subparser: argparse.ArgumentParser) -> None:
+    _add_project_arg(subparser)
+    subparser.add_argument("--timeline", required=True, help="Timeline id or name.")
+    subparser.add_argument("shot", help="Shot id, occurrence id or exact shot name.")
+    subparser.add_argument("--media", required=True, help="Local media file or exact project media handle.")
+    subparser.add_argument("--status", choices=("previs", "guide"), required=True,
+                           help="Place on the shot's dedicated non-rendering lane.")
+    subparser.add_argument("--at", type=float, default=0, help="Shot-local seconds (default: 0).")
+    window = subparser.add_mutually_exclusive_group()
+    window.add_argument("--hold", type=float, help="Duration in seconds.")
+    window.add_argument("--range", nargs=2, type=float, metavar=("START", "END"),
+                        help="Source window in seconds.")
+    subparser.add_argument("--clip-id", help="Reserve a raw clip ID.")
+    _add_idempotency_key(subparser)
+    _add_json_flag(subparser)
+    subparser.set_defaults(handler=_cmd_place)
 
 
 def _cmd_show(parsed: argparse.Namespace) -> int:
@@ -408,6 +438,8 @@ COMMANDS: tuple[CommandSpec, ...] = (
     CommandSpec("text", help="Read or update canonical shot narration, prompts, and transcripts.", configure=_configure_text),
     CommandSpec("plan", help="Set, show, list, or convert per-shot plans (metadata.plan) on a timeline's shots.",
                 configure=_configure_plan),
+    CommandSpec("place", help="Place previs or guide media on a shot's dedicated child lane.",
+                configure=_configure_place),
     CommandSpec(
         "list",
         help="List every shot in a project (sort_key, then id order).",
@@ -444,13 +476,13 @@ COMMANDS: tuple[CommandSpec, ...] = (
 def build_parser(client: Any) -> argparse.ArgumentParser:
     """Build the nested ``timelines shots`` product parser stamped with *client*.
 
-    The eight verbs above are registered: no aliases and no top-level
+    The verbs above are registered: no aliases and no top-level
     exposure — this parser is only reachable beneath the timelines family.
     """
     parser = argparse.ArgumentParser(
         prog="astrid timelines shots",
         description=(
-            "Project-level reusable shots: text/plan/list/create/show/add/remove/reorder "
+            "Project-level reusable shots: text/plan/place/list/create/show/add/remove/reorder "
             "(nested product family)."
         ),
     )
