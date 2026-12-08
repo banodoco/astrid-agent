@@ -1919,6 +1919,91 @@ def _validate_snapshot_graph(snapshot: Any, graph: Any) -> None:
     _identity_equal('graph worker pins', native['runtime'], graph.metadata['requirements']['runtime'])
 
 
+def _add_typed_bindings(path: Path, previous: Any,
+                       paths: Mapping[str, Path], identities: Mapping[str, Mapping[str, Any]],
+                       workflow_inputs: Mapping[str, Any], receipts: Mapping[str, Any]) -> dict[str, Any]:
+    """Append checked files to a job's verified archive, preserving original members."""
+    import tempfile
+    import zipfile
+
+    lineage = {name: {"kind": "typed_input", "source_kind": receipts[name]["kind"], **identity}
+               for name, identity in identities.items()}
+    manifest = facts().build_asset_manifest(paths, lineage=lineage)
+    records = manifest["assets"]
+    members = dict(previous.members) if previous else {}
+    inputs = dict(workflow_inputs)
+    for record in records:
+        name, member = record["binding"], record["member"]
+        if name in inputs or any(record[k] != v for k, v in identities[name].items()):
+            raise CompilationError(f"typed binding {name} differs from its admitted identity")
+        data = paths[name].read_bytes()
+        if len(data) != record["size"] or hashlib.sha256(data).hexdigest() != record["sha256"]:
+            raise CompilationError(f"typed binding {name} changed during packaging")
+        if member in members and members[member] != data:
+            raise CompilationError(f"typed binding {name} collides with an archive member")
+        members[member] = data
+        inputs[name] = PurePosixPath(member).name
+    manifest = {**(previous.manifest if previous else manifest),
+        "assets": [*(previous.manifest["assets"] if previous else []), *records], "workflow_inputs": inputs}
+    content = json.dumps(manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    with tempfile.TemporaryDirectory(dir=path.parent) as scratch:
+        temp = Path(scratch) / "managed-assets.zip"
+        with zipfile.ZipFile(temp, "w") as archive:
+            for name, data in [("manifest.json", content), *sorted(members.items())]:
+                info = zipfile.ZipInfo(name)
+                info.external_attr = 0o100600 << 16
+                archive.writestr(info, data)
+        facts().read_archive(temp)
+        temp.replace(path)
+    return manifest
+
+
+def _bind_snapshot_files(manifest, snapshot, assets, assembly, destination):
+    import tempfile
+    import wave
+    from .compose import _decode_exact_pcm
+
+    paths, identities = {}, {}
+    for name, receipt in snapshot.document.get('asset_bindings', {}).items():
+        source_id = receipt['asset'] if receipt['kind'] == 'audio' else name
+        path = assets.get(source_id)
+        if path is None or path.stat().st_size != receipt['size'] or _sha256(path) != receipt['sha256']:
+            raise CompilationError(f'{name}: prepared file differs from its admitted asset')
+        digest, size = receipt['sha256'], receipt['size']
+        if receipt['kind'] == 'audio':
+            # Probe and decode one private, verified copy even if the original media changes.
+            with tempfile.TemporaryDirectory(dir=destination) as scratch:
+                isolated = Path(scratch) / 'source'
+                shutil.copyfile(path, isolated)
+                if _sha256(isolated) != digest or isolated.stat().st_size != size:
+                    raise CompilationError(f'{name}: audio changed before decoding')
+                pcm, channels = _decode_exact_pcm(isolated, model_context=True)
+            first, end = receipt['source_samples']
+            if end * channels * 2 > len(pcm):
+                raise CompilationError(f'{name}: selected audio range exceeds verified samples')
+            target = destination / (name + '.wav')
+            with wave.open(str(target), 'wb') as out:
+                out.setparams((channels, 2, 48000, 0, 'NONE', 'not compressed'))
+                for frame in assembly['frame_map']:
+                    start = first + (frame - receipt['clip_frame']) * 2000
+                    block = bytearray(2000 * channels * 2)
+                    lo, hi = max(start, first), min(start + 2000, end)
+                    if hi > lo:
+                        block[(lo-start)*channels*2:(hi-start)*channels*2] = pcm[lo*channels*2:hi*channels*2]
+                    out.writeframesraw(block)
+            path = target
+            digest, size = _sha256(path), path.stat().st_size
+        paths[name] = path
+        identities[name] = {'sha256': digest, 'size': size, 'binding_type': receipt['binding_type']}
+    if paths:
+        path = destination / 'managed-assets.zip'
+        previous = facts().read_archive(manifest['managed_assets']['path']) if 'managed_assets' in manifest else None
+        archive = _add_typed_bindings(path, previous, paths, identities, manifest['workflow_inputs'],
+                                      snapshot.document['asset_bindings'])
+        manifest['managed_assets'] = {'path': str(path), 'manifest': archive, 'sha256': _sha256(path)}
+        manifest['workflow_inputs'] = archive['workflow_inputs']
+
+
 def _seal_contribution_snapshot(manifest: dict[str, Any], snapshot: Any) -> dict[str, Any]:
     """Bind the existing admitted snapshot to every native compiler result."""
     from vibecomfy.cli_loader import load_workflow_any
@@ -2059,9 +2144,11 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
         raise CompilationError(label + str(exc)) from exc
     destination.mkdir(parents=True, exist_ok=True)
     if continuation and captured:
-        return _seal_contribution_snapshot(_compile_continuation_context(
+        manifest = _compile_continuation_context(
             request, assets, destination, settings=request.value["settings"], contribution_snapshot=snapshot,
-            socket_assembly=sockets, branches=job['branches']), snapshot)
+            socket_assembly=sockets, branches=job['branches'])
+        _bind_snapshot_files(manifest, snapshot, assets, sockets, destination)
+        return _seal_contribution_snapshot(manifest, snapshot)
     if adapters:
         # Preserve the admitted adapter's authored-control refusals before any
         # output artifact is built. Effective per-pass controls remain sealed.
@@ -2083,6 +2170,7 @@ def compile_job(job: Any, bindings: Mapping[str, Any], out_dir: str | Path) -> d
     _validate_snapshot_graph(snapshot, state["graph"])
     manifest = _lower_job_compose(state)
     manifest['socket_assembly'] = sockets
+    _bind_snapshot_files(manifest, snapshot, assets, sockets, destination)
     return _seal_contribution_snapshot(manifest, snapshot)
 
 

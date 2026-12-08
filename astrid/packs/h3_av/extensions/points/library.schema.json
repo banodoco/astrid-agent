@@ -74,7 +74,12 @@
             "minLength": 1
           },
           "metadata": {
-            "type": "object"
+            "type": "object",
+            "properties": {
+              "asset_type": {
+                "description": "For a selected binding this value must exactly match the provider-declared port type. Describe-only entries need no binding metadata."
+              }
+            }
           }
         }
       }

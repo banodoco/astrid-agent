@@ -224,7 +224,7 @@ def _seal_local_compilation(compilation, preparation, native_bindings, facts):
 
 
 def build(inputs, files, out, *, engine=None, check_runtime=False, publish_source=None, execution_context=None,
-          local_native_bindings=None):
+          local_native_bindings=None, archived_bindings=None):
     """Build the chosen trio, its bindings and media, and the controller transport."""
     # Source inspection checks its own tools during planning. Output composition
     # tools belong to execution, on the machine that will run after_outputs.
@@ -263,12 +263,24 @@ def build(inputs, files, out, *, engine=None, check_runtime=False, publish_sourc
         "h3.verification": "verify.json",
     }.items():
         run_logs.declare(work.parent, run_logs.LogDecl(name, "run", str(Path("h3") / relative)))
-    options = {"provider_inputs": _shared("contributions").host_provider_inputs(facts)}
+    contributions = _shared("contributions")
+    if archived_bindings is not None and execution_context is None:
+        raise ValueError("restoring typed input bytes requires an admitted build commitment")
+    if archived_bindings is not None:
+        provider_inputs = contributions.ArchivedBindings.from_archive(archived_bindings)
+    else:
+        provider_inputs = contributions.host_provider_inputs(facts)
+        if execution_context is not None:
+            from dataclasses import replace
+            provider_inputs = replace(provider_inputs, read_member=None)
+    options = {"provider_inputs": provider_inputs}
     if frozen_source is not None:
         options["frozen_source"] = frozen_source
     if publish_source is not None:
         options["publish_source"] = publish_source
     paths, preparation, compilation = stages.compile_stages(request, asset_map, work / "plan", **options)
+    if archived_bindings is not None:
+        provider_inputs.verify_execution_inputs(compilation["managed_assets"]["manifest"])
     if local_native_bindings is not None:
         _seal_local_compilation(compilation, preparation, local_native_bindings, facts)
     # Compile scratch can be moved or discarded after build. Retain the exact
@@ -314,11 +326,14 @@ def build(inputs, files, out, *, engine=None, check_runtime=False, publish_sourc
         source = str(target)
     # The archive also carries composition permissions, which stay in job custody.
     assets = {}
+    lineage = stages.source_asset_lineage(plan)
     reference_assets = {}
     if "managed_assets" in compilation:
         resolved = facts.read_archive(compilation["managed_assets"]["path"])
         for record in resolved.manifest["assets"]:
             target = work / "managed" / record["member"]
+            if "binding_type" in record:
+                lineage[record["binding"]] = dict(record["lineage"])
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(resolved.members[record["member"]])
             assets[record["binding"]] = target
@@ -357,8 +372,11 @@ def build(inputs, files, out, *, engine=None, check_runtime=False, publish_sourc
             remote = facts.remote_build_transport(
                 inputs=handoff["inputs"], descriptor=handoff["descriptor"],
                 idempotency={"h3_prepared_source": handoff["lineage"]})
+    typed = preparation["job"]["contribution_snapshot"]["document"].get("asset_bindings")
+    if typed:
+        lineage[min(typed)]["snapshot"] = preparation["job"]["contribution_snapshot"]
     transport = facts.build_transport(
-        lineage=stages.source_asset_lineage(plan), preflight_source_video=False, remote=remote,
+        lineage=lineage, preflight_source_video=False, remote=remote,
         build_commitment=commitment)
     # Discovery sees the authenticated graph, not a later read of the writable
     # execution copy. The worker separately compares that selected copy with

@@ -39,6 +39,7 @@ from astrid.packs.vibecomfy.asset_manifest import (  # noqa: E402
     AssetManifestError,
     ResolvedAssetManifest,
     read_archive,
+    require_asset_placement,
     resolve_inputs,
 )
 from astrid.packs.vibecomfy.shared.bundle_inputs import (  # noqa: E402
@@ -165,24 +166,27 @@ def _stage_managed_asset_manifest(
     *,
     readiness_profile: dict[str, Any] | None,
     output_root: Path,
+    placement: str = "managed",
 ) -> ResolvedAssetManifest:
     """Verify and stage one canonical managed-asset/input manifest."""
 
-    input_directory = _source_video_input_directory(readiness_profile, output_root)
     try:
         resolved = read_archive(archive_path)
     except AssetManifestError as exc:
         raise AstridValueError(str(exc)) from exc
+    require_asset_placement(placement, resolved.manifest["assets"])
+    input_directory = _source_video_input_directory(readiness_profile, output_root)
     for record in resolved.manifest["assets"]:
         member = str(record["member"])
         data = resolved.members[member]
         destination = input_directory / Path(member).name
-        if destination.exists() and (
-            destination.is_symlink() or destination.read_bytes() != data
-        ):
+        try:
+            with destination.open("xb") as stream:
+                stream.write(data)
+        except FileExistsError:
+            pass
+        if destination.is_symlink() or not destination.is_file() or destination.read_bytes() != data:
             raise AstridValueError(f"managed asset destination collision: {destination.name}")
-        if not destination.exists():
-            destination.write_bytes(data)
     # Local placements upload from engine-input later; record the digests
     # verified above so video/audio uploads can be checked against them.
     ledger = input_directory / ".managed-asset-digests.json"
@@ -984,6 +988,7 @@ def _run_and_settle(
             managed_assets,
             readiness_profile=readiness_profile,
             output_root=output_root,
+            placement="local_server" if comfy_url and prepared is None else "managed",
         )
         try:
             workflow_input_bindings = resolve_inputs(

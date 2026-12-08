@@ -1907,6 +1907,7 @@ class GenerationFacade:
         from astrid.core.generation import entries as workflow_entries
         from astrid.core.generation import settings as generation_settings
         from astrid.core.generation.workflows import BuildTransport, build_transport
+        from astrid.packs.vibecomfy.asset_manifest import require_asset_placement
         from astrid.packs.vibecomfy.production_engine import ProductionEngineError
         discovery = _discovery
         if discovery is None:
@@ -2168,6 +2169,7 @@ class GenerationFacade:
                                 candidate, build_inputs, job_dir, check_runtime=not dry_run and not is_remote_target,
                                 **build_options)
                             transport = build_transport(built)
+                            require_asset_placement(placement.kind, (transport.lineage or {}).values())
                             if transport.build_commitment is not None:
                                 from astrid.core.execution.build_commitment import (
                                     freeze_proposal_authority,

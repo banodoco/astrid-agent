@@ -9,6 +9,8 @@ import hashlib
 import json
 import math
 import re
+import shutil
+import tempfile
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -190,6 +192,13 @@ def validate_lowering_records(owner: str, fields: Mapping[str, Any]) -> None:
     validate_socket_data(fields.get('lowerings', ()), owner)
     validate_socket_data(fields.get('mask_claims', ()), owner)
     ports = fields.get('ports', {})
+    native_types = {'GRAPH', 'IMAGE', 'AUDIO', 'LATENT', 'CURVE', 'DATA', 'CONDITIONING',
+                    'CONDITIONING[]', 'MODEL', 'GUIDER', 'SAMPLER', 'SIGMAS', 'NOISE',
+                    'INT', 'FLOAT', 'STRING', 'BOOLEAN', 'MASK'}
+    asset_ports = {port for lowering in fields.get('lowerings', ()) for port, spec in lowering['inputs'].items()
+                   if 'admitted_asset' in spec and spec['expected_type'] == ports.get(port)}
+    if any(wire not in native_types and port not in asset_ports for port, wire in ports.items()):
+        raise ValueError(f'{owner}: custom port type requires a declared typed asset loader')
     parameters = fields.get('parameters_schema', {}).get('properties', {})
     identities = {(row['repository'], row['commit'], name)
                   for row in fields.get('nodes', ()) for name in row['classes']}
@@ -224,6 +233,19 @@ def validate_lowering_records(owner: str, fields: Mapping[str, Any]) -> None:
                 supplied.add(source)
                 if ports[port] != COMPILER_PORTS[source]:
                     raise ValueError(f'{label}.{port}: compiler source {source} has a different wire type')
+            elif 'admitted_asset' in binding or 'audio_occurrence' in binding:
+                parameter = binding.get('admitted_asset', binding.get('audio_occurrence'))
+                if parameter not in parameters or socket != 'model':
+                    raise ValueError(f'{label}.{port}: asset input requires a declared model socket parameter')
+                if 'admitted_asset' in binding:
+                    loader = binding['loader']
+                    if (loader['repository'], loader['commit'], loader['class']) not in identities:
+                        raise ValueError(f'{label}.{port}: asset loader is absent from the pinned node inventory')
+                    if (binding['expected_type'] != ports[port] or ports[port] in ('INT', 'FLOAT', 'BOOLEAN', 'STRING')
+                            or loader['input'].startswith('_') or loader['input'] == 'pass_raw'):
+                        raise ValueError(f'{label}.{port}: asset loader requires a matching typed port')
+                elif ports[port] != 'AUDIO':
+                    raise ValueError(f'{label}.{port}: audio occurrence requires an AUDIO port')
             elif 'parameter' in binding and binding['parameter'] not in parameters:
                 raise ValueError(f'{label}.{port}: parameter is not declared in parameters_schema.properties')
             elif 'value' in binding:
@@ -500,11 +522,14 @@ class ProviderInputs:
     available_requirements: tuple[str, ...] = ()
     admitted_actions: tuple[str, ...] = ()
     parameters: Mapping[str, Any] | None = None
+    libraries: tuple[Mapping[str, Any], ...] = ()
+    read_member: Callable[..., bytes] | None = None
 
     def __post_init__(self):
         for name in ('contributions', 'selected', 'used_kinds', 'available_requirements', 'admitted_actions'):
             object.__setattr__(self, name, tuple(getattr(self, name)))
         object.__setattr__(self, 'parameters', freeze(self.parameters or {}))
+        object.__setattr__(self, 'libraries', tuple(freeze(row) for row in self.libraries))
 
 
 def host_provider_inputs(engine: Any) -> ProviderInputs:
@@ -566,7 +591,9 @@ def host_provider_inputs(engine: Any) -> ProviderInputs:
                     requirements.update(f'{action}.{name}' for name in outputs
                                         if isinstance(name, str) and name)
 
+    libraries = host_library_inputs(engine)
     return ProviderInputs(contributions=tuple(providers), admitted_actions=tuple(sorted(actions)),
+                          libraries=libraries, read_member=getattr(engine, 'read_extension_member', None) if libraries else None,
                           available_requirements=tuple(sorted(requirements)))
 
 
@@ -664,20 +691,175 @@ def job_snapshot_facts(job: Mapping[str, Any]) -> tuple[dict[str, Any], list[str
              'sampling': job['sampling'], 'model': job['model']}, kinds, conditions)
 
 
+def _binding_key(owner: str, lowering: str, port: str) -> str:
+    identity = json.dumps([owner, lowering, port], separators=(',', ':')).encode()
+    return 'provider_asset_' + hashlib.sha256(identity).hexdigest()
+
+
+def _library_member(inputs, reference, wire):
+    if (not isinstance(reference, Mapping) or set(reference) != {'contribution', 'entry'}
+            or not isinstance(reference['contribution'], str) or not QUALIFIED.fullmatch(reference['contribution'])
+            or not isinstance(reference['entry'], str) or not re.fullmatch(r'[a-z][a-z0-9_-]*', reference['entry'])):
+        raise ValueError('library input requires a contribution ID and entry ID')
+    matches = [library for library in inputs.libraries if library['id'] == reference['contribution']]
+    if len(matches) != 1 or inputs.read_member is None:
+        raise ValueError('selected library is absent or ambiguous')
+    library = matches[0]
+    entry = library['fields']['entries'].get(reference['entry'])
+    if entry is None or entry['metadata'].get('asset_type') != wire:
+        raise ValueError('selected library entry is absent or has the wrong asset type')
+    provenance = library['provenance']
+    payload = inputs.read_member(library['point'], library['id'], provenance['group_identity'],
+                                 provenance['digest'], ('entries', reference['entry'], 'asset'))
+    if hashlib.sha256(payload).hexdigest() != entry['sha256']:
+        raise ValueError('selected library entry bytes differ from the declared SHA256')
+    return {'kind': 'library', **reference, 'provenance': provenance, 'binding_type': wire,
+            'sha256': entry['sha256'], 'size': len(payload)}, payload
+
+
+def _audio_reference(job, reference, occurrences, assets):
+    if not isinstance(reference, Mapping) or set(reference) not in ({'occurrence'}, {'asset'}):
+        raise ValueError('curve audio requires an explicit audio occurrence or asset ID')
+    key, name = next(iter(reference.items()))
+    if not isinstance(name, str) or not name:
+        raise ValueError('curve audio requires an explicit audio occurrence or asset ID')
+    rows = {row['occurrence']: row for row in (*job['conditioning'], *job['placed'], *job.get('guides', ()))
+            if row.get('modality') == 'audio'}
+    matches = [row for row in occurrences if row['occurrence'] in rows and
+               (row['asset'] == name if key == 'asset' else name in (row['occurrence'], rows[row['occurrence']]['id']))]
+    if len(matches) != 1:
+        raise ValueError('selected audio occurrence is absent, ambiguous or has the wrong type')
+    occurrence = matches[0]
+    asset = next((row for row in assets if row['asset'] == occurrence['asset']), None)
+    span = occurrence['tracks'].get('audio', {}).get('range')
+    if (not asset or asset.get('status') != 'resolved' or not span or not 0 <= span[0] < span[1]
+            or occurrence['sha256'] != asset['sha256']):
+        raise ValueError('selected audio occurrence has no verified audio range')
+    return {'kind': 'audio', 'binding_type': 'AUDIO', 'occurrence': occurrence['occurrence'],
+            'asset': occurrence['asset'], 'sha256': asset['sha256'], 'size': asset['size'],
+            'source_samples': list(span), 'clip_frame': occurrence.get('destination_frame') or 0}
+
+
+def _selected_bindings(snapshot, inputs, job, occurrences, assets):
+    records = {}
+    members = {}
+    selected = [p for p in inputs.contributions if p.id in snapshot.document['selected']]
+    for provider in selected:
+        parameters = resolve_provider_parameters(provider.id, provider.fields, inputs.parameters.get(provider.id, {}))
+        for row in provider.fields.get('lowerings', ()):
+            for port, spec in row['inputs'].items():
+                param = spec.get('admitted_asset', spec.get('audio_occurrence'))
+                if param is None:
+                    continue
+                binding = _binding_key(provider.id, row['id'], port)
+                if 'audio_occurrence' in spec:
+                    if param not in parameters:
+                        continue
+                    if any('loop' in p.fields.get('sockets', ()) for p in selected):
+                        raise ValueError('curve audio cannot bind a loop with its own arrangement')
+                    receipt = _audio_reference(job, parameters[param], occurrences, assets)
+                else:
+                    receipt, payload = _library_member(inputs, parameters.get(param), spec['expected_type'])
+                    members[binding] = payload
+                records[binding] = {**receipt, 'binding': binding}
+    return records, members
+
+
+def _prepare_library_members(records, members, out_dir, prepared_files):
+    if not members:
+        return
+    if prepared_files is None:
+        raise ValueError('selected library requires managed preparation storage')
+    if members.keys() & {row['asset'] for row in prepared_files}:
+        raise ValueError('selected library binding collides with an existing prepared asset')
+    if out_dir is not None:
+        Path(out_dir).mkdir(parents=True, exist_ok=True)
+    root = Path(tempfile.mkdtemp(prefix='provider-assets-', dir=out_dir))
+    rows = []
+    try:
+        for binding, payload in members.items():
+            path = root / binding
+            with path.open('xb') as stream:
+                stream.write(payload)
+            receipt = records[binding]
+            rows.append({'asset': binding, 'status': 'resolved', 'path': str(path),
+                         'size': receipt['size'], 'sha256': receipt['sha256']})
+    except OSError:
+        shutil.rmtree(root, ignore_errors=True)
+        raise
+    prepared_files.extend(rows)
+
+
+@dataclass(frozen=True)
+class ArchivedBindings:
+    """Rebuild input from a verified archive. The host checks the resulting build commitment."""
+    snapshot: ContributionSnapshot
+    members: Mapping[str, bytes]
+    execution_inputs: Mapping[str, Mapping[str, Any]]
+
+    def verify_execution_inputs(self, manifest):
+        rebuilt = {row['binding']: {key: row[key] for key in ('sha256', 'size', 'binding_type')}
+                   for row in manifest['assets'] if 'binding_type' in row}
+        if rebuilt != self.execution_inputs:
+            raise ValueError('rebuilt typed inputs differ from the managed archive')
+
+    @classmethod
+    def from_archive(cls, archive):
+        rows = {r['binding']: r for r in archive.manifest['assets'] if 'binding_type' in r}
+        if not rows:
+            return None
+        seals = [r['lineage']['snapshot'] for r in rows.values()
+                 if 'snapshot' in r.get('lineage', {})]
+        if len(seals) != 1:
+            raise ValueError('typed input archive requires one contribution snapshot')
+        snapshot = snapshot_from_job({'contribution_snapshot': seals[0]}, validate_facts=False)
+        receipts = snapshot.document.get('asset_bindings', {})
+        if set(rows) != set(receipts):
+            raise ValueError('typed input archive differs from the sealed binding inventory')
+        members = {}
+        for name, row in rows.items():
+            receipt = receipts[name]
+            if (not re.fullmatch(r'provider_asset_[0-9a-f]{64}', name) or receipt['binding'] != name
+                    or row['binding_type'] != receipt['binding_type']):
+                raise ValueError('typed input archive differs from the sealed binding identity')
+            if receipt['kind'] == 'library':
+                if any(row[k] != receipt[k] for k in ('sha256', 'size')):
+                    raise ValueError('typed library member differs from the sealed bytes')
+                members[name] = archive.members[row['member']]
+            elif receipt['kind'] != 'audio':
+                raise ValueError('typed input archive has an unknown receipt kind')
+        execution_inputs = {name: {key: row[key] for key in ('sha256', 'size', 'binding_type')}
+                            for name, row in rows.items()}
+        return cls(snapshot, members, execution_inputs)
+
+
 def snapshot_for_job(limits: Mapping[str, Any], job: Mapping[str, Any], inputs: ProviderInputs | None = None, *,
                      native_models: Sequence[Mapping[str, Any]] = (),
                      native_host_lock_identity: Mapping[str, Any] | None = None,
                      native_runtime: Mapping[str, Any] | None = None,
-                     native_workflow_sources: Mapping[str, str] | None = None) -> ContributionSnapshot:
+                     native_workflow_sources: Mapping[str, str] | None = None,
+                     occurrence_bindings=(), prepared_assets=(), out_dir=None, prepared_files=None) -> ContributionSnapshot:
+    if isinstance(inputs, ArchivedBindings):
+        validate_snapshot_job(inputs.snapshot, job)
+        _prepare_library_members(inputs.snapshot.document['asset_bindings'], inputs.members,
+                                 out_dir, prepared_files)
+        return inputs.snapshot
     inputs = inputs or ProviderInputs()
     facts, kinds, conditions = job_snapshot_facts(job)
     facts['parameters'] = inputs.parameters
-    return assemble_snapshot(limits, inputs.contributions, selected=inputs.selected,
+    snapshot = assemble_snapshot(limits, inputs.contributions, selected=inputs.selected,
         used_kinds=[*kinds, *inputs.used_kinds], job_facts=facts,
         available_requirements=inputs.available_requirements, admitted_actions=inputs.admitted_actions,
         requirement_conditions=conditions, native_models=native_models,
         native_host_lock_identity=native_host_lock_identity,
         native_runtime=native_runtime, native_workflow_sources=native_workflow_sources)
+    records, members = _selected_bindings(snapshot, inputs, job, occurrence_bindings, prepared_assets)
+    _prepare_library_members(records, members, out_dir, prepared_files)
+    if not records:
+        return snapshot
+    document = {**snapshot.as_dict(), 'asset_bindings': thaw(freeze(records))}
+    encoded = json.dumps(document, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
+    return ContributionSnapshot(document, hashlib.sha256(encoded).hexdigest())
 
 
 def snapshot_from_job(job: Mapping[str, Any], *, validate_facts: bool = True) -> ContributionSnapshot:

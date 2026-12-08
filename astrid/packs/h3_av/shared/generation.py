@@ -1026,6 +1026,7 @@ def prepare_socket_assembly(snapshot: Any, job: Mapping[str, Any], *,
     """Resolve admitted data once, without provider imports or re-admission."""
     from .contributions import (
         SOCKET_OUTPUTS,
+        _binding_key,
         resolve_provider_parameters,
         validate_lowering_records,
         validate_socket_data,
@@ -1081,6 +1082,17 @@ def prepare_socket_assembly(snapshot: Any, job: Mapping[str, Any], *,
                     arrangement=arrangement, path=f'{owner}.{record["id"]}')
             resolved = {}
             for port, binding in record['inputs'].items():
+                if 'admitted_asset' in binding or 'audio_occurrence' in binding:
+                    ident = _binding_key(owner, record['id'], port)
+                    receipt = document.get('asset_bindings', {}).get(ident)
+                    if 'audio_occurrence' in binding and binding['audio_occurrence'] not in parameters:
+                        continue
+                    if receipt is None or receipt['binding_type'] != fields['ports'][port]:
+                        raise ValueError(f'{owner}.{port}: admitted asset binding is missing or has the wrong type')
+                    resolved[port] = {'binding': ident, 'binding_type': receipt['binding_type']}
+                    if 'loader' in binding:
+                        resolved[port]['loader'] = binding['loader']
+                    continue
                 if 'parameter' in binding:
                     name = binding['parameter']
                     if name not in parameters:
@@ -1124,8 +1136,29 @@ def _apply_socket_lowerings(assembly: Mapping[str, Any], socket: str, values: Ma
                 or row.get('branch') is not None and row['branch'] != branch):
             continue
         ident = row['node_id'] + (f'::{branch}' if stage == 'per_branch' else '')
-        bound = {port: result[binding['source']] if 'source' in binding else binding['value']
-                 for port, binding in row['inputs'].items()}
+        bound = {}
+        for port, binding in row['inputs'].items():
+            if 'binding' in binding:
+                from vibecomfy.workflow_context import active_workflow
+
+                workflow = active_workflow()
+                name = binding['binding']
+                loader = binding.get('loader')
+                if loader is None:
+                    from vibecomfy.nodes.core import LoadAudio
+                    handle = LoadAudio(audio="", _id=name).out('audio')
+                    workflow.register_input(name, name, 'audio', '', type='CHOICE', default='',
+                                            required=True, media_semantics='audio')
+                else:
+                    field, output = loader['input'], loader['output']
+                    handle = node(loader['class'], _id=name, _outputs=(output,),
+                        _native_ports={'native_input_names': [field], 'native_input_types': ['STRING'],
+                                       'native_output_names': [output],
+                                       'native_output_types': [binding['binding_type']]}, **{field: ''}).out(output)
+                    workflow.register_input(name, name, field, '', type='STRING', default='', required=True)
+                bound[port] = handle
+            else:
+                bound[port] = result[binding['source']] if 'source' in binding else binding['value']
         built = node(row['node']['class'], _id=ident, _outputs=tuple(row['outputs']),
             _native_ports={'native_input_names': list(bound),
                            'native_input_types': [row['ports'][port] for port in bound],
