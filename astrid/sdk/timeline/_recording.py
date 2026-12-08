@@ -68,6 +68,22 @@ def selection_matches(expected, actual):
                     if key not in ("members", "order", "boundaries")))
 
 
+class _ReadIndex:
+    """Index the existing ordered list without changing observation equality."""
+
+    def __init__(self, reads):
+        self.reads = reads
+        self.buckets = {}
+        for read in reads:
+            self.buckets.setdefault((read['ref'], tuple(read['path'])), []).append(read)
+
+    def append(self, read):
+        bucket = self.buckets.setdefault((read['ref'], tuple(read['path'])), [])
+        if not any(equal(read, prior) for prior in bucket):
+            self.reads.append(read)
+            bucket.append(read)
+
+
 class Recording:
     def __init__(self, bundle, command, ordinal, *, closures=None, verified_media=(),
                  schema_inputs=(), realm_id=None, verified_producer=None):
@@ -94,8 +110,12 @@ class Recording:
         value = self.state.get(ref, path)
         captured = self.input_state.get(ref, path) if self.input_state is not None else value
         read = {"ref": ref, "path": list(path), "state": captured}
-        if not any(equal(read, prior) for prior in self.record['reads']):
-            self.record['reads'].append(read)
+        reads = self.record['reads']
+        index = getattr(self, '_read_index', None)
+        # execute() separates inherited observations by replacing this list.
+        if index is None or index.reads is not reads:
+            index = self._read_index = _ReadIndex(reads)
+        index.append(read)
         return copy.deepcopy(value.get('value'))
 
     def select(self, key, owner, members=()):
@@ -252,10 +272,10 @@ class Recording:
             # Public replay guards describe the input; the record retains actual
             # observations made between the deterministic recipe's own writes.
             command['reads'], command['selections'] = [], []
+            claims = _ReadIndex(command['reads'])
             for read in self.record['reads']:
                 claim = {**read, 'state': self.command_input.get(read['ref'], read['path'])}
-                if not any(equal(claim, prior) for prior in command['reads']):
-                    command['reads'].append(claim)
+                claims.append(claim)
             for selected in self.record['selections']:
                 selection_state = self.command_input
                 if (command.get('op') == 'timeline.inverse'

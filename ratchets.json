@@ -1,0 +1,25 @@
+{
+  "ratchets": {
+    "long_lived_manifest_shapes": {
+      "kind": "exact_set",
+      "value": [
+        "clip_on_occurrence_track",
+        "formulas",
+        "gap_after_s",
+        "half_association",
+        "legacy_on",
+        "legacy_until",
+        "many_audio_sources",
+        "mismatched_fps",
+        "orphan",
+        "pinned_group",
+        "selection_lifecycle_advanced",
+        "sequence",
+        "sequence_fit",
+        "track_order",
+        "unknown_asset"
+      ]
+    }
+  },
+  "schema_version": 1
+}

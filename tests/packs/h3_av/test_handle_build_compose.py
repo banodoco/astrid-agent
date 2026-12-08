@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from astrid.sdk.generation import GenerationFacade
 
@@ -88,6 +89,7 @@ class _ProjectMedia:
 
 def test_h3_digest_handle_reaches_real_build_state_and_composition(tmp_path: Path, monkeypatch) -> None:
     from astrid.core.generation import entries
+    from astrid.core.generation.local_job import _admit_local_build
 
     source = tmp_path / "source-markers.mp4"
     _source_markers_and_pulse(source)
@@ -147,6 +149,10 @@ def test_h3_digest_handle_reaches_real_build_state_and_composition(tmp_path: Pat
         assert hashlib.sha256(graph_source.read_bytes()).hexdigest() == conform["output"]["sha256"]
         admission["build_state"] = state
 
+        job["execution_context"] = _admit_local_build(
+            built["transport"].build_commitment,
+            task="h3-handle-task", attempt="h3-handle-attempt",
+        )
         finished = engine.finish(job, [str(generated)])
         assert finished and Path(finished[0]).is_file()
         verify_path = job_dir / "h3" / "verify.json"
@@ -187,3 +193,102 @@ def test_h3_digest_handle_reaches_real_build_state_and_composition(tmp_path: Pat
     # after selecting [0.5, 2.5]s; check both its new and preserved locations.
     assert abs(_pulse_peak(admission["candidate"], 1.08) - 880) <= 15
     assert abs(_pulse_peak(admission["candidate"], 0.55) - 440) <= 15
+
+
+@pytest.mark.parametrize("hold", ["chunk", "frame"])
+def test_cc8_digest_stills_reach_actual_build_finish_and_exact_av(tmp_path, monkeypatch, hold):
+    from PIL import Image
+
+    from astrid.core.generation import entries
+    from astrid.core.generation.local_job import _admit_local_build
+    from astrid.packs.h3_av.shared.compose import _decode_exact_pcm, _decoded_rgb
+    from tests.packs.h3_av.test_native_masked_edit import _cc8_public_media
+
+    assets, pixels, generated, standin, pcm = _cc8_public_media(tmp_path, 73)
+    # Exercise an explicitly sealed size conform in the real retained custody.
+    small = Path(assets["image-1"])
+    with Image.open(small) as image:
+        reduced = image.resize((32, 32), Image.Resampling.LANCZOS)
+    reduced.save(small)
+    pixels[1] = reduced.resize((64, 64), Image.Resampling.LANCZOS).tobytes()
+    by_digest = {"sha256:" + hashlib.sha256(Path(path).read_bytes()).hexdigest(): Path(path)
+                 for path in assets.values()}
+    digests = list(by_digest)
+
+    class ProjectStills:
+        opened = []
+
+        def show(self, project, digest):
+            assert project == "h3-stills-project" and digest in by_digest
+            path = by_digest[digest]
+            return SimpleNamespace(ok=True, data={"digest": digest, "filename": path.name,
+                "media_type": "image/png", "size": path.stat().st_size})
+
+        def open(self, project, digest, **kwargs):
+            assert project == "h3-stills-project" and digest in by_digest
+            root = Path(kwargs["cache_root"])
+            root.mkdir(parents=True, exist_ok=True)
+            path = root / by_digest[digest].name
+            path.write_bytes(by_digest[digest].read_bytes())
+            self.opened.append(path)
+            return SimpleNamespace(ok=True, data={"local_path": str(path)})
+
+    media = ProjectStills()
+    request = {"version": 2, "duration": "63/24", "prompt": "Animate between exact endpoint images.",
+               "output": {"size": [64, 64]}, "settings": {}, "media": [
+                   {"id": "first", "asset": digests[0], "role": "timeline", "modality": "image", "at": 0},
+                   {"id": "last", "asset": digests[1], "role": "timeline", "modality": "image", "at": {"frame": -1}, "hold": hold}]}
+    request_path = tmp_path / "request.json"
+    request_path.write_text(json.dumps(request))
+    from astrid.sdk import generation
+    monkeypatch.setattr(generation, "_resolve_invoke_destination", lambda **kwargs: (None, "h3-stills-project"))
+    captured = {}
+    job_dir = tmp_path / "actual-still-job"
+
+    def build_and_finish(self, **kwargs):
+        import astrid.packs.vibecomfy.extensions  # noqa: F401
+
+        inputs = kwargs["inputs"]
+        assert set(inputs["asset_map"]) == set(digests)
+        assert all(Path(inputs["asset_map"][digest]).read_bytes() == path.read_bytes()
+                   for digest, path in by_digest.items())
+        captured["context"] = kwargs["idempotency_context"]
+        entry = entries.find_entry("h3")
+        hooks = entries.entry_hooks(entry)
+        job = {**entries.entry_job(entry, inputs, job_dir, hooks=hooks),
+               "manifest": {"models": [], "extra": {"nodes": []}}}
+        built = entries.build_entry(entry, inputs, job_dir)
+        assert built["workflow"] is not None
+        state = json.loads((job_dir / "h3" / "build-state.json").read_text())
+        assert Path(state["source"]).is_file()
+        assert state["preparation"]["job"]["placed"][1]["still"]["requested_frame"] == 62
+        assert state["preparation"]["occurrence_bindings"][1]["conform_transform"] == "resize_lanczos"
+        assert state["preparation"]["occurrence_bindings"][1]["sha256"] == digests[1][7:]
+        engine = entries.engine_table()["comfyui"]
+        job["execution_context"] = _admit_local_build(
+            built["transport"].build_commitment,
+            task="h3-stills-task", attempt="h3-stills-attempt",
+        )
+        finished = engine.finish(job, [str(generated)])
+        assert finished and Path(finished[0]).is_file()
+        captured["candidate"] = Path(finished[0])
+        captured["verification"] = json.loads((job_dir / "h3" / "verify.json").read_text())
+        return finished
+
+    monkeypatch.setattr(GenerationFacade, "_generate_on_target_impl", build_and_finish)
+    inputs = {"request": str(request_path)}
+    result = GenerationFacade()._generate_on_target(model="h3", inputs=inputs,
+        client=SimpleNamespace(media=media), project="caller-project", out=None,
+        project_root=None, idempotency_context={})
+    assert "asset_map" not in inputs
+    assert result and Path(result[0]) == captured["candidate"]
+    assert {row["digest"] for row in captured["context"]["media_handles"]} == set(digests)
+    assert media.opened and all(not path.exists() for path in media.opened)
+    assert captured["verification"]["preservation"]["status"] == "protected_sample_evidence"
+    actual = list(_decoded_rgb(captured["candidate"], first=0, count=63, width=64, height=64))
+    last_start = 60 if hold == "chunk" else 62
+    for frame, picture in enumerate(actual):
+        expected = pixels[0] if frame == 0 else pixels[1] if frame >= last_start else standin[frame]
+        assert picture == expected, frame
+    delivered, channels = _decode_exact_pcm(captured["candidate"])
+    assert channels == 2 and delivered == pcm[:63 * 2000 * 4]
