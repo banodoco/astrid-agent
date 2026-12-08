@@ -703,9 +703,9 @@ def test_shot_clip_trim_to_exact_frames_clamps_sub_half_frame_overrun(tmp_path, 
 
     tl = Timeline.open(candidate['project_id'], candidate['timeline_id'], client=session.client,
                        outbox_path=tmp_path / 'outbox.json')
-    with pytest.raises(TimelineEditError, match=r'ends 33\.\d{3} ms after its shot'):
+    with pytest.raises(TimelineEditError, match=r'ends 33\.\d{3} ms after its 2\.033 s shot'):
         tl.commit(lambda t: clip(t, 'take').trim(0, 62 / 30), label='One frame over')
-    with pytest.raises(TimelineEditError, match=r'ends 33\.\d{3} ms after its shot'):
+    with pytest.raises(TimelineEditError, match=r'ends 33\.\d{3} ms after its 2\.033 s shot'):
         tl.commit(lambda t: clip(t, 'grow').extend(frames=1), label='One frame longer')
 
 

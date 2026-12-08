@@ -522,7 +522,10 @@ def _validate_clip_list(
                 if not _retained_overrun_does_not_worsen(
                         clip, prior, bound=bound, baseline_bound=baseline_bound,
                         assets=assets, baseline_assets=before_assets, path=clip_path):
-                    _fail(clip_path, "timeline interval must fit the occurrence's half-open bounds")
+                    overrun_ms = float((start + duration - bound) * 1000)
+                    _fail(clip_path, "timeline interval must fit the occurrence's half-open bounds "
+                                     f"(the clip ends {overrun_ms:.3f} ms after its {float(bound):g} s shot; "
+                                     "shorten the clip or lengthen the shot)")
         asset_key = clip.get("asset", clip.get("asset_id"))
         if asset_key is not None:
             if asset_key not in assets or not isinstance(assets[asset_key], Mapping):

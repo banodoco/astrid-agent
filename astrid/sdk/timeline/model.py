@@ -562,10 +562,11 @@ class Clip(_Suggest):
 
         Numbers are read as Runtime validation reads them (the decimal value of each JSON number), so
         a value that passes here passes there. None when the clip is not a literal shot clip."""
-        if self.shot_id in (PARENT_SHOT, "parent"):
+        bundle = getattr(self._tl, "bundle", None)
+        if self.shot_id in (PARENT_SHOT, "parent") or not isinstance(bundle, Mapping):
             return None
-        bounds = [row.get("duration_ms") for row in self._tl.bundle.get("placements") or []
-                  if str(row.get("shot_id")) == self.shot_id]
+        bounds = [row.get("duration_ms") for row in bundle.get("placements") or []
+                  if isinstance(row, Mapping) and str(row.get("shot_id")) == self.shot_id]
         exact = _exact_number
         if not bounds or any(exact(value) is None for value in bounds):
             return None
@@ -583,12 +584,14 @@ class Clip(_Suggest):
         return at + length / speed - bound, bound
 
     def _fit_shot_end(self, before: Mapping[str, Any]) -> bool:
-        """Keep an edited shot clip inside its shot: clamp up to half a frame, refuse more.
+        """Clamp an edited shot clip that ends up to half a frame past its shot to the shot end.
 
         An exact frame count can land a hair past a millisecond shot length: ``trim(8/24, 70/24)`` gives
-        2.583334 s against a 2583 ms shot. That end is clamped to the shot end, as adding media does. A
-        larger overrun is refused now, naming it in ms. An overrun the edit did not make worse is left
-        for commit validation, which accepts one retained from an earlier revision."""
+        2.583334 s against a 2583 ms shot. That end is clamped to the shot end, as adding media does.
+        A larger overrun is left as authored: the last shot follows its picture, check() reports a
+        middle shot, and commit validation refuses it naming the overrun in ms. An overrun the edit
+        did not make worse is left too (commit validation accepts one retained from an earlier
+        revision). Returns True when it clamped."""
         measured = self._shot_overrun(self.data)
         if measured is None or measured[0] <= 0:
             return False
@@ -597,9 +600,9 @@ class Clip(_Suggest):
         if previous is not None and previous[0] >= overrun:
             return False
         if overrun > Fraction(1, 2) / Fraction(str(self._tl.fps)) + Fraction(1, 10**12):
-            raise TimelineEditError(
-                f"{self.address}: clip ends {float(overrun) * 1000:.3f} ms after its shot "
-                f"(the shot is {float(bound):g} s); shorten the clip or lengthen the shot")
+            # Not a rounding hair: the last shot may follow its picture, check() reports a middle
+            # shot, and commit validation names the overrun in ms.
+            return False
         at = _exact_number(self.data.get("at"))
         speed = _exact_number(1 if self.data.get("speed") is None else self.data.get("speed"))
         # The longest six-decimal source length that still ends inside the shot.
