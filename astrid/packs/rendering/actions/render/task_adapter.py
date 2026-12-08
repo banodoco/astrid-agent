@@ -766,6 +766,26 @@ def execute_clip_task(*, timeline: Path, assets_registry: Path, clip_id: str, ou
             registry, _ = stage_project_elements(config, workspace / "project-elements")
         lookup = elements._ElementLookup(None, registry=registry)
         definition, _ = lookup.find(clip)
+        # Registry discovery names the original pack; a portable host capture
+        # binds execution to its verified relocated copy. Resolve the same
+        # relative element path inside that exact selected root.
+        from dataclasses import replace
+        from astrid.core.element.schema import element_pack_root
+
+        owner_root = element_pack_root(Path(definition.root))
+        selected = json.loads(os.environ.get("ASTRID_SELECTED_PACK_MAP", "{}"))
+        relocations = json.loads(os.environ.get("ASTRID_VERIFIED_PACK_RELOCATIONS", "{}"))
+        owner = clip.get("elementRef", {}).get("packId")
+        selection = selected.get(owner)
+        if owner_root is None or not isinstance(selection, Mapping):
+            raise RenderExportRefused("Clip renderer owner is not in the host-selected pack map")
+        owner_root = owner_root.resolve()
+        selected_root = Path(selection["root"]).resolve()
+        if owner_root != selected_root:
+            relocation = relocations.get(owner, {})
+            if relocation.get("original_root") != str(owner_root) or relocation.get("root") != str(selected_root):
+                raise RenderExportRefused("Clip renderer root differs from host capture")
+            definition = replace(definition, root=selected_root / Path(definition.root).resolve().relative_to(owner_root))
         if lookup.renderers.renderer_for(clip, definition).runner != "pack":
             raise RenderExportRefused(_NATIVE_CLIP_GUIDANCE)
         with python_adapter.prepare_window(

@@ -1289,9 +1289,16 @@ def _prepare_clip_render_inputs(
             "clip must name a renderer-owned element; use timelines show --clip "
             "or timelines render --range for native clips"
         )
+    from astrid.core.pack.discovery import discover_pack_metadata
+    from astrid.core.pack.identity import pack_digest
+
+    discovered = [row for row in discover_pack_metadata() if row.id == owner and row.source_kind in {"source", "local"}]
+    if len(discovered) != 1:
+        raise CapabilityValidationError(f"clip renderer owner {owner!r} is not an admitted source pack")
     authority = snapshot.authority()
     return {
         "clip": clip_id, "renderer_pack": owner,
+        "renderer_pack_digest": pack_digest(discovered[0].pack_dir),
         "timeline_snapshot": {"config": dict(snapshot.config), "registry": dict(snapshot.registry)},
         "timeline_authority": authority,
     }, authority
