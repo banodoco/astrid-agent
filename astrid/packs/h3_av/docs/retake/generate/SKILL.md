@@ -85,6 +85,15 @@ at a time, and for each shot:
   and describe the motion between them; pin an exact still (`"hold": "chunk"`)
   only where a frame must be exact, and do not mix a pinned start with a
   reference end ([shot types](../prepare/shots/shot-types.md#4-one-generation-anchors-as-references-limits-that-really-split-shots)).
+  If the shot has a previs or blocking video, add it as a video reference too
+  (`"modality": "video"`, `"range": [0, duration]`, trimmed to the shot) and
+  name it in the prompt for camera move and timing only: "following the camera
+  move and timing of `<Video 1>`, but not its plain 3D look". Then write the
+  camera move out in words, because the model copies what the guide does: if
+  the previs jumps or cuts to a close-up, the take cuts too. Say "the camera
+  pushes in slowly and continuously, without a cut, until he fills the frame
+  standing in the palm", not just "ends close on the palm". (On s08 the
+  previs guide made the shrink read well, but both takes cut to the close-up.)
   A masked edit opened from frame 0 discards what the start image had in the
   masked area, so to keep continuity with an anchor start the edit after the
   kept frames (`"during": ["1/6", end]`). A start image alone lets the whole

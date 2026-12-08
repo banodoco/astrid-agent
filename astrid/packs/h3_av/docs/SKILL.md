@@ -147,7 +147,7 @@ from memory or another file. Worked on a simple `M` shot (one anchor); continuou
 | Plan | Recipe | Plan inputs → request | Edit in `req.json` |
 | --- | --- | --- | --- |
 | `M`, one `start` | `first-frame-via-still` | `start` → the held clip | duration, range, `during` |
-| `M`, continuous run, anchors approved | `references` | "start", "keyframe" and "end" anchors as references, named in the prompt (`<Picture 1>` opens, `<Picture 2>` ends) | one generation of 124–362 frames; reference list |
+| `M`, continuous run, anchors approved | `references` | "start", "keyframe" and "end" anchors as references, named in the prompt (`<Picture 1>` opens, `<Picture 2>` ends); a previs as a `<Video 1>` reference for camera move and timing, with the move also written out ("pushes in continuously, no cut") | one generation of 124–362 frames; reference list |
 | `M`, a frame must be exact | `exact-first-last`, `exact-mid-shot-still` | that anchor at frame 0, 1+4k or -1 with `hold: chunk`; expect a colour step or forced end there, so pin only what must match | `at.frame` per still |
 | `M` through changing worlds or looks | `references` | `look`/`character`/world anchors (up to 9) as references, an empty first plate as `start` | duration, reference list |
 | `M` continuing another shot or step (`from` as `start`) | `continuation` | the approved take → `source`, its last frames | duration, source range |
