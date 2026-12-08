@@ -77,3 +77,39 @@ def test_direct_catalog_uses_product_descriptors_and_preserves_other_rows(tmp_pa
     component.write_bytes(component.read_bytes() + b"\n// changed\n")
     with pytest.raises(ValueError, match="digest mismatch"):
         catalog.motion_rows(root, profile="direct-source")
+
+
+def _motion_row(id_, revision):
+    return {"packId": "astrid_motion", "id": id_, "kind": "effect", "revision": revision}
+
+
+def test_inserts_motion_rows_when_catalog_has_none():
+    other = '{"packId":"rendering", "id":"fade", "kind":"transition", "duration":1.0}'
+    source = "prefix\nObject.freeze(\n[\n  " + other + "\n]\n);\nsuffix\n"
+    rows = [_motion_row("am-b", "new"), _motion_row("am-a", "new")]
+    result = replace_motion_rows(source, rows)
+    assert result.startswith("prefix\nObject.freeze(\n") and result.endswith("\n);\nsuffix\n")
+    decoded = json.loads(result.split("Object.freeze(\n")[1].split("\n);\n")[0])
+    assert decoded == [json.loads(other), _motion_row("am-a", "new"), _motion_row("am-b", "new")]
+    assert replace_motion_rows(result, rows) == result
+
+
+def test_inserts_into_empty_catalog_without_leading_comma():
+    source = "Object.freeze(\n[]\n);\n"
+    result = replace_motion_rows(source, [_motion_row("am-a", "new")])
+    decoded = json.loads(result.split("Object.freeze(\n")[1].split("\n);\n")[0])
+    assert decoded == [_motion_row("am-a", "new")]
+
+
+def test_replaces_full_motion_membership():
+    old = '{"packId":"astrid_motion", "id":"am-a", "kind":"effect", "revision":"old"}'
+    source = "Object.freeze(\n[\n  " + old + "\n]\n);\n"
+    result = replace_motion_rows(source, [_motion_row("am-a", "new")])
+    assert "old" not in result and '"revision": "new"' in result
+
+
+def test_rejects_partial_motion_membership():
+    old = '{"packId":"astrid_motion", "id":"am-a", "kind":"effect", "revision":"old"}'
+    source = "Object.freeze(\n[\n  " + old + "\n]\n);\n"
+    with pytest.raises(ValueError, match="membership changed"):
+        replace_motion_rows(source, [_motion_row("am-a", "new"), _motion_row("am-b", "new")])
