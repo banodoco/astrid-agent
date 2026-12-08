@@ -46,6 +46,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from collections.abc import Mapping
 from typing import Any, Sequence
 
 from astrid.core.cli.domain_output import print_result
@@ -140,6 +141,45 @@ def _add_realm_arg(
 # -- handlers (one SDK call each, no domain rules) -------------------------
 
 
+def _media_rows(data: Any) -> list[Mapping[str, Any]]:
+    """The media rows of a ``show``/``import`` result: one row, or a list (or page) of rows with a digest."""
+    from astrid.sdk.media_ids import canonical_digest
+
+    items = data[0] if isinstance(data, list) and len(data) == 2 and isinstance(data[0], list) else data
+    items = items if isinstance(items, list) else [items]
+    if isinstance(data, Mapping) and isinstance(data.get("imported"), list):
+        items = data["imported"]
+    return [row for row in items if isinstance(row, Mapping)
+            and (canonical_digest(row.get("digest")) or canonical_digest(row.get("object_id")))]
+
+
+def _media_text(parsed: argparse.Namespace, result: Any, *, read_project: bool) -> str:
+    """The generic summary, led by one ``media: <short id>  <file name>  <type>`` line per media row.
+
+    ``media show`` rows already carry the short id the Runtime resolver grew against the whole project.
+    An import has none, so it reads the project's digests once to grow it; if that read fails the id
+    is printed at 8 characters. The full digest stays in ``--json``."""
+    from astrid.core.cli.domain_output import render_human
+    from astrid.sdk.media_display import output_short_ids, project_digests
+    from astrid.sdk.media_ids import canonical_digest
+
+    text = render_human(result)
+    if not getattr(result, "ok", False):
+        return text
+    rows = _media_rows(result.data)
+    if not rows:
+        return text
+    universe = project_digests(parsed.client, parsed.project) if read_project else None
+    shorts = output_short_ids(rows, universe)
+    lines = []
+    for row in rows:
+        digest = canonical_digest(row.get("digest")) or canonical_digest(row.get("object_id"))
+        short = (str(row["short_id"]) if row.get("short_id") else None) or shorts.get(digest, "-")
+        lines.append("media: " + "  ".join(str(part) for part in (
+            short, row.get("filename") or row.get("name"), row.get("media_type")) if part))
+    return "\n".join([*lines, text])
+
+
 def _cmd_import(parsed: argparse.Namespace) -> int:
     path = Path(parsed.path)
     if path.is_dir():
@@ -159,7 +199,8 @@ def _cmd_import(parsed: argparse.Namespace) -> int:
             realm=parsed.realm,
             idempotency_key=parsed.idempotency_key,
         )
-    return print_result(result, as_json=parsed.json)
+    return print_result(result, as_json=parsed.json,
+                        human_renderer=lambda shown: _media_text(parsed, shown, read_project=True))
 
 
 def _cmd_list(parsed: argparse.Namespace) -> int:
@@ -194,7 +235,8 @@ def _cmd_list(parsed: argparse.Namespace) -> int:
 
 def _cmd_show(parsed: argparse.Namespace) -> int:
     result = parsed.client.media.show(parsed.project, parsed.ref)
-    return print_result(result, as_json=parsed.json)
+    return print_result(result, as_json=parsed.json,
+                        human_renderer=lambda shown: _media_text(parsed, shown, read_project=False))
 
 
 def _open_ref(value: str) -> object:

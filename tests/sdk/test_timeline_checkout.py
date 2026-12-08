@@ -169,10 +169,15 @@ def test_clip_lookup_by_asset_id_prefix_text_and_near():
     assert tl.clip("P", near=0.1).id == "a-plate"
 
 
+# A registry stores only canonical full digests, so media in these tests uses real-shaped ones.
+_OLD_HEX, _NEW_HEX, _AUDIO_HEX, _SAME_HEX, _OTHER_HEX = (c * 64 for c in "abcde")
+_OLD, _NEW, _AUDIO, _SAME, _OTHER = (f"sha256:{h}" for h in (_OLD_HEX, _NEW_HEX, _AUDIO_HEX, _SAME_HEX, _OTHER_HEX))
+
+
 def test_assets_list_registry_media_and_every_clip_address():
     data = bundle()
     data["shots"]["A"]["internal_timeline"]["registry"]["assets"]["R"] = {
-        "media_id": "sha-old", "content_sha256": "sha-old", "type": "image/png", "size_bytes": 12,
+        "media_id": _OLD, "content_sha256": _OLD_HEX, "type": "image/png", "size_bytes": 12,
         "source": "run:old/sprites#0",
     }
     data["shots"]["B"]["internal_timeline"]["registry"]["assets"]["R"] = copy.deepcopy(
@@ -182,7 +187,7 @@ def test_assets_list_registry_media_and_every_clip_address():
         {"id": "b-tool", "clipType": "am-sprite", "track": "sprite", "asset": "R", "at": 0.5, "hold": 0.5, "params": {}}
     )
     row = Checkout(data).assets("R")[0]
-    assert row["media"]["content_sha256"] == "sha-old"
+    assert row["media"]["content_sha256"] == _OLD_HEX
     assert row["media"]["source"] == "run:old/sprites#0"
     assert row["clips"] == ["a-rocket", "b-tool"]
 
@@ -192,14 +197,14 @@ def test_replace_asset_repoints_all_clips_and_undo_restores_registry(monkeypatch
     from astrid.sdk.timeline import store
 
     data = bundle()
-    old = {"media_id": "sha-old", "content_sha256": "sha-old", "type": "image/png"}
+    old = {"media_id": _OLD, "content_sha256": _OLD_HEX, "type": "image/png"}
     data["shots"]["A"]["internal_timeline"]["registry"]["assets"]["R"] = copy.deepcopy(old)
     data["shots"]["B"]["internal_timeline"]["registry"]["assets"]["R"] = copy.deepcopy(old)
     data["shots"]["B"]["internal_timeline"]["clips"].append(
         {"id": "b-tool", "clipType": "am-sprite", "track": "sprite", "asset": "R", "at": 0.5, "hold": 0.5, "params": {}}
     )
     monkeypatch.setattr(edits._store, "resolve_handle_entry", lambda *_: {
-        "key": "new-art", "media_id": "sha-new", "content_sha256": "sha-new", "type": "image/webp", "size_bytes": 99,
+        "key": "new-art", "media_id": _NEW, "content_sha256": _NEW_HEX, "type": "image/webp", "size_bytes": 99,
     })
     root = tmp_path / "data"
     monkeypatch.setenv("ASTRID_RUNTIME_DATA_ROOT", str(root))
@@ -211,7 +216,7 @@ def test_replace_asset_repoints_all_clips_and_undo_restores_registry(monkeypatch
     tl.save(quiet=True)
     assert changed == ["a-rocket", "b-tool"]
     assert {clip.asset for clip in tl.clips() if clip.asset == "R"} == {"R"}
-    assert tl._registry("A")["R"]["media_id"] == "sha-new"
+    assert tl._registry("A")["R"]["media_id"] == _NEW
     tl.undo()
     assert tl._registry("A")["R"] == old
     assert tl._registry("B")["R"] == old
@@ -225,7 +230,7 @@ def test_replace_asset_refuses_cross_kind_media_without_changing_anything(monkey
     tl = Checkout(data)
     before = copy.deepcopy(tl.bundle)
     monkeypatch.setattr(edits._store, "resolve_handle_entry", lambda *_: {
-        "key": "new-audio", "media_id": "sha-audio", "content_sha256": "sha-audio", "type": "audio/wav",
+        "key": "new-audio", "media_id": _AUDIO, "content_sha256": _AUDIO_HEX, "type": "audio/wav",
     })
     with pytest.raises(TimelineEditError, match="image; replacement media is audio"):
         tl.replace_asset("R", "run:new/audio#0")
@@ -713,7 +718,7 @@ def test_swap_asset_refuses_to_rebind_a_key_used_by_another_clip():
     before = copy.deepcopy(tl.bundle)
 
     with pytest.raises(TimelineEditError, match="another clip.*replace_asset"):
-        tl.clip("a-rocket").swap_asset({"key": "R", "media_id": "replacement", "type": "image/png"})
+        tl.clip("a-rocket").swap_asset({"key": "R", "media_id": _OTHER, "type": "image/png"})
 
     assert tl.bundle == before
 
@@ -726,7 +731,7 @@ def test_swap_asset_preserves_shared_binding_even_when_media_id_matches(monkeypa
     shot = data["shots"]["A"]["internal_timeline"]
     shot["clips"].append({"id": "second", "clipType": "am-sprite", "track": "sprite",
                           "asset": "R", "at": 2, "hold": 1, "params": {}})
-    entry = {"media_id": "m-r", "content_sha256": "m-r", "type": "image/png",
+    entry = {"media_id": _SAME, "content_sha256": _SAME_HEX, "type": "image/png",
              "generationId": "old", "source": "run:old/sprites#0"}
     shot["registry"]["assets"]["R"] = copy.deepcopy(entry)
     tl = Checkout(data)

@@ -45,7 +45,7 @@ import sys
 from typing import Any
 
 from astrid.core.cli.domain_output import print_result
-from astrid.core.cli.list_narrow import primary_output_name, resolve_cli_id
+from astrid.core.cli.list_narrow import output_label_with_short_id, resolve_cli_id
 from astrid.core.cli.registration import CommandSpec, register_product_commands
 
 __all__ = ["COMMANDS", "build_parser"]
@@ -91,7 +91,7 @@ def _run_output(client: Any, row: Any) -> str | None:
     task = client.tasks.show(str(task_ids[-1]))
     if not getattr(task, "ok", False) or not isinstance(task.data, dict):
         return None
-    return primary_output_name(task.data)
+    return output_label_with_short_id()(task.data)
 
 
 def _cmd_list(parsed: argparse.Namespace) -> int:
@@ -125,7 +125,50 @@ def _cmd_show(parsed: argparse.Namespace) -> int:
     if run_id is None:
         return code
     result = parsed.client.runs.show(run_id)
-    return print_result(result, as_json=parsed.json)
+    return print_result(result, as_json=parsed.json, human_renderer=lambda shown: _show_text(parsed, shown))
+
+
+_MAX_TASK_READS = 20
+
+
+def _run_output_rows(client: Any, run: Any) -> list[Any]:
+    """The outputs a run settled: its own rows if the payload has them, else those of its tasks.
+
+    A run payload lists ``task_ids``; each task owns its outputs in ``result.outputs`` (one read per
+    task, at most 20)."""
+    if not isinstance(run, dict):
+        return []
+    for source in (run.get("outputs"), (run.get("result") or {}).get("outputs") if isinstance(run.get("result"), dict) else None):
+        if isinstance(source, list) and any(isinstance(row, dict) and "role" in row for row in source):
+            return [row for row in source if isinstance(row, dict)]
+    from astrid.sdk.media_display import result_outputs
+
+    rows: list[Any] = []
+    for task_id in [str(t) for t in (run.get("task_ids") or [])][:_MAX_TASK_READS]:
+        task = client.tasks.show(task_id)
+        if getattr(task, "ok", False):
+            rows.extend(result_outputs(task.data))
+    return rows
+
+
+def _show_text(parsed: argparse.Namespace, result: Any) -> str:
+    """The generic run summary plus its outputs (role, file name, short id, media type) and a log count.
+
+    Short ids grow against the project's media digests (one listing read, only when an output has a
+    digest); if that read fails they print 8 characters."""
+    from astrid.core.cli.domain_output import render_human
+    from astrid.sdk.media_display import output_media_rows, outputs_section, project_digests
+
+    text = render_human(result)
+    if not getattr(result, "ok", False):
+        return text
+    rows = _run_output_rows(parsed.client, result.data)
+    shown, _logs = output_media_rows(rows)
+    universe = project_digests(parsed.client, parsed.project) if any(r.get("digest") or r.get("object_id") for r in shown) else None
+    task_ids = result.data.get("task_ids") if isinstance(result.data, dict) else None
+    hint = f"tasks logs {task_ids[-1]}" if task_ids else ""
+    lines = outputs_section(rows, universe, logs_hint=hint)
+    return "\n".join([text, *lines]) if lines else text
 
 
 def _cmd_cancel(parsed: argparse.Namespace) -> int:

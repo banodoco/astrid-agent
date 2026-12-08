@@ -202,8 +202,13 @@ def _row_lineage(row: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def resolve_media_handle(client: Any, project: str, value: Any) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Resolve one handle to ``(descriptor, lineage)`` inside *project*."""
+def resolve_media_handle(client: Any, project: str, value: Any, *,
+                         short_id_out: dict[str, str] | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Resolve one handle to ``(descriptor, lineage)`` inside *project*.
+
+    The descriptor and lineage are stored, so they never carry a short id. A caller that wants the
+    display id passes ``short_id_out={}``: it receives ``{"short_id": ...}`` when the project's media
+    row carried one (grown against the project's digests)."""
     if client is None or not project:
         raise MediaHandleError("resolving a media handle needs client= and project=")
     if isinstance(value, Mapping) and "ref" in value:
@@ -229,7 +234,7 @@ def resolve_media_handle(client: Any, project: str, value: Any) -> tuple[dict[st
         name_hint = str(row.get("filename") or "")
     elif isinstance(value, str) and _MEDIA_ID.fullmatch(value) and canonical_digest(value) is None and _is_reference_name(client, project, value):
         # A bare name that is a reference's exact name is the reference, never a media prefix.
-        return resolve_media_handle(client, project, "ref:" + value)
+        return resolve_media_handle(client, project, "ref:" + value, short_id_out=short_id_out)
     elif isinstance(value, str) and _MEDIA_ID.fullmatch(value):
         handle, lineage = value, {}
         digest = canonical_digest(value) or ""
@@ -250,6 +255,8 @@ def resolve_media_handle(client: Any, project: str, value: Any) -> tuple[dict[st
         raise MediaHandleError(f"{handle!r} did not resolve to a sha256 media digest")
     if media is None:
         media = _project_media(client, project, digest, handle)
+    if short_id_out is not None and media.get("short_id"):
+        short_id_out["short_id"] = str(media["short_id"])
     media_type = str(media.get("media_type") or "application/octet-stream")
     if not name_hint or name_hint == "generated_images":
         stored = str(media.get("filename") or "")

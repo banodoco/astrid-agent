@@ -181,7 +181,10 @@ def at_detail(bundle: Mapping[str, Any], seconds: float) -> str:
     from astrid.sdk import timeline_intent as intent
     from astrid.sdk.timeline_checkout import Checkout
 
+    from astrid.sdk.media_display import asset_label, bundle_media_shorts
+
     tl = Checkout(copy.deepcopy(dict(bundle)))
+    shorts = bundle_media_shorts(bundle)
     lines = [f"on screen at {seconds:.3f} s (every param, untruncated):"]
     for clip in tl.clips():
         if clip.is_audio or not (clip.start - 1e-6 <= seconds < clip.end - 1e-6):
@@ -189,7 +192,7 @@ def at_detail(bundle: Mapping[str, Any], seconds: float) -> str:
         when = " ".join(x for x in (f"on {intent.on(clip.data)}" if intent.on(clip.data) else "",
                                      f"until {intent.until(clip.data)}" if intent.until(clip.data) else "") if x)
         params = json.dumps(clip.data.get("params") or {}, ensure_ascii=False, separators=(", ", ": "))
-        lines.append(f"  {clip.address:<18} {clip.element:<14} {clip.asset or '':<14} {clip.start:7.3f}–{clip.end:.3f} s  {when}")
+        lines.append(f"  {clip.address:<18} {clip.element:<14} {asset_label(clip.asset, tl._registry(clip.shot_id).get(clip.asset), shorts) if clip.asset else '':<14} {clip.start:7.3f}–{clip.end:.3f} s  {when}")
         lines.append(f"      {params}")
     return "\n".join(lines)
 

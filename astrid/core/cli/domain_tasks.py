@@ -54,7 +54,11 @@ from collections.abc import Mapping
 from typing import Any
 
 from astrid.core.cli.domain_output import exit_code, print_result
-from astrid.core.cli.list_narrow import primary_output_name, resolve_cli_id
+from astrid.core.cli.list_narrow import (
+    output_digests,
+    output_label_with_short_id,
+    resolve_cli_id,
+)
 from astrid.core.cli.registration import CommandSpec, register_product_commands
 from astrid.core.cli.task_progress import (
     follow_summary_record,
@@ -214,10 +218,18 @@ def _cmd_list(parsed: argparse.Namespace) -> int:
         human_renderer=lambda shown: render_list_table(
             list_rows(shown),
             total=total,
-            output_of=primary_output_name,
+            output_of=output_label_with_short_id(_list_universe(parsed, shown)),
             noun="tasks",
         ),
     )
+
+
+def _list_universe(parsed: argparse.Namespace, shown: Any) -> Any:
+    """The project's media digests (one listing read) when a listed task has an output digest to grow."""
+    from astrid.core.cli.list_narrow import list_rows
+    from astrid.sdk.media_display import project_digests
+
+    return project_digests(parsed.client, parsed.project) if output_digests(list_rows(shown)) else None
 
 
 def _task_id(parsed: argparse.Namespace) -> tuple[str | None, int | None]:
@@ -225,12 +237,31 @@ def _task_id(parsed: argparse.Namespace) -> tuple[str | None, int | None]:
     return resolve_cli_id(parsed.client.tasks.list, parsed.project, parsed.task_id, noun="task", as_json=parsed.json)
 
 
+def _show_text(parsed: argparse.Namespace, result: Any) -> str:
+    """The generic task summary plus its outputs: role, file name, short id, media type, and a log count.
+
+    Short ids grow against the project's media digests (one listing read, only for a task that has
+    a real output); if that read fails they print 8 characters."""
+    from astrid.core.cli.domain_output import render_human
+    from astrid.sdk.media_display import output_media_rows, outputs_section, project_digests, result_outputs
+
+    text = render_human(result)
+    if not getattr(result, "ok", False) or not isinstance(result.data, Mapping):
+        return text
+    rows = result_outputs(result.data)
+    shown, _logs = output_media_rows(rows)
+    universe = project_digests(parsed.client, parsed.project) if any(r.get("digest") or r.get("object_id") for r in shown) else None
+    task_id = result.data.get("task_id") or result.data.get("id") or parsed.task_id
+    lines = outputs_section(rows, universe, logs_hint=f"tasks logs {task_id}")
+    return "\n".join([text, *lines]) if lines else text
+
+
 def _cmd_show(parsed: argparse.Namespace) -> int:
     task_id, code = _task_id(parsed)
     if task_id is None:
         return code
     result = parsed.client.tasks.show(task_id)
-    code = print_result(result, as_json=parsed.json)
+    code = print_result(result, as_json=parsed.json, human_renderer=lambda shown: _show_text(parsed, shown))
     if result.ok and not parsed.json and isinstance(result.data, Mapping):
         stuck = result.data.get('stuck')
         if isinstance(stuck, Mapping) and isinstance(stuck.get('hint'), str):
@@ -322,18 +353,47 @@ def _follow_kwargs(parsed: argparse.Namespace) -> dict[str, Any]:
     return {"project": parsed.project, "poll_seconds": parsed.poll_seconds, "timeout_seconds": parsed.timeout_seconds}
 
 
-def _completed_line(data: Mapping[str, Any]) -> str:
-    outputs = data.get("outputs") or []
-    label = "-"
-    for output in outputs:
+def _primary_resource(data: Mapping[str, Any]) -> tuple[Mapping[str, Any] | None, str | None]:
+    """The first non-log output of a settled follow: its resource row and its location."""
+    for output in data.get("outputs") or []:
         if not isinstance(output, Mapping):
             continue
         resource = output.get("resource")
         if isinstance(resource, Mapping) and resource.get("role") == "log":
             continue
-        label = output.get("location") or (resource.get("filename") if isinstance(resource, Mapping) else None) or "-"
-        break
-    return f"completed task={data.get('task_id') or '-'} run={data.get('run_id') or '-'} output={label}"
+        return (resource if isinstance(resource, Mapping) else None), output.get("location")
+    return None, None
+
+
+def _follow_media(data: Mapping[str, Any], universe: Any = None) -> str | None:
+    """The short id of the first non-log output (grown within *universe* when given)."""
+    from astrid.sdk.media_display import output_short_ids
+    from astrid.sdk.media_ids import canonical_digest
+
+    resource, _ = _primary_resource(data)
+    if resource is None:
+        return None
+    digest = canonical_digest(resource.get("digest")) or canonical_digest(resource.get("object_id"))
+    return output_short_ids([resource], universe=universe).get(digest) if digest else None
+
+
+def _completed_line(data: Mapping[str, Any], universe: Any = None) -> str:
+    from astrid.sdk.media_ids import canonical_digest
+
+    resource, location = _primary_resource(data)
+    label = location or (resource.get("filename") if resource is not None else None) or "-"
+    if canonical_digest(label) is not None:  # a bare object id is the digest: show the file name, not 64 hex
+        label = (resource.get("filename") if resource is not None else None) or "-"
+    line = f"completed task={data.get('task_id') or '-'} run={data.get('run_id') or '-'} output={label}"
+    media = _follow_media(data, universe)
+    return f"{line} media={media}" if media else line
+
+
+def _follow_universe(parsed: argparse.Namespace, data: Mapping[str, Any]) -> Any:
+    """The project's media digests, read once, only when a finished output has a digest to grow."""
+    from astrid.sdk.media_display import project_digests
+
+    return project_digests(parsed.client, parsed.project) if _follow_media(data) else None
 
 
 def _cmd_follow(parsed: argparse.Namespace) -> int:
@@ -356,7 +416,7 @@ def _cmd_follow(parsed: argparse.Namespace) -> int:
             stream=sys.stdout, render=render_observation_line,
         )
         if result.ok and isinstance(result.data, Mapping):
-            print(_completed_line(result.data), flush=True)
+            print(_completed_line(result.data, _follow_universe(parsed, result.data)), flush=True)
             return 0
         return print_result(result)
     print(f"following task {parsed.task_id} in project {parsed.project}")
@@ -367,9 +427,14 @@ def _cmd_follow(parsed: argparse.Namespace) -> int:
         print("completed")
         outputs = result.data.get("outputs")
         if isinstance(outputs, list) and outputs:
+            from astrid.sdk.media_ids import canonical_digest
+
             for output in outputs:
-                if isinstance(output, dict) and output.get("location"):
+                if isinstance(output, dict) and output.get("location") and canonical_digest(output["location"]) is None:
                     print(f"output: {output['location']}")
+            media = _follow_media(result.data, _follow_universe(parsed, result.data))
+            if media:
+                print(f"media: {media}")
         elif result.data.get("run_id"):
             print(f"output: available through run {result.data['run_id']}")
         handoff = result.data.get("handoff")

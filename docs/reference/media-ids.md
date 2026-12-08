@@ -10,6 +10,25 @@ A media item is shown by its **short id**: the shortest prefix of its digest tha
 
 The full 64-hex digest is hidden from people. It appears only in `--json` output and in receipts and logs, where it is printed followed by the short id.
 
+### Where a finished task's output id appears
+
+| Command | Shows |
+| --- | --- |
+| `tasks follow` | `completed task=… run=… output=cut-r8.mp4 media=7f8ca79f` (first non-log output) |
+| `tasks show` | an `outputs:` section: role, file name, short id, media type, and a count of logs (`tasks logs` shows them) |
+| `tasks list`, `runs list` | the OUTPUT column: `cut-r8.mp4 7f8ca79f` |
+| `runs show` | the same `outputs:` section, read from the run's tasks |
+| `generate` (waiting) | `media: 7f8ca79f  cut-r8.mp4` per delivered output; the JSON payload lists them in `delivered` with the full digest |
+| `timelines render --wait` | `media: 7f8ca79f  cut-r8.mp4` per non-log output |
+| `media show`, `media import` | `media: 7f8ca79f  cut-r8.mp4  video/mp4` |
+| `timelines show` | each clip line: `<asset key>  media 7f8ca79f` |
+
+Growth past 8 characters uses the project's digests wherever the command can read them cheaply: `tasks follow`, `tasks show`, `tasks list`, `runs show`, `generate` and `timelines render --wait` read the project's media listing once, and only when a finished output has a digest; `media import` reads it once; `media show` takes the id the resolver grew from the same listing it already reads. If the listing cannot be read, 8 characters are printed and the resolver refuses an ambiguous id. `runs list` prints 8 (no extra read). The `timelines show` views have no project listing, so ids grow within the timeline's own media.
+
+In `timelines show` an asset key that embeds a whole 64-hex digest (`initial-40da36c6…`, 72 characters) is shown with the digest cut to 8 characters (`initial-40da36c6`). This is display only: stored keys are never renamed, the shortened form is accepted wherever the address view resolves a key (`timelines show TL KEY`, `find --asset`), and `--json` keeps the key and the full digest. New keys made from a file or handle name get the short form.
+
+`MediaRef.short_id` is grown against the project's digests: `media show` returns `short_id` on its row and the resolver uses it.
+
 ## Input
 
 One resolver, `resolve_media_ref(client, project, ref) -> MediaRef`, scoped to one project, accepts:
@@ -24,6 +43,8 @@ One resolver, `resolve_media_ref(client, project, ref) -> MediaRef`, scoped to o
 A bare 64-hex string is always a digest; a bare 8-63 hex string is a prefix. Input is normalised first: whitespace and trailing punctuation are stripped, a trailing `...` or the ellipsis copied from a truncated display is dropped, hex is lowercased. `run:`, `task:` and `ref:` resolve inside the given project, and the media they name must belong to it.
 
 `MediaRef` carries `digest`, `short_id`, `filename`, `media_type`, `size` and `source_handle`. `resolve_media_digest(client, project, ref)` returns just the digest (and needs no lookup for a full digest). `resolve_media_id` is a deprecated alias of it.
+
+Registry entries written by the timeline SDK (a dict-form asset with `media_id`/`content_sha256`, a swap) resolve any of these forms first and store only the canonical digest; `require_canonical_digest` guards the write, and `content_sha256` keeps the registry's bare-hex spelling.
 
 Options that take a path or a media id (`generate --ref`, `--image-ref`, `--video-ref`) try the file first. A bare 8-63 hex argument that is also a file in the working directory is refused: write `./name` or the `sha256:` form.
 

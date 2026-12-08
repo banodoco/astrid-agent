@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import copy
-import re
 from collections.abc import Mapping
 
 from ._command_state import State
@@ -10,14 +9,20 @@ from ..timeline_media_replacement import _verified
 
 
 def _object_id(entry):
+    """The one canonical digest that an authored registry entry's identity keys all name, else ``ValueError``."""
+    from ..media_ids import MediaIdError, require_canonical_digest
+
     values = [entry[key] for key in ('media_id', 'object_id', 'digest', 'content_digest', 'content_sha256')
               if key in entry]
-    normalized = {value if value.startswith('sha256:') else 'sha256:' + value
-                  for value in values if isinstance(value, str)}
-    if (len(normalized) != 1 or len(values) != sum(isinstance(value, str) for value in values)
-            or not re.fullmatch(r'sha256:[0-9a-f]{64}', next(iter(normalized), ''))):
+    if not values or not all(isinstance(value, str) for value in values):
         raise ValueError('replacement media requires one consistent immutable object identity')
-    return next(iter(normalized))
+    try:
+        digests = {require_canonical_digest(value) for value in values}
+    except MediaIdError as exc:  # a prefix, short id or handle is never an object identity
+        raise ValueError(f'replacement media requires one consistent immutable object identity: {exc.message}') from None
+    if len(digests) != 1:
+        raise ValueError('replacement media requires one consistent immutable object identity')
+    return digests.pop()
 
 
 def _raw_inputs(transport, project, inputs, verified):

@@ -27,6 +27,7 @@ from typing import Any
 from astrid.core.timeline import moments as mo
 from astrid.sdk import timeline_intent as intent
 from astrid.sdk.timeline._common import TimelineEditError
+from astrid.sdk.media_display import bundle_media_shorts, entry_short, short_key
 
 TIME_RE = re.compile(r"^@?(?:(\d+):)?(\d+(?:\.\d+)?)s?$")
 CLIP_ADDR_RE = re.compile(r"^(c\d+[a-z]?)\.(\S+)$")
@@ -134,6 +135,7 @@ def candidates(tl: Any, text: Any, *, prefer: str = "thing") -> list[Target]:
         if raw[0] in "\"“":  # a quoted phrase nobody says: on-screen text?
             return _text(tl, raw.strip('"“”'))
         return []
+    raw = _stored_key(tl, raw)
     if prefer == "thing" and _registry_entry(tl, raw) is not None:
         users = [c for c in tl.clips() if c.asset == raw]
         return [Target("asset", raw, min((c.start for c in users), default=0.0), max((c.end for c in users), default=0.0),
@@ -143,6 +145,15 @@ def candidates(tl: Any, text: Any, *, prefer: str = "thing") -> list[Target]:
     text_hits = _text(tl, raw)
     tiers = [spoken, names, text_hits] if prefer == "time" else [names, spoken, text_hits]
     return next((tier for tier in tiers if tier), [])
+
+
+def _stored_key(tl: Any, raw: str) -> str:
+    """The stored asset key that *raw* names: the key itself, else the one key whose display form
+    (an embedded digest shortened to 8 characters) is *raw*. Anything else is returned unchanged."""
+    if _registry_entry(tl, raw) is not None:
+        return raw
+    keys = {k for sid in tl._shot_ids() for k in tl._registry(sid) if short_key(k) == raw}
+    return next(iter(keys)) if len(keys) == 1 else raw
 
 
 def _registry_entry(tl: Any, key: str) -> dict[str, Any] | None:
@@ -692,10 +703,10 @@ def describe_target(tl: Any, target: Target, *, timeline: str = "TL", project: s
                        + f"   (fit it: --clip {clip.address} --fit-sequence --on … --until …)")
         if clip.asset:
             entry = tl._registry(clip.shot_id).get(clip.asset) or {}
-            media = entry.get("media_id") or entry.get("content_sha256") or ""
+            media = entry_short(entry, bundle_media_shorts(tl.bundle)) or entry.get("media_id") or entry.get("content_sha256") or ""
             size = f" · {entry['resolution'].replace('x', '×')} px" if entry.get("resolution") else ""
             drawn = _drawn_size(clip, entry)
-            out.append(f"  asset   {clip.asset}{size}" + (f" · {drawn}" if drawn else "") + (f"   media {media}" if media else ""))
+            out.append(f"  asset   {short_key(clip.asset)}{size}" + (f" · {drawn}" if drawn else "") + (f"   media {media}" if media else ""))
         if intent.standin(clip.data):
             out.append(f"  stand-in for {intent.standin(clip.data)[0]}")
         if intent.slot(clip.data):
@@ -785,7 +796,8 @@ def describe_target(tl: Any, target: Target, *, timeline: str = "TL", project: s
     elif target.kind == "asset":
         entry = _registry_entry(tl, target.address) or {}
         res = str(entry.get("resolution") or "?").replace("x", "×")
-        out.append(f"{target.address} · {entry.get('type', '?')} · {res} px · media {entry.get('media_id') or entry.get('content_sha256') or '?'}")
+        media = entry_short(entry, bundle_media_shorts(tl.bundle)) or entry.get("media_id") or entry.get("content_sha256") or "?"
+        out.append(f"{short_key(target.address)} · {entry.get('type', '?')} · {res} px · media {media}")
         users = [c for c in tl.clips() if c.asset == target.address]
         for c in users:
             drawn = _drawn_size(c, entry)
@@ -1230,8 +1242,10 @@ def _find_assets(tl: Any, raw: str) -> list[Found]:
         users = sorted((c for c in tl.clips() if c.asset == key), key=lambda c: c.start)
         entry = _registry_entry(tl, key) or {}
         size = f" · {str(entry['resolution']).replace('x', '×')} px" if entry.get("resolution") else ""
+        media = entry_short(entry, bundle_media_shorts(tl.bundle))
         out.append(Found("asset", key, min((c.start for c in users), default=0.0), max((c.end for c in users), default=0.0),
-                         detail=f"{entry.get('type', '?')}{size} · used by {len(users)} clip(s)", clips=users))
+                         detail=f"{entry.get('type', '?')}{size}" + (f" · media {media}" if media else "")
+                         + f" · used by {len(users)} clip(s)", clips=users))
     return out
 
 
@@ -1256,7 +1270,7 @@ def describe_found(tl: Any, found: list[Found], *, timeline: str = "TL", project
         elif item.kind == "spoken":
             lines.append(f'heard  {item.address}  · {span} · line {item.line}, words {item.words}{cut}')
         elif item.kind == "asset":
-            lines.append(f"asset  {item.address}  · {item.detail}" + (f" · {span}" if item.clips else ""))
+            lines.append(f"asset  {short_key(item.address)}  · {item.detail}" + (f" · {span}" if item.clips else ""))
         elif item.kind == "text":
             shown = shown_value(item.value or "", where=where, address=item.address)
             also = f" (also at {', '.join(item.more)})" if item.more else ""
@@ -1267,7 +1281,7 @@ def describe_found(tl: Any, found: list[Found], *, timeline: str = "TL", project
         shown_clips = item.clips if item.kind in ("spoken", "asset", "cut") else []  # a layer or text hit IS its clip
         for clip in shown_clips[:12]:
             lines.append(f"         {clip.address:<{width}}  {clip.element:<14} {clip.start:7.2f}–{clip.end:.2f} s"
-                         + (f"  {clip.asset}" if clip.asset else "")
+                         + (f"  {short_key(clip.asset)}" if clip.asset else "")
                          + (f'  "{shown_value(clip.text, where=where, address=clip.address)}"' if clip.text else ""))
         if len(shown_clips) > 12:
             lines.append(f"         … {len(shown_clips) - 12} more")

@@ -210,14 +210,16 @@ def render_at(bundle,table,seconds,*,changed=None,show_command=""):
 
 def render_clips(bundle,shot_ids,*,changed=None):
     """List every authored clip in selected shots, including its timeline time."""
-    lines=[]
+    from astrid.sdk.media_display import asset_label, bundle_media_shorts, internal_asset_entry
+
+    lines=[]; shorts=bundle_media_shorts(bundle)
     for placement in _placements(bundle):
         if str(placement.get("shot_id") or "") not in shot_ids:continue
         shot,sid,start,_end=_shot_context(bundle,placement); internal=_internal(shot); kinds=_track_kinds(internal)
         clips=[c for c in _list(internal.get("clips")) if isinstance(c,Mapping)]
         lines.append(f"{_shot_name(shot,sid)} · shot {sid} · {len(clips)} clips")
         for clip in sorted(clips,key=lambda c:(_num(c.get("at")),str(c.get("track")))):
-            duration=clip_duration(clip); begin=start+_num(clip.get("at")); what=clip.get("asset") if isinstance(clip.get("asset"),str) else (_clip_text(clip,60) or "-")
+            duration=clip_duration(clip); begin=start+_num(clip.get("at")); what=asset_label(clip["asset"],internal_asset_entry(internal,clip["asset"]),shorts) if isinstance(clip.get("asset"),str) else (_clip_text(clip,60) or "-")
             kind="audio" if _is_audio(clip,kinds) else "visual"; app=_map(clip.get("app")); astrid=_map(app.get("astrid")); anchor=_map({**app,**astrid}.get("anchor"))
             tail=f"  anchor {anchor.get('word')!r} {_num(anchor.get('offset_s')):+.2f}s" if anchor else ""
             mark="✎ " if changed and str(clip.get("id")) in changed else "  "

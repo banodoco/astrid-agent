@@ -23,6 +23,7 @@ from astrid.sdk.timeline._common import (
     _num,
     _r,
 )
+from astrid.sdk.media_display import short_key
 from astrid.sdk.timeline.doc import _free_key, _row_start, _set_length
 from astrid.sdk.timeline.model import Clip, Cut, Word, music_keyword, validate_param_value
 
@@ -762,13 +763,13 @@ class _EditMixin:
             path = Path(asset).expanduser()
             if path.is_file():
                 entry = _store.import_media(path, self.bundle.get("project_id"))
-                key = _free_key(assets, re.sub(r"[^A-Za-z0-9_-]+", "-", path.stem).strip("-") or "asset", entry)
+                key = _free_key(assets, short_key(re.sub(r"[^A-Za-z0-9_-]+", "-", path.stem).strip("-")) or "asset", entry)
                 entry["source"] = str(path)
                 assets[key] = entry
                 return key
             if is_media_handle(asset):  # run:…#n, task:…, ref:NAME, sha256:… (media already in the project)
                 entry = _store.resolve_handle_entry(str(self.bundle.get("project_id")), asset)
-                key = _free_key(assets, str(entry.pop("key")), entry)
+                key = _free_key(assets, short_key(str(entry.pop("key"))), entry)
                 assets[key] = {k: v for k, v in entry.items() if k in _ASSET_REGISTRY_FIELDS}
                 assets[key]["source"] = _registry_source(asset, entry)
                 return key
@@ -781,9 +782,14 @@ class _EditMixin:
             media_id = entry.get("media_id") or entry.get("digest") or entry.get("object_id")
             if not media_id:
                 raise TimelineEditError("an asset entry needs media_id (or digest)")
-            entry.setdefault("media_id", media_id)
-            entry.setdefault("content_sha256", entry.get("digest") or media_id)
-            key = str(entry.pop("key", None) or entry.get("name") or str(media_id)[-12:])
+            # A short id, ``run:``/``task:``/``ref:`` handle or a digest in any spelling is resolved to the
+            # canonical digest here; only that is stored (``require_canonical_digest`` is the write guard).
+            media_id = self._storable_media_id(media_id)
+            entry["media_id"] = media_id
+            declared = entry.get("content_sha256") or entry.get("digest")
+            # media_id is the canonical sha256: form; content_sha256 is the registry readers' bare 64-hex spelling.
+            entry["content_sha256"] = (self._storable_media_id(declared) if declared else media_id).removeprefix("sha256:")
+            key = str(entry.pop("key", None) or entry.get("name") or media_id.removeprefix("sha256:")[:8])
             if replace and key in assets and assets[key].get("media_id") != entry.get("media_id"):
                 old_kind, new_kind = _media_kind(assets[key]), _media_kind(entry)
                 if not old_kind or not new_kind or old_kind != new_kind:
@@ -793,6 +799,23 @@ class _EditMixin:
                 assets[key]["source"] = entry["source"]
             return key
         raise TimelineEditError(f"cannot use {asset!r} as an asset")
+
+    def _storable_media_id(self, value: Any) -> str:
+        """The canonical ``sha256:<64 hex>`` digest that *value* names in this timeline's project.
+
+        A full digest (any accepted spelling) needs no lookup; a short id or ``run:``/``task:``/``ref:``
+        handle goes through the shared resolver. Anything that does not end as a full digest is refused:
+        a prefix, short id or handle is never written to a registry."""
+        from astrid.sdk.media_ids import MediaIdError, canonical_digest, require_canonical_digest
+
+        text = str(value).strip() if isinstance(value, str) else value
+        digest = canonical_digest(text)
+        try:
+            if digest is None:
+                digest = _store.resolve_handle_entry(str(self.bundle.get("project_id")), str(text)).get("media_id")
+            return require_canonical_digest(digest)
+        except MediaIdError as exc:
+            raise TimelineEditError(f"asset media {value!r}: {exc.message}") from None
 
     def _corner(self, element: str, params: Mapping[str, Any], asset: str | None, shot_id: str, corner: str) -> dict[str, Any]:
         corner = corner.replace("_", "-").lower()

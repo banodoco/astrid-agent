@@ -34,6 +34,8 @@ import re
 from typing import Any, Mapping, Sequence
 
 from astrid.core.timeline.astrid_ns import read_app
+from astrid.sdk.media_display import entry_digest, internal_asset_entry, short_key
+from astrid.sdk.media_ids import short_media_ids
 
 __all__ = [
     "build_cut_table",
@@ -403,6 +405,7 @@ def build_cut_table(bundle: Mapping[str, Any]) -> dict[str, Any]:
     occurrences = occurrences_from_bundle(bundle)
     chapters: list[dict[str, Any]] = []
     word_sources: dict[str, str] = {}
+    internal_by_occurrence: dict[str, Any] = {}
     words_by_occurrence: dict[str, list[tuple[float, float, str | None]]] = {}
     voice_by_occurrence: dict[str, list[dict[str, Any]]] = {}
     end_of_timeline = 0.0
@@ -421,6 +424,7 @@ def build_cut_table(bundle: Mapping[str, Any]) -> dict[str, Any]:
             })
         shot = occurrence.get("shot", {})
         internal = _internal(shot)
+        internal_by_occurrence[occurrence_id] = internal
         kinds = _track_kinds(internal)
         clips = [_map(clip) for clip in _list(internal.get("clips")) if isinstance(clip, Mapping)]
         words, source = _words_for_occurrence(shot, start, clips, kinds)
@@ -428,6 +432,12 @@ def build_cut_table(bundle: Mapping[str, Any]) -> dict[str, Any]:
         words_by_occurrence[occurrence_id] = words
         voice_by_occurrence[occurrence_id] = [s for s in occurrence["spans"] if s["audio"] and s["end"] > s["start"]]
     rows: list[dict[str, Any]] = []
+
+    def media_of(occurrence_id: str, clip: Any) -> str | None:
+        """The canonical digest of the clip's registry asset (JSON keeps it whole; the human table shows a short id)."""
+        asset = clip.get("asset") if isinstance(clip, Mapping) else None
+        return entry_digest(internal_asset_entry(internal_by_occurrence.get(occurrence_id), asset))
+
     for cut in picture_cuts(occurrences, fps=fps):
         win_start, win_end = cut["start"], cut["end"]
         base = cut["clip"]
@@ -437,6 +447,7 @@ def build_cut_table(bundle: Mapping[str, Any]) -> dict[str, Any]:
                 "track": span["track"],
                 "type": span["type"],
                 "asset": span["clip"].get("asset") if isinstance(span["clip"].get("asset"), str) else None,
+                "media_id": media_of(cut["occurrence_id"], span["clip"]),
                 "text": _clip_text(span["clip"]),
                 "enters": round(span["start"] - win_start, 3) if span["start"] > win_start + 1.0 / fps else None,
             }
@@ -463,6 +474,7 @@ def build_cut_table(bundle: Mapping[str, Any]) -> dict[str, Any]:
             "track": cut["track"],
             "type": cut["type"],
             "asset": base.get("asset") if base and isinstance(base.get("asset"), str) else None,
+            "media_id": media_of(cut["occurrence_id"], base),
             "text": _clip_text(base) if base else None,
             "layers": layers,
             "words": len(said),
@@ -595,10 +607,16 @@ def render_summary(
     return "\n".join(lines)
 
 
-def _layer_label(layer: Mapping[str, Any]) -> str:
+def _asset_text(item: Mapping[str, Any], shorts: Mapping[str, str]) -> str:
+    """An asset key as shown: shortened if it embeds a digest, then ``media <short id>`` when it has media."""
+    short = shorts.get(str(item.get("media_id") or ""))
+    return short_key(item["asset"]) + (f" media {short}" if short else "")
+
+
+def _layer_label(layer: Mapping[str, Any], shorts: Mapping[str, str] | None = None) -> str:
     label = layer["type"]
     if layer.get("asset"):
-        label += f" {layer['asset']}"
+        label += f" {_asset_text(layer, shorts or {})}"
     if layer.get("text"):
         label += f' "{layer["text"]}"'
     if layer.get("enters") is not None:
@@ -608,12 +626,13 @@ def _layer_label(layer: Mapping[str, Any]) -> str:
 
 def _row_lines(
     row: Mapping[str, Any], fps: float, width: int, changed_clip_ids: set[str] | None = None,
+    shorts: Mapping[str, str] | None = None,
 ) -> list[str]:
     parts = []
     if row["type"] and row["type"] not in (row.get("clip_id") or ""):
         parts.append(row["type"])
     if row.get("asset"):
-        parts.append(str(row["asset"]))
+        parts.append(_asset_text(row, shorts or {}))
     if row.get("text"):
         parts.append(f'"{row["text"]}"')
     sequence = row.get("sequence") or {}
@@ -643,7 +662,7 @@ def _row_lines(
                     grouped.add(kind)
                     labels.append(f"{kind} ×{counts[kind]}")
                 continue
-            labels.append(_layer_label(layer))
+            labels.append(_layer_label(layer, shorts))
         layers = " · ".join(labels)
         lines.append(_wrap("      + " + layers, width))
     if row.get("say"):
@@ -687,6 +706,10 @@ def render_cut_table(
     for row in rows:
         by_shot.setdefault(row["occurrence_id"], []).append(row)
     sources = _map(table.get("word_sources"))
+    # Short ids are unique within the whole table, not just the rows shown on this page.
+    shorts = short_media_ids(
+        digest for row in table.get("rows") or [] for digest in
+        [row.get("media_id"), *(layer.get("media_id") for layer in row.get("layers") or [])] if digest)
     for shot in shots:
         members = by_shot.get(shot["occurrence_id"])
         if not members:
@@ -697,7 +720,7 @@ def render_cut_table(
             f"shot {shot['shot_id']} · words: {sources.get(shot['occurrence_id'], 'unknown')}"
         )
         for row in members:
-            lines.extend(_row_lines(row, fps, width, changed_clip_ids))
+            lines.extend(_row_lines(row, fps, width, changed_clip_ids, shorts))
     shot_occurrences = {shot["occurrence_id"] for shot in shots if by_shot.get(shot["occurrence_id"])}
     unsectioned = [row for row in rows if row["occurrence_id"] not in shot_occurrences]
     if unsectioned:
@@ -705,7 +728,7 @@ def render_cut_table(
         if shots:
             lines.append(f"Unsectioned · {len(unsectioned)} cuts")
         for row in unsectioned:
-            lines.extend(_row_lines(row, fps, width, changed_clip_ids))
+            lines.extend(_row_lines(row, fps, width, changed_clip_ids, shorts))
     if not rows:
         lines.append("(no cuts in this selection)")
     return "\n".join(lines)

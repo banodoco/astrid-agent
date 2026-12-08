@@ -91,6 +91,7 @@ from astrid.packs.timeline.cli_visualize import (  # noqa: F401  (re-exported: t
     _visualize_working_copy,
     _window_navigation,
 )
+from astrid.sdk.media_ids import canonical_digest
 from astrid.sdk.workspace_client import WorkspaceClientError
 
 __all__ = ["COMMANDS", "build_parser"]
@@ -2543,11 +2544,30 @@ def _cmd_render(parsed: argparse.Namespace) -> int:
                         (artifact.get(key) for key in ("url", "path", "locator", "object_id") if artifact.get(key)),
                         None,
                     )
-                    if location:
+                    # A bare object id is the full digest: shown below as a short id instead.
+                    if location and canonical_digest(location) is None:
                         print(f"output: {location}")
+        _print_render_media(parsed, outputs)
         if data.get("video"):
             print(f"video: {data['video']}   (export: {data['export']})")
     return 0
+
+
+def _print_render_media(parsed: argparse.Namespace, outputs: Mapping[str, Any]) -> None:
+    """``media: <short id>  <file name>`` for each non-log output of a finished render.
+
+    Short ids grow against the project's media digests (one listing read); if that read fails they print
+    8 characters. The full digest stays in ``--json``."""
+    from astrid.sdk.media_display import output_media_rows, output_short_ids, project_digests
+
+    rows, _logs = output_media_rows([row for row in (outputs.get("managed_outputs") or []) if isinstance(row, Mapping)])
+    if not rows:
+        return
+    shorts = output_short_ids(rows, project_digests(parsed.client, parsed.project))
+    for row in rows:
+        digest = canonical_digest(row.get("digest")) or canonical_digest(row.get("object_id"))
+        if digest in shorts:
+            print("media: " + "  ".join(str(part) for part in (shorts[digest], row.get("filename") or row.get("name")) if part))
 
 
 def _cmd_commit(parsed: argparse.Namespace) -> int:

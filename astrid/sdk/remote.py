@@ -27,7 +27,7 @@ from .execution_request import (
     reject_caller_execution_binding,
     require_targeted_execution_binding_support,
 )
-from .media_ids import MediaIdError, canonical_digest, resolve_project_media
+from .media_ids import MediaIdError, canonical_digest, resolve_project_media, short_media_ids
 from .pagination import page_pair, paged_rows
 from .workspace_client import WorkspaceClient, WorkspaceClientError
 
@@ -2014,6 +2014,13 @@ class RemoteMedia(_RemoteFamily):
             canonical = canonical_digest(row.get(field))
             if canonical is not None:
                 row[field] = canonical
+        # The short id grown against every digest in the project (the rows are already in hand), so the
+        # resolver's MediaRef carries the same id the listings print.
+        digest = canonical_digest(row.get("digest")) or canonical_digest(row.get("object_id"))
+        if digest is not None:
+            row["short_id"] = short_media_ids([digest], universe=(
+                d for r in rows if isinstance(r, Mapping)
+                for d in (canonical_digest(r.get("digest")) or canonical_digest(r.get("object_id")),) if d))[digest]
         return DomainResult.success(row)
     def read_bytes(self, object_id: str) -> bytes:
         """Read runtime-authorized artifact bytes, including unscoped outputs.

@@ -1095,6 +1095,7 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
     from .delivery import admitted_project, open_url_for
     admitted = None
     transcription_run = None
+    media_universe = None
     transcribing = parsed.modality == 'audio' and kwargs.get('mode') == 'transcribe'
     try:
         facade = _generate_facade()
@@ -1130,6 +1131,7 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
                 if not parsed.no_wait:
                     from .delivery import deliver_generation
                     result = deliver_generation(result, client=client, out=parsed.out, project=parsed.project)
+                    media_universe = _project_media_universe(client, result, parsed.project)
                     if transcribing:
                         transcription_run = _transcription_run_id(client, result)
                 else:
@@ -1169,6 +1171,7 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
         print(f"{parsed.modality} generation complete", file=output)
         for path in payload.get("image_paths", []):
             print(path, file=output)
+        _print_output_media(payload, media_universe, output)
         if payload.get("run_dir"):
             print(f"run: {payload['run_dir']}", file=output)
         if payload.get('run_id'):
@@ -1176,6 +1179,31 @@ def _main_request(argv: list[str], stack, *, output=None) -> int:
             media = payload.get('media_id') or '<media-id>'
             print(f"import: astrid timelines transcripts import {media} --project <project> --from-run {payload['run_id']}", file=output)
     return 0
+
+
+def _project_media_universe(client, result, project):
+    """The project's media digests, read once after a delivered generation, to grow short ids; ``None`` if unreadable."""
+    from astrid.sdk.media_display import project_digests
+
+    payload = result.to_dict() if hasattr(result, 'to_dict') else result
+    if not isinstance(payload, dict) or not payload.get('delivered'):
+        return None
+    manifest = payload.get('manifest') if isinstance(payload.get('manifest'), dict) else {}
+    rows = manifest.get('outputs') if isinstance(manifest.get('outputs'), list) else []
+    project = next((row['project_id'] for row in rows if isinstance(row, dict) and row.get('project_id')), project)
+    return project_digests(client, project)
+
+
+def _print_output_media(payload, universe, output):
+    """One ``media: <short id>  <file name>`` line per delivered output; the full digest stays in ``--json``."""
+    from astrid.sdk.media_display import output_short_ids
+
+    delivered = [row for row in payload.get('delivered') or [] if isinstance(row, dict)]
+    shorts = output_short_ids(delivered, universe)
+    for row in delivered:
+        short = shorts.get(row.get('digest'))
+        if short:
+            print(f"media: {short}  {row.get('filename') or ''}".rstrip(), file=output)
 
 
 def _transcription_run_id(client, result):

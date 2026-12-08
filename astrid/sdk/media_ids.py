@@ -11,7 +11,9 @@ Display
     even where fewer characters would be unique, so a displayed id is never refused as too
     short. :func:`short_media_ids` computes it for a batch (``universe`` widens the set it must
     be unique within; without one the batch is the universe); :func:`short_media_id` for one
-    digest. At 8 hex, a wrong display from an incomplete batch is negligibly unlikely. The
+    digest. At 8 hex, a wrong display from an incomplete batch is negligibly unlikely. A resolved
+    :class:`MediaRef` carries the short id grown against the project's digests (``media show`` rows carry it);
+    :mod:`astrid.sdk.media_display` gathers the digests a command prints against. The
     Runtime will later return ``short_id`` on every media row, and clients will prefer it.
     The full 64-hex digest is hidden from people: it appears only in ``--json`` and in
     receipts and logs, where it is printed followed by the short id.
@@ -377,7 +379,8 @@ def _resolve_handle(client: Any, project: str, text: str) -> MediaRef:
     from .media_handles import MediaHandleError, resolve_media_handle  # media_handles imports this module
 
     try:
-        descriptor, _ = resolve_media_handle(client, project, text)
+        shown: dict[str, str] = {}
+        descriptor, _ = resolve_media_handle(client, project, text, short_id_out=shown)
     except MediaHandleError as exc:
         raise MediaIdError("not_found", str(exc), "miss") from exc
-    return _record(descriptor, text)
+    return _record({**descriptor, **shown}, text)

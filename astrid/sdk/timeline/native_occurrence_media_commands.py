@@ -57,8 +57,18 @@ def _consume(ctx, owner, ids):
             ctx.read(ref, [field])
 
 
+def _canonical(object_id):
+    """The write guard: a registry or payload media id is always the canonical full digest."""
+    from ..media_ids import MediaIdError, require_canonical_digest
+
+    try:
+        return require_canonical_digest(object_id)
+    except MediaIdError as exc:
+        raise CommandError(exc.message, kind='malformed_media_id') from None
+
+
 def _binding(pin, kind, *, verified=None):
-    entry = {'media_id': pin['object_id'], 'type': kind,
+    entry = {'media_id': _canonical(pin['object_id']), 'type': kind,
              'generationId': pin['generation_id'], 'variantId': pin['variant_id']}
     if verified is not None:
         if kind in ('video', 'audio'):
@@ -301,7 +311,7 @@ def _swap(ctx, command, owner, limit):
             ctx.clear(owner + '/asset:' + alias, ['resolution'])
         for key, replacement in binding.items():
             ctx.write(owner + '/asset:' + alias, [key], replacement)
-        _replace_payload_media(ctx, owner, old['object_id'], pin['object_id'])
+        _replace_payload_media(ctx, owner, old['object_id'], _canonical(pin['object_id']))
     else:
         # Only the asset field changes. Existing declarations, element params,
         # sequence/layer identity and exact numeric timing remain authenticated

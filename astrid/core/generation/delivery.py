@@ -99,6 +99,7 @@ def _deliver(payload, rows, *, client, out, managed, project):
         from astrid.sdk.generation import _resolve_invoke_destination
         _, project = _resolve_invoke_destination(client=client, out=out, project=None, project_root=None)
     paths = []
+    delivered = []
     with TemporaryDirectory(prefix='.astrid-delivery-', dir=root) as scratch:
         def open_verified(reference, digest, *, size=None, slot):
             # Reuse the product's scoped resolver, integrity checks and CAS
@@ -169,10 +170,16 @@ def _deliver(payload, rows, *, client, out, managed, project):
             used.add(path)
             staged.append((temporary, path))
             paths.append(str(path))
+            if digest:
+                delivered.append({'path': str(path), 'filename': name, 'digest': 'sha256:' + digest,
+                                  'media_type': row.get('media_type')})
         # No requested file is replaced until every object passes verification.
         for temporary, path in staged:
             os.replace(temporary, path)
     result = {**payload, 'image_paths': paths, 'run_dir': str(root)}
+    if delivered:
+        # Each delivered output with its full digest (the human summary prints the short id).
+        result['delivered'] = delivered
     if project:
         result['open_url'] = open_url_for(project)
     return result

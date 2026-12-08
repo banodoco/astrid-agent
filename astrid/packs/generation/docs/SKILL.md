@@ -108,6 +108,8 @@ The CLI has the same shape:
 `--dry-run` prints the plan without running it. `--out` puts the result in a
 folder you name; without it, files land in `./outputs/<task-id>/`.
 
+A finished generation prints `media: <id>  <file>` for each output (for example `media: 7f8ca79f  minkhole-cut-r8.mp4`). That short id is the media id for any later step (`--ref`, `shots add`, `timelines edit`). Find it again with `run-astrid tasks show <task-id> --project P` (outputs: role, file, id, type), `tasks follow` (`media=7f8ca79f` on the completed line), `tasks list`, `runs show`, or `media list`. `--json` carries the full digest.
+
 Until first-frame conditioning lands, image-to-video uses the image as a style and subject reference, not as the exact first frame; the first frame is not guaranteed to match the picture.
 
 To cancel a stuck or unwanted generation, run

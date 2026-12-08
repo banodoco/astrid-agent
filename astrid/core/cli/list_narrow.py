@@ -68,18 +68,55 @@ def machine_label(task: Mapping[str, Any]) -> str:
     return f"{label} ({device})" if device not in (None, "", "auto") else label
 
 
-def primary_output_name(task: Mapping[str, Any]) -> str | None:
-    """The file name of a task's primary output (else its first output), when it settled one."""
+def primary_output(task: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """A task's primary output row (else its first non-log output), when it settled one."""
     result = task.get("result") if isinstance(task, Mapping) else None
     outputs = result.get("outputs") if isinstance(result, Mapping) else None
     if not isinstance(outputs, list):
         return None
     outputs = [o for o in outputs if isinstance(o, Mapping) and o.get("role") != "log"]
-    chosen = next((o for o in outputs if o.get("is_primary")), outputs[0] if outputs else None)
+    return next((o for o in outputs if o.get("is_primary")), outputs[0] if outputs else None)
+
+
+def primary_output_name(task: Mapping[str, Any]) -> str | None:
+    """The file name of a task's primary output (else its first output), when it settled one."""
+    chosen = primary_output(task)
     if chosen is None:
         return None
     name = chosen.get("filename") or chosen.get("name")
     return str(name) if name else None
+
+
+def output_digests(tasks: Any) -> list[str]:
+    """The digests of the primary outputs of *tasks* (rows or one task's output source)."""
+    from astrid.sdk.media_ids import canonical_digest
+
+    found = []
+    for task in tasks:
+        chosen = primary_output(task) if isinstance(task, Mapping) else None
+        digest = canonical_digest((chosen or {}).get("digest")) or canonical_digest((chosen or {}).get("object_id"))
+        if digest:
+            found.append(digest)
+    return found
+
+
+def output_label_with_short_id(universe: Any = None) -> Callable[[Mapping[str, Any]], str | None]:
+    """An ``output_of`` for :func:`render_list_table`: ``<file name>  <short id>``.
+
+    Short ids are grown within *universe* (the project's digests) when it is given; without it they
+    print 8 characters."""
+    from astrid.sdk.media_display import output_short_ids
+
+    def label(task: Mapping[str, Any]) -> str | None:
+        name = primary_output_name(task)
+        chosen = primary_output(task)
+        if chosen is None:
+            return name
+        shorts = output_short_ids([chosen], universe)
+        short = next(iter(shorts.values()), None)
+        return " ".join(part for part in (name, short) if part) or None
+
+    return label
 
 
 def _when(value: object) -> datetime | None:
