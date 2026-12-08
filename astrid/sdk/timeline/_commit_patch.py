@@ -1300,6 +1300,7 @@ def inverse_address_resolver(entries, head_bundle, *, load_boundary, load_histor
                     else:
                         contexts.setdefault(id(capture), (boundary, output))
             if step is not None:
+                read_sites = None
                 for dependency in step.get('dependencies', []):
                     if id(dependency) in contexts:
                         continue
@@ -1309,12 +1310,19 @@ def inverse_address_resolver(entries, head_bundle, *, load_boundary, load_histor
                     if dependency['kind'] == 'field' and not any(
                             binding.get('key') == 'commit.read' and binding.get('dependency') == dependency
                             for record in records for binding in record['bindings']):
+                        # Build lazily: the old scan never resolved reads when
+                        # every dependency was already bound or was not a field.
+                        if read_sites is None:
+                            read_sites = {}
+                            for record in records:
+                                for read in record['reads']:
+                                    ref, path = canonical_site(boundary, read['ref'], read['path'])
+                                    read_sites.setdefault((ref, tuple(path)), []).append(read)
                         sources = {read['ref'].split('/', 1)[0] if read['ref'].startswith('occurrence:')
                                    and '/' in read['ref'] else None
-                                   for record in records for read in record['reads']
-                                   if canonical_site(boundary, read['ref'], read['path'])
-                                   == (dependency['ref'], dependency['path'])
-                                   and equal(read['state'], dependency['state'])}
+                                   for read in read_sites.get(
+                                       (dependency['ref'], tuple(dependency['path'])), ())
+                                   if equal(read['state'], dependency['state'])}
                         if len(sources) == 1:
                             owners[id(dependency)] = sources.pop()
 
