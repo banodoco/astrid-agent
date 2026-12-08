@@ -7649,50 +7649,79 @@ class GenericPackHost:
                 visit(dependency, dependency_root)
 
         visit(str(record.definition.metadata.get("source_pack") or root.name), root)
-        if record.id in {"rendering.clip_check", "rendering.clip_copy"} and task_data is not None:
-            # The extra owner is named by the immutable revision projection,
+        render_task = record.id in {"rendering.render", "rendering.clip_check", "rendering.clip_copy"}
+        spec = _admitted_task_spec(task_data) if render_task and task_data is not None else {}
+        inputs = spec.get("inputs")
+        # Only the canonical film authority can add film owners. Plain file
+        # inputs and a clip-shaped request keep their ordinary selection.
+        film = (record.id == "rendering.render" and isinstance(inputs, Mapping)
+                and isinstance(inputs.get("timeline_authority"), Mapping))
+        if task_data is not None and (film or record.id in {"rendering.clip_check", "rendering.clip_copy"}):
+            # Extra owners are named by the immutable revision projection,
             # not by a caller-supplied path or an ambient pack search.
             from astrid.core.foundation.paths import REPO_ROOT
             from astrid.core.pack.imports import _require_renderer_origin
 
-            spec = _admitted_task_spec(task_data)
-            inputs = spec.get("inputs")
+            label = "film" if film else "clip"
             if not isinstance(inputs, Mapping):
-                raise HostError("clip render has no admitted inputs")
+                raise HostError(f"{label} render has no admitted inputs")
             ref = inputs.get("timeline_snapshot_ref") or spec.get("timeline_snapshot_ref")
             if not isinstance(ref, Mapping) or ref.get("source_kind") != "revision":
-                raise HostError("clip render requires a frozen revision reference")
+                raise HostError(f"{label} render requires a frozen revision reference")
             digest = ref.get("digest")
             authorized = task_data.get("input_object_ids") or task_data.get("spec", {}).get("input_object_ids", ())
             if (not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
                     or digest not in authorized):
-                raise HostError("clip snapshot is not authorized by the claim")
+                raise HostError(f"{label} snapshot is not authorized by the claim")
             data = self._client_operation("get_object")(digest[7:])
             if not isinstance(data, (bytes, bytearray)):
                 data = getattr(data, "data", None)
             if not isinstance(data, (bytes, bytearray)) or hashlib.sha256(data).hexdigest() != digest[7:]:
-                raise HostError("clip snapshot digest mismatch")
+                raise HostError(f"{label} snapshot digest mismatch")
             try:
                 snapshot = json.loads(data)
                 clips = snapshot["config"]["clips"]
-                matches = [clip for clip in clips if isinstance(clip, Mapping) and clip.get("id") == inputs.get("clip")]
-                element = matches[0].get("elementRef") if len(matches) == 1 else None
-                owner = element.get("packId") if isinstance(element, Mapping) else None
+                if not isinstance(clips, list):
+                    raise ValueError("clips must be an array")
+                if film:
+                    owners = set()
+                    for clip in clips:
+                        element = clip.get("elementRef") if isinstance(clip, Mapping) else None
+                        if element is not None:
+                            owner = element.get("packId") if isinstance(element, Mapping) else None
+                            if not isinstance(owner, str) or not owner:
+                                raise ValueError("film element has no pack owner")
+                            owners.add(owner)
+                else:
+                    matches = [clip for clip in clips if isinstance(clip, Mapping) and clip.get("id") == inputs.get("clip")]
+                    element = matches[0].get("elementRef") if len(matches) == 1 else None
+                    owner = element.get("packId") if isinstance(element, Mapping) else None
+                    if not isinstance(owner, str) or owner != inputs.get("renderer_pack"):
+                        raise HostError("clip renderer owner differs from the frozen clip")
+                    owners = {owner}
             except (KeyError, TypeError, ValueError) as exc:
-                raise HostError("invalid frozen clip snapshot") from exc
-            if not isinstance(owner, str) or owner != inputs.get("renderer_pack"):
-                raise HostError("clip renderer owner differs from the frozen clip")
-            owner_root = inventory.get(owner)
-            if owner_root is None:
-                raise HostError(f"clip renderer owner {owner!r} is not discovered")
-            expected = inputs.get("renderer_pack_digest")
-            if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
-                raise HostError("clip renderer requires an admitted source digest")
+                raise HostError(f"invalid frozen {label} snapshot") from exc
             try:
-                _require_renderer_origin(owner_root.resolve(), owner, Path(REPO_ROOT))
-                visit(owner, owner_root)
-                if selected[owner]["source_digest"] != expected:
-                    raise HostError("clip renderer source digest mismatch")
+                discovered_sources = getattr(self, "_discovered_source_inventory", {})
+                for owner in sorted(owners):
+                    owner_root = inventory.get(owner)
+                    if owner_root is None:
+                        raise HostError(f"{label} renderer owner {owner!r} is not discovered")
+                    expected = (discovered_sources.get(str(owner_root), (None,))[0] if film
+                                else inputs.get("renderer_pack_digest"))
+                    if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
+                        raise HostError(f"{label} renderer requires an admitted source digest")
+                    _require_renderer_origin(owner_root.resolve(), owner, Path(REPO_ROOT))
+                    visit(owner, owner_root)
+                    if selected[owner]["source_digest"] != expected:
+                        raise HostError(f"{label} renderer source digest mismatch")
+                if film:
+                    # The whole dependency closure must still be the inventory
+                    # discovery admitted, not freshly trusted edited bytes.
+                    for entry in selected.values():
+                        expected = discovered_sources.get(entry["root"], (None,))[0]
+                        if entry["source_digest"] != expected:
+                            raise HostError("film renderer closure source digest mismatch")
                 # Verify the full selected map now, and again through the
                 # existing capture/dispatch custody gates before launch.
                 validate_selected_pack_map(selected)
