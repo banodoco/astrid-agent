@@ -12,15 +12,22 @@ finish (SAM Audio clean-up and mix), final delivery and close-out. Return story 
 
 ## S7 — Edit
 
-**First pass.** Work on the alignment timeline: replace each previs shot as its
-material arrives, first with its approved anchor as a still, then with its take,
-and render the whole film with its contact sheet after each pass. Keep previs
-on a lower track so any shot can fall back to it. When every shot is a take,
-tighten timing to the main words, then ask for picture lock.
+**First pass.** Work on the alignment timeline. Retain the previs lane
+(`previs`), the anchors and other guides (`guide`), and the takes lane (`draft`
+by default). Review them in Everything when available. Do not replace the
+previs clip's asset with the anchor or take; do not remove alternate takes.
+Approval changes the chosen take's clip status to `output` and the other takes
+to `draft` (the atomic shot-plan approval in TS-17, with take placement in
+TS-18). Check that any superseded source picture or temporary audio is
+non-rendering too, without demoting unchanged picture or approved audio that
+still belongs in the cut. Before these approval and placement changes land,
+status setters alone are not proof of shot-plan approval. Review the approved
+cut in Output only and render it with its contact sheet after each pass.
+When every changed shot has an approved take, tighten timing to the main
+words, then ask for picture lock.
 
-
-Assemble the approved takes in the source timeline, preserving its intended
-order and cut points unless the creator approves a change. Match the picture
+Assemble by status in the same source timeline, preserving intended order and
+cut points unless the creator approves a change. Match the picture
 to the project (resolution, frame rate, aspect ratio, colour treatment and
 grain); check every join for continuity, including screen direction, eyelines,
 lighting, framing and motion. Look at the edited timeline, then inspect the
@@ -32,6 +39,11 @@ shot plans:
 ```
 
 Resolve every `unplanned`, `invalid` and `not_approved` item before edit lock.
+Inspect effective status (clip, then track, then shot occurrence, then `output`)
+for each chosen take and every overlapping alternative. Plan approval and
+render eligibility are distinct checks; only the chosen output and intentional
+unchanged material may render. Compare the output-only review with export;
+Everything is for inspecting retained material, not proof of final delivery.
 Show the creator the revised cut
 and ask for explicit approval of the named revision before edit lock. The S5
 voice gate protects making final picture takes; edit lock follows assembly

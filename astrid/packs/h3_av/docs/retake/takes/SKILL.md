@@ -18,17 +18,14 @@ to [story](../story/SKILL.md), rather than silently changing the approved cut.
 Work in scene order, one shot at a time. First check its planned method. For
 `K`, record the unchanged shot in its shot plan and skip the remaining steps:
 there is no recipe, voice-slice inspection, dry run, take or take approval.
-For a V-only shot, keep the picture unchanged. Inspect the selected audio from
-`inputs.voice.media` over the planned picture and timing, then record it as a
-take with its selected source range and `covers=["V"]`; no recipe, mask,
-generation dry run or GPU is involved. Get explicit take approval and set
-`status=approved` in the shot plan. The take may contain a media ID without a
-generation ID. For example, use
-`timelines shots plan set SHOT --project P --timeline T --add-take
-'{"media":"<voice media id>","range":[START,END],"covers":["V"]}'
---set status=approved`. If rejected, leave the shot unapproved
-(`status=in_progress` or `take_ready`); `plan list` reports it in
-`not_approved` until an approved take is recorded.
+For a V-only shot, keep the picture unchanged and rendering. Inspect the
+selected voice input over the planned picture and timing, then retain it on an
+audio takes lane as a `draft` clip with its selected source range and
+`covers=["V"]`; no recipe, mask, generation dry run or GPU is involved. Get
+explicit approval of that voice take before promoting it to `output`. The
+record may contain a media ID without a generation ID. If rejected, retain it
+as `draft` and leave the shot unapproved (`status=in_progress` or `take_ready`);
+`plan list` reports it in `not_approved` until approval.
 
 For other changed shots, then:
 
@@ -47,7 +44,8 @@ For other changed shots, then:
    recipe and resolve named refusals before making a take.
 4. Inspect the take across the changed region and listen for the exact words,
    voice and sync. Check the final syllable, picture and cut boundaries. Record
-   the take and its verified method coverage in the shot plan; keep the shot in
+   the take and its verified method coverage in the shot plan, retaining each
+   candidate on the takes lane as `draft`; keep the shot in
    progress until a take covers every planned method. A combined-method take
    must cover every planned method. A changed-shot take requires the person's
    explicit approval in its shot plan, regardless of feedback cadence. At
@@ -77,8 +75,32 @@ The compiled plan binds `source-with-fixed-audio.wav`. Two routes do not work: a
 - Dry-run each request to check validity. Judge the picture on the returned take. Claim one machine with a spend cap and deadline. Admit jobs with `--no-wait`, follow their IDs with `astrid tasks show`, fetch each take with `astrid media open --materialize`, then release the machine. For a lossless Matroska/FFV1 take, make a browser viewing copy ([astrid-dev#864](https://github.com/banodoco/astrid-dev/issues/864)).
 - Reference images with black letterbox bars baked into the pixels are cleaned before generation: `astrid media crop <media> --project P --remove-bars` (dry run first, see [media crop](../../../../_core/docs/SKILL.md#crop-still-images-and-video)); use the cleaned item as the reference, never the barred original.
 - Check every take with `visualize` (region zoom on the changed area, a strip across the shot), against the staging sheet's row for its camera family, and with timed words for speech. The owner judges look, voice and lip sync.
-- Plan: read the shot's inputs from its plan (`timelines shots plan show <shot> --project P --timeline T`: references, masks, voice slice), never from memory or another file. Set `status=in_progress` when the pass starts. After checking the take in visualize, record the methods it satisfies: `timelines shots plan set <shot> --project P --timeline T --add-take '{"generation": "<run id>", "media": "<media id>", "note": "...", "covers": ["LC"]}'`. Keep the shot in progress until one take covers every planned method, then set `status=take_ready`.
-- When the owner approves a take, run `timelines shots plan set <shot> --project P --timeline T --set status=approved` (and say in a take's `note` which take was approved, if there are several).
+- Plan: read the shot's inputs from its plan (`timelines shots plan show SHOT --project P --timeline T`: references, masks, voice slice), never from memory or another file. Set plan `status=in_progress` when the pass starts. After checking the take in visualize, record the methods it satisfies. Keep the shot in progress until one take covers every planned method, then set plan `status=take_ready`.
+
+### Retain and approve the take, not a replacement asset
+
+The takes lane defaults to `draft`. Each candidate gets a separate clip and
+keeps its identity, source range and timing. A take-ready plan is not a
+rendering clip. The completed Retake flow (Plan 126 TS-17 and TS-18) places a
+new take on that lane as `draft` when recording it with `--add-take`, records
+its clip ID in the plan, and on explicit approval promotes the chosen clip to
+`output` while demoting the other takes to `draft` in one commit. Reapproval
+changes the choice, not the clips. A missing take clip is a refusal, not a
+reason to silently replace another clip. Do not treat this automatic placement
+or promotion as available until those tasks have landed and been proved.
+
+The status setters already exist independently of that automation. On a saved
+working copy, for example, set the status of an existing candidate (substitute
+the actual timeline, project and exact clip ID for T, P and CLIP):
+
+```sh
+astrid timelines edit T --project P --clip CLIP --status draft
+```
+
+This changes only the timeline status; it does not approve the shot plan or
+create the take. Use the same status setter for the existing previs and guide
+clips if they need an explicit status. Do not mark the entire takes lane
+`output`, since that would admit other candidates by inheritance.
 
 **Checklist:** S6.1–S6.2. Inspect and report each shot; get explicit approval
 for each changed-shot take in its shot plan. Then [Look, report, get feedback](../SKILL.md#look-report-get-feedback).

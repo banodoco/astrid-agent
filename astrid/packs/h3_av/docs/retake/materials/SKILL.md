@@ -59,8 +59,12 @@ in this frame, their action and facing. Use verbatim prompt mode and the exact
 project frame size. Approve each anchor before making the next. Give characters
 contact shadows, bounce light and matching focus; sprites are placeholders.
 Review each anchor beside its previs and the full set as a scene-order strip.
-Keep aligned previs and anchor/take tracks on the timeline; record all references,
-including character sheets and previous anchor, in shot-plan `inputs.references`.
+Keep the previs lane and a separate `guide` lane aligned inside the shot.
+Place anchors, masks and other reviewable guide material on the guide lane;
+its clips are not delivery picture or sound even after their material approval.
+Keep the take lane separate (see [takes](../takes/SKILL.md)). Record all
+references, including character sheets and the previous anchor, in the shot
+plan. Approval of an anchor is a materials gate, not approval of a take.
 Own the materials gate: obtain approval of the look plate, sheets and anchors.
 
 ## S4 — Source material
