@@ -8,6 +8,7 @@ from pathlib import Path
 import jsonschema
 import pytest
 
+from tests.installer_capacity_fixtures import with_capacity
 from astrid.core.rendering import _local_schema, node_pin, remotion_runtime
 from astrid.core.timeline import banodoco_schema
 from astrid.installer.backend import Backend
@@ -58,10 +59,10 @@ def test_staged_canonical_schema_reaches_strict_consumer(tmp_path, monkeypatch):
 
     monkeypatch.setattr(backend, "_installed_product_root", installed_root)
     monkeypatch.setattr(backend, "run", run)
-    version = backend.stage({
+    version = backend.stage(with_capacity({
         "agent": {"sha": "a" * 40}, "runtime": {"sha": "b" * 40},
         "tools": {"uv": {"version": "1.0.0"}, "python": {"version": "3.11.9"}},
-    }, backend.root, tmp_path / "data")
+    }, monkeypatch, tmp_path), backend.root, tmp_path / "data")
     agent = version.root / "a"
     assert hashlib.sha256((agent / SCHEMA).read_bytes()).hexdigest() == (
         "f870150ffd0e42365c048965e2f7c08efc959c36db76ed4cba59de2e58ab4e08"

@@ -1,0 +1,347 @@
+{
+  "description": "Synthetic producer fixture; no installation or platform measurement is claimed.",
+  "manifest": {
+    "schema_version": 1,
+    "release": 17,
+    "agent": {
+      "sha": "1111111111111111111111111111111111111111"
+    },
+    "runtime": {
+      "sha": "2222222222222222222222222222222222222222",
+      "schema_digest": "sha256:e8d78527dcfe4abf22525f8b40460d7723477598ee4a8a39cf188e3aaf9f0560"
+    },
+    "packs": {
+      "astrid_motion": {
+        "repo": "https://example.invalid/packs",
+        "commit": "3333333333333333333333333333333333333333",
+        "digest_rule": "pack-tree-v1",
+        "digest": "ac7c1908c77187240b242de4a3712d68b51caba20cdee17e8803efa3fd50705f"
+      }
+    },
+    "tools": {
+      "uv": {
+        "version": "fixture-uv"
+      },
+      "python": {
+        "version": "fixture-python"
+      },
+      "omp": {
+        "source": {
+          "repo": "https://example.invalid/omp",
+          "sha": "6666666666666666666666666666666666666666"
+        }
+      },
+      "bun": {
+        "version": "fixture-bun",
+        "assets": {
+          "linux-arm64": {
+            "url": "https://example.invalid/bun/linux-arm64.zip",
+            "sha256": "d3ce143ebc3365af6e0e03b744188bfa25bcd18c327a1d67bf781da59358a79e"
+          },
+          "linux-x64": {
+            "url": "https://example.invalid/bun/linux-x64.zip",
+            "sha256": "b13f86573385d83b52cca775b2e17a0a0a67233e67844a5689fba8de281fb662"
+          },
+          "macos-arm64": {
+            "url": "https://example.invalid/bun/macos-arm64.zip",
+            "sha256": "f2e51c1de4a2b73ef9e9abade24dbd42fa4f0b0d4c17cc23b97659d19af0d4f6"
+          },
+          "macos-x64": {
+            "url": "https://example.invalid/bun/macos-x64.zip",
+            "sha256": "64824b10e4665e157fd26c18a7b2efacce83223e86a4759b20db896d461179aa"
+          },
+          "windows-x64": {
+            "url": "https://example.invalid/bun/windows-x64.zip",
+            "sha256": "521e0a499393b4d74cabec527780becb4b0e407bfc10afddcb9b1b6143ac8157"
+          }
+        }
+      },
+      "node": {
+        "version": "fixture-node",
+        "assets": {
+          "linux-arm64": {
+            "url": "https://example.invalid/node/linux-arm64.zip",
+            "sha256": "746e4a4ba3bd471ea14a5723830a2719f090fdf40c618f8adc3083a49aa0bcff"
+          },
+          "linux-x64": {
+            "url": "https://example.invalid/node/linux-x64.zip",
+            "sha256": "245b459cc98928670e4553bc0b12c1f7c112cec355bb16b3466195fa007c2e45"
+          },
+          "macos-arm64": {
+            "url": "https://example.invalid/node/macos-arm64.zip",
+            "sha256": "0afbddf886b6079c8c63e81911c4b947778c382f432fde1785651dac995c0495"
+          },
+          "macos-x64": {
+            "url": "https://example.invalid/node/macos-x64.zip",
+            "sha256": "7048a3f76c8d75c8862ebc7e1625aeee4455a5c511bc6938adecd243b52085d5"
+          },
+          "windows-x64": {
+            "url": "https://example.invalid/node/windows-x64.zip",
+            "sha256": "5157bedb002ccc32f56b58a59985fc19b9e319da78db2ed8bf2889d5efbcc3a9"
+          },
+          "windows-arm64": {
+            "url": "https://example.invalid/node/windows-arm64.zip",
+            "sha256": "950ae1e850da5a9e7df25cbe2287285a925732ae679bc8b18a9b782403906a96"
+          }
+        }
+      },
+      "ffmpeg": {
+        "version": "fixture-ffmpeg",
+        "assets": {
+          "linux-arm64": {
+            "url": "https://example.invalid/ffmpeg/linux-arm64.zip",
+            "sha256": "7c27d88f104e09fb92278d62bbd9a11de74b28bdc3db9debdf73872f48e604d0"
+          },
+          "linux-x64": {
+            "url": "https://example.invalid/ffmpeg/linux-x64.zip",
+            "sha256": "bbdce1f1a1a242356f912898b713dfcd0f93c4e46af5532b5fbcb771bb6500a8"
+          },
+          "macos-arm64": {
+            "urls": [
+              "https://example.invalid/ffmpeg/macos-arm64.zip",
+              "https://example.invalid/ffmpeg/macos-arm64-ffprobe.zip"
+            ],
+            "sha256": [
+              "7b68779110cded1d71aedc0d09f291525ae58f8e79d7d063c6a98f7e61cd8bbd",
+              "59c0f603cc6a2431097befbd01ba8d866bb8a8322884b27390c6b8cbc524dd83"
+            ]
+          },
+          "macos-x64": {
+            "urls": [
+              "https://example.invalid/ffmpeg/macos-x64.zip",
+              "https://example.invalid/ffmpeg/macos-x64-ffprobe.zip"
+            ],
+            "sha256": [
+              "a1043003d1bfdef62fa7278adfc3d50163fa19a4b7501aea17cb1826467f13e3",
+              "d1527bae9f2461a09fb39ec9aa0ceafeb0e29bf94a79c44c37db8d0e5e6e0964"
+            ]
+          },
+          "windows-x64": {
+            "url": "https://example.invalid/ffmpeg/windows-x64.zip",
+            "sha256": "bc4814d8afdc3902e94551f5906ee825eace169c55e9af6e3d75eb267dad3918"
+          }
+        }
+      }
+    },
+    "vibecomfy": {
+      "sha": "5555555555555555555555555555555555555555"
+    },
+    "lifecycle": {
+      "repo": "https://example.invalid/lifecycle.git",
+      "sha": "4444444444444444444444444444444444444444",
+      "version": "fixture"
+    },
+    "required": {
+      "release": 17,
+      "reason": "Synthetic test release"
+    },
+    "version": "fixture",
+    "versions": {
+      "17": "fixture"
+    },
+    "app": {
+      "sha": "7777777777777777777777777777777777777777"
+    },
+    "source": {
+      "repo": "https://example.invalid/dev",
+      "sha": "8888888888888888888888888888888888888888"
+    }
+  },
+  "receipt": {
+    "schema_version": 1,
+    "revision": "sha256:0f7f8679921cb2cb69ceaf2dda66f5dae60bf4fb523357d2e141fbd8a4b10856",
+    "targets": {
+      "linux-arm64": {
+        "evidence": {
+          "url": "https://example.invalid/synthetic-capacity/linux-arm64.json",
+          "sha256": "eed320a21149391f4131a07ace93581899b7bf3112ae1a0046be1aa8a605e67a",
+          "method": "Synthetic fixture only. Distinct simultaneous allocation samples plus explicit margins; not production measurements."
+        },
+        "destinations": {
+          "program": {
+            "measured_peak_bytes": 1000,
+            "margin_bytes": 10
+          },
+          "python": {
+            "measured_peak_bytes": 1100,
+            "margin_bytes": 11
+          },
+          "uv_cache": {
+            "measured_peak_bytes": 1200,
+            "margin_bytes": 12
+          },
+          "npm_cache": {
+            "measured_peak_bytes": 1300,
+            "margin_bytes": 13
+          },
+          "browser_cache": {
+            "measured_peak_bytes": 1400,
+            "margin_bytes": 14
+          },
+          "temp": {
+            "measured_peak_bytes": 1500,
+            "margin_bytes": 15
+          },
+          "packs": {
+            "measured_peak_bytes": 1600,
+            "margin_bytes": 16
+          }
+        }
+      },
+      "linux-x64": {
+        "evidence": {
+          "url": "https://example.invalid/synthetic-capacity/linux-x64.json",
+          "sha256": "5725b6456c2c9999b043096d5544cd21e46d2934b6a9b2fff97ddd4a9a314b91",
+          "method": "Synthetic fixture only. Distinct simultaneous allocation samples plus explicit margins; not production measurements."
+        },
+        "destinations": {
+          "program": {
+            "measured_peak_bytes": 2000,
+            "margin_bytes": 20
+          },
+          "python": {
+            "measured_peak_bytes": 2100,
+            "margin_bytes": 21
+          },
+          "uv_cache": {
+            "measured_peak_bytes": 2200,
+            "margin_bytes": 22
+          },
+          "npm_cache": {
+            "measured_peak_bytes": 2300,
+            "margin_bytes": 23
+          },
+          "browser_cache": {
+            "measured_peak_bytes": 2400,
+            "margin_bytes": 24
+          },
+          "temp": {
+            "measured_peak_bytes": 2500,
+            "margin_bytes": 25
+          },
+          "packs": {
+            "measured_peak_bytes": 2600,
+            "margin_bytes": 26
+          }
+        }
+      },
+      "macos-arm64": {
+        "evidence": {
+          "url": "https://example.invalid/synthetic-capacity/macos-arm64.json",
+          "sha256": "318cdcc25e1a519751bfbb84f4b81ddb74c959b863a15638a35d8a3e96bd75bb",
+          "method": "Synthetic fixture only. Distinct simultaneous allocation samples plus explicit margins; not production measurements."
+        },
+        "destinations": {
+          "program": {
+            "measured_peak_bytes": 3000,
+            "margin_bytes": 30
+          },
+          "python": {
+            "measured_peak_bytes": 3100,
+            "margin_bytes": 31
+          },
+          "uv_cache": {
+            "measured_peak_bytes": 3200,
+            "margin_bytes": 32
+          },
+          "npm_cache": {
+            "measured_peak_bytes": 3300,
+            "margin_bytes": 33
+          },
+          "browser_cache": {
+            "measured_peak_bytes": 3400,
+            "margin_bytes": 34
+          },
+          "temp": {
+            "measured_peak_bytes": 3500,
+            "margin_bytes": 35
+          },
+          "packs": {
+            "measured_peak_bytes": 3600,
+            "margin_bytes": 36
+          }
+        }
+      },
+      "macos-x64": {
+        "evidence": {
+          "url": "https://example.invalid/synthetic-capacity/macos-x64.json",
+          "sha256": "e5f2445fd53ca6191726ee5a19fb6638c9b642c60e17533404ab824bb17670b1",
+          "method": "Synthetic fixture only. Distinct simultaneous allocation samples plus explicit margins; not production measurements."
+        },
+        "destinations": {
+          "program": {
+            "measured_peak_bytes": 4000,
+            "margin_bytes": 40
+          },
+          "python": {
+            "measured_peak_bytes": 4100,
+            "margin_bytes": 41
+          },
+          "uv_cache": {
+            "measured_peak_bytes": 4200,
+            "margin_bytes": 42
+          },
+          "npm_cache": {
+            "measured_peak_bytes": 4300,
+            "margin_bytes": 43
+          },
+          "browser_cache": {
+            "measured_peak_bytes": 4400,
+            "margin_bytes": 44
+          },
+          "temp": {
+            "measured_peak_bytes": 4500,
+            "margin_bytes": 45
+          },
+          "packs": {
+            "measured_peak_bytes": 4600,
+            "margin_bytes": 46
+          }
+        }
+      },
+      "windows-x64": {
+        "evidence": {
+          "url": "https://example.invalid/synthetic-capacity/windows-x64.json",
+          "sha256": "2945628b47b086e5ef591ba187345b9e5a994441fae3e0ff6134b99c241c5181",
+          "method": "Synthetic fixture only. Distinct simultaneous allocation samples plus explicit margins; not production measurements."
+        },
+        "destinations": {
+          "program": {
+            "measured_peak_bytes": 5000,
+            "margin_bytes": 50
+          },
+          "python": {
+            "measured_peak_bytes": 5100,
+            "margin_bytes": 51
+          },
+          "uv_cache": {
+            "measured_peak_bytes": 5200,
+            "margin_bytes": 52
+          },
+          "npm_cache": {
+            "measured_peak_bytes": 5300,
+            "margin_bytes": 53
+          },
+          "browser_cache": {
+            "measured_peak_bytes": 5400,
+            "margin_bytes": 54
+          },
+          "temp": {
+            "measured_peak_bytes": 5500,
+            "margin_bytes": 55
+          },
+          "packs": {
+            "measured_peak_bytes": 5600,
+            "margin_bytes": 56
+          }
+        }
+      }
+    }
+  },
+  "sources": {
+    "banodoco/astrid-agent/1111111111111111111111111111111111111111/runtime.lock.json": "{\"source_commit\": \"2222222222222222222222222222222222222222\"}",
+    "banodoco/astrid-agent/1111111111111111111111111111111111111111/astrid/packs/runpod/pins.json": "{\"sources\": {\"vibecomfy\": {\"revision\": \"5555555555555555555555555555555555555555\"}, \"lifecycle\": {\"repository\": \"https://example.invalid/lifecycle.git\", \"revision\": \"4444444444444444444444444444444444444444\", \"version\": \"fixture\"}}}",
+    "banodoco/astrid-runtime/2222222222222222222222222222222222222222/contract/manifest.json": "{\"openapi\": \"openapi.json\", \"schemas\": []}",
+    "banodoco/astrid-runtime/2222222222222222222222222222222222222222/contract/openapi.json": "{\"openapi\":\"fixture\"}\n"
+  }
+}

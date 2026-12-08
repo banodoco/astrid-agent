@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 from runtime_protocol import platform
 
+from tests.installer_capacity_fixtures import with_capacity
 from astrid.core.generation.vibecomfy_dependency import VIBECOMFY_ENGINE_REVISION
 from astrid.installer import cli, core, installation, tools
 from astrid.installer.backend import Backend
@@ -484,7 +485,7 @@ def test_stage_uses_source_overrides_and_records_manifest(
     monkeypatch.setattr(backend, "_installed_product_root", installed_root)
     monkeypatch.setattr(backend, "_declare_services", lambda **kwargs: kwargs["folder"] / "services.json")
 
-    version = backend.stage(value, tmp_path / "program", tmp_path / "data")
+    version = backend.stage(with_capacity(value, monkeypatch, tmp_path), tmp_path / "program", tmp_path / "data")
 
     effective = {**value, "vibecomfy": value.get("vibecomfy", {"sha": VIBECOMFY_ENGINE_REVISION})}
     assert calls == [(name, effective[name]["sha"], version.root / directory, effective[name].get("repo"))
@@ -579,7 +580,7 @@ def test_forced_update_restages_damaged_agent_and_tools_from_fresh_candidate(
     candidate_manifest = manifest()
     candidate_release = 10 if outcome == "never-up" else 9
     candidate_manifest["release"] = candidate_release
-    write_json(manifest_path, candidate_manifest)
+    write_json(manifest_path, with_capacity(candidate_manifest, monkeypatch, tmp_path))
     uv = tmp_path / "uv"
     uv.touch()
 
@@ -952,7 +953,7 @@ def test_stage_checks_explicit_vibe_pin_before_fetching_other_sources(tmp_path, 
 
     monkeypatch.setattr("astrid.installer.backend.source", materialize)
     with pytest.raises(ValueError, match="staged Agent recipe"):
-        backend.stage(value, tmp_path / "program", tmp_path / "data")
+        backend.stage(with_capacity(value, monkeypatch, tmp_path), tmp_path / "program", tmp_path / "data")
     assert calls == ["agent"]
 
 
@@ -1011,7 +1012,7 @@ def _canonical_lifecycle():
 def test_stage_accepts_a_lifecycle_pin_that_matches_the_staged_agent(tmp_path, monkeypatch):
     backend, value, reached = _stage_with_lifecycle(tmp_path, monkeypatch, _canonical_lifecycle())
     with pytest.raises(RuntimeError, match="past the lifecycle check"):
-        backend.stage(value, tmp_path / "program", tmp_path / "data")
+        backend.stage(with_capacity(value, monkeypatch, tmp_path), tmp_path / "program", tmp_path / "data")
     assert reached == ["runtime"]
 
 
@@ -1023,7 +1024,7 @@ def test_stage_refuses_a_lifecycle_pin_that_differs_from_the_staged_agent(tmp_pa
     pin[field] = changed
     backend, value, reached = _stage_with_lifecycle(tmp_path, monkeypatch, pin)
     with pytest.raises(ValueError, match="lifecycle pin differs") as caught:
-        backend.stage(value, tmp_path / "program", tmp_path / "data")
+        backend.stage(with_capacity(value, monkeypatch, tmp_path), tmp_path / "program", tmp_path / "data")
     text = str(caught.value)
     assert changed in text and canonical[field] in text
     assert "release manifest whose pins match this Agent" in text and "astrid/packs/runpod/pins.json" in text
@@ -1043,7 +1044,7 @@ def test_stage_lifecycle_refusal_never_prints_url_credentials(tmp_path, monkeypa
         pin = {**_canonical_lifecycle(), "repo": bad_repo}
         backend, value, _ = _stage_with_lifecycle(base, monkeypatch, pin)
         with pytest.raises(ValueError, match="lifecycle pin differs") as caught:
-            backend.stage(value, base / "program", base / "data")
+            backend.stage(with_capacity(value, monkeypatch, base), base / "program", base / "data")
         assert "FAKE_SECRET" not in str(caught.value)
         assert "repository <invalid>" in str(caught.value)
 
@@ -1053,14 +1054,14 @@ def test_stage_accepts_lifecycle_repository_with_trailing_slash(tmp_path, monkey
     pin["repo"] += "/"
     backend, value, reached = _stage_with_lifecycle(tmp_path, monkeypatch, pin)
     with pytest.raises(RuntimeError, match="past the lifecycle check"):
-        backend.stage(value, tmp_path / "program", tmp_path / "data")
+        backend.stage(with_capacity(value, monkeypatch, tmp_path), tmp_path / "program", tmp_path / "data")
     assert reached == ["runtime"]
 
 
 def test_legacy_manifest_without_lifecycle_stages(tmp_path, monkeypatch):
     backend, value, reached = _stage_with_lifecycle(tmp_path, monkeypatch, None)
     with pytest.raises(RuntimeError, match="past the lifecycle check"):
-        backend.stage(value, tmp_path / "program", tmp_path / "data")
+        backend.stage(with_capacity(value, monkeypatch, tmp_path), tmp_path / "program", tmp_path / "data")
     assert reached == ["runtime"]
 
 
@@ -1100,7 +1101,7 @@ def test_failed_prepare_removes_only_its_candidate_and_uses_recorded_git(
     pins = manifest()
     pins["agent"] = {"sha": sha, "repo": str(repo)}
     with pytest.raises(RuntimeError, match="prepare failed after the Agent"):
-        backend.stage(pins, backend.root, tmp_path / "data")
+        backend.stage(with_capacity(pins, monkeypatch, tmp_path), backend.root, tmp_path / "data")
     assert seen == [("agent", executable), ("runtime", executable)]
     assert list((backend.root / "versions").iterdir()) == [old_root]
     assert sentinel.read_text() == "previous version"
@@ -1128,7 +1129,7 @@ def test_prepare_cleanup_failure_keeps_original_error_and_names_residue(tmp_path
     monkeypatch.setattr(backend, "_stage", fail_stage)
     monkeypatch.setattr(backend_module, "remove_pack_tree", locked)
     with pytest.raises(RuntimeError, match="original preparation error") as caught:
-        backend.stage(manifest(), backend.root, tmp_path / "data")
+        backend.stage(with_capacity(manifest(), monkeypatch, tmp_path), backend.root, tmp_path / "data")
     assert "Partial installation remains at" in messages[0]
     assert "locked" in caught.value.__notes__[0]
 

@@ -55,3 +55,28 @@ def test_check_pack_imports_checks_public_sdk_inventory(tmp_path: Path) -> None:
     assert check_pack_imports(
         _pack(tmp_path / "ok", "from astrid.sdk.dto import value\n"),
         contract=contract, manifest=MANIFEST) == []
+
+
+@pytest.mark.parametrize("revision,compatible", [
+    ("2379ab54aca522019ff4f869cfdf9375bdb56dfc", False),
+    ("81dcf0b499217532140b3392b723b28575e6f7af", True),
+], ids=["escaping-contract", "published-contract"])
+def test_motion_pack_rendering_import_selector(tmp_path, revision, compatible):
+    from astrid.core.element.project_packs import _check_imports
+
+    # Exact shared helper from each immutable poms_packs revision. This is
+    # the same rendering import gate used by installer default-pack prepare.
+    fixture = Path(__file__).parent / "fixtures/installer" / f"motion-{revision}.tsx"
+    root = tmp_path / "astrid_motion"
+    relative = "rendering/elements/_shared/am.tsx"
+    path = root / relative
+    path.parent.mkdir(parents=True)
+    path.write_bytes(fixture.read_bytes())
+    outside = tmp_path / "rendering/shared/element_contracts.ts"
+    outside.parent.mkdir(parents=True)
+    outside.write_text("export const narrowParams = () => {};")
+    if compatible:
+        _check_imports(root, {relative: None})
+    else:
+        with pytest.raises(ValueError, match="Undeclared or escaping dependency"):
+            _check_imports(root, {relative: None})

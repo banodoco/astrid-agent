@@ -10,6 +10,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -24,6 +25,7 @@ from runtime_protocol.door import DEFAULT_DOOR_PORT
 
 from ..core.generation.vibecomfy_dependency import VIBECOMFY_ENGINE_REVISION
 from ._pack_cleanup import remove_pack_tree
+from .capacity import capacity_peaks, require_capacity
 from .core import (
     BackupSpaceError,
     RuntimeOperationError,
@@ -1543,6 +1545,72 @@ print(json.dumps({'prefix':sys.prefix,'purelib':sysconfig.get_path('purelib'),'o
         except (OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
             raise ValueError("Cannot read staged Agent VibeComfy recipe.") from exc
 
+    def _stage_capacity(self, manifest: dict, folder: Path) -> dict[str, str]:
+        peaks = capacity_peaks(manifest, platform_target())
+        home = Path.home()
+
+        def selected_path(value: str | Path) -> Path:
+            path = Path(value).expanduser()
+            if not path.is_absolute():
+                raise ValueError("Install capacity requires absolute cache and temporary destinations.")
+            return path.resolve()
+
+        def uv_directory(variable: str, *command: str) -> Path:
+            # Bootstrap already supplies UV_PYTHON_INSTALL_DIR. For other
+            # invocations ask the pinned uv itself, offline, before acquisition.
+            value = os.environ.get(variable)
+            if not value:
+                value = self.run([self.uv, "--offline", *command], separate_stderr=True)
+            return selected_path(value)
+
+        uv_cache = uv_directory("UV_CACHE_DIR", "cache", "dir")
+        uv_python = uv_directory("UV_PYTHON_INSTALL_DIR", "python", "dir")
+        local = Path(os.environ.get("LOCALAPPDATA") or home / "AppData" / "Local")
+        npm_default = local / "npm-cache" if sys.platform == "win32" else home / ".npm"
+        npm_cache = selected_path(os.environ.get("npm_config_cache")
+                                  or os.environ.get("NPM_CONFIG_CACHE") or npm_default)
+        # OMP's build home is private. Select the cache explicitly so that
+        # neither npm user config nor Bun's build-home policy can redirect an
+        # allocation to a volume which was not checked.
+        bun_cache = selected_path(os.environ.get("BUN_INSTALL_CACHE_DIR")
+                                  or folder / "tools/omp/build-home/.bun/install/cache")
+        if sys.platform == "win32":
+            browser_base = local
+        elif sys.platform == "darwin":
+            browser_base = home / "Library/Caches"
+        else:
+            xdg = Path(os.environ.get("XDG_CACHE_HOME", ""))
+            browser_base = xdg if xdg.is_absolute() else home / ".cache"
+        browser = selected_path(browser_base / "astrid-remotion-browser")
+        temp = selected_path(tempfile.gettempdir())
+        # Python, uv, Git, and child Node tools need not use the same
+        # precedence for temporary-directory environment variables.
+        temps = tuple(dict.fromkeys([temp, *(selected_path(os.environ[key])
+                    for key in ("TMPDIR", "TMP", "TEMP") if os.environ.get(key))]))
+        packs = self.service.home / "Astrid/packs"
+        if "packs" in manifest:
+            packs = absolute(packs)
+            if packs.exists():
+                # Default delivery stages a copy of the lived-in collection
+                # beside the selected root, in addition to the measured
+                # release payload. Never credit deletion or reuse of old bytes.
+                peaks["packs"] += self._backup_size(packs)
+        destinations = {
+            "program": (folder,),
+            "python": (folder / "py", uv_python),
+            "uv_cache": (uv_cache, *temps) if os.environ.get("UV_NO_CACHE") else (uv_cache,),
+            "npm_cache": (npm_cache, bun_cache),
+            "browser_cache": (browser,),
+            "temp": temps,
+            "packs": (packs, packs.parent),
+        }
+        require_capacity(peaks, destinations)
+        return {
+            "UV_CACHE_DIR": str(uv_cache), "UV_PYTHON_INSTALL_DIR": str(uv_python),
+            "npm_config_cache": str(npm_cache), "NPM_CONFIG_CACHE": str(npm_cache),
+            "BUN_INSTALL_CACHE_DIR": str(bun_cache),
+        }
+
     def stage(self, manifest: dict, root: Path, data: Path, *, copy_from: Path | None = None) -> Version:
         install_release(manifest)
         if "pack_build" in manifest:
@@ -1561,9 +1629,11 @@ print(json.dumps({'prefix':sys.prefix,'purelib':sysconfig.get_path('purelib'),'o
         prior = current(root) or self.existing(data)
         git = require_git(recorded=prior.env.get("ASTRID_GIT_EXECUTABLE") if prior else None)
         folder = root / "versions" / new_version_id(manifest)
+        cache_env = self._stage_capacity(manifest, folder)
         folder.mkdir(parents=True)
         try:
-            return self._stage(manifest, folder, data, prior=prior, git=git, copy_from=copy_from)
+            return self._stage(manifest, folder, data, prior=prior, git=git,
+                               copy_from=copy_from, cache_env=cache_env)
         except BaseException as failure:
             # Only this newly created candidate is ours to remove; selection and
             # the old Runtime have not changed during prepare.
@@ -1575,7 +1645,10 @@ print(json.dumps({'prefix':sys.prefix,'purelib':sysconfig.get_path('purelib'),'o
             raise
 
     def _stage(self, manifest: dict, folder: Path, data: Path, *, prior: Version | None,
-               git: str, copy_from: Path | None = None) -> Version:
+               git: str, copy_from: Path | None = None, cache_env: dict[str, str]) -> Version:
+        def stage_run(argv, *, extra_env=None, **kwargs):
+            return self.run(argv, extra_env={**(extra_env or {}), **cache_env}, **kwargs)
+
         root = folder.parent.parent
         windows_private(folder)  # Parent of version.json, profile.json and services.json.
         agent = source("agent", manifest["agent"]["sha"], folder / "a",
@@ -1604,7 +1677,7 @@ print(json.dumps({'prefix':sys.prefix,'purelib':sysconfig.get_path('purelib'),'o
             source_install_env["SETUPTOOLS_SCM_PRETEND_VERSION_FOR_RUNPOD_LIFECYCLE"] = pin["version"]
         self._verify_local_timeline_schema(agent)
         environment = folder / "py"
-        self.run([self.uv, "venv", "--python", manifest["tools"]["python"]["version"], environment])
+        stage_run([self.uv, "venv", "--python", manifest["tools"]["python"]["version"], environment])
         python = venv_python(environment)
         # uv hard-links cached files into the venv by default on Windows. A
         # hard link shares one security descriptor, so installed files would
@@ -1612,12 +1685,12 @@ print(json.dumps({'prefix':sys.prefix,'purelib':sysconfig.get_path('purelib'),'o
         # private profile, as on the hosted Pinokio row) instead of inheriting
         # the private version tree's, and schema admission refuses them.
         link_mode = ["--link-mode", "copy"] if self.service.system == "win32" else []
-        self.run([self.uv, "pip", "install", *link_mode, "--python", python, "--require-hashes",
-                  "-r", agent / "requirements" / "runtime.lock"])
-        self.run([self.uv, "pip", "install", *link_mode, "--python", python, "--no-deps", runtime,
-                  runtime / "packages" / "python", agent, vibecomfy, *sibling_sources],
-                 extra_env=source_install_env)
-        env = install_tools(manifest, folder / "tools", platform_target(), self.run, note=self.diagnostic,
+        stage_run([self.uv, "pip", "install", *link_mode, "--python", python, "--require-hashes",
+                   "-r", agent / "requirements" / "runtime.lock"])
+        stage_run([self.uv, "pip", "install", *link_mode, "--python", python, "--no-deps", runtime,
+                   runtime / "packages" / "python", agent, vibecomfy, *sibling_sources],
+                  extra_env=source_install_env)
+        env = install_tools(manifest, folder / "tools", platform_target(), stage_run, note=self.diagnostic,
                             recorded_git=git)
         env.update({"ASTRID_RUNTIME_DATA_ROOT": str(data),
                     "ASTRID_INSTALL_UV": str(self.uv),
@@ -1629,7 +1702,7 @@ print(json.dumps({'prefix':sys.prefix,'purelib':sysconfig.get_path('purelib'),'o
         version = Version(folder, python, profile, env, **install_identity(folder))
         env = version.env
         npm = binary(folder / "tools" / "node", "npm-cli.js")
-        remotion_ready = self.install_remotion_dependencies(agent, env, npm)
+        remotion_ready = self.install_remotion_dependencies(agent, {**env, **cache_env}, npm)
         if "pack_build" in manifest:
             if not remotion_ready:
                 raise ValueError("Pack-build requires successful frozen Remotion dependencies.")

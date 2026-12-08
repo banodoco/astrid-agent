@@ -214,3 +214,29 @@ def test_manifest_rejects_default_packs_from_different_repository_or_commit(seco
             "astrid_motion": MOTION_PACK_PIN.copy(),
             "another_default": second_pin,
         }))
+
+
+def test_app_capacity_fixture_matches_agent_revision_and_peaks():
+    import json
+    from astrid.installer.capacity import capacity_peaks, capacity_revision
+
+    # Byte-for-byte App producer fixture at 0c3a366b369febf4481b0adcff518d76bdf5f1d7.
+    fixture = json.loads((Path(__file__).parent / "fixtures/installer/capacity.json").read_text())
+    manifest, receipt = fixture["manifest"], fixture["receipt"]
+    assert capacity_revision(manifest) == receipt["revision"]
+    assert receipt["revision"] == "sha256:0f7f8679921cb2cb69ceaf2dda66f5dae60bf4fb523357d2e141fbd8a4b10856"
+    # pin.mjs emits each measured peak plus its margin; the input receipt
+    # intentionally lacks those emitted values.
+    for entry in receipt["targets"].values():
+        for values in entry.get("destinations", {}).values():
+            values["peak_bytes"] = values["measured_peak_bytes"] + values["margin_bytes"]
+    manifest["capacity"] = receipt
+    for target, name, expected in (
+        ("linux-arm64", "program", 1010), ("linux-x64", "temp", 2525),
+        ("macos-arm64", "browser_cache", 3434), ("macos-x64", "uv_cache", 4242),
+        ("windows-x64", "packs", 5656),
+    ):
+        assert capacity_peaks(manifest, target)[name] == expected
+    manifest["release"] += 1
+    with pytest.raises(ValueError, match="capacity revision"):
+        capacity_peaks(manifest, "linux-x64")

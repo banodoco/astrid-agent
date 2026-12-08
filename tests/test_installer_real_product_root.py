@@ -31,6 +31,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.installer_capacity_fixtures import with_capacity
 from astrid.installer.backend import Backend
 from astrid.installer.core import read_json, write_json
 from astrid.installer.service import LABEL
@@ -145,7 +146,7 @@ def test_staged_product_root_is_admitted_by_validate_candidate(tmp_path, monkeyp
     monkeypatch.setattr(backend, "install_remotion_dependencies", lambda *_args: False)
 
     try:
-        version = backend.stage(manifest, program, data)
+        version = backend.stage(with_capacity(manifest), program, data)
     except subprocess.CalledProcessError as exc:
         pytest.fail("Backend.stage could not build or install the candidate. It needs network or a warm "
                     f"uv cache for the pinned locks and wheels. uv output tail: {str(exc.output)[-1500:]}")

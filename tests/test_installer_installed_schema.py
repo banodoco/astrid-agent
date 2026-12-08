@@ -23,6 +23,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.installer_capacity_fixtures import with_capacity
 from astrid.installer import app_update, core
 from astrid.installer.backend import Backend
 from astrid.installer.service import LABEL
@@ -94,7 +95,7 @@ def staged_installer(tmp_path, monkeypatch, release_wheel):
                   "python": {"version": f"{sys.version_info.major}.{sys.version_info.minor}"}},
     }
     state = SimpleNamespace(backend=backend, root=root, data=data, outside=outside,
-                            manifest=manifest, commands=[], damage_at=None, damage=None)
+                            manifest=with_capacity(manifest, monkeypatch, tmp_path), commands=[], damage_at=None, damage=None)
 
     def acquire(name, _sha, destination, **_kwargs):
         destination.mkdir(parents=True)
@@ -194,7 +195,7 @@ def _installed_script(state, version, script, *args):
 
 def test_stage_binds_installed_reader_validator_and_service_to_verified_schema(staged_installer):
     state = staged_installer
-    version = state.backend.stage(state.manifest, state.root, state.data)
+    version = state.backend.stage(with_capacity(state.manifest), state.root, state.data)
     installed_schema = state.product_root / SCHEMA
     assert version.env["ASTRID_TIMELINE_SCHEMA_PYTHONPATH"] == str(installed_schema)
     assert hashlib.sha256(installed_schema.read_bytes()).hexdigest() == SCHEMA_SHA256
@@ -282,7 +283,7 @@ def test_stage_rejects_damaged_source_or_installed_schema_before_declaration(
                 if (damage_at, damage) == ("wheel", "missing")
                 else "local canonical timeline schema|Runtime source pin")
     with pytest.raises(ValueError, match=expected):
-        state.backend.stage(state.manifest, state.root, state.data)
+        state.backend.stage(with_capacity(state.manifest), state.root, state.data)
     candidates = list((state.root / "versions").iterdir())
     assert len(candidates) == 1
     assert not (candidates[0] / "services.json").exists()
@@ -300,7 +301,7 @@ def test_stage_rejects_damaged_source_or_installed_schema_before_declaration(
 def test_cached_installed_consumers_and_update_refuse_changed_schema_before_stop(
         staged_installer, monkeypatch, damage):
     state = staged_installer
-    candidate = state.backend.stage(state.manifest, state.root, state.data)
+    candidate = state.backend.stage(with_capacity(state.manifest), state.root, state.data)
     result = _installed_script(state, candidate, r'''
 import json, sys
 from pathlib import Path
@@ -415,7 +416,7 @@ def test_stage_rejects_foreign_guarded_directory_before_declaration(staged_insta
     state = staged_installer
     state.damage_at = "foreign"
     with pytest.raises(ValueError, match="foreign owner or type"):
-        state.backend.stage(state.manifest, state.root, state.data)
+        state.backend.stage(with_capacity(state.manifest), state.root, state.data)
     candidate, = (state.root / "versions").iterdir()
     assert not (candidate / "services.json").exists()
     assert not (candidate / "profile.json").exists()
@@ -426,7 +427,7 @@ def test_stage_rejects_foreign_object_before_declaration(staged_installer):
     state = staged_installer
     state.damage_at, state.damage = "wheel", "fifo"
     with pytest.raises(ValueError, match="foreign owner or type"):
-        state.backend.stage(state.manifest, state.root, state.data)
+        state.backend.stage(with_capacity(state.manifest), state.root, state.data)
     candidate, = (state.root / "versions").iterdir()
     assert not (candidate / "services.json").exists()
     assert not (candidate / "profile.json").exists()
@@ -441,7 +442,7 @@ def test_pack_build_npm_failure_stops_before_service_declaration(staged_installe
                                     "shared_modules": {"url": "https://example.org/lock", "sha256": "b" * 64}}
     monkeypatch.setattr(state.backend, "_declare_services", lambda **kwargs: pytest.fail("declared service"))
     with pytest.raises(ValueError, match="successful frozen"):
-        state.backend.stage(state.manifest, state.root, state.data)
+        state.backend.stage(with_capacity(state.manifest), state.root, state.data)
 
 
 def test_pack_build_environment_is_persisted_before_declaration(staged_installer, monkeypatch):
@@ -462,7 +463,7 @@ def test_pack_build_environment_is_persisted_before_declaration(staged_installer
         assert kwargs["env"]["ASTRID_PACK_TOOLCHAIN"] == expected["path"]
         return declaration(**kwargs)
     monkeypatch.setattr(state.backend, "_declare_services", capture)
-    version = state.backend.stage(state.manifest, state.root, state.data)
+    version = state.backend.stage(with_capacity(state.manifest), state.root, state.data)
     assert version.env["ASTRID_PACK_TOOLCHAIN"] == expected["path"]
     assert json.loads((version.root / "version.json").read_text())["env"]["ASTRID_PACK_TOOLCHAIN"] == expected["path"]
 
@@ -475,4 +476,4 @@ def test_pack_build_requires_pinned_node_archive(staged_installer):
                                     "app_release_sha256": "a" * 64,
                                     "shared_modules": {"url": "https://example.org/lock", "sha256": "b" * 64}}
     with pytest.raises(ValueError, match="SHA256-pinned"):
-        state.backend.stage(state.manifest, state.root, state.data)
+        state.backend.stage(with_capacity(state.manifest), state.root, state.data)

@@ -435,3 +435,135 @@ def test_interrupted_support_file_copy_never_publishes_partial_catalog(tmp_path,
     monkeypatch.setattr(platform, "durable_replace", durable_replace)
     backend.restore(version, data, identity, backup)
     assert catalog.read_bytes() == expected
+
+
+@pytest.fixture
+def capacity_staging(tmp_path, monkeypatch):
+    from astrid.installer import backend as implementation
+    from tests.installer_capacity_fixtures import with_capacity
+
+    program, data = tmp_path / "program", tmp_path / "workspace"
+    old_root = program / "versions" / "old"
+    old_root.mkdir(parents=True)
+    python = old_root / "python"
+    python.touch()
+    old = Version(old_root, python, old_root / "profile.json", {}, release=1)
+    write_json(old_root / "version.json", old.document())
+    switch(program, old)
+    data.mkdir()
+    (data / "work").write_bytes(b"untouched workspace")
+    journal = program / "update-transaction.json"
+    journal.write_bytes(b"untouched prior journal")
+    uv = tmp_path / "uv"
+    uv.touch()
+    backend = Backend(program, tmp_path / "install.log", uv)
+    backend.run = Mock(return_value="uv 1.0.0")
+    backend._stage = Mock(side_effect=AssertionError("candidate download started"))
+    monkeypatch.setattr(implementation, "require_git", lambda **_: "/selected/git")
+    monkeypatch.setattr(implementation, "platform_target", lambda: "linux-x64")
+    monkeypatch.setattr(implementation, "source", Mock(side_effect=AssertionError("source downloaded")))
+    manifest = with_capacity({
+        "release": 2, "agent": {"sha": "a" * 40}, "runtime": {"sha": "b" * 40},
+        "tools": {"uv": {"version": "1.0.0"}},
+    }, monkeypatch, tmp_path)
+    return backend, data, old, journal, manifest
+
+
+def _assert_capacity_refusal(state):
+    backend, data, old, journal, _ = state
+    backend._stage.assert_not_called()
+    assert current(backend.root) == old
+    assert list((backend.root / "versions").iterdir()) == [old.root]
+    assert journal.read_bytes() == b"untouched prior journal"
+    assert (data / "work").read_bytes() == b"untouched workspace"
+
+
+@pytest.mark.parametrize("reason", ["missing", "stale", "unmeasured", "missing-target",
+                                     "missing-peak", "bad-sum", "boolean", "missing-destination"])
+def test_stage_refuses_missing_or_invalid_capacity_before_downloads(capacity_staging, monkeypatch, reason):
+    from astrid.installer import capacity
+
+    backend, data, _, _, manifest = capacity_staging
+    targets = manifest["capacity"]["targets"]
+    entry = targets["linux-x64"]
+    peak = entry["destinations"]["program"]
+    if reason == "missing":
+        del manifest["capacity"]
+    elif reason == "stale":
+        manifest["agent"]["sha"] = "c" * 40
+    elif reason == "unmeasured":
+        targets["linux-x64"] = {"status": "unmeasured"}
+    elif reason == "missing-target":
+        del targets["linux-x64"]
+    elif reason == "missing-peak":
+        del peak["peak_bytes"]
+    elif reason == "bad-sum":
+        peak["peak_bytes"] += 1
+    elif reason == "boolean":
+        peak["peak_bytes"] = True
+    else:
+        del entry["destinations"]["temp"]
+    monkeypatch.setattr(capacity.shutil, "disk_usage", Mock(side_effect=AssertionError("unbound peak")))
+    with pytest.raises(ValueError, match="[Cc]apacity"):
+        backend.stage(manifest, backend.root, data)
+    _assert_capacity_refusal(capacity_staging)
+
+
+@pytest.mark.parametrize("volume", ["versions", "npm-cache", "uv-cache", "uv-python", "temp"])
+def test_stage_refuses_short_selected_volume_before_downloads(capacity_staging, tmp_path, monkeypatch, volume):
+    from astrid.installer import backend as implementation, capacity
+
+    backend, data, _, _, manifest = capacity_staging
+    selected = backend.root / "versions" if volume == "versions" else tmp_path / volume
+    selected.mkdir(exist_ok=True)
+    for name in ("npm-cache", "uv-cache", "uv-python", "temp"):
+        (tmp_path / name).mkdir(exist_ok=True)
+    monkeypatch.setenv("npm_config_cache", str(tmp_path / "npm-cache" / "future"))
+    for name in ("TMPDIR", "TMP", "TEMP"):
+        monkeypatch.setenv(name, str(tmp_path / "temp"))
+    monkeypatch.setattr(implementation.tempfile, "gettempdir", lambda: str(tmp_path / "temp"))
+    existing = capacity._existing_directory
+
+    def separate_volume(path):
+        ancestor, _ = existing(path)
+        return ancestor, 2 if ancestor == selected else 1
+
+    queried = []
+    def usage(path):
+        queried.append(path)
+        return SimpleNamespace(free=109 if path == selected else 10**9)
+
+    monkeypatch.setattr(capacity, "_existing_directory", separate_volume)
+    monkeypatch.setattr(capacity.shutil, "disk_usage", usage)
+    with pytest.raises(BackupSpaceError, match="free disk space to stage") as failure:
+        backend.stage(manifest, backend.root, data)
+    assert str(selected) in str(failure.value)
+    assert selected in queried
+    _assert_capacity_refusal(capacity_staging)
+
+
+def test_capacity_sums_shared_volume_and_counts_split_class_on_each_volume(tmp_path, monkeypatch):
+    from astrid.installer import capacity
+
+    shared, separate = tmp_path / "shared", tmp_path / "separate"
+    shared.mkdir()
+    separate.mkdir()
+    destinations = {name: (shared / name,) for name in capacity.DESTINATIONS}
+    destinations["python"] += (separate / "python",)
+    peaks = {name: 110 for name in capacity.DESTINATIONS}
+    existing = capacity._existing_directory
+
+    def separate_volume(path):
+        ancestor, _ = existing(path)
+        return ancestor, 2 if ancestor == separate else 1
+
+    monkeypatch.setattr(capacity, "_existing_directory", separate_volume)
+    free = {shared: 769, separate: 110}
+    monkeypatch.setattr(capacity.shutil, "disk_usage", lambda path: SimpleNamespace(free=free[path]))
+    with pytest.raises(BackupSpaceError, match="770 bytes required, 769 bytes available"):
+        capacity.require_capacity(peaks, destinations)
+    free[shared], free[separate] = 770, 109
+    with pytest.raises(BackupSpaceError, match="110 bytes required, 109 bytes available"):
+        capacity.require_capacity(peaks, destinations)
+    free[separate] = 110
+    capacity.require_capacity(peaks, destinations)

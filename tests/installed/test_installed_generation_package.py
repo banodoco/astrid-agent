@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from tests.installer_capacity_fixtures import with_capacity
 
 from tests.core.generation.test_cli_gold_075b import (
     DEFAULT_ENTRY_IDS,
@@ -257,7 +258,7 @@ def installed(tmp_path_factory) -> Installed:
     program.mkdir()
     # As tests/test_installer_real_product_root.py:origin/pre-main:151.
     write_json(program / "install.json", {"owner": LABEL, "data_root": str(data)})
-    manifest = _manifest(uv)
+    manifest = with_capacity(_manifest(uv))
     (root / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
     log = root / "install.log"
     backend = Backend(program, log, Path(uv), say=lambda _line: None)

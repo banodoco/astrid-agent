@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.installer_capacity_fixtures import with_capacity
 from astrid.installer.backend import Backend
 
 ROOT = Path(__file__).parents[1]
@@ -91,7 +92,7 @@ def test_optional_remotion_failure_does_not_block_staging(tmp_path, monkeypatch,
         "tools": {"uv": {"version": "1.0.0"}, "python": {"version": "3.11.9"}},
     }
 
-    version = backend.stage(manifest, tmp_path / "program", tmp_path / "workspace")
+    version = backend.stage(with_capacity(manifest, monkeypatch, tmp_path), tmp_path / "program", tmp_path / "workspace")
 
     assert version.profile.is_file()
     assert declared
@@ -197,7 +198,7 @@ def test_staging_verifies_the_local_schema_before_declaring_services(tmp_path, m
         "tools": {"uv": {"version": "1.0.0"}, "python": {"version": "3.11.9"}},
     }
 
-    version = backend.stage(manifest, tmp_path / "program", tmp_path / "workspace")
+    version = backend.stage(with_capacity(manifest, monkeypatch, tmp_path), tmp_path / "program", tmp_path / "workspace")
 
     npm_index = next(i for i, call in enumerate(calls) if call[1:3] == ["/tools/npm-cli.js", "ci"])
     schema_path = str(declarations[0])
@@ -332,7 +333,7 @@ def test_windows_pinokio_stage_copies_packages_so_schema_inputs_inherit_the_priv
                 "tools": {"uv": {"version": "1.0.0"}, "python": {"version": "3.11.9"}}}
 
     try:
-        version = backend.stage(manifest, root, tmp_path / "workspace")
+        version = backend.stage(with_capacity(manifest, monkeypatch, tmp_path), root, tmp_path / "workspace")
     except subprocess.CalledProcessError as exc:
         pytest.fail(f"Windows Pinokio staging refused its own schema inputs: {exc.output}")
 
@@ -386,7 +387,7 @@ def test_staging_rejects_missing_local_schema_before_environment_setup(tmp_path,
     }
 
     with pytest.raises(ValueError, match="missing the local canonical timeline schema"):
-        backend.stage(manifest, tmp_path / "program", tmp_path / "workspace")
+        backend.stage(with_capacity(manifest, monkeypatch, tmp_path), tmp_path / "program", tmp_path / "workspace")
 
     assert calls == [[str(backend.uv), "--version"]]
 

@@ -14,6 +14,7 @@ from urllib.error import HTTPError
 
 import pytest
 
+from tests.installer_capacity_fixtures import with_capacity
 from astrid.installer import service, tools
 from astrid.installer.backend import Backend
 from astrid.installer.core import Version, read_json, write_json
@@ -481,7 +482,7 @@ def test_stage_profile_points_to_candidate_service_declaration(tmp_path, monkeyp
         'tools': {'uv': {'version': '1.0.0'}, 'python': {'version': '3.11.9'}},
     }
 
-    version = backend.stage(manifest, tmp_path / 'program', tmp_path / 'workspace')
+    version = backend.stage(with_capacity(manifest, monkeypatch, tmp_path), tmp_path / 'program', tmp_path / 'workspace')
 
     assert version.env['ASTRID_RUNTIME_DOOR_PORT'] == expected_port
     assert version.release == 23 and version.managed_by == managed_by

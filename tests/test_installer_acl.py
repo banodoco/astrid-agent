@@ -11,6 +11,7 @@ from unittest.mock import Mock
 import pytest
 from runtime_protocol import platform, windows_security
 
+from tests.installer_capacity_fixtures import with_capacity
 from astrid.installer import cli
 from astrid.installer.backend import Backend
 from astrid.installer.core import read_json, write_json
@@ -346,7 +347,7 @@ def test_windows_staged_version_folder_is_a_protected_record_parent(tmp_path, mo
     manifest = {"agent": {"sha": "a" * 40}, "runtime": {"sha": "b" * 40},
                 "tools": {"uv": {"version": "1.0.0"}, "python": {"version": "3.11.9"}}}
     with pytest.raises(Staged):
-        backend.stage(manifest, root, tmp_path / "workspace")
+        backend.stage(with_capacity(manifest, monkeypatch, tmp_path), root, tmp_path / "workspace")
 
     (folder,) = (root / "versions").iterdir()
     assert windows_dacls.key(folder) in windows_dacls.protected
