@@ -121,6 +121,15 @@ def test_detached_static_duration_keeps_the_original_local_grammar(tmp_path):
     assert not list(tmp_path.glob("*.outbox.json"))
 
 
+def test_sound_rows_with_one_name_in_two_shots_each_keep_their_own_clip(tmp_path):
+    tl = Checkout(detached_duration_bundle())
+    tl.save(tmp_path / "local.json", quiet=True)
+    voices = lambda: sorted(round(c.start, 3) for c in tl.clips if c.id == "voice-1")
+    assert voices() == [0.0, 10.0]
+    assert apply_sheet(tl, duration_edit(render_sheet(tl, cuts=["c1"]), 2))
+    assert voices() == [0.0, 10.0]
+
+
 @pytest.mark.parametrize("value", ["CHANGED", "", "line\nnext C:\\tmp\\file \\1"])
 def test_detached_static_text_uses_retained_native_params_command(connected, tmp_path, value):  # noqa: F811
     from astrid.sdk.timeline._scalar_commands import capture_clip_set_params

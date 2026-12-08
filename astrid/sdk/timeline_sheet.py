@@ -1306,12 +1306,27 @@ def _add_cut(tl, cut):
 
 def _apply_sound(tl, rows):
     from astrid.sdk.timeline_checkout import TimelineEditError
-    clips = {(intent.layer_of(c.data) or c.id): c for c in sound_clips(tl)}
+    # One name can label a sound in several shots: match each row to the same-named clip nearest its
+    # printed time, and use each clip once, so a row never edits another shot's sound.
+    by_name = {}
+    for c in sorted(sound_clips(tl), key=lambda c: c.start):
+        by_name.setdefault(intent.layer_of(c.data) or c.id, []).append(c)
+
+    def _take(row):
+        candidates = by_name.get(row["name"])
+        if not candidates:
+            return None
+        at = row.get("at")
+        clip = (min(candidates, key=lambda c: abs(c.start - at))
+                if at is not None and len(candidates) > 1 else candidates[0])
+        candidates.remove(clip)
+        return clip
+
     for row in rows:
         if row["element"] != "media":
             raise SheetError(_with_text(f"line {row['line']}: a sound row must use the media element",
                                         row["line"], row.get("text_line", "")))
-        clip = clips.get(row["name"])
+        clip = _take(row)
         if clip is None:
             if not row["asset"]:
                 raise SheetError(_with_text(f"line {row['line']}: a new sound row needs a media asset", row["line"], row.get("text_line", "")))
@@ -1331,7 +1346,6 @@ def _apply_sound(tl, rows):
                     clip.trim(in_s=0, out_s=clip._source_duration())
                 if row.get("trim"):
                     clip.trim(in_s=row["trim"][0], out_s=row["trim"][1])
-                clips[row["name"]] = clip
             except (TimelineEditError, mo.MomentError) as exc:
                 raise SheetError(_with_text(f"line {row['line']}: {exc}", row["line"], row.get("text_line", ""))) from None
         try:
