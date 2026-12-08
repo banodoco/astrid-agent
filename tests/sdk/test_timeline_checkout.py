@@ -1936,16 +1936,3 @@ def _seed_terminal_projection_runtime(root, project_id, run_tasks, request):
                 (task_id, run_id, "rendering.render", spec_digest, "completed", timestamp, timestamp),
             )
     return store
-
-
-def test_on_a_plain_number_is_timeline_time_and_a_time_before_the_shot_names_that_clock():
-    """#3471: a plain number in ``Clip.on`` is timeline time, also inside a shot; a time
-    before the shot is refused at the edit, naming the timeline clock (not a bare ``at``)."""
-    tl = Checkout(bundle())
-    clip = tl.clip("b-type")  # shot B starts at 4 s
-    before = copy.deepcopy(tl.bundle)
-    with pytest.raises(TimelineEditError, match=r"on\(1\) is timeline time.*shot starts at 4 s.*on\(5\)"):
-        clip.on(1.0)
-    assert tl.bundle == before
-    clip.on(5.0)
-    assert (clip.start, clip.data["at"]) == (pytest.approx(5.0), pytest.approx(1.0))

@@ -43,19 +43,6 @@ _ASSET_REGISTRY_FIELDS = ("media_id", "content_sha256", "type", "duration", "res
                           "handle", "filename", "pixel_provenance", "generationId", "variantId")
 
 
-def _registry_entry(entry: Mapping[str, Any]) -> dict[str, Any]:
-    """The registry fields of resolved media, with ``content_sha256`` in the readers' bare-hex spelling.
-
-    Runtime hands out ``sha256:<hex>`` media ids; render and visualize refuse that spelling in
-    ``content_sha256``, so every media registration goes through here."""
-    from astrid.sdk.media_ids import registry_content_sha256
-
-    value = {k: v for k, v in entry.items() if k in _ASSET_REGISTRY_FIELDS}
-    if "content_sha256" in value:
-        value["content_sha256"] = registry_content_sha256(value["content_sha256"])
-    return value
-
-
 class _EditMixin:
     """Checkout: structural edits (add, cuts, notes, ripple), slots and stand-ins, assets and beats."""
 
@@ -763,7 +750,7 @@ class _EditMixin:
                 old_kind, new_kind = _media_kind(assets.get(name) or {}), _media_kind(entry)
                 if not old_kind or not new_kind or old_kind != new_kind:
                     raise TimelineEditError(f"asset key {name!r} cannot be replaced by different or unknown media kind")
-            assets[name] = _registry_entry(entry)
+            assets[name] = {k: v for k, v in entry.items() if k in _ASSET_REGISTRY_FIELDS}
             assets[name]["source"] = _registry_source(str(asset["ref"]), entry)
             return name
         if isinstance(asset, str):
@@ -782,7 +769,7 @@ class _EditMixin:
             if is_media_handle(asset):  # run:…#n, task:…, ref:NAME, sha256:… (media already in the project)
                 entry = _store.resolve_handle_entry(str(self.bundle.get("project_id")), asset)
                 key = _free_key(assets, str(entry.pop("key")), entry)
-                assets[key] = _registry_entry(entry)
+                assets[key] = {k: v for k, v in entry.items() if k in _ASSET_REGISTRY_FIELDS}
                 assets[key]["source"] = _registry_source(asset, entry)
                 return key
             known = sorted({k for sid in self._shot_ids() for k in self._registry(sid)})
@@ -801,7 +788,7 @@ class _EditMixin:
                 old_kind, new_kind = _media_kind(assets[key]), _media_kind(entry)
                 if not old_kind or not new_kind or old_kind != new_kind:
                     raise TimelineEditError(f"asset key {key!r} cannot be replaced by different or unknown media kind")
-            assets[key] = _registry_entry(entry)
+            assets[key] = {k: v for k, v in entry.items() if k in _ASSET_REGISTRY_FIELDS}
             if entry.get("source"):
                 assets[key]["source"] = entry["source"]
             return key
