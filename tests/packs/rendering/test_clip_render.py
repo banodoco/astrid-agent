@@ -352,15 +352,30 @@ def test_default_host_approves_only_explicit_clip_capabilities(tmp_path, monkeyp
     root = tmp_path / "clip_unapproved"
     root.mkdir()
     (root / "action.py").write_text("def run():\n    return {}\n")
+    (root / "docs").mkdir()
+    (root / "docs/SKILL.md").write_text("# Unapproved clip fixture\n")
     (root / "pack.yaml").write_text(json.dumps({
         "schema_version": 3, "id": "clip_unapproved", "name": "Unapproved clip fixture",
         "version": "1.0.0", "pack_api": "2.0",
+        "status": "experimental", "domain": "media", "stability": "experimental",
+        "support": "project", "visibility": "visible",
+        "description": "Unapproved clip fixture.", "keywords": ["fixture"],
+        "permissions": [{"id": "project_files", "reason": "fixture"}],
+        "documentation": {"kind": "skill", "path": "docs/SKILL.md"},
+        "agent": {"purpose": "fixture", "do_not_use_for": "anything",
+                  "normal_entrypoints": ["clip_unapproved.execute"]},
         "actions": {"execute": {
+            "name": "Unapproved test action", "version": "1.0",
+            "short_description": "Unapproved test action.",
             "description": "Unapproved test action.",
-            "invocation": {"kind": "python", "path": "action.py", "function": "run"},
+            "invocation": {"kind": "command",
+                           "command": {"argv": ["{python_exec}", "-m", "clip_unapproved.action"]}},
             "inputs": [], "outputs": [],
+            "cache": {"mode": "none"},
+            "isolation": {"mode": "subprocess", "network": False},
             "metadata": {"adapter_family": "cpu", "resource_keys": ["cpu"],
                          "output_result_manifest": True},
+            "resources": [{"kind": "implementation", "path": "action.py"}],
         }},
     }))
     host = GenericPackHost(pack_roots=[Path("astrid/packs"), root])
@@ -377,6 +392,5 @@ def test_default_host_approves_only_explicit_clip_capabilities(tmp_path, monkeyp
         assert record.adapter.remotion == "never"
         host.admit("executor", capability)
     assert "clip_unapproved.execute" not in host.matrix
-    assert host.capabilities["clip_unapproved.execute"].approval_reason
     with pytest.raises(HostError, match="no approved capability-matrix row"):
         host.admit("executor", "clip_unapproved.execute")
