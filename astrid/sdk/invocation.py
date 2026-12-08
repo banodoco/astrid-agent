@@ -1258,6 +1258,7 @@ def _reject_uncaptured_legacy_theme(snapshot, values):
 def _prepare_clip_render_inputs(
     inputs: Mapping[str, Any], *, project: str | None, client: Any,
     project_root: str | Path | None = None,
+    _frozen: tuple[Mapping[str, Any], Mapping[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     from astrid.packs.rendering.actions.render.managed_timeline import resolve_managed_render_snapshot
     from astrid.packs.rendering.actions.render.task_adapter import RenderExportRefused, select_clip
@@ -1272,15 +1273,28 @@ def _prepare_clip_render_inputs(
     version = inputs.get("expected_version")
     if version is not None and (type(version) is not int or version < 1):
         raise CapabilityValidationError("expected_version must be a positive integer")
-    scope = client.timelines.resolve_scope(project, inputs.get("timeline_ref"))
-    if not scope.ok or not isinstance(scope.data, Mapping):
-        raise CapabilityPreconditionError(scope.error.message)
     try:
-        snapshot = resolve_managed_render_snapshot(
-            project_ref=scope.data["project_ref"], timeline_ref=scope.data["timeline_ref"],
-            expected_version=version, client=client,
-        )
-        clip = select_clip(snapshot.config, clip_id)
+        if _frozen is None:
+            scope = client.timelines.resolve_scope(project, inputs.get("timeline_ref"))
+            if not scope.ok or not isinstance(scope.data, Mapping):
+                raise CapabilityPreconditionError(scope.error.message)
+            snapshot = resolve_managed_render_snapshot(
+                project_ref=scope.data["project_ref"], timeline_ref=scope.data["timeline_ref"],
+                expected_version=version, client=client,
+            )
+            config, registry, authority = snapshot.config, snapshot.registry, snapshot.authority()
+        else:
+            # Private Runtime-host entry: these are the store's frozen bytes,
+            # never fields accepted by the HTTP request or SDK action inputs.
+            snapshot_value, authority = _frozen
+            config, registry = snapshot_value.get("config"), snapshot_value.get("registry")
+            if (not isinstance(config, Mapping) or not isinstance(registry, Mapping)
+                    or authority.get("project_id") != project
+                    or not authority.get("parent_revision_id")
+                    or not authority.get("parent_content_digest")):
+                raise CapabilityValidationError("clip rendering requires a frozen Runtime revision")
+            authority = dict(authority)
+        clip = select_clip(config, clip_id)
     except (ValueError, RenderExportRefused) as exc:
         raise CapabilityValidationError(str(exc)) from exc
     ref = clip.get("elementRef")
@@ -1299,11 +1313,10 @@ def _prepare_clip_render_inputs(
                   if row.id == owner and row.source_kind in {"source", "local"}]
     if len(discovered) != 1:
         raise CapabilityValidationError(f"clip renderer owner {owner!r} is not an admitted source pack")
-    authority = snapshot.authority()
     return {
         "clip": clip_id, "renderer_pack": owner,
         "renderer_pack_digest": pack_digest(discovered[0].pack_dir),
-        "timeline_snapshot": {"config": dict(snapshot.config), "registry": dict(snapshot.registry)},
+        "timeline_snapshot": {"config": dict(config), "registry": dict(registry)},
         "timeline_authority": authority,
     }, authority
 
@@ -1382,7 +1395,8 @@ def lookup_clip_copy(client: Any, *, project: str, timeline_id: str, clip_id: st
     return None
 
 
-def _clip_copy_result(client: Any, project: str, copy: Mapping[str, Any], *, reused: bool) -> InvocationResult:
+def _clip_copy_result(client: Any, project: str, copy: Mapping[str, Any], *, reused: bool,
+                      materialize: bool = True) -> InvocationResult:
     from astrid.sdk.media_handles import _view_root, save_media
     from astrid.packs.rendering.actions.render.task_adapter import CLIP_COPY_CAPABILITY, CLIP_OUTPUTS
 
@@ -1391,10 +1405,14 @@ def _clip_copy_result(client: Any, project: str, copy: Mapping[str, Any], *, reu
     rows = []
     for port, (row, _) in copy["outputs"].items():
         digest = str(row.get("digest") or row["object_id"])
-        path = save_media(client, digest, _view_root(project) / (digest[7:] + "-" + CLIP_OUTPUTS[port]),
-                          overwrite=True, project=project)
-        outputs[port] = str(path)
-        rows.append({**row, "path": str(path)})
+        if materialize:
+            path = save_media(client, digest, _view_root(project) / (digest[7:] + "-" + CLIP_OUTPUTS[port]),
+                              overwrite=True, project=project)
+            outputs[port] = str(path)
+            rows.append({**row, "path": str(path)})
+        else:
+            outputs[port] = digest
+            rows.append(dict(row))
     outputs["managed_outputs"] = rows
     return InvocationResult(
         capability_id=CLIP_COPY_CAPABILITY, capability_type="executor", native_kind="executor",
@@ -1407,23 +1425,29 @@ def _clip_copy_result(client: Any, project: str, copy: Mapping[str, Any], *, reu
 def _invoke_clip_render(client: Any, *, inputs: Mapping[str, Any], project: str | None,
                         wait: bool, timeout_seconds: float, poll_seconds: float,
                         idempotency_key: str | None,
-                        project_root: str | Path | None = None) -> InvocationResult:
+                        project_root: str | Path | None = None,
+                        _frozen: tuple[Mapping[str, Any], Mapping[str, Any]] | None = None,
+                        _invoke: Any = None, _materialize: bool = True,
+                        _check_wait: bool = True, _lookup_only: bool = False) -> InvocationResult:
     from astrid.packs.rendering.actions.render.task_adapter import CLIP_CHECK_CAPABILITY, CLIP_COPY_CAPABILITY
 
     frozen, authority = _prepare_clip_render_inputs(
-        inputs, project=project, client=client, project_root=project_root,
+        inputs, project=project, client=client, project_root=project_root, _frozen=_frozen,
     )
+    invoke_stage = _invoke or _invoke_internal_result
     project = authority["project_id"]
     options = dict(kind="executor", client=client, project=project, project_root=project_root,
                    timeout_seconds=timeout_seconds, poll_seconds=poll_seconds,
                    read_managed_outputs=True)
-    check = _invoke_internal_result(CLIP_CHECK_CAPABILITY, inputs=frozen, wait=True,
-                                    idempotency_key=idempotency_key + ":check" if idempotency_key else None,
-                                    **options)
+    check = invoke_stage(CLIP_CHECK_CAPABILITY, inputs=frozen, wait=_check_wait,
+                         idempotency_key=idempotency_key + ":check" if idempotency_key else None,
+                         **options)
     if not check.ok:
         return check
     result = client.tasks.show(check.kernel_task_id)
     task = result.data if hasattr(result, "data") else result
+    if not _check_wait and isinstance(task, Mapping) and task.get("state") not in {"completed", "succeeded"}:
+        return check
     verified = _verified_clip_outputs(client, task, {"clip_identity"}) if isinstance(task, Mapping) else None
     if verified is None:
         raise CapabilityInvocationError("clip check did not settle a verified identity")
@@ -1433,19 +1457,60 @@ def _invoke_clip_render(client: Any, *, inputs: Mapping[str, Any], project: str 
     lookup = dict(project=project, timeline_id=authority["timeline_id"],
                   clip_id=frozen["clip"], render_identity=identity)
     copy = lookup_clip_copy(client, **lookup)
-    if copy is not None and copy["current"]:
-        return _clip_copy_result(client, project, copy, reused=True)
-    rendered = _invoke_internal_result(
+    if copy is not None and (copy["current"] or _lookup_only):
+        return _clip_copy_result(client, project, copy, reused=True, materialize=_materialize)
+    if _lookup_only:
+        return check
+    rendered = invoke_stage(
         CLIP_COPY_CAPABILITY, inputs={**frozen, "expected_identity": identity},
         wait=wait, idempotency_key=idempotency_key + ":copy" if idempotency_key else None,
         **options,
     )
-    if not rendered.ok or not wait:
+    if not rendered.ok or (not wait and (_materialize or rendered.raw_result.get("state") not in {"completed", "succeeded"})):
         return rendered
     copy = lookup_clip_copy(client, **lookup)
     if copy is None or not copy["current"]:
         raise CapabilityInvocationError("clip completion is no longer current or its copy is missing")
-    return _clip_copy_result(client, project, copy, reused=False)
+    return _clip_copy_result(client, project, copy, reused=False, materialize=_materialize)
+
+
+def invoke_host_clip_render(client: Any, *, snapshot: Mapping[str, Any],
+                            authority: Mapping[str, Any], clip: str, submit: Any,
+                            idempotency_key: str, lookup_only: bool = False,
+                            project_root: str | Path | None = None) -> dict[str, Any]:
+    """Advance one browser request through the SDK's fenced clip orchestration.
+
+    Runtime supplies the snapshot and the authenticated task-admission callback.
+    No stage waits while its SQLite writer is held. Repeating the request uses
+    the same durable check/copy tasks, including after a disconnect or restart.
+    """
+    def invoke_stage(capability_id, *, inputs, idempotency_key, **_):
+        task = submit(capability_id, inputs, idempotency_key)
+        state = task["state"]
+        return InvocationResult(
+            capability_id=capability_id, capability_type="executor", native_kind="executor",
+            ok=state not in {"failed", "cancelled"}, raw_result=task,
+            kernel_task_id=task["task_id"], kernel_run_id=task["run_id"],
+            kernel_attempt_id=task.get("attempt_id"),
+            error=task.get("result") if state in {"failed", "cancelled"} else None,
+        )
+
+    result = _invoke_clip_render(
+        client, inputs={"clip": clip}, project=authority["project_id"], wait=False,
+        timeout_seconds=1, poll_seconds=1, idempotency_key=idempotency_key,
+        project_root=project_root, _frozen=(snapshot, authority), _invoke=invoke_stage,
+        _materialize=False, _check_wait=False, _lookup_only=lookup_only,
+    )
+    task = client.tasks.show(result.kernel_task_id)
+    outputs = result.outputs.get("managed_outputs")
+    copy = ({"task_id": result.kernel_task_id, "attempt_id": result.kernel_attempt_id,
+             "current": result.outputs["current"], "render_identity": result.outputs["render_identity"],
+             "outputs": {row["output_port"]: dict(row) for row in outputs}} if outputs else None)
+    complete = copy is not None or (lookup_only and task["state"] in {"completed", "succeeded"})
+    return {"project_id": authority["project_id"], "timeline_id": authority["timeline_id"],
+            "revision_id": authority["parent_revision_id"], "clip": clip,
+            "phase": "complete" if complete else ("check" if result.capability_id == "rendering.clip_check" else "copy"),
+            "task": task, "copy": copy}
 
 
 def _prepare_managed_render_inputs(
