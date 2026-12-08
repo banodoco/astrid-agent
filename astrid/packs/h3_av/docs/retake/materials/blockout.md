@@ -59,6 +59,7 @@ still only where a pose must be exact. Interior stills snap to chunk starts
 
 Iterate on the blockout, not the prompt. If the timing, the path or the camera
 (arriving too early, say) is wrong, change the blockout's motion, render it
-again and make one new take from it.
+again and make one new take from it. The rest of the loop is in
+[iterating a take](../takes/SKILL.md#iterating-a-take).
 
 Planned in [shots](../shots/SKILL.md#s3--choose-a-method); made with [materials](SKILL.md); used in [takes](../takes/SKILL.md).

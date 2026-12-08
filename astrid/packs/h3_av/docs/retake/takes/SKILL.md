@@ -73,13 +73,53 @@ For other changed shots, then:
 The compiled plan binds `source-with-fixed-audio.wav`. Two routes do not work: a still on the timeline with an audio edit is refused (“timeline image lowering does not support explicit edits”), and a silent WAV as a plain audio reference only conditions voice timbre and does not force silence. Describe visible action without sound words: “His lips stay gently together. His gaze shifts and he blinks once.” Watch the jaw and measure the result (`ffmpeg -i take.mp4 -af volumedetect -vn -f null -`); digital silence reads −91 dB.
 
 - Snap source ranges to H3’s 24 fps grid. The 02c close-up used `["1945/24","2023/24"]`. If a take’s stream durations prevent reuse as a source, use `astrid media trim` on the usable range first.
-- A shot whose motion matters is guided by its [blockout](../materials/blockout.md): a video reference named in the prompt ("follow the camera move, timing and action of `<Video 1>` exactly, but in the look of the stills, not the flat block shapes of `<Video 1>`"), then what happens, numbered in order. When the timing, path or camera is wrong, change the blockout and render it again; do not reword the prompt.
+- A shot whose motion matters is guided by its [blockout](../materials/blockout.md): a video reference named in the prompt ("follow the camera move, timing and action of `<Video 1>` exactly, but in the look of the stills, not the flat block shapes of `<Video 1>`"), then what happens, numbered in order. When a take fails, see [Iterating a take](#iterating-a-take).
 - Start with the riskiest method on its best shot. Make one take per approach. Sweep seeds only when asked.
 - Dry-run each request to check validity. Judge the picture on the returned take. Claim one machine with a spend cap and deadline. Admit jobs with `--no-wait`, follow their IDs with `astrid tasks show`, fetch each take with `astrid media open --materialize`, then release the machine. For a lossless Matroska/FFV1 take, make a browser viewing copy ([astrid-dev#864](https://github.com/banodoco/astrid-dev/issues/864)).
 - Reference images with black letterbox bars baked into the pixels are cleaned before generation: `astrid media crop <media> --project P --remove-bars` (dry run first, see [media crop](../../../../_core/docs/SKILL.md#crop-still-images-and-video)); use the cleaned item as the reference, never the barred original.
 - Check every take with `visualize` (region zoom on the changed area, a strip across the shot), against the staging sheet's row for its camera family, and with timed words for speech. The owner judges look, voice and lip sync.
 - Plan: read the shot's inputs from its plan (`timelines shots plan show <shot> --project P --timeline T`: references, masks, voice slice), never from memory or another file. Set `status=in_progress` when the pass starts. After checking the take in visualize, record the methods it satisfies: `timelines shots plan set <shot> --project P --timeline T --add-take '{"generation": "<run id>", "media": "<media id>", "note": "...", "covers": ["LC"]}'`. Keep the shot in progress until one take covers every planned method, then set `status=take_ready`.
 - When the owner approves a take, run `timelines shots plan set <shot> --project P --timeline T --set status=approved` (and say in a take's `note` which take was approved, if there are several).
+
+## Iterating a take
+
+Most failed rounds could have been avoided before submitting. When one fails,
+name what is wrong and fix where it comes from.
+
+- **Before submitting.** A silent previs or source needs a silent audio track
+  longer than the picture. Keep local disk above the Runtime's ~1.1 GB floor.
+  A take is about 8 minutes on a warm machine: plan the rounds against the
+  machine's keep time and the budget.
+- **A transformation needs a middle still.** A take pinned only by two stills
+  keeps what they show: the big hand stayed in shot and he never visibly
+  shrank. Pin a mid-transformation still, or guide it with a
+  [blockout](../materials/blockout.md).
+- **Fix the input, not the prompt.** The prompt does not override a still or a
+  guide. Before a retry, list every input that carries the problem (stills,
+  guide video, end still, the original frames next to the cut) and fix each.
+  The mink's raised paw came from both the previs sprite and the pinned end
+  still; both had to change. A second orb in the background plate had to be
+  edited out of the still before the flying orb came out right.
+- **Motion goes to the blockout; look goes to the prompt and stills.** When the
+  motion is wrong, change the [blockout](../materials/blockout.md) and render it
+  again; do not reword the prompt. The guide passes on its timing and its
+  gestures, wanted or not (a landing bounce and streak lines came from the
+  previs), so read it frame by frame and remove what the take should not have.
+  When the feeling is wrong ("one cloud, not two streams"), make the blockout
+  show that feeling.
+- **Name a recurring artefact positively and negatively, in one sentence.** A
+  grid appeared on the palm's skin beside pixel-art figures; this fixed it:
+  "the palm's skin stays natural, smooth and photographic in every frame: no
+  grid, no checkerboard … only the two tiny figures are pixel art". Some
+  artefacts the prompt cannot fix, such as a lighting flicker the stills did
+  not have: correct it after generation with a per-frame luma gain, and record
+  that in the take's `note`.
+- **One change per round, same seed,** so the round shows what the change did.
+  Use a second seed only to sample variety. Compare takes as a contact sheet
+  with frame numbers before choosing.
+- **Check the joins before placing.** Compare the take's first and last frames
+  with the original frames on each side of the cut. Guide D ended paw-down, but
+  the next 24 original frames had the paw up, so they were painted out too.
 
 **Checklist:** S6.1–S6.2. Inspect and report each shot; get explicit approval
 for each changed-shot take in its shot plan. Then [Look, report, get feedback](../SKILL.md#look-report-get-feedback).
