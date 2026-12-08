@@ -18,7 +18,7 @@ from astrid.sdk.timeline._common import TimelineEditError, _norm
 KINDS = ("clip", "cut", "word", "line")
 NOUNS = {"clip": "clips", "cut": "cuts", "word": "words", "line": "lines"}
 FILTER_KEYS = {
-    "clip": ("element", "asset", "text", "track", "audio", "shot", "cut", "chapter", "role", "time"),
+    "clip": ("element", "asset", "text", "track", "audio", "shot", "cut", "chapter", "role", "status", "time"),
     "cut": ("chapter", "cut", "time", "has"),
     "word": ("text", "line", "time", "between"),
     "line": ("text", "time"),
@@ -435,6 +435,35 @@ def _clip_role(sel: Selection, value: Any) -> Callable[[Any], bool]:
     return lambda c: _role_of(tl, c) == value
 
 
+def _clip_status(sel: Selection, value: Any) -> Callable[[Any], bool]:
+    from astrid.core.timeline.effective_status import effective_status
+    from astrid.sdk.timeline._command_state import State
+    from astrid.sdk.timeline._common import PARENT_SHOT
+    from astrid.sdk.timeline._status import validate_status
+    from astrid.sdk.timeline.native_checkout import AttachedClip
+
+    tl = _tl(sel)
+    try:
+        validate_status(tl.bundle, value)
+    except TimelineEditError as exc:
+        raise SelectorError(str(exc)) from None
+
+    def matches(clip: Any) -> bool:
+        if isinstance(clip, AttachedClip):
+            state = State(tl.bundle)
+            owner = clip.shot_id
+            occurrence = None if owner == "parent" else state.occurrence(owner)
+            tracks = state.collection(owner, "track")
+        else:
+            occurrence = clip._selection_occurrence()
+            tracks = (tl._parent_track_list() if clip.shot_id == PARENT_SHOT
+                      else tl._internal(clip.shot_id).get("tracks"))
+        track = next((row for row in tracks or [] if str(row.get("id")) == clip.track), None)
+        return effective_status(clip.data, track, occurrence) == value
+
+    return matches
+
+
 def _cut_chapter(sel: Selection, value: Any) -> Callable[[Any], bool]:
     return _chapter_pred(sel, value, lambda cut: (cut.id, cut.start))
 
@@ -502,6 +531,7 @@ _BUILDERS: dict[tuple[str, str], Callable[[Selection, Any], Callable[[Any], bool
     ("clip", "cut"): _clip_cut,
     ("clip", "chapter"): _clip_chapter,
     ("clip", "role"): _clip_role,
+    ("clip", "status"): _clip_status,
     ("clip", "time"): _time,
     ("cut", "chapter"): _cut_chapter,
     ("cut", "cut"): _cut_cut,
