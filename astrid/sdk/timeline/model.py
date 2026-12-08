@@ -327,8 +327,11 @@ class Clip(_Suggest):
     def on(self, moment: Any) -> "Clip":
         """Start on a moment: ``"viral"``, ``after "Astrid"``, ``beat 2 after "Astrid"``, ``c22``, ``+0.8s``.
 
-        Stored as written (seconds are only the cache), then resolved now. A plain number
-        is a time: it becomes an offset from the clip's cut (or a fixed time without a cut)."""
+        Stored as written (seconds are only the cache), then resolved now. A plain number is
+        timeline time (seconds from the start of the film), also for a clip inside a shot: it is
+        never shot-local, so a time before the clip's shot starts is refused. With a cut it is
+        stored as the equivalent offset from the clip's cut; without one it is a fixed time."""
+        self._tl._check_plain_on(self, moment)
         self._tl._note_bare_word(moment, self)
         orphan_cut = intent.cut_of(self.data) if intent.orphan(self.data) and self.track == "plate" else None
         old_start = self.start

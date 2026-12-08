@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from .exceptions import CapabilityValidationError
-from .media_ids import MIN_PREFIX, canonical_digest
+from .media_ids import MIN_PREFIX, canonical_digest, registry_content_sha256
 from .pagination import page_pair
 
 __all__ = [
@@ -91,7 +91,11 @@ def is_media_handle(value: Any) -> bool:
 def _safe_filename(name: str, media_type: str, fallback: str) -> str:
     stem = re.sub(r"[^A-Za-z0-9._-]+", "-", str(name or "")).strip("-.") or fallback
     extension = {"image/jpeg": ".jpg"}.get(media_type) or mimetypes.guess_extension(media_type or "") or ""
-    if extension and Path(stem).suffix.lower() not in {extension, ".jpeg" if extension == ".jpg" else extension}:
+    # Any extension of the type keeps the name as made: ``take.mkv`` stays ``take.mkv`` even though
+    # ``mimetypes`` guesses ``.mpv`` first for video/x-matroska (which made a ``take-mkv`` asset key).
+    known = {extension, ".jpeg" if extension == ".jpg" else extension,
+             *mimetypes.guess_all_extensions(media_type or "")}
+    if extension and Path(stem).suffix.lower() not in known:
         stem = f"{stem}{extension}"
     return stem
 
@@ -548,7 +552,7 @@ def resolve_timeline_asset(client: Any, project: str, handle: Any) -> dict[str, 
     entry: dict[str, Any] = {
         "key": key,
         "media_id": digest,
-        "content_sha256": digest,
+        "content_sha256": registry_content_sha256(digest),
         "type": descriptor["media_type"],
         "handle": lineage.get("handle"),
         "filename": descriptor["filename"],
