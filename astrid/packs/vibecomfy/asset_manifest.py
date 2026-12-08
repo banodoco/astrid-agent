@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import re
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -82,6 +83,13 @@ def _validate_manifest(value: Any) -> dict[str, Any]:
             "sha256": digest,
             "size": size,
         }
+        if "binding_type" in record:
+            wire = record["binding_type"]
+            if not isinstance(wire, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", wire):
+                raise AssetManifestError(f"managed assets record {index} has an invalid binding type")
+            if member != f"assets/{PurePosixPath(member).name}" or "\\" in member or ":" in member:
+                raise AssetManifestError(f"managed assets record {index} requires a basename")
+            normalized_record["binding_type"] = wire
         lineage = record.get("lineage")
         if lineage is not None:
             if not isinstance(lineage, Mapping):
@@ -111,9 +119,12 @@ def build_asset_manifest(
     *,
     workflow_inputs: Mapping[str, Any] | None = None,
     lineage: Mapping[str, Any] | None = None,
+    binding_types: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Build a deterministic manifest for one set of managed assets."""
 
+    if binding_types and binding_types.keys() - bindings.keys():
+        raise AssetManifestError("managed asset type names an absent binding")
     records: list[dict[str, Any]] = []
     for binding, source in sorted(bindings.items()):
         if not isinstance(binding, str) or not binding.strip():
@@ -136,6 +147,8 @@ def build_asset_manifest(
             "sha256": digest,
             "size": len(data),
         }
+        if binding_types and binding in binding_types:
+            record["binding_type"] = binding_types[binding]
         if isinstance(lineage, Mapping) and binding in lineage:
             record["lineage"] = lineage[binding]
         else:
@@ -157,6 +170,13 @@ def build_asset_manifest(
             "workflow_inputs": dict(workflow_inputs or {}),
         }
     )
+
+
+def execution_asset_identity(record: Mapping[str, Any]) -> dict[str, Any]:
+    identity = {"sha256": record["sha256"], "size": record["size"]}
+    if "binding_type" in record:
+        identity["binding_type"] = record["binding_type"]
+    return identity
 
 
 def resolve_inputs(

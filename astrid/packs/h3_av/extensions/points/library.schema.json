@@ -74,7 +74,14 @@
             "minLength": 1
           },
           "metadata": {
-            "type": "object"
+            "type": "object",
+            "properties": {
+              "asset_type": {
+                "description": "Typed bindings require this port type on the selected entry.",
+                "type": "string",
+                "pattern": "^[A-Z][A-Z0-9_]{0,63}$"
+              }
+            }
           }
         }
       }

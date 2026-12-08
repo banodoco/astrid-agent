@@ -142,7 +142,7 @@ def _run_owned_action(workflow: Path, out: Path, *, task_identity: str, attempt_
         staged_assets = None
         staged_assets_digest = None
         if expected_execution_inputs is not None:
-            from astrid.packs.vibecomfy.asset_manifest import read_archive_bytes, resolve_inputs
+            from astrid.packs.vibecomfy.asset_manifest import execution_asset_identity, read_archive_bytes, resolve_inputs
 
             if expected_execution_identity is None:
                 raise JobInputError("admitted execution inputs require an execution member identity")
@@ -165,7 +165,7 @@ def _run_owned_action(workflow: Path, out: Path, *, task_identity: str, attempt_
                     archive_bytes = source_archive.read_bytes()
                     archive = read_archive_bytes(archive_bytes)
                     asset_identities = {
-                        row["binding"]: {"sha256": row["sha256"], "size": row["size"]}
+                        row["binding"]: execution_asset_identity(row)
                         for row in archive.manifest["assets"]}
                     effective = resolve_inputs(archive.manifest, supplied)
                     effective = {name: value for name, value in effective.items() if name not in asset_identities}
@@ -474,9 +474,11 @@ def run_named_entry(described: dict[str, Any], named: str, inputs: dict[str, Any
                     expected_request_digest=retained_state["preparation"]["request_digest"],
                     preparation=retained_state["preparation"],
                 )
+                from astrid.packs.vibecomfy.asset_manifest import execution_asset_identity
+
                 admitted_inputs = retained_compilation["workflow_inputs"]
                 admitted_assets = {
-                    row["binding"]: {"sha256": row["sha256"], "size": row["size"]}
+                    row["binding"]: execution_asset_identity(row)
                     for row in retained_compilation.get("managed_assets", {}).get("manifest", {}).get("assets", [])
                     if row["binding"] in admitted_inputs}
                 expected_execution_inputs = json.dumps({
@@ -523,12 +525,15 @@ def run_named_entry(described: dict[str, Any], named: str, inputs: dict[str, Any
                     lineage = source_asset_lineage(built.get("plan") or {})
                 else:
                     lineage = None
-                asset_manifest = build_asset_manifest(assets, lineage=lineage)
+                binding_types = {name: row["binding_type"] for name, row in admitted_assets.items()
+                                 if "binding_type" in row} if named == "h3" and execution_context is not None else {}
+                asset_manifest = build_asset_manifest(assets, lineage=lineage, binding_types=binding_types)
                 archive = job_dir / "assets.zip"
                 with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zipped:
                     zipped.writestr("manifest.json", json.dumps(asset_manifest))
-                    for record in asset_manifest["assets"]:
-                        zipped.write(assets[record["binding"]], record["member"])
+                    members = {row["member"]: assets[row["binding"]] for row in asset_manifest["assets"]}
+                    for member, asset in members.items():
+                        zipped.write(asset, member)
                 run_files["managed_assets"] = str(archive)
                 workflow_inputs = {k: v for k, v in workflow_inputs.items() if k not in assets}
         else:
