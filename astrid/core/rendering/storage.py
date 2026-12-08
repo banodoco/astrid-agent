@@ -489,8 +489,12 @@ def estimate_managed_render_storage(
     # mixer keeps one sparse WAV per such ID.  Each frame writes at its global
     # output position, so a clip at 90s leaves a WAV whose logical extent is
     # 90s + its duration.  These files coexist until createAudio() finishes.
+    from astrid.core.timeline.banodoco_composer import _exclude_source_tracks
+
     inline_audio_assets: set[tuple[str, int, int]] = set()
-    for clip in timeline.get("clips", []):
+    render_payload = dict(timeline)
+    _exclude_source_tracks(render_payload)
+    for clip in render_payload.get("clips", []):
         if not isinstance(clip, Mapping):
             continue
         track = visual_tracks.get(clip.get("track"))
