@@ -89,6 +89,10 @@ points, not snippets to copy into the skill:
   [exact-mid-shot-still](recipes/exact-mid-shot-still.json): keep exact stills.
   Each still holds its whole latent chunk (chunks of 1,4,4,4,4 frames repeat
   every 17 frames), so a middle frame must not share the first or last chunk.
+  A take pinned only by first and last stills tends to keep what the first still
+  shows: a man shrinking into a palm kept his full-size hand in shot to the very end.
+  To force a change of size or position, pin a middle exact still on a chunk start
+  (frame 17c or 17c+1+4k, such as 35, 39 or 43 in a 4 s take).
 
 Recipes are JSON files with a `template` and a v2 `request`; each hole marker
 is a whole value, `{"$hole": "name"}`. Fill `--set NAME=JSON` with JSON values,
