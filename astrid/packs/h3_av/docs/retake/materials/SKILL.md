@@ -7,14 +7,28 @@ description: Retake materials workstream.
 
 ## Start from the asset list
 
-Before making anything, work backwards from the shot plans to one asset list. Split every shot with several beats into its units first (see [shot types](../shots/shot-types.md#4-model-limits-that-split-shots)), so each unit has its own first frame and inputs. Then, for each unit, in scene order:
+Before making anything, work backwards from the shot plans to one asset list. Split every shot with several beats into its units first (see [shot types](../shots/shot-types.md#4-model-limits-that-split-shots)), so each unit has its own first frame and inputs. Read the derived checklist at the latest plan-write revision B:
+
+```sh
+astrid timelines shots plan list --project P --timeline T --revision-id B --assets
+```
+
+Substitute the real project, timeline and revision IDs. For each unit, in scene order:
 
 - show its current first frame in the cut;
 - say what it shows now and what it should show;
 - read its method and recipe off [shot types](../shots/shot-types.md#3-assets-each-method-needs);
-- list each input that recipe needs, marked **have** or **make**.
+- show every input from the derived checklist, marked **have** or **make**,
+  its tag and one-line note, and the ordered steps and warnings.
 
-An existing take or still (a draft generation, a held still) may guide its unit's anchor. It is still **make** until it is approved beside its previs and the look plate. Show the list to the creator as the S4.1 review.
+A media ID is reported as **have**; a missing clip or unresolved linked take,
+or a `make` entry, is **make**. This is planning availability, not a media
+admission check or approval. A step is **done** when a take names it,
+**ready** when earlier steps are done and all its inputs (including unscoped
+ones) are have, otherwise **waiting**. These labels and warnings are computed,
+not saved in the plan. An existing draft take or held still may guide the
+anchor, but the selected anchor still needs materials approval beside its
+previs and the look plate. Show the list to the creator as the S4.1 review.
 
 Make the inputs in dependency order, not shot order:
 
@@ -63,25 +77,28 @@ Keep the previs lane and a separate `guide` lane aligned inside the shot.
 Place anchors, masks and other reviewable guide material on the guide lane;
 its clips are not delivery picture or sound even after their material approval.
 Keep the take lane separate (see [takes](../takes/SKILL.md)). Record all
-references, including character sheets and the previous anchor, in the shot
-plan. Approval of an anchor is a materials gate, not approval of a take.
+references, including character sheets and the previous anchor, as individual
+noted inputs with appropriate tags in the shot plan. Approval of an anchor is a materials gate, not approval of a take.
 Own the materials gate: obtain approval of the look plate, sheets and anchors.
 
 ## S4 — Source material
 
 Decide what each shot needs and where its result belongs. Import output files
 with `astrid media import FILE --project P --json` and use the resulting project
-media ID. Attach shot-specific material with `timelines shots plan set`; mark
+media ID. Replace each fulfilled `make` entry with `media` (or an explicit
+planning link), preserving its note, use and any step. Read the current plan
+and write its complete updated inputs list with `timelines shots plan set`;
+never discard the other inputs when adding one. Mark
 material used across the scene as shared in the checklist. For a continuity
 sheet, capture wardrobe, props, lighting, and eyeline as a shared reference.
 
 | Need | Tool | Output | Destination |
 | --- | --- | --- | --- |
-| Reference still, anchor, look plate, character sheet | `astrid generate image --execution codex` with `--input prompt_mode=verbatim`, ordered references (`--edit` + `--ref`), the strongest `codex_model`, and the project's exact `--width/--height` | Generated image file, imported as media | Shot plan `inputs.references`, or shared scene material in the checklist |
-| Edited or composited still | the same Codex route with the source image as the first reference | Edited image file, imported as media | Shot plan `inputs.references`, or shared scene material in the checklist |
-| Region to change | `astrid media mask` | Mask media | Shot plan `inputs.masks` |
-| Remove baked-in letterbox bars | `astrid media crop --remove-bars` on the source media | Cropped project media | Use as the shot source or attach as `inputs.references` |
-| Voice reference | Choose and listen to a clean reference clip | Imported audio media | Record the reference as shared scene material, or in the shot plan `inputs.references` |
+| Reference still, anchor, look plate, character sheet | `astrid generate image --execution codex` with `--input prompt_mode=verbatim`, ordered references (`--edit` + `--ref`), the strongest `codex_model`, and the project's exact `--width/--height` | Generated image file, imported as media | Shot plan input tagged `start`, `look` or `character` as appropriate, or shared scene material in the checklist |
+| Edited or composited still | the same Codex route with the source image as the first reference | Edited image file, imported as media | Shot plan input tagged `start`, `look` or `character` as appropriate, or shared scene material in the checklist |
+| Region to change | `astrid media mask` | Mask media | Shot plan input tagged `mask` |
+| Remove baked-in letterbox bars | `astrid media crop --remove-bars` on the source media | Cropped project media | Shot plan input tagged `source` (with range), or a reference tag as appropriate |
+| Voice reference | Choose and listen to a clean reference clip | Imported audio media | Record the reference as shared scene material, or in a noted shot-plan input (tag `voice` for selected audio, `character` for a speaker video reference as appropriate) |
 | Continuity across shots | Assemble a continuity sheet of agreed looks and details | Imported image media | Mark as shared scene material in the checklist; use as a reference where needed |
 | Silent reaction | Make a 24 fps source clip from the still with a silent audio track and a matching silent WAV | Source clip and silent WAV, imported as media | Record both as scene material in the checklist |
 

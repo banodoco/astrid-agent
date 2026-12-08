@@ -58,7 +58,7 @@ the scene. Route each line to exactly one audible dialogue source:
 
 | Line | Audible dialogue | Mute or remove | Bed |
 | --- | --- | --- | --- |
-| `V`, including V with a picture-only method such as `R` | The approved selected recording from `inputs.voice.media` and range | S1 guide or temporary voice on this line; embedded take-video audio if picture output is used | Retain the intended scene bed |
+| `V`, including V with a picture-only method such as `R` | The approved selected recording from the input tagged `voice` (its media ID and source range) | S1 guide or temporary voice on this line; embedded take-video audio if picture output is used | Retain the intended scene bed |
 | Redub or continuation with a replacement performance | The approved take's audio | S1 guide or temporary voice, superseded S5 recording, and embedded take-video audio when take audio is separate | Retain the intended scene bed |
 
 Before considering SAM Audio, inspect the bundled workflow's

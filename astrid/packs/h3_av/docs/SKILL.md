@@ -90,8 +90,14 @@ is a whole value, `{"$hole": "name"}`. Fill `--set NAME=JSON` with JSON values,
 including quoted strings. There are no implicit defaults or string interpolation.
 A recipe path can replace its qualified name. For shot-sourced holes supply
 `--from-shot`, `--project` and `--timeline`; select the intended occurrence.
-The refusal names a missing hole and its source. Choose the voice slice and
-make the mask deliberately; do not infer them from another shot.
+For shot plans, write an overall note (intent) and one input list with a
+one-line note per input; use the [Retake tag map](retake/shots/shot-types.md#use-tags-and-request-fields).
+Recipe sources such as `inputs[use=voice].media` select the tagged input;
+choose the voice range and mask explicitly. Clip/from links are valid plans,
+but the installed recipe resolver requires a media ID for these holes.
+Use `astrid timelines shots plan list --project P --timeline T --assets` to
+inspect derived have/make, steps and warnings before filling. The refusal
+names the missing hole or tag and shot; do not infer material from another shot.
 
 Choose the recipe that fits the shot. Use `astrid generate video --entry h3 --template h3:NAME`
 with the required fills and `--dry-run`. Supply assets through the entry's

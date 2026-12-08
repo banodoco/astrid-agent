@@ -33,18 +33,25 @@ For other changed shots, then:
    and whether a continuation's lead-in belongs in it.
 2. Choose the appropriate recipe with the [H3 shot guide](../../SKILL.md). Inspect
    its holes with `astrid generate templates show` and record required values and
-   their sources in the shot plan. For redubs, check the resolved prompt before
+   their sources in the shot plan. Read the `--assets` checklist and resolve
+   missing inputs and step dependencies before starting a pass. A hole such
+   as `inputs[use=voice].media` selects by tag; supply the matching project
+   media ID in the plan. A tagged `clip` or `from` is a planning link, not
+   currently a resolvable recipe hole; select its actual media explicitly. For redubs, check the resolved prompt before
    continuing: `h3:shot-fixed-audio-redub` takes it from the shot's `line`, while
    the script is stored separately in `voiceover_script`. If that line is only
    a label, use `h3:fixed-audio-redub` and fill `prompt` explicitly from the
-   intended script/edit; keep the selected `inputs.voice.media` and
-   `inputs.voice.range` as the voice and slice. The guide owns request-building.
+   intended script/edit; keep the selected input tagged `voice`, with its `media` and numeric
+   source `range`, as the voice and slice. Use a separate input tagged `mask`
+   for the mouth mask. The guide owns request-building.
 3. Inspect mask edges across the shot and listen to the chosen voice slice.
    Check that it fits, including the last word and syllable. Dry-run the filled
    recipe and resolve named refusals before making a take.
 4. Inspect the take across the changed region and listen for the exact words,
    voice and sync. Check the final syllable, picture and cut boundaries. Record
-   the take and its verified method coverage in the shot plan, retaining each
+   the take and its verified method coverage in the shot plan. If the plan
+   has ordered steps, name the producing `step` on the take; a step marked
+   done only means a take exists, not that it has been approved. Retain each
    candidate on the takes lane as `draft`; keep the shot in
    progress until a take covers every planned method. A combined-method take
    must cover every planned method. A changed-shot take requires the person's
@@ -75,7 +82,7 @@ The compiled plan binds `source-with-fixed-audio.wav`. Two routes do not work: a
 - Dry-run each request to check validity. Judge the picture on the returned take. Claim one machine with a spend cap and deadline. Admit jobs with `--no-wait`, follow their IDs with `astrid tasks show`, fetch each take with `astrid media open --materialize`, then release the machine. For a lossless Matroska/FFV1 take, make a browser viewing copy ([astrid-dev#864](https://github.com/banodoco/astrid-dev/issues/864)).
 - Reference images with black letterbox bars baked into the pixels are cleaned before generation: `astrid media crop <media> --project P --remove-bars` (dry run first, see [media crop](../../../../_core/docs/SKILL.md#crop-still-images-and-video)); use the cleaned item as the reference, never the barred original.
 - Check every take with `visualize` (region zoom on the changed area, a strip across the shot), against the staging sheet's row for its camera family, and with timed words for speech. The owner judges look, voice and lip sync.
-- Plan: read the shot's inputs from its plan (`timelines shots plan show SHOT --project P --timeline T`: references, masks, voice slice), never from memory or another file. Set plan `status=in_progress` when the pass starts. After checking the take in visualize, record the methods it satisfies. Keep the shot in progress until one take covers every planned method, then set plan `status=take_ready`.
+- Plan: read the shot's inputs from its plan (`timelines shots plan show SHOT --project P --timeline T`: noted input list with tags, including mask and voice slice), never from memory or another file. Set plan `status=in_progress` when the pass starts. After checking the take in visualize, record the methods it satisfies. Keep the shot in progress until one take covers every planned method, then set plan `status=take_ready`.
 
 ### Retain and approve the take, not a replacement asset
 
