@@ -61,10 +61,9 @@ export function alignedTextParts(source: TranscriptSourceRow): Array<{ text: str
 export function playedFromReader(snapshot: TimelineSnapshot): { clips: PlayedClip[]; placements: ShotPlacement[]; media: string[] } {
   const clips: PlayedClip[] = [];
   const media = new Set<string>();
-  // Source lanes hold raw material the film never plays.
-  const sourceTracks = new Set((snapshot.tracks ?? []).filter((track) => track.role === 'source').map((track) => track.id));
-  const add = (clip: Pick<TimelineClipSummary, 'id' | 'track' | 'at' | 'duration' | 'clipType' | 'sourceOffset' | 'rate' | 'assetKey' | 'assetKind'>, placementId?: string) => {
-    if (!clip.assetKey || clip.clipType === 'shot' || (!placementId && sourceTracks.has(clip.track))) return;
+  // The host resolves clip, track and shot status against the project registry.
+  const add = (clip: Pick<TimelineClipSummary, 'id' | 'at' | 'duration' | 'clipType' | 'sourceOffset' | 'rate' | 'assetKey' | 'assetKind' | 'renders'>, placementId?: string) => {
+    if (!clip.renders || !clip.assetKey || clip.clipType === 'shot') return;
     if (clip.assetKind === 'audio' || clip.assetKind === 'video') media.add(clip.assetKey);
     const rate = clip.rate !== undefined && clip.rate > 0 ? clip.rate : 1;
     clips.push({ id: clip.id, assetId: clip.assetKey, start: clip.at, end: clip.at + clip.duration, sourceStart: clip.sourceOffset ?? 0, rate, ...(placementId ? { placementId } : {}) });
