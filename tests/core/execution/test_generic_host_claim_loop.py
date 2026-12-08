@@ -429,3 +429,64 @@ def test_slot_discovery_refresh_failure_retries_before_claim(world, monkeypatch)
         assert sorted(backend.claimed) == ["0", "1"]
     finally:
         host.shutdown()
+
+
+class LaneClient(Client):
+    """Honors the offered capability ids, as the coordinator does."""
+    def fork_for_host_slot(self):
+        client = LaneClient(self.backend)
+        self.backend.clients.append(client)
+        return client
+
+    def claim_next(self, *, capability_ids, **kwargs):
+        backend = self.backend
+        with backend.condition:
+            for index, (capability, task_id) in enumerate(backend.tasks):
+                if capability in capability_ids:
+                    del backend.tasks[index]
+                    attempt = "attempt-" + task_id
+                    self.attempts[attempt] = task_id
+                    backend.claimed.append(task_id)
+                    return {"task_id": task_id, "lease_id": "lease-" + task_id,
+                            "attempt_id": attempt, "fence": 1}
+        return None
+
+
+def test_keep_runs_on_its_own_lane_while_a_generation_job_holds_the_main_loop(world, monkeypatch):
+    pack = world.parent / "pack2"
+    pack.mkdir()
+    (pack / "executor.yaml").write_text(json.dumps({
+        "schema_version": 1, "id": "runpod.keep", "name": "Keep", "kind": "external", "version": "1.0",
+        "command": {"argv": ["python", "-c", "pass"]}, "outputs": [], "metadata": {"adapter_family": "cpu"},
+    }))
+    backend = Backend(0)
+    backend.tasks = deque([("cpu.claim-loop", "gen"), ("runpod.keep", "keep")])
+    done = []
+    generation_running = threading.Event()
+    stop_generation = threading.Event()
+
+    def execute(slot, task, *, lease_token, attempt_id, fence, **kwargs):
+        task_id = slot.client.attempts[attempt_id]
+        if task_id == "gen":
+            generation_running.set()
+            while not stop_generation.wait(0.01) and not slot._shutdown.is_set():
+                pass
+        done.append(task_id)
+        return {"task_id": task_id}
+
+    monkeypatch.setattr(GenericPackHost, "run_task", execute)
+    host = GenericPackHost(pack_roots=[world, pack], client=LaneClient(backend), max_concurrency=1)
+    host.discover()
+    thread, outcome = run_thread(host)
+    try:
+        assert generation_running.wait(3)
+        deadline = time.monotonic() + 3
+        while "keep" not in done and time.monotonic() < deadline:
+            time.sleep(0.01)
+        # The keep finished although the only generation slot is still busy.
+        assert done == ["keep"] and not stop_generation.is_set()
+    finally:
+        stop_generation.set()
+        host.shutdown()
+        thread.join(timeout=5)
+    assert not thread.is_alive() and "error" not in outcome

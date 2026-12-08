@@ -799,7 +799,7 @@ class RunPodLeaseOwner:
 
     def keep(self, machine_id: str, consent: Any, until_release: bool = False) -> Mapping[str, Any]:
         """Replace the exact live lease's paid bound using fresh explicit consent."""
-        from .target_selection import PaidRunConsent, PaidSelectionError, RunPodOffer, _number
+        from .target_selection import PaidRunConsent, PaidSelectionError, RunPodOffer, _number, _utc
 
         with self.lock:
             if self.closed or not self.started:
@@ -841,19 +841,33 @@ class RunPodLeaseOwner:
             except (KeyError, TypeError, ValueError, AttributeError) as exc:
                 raise PaidSelectionError("provider termination deadline cannot be confirmed; release and claim again") from exc
             consent, window = _fit_keep_window(consent, rate=rate, now=current, provider_bound=provider_bound)
-            expiry = min(consent.validate(_RecordedPaidOffer(rate, digest), self.selection.preferences, current),
-                         provider_bound)
+            consent.validate(_RecordedPaidOffer(rate, digest), self.selection.preferences, current)
+            # A keep ADDS its window to the authorization still unspent. It
+            # never replaces the current release deadline with an earlier one.
+            previous_paid = record["paid_limits"]
+            previous_expiry = min(lease["paid_expires_at"], _utc(previous_paid["expires_at"]).timestamp())
+            carried_seconds = max(0.0, previous_expiry - now)
+            carried_usd = carried_seconds * rate / 3600
+            expiry_ts = min(now + carried_seconds + consent.idle_seconds, provider_bound.timestamp())
+            if expiry_ts < previous_expiry - 1e-6:
+                raise PaidSelectionError("keep would shorten the current release deadline; refused")
+            expiry = datetime.fromtimestamp(expiry_ts, timezone.utc)
+            total_cap = carried_usd + consent.max_usd
             cost = (_number(lease.get("estimated_cost_usd", 0), "estimated USD cost", zero=True)
                     + max(0, now - lease.get("accounted_at", lease["started_at"])) * rate / 3600)
+            idle_seconds = max(consent.idle_seconds, _number(lease.get("idle_seconds", 0), "idle seconds", zero=True))
             lease.update(paid_expires_at=expiry.timestamp(),
                          idle_expires_at=(expiry.timestamp() if until_release else
-                                          min(now + consent.idle_seconds, expiry.timestamp())),
-                         idle_seconds=consent.idle_seconds, keep_until_release=until_release,
+                                          min(max(now + idle_seconds, lease.get("idle_expires_at", 0)),
+                                              expiry.timestamp())),
+                         idle_seconds=idle_seconds, keep_until_release=until_release,
                          estimated_cost_usd=cost, accounted_at=now)
             paid_limits = {"invocation_id": consent.invocation_id, "offer_digest": digest,
-                           "hourly_usd": rate, "max_usd": consent.max_usd,
-                           "deadline": consent.deadline, "expires_at": expiry.isoformat(),
-                           "authorized_at": current.isoformat(), "idle_seconds": consent.idle_seconds}
+                           "hourly_usd": rate, "max_usd": total_cap,
+                           "deadline": expiry.isoformat(), "expires_at": expiry.isoformat(),
+                           "authorized_at": current.isoformat(), "idle_seconds": idle_seconds}
+            window = {**window, "previous_expires_at": datetime.fromtimestamp(previous_expiry, timezone.utc).isoformat(),
+                      "carried_usd": carried_usd, "added_usd": consent.max_usd, "total_max_usd": total_cap}
             record = self._save(record, lease, paid_limits=paid_limits, estimated_cost_usd=cost,
                                 last_keep={**window, "expires_at": expiry.isoformat()})
             record = self._sync_deadline(record)

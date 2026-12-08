@@ -4205,6 +4205,9 @@ _TASK_SPECIFIC_WAITING_REASONS = frozenset(
     }
 )
 _CLAIM_HEAD_OF_LINE_SKIPS = 8
+# Lease-control capabilities that only edit a machine record. They get their own
+# claim lane so a running generation job never makes them wait.
+_CONTROL_LANE_CAPABILITIES = frozenset({"runpod.keep"})
 # How often a running attempt's storage/evidence guards and Runtime state are
 # sampled. Each sample walks the attempt tree; the child poll stays at 50 ms.
 _LIVE_GUARD_INTERVAL_SECONDS = 0.5
@@ -14166,6 +14169,9 @@ class GenericPackHost:
             flush=True,
         )
 
+    # When set, this host only claims these capabilities (the control lane).
+    _claim_only: frozenset[str] | None = None
+
     def claim_once(self) -> Mapping[str, Any] | None:
         """Run one claim cycle while publishing host-side quiescence counters."""
         thread_id = threading.get_ident()
@@ -14199,6 +14205,7 @@ class GenericPackHost:
             record.id
             for record in ready_records
             if record.ready and not _is_withdrawn(record)
+            and (self._claim_only is None or record.id in self._claim_only)
         )
         if not capability_ids:
             return None
@@ -14728,6 +14735,71 @@ class GenericPackHost:
     def run(self, *, once: bool = False, poll_seconds: float = 1.0, max_tasks: int | None = None) -> list[Mapping[str, Any]]:
         """Run the bounded worker claim loop; ``once`` is the test-friendly form."""
         self._recover_terminal_requests()
+        lane = None if once else self._start_control_lane(poll_seconds)
+        try:
+            return self._run_main_loop(once=once, poll_seconds=poll_seconds, max_tasks=max_tasks)
+        finally:
+            self._stop_control_lane(lane)
+
+    def _start_control_lane(self, poll_seconds: float):
+        """Serve lease-control tasks on a private slot, apart from generation work."""
+        if not self.capabilities:
+            try:
+                self.discover()
+            except Exception:  # noqa: BLE001 - the claim loop reports discovery failures
+                return None
+        if (self.attempt_root is not None or not callable(getattr(self.client, "fork_for_host_slot", None))
+                or not (set(self.capabilities) & _CONTROL_LANE_CAPABILITIES)):
+            return None
+        try:
+            slot = self._new_claim_slot()
+        except Exception as exc:  # noqa: BLE001 - the main loop still serves keep, just in line
+            print(f"generic host control lane unavailable: {type(exc).__name__}: {exc}",
+                  file=sys.stderr, flush=True)
+            return None
+        slot._claim_only = _CONTROL_LANE_CAPABILITIES
+        stop = threading.Event()
+        delay = max(0.05, float(poll_seconds))
+
+        def serve() -> None:
+            failures = 0
+            while not stop.is_set() and not self._shutdown.is_set():
+                try:
+                    slot.capabilities = dict(self.capabilities)
+                    slot.source_epoch = self.source_epoch
+                    slot.runtime_state = dict(self.runtime_state)
+                    slot._runtime_registration_fence = self._runtime_registration_fence
+                    slot._registration_refresh_blocked = self._registration_refresh_blocked
+                    slot.client.refresh_local_connection()
+                    result = slot.claim_once()
+                    failures = 0
+                except Exception as exc:  # noqa: BLE001 - bounded retry like the main loop
+                    failures += 1
+                    if failures == 1 or not (failures & (failures - 1)):
+                        print(f"generic host control lane claim failed ({failures} consecutive): "
+                              f"{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+                    stop.wait(min(30.0, delay * 2 ** min(failures - 1, 10)))
+                    continue
+                if result is None:
+                    stop.wait(delay)
+
+        thread = threading.Thread(target=serve, name="astrid-control-lane", daemon=True)
+        thread.start()
+        return slot, stop, thread
+
+    def _stop_control_lane(self, lane) -> None:
+        if lane is None:
+            return
+        slot, stop, thread = lane
+        stop.set()
+        slot._shutdown.set()
+        thread.join(timeout=5.0)
+        try:
+            slot.shutdown()
+        except Exception as exc:  # noqa: BLE001
+            print(f"generic host control lane cleanup failed: {exc}", file=sys.stderr, flush=True)
+
+    def _run_main_loop(self, *, once: bool, poll_seconds: float, max_tasks: int | None) -> list[Mapping[str, Any]]:
         if not once and self.max_concurrency > 1:
             return self._run_claim_slots(poll_seconds=poll_seconds, max_tasks=max_tasks)
         results: list[Mapping[str, Any]] = []
