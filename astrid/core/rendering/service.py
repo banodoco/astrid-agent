@@ -362,6 +362,11 @@ class RenderService:
                 raise ValueError("verified source authority is unavailable or replaced")
             if parsed.verified_source is not None:
                 parsed.verified_source.validate(parsed.timeline_path, parsed.assets_registry_path)
+            # The legacy selector always muxed audio, including silence for
+            # empty/title-only films. Preserve that default using the normal
+            # audio contract while resolution/invocation goes through FFmpeg.
+            if selector == "rendering.threejs" and parsed.audio is None:
+                parsed = replace(parsed, audio=AudioOwnership.RENDERED)
             normalized_name = self._validate_output_name(parsed)
             if normalized_name != parsed.output_name:
                 parsed = replace(parsed, output_name=normalized_name)
@@ -1404,7 +1409,7 @@ class RenderService:
             native_request = replace(
                 request,
                 window=segment.window,
-                output_name=f"segment-{index:04d}.mp4",
+                output_name=f"segment-{index:04d}.{response.profile.container}",
             )
             segment_request, materialized_hashes = self._segment_request(
                 native_request,

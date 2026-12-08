@@ -668,6 +668,11 @@ def picture_frames(timeline_data: Mapping[str, Any]) -> int:
     tracks = {track.get("id"): track for track in timeline_data.get("tracks", [])
               if isinstance(track, Mapping)}
     end = 1
+    metadata = timeline_data.get("metadata")
+    if isinstance(metadata, Mapping):
+        duration = metadata.get("duration_seconds")
+        if isinstance(duration, (int, float)) and not isinstance(duration, bool) and math.isfinite(duration):
+            end = max(end, math.ceil(duration * fps))
     for clip in timeline_data.get("clips", []):
         if not isinstance(clip, Mapping) or tracks.get(clip.get("track"), {}).get("kind") != "visual":
             continue
@@ -1071,14 +1076,17 @@ def _profile_support_reasons(
         width, height, fps = _canvas(timeline_data)
     except ValueError:
         return reasons  # canvas failure already reported elsewhere
+    from astrid.packs.rendering.shared.rendering_backend import _timeline_alpha
+
+    alpha = _timeline_alpha(timeline_data)
     checks = (
         ("width", profile.width, width),
         ("height", profile.height, height),
         ("fps", profile.fps_rational, (fps, 1)),
-        ("time_base", profile.time_base, _mp4_time_base(Fraction(fps))),
-        ("container", profile.container, "mp4"),
-        ("video_codec", profile.video_codec, "h264"),
-        ("pixel_format", profile.pixel_format, "yuv420p"),
+        ("time_base", profile.time_base, (1, 90000) if alpha or "review" in request.metadata else _mp4_time_base(Fraction(fps))),
+        ("container", profile.container, "mov" if alpha else "mp4"),
+        ("video_codec", profile.video_codec, "prores" if alpha else "h264"),
+        ("pixel_format", profile.pixel_format, "yuva444p12le" if alpha else "yuv420p"),
     )
     for field, requested, produced in checks:
         if requested is None:
@@ -1111,7 +1119,7 @@ def _profile_support_reasons(
         for field, requested, produced in (
             ("audio_sample_rate", profile.audio_sample_rate, 48000),
             ("audio_channel_layout", profile.audio_channel_layout, "stereo"),
-            ("audio_codec", profile.audio_codec, "aac"),
+            ("audio_codec", profile.audio_codec, "pcm_s16le" if alpha else "aac"),
         ):
             if requested is not None and requested != produced:
                 reasons.append(
@@ -1261,13 +1269,9 @@ def support(
     elements = element_clips(timeline_data)
     if elements:
         from astrid.packs.rendering.rendering.renderers.threejs import element as threejs
-        from astrid.packs.rendering.shared.rendering_backend import _timeline_alpha
-
         worlds = [clip for clip in elements if clip.get("clipType") == threejs.CLIP_TYPE]
         if worlds:
             reasons.extend(threejs.support_reasons(timeline_data))
-            if _timeline_alpha(timeline_data):
-                reasons.append("World alpha output requires --backend rendering.threejs")
         unresolved = {}
         for clip in elements:
             why = element_resolution_problem(clip) if element_resolution_problem is not None else None
@@ -1362,9 +1366,17 @@ def support(
                     "no TTF font found for text rendering (searched "
                     "Supplemental Arial, /Library/Fonts Arial, DejaVu)"
                 )
+    from astrid.packs.rendering.shared.rendering_backend import _timeline_alpha
+
+    alpha = _timeline_alpha(timeline_data)
+    review = request.metadata.get("review") is not None
+    # Review/alpha retain the capture route's always-muxed audio, including
+    # silence. An explicit rendered-audio request can ask for the same thing;
+    # ordinary visual-only requests keep their existing NONE contract.
+    mux_audio = bool(audio_clips) or alpha or review or request.audio is AudioOwnership.RENDERED
     ownership, ownership_reasons = _requested_ownership(
         request,
-        has_audio_clips=bool(audio_clips),
+        has_audio_clips=mux_audio,
     )
     reasons.extend(ownership_reasons)
 
@@ -1449,6 +1461,8 @@ def support(
             reasons.append(f"audio-reactive-colour specialization is unsupported: {exc}")
         else:
             specialization = spec is not None
+    if specialization and (alpha or review):
+        reasons.append("audio-reactive-colour specialization does not support review or alpha output")
 
     has_text_overlay = bool(text_clips)
     fade_envelope = False
@@ -1462,13 +1476,15 @@ def support(
             break
     whole_media = (
         not reactive
+        and not alpha
+        and not review
         and not elements
         and not has_text_overlay
         and _whole_media_optimization(timeline_data, assets, probes)
     )
     cut_list = (
         _whole_media_cut_list(timeline_data, assets, probes)
-        if not reactive and not elements and not has_text_overlay and not static_overlay_clips
+        if not reactive and not alpha and not review and not elements and not has_text_overlay and not static_overlay_clips
         else None
     )
     concat_copy = cut_list is not None and len(cut_list) > 1
@@ -1486,6 +1502,8 @@ def support(
         "concat_copy": concat_copy,
         "static_image_overlay": bool(static_overlay_clips),
         "element_pass": bool(elements),
+        "alpha": alpha,
+        "review_overlay": review,
         "audio_ownership": ownership.value,
     }
     if specialization:

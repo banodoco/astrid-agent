@@ -1,8 +1,8 @@
 """Pure FFmpeg command builders for the media-spine and text-overlay renderer.
 
-The builders read the immutable request inputs and return argv.  They do not
-create directories, write files, or launch subprocesses, which keeps command
-construction independently testable from execution and publication.
+The builders read the immutable request inputs and return argv. Review text
+and concat lists live in the caller's invocation scratch directory; the
+builders never launch a renderer or publish an artifact.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from astrid.pack_api import load_registry
-from astrid.core.rendering.contracts import RenderRequest
+from astrid.core.rendering.contracts import AudioOwnership, RenderProfile, RenderRequest
 from astrid.core.timeline.duration import (
     clip_end_frame,
     clip_source_duration,
@@ -60,6 +60,9 @@ class RenderCommandInputs:
     # list through this ffconcat list instead of running the filter graph.
     concat_list_path: Path | None = None
     theme_path: Path | None = None
+    output_profile: RenderProfile | None = None
+    mux_audio: bool = False
+    review_filters: tuple[str, ...] = ()
 
 
 def timeline_canvas(timeline_data: Mapping[str, Any]) -> tuple[int, int, int]:
@@ -174,7 +177,133 @@ def resolve_render_command_inputs(
         timeline_data=timeline_data,
         registry=dict(registry),
         theme_path=Path(str(theme)) if theme is not None else None,
+        output_profile=normalized.profile,
+        mux_audio=(normalized.audio is AudioOwnership.RENDERED
+                   or (normalized.profile is not None and normalized.profile.has_audio)
+                   or "review" in normalized.metadata
+                   or _alpha_timeline(timeline_data)),
     )
+
+
+def _alpha_timeline(timeline_data: Mapping[str, Any]) -> bool:
+    from astrid.packs.rendering.shared.rendering_backend import _timeline_alpha
+
+    return _timeline_alpha(timeline_data)
+
+
+def _review_intervals(review: Mapping[str, Any], fps: int, frames: int) -> list[tuple[int, int, str, str | None]]:
+    """The existing ReviewOverlay's half-open shot/phrase selection on frames.
+
+    Consume the pinned projection. Never reconstruct speech from a live shot
+    plan or infer timing from the caption text.
+    """
+    def number(value: Any) -> float | None:
+        if isinstance(value, (list, tuple)) and len(value) == 2:
+            a, b = number(value[0]), number(value[1])
+            return a / b if a is not None and b not in (None, 0) else None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return float(value) if math.isfinite(value) else None
+
+    def edge(time: float) -> int:
+        frame = max(0, min(frames, math.ceil(time * fps)))
+        # Match the browser's frame/fps comparisons at floating boundaries.
+        while frame > 0 and (frame - 1) / fps >= time:
+            frame -= 1
+        while frame < frames and frame / fps < time:
+            frame += 1
+        return frame
+
+    shots = []
+    for shot in review.get("shots", []):
+        if not isinstance(shot, Mapping):
+            raise ValueError("review shots must contain objects")
+        start, hold = number(shot.get("at")), number(shot.get("hold"))
+        if start is not None and hold is not None and isinstance(shot.get("name"), str):
+            shots.append((edge(start), edge(start + hold), shot["name"]))
+    phrases = []
+    for index, phrase in enumerate((review.get("speech") or {}).get("phrases", [])):
+        if not isinstance(phrase, Mapping):
+            raise ValueError("review speech phrases must contain objects")
+        interval = phrase.get("render_interval") or {}
+        if not isinstance(interval, Mapping):
+            raise ValueError("review render_interval must be an object")
+        start, end = number(interval.get("start")), number(interval.get("end"))
+        text = phrase.get("text")
+        if (phrase.get("status") == "projected" and isinstance(text, str) and text.strip()
+                and start is not None and end is not None and end > start):
+            phrases.append((edge(start), edge(end), start, index, text.strip()))
+    boundaries = sorted({0, frames, *(v for s in shots for v in s[:2]),
+                         *(v for p in phrases for v in p[:2])})
+    result = []
+    for start, end in zip(boundaries, boundaries[1:]):
+        names = " / ".join(name for a, b, name in shots if a <= start < b) or "No shot"
+        active = sorted((p for p in phrases if p[0] <= start < p[1]), key=lambda p: (-p[2], p[3]))
+        result.append((start, end, names, active[0][4] if active else None))
+    return result
+
+
+def _review_filters(request: RenderRequest, inputs: RenderCommandInputs, scratch: Path) -> tuple[str, ...]:
+    """Draw the review UI with FFmpeg, using files for untrusted label text."""
+    if "review" not in request.metadata:
+        return ()
+    from astrid.packs.rendering.rendering.renderers.ffmpeg.support import picture_frames
+    from astrid.packs.rendering.rendering.renderers.ffmpeg.text import _resolve_font_path, _wrap_lines
+    from PIL import ImageFont
+
+    review = json.loads(request.metadata["review"])
+    width, height, fps = timeline_canvas(inputs.timeline_data)
+    output = inputs.output_profile
+    out_width, out_height = (output.width, output.height) if output else (width, height)
+    scale = out_width / width
+    label_size = max(14, width / 80)
+    caption_size = width / 48
+    caption_font_path = _resolve_font_path(True)
+    if caption_font_path is None:
+        raise ValueError("review captions require an Arial or DejaVu Sans bold font")
+    caption_font = ImageFont.truetype(str(caption_font_path), max(1, round(caption_size)))
+    filters = []
+
+    def textfile(content: str, *, expand: bool = False, **options: Any) -> str:
+        path = scratch / f"review-{len(filters)}.txt"
+        path.write_text(content, encoding="utf-8")
+        # Escape filtergraph syntax independently from text expansion. Shot
+        # names and captions never become executable filter expressions.
+        escaped = str(path).replace("\\", "\\\\").replace("'", "'\\''").replace(":", "\\:")
+        values = {"textfile": f"'{escaped}'", "expansion": "normal" if expand else "none",
+                  "fontcolor": "white", **options}
+        return "drawtext=" + ":".join(f"{key}={value}" for key, value in values.items())
+
+    if out_height <= 360:
+        size = max(14 / scale, width / 80)
+        filters.append(textfile("Low Res Render", font="monospace", fontsize=size,
+            x=width * .016 + size * .7, y=height * .016 + size * .45,
+            box=1, boxcolor="black@0.78", boxborderw=round(size * .5)))
+    # textfile expansion sees the colons directly, without filtergraph
+    # quoting. Milliseconds are floored, exactly as in ReviewOverlay.tsx.
+    clock = (f"%{{eif:floor(n/{fps}/3600):d:2}}:"
+             f"%{{eif:mod(floor(n/{fps}/60),60):d:2}}:"
+             f"%{{eif:mod(floor(n/{fps}),60):d:2}}."
+             f"%{{eif:mod(floor(n/{fps}*1000),1000):d:3}}")
+    for start, end, label, caption in _review_intervals(review, fps, picture_frames(inputs.timeline_data)):
+        enable = f"'gte(n,{start})*lt(n,{end})'"
+        literal = label.replace("\\", "\\\\").replace("%", "\\%")
+        filters.append(textfile(literal + "  ·  " + clock, expand=True,
+            font="monospace", fontsize=label_size,
+            x=f"w-tw-{width * .016 + label_size * .7}", y=width * .016 + label_size * .45,
+            box=1, boxcolor="black@0.78", boxborderw=round(label_size * .5),
+            enable=enable))
+        if caption is not None:
+            # CSS pre-wrap, 90% of the padded caption region, with one
+            # centered line at a time (drawtext otherwise left-aligns wraps).
+            lines = [line for paragraph in caption.split("\n")
+                     for line in _wrap_lines(caption_font, paragraph, width * .86 * .9)]
+            line_height = caption_size * 1.25
+            for index, line in enumerate(lines):
+                filters.append(textfile(line, fontfile=f"'{caption_font_path}'", fontsize=caption_size,
+                    x="(w-tw)/2", y=f"h-{height * .035 + (len(lines) - index) * line_height}+({line_height}-th)/2",
+                    shadowcolor="black@0.9", shadowx=0, shadowy=2, enable=enable))
+    return tuple(filters)
 
 
 def _tempo_filters(speed: float) -> list[str]:
@@ -290,6 +419,10 @@ def build_filter_graph(
         visual_theme.get("background") or visual_theme.get("color", {}).get("bg", "#000000")
     )
     background = f"0x{red:02x}{green:02x}{blue:02x}"
+    alpha = _alpha_timeline(timeline_data)
+    if alpha:
+        background = "black@0"
+    pixel_format = "yuva444p10le" if alpha else "yuv420p"
 
     concat_copy = inputs.concat_list_path is not None
     asset_keys: list[str] = []
@@ -389,7 +522,7 @@ def build_filter_graph(
     # (whatever RGB sits under a transparent pixel would show), so a timeline with one is
     # composed over the theme background on the layered path, which keeps the alpha.
     from astrid.packs.rendering.rendering.renderers.ffmpeg.elements import INTERMEDIATE_PREFIX
-    if any(str(clip.get("asset", "")).startswith(INTERMEDIATE_PREFIX) for clip in all_visual):
+    if alpha or inputs.review_filters or any(str(clip.get("asset", "")).startswith(INTERMEDIATE_PREFIX) for clip in all_visual):
         legacy = False
     if cursor != visual_end:
         legacy = False
@@ -426,7 +559,7 @@ def build_filter_graph(
                 layer += 1
                 spine = f"layer{layer}"
         if not inputs.text_overlays:
-            filters.append(f"[{spine}]{_RGB_TO_TV_709},format=yuv420p,{_COLOUR_FRAMES}[vout]")
+            filters.append(f"[{spine}]{_RGB_TO_TV_709},format={pixel_format},{_COLOUR_FRAMES}[vout]")
     elif copy_video_input is None:
         for index, clip in enumerate(video_clips):
             inp = asset_index[str(clip["asset"])]
@@ -486,9 +619,17 @@ def build_filter_graph(
             )
             spine = spine_out
         if layered_spine and inputs.text_overlays:
-            filters.append(f"[{spine}]fps={fps},trim=end_frame={visual_end},{_RGB_TO_TV_709},format=yuv420p,{_COLOUR_FRAMES}[vout]")
+            filters.append(f"[{spine}]fps={fps},trim=end_frame={visual_end},{_RGB_TO_TV_709},format={pixel_format},{_COLOUR_FRAMES}[vout]")
 
-    if audio_clips:
+    if inputs.review_filters:
+        filters = [item.replace("[vout]", "[vreview]") for item in filters]
+        steps = list(inputs.review_filters)
+        if inputs.output_profile is not None:
+            steps.append(f"scale={inputs.output_profile.width}:{inputs.output_profile.height}:flags=lanczos")
+        steps.extend([f"format={pixel_format}", _COLOUR_FRAMES])
+        filters.append("[vreview]" + ",".join(steps) + "[vout]")
+
+    if audio_clips or inputs.mux_audio:
         # A silent first input fixes the mix's duration to the picture and
         # covers leading, inter-clip and trailing gaps without serializing
         # overlapping clips. amix is a float sum: no normalization or limiter.
@@ -612,14 +753,15 @@ def concat_list_text(timeline_data: Mapping[str, Any], registry: Mapping[str, An
 def build_render_command_from_inputs(inputs: RenderCommandInputs) -> list[str]:
     """Return FFmpeg argv for already-resolved, strictly supported inputs."""
     filters, copy_video_input = build_filter_graph(inputs)
-    has_audio = _has_audio_clips(inputs.timeline_data)
+    has_audio = _has_audio_clips(inputs.timeline_data) or inputs.mux_audio
+    alpha = _alpha_timeline(inputs.timeline_data)
     input_argv = _asset_input_argv(inputs)
     generated_picture = not input_argv
     if generated_picture:
         # An empty film's theme canvas is its sole video source. Give that
         # finite graph to the lavfi demuxer, just as file-backed films have
         # explicit video inputs (also preserving render-path provenance).
-        input_argv = ["-f", "lavfi", "-i", ";".join(filters).replace("[vout]", "[out0]")]
+        input_argv = ["-f", "lavfi", "-i", ";".join(filters).replace("[vout]", "[out0]").replace("[aout]", "[out1]")]
     return [
         "ffmpeg",
         "-hide_banner",
@@ -630,18 +772,19 @@ def build_render_command_from_inputs(inputs: RenderCommandInputs) -> list[str]:
         "0:v:0" if generated_picture else (
             f"{copy_video_input}:v:0" if copy_video_input is not None else "[vout]"
         ),
-        *(["-map", "[aout]"] if has_audio else []),
+        *(["-map", "0:a:0" if generated_picture else "[aout]"] if has_audio else []),
         "-c:v",
-        "copy" if copy_video_input is not None else "libx264",
+        "copy" if copy_video_input is not None else "prores_ks" if alpha else "libx264",
         *(
-            ["-preset", "veryfast", "-crf", "20"]
+            (["-profile:v", "4", "-alpha_bits", "16"] if alpha else ["-preset", "veryfast", "-crf", "20"])
             if copy_video_input is None
             else []
         ),
-        *(["-pix_fmt", "yuv420p", *_COLOUR_TAGS] if copy_video_input is None else []),
+        *(["-pix_fmt", "yuva444p10le" if alpha else "yuv420p", *_COLOUR_TAGS] if copy_video_input is None else []),
+        *(["-video_track_timescale", "90000"] if alpha or inputs.review_filters else []),
         *(["-bsf:v", _TAG_BT709_BSF] if inputs.concat_list_path is not None else []),
         *(
-            ["-c:a", "aac", "-b:a", "192k"]
+            (["-c:a", "pcm_s16le"] if alpha else ["-c:a", "aac", "-b:a", "192k"])
             if has_audio
             else ["-an"]
         ),
@@ -670,8 +813,12 @@ def build_render_command(
     and the picture is copied, not re-encoded.
     """
     inputs = resolve_render_command_inputs(request, workspace)
+    normalized_request = request if isinstance(request, RenderRequest) else RenderRequest.from_dict(request)
+    if "review" in normalized_request.metadata:
+        if scratch_dir is None:
+            raise ValueError("review rendering requires an invocation scratch directory")
+        inputs = replace(inputs, review_filters=_review_filters(normalized_request, inputs, scratch_dir))
     try:
-        from astrid.core.rendering.contracts import RenderRequest
         from astrid.packs.rendering.rendering.renderers.ffmpeg.support import support
 
         normalized_request = (
@@ -684,11 +831,14 @@ def build_render_command(
         )
         stream_copy_allowed = (
             report.supported and bool(report.features.get("stream_copy"))
+            and not inputs.review_filters and not _alpha_timeline(inputs.timeline_data)
         )
         concat_copy = (
             report.supported
             and bool(report.features.get("concat_copy"))
             and not text_overlays
+            and not inputs.review_filters
+            and not _alpha_timeline(inputs.timeline_data)
             and scratch_dir is not None
         )
     except Exception:

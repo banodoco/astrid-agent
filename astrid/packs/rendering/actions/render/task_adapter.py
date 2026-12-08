@@ -330,6 +330,14 @@ class RenderExportTaskAdapter:
         context = context or RenderExportExecutionContext.bounded()
         context.report("admit", 0)
         project_slug, config, registry, params = _decode_spec(task)
+        from astrid.core.rendering.output_policy import timeline_is_alpha_stamped
+
+        if timeline_is_alpha_stamped(config):
+            raise RenderExportRefused(
+                "App export supports MP4 only; this timeline requests alpha output. "
+                "Render it with the CLI to a .mov file (ProRes 4444 with PCM), "
+                "or remove metadata.astrid_layer.alpha for an opaque MP4."
+            )
         from astrid.core.rendering.remotion_runtime import remotion_runtime_status
 
         try:

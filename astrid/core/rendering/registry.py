@@ -31,7 +31,7 @@ from astrid.core.pack.discovery import DiscoveredPack, discover_pack_metadata
 from astrid.core.pack.manifest import load_manifest_mapping
 from astrid.core.registry import CapabilityRegistry, RegistryError
 
-from .contracts import FinalizerManifest, PlannerManifest, RendererManifest
+from .contracts import RENDERER_ALIASES, FinalizerManifest, PlannerManifest, RendererManifest
 
 
 ManifestT = TypeVar("ManifestT", RendererManifest, PlannerManifest, FinalizerManifest)
@@ -588,6 +588,7 @@ def load_default_registries(
         pack_trust=pack_trust,
         registry=renderers,
         error_type=RendererRegistryError,
+        programmatic_aliases=RENDERER_ALIASES.items(),
     )
     planner_resolver, planner_inspection_resolver = _build_alias_resolvers(
         discovered,
@@ -665,6 +666,11 @@ def _load_candidates(
                 },
             ) from exc
 
+        # Retired whole-film names resolve only as aliases. The three.js
+        # capture module remains a built-in element renderer, never another
+        # film renderer that can bypass the assembler.
+        if registry.capability_kind == "renderer" and manifest.id in RENDERER_ALIASES:
+            continue
         eligibility = _candidate_eligibility(
             discovered.pack,
             manifest.required_permissions,

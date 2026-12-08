@@ -25,6 +25,9 @@ SCHEMA_VERSION = 1
 #: Qualified ids of the two renderers a host may choose between by readiness.
 REMOTION_RENDERER_ID = "rendering.remotion"
 FFMPEG_RENDERER_ID = "rendering.ffmpeg"
+THREEJS_RENDERER_ID = "rendering.threejs"
+# Public spelling retained while worlds use the ordinary assembly path.
+RENDERER_ALIASES = {THREEJS_RENDERER_ID: FFMPEG_RENDERER_ID}
 
 BackendConfig: TypeAlias = dict[str, dict[str, Any]]
 RendererErrorKind: TypeAlias = Literal[
@@ -882,6 +885,12 @@ class RenderRequest:
 
         qualified = _require_qualified_id(backend, "backend")
         selected = self.backend_config.get(qualified)
+        for alias, target in RENDERER_ALIASES.items():
+            if target == qualified and alias in self.backend_config:
+                aliased = self.backend_config[alias]
+                if selected is not None and selected != aliased:
+                    raise ValueError(f"conflicting configuration for renderer aliases {alias} and {qualified}")
+                selected = aliased
         return RenderRequest(
             schema_version=self.schema_version,
             timeline_path=self.timeline_path,

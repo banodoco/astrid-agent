@@ -1,11 +1,15 @@
-"""rendering.threejs backend — thin Three.js timeline renderer tests.
+"""The public three.js alias and the retained private world-capture contract.
 
-Locks the batch-3 epic promise: ``rendering.threejs`` is its OWN renderer
-(identity/provenance never claims ``rendering.remotion``) that renders
-complete Astrid timelines through the ``ThreeTimelineComposition`` via the
-shared Remotion execution helper + lock.  The test exercises:
+Plan 128 CR-8 retires the standalone whole-film renderer: the public
+``rendering.threejs`` spelling resolves to ``rendering.ffmpeg``. Its requested
+identity stays in the public provenance, and its resolved renderer and backend
+fragment truthfully identify FFmpeg. The private ThreeTimelineComposition
+capture helper remains in use by world element windows; its former support,
+alpha, configuration, and lock assertions below are kept on that helper.
+This change of test entrypoint preserves those capture refusals without
+mistaking them for the public assembler's wider support. The tests exercise:
 
-* static manifest discovery + registry inspection;
+* the retained capture manifest and public alias resolution;
 * honest support (text, prepared scenes, ordinary audio, background/empty;
   visual media/hold/
   effect-layer/unknown clips, effects, transitions, animation, opacity != 1,
@@ -16,7 +20,7 @@ shared Remotion execution helper + lock.  The test exercises:
   ignored, v1 render accepts no own-namespace config);
 * protocol failure results are valid structured errors;
 * a real render through the public service (Node + ffprobe + remotion
-  project with three/@remotion/three/@react-three/fiber required).
+  project with three/@remotion/three/@react-three/fiber for private captures).
 
 The real-render cases are integration tests: they need the provisioned
 Remotion install and its runtime environment (``remotion_runtime_environment`` in
@@ -44,6 +48,7 @@ from astrid.core.rendering.errors import RendererUnsupportedError
 from astrid.core.rendering.registry import load_default_registries
 from astrid.packs.rendering.rendering.renderers.remotion import lock as remotion_lock
 from astrid.packs.rendering.rendering.renderers.remotion import run as remotion_backend
+from astrid.packs.rendering.rendering.renderers.ffmpeg import run as ffmpeg_backend
 from astrid.packs.rendering.rendering.renderers.threejs import run as threejs
 from astrid.packs.rendering.actions.render.run import render
 from astrid.sdk.rendering import support
@@ -56,6 +61,7 @@ MANIFEST = (
     RENDERING_PACK / "rendering" / "renderers" / "threejs" / "renderer.yaml"
 )
 THREEJS_ID = "rendering.threejs"
+FFMPEG_ID = "rendering.ffmpeg"
 
 # Transport-spawned children must resolve the same node and the same python3
 # (with the banodoco timeline schema) as the test process.
@@ -119,12 +125,31 @@ def _request(timeline_path: Path, output_name: str = "threejs.mp4", **kwargs) ->
     return payload
 
 
+def _capture_support(timeline_path: Path, **kwargs):
+    """Exercise the retained private capture, not CR-8's public FFmpeg alias."""
+    request = RenderRequest(
+        schema_version=SCHEMA_VERSION,
+        timeline_path=str(timeline_path),
+        output_name="threejs.mp4",
+        **kwargs,
+    ).for_backend(THREEJS_ID)
+    return threejs.support(request, workspace=timeline_path.parent)
+
+
+def _empty_assets(tmp_path: Path) -> Path:
+    assets = tmp_path / "threejs-empty.assets.json"
+    assets.write_text('{"assets": {}}', encoding="utf-8")
+    return assets
+
+
 # ---------------------------------------------------------------------------
 # Manifest + registry discovery
 # ---------------------------------------------------------------------------
 
 
-def test_threejs_manifest_registers_static_raw_command_backend() -> None:
+def test_retained_threejs_capture_manifest_keeps_raw_protocol_contract() -> None:
+    # The descriptor still documents the private capture helper. CR-8 excludes
+    # it from whole-film registration, which the following test verifies.
     manifest = RendererManifest.from_dict(
         yaml.safe_load(MANIFEST.read_text(encoding="utf-8"))
     )
@@ -153,19 +178,24 @@ def test_threejs_manifest_registers_static_raw_command_backend() -> None:
     assert (RENDERING_PACK / manifest.command[1]).is_file()
 
 
-def test_threejs_is_discovered_and_inspected() -> None:
+def test_threejs_alias_is_discovered_and_inspected_as_ffmpeg() -> None:
     renderers, _planners, _finalizers = load_default_registries(
     )
     candidates = renderers.candidates(THREEJS_ID)
     assert len(candidates) == 1, [c.to_dict() for c in candidates]
     candidate = candidates[0]
-    assert candidate.id == THREEJS_ID
+    assert candidate.id == FFMPEG_ID
     assert candidate.pack_id == "rendering"
     assert candidate.source_kind == "source"
-    assert candidate.manifest.command == ("python3", "rendering/renderers/threejs/run.py")
-    assert candidate.manifest.required_binaries == ("node", "npx", "ffprobe")
+    assert candidate.manifest.command == ("python3", "run.py")
+    assert candidate.manifest.required_binaries == ("ffmpeg", "ffprobe")
     assert candidate.execution_eligible is True
-    assert (candidate.pack_root / candidate.manifest.command[1]).is_file()
+    assert (candidate.manifest_path.parent / candidate.manifest.command[1]).is_file()
+    assert THREEJS_ID not in {entry.id for entry in renderers.list()}
+    evidence = renderers.resolve_evidence(THREEJS_ID)
+    assert evidence["requested_id"] == THREEJS_ID
+    assert evidence["canonical_id"] == evidence["resolved_id"] == FFMPEG_ID
+    assert evidence["alias_chain"] == [THREEJS_ID, FFMPEG_ID]
 
 
 # ---------------------------------------------------------------------------
@@ -173,9 +203,9 @@ def test_threejs_is_discovered_and_inspected() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_threejs_support_accepts_empty_and_exact_text_fields(tmp_path: Path) -> None:
+def test_threejs_capture_support_accepts_empty_and_exact_text_fields(tmp_path: Path) -> None:
     empty = _empty_timeline(tmp_path)
-    report = support(THREEJS_ID, timeline_path=empty)
+    report = _capture_support(empty)
     assert report.supported is True, report.reasons
     assert report.reasons == []
     assert report.backend == THREEJS_ID
@@ -185,12 +215,12 @@ def test_threejs_support_accepts_empty_and_exact_text_fields(tmp_path: Path) -> 
     assert report.features["webgl"] is True
 
     text = _text_timeline(tmp_path)
-    report = support(THREEJS_ID, timeline_path=text)
+    report = _capture_support(text)
     assert report.supported is True, report.reasons
     assert report.reasons == []
 
 
-def test_threejs_support_rejects_unsupported_timelines_with_clip_reasons(
+def test_threejs_capture_support_rejects_unsupported_timelines_with_clip_reasons(
     tmp_path: Path,
 ) -> None:
     def reasons_for(clip: dict, tracks: list[dict] | None = None) -> list[str]:
@@ -201,7 +231,7 @@ def test_threejs_support_rejects_unsupported_timelines_with_clip_reasons(
             "clips": [clip],
         }
         timeline_path = _write_timeline(tmp_path, payload)
-        return support(THREEJS_ID, timeline_path=timeline_path).reasons
+        return _capture_support(timeline_path).reasons
 
     # Unsupported clip types -> stable clip-specific reason.
     for clip_type in ("media", "hold", "effect-layer", "mystery"):
@@ -335,12 +365,10 @@ def test_threejs_support_rejects_unsupported_timelines_with_clip_reasons(
     assert any("clip[0] carries audio" in r for r in reasons)
 
 
-def test_threejs_support_rejects_non_rendered_audio_ownership(tmp_path: Path) -> None:
+def test_threejs_capture_support_rejects_non_rendered_audio_ownership(tmp_path: Path) -> None:
     timeline_path = _text_timeline(tmp_path)
     for ownership in ("passthrough", "none"):
-        report = support(
-            THREEJS_ID, timeline_path=timeline_path, audio=ownership
-        )
+        report = _capture_support(timeline_path, audio=ownership)
         assert report.supported is False
         assert any(
             f"audio={ownership!r} is incompatible" in reason
@@ -348,13 +376,13 @@ def test_threejs_support_rejects_non_rendered_audio_ownership(tmp_path: Path) ->
         ), report.reasons
 
 
-def test_threejs_support_accepts_window_and_rejects_fps_mismatch(tmp_path: Path) -> None:
+def test_threejs_capture_support_accepts_window_and_rejects_fps_mismatch(tmp_path: Path) -> None:
     timeline_path = _text_timeline(tmp_path)
     window = FrameWindow(start_frame=0, end_frame=30, fps_rational=(24, 1))
-    report = support(THREEJS_ID, timeline_path=timeline_path, window=window)
+    report = _capture_support(timeline_path, window=window)
     assert report.supported is True, report.reasons
     window = FrameWindow(start_frame=0, end_frame=30, fps_rational=(30, 1))
-    report = support(THREEJS_ID, timeline_path=timeline_path, window=window)
+    report = _capture_support(timeline_path, window=window)
     assert report.supported is False
     assert any("window FPS" in reason for reason in report.reasons)
 
@@ -368,10 +396,9 @@ def test_threejs_support_accepts_window_and_rejects_fps_mismatch(tmp_path: Path)
 
 
 def test_threejs_identity_invariants_never_claim_remotion(tmp_path: Path) -> None:
-    """Every support surface reports rendering.threejs and no surface claims
-    rendering.remotion."""
+    """Capture keeps its own identity; the public alias truthfully reports FFmpeg."""
     timeline_path = _text_timeline(tmp_path)
-    report = support(THREEJS_ID, timeline_path=timeline_path)
+    report = _capture_support(timeline_path)
     assert report.supported is True, report.reasons
     serialized = json.dumps(report.to_dict())
     assert THREEJS_ID in serialized
@@ -380,14 +407,23 @@ def test_threejs_identity_invariants_never_claim_remotion(tmp_path: Path) -> Non
     # The transport support decision backend equals the renderer id.
     assert report.to_dict()["backend"] == "rendering.threejs"
 
+    alias_report = support(
+        THREEJS_ID,
+        timeline_path=timeline_path,
+        assets_registry_path=_empty_assets(tmp_path),
+    )
+    assert alias_report.supported is True, alias_report.reasons
+    assert alias_report.backend == FFMPEG_ID
+    assert alias_report.backend_version == ffmpeg_backend.BACKEND_VERSION
+    assert "rendering.remotion" not in json.dumps(alias_report.to_dict())
 
-def test_threejs_own_namespace_config_is_strict(tmp_path: Path) -> None:
+
+def test_threejs_capture_own_namespace_config_is_strict(tmp_path: Path) -> None:
     timeline_path = _text_timeline(tmp_path)
 
     # Unknown own-namespace key -> explicit rejection reason.
-    report = support(
-        THREEJS_ID,
-        timeline_path=timeline_path,
+    report = _capture_support(
+        timeline_path,
         backend_config={THREEJS_ID: {"bogus_key": 1}},
     )
     assert report.supported is False
@@ -397,9 +433,8 @@ def test_threejs_own_namespace_config_is_strict(tmp_path: Path) -> None:
     ), report.reasons
 
     # Other backends' config is ignored by the own namespace.
-    report = support(
-        THREEJS_ID,
-        timeline_path=timeline_path,
+    report = _capture_support(
+        timeline_path,
         backend_config={"rendering.remotion": {"project_dir": "/nope"}},
     )
     assert report.supported is True, report.reasons
@@ -426,6 +461,51 @@ def test_threejs_own_namespace_config_is_strict(tmp_path: Path) -> None:
         )
     ).for_backend(THREEJS_ID)
     assert request.backend_config == {}
+
+
+@pytest.mark.parametrize("with_assets", [False, True])
+@pytest.mark.parametrize("timeline_builder", [_empty_timeline, _text_timeline])
+def test_threejs_alias_support_accepts_empty_and_text_with_assembly(
+    tmp_path: Path, timeline_builder, with_assets: bool,
+) -> None:
+    report = support(
+        THREEJS_ID,
+        timeline_path=timeline_builder(tmp_path),
+        assets_registry_path=_empty_assets(tmp_path) if with_assets else None,
+    )
+    assert report.supported is True, report.reasons
+    assert report.reasons == []
+    assert report.backend == FFMPEG_ID
+    assert report.backend_version == ffmpeg_backend.BACKEND_VERSION
+
+
+def test_threejs_alias_support_keeps_frame_window_clock_validation(tmp_path: Path) -> None:
+    timeline = _text_timeline(tmp_path)
+    window = FrameWindow(start_frame=0, end_frame=30, fps_rational=(24, 1))
+    report = support(THREEJS_ID, timeline_path=timeline, window=window)
+    assert report.supported is True, report.reasons
+    assert report.backend == FFMPEG_ID
+    mismatched = FrameWindow(start_frame=0, end_frame=30, fps_rational=(30, 1))
+    report = support(THREEJS_ID, timeline_path=timeline, window=mismatched)
+    assert report.supported is False
+    assert any("window FPS" in reason for reason in report.reasons), report.reasons
+
+
+def test_threejs_alias_configuration_is_forwarded_and_unknown_keys_refused(tmp_path: Path) -> None:
+    timeline = _text_timeline(tmp_path)
+    assets = _empty_assets(tmp_path)
+    request = RenderRequest.from_dict(_request(
+        timeline,
+        assets_registry_path=str(assets),
+        backend_config={THREEJS_ID: {"bogus_key": 1}},
+    ))
+    assert request.for_backend(FFMPEG_ID).backend_config == {
+        FFMPEG_ID: {"bogus_key": 1},
+    }
+    report = support(THREEJS_ID, request=request)
+    assert report.supported is False
+    assert report.reasons == ["rendering.ffmpeg does not accept backend-specific configuration"]
+    assert report.backend == FFMPEG_ID
 
 
 # ---------------------------------------------------------------------------
@@ -538,17 +618,16 @@ def test_threejs_real_render_empty_timeline_through_public_service(
     assert sidecar.is_file()
     payload = json.loads(sidecar.read_text(encoding="utf-8"))
     assert payload["sha256"] == hashlib.sha256(Path(published).read_bytes()).hexdigest()
-    # Canonical provenance keeps routing identity at the top level and
-    # backend-specific details inside the namespaced fragment.
+    # CR-8 preserves the requested public spelling while the resolved renderer
+    # and its fragment truthfully identify FFmpeg assembly.
     assert payload["engine"] == THREEJS_ID
     assert payload["audio_ownership"] == "rendered"
-    assert payload["routing"]["resolved_backend"] == THREEJS_ID
-    assert payload["segments_v2"][0]["renderer"]["id"] == THREEJS_ID
-    fragment = payload["backend_fragments"][THREEJS_ID]
-    assert fragment["renderer"] == "threejs"
-    assert fragment["capture_host"] == "remotion"
-    assert fragment["composition"] == "ThreeTimelineComposition"
-    assert fragment["renderer"] == "threejs"
+    assert payload["routing"]["resolved_backend"] == FFMPEG_ID
+    assert payload["segments_v2"][0]["renderer"]["id"] == FFMPEG_ID
+    assert payload["segments_v2"][0]["renderer"]["alias_chain"] == [THREEJS_ID, FFMPEG_ID]
+    fragment = payload["backend_fragments"][FFMPEG_ID]
+    assert fragment["renderer"] == "ffmpeg"
+    assert THREEJS_ID not in payload["backend_fragments"]
 
     probe = _probe(published)
     video = next(s for s in probe["streams"] if s["codec_type"] == "video")
@@ -613,7 +692,7 @@ def test_threejs_real_render_text_timeline_through_public_service(
     probe = _probe(published)
     video = next(s for s in probe["streams"] if s["codec_type"] == "video")
     assert video["codec_name"] == "h264"
-    # Remotion's Chromium encoder emits the yuv 4:2:0 family (yuvj420p).
+    # The alias preserves the legacy yuv 4:2:0 output family.
     assert "420p" in video["pix_fmt"], video
     assert video["width"] == 320 and video["height"] == 180
     assert video["avg_frame_rate"] == "24/1"
@@ -629,11 +708,11 @@ def test_threejs_real_render_text_timeline_through_public_service(
     assert payload["sha256"] == hashlib.sha256(Path(published).read_bytes()).hexdigest()
     assert payload["engine"] == THREEJS_ID
     assert payload["audio_ownership"] == "rendered"
-    assert payload["routing"]["resolved_backend"] == THREEJS_ID
-    assert payload["segments_v2"][0]["renderer"]["id"] == THREEJS_ID
-    assert payload["backend_fragments"][THREEJS_ID]["renderer"] == "threejs"
-    assert payload["backend_fragments"][THREEJS_ID]["renderer"] == "threejs"
-    assert payload["backend_fragments"][THREEJS_ID]["composition"] == "ThreeTimelineComposition"
+    assert payload["routing"]["resolved_backend"] == FFMPEG_ID
+    assert payload["segments_v2"][0]["renderer"]["id"] == FFMPEG_ID
+    assert payload["segments_v2"][0]["renderer"]["alias_chain"] == [THREEJS_ID, FFMPEG_ID]
+    assert payload["backend_fragments"][FFMPEG_ID]["renderer"] == "ffmpeg"
+    assert THREEJS_ID not in payload["backend_fragments"]
 
 
 # ---------------------------------------------------------------------------
@@ -744,7 +823,7 @@ def test_threejs_and_remotion_renders_serialize_through_one_lock(
 
 
 # ---------------------------------------------------------------------------
-# Offline runtime render: a real direct threejs render succeeds with npm in
+# Offline runtime render: a real public threejs alias render succeeds with npm in
 # offline mode, proving no package download occurs.  npm offline mode refuses
 # any fetch (ENOTCACHED/ENOTFOUND/EAI_AGAIN), so success is the proof.  The
 # npm config is restored afterwards.
@@ -776,7 +855,7 @@ def test_threejs_real_render_works_with_npm_offline(
     tmp_path: Path,
     remotion_runtime_environment: None,
 ) -> None:
-    """A real direct threejs render with `npm config set offline true` proves
+    """A real public alias render with `npm config set offline true` proves
     the runtime needs no package downloads.  The config is restored even on
     failure."""
     timeline_path = _text_timeline(tmp_path)
@@ -814,7 +893,9 @@ def test_threejs_real_render_works_with_npm_offline(
     payload = json.loads(sidecar.read_text(encoding="utf-8"))
     assert payload["engine"] == THREEJS_ID
     assert payload["audio_ownership"] == "rendered"
-    assert payload["backend_fragments"][THREEJS_ID]["renderer"] == "threejs"
+    assert payload["routing"]["resolved_backend"] == FFMPEG_ID
+    assert payload["backend_fragments"][FFMPEG_ID]["renderer"] == "ffmpeg"
+    assert THREEJS_ID not in payload["backend_fragments"]
 
 # ---------------------------------------------------------------------------
 # Batch 4 - alpha output (consumes the astrid_layer.alpha stamp)

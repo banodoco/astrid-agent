@@ -4,7 +4,7 @@ Locks the internal renderer-authoring verbs ``list``, ``inspect``, ``validate``,
 alongside the existing ``create``:
 
 * ``list`` prints every discovered renderer/planner/finalizer qualified id
-  from the default registries (the four built-ins are always present);
+  from the default registries (retired whole-film names remain inspectable aliases);
 * ``inspect <id>`` prints the candidate's manifest fields (command,
   operations, required_binaries, capabilities, source pack, eligibility);
 * ``validate <path>`` runs ``validate_pack`` and exits non-zero on errors;
@@ -27,8 +27,8 @@ from astrid.core.rendering.scaffold import create_renderer_scaffold
 BUILTIN_IDS = (
     "rendering.ffmpeg",
     "rendering.remotion",
-    "rendering.threejs",
     "rendering.ffmpeg-finalizer",
+    "rendering.ffmpeg-compositor",
 )
 
 
@@ -50,6 +50,11 @@ def test_list_shows_the_four_builtin_ids(capsys) -> None:
     lines = [line for line in _stdout(capsys).splitlines() if line.strip()]
     for capability_id in BUILTIN_IDS:
         assert capability_id in lines, f"{capability_id!r} missing from {lines}"
+    # CR-8 removes whole-film registration, while inspect still accepts the
+    # public spelling and resolves the same executable assembly candidate.
+    assert "rendering.threejs" not in lines
+    assert renderers_cli_main(["inspect", "rendering.threejs"]) == 0
+    assert "id: rendering.ffmpeg" in _stdout(capsys)
 
 
 def test_list_with_pack_root_includes_scaffolded_renderer(

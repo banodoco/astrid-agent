@@ -150,18 +150,26 @@ def test_unsupported_world_film_refuses_before_capture(tmp_path, monkeypatch):
         choose_renderer(timeline, remotion_ok=True)
 
 
-def test_world_review_and_alpha_refusals_name_explicit_backend(tmp_path, monkeypatch):
+@pytest.mark.parametrize("review,alpha", [(True, False), (False, True), (True, True)])
+def test_world_review_and_alpha_are_supported_by_assembly(tmp_path, monkeypatch, review, alpha):
+    # CR-8 retires CR-4's temporary recovery to the whole-film renderer: the
+    # same assembly path now owns review, alpha, and their combination.
     timeline = _timeline()
-    request = _request(tmp_path, timeline, metadata={"review": "{}"})
-    report = ffmpeg.support(request, workspace=tmp_path)
-    assert not report.supported
-    assert "--backend rendering.threejs" in "; ".join(report.reasons)
-    timeline["metadata"] = {"astrid_layer": {"alpha": True, "z": 1}}
-    request = _request(tmp_path, timeline)
+    if alpha:
+        timeline["metadata"] = {"astrid_layer": {"alpha": True, "z": 1}}
+    request = _request(tmp_path, timeline, metadata={"review": "{}"} if review else {})
     monkeypatch.setattr(ffmpeg, "_element_runtime_problem", lambda: None)
     report = ffmpeg.support(request, workspace=tmp_path)
-    assert not report.supported
-    assert "World alpha output requires --backend rendering.threejs" in report.reasons
+    assert report.supported, report.reasons
+    assert report.backend == "rendering.ffmpeg"
+    assert report.features["element_pass"] is True
+
+    # Accepting the output modes never bypasses world validation.
+    timeline["clips"][0]["app"]["liveScene"]["revision"] = "sha256:" + "0" * 64
+    invalid = _request(tmp_path, timeline, metadata=request.metadata)
+    invalid_report = ffmpeg.support(invalid, workspace=tmp_path)
+    assert not invalid_report.supported
+    assert any("revision" in reason for reason in invalid_report.reasons)
 
 
 def test_world_capture_uses_existing_window_composition_and_server_project(tmp_path, monkeypatch):
@@ -326,7 +334,8 @@ def test_world_window_alpha_is_assembled_over_theme_at_its_authored_frames(tmp_p
 
 @pytest.mark.integration
 @pytest.mark.timeout(600)
-def test_assembled_world_pixel_cut_and_audio_parity(tmp_path, monkeypatch, remotion_runtime_environment):
+@pytest.mark.parametrize("audio_speed", [1, 1.5])
+def test_assembled_world_pixel_cut_and_audio_parity(tmp_path, monkeypatch, remotion_runtime_environment, audio_speed):
     """The assembled artifact matches the independent whole-film three.js path."""
     import hashlib
     import math
@@ -345,7 +354,7 @@ def test_assembled_world_pixel_cut_and_audio_parity(tmp_path, monkeypatch, remot
         _world("blue", at=1, start=65, stop=65.5, package=package),
         _world("rate-and-cut", at=2, start=63, stop=65, speed=2, package=package),
         {"id": "pulse", "track": "audio", "clipType": "media", "asset": "pulse",
-         "at": 0.35, "from": 1, "to": 2, "speed": 1, "volume": 1},
+         "at": 0.35, "from": 1, "to": 2, "speed": audio_speed, "volume": 1},
     ]
     pulse = tmp_path / "pulse.wav"
     _pulse(pulse)
@@ -354,12 +363,19 @@ def test_assembled_world_pixel_cut_and_audio_parity(tmp_path, monkeypatch, remot
     request = _request(tmp_path, timeline, assets, materialized_root=str(tmp_path),
                        materialized_objects={"pulse-object": str(pulse)})
     monkeypatch.setattr(elements, "cache_root", lambda: tmp_path / "world-cache")
-    reference, assembled = tmp_path / "threejs.mp4", tmp_path / "assembled.mp4"
+    assembled = tmp_path / "assembled.mp4"
+    legacy_workspace = tmp_path / "legacy-reference"
+    legacy_workspace.mkdir()
     with _execution_env():
-        RenderService().render(request, selector="rendering.threejs", out_path=reference)
+        # CR-8 makes the public selector an assembly alias. Use the retained
+        # private capture implementation for an independent pre-cutover oracle;
+        # invoking the selector on both sides would compare FFmpeg to itself.
+        legacy = threejs._protocol_render(request.for_backend(threejs.BACKEND_ID), workspace=legacy_workspace)
+        reference = legacy_workspace / legacy.video.path
+        assert legacy.backend_fragments[threejs.BACKEND_ID]["renderer"] == "threejs"
         selected, reason = choose_renderer(timeline, remotion_ok=True)
         assert (selected, reason) == ("rendering.ffmpeg", None)
-        RenderService().render(request, selector=selected, out_path=assembled)
+        RenderService().render(request, selector="rendering.threejs", out_path=assembled)
     for path in (reference, assembled):
         video = next(row for row in _probe(path)["streams"] if row["codec_type"] == "video")
         assert int(video["nb_read_frames"]) == 90
@@ -385,11 +401,16 @@ def test_assembled_world_pixel_cut_and_audio_parity(tmp_path, monkeypatch, remot
         return int(audible[0]) / 48000
 
     expected_onset, actual_onset = onset(reference), onset(assembled)
-    assert expected_onset == pytest.approx(0.55, abs=1 / 30)
+    if audio_speed == 1:
+        assert expected_onset == pytest.approx(0.55, abs=1 / 30)
+    else:
+        assert expected_onset == pytest.approx(0.35 + 0.2 / audio_speed, abs=1 / 30)
     assert actual_onset == pytest.approx(expected_onset, abs=1 / 30)
     provenance = json.loads(Path(str(assembled) + ".provenance.json").read_text())
     assert provenance["routing"]["resolved_backend"] == "rendering.ffmpeg"
+    assert provenance["segments_v2"][0]["renderer"]["alias_chain"] == ["rendering.threejs", "rendering.ffmpeg"]
     windows = provenance["backend_fragments"]["rendering.ffmpeg"]["element_windows"]
     assert [row["clip_ids"] for row in windows] == [["red", "blue"], ["rate-and-cut"]]
-    print(json.dumps({"psnr_db": psnr, "audio_offset_frames": abs(actual_onset - expected_onset) * 30,
+    print(json.dumps({"psnr_db": psnr, "audio_speed": audio_speed,
+                      "audio_offset_frames": abs(actual_onset - expected_onset) * 30,
                       "world_revision": package["revision"]}, sort_keys=True))

@@ -288,7 +288,7 @@ def test_native_layer_window_supports_windows_only_backend(tmp_path, z):
     assert report.supported, report.reasons
 
 
-def _three_html():
+def _three_html(transparent=False):
     """Bundle the already-installed Three.js into a self-contained fixture."""
     script = """
 import * as THREE from 'three';
@@ -311,6 +311,14 @@ window.astridScene = {
   dispose() { renderer?.dispose(); }
 };
 """
+    if transparent:
+        script = script.replace(
+            'new THREE.WebGLRenderer({preserveDrawingBuffer:true})',
+            'new THREE.WebGLRenderer({preserveDrawingBuffer:true,alpha:true})',
+        ).replace(
+            'scene.background = new THREE.Color(sourceTime < 64 ? 0xff0000 : 0x0000ff);',
+            'scene.background = null;',
+        )
     bundled = subprocess.run(
         [str(ROOT / 'remotion/node_modules/.bin/esbuild'), '--bundle', '--format=iife', '--minify'],
         input=script, text=True, capture_output=True, check=True, cwd=ROOT / 'remotion',
@@ -365,10 +373,16 @@ def test_real_render_scene_window_audio_and_overlay(tmp_path, remotion_runtime_e
     assert levels['before'] < .005 and levels['after'] < .005
     assert levels['pulse'] > .1, levels
     provenance = json.loads(Path(str(output) + '.provenance.json').read_text())
-    assert provenance['routing']['resolved_backend'] == 'rendering.threejs'
-    fragment = provenance['backend_fragments']['rendering.threejs']
-    assert fragment['live_scenes'][0]['revision'] == package['revision']
-    assert fragment['live_scenes'][0]['from'] == 63
+    # CR-8 resolves the public three.js selector to assembly; source-window
+    # provenance and the captured clip's exact window replace whole-film
+    # renderer metadata. The decoded cut, title and audio witnesses above stay.
+    assert provenance['routing']['resolved_backend'] == 'rendering.ffmpeg'
+    assert provenance['segments_v2'][0]['renderer']['alias_chain'] == ['rendering.threejs', 'rendering.ffmpeg']
+    fragment = provenance['backend_fragments']['rendering.ffmpeg']
+    assert len(fragment['element_windows']) == 1
+    window = fragment['element_windows'][0]
+    assert window['clip_ids'] == ['scene_180_210']
+    assert (window['start_frame'], window['end_frame']) == (0, 30)
     assert fragment['source_window']['start_frame'] == 180
     print(json.dumps({'output': str(output), 'sha256': hashlib.sha256(output.read_bytes()).hexdigest(), 'revision': package['revision'], 'rms': levels}))
 
