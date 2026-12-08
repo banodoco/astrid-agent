@@ -63,7 +63,7 @@ From a source checkout, run the CLI as a Python module instead of the launcher; 
 ## Look and report
 
 ```bash
-"${XDG_DATA_HOME:-$HOME/.local/share}/astrid/run-astrid" timelines visualize <timeline> --project <project> --at 0 --mode inputs
+"${XDG_DATA_HOME:-$HOME/.local/share}/astrid/run-astrid" timelines visualize <timeline> --project <project> --at 0
 ```
 
 For a vague span such as "the intro", look first, clarify, then edit. Report the

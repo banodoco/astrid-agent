@@ -458,6 +458,70 @@ def test_release_companions_can_select_from_builtin_host_without_external_roots(
     assert result.default_addons.skipped == ()
     assert read_pin(result.paths["toolkit"] / "PIN")["digest"] == data["packs"]["toolkit"]["digest"]
 
+
+@pytest.mark.parametrize("selected", [True, False], ids=["selected", "candidate"])
+@pytest.mark.parametrize("requested,accepted", [
+    (None, True), (["shared", "alpha"], True), (["alpha"], False), ([], False),
+], ids=["implicit-all", "explicit-all", "subset", "empty"])
+def test_installed_release_manifest_enforces_complete_requested_pins(
+        tmp_path, monkeypatch, selected, requested, accepted):
+    """The installed authority boundary keeps recovery's all-pins contract.
+
+    This is a unit fixture for the module context, not an installed-interpreter
+    claim. Manifest, version, pointer and path validation execute unchanged.
+    The source-checkout companion tests above retain their subset semantics.
+    """
+    import json
+    from types import SimpleNamespace
+
+    from runtime_protocol import platform
+
+    from astrid.core.pack import release_manifest
+    from astrid.installer.core import Version
+    from astrid.installer.tools import DEFAULT_OMP_SOURCE
+
+    root = tmp_path / "program"
+    folder = root / "versions" / "fixture"
+    prefix = folder / "py"
+    module = prefix / "lib" / "astrid" / "core" / "pack" / "release_manifest.py"
+    module.parent.mkdir(parents=True)
+    module.write_bytes(Path(release_manifest.__file__).read_bytes())
+    python = prefix / "python"
+    python.touch()
+    version = Version(folder, python, folder / "profile", {}, release=16)
+    data = {
+        "schema_version": 1, "release": 16,
+        "agent": {"sha": "a" * 40}, "runtime": {"sha": "b" * 40},
+        "tools": {name: {"version": value} for name, value in (
+            ("uv", "0.11.32"), ("python", "3.11.13"), ("bun", "1.3.14"),
+            ("node", "20.19.4"), ("ffmpeg", "7.0.2"))},
+        "packs": {name: {"repo": "https://github.com/example/packs.git",
+                          "commit": "c" * 40, "digest_rule": "pack-tree-v1",
+                          "digest": "d" * 64} for name in ("alpha", "shared")},
+    }
+    data["tools"]["omp"] = {"source": DEFAULT_OMP_SOURCE}
+    if requested is not None:
+        data["requested_packs"] = requested
+    (folder / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+    (folder / "version.json").write_text(json.dumps(version.document()), encoding="utf-8")
+    (root / "current").write_text("fixture\n", encoding="utf-8")
+    for path in (root, root / "versions", folder, prefix):
+        platform.owner_only(path)
+    for path in (folder / "manifest.json", folder / "version.json", root / "current"):
+        platform.owner_only(path)
+    before = {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    monkeypatch.setattr(release_manifest, "sys", SimpleNamespace(prefix=str(prefix), executable=str(python)))
+    monkeypatch.setattr(release_manifest, "__file__", str(module))
+
+    if accepted:
+        assert release_manifest.installed_release_manifest(selected=selected) == (folder, data)
+    else:
+        with pytest.raises(PackInstallError) as caught:
+            release_manifest.installed_release_manifest(selected=selected)
+        assert caught.value.code == "invalid_release_manifest"
+        assert "must request every approved pack" in str(caught.value.__cause__)
+    assert {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()} == before
+
 def test_h3_nkd_frozen_release_pin_group(tmp_path):
     """Real group transaction, local Git fixture (not the published source or installed venue)."""
     from astrid.core.pack.release_manifest import verify_release_default

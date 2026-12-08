@@ -104,20 +104,21 @@ Render only when the user asks for one; by default, publish and point the
 user to the editor link. Look at composed frames of your own edits whenever it
 helps ([timeline-visualize](../visualize/SKILL.md)).
 
-`timelines visualize` accepts `png` or `md` formats and always produces the
-paired rendered filmstrip. A successful managed render is required;
-the returned manifest and pack root are navigation artifacts for that render,
-not editable timeline input.
+`timelines visualize` captures composed frames without rendering a video. Run
+it with no window for one overview tile per cut, with `--range` for a scan, or
+with `--at`/`--frame` for one large frame. Use `--cut` for a cut's motion sheet.
+For example:
 
-For a successful managed render, `timelines visualize` defaults to
-`--view filmstrip`, which opens the primary unified
-inspector: composited frame cards plus expandable visual/audio lanes on one
-absolute-time ruler. When a render carries audio, bounded waveform bins and
-measured low-amplitude “Quiet gap” intervals are available; immutable speech
-annotations remain distinct from acoustic gaps and expose canonical/recognized
-wording, provenance, uncertainty, and coverage. `--include-media` explicitly
-bundles a relative hash-verified video for offline seek/audition. No provider is
-called when the inspector opens, and missing audio, stems, or transcript spans
-are explicit states. Frame, clip, phrase, and gap selections share render-scoped
-targets; the paired filmstrip is the sole timeline visualization surface and
-its range/shot/clip/track targets are the canonical navigation controls.
+```bash
+python3 -m astrid timelines visualize <timeline> --project <project>
+python3 -m astrid timelines visualize <timeline> --project <project> --range 5..10
+python3 -m astrid timelines visualize <timeline> --project <project> \
+  --range 5..10 --show audio,words,tracks --columns 6
+python3 -m astrid timelines visualize <timeline> --project <project> --at 7.2 --size 1920x1080
+python3 -m astrid timelines visualize <timeline> --project <project> --cut 17
+```
+
+`--show` adds time-aligned strips under the frames; `--hide` removes them.
+Use `--columns` and `--size` to change the grid and frame dimensions. Use
+`--preset motion`, `beat`, `compare`, or another named preset for specialist
+sheets. `--plan` describes the requested evidence without capturing frames.

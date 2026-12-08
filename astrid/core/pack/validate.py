@@ -241,14 +241,24 @@ class PackLayoutContractError(ValidationError):
 class PackValidator:
     """Validates an external pack directory statically."""
 
-    def __init__(self, pack_root: Path):
+    def __init__(self, pack_root: Path, *, standalone: bool = False):
         self.pack_root = pack_root.resolve()
+        # A pack checked on its own is named by its manifest; only a packs
+        # folder, where packs are found by folder, needs the folder named
+        # after the pack id.
+        self.standalone = standalone
         self.errors: list[str] = []
         self.warnings: list[str] = []
         self._pack_data: Optional[dict[str, Any]] = None
         self._layout_issues: list[LayoutValidationIssue] = []
         self._layout_exceptions: list[PackLayoutException] = []
         self._schema_cache: dict[tuple, tuple[dict[str, Any], Registry]] = {}
+
+    def _standalone_pack_id(self) -> str | None:
+        if not self.standalone or not isinstance(self._pack_data, dict):
+            return None
+        pack_id = self._pack_data.get("id")
+        return pack_id if isinstance(pack_id, str) and pack_id else None
 
     def validate(self) -> list[str]:
         """Run all validations. Returns list of error strings (empty = valid)."""
@@ -294,7 +304,7 @@ class PackValidator:
             )
 
             try:
-                validate_canonical_pack(self.pack_root)
+                validate_canonical_pack(self.pack_root, expected_pack_id=self._standalone_pack_id())
             except CanonicalPackValidationError as exc:
                 self.errors.append(str(exc))
                 return self.errors
@@ -311,7 +321,7 @@ class PackValidator:
             )
 
             try:
-                canonical = validate_canonical_pack(self.pack_root)
+                canonical = validate_canonical_pack(self.pack_root, expected_pack_id=self._standalone_pack_id())
             except CanonicalPackValidationError as exc:
                 self.errors.append(str(exc))
                 return self.errors
@@ -1407,16 +1417,20 @@ class PackValidator:
             return str(path)
 
 
-def validate_pack(pack_root: str | Path) -> tuple[list[str], list[str]]:
+def validate_pack(
+    pack_root: str | Path, *, standalone: bool = False
+) -> tuple[list[str], list[str]]:
     """Validate an external pack directory.
 
     Args:
         pack_root: Path to the pack root directory.
+        standalone: The pack is checked on its own, so its folder may have
+            any name; inside a packs folder the folder must be the pack id.
 
     Returns:
         A tuple of (errors, warnings). Empty errors list means valid.
     """
-    validator = PackValidator(Path(pack_root))
+    validator = PackValidator(Path(pack_root), standalone=standalone)
     errors = validator.validate()
     return errors, validator.warnings
 

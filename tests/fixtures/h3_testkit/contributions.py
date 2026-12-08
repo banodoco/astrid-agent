@@ -31,9 +31,18 @@ def transient_class_patch(context):
     del MiniMaxH3Model.fixture_global
 
 
+def null_class_patch(context):
+    MiniMaxH3Model.fixture_global = None
+
+
 def module_patch(context):
     import comfy.ldm.minimax.model as model
     model.FRAME_RESCALE = 99
+
+
+def null_module_patch(context):
+    import comfy.ldm.minimax.model as model
+    model.fixture_global = None
 
 
 def outside_write(context):
@@ -48,6 +57,10 @@ def environment(context):
     os.getenv('H3_FIXTURE_SECRET', 'default')
 
 
+def environment_keys(context):
+    list(os.environ)
+
+
 def user_folder(context):
     (Path.home() / '.h3-user-preference').read_text()
 
@@ -60,6 +73,17 @@ def runtime_wrappers(context):
     context.patcher.add_wrapper_with_key('prepare_sampling', 'install', install)
 
 
+def runtime_prepare_wrapper(context):
+    def install(executor, *args, **kwargs):
+        patcher_extension.add_wrapper_with_key(
+            patcher_extension.WrappersMP.PREPARE_SAMPLING, 'runtime', passthrough,
+            executor.class_obj.model_options, is_model_options=True,
+        )
+        return executor(*args, **kwargs)
+
+    context.patcher.add_wrapper_with_key(patcher_extension.WrappersMP.OUTER_SAMPLE, 'install', install)
+
+
 def weight_patch(context):
     name = 'diffusion_model.video_patch_proj.weight'
     weight = context.patcher.model.state_dict()[name]
@@ -68,6 +92,10 @@ def weight_patch(context):
 
 def object_patch(context):
     context.patcher.add_object_patch('diffusion_model.sigma_shift_audio', 3.0)
+
+
+def null_instance_patch(context):
+    context.patcher.model.diffusion_model.fixture_optional = None
 
 
 def mask_function(context):

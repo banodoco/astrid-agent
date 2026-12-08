@@ -648,8 +648,9 @@ def test_projects_help_is_executable(argv: list[str]) -> None:
 def test_timelines_parser_has_visualize_and_no_aliases() -> None:
     from astrid.packs.timeline.cli import COMMANDS, build_parser
 
-    # Plan 59 adds appearance (ee0d08d76).
+    # Plan 59 adds appearance (ee0d08d76); Retake adds import-scene.
     assert tuple(spec.name for spec in COMMANDS) == (
+        "import-scene",
         "import",
         "export",
         "checkout",
@@ -694,6 +695,7 @@ def test_timelines_parser_has_visualize_and_no_aliases() -> None:
     # manifest-declared nested ``shots`` mount (task T29) and the nested
     # ``transcripts`` mount (narration transcript sync).
     assert _subparser_choices(build_parser(_FakeClient())) == {
+        "import-scene",
         "import",
         "export",
         "checkout",
@@ -921,24 +923,6 @@ def test_timelines_render_without_ref_surfaces_typed_runtime_error(capsys) -> No
     assert "default canonical timeline" in payload["error"]["message"]
 
 
-def test_timelines_visualize_help_describes_filmstrip_navigation(
-    capsys,
-) -> None:
-    from astrid.packs.timeline.cli import build_parser
-
-    parser = build_parser(_FakeClient())
-    with pytest.raises(SystemExit) as exc_info:
-        parser.parse_args(["visualize", "--help"])
-    assert exc_info.value.code == 0
-    normalized = " ".join(capsys.readouterr().out.split())
-    assert "Timeline slug, UUID, or ULID" in normalized
-    assert "Rendered paired filmstrip" in normalized
-    assert "structure" not in normalized
-    assert "raw frames (frames/, frame-index.json) to DIR" in normalized
-    assert "--include-media" in normalized
-    assert "timeline_editing" in normalized
-    # c8fb6a027 retired the "document-checkout recipe" wording; the edit pointer is now `timelines edit`.
-    assert "`timelines edit`" in normalized
 
 
 @pytest.mark.parametrize(
@@ -2748,26 +2732,6 @@ def test_timelines_render_review_is_public_admitted_input(capsys):
     assert client.calls[0][1]['inputs'] == {'timeline_ref': 'main', 'review': True}
 
 
-def test_timelines_visualize_forwards_filmstrip_options(capsys) -> None:
-    client = _FakeClient()
-    _enable_visualize_revision_pin(client)
-    rc = _run('timelines', [
-        'visualize', '--project', 'demo', 'main', '--view', 'filmstrip',
-        '--sample', 'cuts', '--render-run', '01EXACT', '--every-frames', '12',
-        '--columns', '4', '--page-size', '40', '--range', '10..20', '--json',
-    ], client=client)
-    assert rc == 0
-    assert client.calls[0] == (
-        "timelines.open_bundle", {"project": "demo", "ref": "main"},
-    )
-    assert len(client.calls) == 2
-    assert client.calls[1][1]["wait"] is True
-    assert client.calls[1][1]['inputs'] == {
-        'formats': ['png', 'md'], 'timeline_slug': 'main', 'view': 'filmstrip',
-        'sample': 'cuts', 'render_run': '01EXACT', 'every_frames': 12,
-        'columns': 4, 'page_size': 40, 'range': '10..20', 'revision_id': 'head-1',
-    }
-    capsys.readouterr()
 
 
 def test_timelines_import_non_zip_file_is_a_clean_failure_envelope(capsys, tmp_path) -> None:
@@ -2839,3 +2803,20 @@ def test_timelines_list_without_project_names_the_current_project(capsys) -> Non
     lines = capsys.readouterr().out.splitlines()
     assert lines[0] == "TIMELINE  NAME  PROJECT"
     assert lines[1] == "main  Main  demo"
+
+def test_timelines_visualize_forwards_scan_options(capsys) -> None:
+    client = _FakeClient()
+    _enable_visualize_revision_pin(client)
+    rc = _run('timelines', [
+        'visualize', '--project', 'demo', 'main', '--every-frames', '12', '--columns', '4', '--range', '10..20', '--json',
+    ], client=client)
+    assert rc == 0
+    assert client.calls[0] == ("timelines.open_bundle", {"project": "demo", "ref": "main"})
+    assert len(client.calls) == 2
+    assert client.calls[1][1]["wait"] is True
+    inputs = client.calls[1][1]['inputs']
+    assert inputs['view'] == 'motion' and inputs['preset'] == 'scan'
+    assert inputs['every_frames'] == 12
+    assert inputs['columns'] == 4 and inputs['range'] == '10..20'
+    assert inputs['revision_id'] == 'head-1'
+    capsys.readouterr()

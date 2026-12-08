@@ -415,7 +415,7 @@ def test_regular_update_admits_supported_older_schema_and_reaches_migration(
     monkeypatch.setattr(backend, "upgrade", lambda version, _data: calls.append(("upgrade", version)))
     monkeypatch.setattr(backend, "register", lambda version, _data: calls.append(("register", version)))
     monkeypatch.setattr(backend, "start", lambda version, _data: calls.append(("start", version)))
-    monkeypatch.setattr(backend, "verify", lambda *_args: None)
+    monkeypatch.setattr(backend, "verify", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(backend, "sync_skills", lambda *_args: None)
     monkeypatch.setattr(backend, "finish", lambda *_args: None)
     monkeypatch.setattr(backend, "open", lambda: None)
