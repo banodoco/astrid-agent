@@ -443,3 +443,50 @@ def test_inline_audio_mix_uses_effective_render_status() -> None:
     )
     assert actual["inline_audio_asset_count"] == 2
     assert actual["inline_audio_mix_working_bytes"] > expected["inline_audio_mix_working_bytes"]
+
+
+def test_draft_past_output_does_not_extend_export_estimate_or_range() -> None:
+    timeline = _timeline()
+    registry = {"assets": {}}
+    baseline = estimate_managed_render_storage(
+        timeline=timeline, registry=registry, object_sizes={},
+    )
+    timeline["clips"].append(
+        {"id": "draft", "track": "video", "at": 12, "hold": 2, "status": "draft"}
+    )
+    estimate = estimate_managed_render_storage(
+        timeline=timeline, registry=registry, object_sizes={},
+    )
+
+    assert estimate["authored_duration_frames"] == 420
+    assert estimate["duration_frames"] == baseline["duration_frames"] == 300
+    assert estimate["range_end_frame"] == 300
+    assert estimate["estimated_output_bytes"] == baseline["estimated_output_bytes"]
+    window = managed_render_window(timeline, registry, [8, 10])
+    assert (window.start_frame, window.end_frame) == (240, 300)
+    with pytest.raises(StorageEstimateError, match="beyond timeline duration 10s"):
+        managed_render_window(timeline, registry, [8, 12])
+    longer = managed_render_window(_timeline_with_output_tail(), registry, [8, 12])
+    with pytest.raises(StorageEstimateError, match="render window does not fit"):
+        estimate_managed_render_storage(
+            timeline=timeline, registry=registry, object_sizes={}, window=longer,
+        )
+
+
+def _timeline_with_output_tail() -> dict:
+    timeline = _timeline()
+    timeline["clips"].append(
+        {"id": "tail", "track": "video", "at": 12, "hold": 2, "status": "output"}
+    )
+    return timeline
+
+
+def test_all_output_export_estimate_and_range_keep_authored_extent() -> None:
+    timeline = _timeline_with_output_tail()
+    registry = {"assets": {}}
+    estimate = estimate_managed_render_storage(
+        timeline=timeline, registry=registry, object_sizes={},
+    )
+    assert estimate["authored_duration_frames"] == estimate["duration_frames"] == 420
+    assert estimate["range_end_frame"] == 420
+    assert managed_render_window(timeline, registry, [12, 14]).end_frame == 420

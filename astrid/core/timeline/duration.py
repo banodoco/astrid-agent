@@ -190,6 +190,23 @@ def _authored_timeline_duration_frames(timeline: Any, fps: float) -> int:
         raise ValueError("timeline.clips must be an iterable of clips") from exc
 
 
+def timeline_export_duration_frames(timeline: Mapping[str, Any], fps: float) -> int:
+    """Return the export clock, excluding material that does not render.
+
+    Use the same detached payload filter as the compositor, including its
+    status vocabulary and refusals. An explicit decoded render tail retains
+    its existing authored-clock validation and declared length.
+    """
+    from .banodoco_composer import _exclude_source_tracks
+
+    render_payload = dict(timeline)
+    _exclude_source_tracks(render_payload)
+    clock = render_clock(timeline, fps)
+    if clock is not None:
+        return int(clock["render_duration_frames"])
+    return _authored_timeline_duration_frames(render_payload, fps)
+
+
 def _render_clock(timeline: Any) -> Mapping[str, Any] | None:
     """Return the optional explicit render-only clock extension.
 
@@ -413,6 +430,7 @@ __all__ = [
     "clip_timeline_duration",
     "resolve_transition_duration_frames",
     "timeline_duration_frames",
+    "timeline_export_duration_frames",
     "timeline_duration_seconds",
     "validate_clip_timing",
     "visual_tracks_paint_order",
