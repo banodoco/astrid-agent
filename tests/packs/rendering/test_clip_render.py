@@ -207,7 +207,11 @@ def test_real_python_clip_copy_from_frozen_runtime_snapshot(pack, tmp_path, monk
     )
     from astrid.core.element.catalog import _element_revision
 
-    definition = _load(pack)
+    _load(pack)
+    # Pin the discovered definition, including its registry priority and
+    # manifest-declared resource closure, not the direct fixture loader DTO.
+    from astrid.core.element.registry import load_default_registry
+    definition = load_default_registry().get("effect", "py-square", pack_id="py_fixture")
     clip = _clip("clip-1", 2, track="video")
     clip.pop("hold")
     clip.update({"from": .2, "to": .6, "elementRef": {
@@ -338,3 +342,41 @@ def test_real_python_clip_copy_from_frozen_runtime_snapshot(pack, tmp_path, monk
         assert found["outputs"]["clip_copy"][1] == video.read_bytes()
     finally:
         service.close()
+
+
+def test_default_host_approves_only_explicit_clip_capabilities(tmp_path, monkeypatch):
+    from astrid.core.execution.generic_host import GenericPackHost
+    from astrid.core.execution.host_errors import HostError
+
+    monkeypatch.delenv("ASTRID_PACKS_PATH", raising=False)
+    root = tmp_path / "clip_unapproved"
+    root.mkdir()
+    (root / "action.py").write_text("def run():\n    return {}\n")
+    (root / "pack.yaml").write_text(json.dumps({
+        "schema_version": 3, "id": "clip_unapproved", "name": "Unapproved clip fixture",
+        "version": "1.0.0", "pack_api": "2.0",
+        "actions": {"execute": {
+            "description": "Unapproved test action.",
+            "invocation": {"kind": "python", "path": "action.py", "function": "run"},
+            "inputs": [], "outputs": [],
+            "metadata": {"adapter_family": "cpu", "resource_keys": ["cpu"],
+                         "output_result_manifest": True},
+        }},
+    }))
+    host = GenericPackHost(pack_roots=[Path("astrid/packs"), root])
+    host.discover()
+    assert {key for key in host.matrix if key.startswith("rendering.clip_")} == {
+        "rendering.clip_check", "rendering.clip_copy",
+    }
+    for capability in ("rendering.clip_check", "rendering.clip_copy"):
+        record = host.capabilities[capability]
+        assert not record.approval_reason
+        assert record.adapter.family == "cpu"
+        assert record.matrix["resource_keys"] == ["cpu"]
+        assert record.matrix["required_binaries"] == ["ffmpeg"]
+        assert record.adapter.remotion == "never"
+        host.admit("executor", capability)
+    assert "clip_unapproved.execute" not in host.matrix
+    assert host.capabilities["clip_unapproved.execute"].approval_reason
+    with pytest.raises(HostError, match="no approved capability-matrix row"):
+        host.admit("executor", "clip_unapproved.execute")
