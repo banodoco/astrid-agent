@@ -2150,8 +2150,13 @@ def _validate_bridge_generated_coverage(preparation: Mapping[str, Any], video: P
         raise CompositionError(f"bridge assembled AV must cover {context.delivered_frames} frames at 24 fps; "
                                f"raw {context.raw_frames}-frame context is not the complete owner timeline")
     pcm, channels = _decode_exact_pcm(audio or video, generated=True)
-    if len(pcm) < context.delivered_frames * 2000 * channels * 2:
-        raise CompositionError("bridge generated audio is short; no PCM padding is allowed")
+    needed = context.delivered_frames * 2000
+    if len(pcm) < needed * channels * 2:
+        # The workflow's -shortest AAC mux stops at the last whole codec frame
+        # before the final picture; that cut is the most the file can carry.
+        floor = _muxed_audio_tail_floor(audio or video, needed)
+        if floor is None or len(pcm) < floor * channels * 2:
+            raise CompositionError("bridge generated audio is short; no PCM padding is allowed")
 
 
 def compose_candidate(
