@@ -550,16 +550,36 @@ def _retry_conflict(record, replacement, *, expected_part=None, expected_identit
     record["updated_at"] = datetime.now(timezone.utc).isoformat()
 
 
-def _default_outbox_path(scope, *, caller_session, data_root):
-    """Select a path without touching storage or changing authenticated scope.
+def _default_outbox_path(scope, *, caller_session, data_root, legacy_flight_only=False):
+    """Select a path without changing authenticated scope.
 
     ASTRID_SESSION is an opaque caller-owned logical writer identifier, not
     Runtime authority. Keep it stable on restart and distinct for siblings.
     Unconfigured callers retain the actor-wide default.
+
+    With legacy_flight_only, return the old actor-wide path only if a named
+    caller needs to inspect unresolved (or unverifiable) request custody.
+    This is a recovery barrier, never permission to adopt that outbox.
     """
-    path_scope = {**scope, "caller_session": caller_session} if caller_session else scope
+    if legacy_flight_only and not caller_session:
+        return None
+    path_scope = {**scope, "caller_session": caller_session} if caller_session and not legacy_flight_only else scope
     name = hashlib.sha256(request_bytes(path_scope)).hexdigest() + ".json"
-    return Path(data_root) / "timeline-outbox" / name
+    path = Path(data_root) / "timeline-outbox" / name
+    if not legacy_flight_only:
+        return path
+    if not path.exists():
+        return None
+    outbox = Outbox(path)
+    try:
+        with outbox.locked():
+            state = outbox.read()
+    except (OSError, ValueError, TypeError):
+        return path
+    if (not isinstance(state, dict) or state.get("scope") != scope
+            or "flight" not in state or state["flight"] is not None):
+        return path
+    return None
 
 
 class TimelineSession:
@@ -584,8 +604,17 @@ class TimelineSession:
         explicit_outbox = outbox_path is not None
         caller_session = os.environ.get("ASTRID_SESSION")
         if outbox_path is None:
+            data_root = resolve_runtime_data_root()
+            legacy_path = _default_outbox_path(
+                scope, caller_session=caller_session, data_root=data_root, legacy_flight_only=True)
+            if legacy_path is not None:
+                raise TimelineEditError(
+                    f"Legacy actor-wide outbox requires explicit recovery: {legacy_path}. "
+                    "Its historical writer is unknown; inspect and retry the original request/key "
+                    "using TimelineSession.open(..., outbox_path=...) or explicitly set "
+                    "ASTRID_SESSION to empty for CLI recovery. No new edit was evaluated.")
             outbox_path = _default_outbox_path(
-                scope, caller_session=caller_session, data_root=resolve_runtime_data_root())
+                scope, caller_session=caller_session, data_root=data_root)
         session = cls(client, Outbox(outbox_path), identity, project_id, timeline_id)
         session._explicit_outbox = explicit_outbox
         session._writer_bound = not explicit_outbox and bool(caller_session)

@@ -205,6 +205,95 @@ def test_named_cli_status_and_discard_only_touch_its_outbox(
     assert generated.calls == []
 
 
+
+@pytest.mark.parametrize("route", ["sdk", "cli"])
+@pytest.mark.parametrize("existing_named", [False, True], ids=["new-path", "existing-path"])
+def test_pre_update_actor_wide_flight_requires_explicit_recovery(
+        route, existing_named, command, sync_connection, monkeypatch, capsys):
+    run, generated = command
+    client, _, _ = sync_connection
+    root = _root(sync_connection, monkeypatch)
+    legacy_path = _expected_path(root)
+    named_path = _expected_path(root, "cli-test-writer")
+    assert generated.path == named_path
+    # Keep the already-configured logical writer throughout the upgrade.
+    # An explicit old filename models the pre-change default selection.
+    if existing_named:
+        named = _open(client)
+        assert named.outbox.path == named_path
+    named_before = named_path.read_bytes() if existing_named else None
+    legacy = TimelineSession.open("p", "t", client=client, outbox_path=legacy_path)
+    generated.path = legacy_path
+    generated.lose_ack = True
+    key = "pre-upgrade-original"
+    with pytest.raises(CommitOutcomeUnknown):
+        legacy.move("parent/clip:a", 5.0, idempotency_key=key,
+                    via="cli" if route == "cli" else "python")
+    before = legacy_path.read_bytes()
+    flight = json.loads(before)["flight"]
+    assert flight["key"] == key and flight["fence"]
+    assert generated.calls == [(flight["body"].encode(), key)]
+    assert len(generated.accepted) == 1
+    original_head = generated.head.copy()
+
+    restarted = Client(generated)
+    with pytest.raises(TimelineEditError, match="Legacy actor-wide outbox requires explicit recovery") as exc:
+        _open(restarted)
+    assert str(legacy_path) in str(exc.value)
+    assert "outbox_path" in str(exc.value)
+    assert restarted.bundle_reads == []
+
+    args = ("edit", "t", "--project", "p", "--clip", "a", "--on", "5",
+            "--idempotency-key", key, "--json")
+    assert run("status", "t", "--project", "p", "--json") == 0
+    status = json.loads(capsys.readouterr().out)["data"]["connected_session"]
+    assert status["status"] == "in_flight" and status["outcome"] == "unknown"
+    assert status["key"] == key and status["legacy_outbox"] == str(legacy_path)
+    assert "explicit recovery" in status["recovery"]
+    assert "ASTRID_SESSION" in status["recovery"]
+    assert run("discard", "t", "--project", "p") == 0
+    assert "explicit recovery" in capsys.readouterr().err
+    reads = list(client.bundle_reads)
+    assert run(*args) == 1
+    refusal = json.loads(capsys.readouterr().out)
+    assert not refusal["ok"]
+    assert "explicit recovery" in refusal["error"]["message"]
+    assert client.bundle_reads == reads
+    assert generated.calls == [(flight["body"].encode(), key)]
+    assert generated.head == original_head and len(generated.accepted) == 1
+    assert legacy_path.read_bytes() == before
+    assert (named_path.read_bytes() if named_path.exists() else None) == named_before
+
+    observed = []
+    send = generated.commit_timeline
+
+    def observe(*args, **kwargs):
+        observed.append(legacy.outbox.read()["flight"])
+        return send(*args, **kwargs)
+
+    monkeypatch.setattr(generated, "commit_timeline", observe)
+    if route == "sdk":
+        recovered = TimelineSession.open("p", "t", client=restarted, outbox_path=legacy_path)
+        assert recovered.outbox.path == legacy_path
+        assert legacy_path.read_bytes() == before
+        recovered.flush(idempotency_key=key)
+    else:
+        # CLI's existing unconfigured default is an explicit choice here, not
+        # a fallback to an outbox with unproven historical ownership.
+        with monkeypatch.context() as recovery:
+            recovery.setenv("ASTRID_SESSION", "")
+            assert run(*args) == 0
+            assert json.loads(capsys.readouterr().out)["ok"]
+    assert observed == [flight]
+    assert generated.calls == [(flight["body"].encode(), key)] * 2
+    assert len(generated.accepted) == 1 and generated.head == original_head
+    final = legacy.outbox.read()
+    assert final["flight"] is None and final["pending"] == []
+    assert final["acknowledged"][key] == flight
+    assert (named_path.read_bytes() if named_path.exists() else None) == named_before
+    assert _open(Client(generated)).outbox.path == named_path
+
+
 def test_mcp_child_process_inherits_explicit_session(sync_connection, monkeypatch, tmp_path):
     _root(sync_connection, monkeypatch)
     monkeypatch.setenv("ASTRID_SESSION", "mcp-writer")
