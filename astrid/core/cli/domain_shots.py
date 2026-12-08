@@ -182,8 +182,8 @@ def _cmd_plan_set(parsed: argparse.Namespace) -> int:
         if parsed.shot is None:
             if loaded is None:
                 raise shot_plan.ShotPlanError("give a shot or a keyed --json-file")
-            if parsed.assignments or parsed.add_take or parsed.unset or parsed.replace:
-                raise shot_plan.ShotPlanError("keyed --json-file cannot be combined with --set, --unset, --add-take or --replace")
+            if parsed.assignments or parsed.add_take or parsed.unset or parsed.replace or parsed.approve_take is not None:
+                raise shot_plan.ShotPlanError("keyed --json-file cannot be combined with --set, --unset, --add-take, --approve-take or --replace")
             return print_result(shot_plan.set_plans(
                 parsed.client, parsed.project, parsed.timeline, loaded, message=parsed.message,
                 idempotency_key=parsed.idempotency_key), as_json=parsed.json)
@@ -194,12 +194,12 @@ def _cmd_plan_set(parsed: argparse.Namespace) -> int:
         takes = list(parsed.add_take or [])
     except (OSError, UnicodeError, json.JSONDecodeError, shot_plan.ShotPlanError) as exc:
         return _plan_failure(str(exc), parsed)
-    if not patch and not takes and not parsed.unset and not parsed.replace:
+    if not patch and not takes and not parsed.unset and not parsed.replace and parsed.approve_take is None:
         return _plan_failure("nothing to write: give --json-file, --set, --unset or --add-take", parsed)
     return print_result(shot_plan.set_plan(
         parsed.client, parsed.project, parsed.timeline, parsed.shot, patch=patch, replace=parsed.replace,
         unset=parsed.unset or (), add_takes=takes, message=parsed.message,
-        idempotency_key=parsed.idempotency_key), as_json=parsed.json)
+        idempotency_key=parsed.idempotency_key, approve_take=parsed.approve_take), as_json=parsed.json)
 
 
 def _cmd_plan_show(parsed: argparse.Namespace) -> int:
@@ -258,7 +258,9 @@ def _configure_plan(subparser: argparse.ArgumentParser) -> None:
         command.add_argument("--unset", action="append", default=None, metavar="FIELD",
                              help="Remove a whole field, for example inputs or steps (repeatable).")
         command.add_argument("--add-take", dest="add_take", action="append", type=_parse_json_object, default=None,
-                             metavar="JSON", help='Append a take: \'{"generation": "...", "media": "...", "note": "..."}\'.')
+                             metavar="JSON", help='Append a take: \'{"generation": "...", "media": "...", "clip": "...", "note": "..."}\'.')
+        command.add_argument("--approve-take", metavar="CLIP",
+                             help="Approve this recorded take clip and demote other takes in the same commit.")
         command.add_argument("--replace", action="store_true", default=False,
                              help="Replace the whole plan instead of merging into it.")
         command.add_argument("--message", default=None, help="Revision label (default: Plan shot <name>).")
