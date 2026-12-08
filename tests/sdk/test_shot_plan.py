@@ -323,7 +323,6 @@ def test_shot_plan_survives_astrid_export_and_import(tmp_path, real_runtime, cap
     from astrid.sdk.timeline import Timeline
     from astrid.sdk.timeline.capture import capture_track_create
     from astrid.sdk.timeline.commit import bundle_from_document
-    from astrid.sdk.timeline.native_occurrence_create import capture_occurrence_create
     from astrid.sdk.timeline_checkout import Checkout
     from tests.editing_conformance.test_commit_runtime_m1 import open_client
     from tests.helpers.runtime import runtime_checkout, use_runtime
@@ -347,14 +346,11 @@ def test_shot_plan_survives_astrid_export_and_import(tmp_path, real_runtime, cap
     tl = opened()
     tl.commit([capture_track_create(snapshot(tl), "parent", {"id": "picture", "kind": "visual"})],
               label="Picture track", key="plan-track")
-    tl = opened()
-    tl.commit([capture_occurrence_create(snapshot(tl), "occ-ms", "morpheus-ms", name="Morpheus MS",
-                                         track="picture", on=0, duration=3)], label="Shot", key="plan-shot")
     from PIL import Image
     still = tmp_path / "take.png"
     Image.new("RGB", (32, 32), "red").save(still)
     tl = opened()
-    tl.commit(lambda t: t.add_shot("Morpheus MS", at=0, duration=3, id="morpheus-ms").add(
+    tl.commit(lambda t: t.add_shot("Morpheus MS", at=0, duration=3, track="picture", id="morpheus-ms").add(
         still, at=0, hold=3, id="take-1"), label="Take clip")
     plan = {**FULL, "takes": [{"generation": "run-1", "clip": "take-1", "note": "first"}]}
     written = shot_plan.set_plan(source, source_id, "main", "Morpheus MS", patch=plan,
