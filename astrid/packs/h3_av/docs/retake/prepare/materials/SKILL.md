@@ -9,7 +9,7 @@ description: Retake materials workstream.
 
 ## Start from the asset list
 
-Before making anything, work backwards from the shot plans to one asset list. Split every shot with several beats into its units first (see [shot types](../shots/shot-types.md#4-model-limits-that-split-shots)), so each unit has its own first frame and inputs. Then, for each unit, in scene order:
+Before making anything, work backwards from the shot plans to one asset list. Split every shot with several beats into its units first (see [shot types](../shots/shot-types.md#4-one-generation-anchors-as-references-limits-that-really-split-shots)), so each unit has its own first frame and inputs. Then, for each unit, in scene order:
 
 - show its current first frame in the cut;
 - say what it shows now and what it should show;
