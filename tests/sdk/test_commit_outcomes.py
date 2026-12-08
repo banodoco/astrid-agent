@@ -935,6 +935,94 @@ def test_saved_retry_function_takes_lease_before_user_callback(
     assert callbacks[0]['state'] == 'pending'
 
 
+@pytest.mark.parametrize('failure', ['dirty', 'noop'])
+@pytest.mark.parametrize('resolution', ['drop', 'rerun'])
+def test_saved_function_local_failure_keeps_intent_and_allows_exact_owner_resolution(
+    connected, monkeypatch, tmp_path, failure, resolution,
+):
+    import copy
+    from astrid.sdk.timeline import Timeline, retry as retry_module
+    from astrid.sdk.timeline._common import TimelineEditError
+    from tests.sdk.test_timeline_sync import Client
+
+    owner, client, generated, pending_id = _saved_retry_case(connected, monkeypatch, tmp_path)
+    path = owner.session.outbox.path
+    before = copy.deepcopy(owner.session.outbox.read()['pending_changes'][pending_id])
+    head = copy.deepcopy(generated.head)
+    publications = copy.deepcopy(generated.publications)
+    calls = list(generated.calls)
+    monkeypatch.setattr(retry_module.clash, '_history', lambda *args: (head, []))
+    new_lease = retry_module._new_lease
+    tokens = []
+
+    def observe_lease(*args):
+        marker = new_lease(*args)
+        tokens.append(marker['token'])
+        return marker
+
+    monkeypatch.setattr(retry_module, '_new_lease', observe_lease)
+    callbacks = []
+
+    def noop(working):
+        marker = owner.session.outbox.read()['pending_changes'][pending_id]['retry_probe']
+        assert marker['phase'] == 'function' and marker['token'] == tokens[0]
+        callbacks.append(1)
+
+    message = 'no pending timeline edits'
+    if failure == 'dirty':
+        owner.move('parent/clip:b', 6)
+        message = 'requires a clean local session'
+    with pytest.raises(TimelineEditError, match=message):
+        owner.retry(pending_id, noop)
+    assert callbacks == ([] if failure == 'dirty' else [1])
+    saved = owner.session.outbox.read()['pending_changes'][pending_id]
+    marker = saved.pop('retry_probe')
+    assert saved == before and marker['phase'] == 'completed'
+    assert tokens == [marker['token']] and 'fence' not in marker
+    assert owner.session._state()['flight'] is None
+    assert generated.calls == calls and not generated.accepted
+    assert generated.head == head and generated.publications == publications
+
+    frozen = path.read_bytes()
+    peer_client = Client(generated)
+    peer_client._remote._transport._last_handshake['actor_id'] = 'local-failure-peer'
+    peer = Timeline.open('p', 't', client=peer_client)
+    peer_before = peer.session.outbox.path.read_bytes()
+    with pytest.raises(TimelineEditError):
+        peer.retry(pending_id)
+    with pytest.raises(TimelineEditError):
+        peer.retry(pending_id, lambda working: pytest.fail('competing owner evaluated'))
+    assert peer.session.outbox.path.read_bytes() == peer_before
+
+    reopened = Timeline.open('p', 't', client=client)
+    result = reopened.retry(pending_id)
+    assert result['status'] == 'refused' and result['pending_id'] == pending_id
+    assert result['data']['code'] == 'saved_function_local_failure'
+    assert message in result['summary']
+    assert reopened.retry(pending_id) == result
+    assert tokens == [marker['token']] and path.read_bytes() == frozen
+    assert generated.calls == calls and not generated.accepted
+    assert generated.head == head and generated.publications == publications
+
+    if resolution == 'drop':
+        dropped = reopened.pending_drop(pending_id, reason='explicit local failure resolution')
+        assert dropped['state'] == 'dropped' and dropped['parts'] == before['parts']
+        assert 'retry_probe' not in dropped
+        assert tokens == [marker['token']]
+        assert generated.calls == calls and not generated.accepted
+        assert generated.head == head and generated.publications == publications
+    else:
+        def edit(working):
+            working.move('parent/clip:a', 5)
+
+        accepted = reopened.retry(pending_id, edit)
+        assert accepted['status'] in {'accepted', 'merged', 'rebased', 'landed'}
+        assert len(tokens) == 2 and tokens[0] != tokens[1]
+        assert reopened.pending_show(pending_id)['state'] == 'landed'
+        assert len(generated.calls) == len(calls) + 1 and len(generated.accepted) == 1
+        assert generated.head != head and len(generated.publications) == len(publications) + 1
+
+
 @pytest.mark.parametrize('operation', ['retry', 'function', 'preview_commit', 'submit'])
 def test_completed_saved_retry_refuses_another_caller_before_any_effect(
     connected, monkeypatch, tmp_path, operation,
