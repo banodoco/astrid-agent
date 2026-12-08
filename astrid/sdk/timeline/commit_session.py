@@ -600,9 +600,59 @@ class Timeline(Checkout):
             shot.plan(plan)
         return shot
 
+    def add_shot_material(self, shot, source, *, status, at=0, hold=None, range=None, id=None):
+        """Stage verified material in an existing shot's dedicated child lane."""
+        from astrid.sdk.shot_plan import resolve_shot
+
+        if not self._evaluating:
+            raise TimelineEditError("add_shot_material requires a commit function")
+        if status not in ("previs", "guide", "draft"):
+            raise TimelineEditError("shot material status must be previs, guide or draft")
+        sid = resolve_shot(self.bundle, shot)
+        occurrences = [row for row in self.bundle.get("placements", []) if row.get("shot_id") == sid]
+        if len(occurrences) != 1:
+            raise TimelineEditError("shot material requires one unshared placed shot")
+        occurrence = occurrences[0]
+        primary = (occurrence.get("placement") or {}).get("track", occurrence.get("track"))
+        if not isinstance(primary, str) or not primary:
+            raise TimelineEditError("shot material requires a referenced primary track")
+        target = _AddedShot(self, sid, occurrence["occurrence_id"], primary)
+        return self.add(source, at=at, hold=hold, range=range, id=id,
+                        _shot=target, _shot_status=status)
+
+    @classmethod
+    def place_shot_material(cls, client, project, timeline, shot, source, *, status, at=0,
+                            hold=None, range=None, id=None, key=None):
+        """The CLI's single guarded write of previs or guide material."""
+        from astrid.sdk.contracts import DomainResult, ErrorObject
+        from astrid.sdk.media_handles import MediaHandleError
+        from astrid.sdk.shot_plan import ShotPlanError
+        from .sync import CommitOutcomeUnknown
+
+        key = key or "shot-material-" + uuid.uuid4().hex
+        identity = id if id is not None else "clip-" + uuid.uuid5(
+            uuid.NAMESPACE_URL, json.dumps([project, timeline, shot, key])).hex
+        try:
+            if status not in ("previs", "guide"):
+                raise TimelineEditError("use plan set --add-take to record a draft take")
+            tl = cls.open(project, timeline, client=client)
+            result = tl.commit(lambda t: t.add_shot_material(
+                shot, source, status=status, at=at, hold=hold, range=range, id=identity),
+                label=f"Place {status} in shot {shot}", key=key)
+        except CommitOutcomeUnknown:
+            return DomainResult.failure(ErrorObject(
+                "outcome_unknown", f"Placement may have landed; repeat with --idempotency-key {key}.",
+                {"idempotency_key": key}))
+        except (TimelineEditError, ShotPlanError, MediaHandleError) as exc:
+            return DomainResult.failure(ErrorObject("commit_failed", str(exc), {"shot": shot}))
+        return DomainResult.success({"clip_id": identity, "status": status,
+                                     "revision_id": result["data"]["accepted_revision_id"]},
+                                    idempotency_key=key)
+
     def add(self, source, *, at, hold=None, duration=None, track=None, id=None, clip_id=None, **options):
         """Stage media, retaining its exact content selection across reruns."""
         shot = options.pop("_shot", None)
+        shot_status = options.pop("_shot_status", None)
         source_range = options.pop("range", None)
         identity_ordinal = self._identity_ordinal
         if self._evaluating:
@@ -755,28 +805,50 @@ class Timeline(Checkout):
             from .native_occurrence_media_commands import capture_occurrence_add_media
             from .native_placement_commands import capture_placement_create
             owner = 'occurrence:' + shot.occurrence_id
+            lane_kind = 'audio' if kind == 'audio' else 'visual'
             lane = track or ('A1' if kind == 'audio' else shot.track)
-            if kind == 'image' and lane != shot.track:
-                raise TimelineEditError("still images must use the shot's track")
-            if State(self.bundle).entity(owner + '/track:' + lane, optional=True) is None:
+            if shot_status is not None:
+                from ._status import validate_status
+                validate_status(self.bundle, shot_status)
+                lane = 'takes' if shot_status == 'draft' else shot_status
+                if kind == 'audio':
+                    lane += '-audio'
+                if lane == shot.track:
+                    raise TimelineEditError(f"material lane {lane!r} collides with the shot's primary track")
+            existing_lane = State(self.bundle).entity(owner + '/track:' + lane, optional=True)
+            if existing_lane is None:
+                track_row = {'id': lane, 'kind': lane_kind, 'label': lane}
+                if shot_status is not None:
+                    track_row['status'] = shot_status
                 self._append([{'schema_version': 1, 'op': 'track.create', 'version': '1',
-                               'select': owner, 'args': {'row': {'id': lane, 'kind': 'audio' if kind == 'audio' else 'visual', 'label': lane}}}],
+                               'select': owner, 'args': {'row': track_row}}],
                              label="Create shot media track", capture=True)
+            elif shot_status is not None and (existing_lane.get('status') != shot_status
+                                               or existing_lane.get('kind') != lane_kind):
+                raise TimelineEditError(f"material lane {lane!r} has a different kind or status")
             verified = {**copy.deepcopy(verified), "object_id": pin["object_id"],
                         "pin": {"media_id": pin["object_id"], "content_digest": pin["object_id"]}}
             media_inputs = [*self._verified_media]
             if verified not in media_inputs:
                 media_inputs.append(verified)
-            if kind == 'image':
+            if kind == 'image' and lane == shot.track:
+                # placement.create always derives the primary lane from the
+                # occurrence. Never use it to create a still on another lane.
                 occurrence = State(self.bundle).occurrence(owner)
                 from .capture import occurrence_start
                 command = capture_placement_create(self.bundle, owner, clip_id, pin,
                                                    occurrence_start(occurrence) + on, length,
                                                    ownership='occurrence', verified_media=media_inputs)
             else:
-                row = {'id': clip_id, 'clipType': 'audio' if kind == 'audio' else 'media',
-                       'asset': pin['asset'], 'track': lane, 'at': on, 'hold': length,
-                       'from': source_in, 'to': source_in + length, 'speed': 1}
+                # The verified occurrence birth accepts an explicit child lane.
+                # Stills keep the frame snap and bounded hold calculated above,
+                # with no source window (the native image contract).
+                row = {'id': clip_id, 'clipType': {'audio': 'audio', 'image': 'image'}.get(kind, 'media'),
+                       'asset': pin['asset'], 'track': lane, 'at': on, 'hold': length}
+                if kind != 'image':
+                    row.update({'from': source_in, 'to': source_in + length, 'speed': 1})
+                if shot_status is not None:
+                    row['status'] = shot_status
                 command = capture_occurrence_add_media(self.bundle, owner, row, pin, verified_media=media_inputs)
             commands = [command]
         verified = {**copy.deepcopy(verified), "object_id": pin["object_id"],

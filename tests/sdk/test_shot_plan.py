@@ -993,3 +993,191 @@ def test_ts17_approval_refuses_ambiguous_or_incomplete_take(approval_port):
     result = set_plan(client, "p", "t", "s", patch={"method": ["V"]}, add_takes=takes, approve_take="two")
     assert not result.ok and "does not cover every planned method" in result.error.message
     assert state == before and not history
+
+
+
+def test_ts18_cli_places_previs_anchor_and_two_takes_atomically(tmp_path, realm, capsys, monkeypatch):
+    """Real pinned Runtime, with CLI-only placement on a fixture shot."""
+    import subprocess
+    from PIL import Image
+    from astrid.core.cli.domain_shots import build_parser
+    from astrid.sdk.shot_plan import read_plan
+    from astrid.sdk.timeline import Timeline
+    from astrid.sdk.timeline.commit import bundle_from_document
+    from astrid.packs.rendering.shared.rendering_backend import _serialize_admitted_timeline
+    from tests.timeline.test_audio_import_runtime import session_for
+
+    service, writer, candidate = realm
+    project, timeline = candidate["project_id"], candidate["timeline_id"]
+    outbox = tmp_path / "outbox.json"
+    session = session_for(service, writer, candidate, outbox)
+    client = session.client
+    original_open = Timeline.open
+    monkeypatch.setattr(Timeline, "open", classmethod(
+        lambda cls, *a, **k: original_open(*a, **{**k, "outbox_path": outbox})))
+    tl = Timeline.open(project, timeline, client=client)
+    assert tl.commit(lambda t: t.add_shot("Opening", at=0, duration=2, id="opening"),
+                     label="Fixture shot")["status"] == "accepted"
+
+    def snapshot():
+        head = writer.list_timeline_commits(project, timeline)["head"]
+        doc = service._timeline_commits()[0].revision_closure(project, timeline, head["revision_id"])
+        return bundle_from_document(doc)["shots"]["opening"]
+
+    def video(name, color):
+        path = tmp_path / (name + ".mp4")
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i",
+                        f"color={color}:s=32x32:r=30:d=3", "-pix_fmt", "yuv420p", str(path)], check=True)
+        return path
+
+    previs = video("previs", "red")
+    anchor = tmp_path / "anchor.png"
+    Image.new("RGB", (32, 32), "blue").save(anchor)
+    parser = build_parser(client)
+    args = ["--project", project, "--timeline", timeline]
+    for status, path, cid, at, hold in (
+            ("previs", previs, "previs-clip", "0", "2"),
+            ("guide", anchor, "anchor-clip", "0.5", "1")):
+        code, result = _run(parser, ["place", "Opening", *args, "--media", str(path),
+                                     "--status", status, "--at", at, "--hold", hold, "--clip-id", cid], capsys)
+        assert code == 0, result
+        assert result["data"]["clip_id"] == cid
+
+    def import_take(name, color):
+        path = video(name, color)
+        return service.import_media(project, path.read_bytes(), media_type="video/mp4",
+                                    original_name=path.name, width=32, height=32, duration_seconds=3,
+                                    idempotency_key=name, actor_id="author")["data"]
+
+    first, second = import_take("take-one", "green"), import_take("take-two", "yellow")
+    set_args = ["plan", "set", "opening", *args]
+    first_take = {"generation": first["generation_id"], "range": [0.5, 2.5], "covers": ["M"]}
+    second_take = {"media": second["asset_id"], "covers": ["M"]}
+    command = [*set_args, "--set", "method=M", "--set", "status=take_ready",
+               "--add-take", json.dumps(first_take), "--add-take", json.dumps(second_take),
+               "--idempotency-key", "record-two-takes"]
+    before = len(writer.requests)
+    code, result = _run(parser, command, capsys)
+    assert code == 0, result
+    assert len(writer.requests) == before + 1
+    shot = snapshot()
+    plan = read_plan(shot)
+    assert result["data"]["plan"] == plan
+    take_ids = [row["clip"] for row in plan["takes"]]
+    assert len(take_ids) == 2 and len(set(take_ids)) == 2
+    assert plan["takes"] == [dict(first_take, clip=take_ids[0]), dict(second_take, clip=take_ids[1])]
+    internal = shot["internal_timeline"]
+    clips = {row["id"]: row for row in internal["clips"]}
+    tracks = {row["id"]: row for row in internal["tracks"]}
+    assert {cid: (clips[cid]["track"], clips[cid]["status"]) for cid in clips} == {
+        "previs-clip": ("previs", "previs"), "anchor-clip": ("guide", "guide"),
+        take_ids[0]: ("takes", "draft"), take_ids[1]: ("takes", "draft")}
+    assert {key: tracks[key]["status"] for key in ("previs", "guide", "takes")} == {
+        "previs": "previs", "guide": "guide", "takes": "draft"}
+    assert (clips["anchor-clip"]["clipType"], clips["anchor-clip"]["at"], clips["anchor-clip"]["hold"]) == (
+        "image", 0.5, 1)
+    assert (clips[take_ids[0]]["at"], clips[take_ids[0]]["from"], clips[take_ids[0]]["to"]) == (0, 0.5, 2.5)
+    assets = internal["registry"]["assets"]
+    assert assets[clips[take_ids[0]]["asset"]]["media_id"] == first["asset_id"]
+    assert assets[clips[take_ids[1]]["asset"]]["media_id"] == second["asset_id"]
+    assert _serialize_admitted_timeline(internal)["clips"] == []
+
+    # Runtime deliberately replays the acknowledged body. This is a second
+    # transport request, not a second accepted revision.
+    history = writer.list_timeline_commits(project, timeline)
+    code, result = _run(parser, command, capsys)
+    assert code == 0, result
+    assert len(writer.requests) == before + 2
+    assert writer.requests[-1] == writer.requests[-2]
+    assert writer.list_timeline_commits(project, timeline) == history
+    assert snapshot() == shot
+    after_replay = len(writer.requests)
+
+    # A missing explicit clip and an unmatched generation/media pair cannot
+    # create a clip, take record or revision, even beside a valid new take.
+    for bad in ({"generation": first["generation_id"], "clip": "missing", "covers": ["M"]},
+                {"generation": first["generation_id"], "media": second["asset_id"], "covers": ["M"]}):
+        code, result = _run(parser, [*set_args, "--add-take", json.dumps(first_take),
+                                     "--add-take", json.dumps(bad)], capsys)
+        assert code != 0, result
+        assert len(writer.requests) == after_replay and snapshot() == shot
+        assert writer.list_timeline_commits(project, timeline) == history
+
+    for selected, other in (take_ids, take_ids[::-1]):
+        code, result = _run(parser, [*set_args, "--approve-take", selected], capsys)
+        assert code == 0, result
+        internal = snapshot()["internal_timeline"]
+        statuses = {row["id"]: row["status"] for row in internal["clips"]}
+        assert statuses == {"previs-clip": "previs", "anchor-clip": "guide", selected: "output", other: "draft"}
+        assert [row["id"] for row in _serialize_admitted_timeline(internal)["clips"]] == [selected]
+
+
+def test_ts18_alternate_still_uses_native_birth_at_snapped_time(tmp_path, realm):
+    from PIL import Image
+    from astrid.sdk.timeline import Timeline
+    from tests.timeline.test_audio_import_runtime import session_for
+
+    service, writer, candidate = realm
+    project, timeline = candidate["project_id"], candidate["timeline_id"]
+    outbox = tmp_path / "outbox.json"
+    session = session_for(service, writer, candidate, outbox)
+    tl = Timeline.open(project, timeline, client=session.client, outbox_path=outbox)
+    still = tmp_path / "still.png"
+    Image.new("RGB", (32, 32), "blue").save(still)
+
+    def build(t):
+        shot = t.add_shot("Still", at=0, duration=2, id="still-shot")
+        shot.add(still, at=0, hold=1, id="primary")
+        shot.add(still, at=0.51, hold=1, track="alternate", id="alternate")
+
+    assert tl.commit(build, label="Two still lanes")["status"] == "accepted"
+    clips = {row["id"]: row for row in tl.bundle["shots"]["still-shot"]["internal_timeline"]["clips"]}
+    assert (clips["primary"]["track"], clips["primary"]["at"], clips["primary"]["hold"]) == ("V1", 0, 1)
+    assert clips["alternate"]["track"] == "alternate"
+    assert clips["alternate"]["at"] == pytest.approx(round(0.51 * tl.fps) / tl.fps)
+    assert clips["alternate"]["hold"] == 1
+    assert "from" not in clips["alternate"] and "to" not in clips["alternate"]
+    native = [c["op"] for c in writer.requests[-1]["commands"]]
+    assert "placement.create" in native and "occurrence.add-media" in native
+
+
+
+def test_ts18_new_voice_take_can_be_approved_in_its_birth_commit(tmp_path, realm, capsys, monkeypatch):
+    from astrid.core.cli.domain_shots import build_parser
+    from astrid.sdk.timeline import Timeline
+    from astrid.sdk.shot_plan import read_plan
+    from tests.timeline.test_audio_import_runtime import session_for, wav
+
+    service, writer, candidate = realm
+    project, timeline = candidate["project_id"], candidate["timeline_id"]
+    outbox = tmp_path / "outbox.json"
+    session = session_for(service, writer, candidate, outbox)
+    client = session.client
+    original_open = Timeline.open
+    monkeypatch.setattr(Timeline, "open", classmethod(
+        lambda cls, *a, **k: original_open(*a, **{**k, "outbox_path": outbox})))
+    tl = Timeline.open(project, timeline, client=client)
+    assert tl.commit(lambda t: t.add_shot("Voice", at=0, duration=2, id="voice-shot"),
+                     label="Fixture shot")["status"] == "accepted"
+    audio = wav(tmp_path / "voice.wav")
+    imported = service.import_media(project, audio.read_bytes(), media_type="audio/wav",
+                                    original_name=audio.name, duration_seconds=2,
+                                    idempotency_key="voice-import", actor_id="author")["data"]
+    parser = build_parser(client)
+    before = len(writer.requests)
+    take = {"generation": imported["generation_id"], "media": imported["asset_id"], "covers": ["V"]}
+    code, result = _run(parser, ["plan", "set", "voice-shot", "--project", project, "--timeline", timeline,
+                                 "--set", "method=V", "--set", "status=approved",
+                                 "--add-take", json.dumps(take)], capsys)
+    assert code == 0, result
+    assert len(writer.requests) == before + 1
+    assert "occurrence.add-media" in [row["op"] for row in writer.requests[-1]["commands"]]
+    shot = Timeline.open(project, timeline, client=client).bundle["shots"]["voice-shot"]
+    plan = read_plan(shot)
+    assert plan["status"] == "approved"
+    assert plan == result["data"]["plan"]
+    clip = shot["internal_timeline"]["clips"][0]
+    assert (clip["id"], clip["track"], clip["clipType"], clip["status"]) == (
+        plan["takes"][0]["clip"], "takes-audio", "audio", "output")
+    track = next(row for row in shot["internal_timeline"]["tracks"] if row["id"] == "takes-audio")
+    assert (track["kind"], track["status"]) == ("audio", "draft")
