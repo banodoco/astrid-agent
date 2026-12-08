@@ -7620,7 +7620,7 @@ class GenericPackHost:
         }
         return tuple(records[key] for key in sorted(records))
 
-    def _selected_pack_map(self, record: CapabilityRecord) -> dict[str, dict[str, str]]:
+    def _selected_pack_map(self, record: CapabilityRecord, *, task_data: Mapping[str, Any] | None = None) -> dict[str, dict[str, str]]:
         """M2-05 resource-selection seam: live roots for the selected dependency closure.
 
         Discovery owns inventory and compatibility. This construction reads only
@@ -7649,6 +7649,55 @@ class GenericPackHost:
                 visit(dependency, dependency_root)
 
         visit(str(record.definition.metadata.get("source_pack") or root.name), root)
+        if record.id in {"rendering.clip_check", "rendering.clip_copy"} and task_data is not None:
+            # The extra owner is named by the immutable revision projection,
+            # not by a caller-supplied path or an ambient pack search.
+            from astrid.core.foundation.paths import REPO_ROOT
+            from astrid.core.pack.imports import _require_renderer_origin
+
+            spec = _admitted_task_spec(task_data)
+            inputs = spec.get("inputs")
+            if not isinstance(inputs, Mapping):
+                raise HostError("clip render has no admitted inputs")
+            ref = inputs.get("timeline_snapshot_ref") or spec.get("timeline_snapshot_ref")
+            if not isinstance(ref, Mapping) or ref.get("source_kind") != "revision":
+                raise HostError("clip render requires a frozen revision reference")
+            digest = ref.get("digest")
+            authorized = task_data.get("input_object_ids") or task_data.get("spec", {}).get("input_object_ids", ())
+            if (not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
+                    or digest not in authorized):
+                raise HostError("clip snapshot is not authorized by the claim")
+            data = self._client_operation("get_object")(digest[7:])
+            if not isinstance(data, (bytes, bytearray)):
+                data = getattr(data, "data", None)
+            if not isinstance(data, (bytes, bytearray)) or hashlib.sha256(data).hexdigest() != digest[7:]:
+                raise HostError("clip snapshot digest mismatch")
+            try:
+                snapshot = json.loads(data)
+                clips = snapshot["config"]["clips"]
+                matches = [clip for clip in clips if isinstance(clip, Mapping) and clip.get("id") == inputs.get("clip")]
+                element = matches[0].get("elementRef") if len(matches) == 1 else None
+                owner = element.get("packId") if isinstance(element, Mapping) else None
+            except (KeyError, TypeError, ValueError) as exc:
+                raise HostError("invalid frozen clip snapshot") from exc
+            if not isinstance(owner, str) or owner != inputs.get("renderer_pack"):
+                raise HostError("clip renderer owner differs from the frozen clip")
+            owner_root = inventory.get(owner)
+            if owner_root is None:
+                raise HostError(f"clip renderer owner {owner!r} is not discovered")
+            expected = inputs.get("renderer_pack_digest")
+            if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
+                raise HostError("clip renderer requires an admitted source digest")
+            try:
+                _require_renderer_origin(owner_root.resolve(), owner, Path(REPO_ROOT))
+                visit(owner, owner_root)
+                if selected[owner]["source_digest"] != expected:
+                    raise HostError("clip renderer source digest mismatch")
+                # Verify the full selected map now, and again through the
+                # existing capture/dispatch custody gates before launch.
+                validate_selected_pack_map(selected)
+            except (OSError, ValueError) as exc:
+                raise HostError(str(exc)) from exc
         try:
             return validate_selected_pack_map(selected, verify_digests=False)
         except (OSError, ValueError) as exc:
@@ -12428,13 +12477,15 @@ class GenericPackHost:
         execution_source_digest = None
         try:
             selected_generation = _selected_pack_generation(record)
+            clip_selected = (self._selected_pack_map(record, task_data=task_data)
+                             if record.id in {"rendering.clip_check", "rendering.clip_copy"} else None)
             if self._pack_capture is _portable_pack_capture and selected_generation is not None:
                 from astrid.core.pack.identity import pack_digest
 
                 source = selected_generation[2]
                 source_roots = _admitted_source_roots(record.source_root, record.definition)
                 run_source_digest = _run_source_digest(record)
-                selected = self._selected_pack_map(record)
+                selected = clip_selected if clip_selected is not None else self._selected_pack_map(record)
                 pack_id = selected_generation[0]
                 expected = selected.get(pack_id, {}).get("source_digest") or pack_digest(source)
                 selected_generation = _terminal["pack_captures"].enter_context(
@@ -12469,6 +12520,10 @@ class GenericPackHost:
                 # original admission digest, including legacy root labels.
                 execution_source_digest = _source_digest_for_roots(
                     _admitted_source_roots(record.source_root, record.definition))
+            if clip_selected is not None and captured_pack_map is None:
+                # Linux uses the live, digest-fenced map; the renderer's own
+                # capture authenticates the exact owner bytes before execution.
+                captured_pack_map = clip_selected
             with (nullcontext() if captured_record is not None else self._pack_capture(selected_generation)):
                 if captured_record is None:
                     run_source_digest = _run_source_digest(record)

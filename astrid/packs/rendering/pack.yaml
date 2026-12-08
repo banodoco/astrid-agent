@@ -1002,11 +1002,13 @@ actions:
   clip_check:
     name: Check Clip Renderer
     short_description: Check the renderer for a frozen clip.
+    description: Check a renderer against a frozen Runtime timeline revision without producing a clip copy.
     version: '1.0'
     inputs:
     - {name: clip, type: string, required: true, description: Exact clip ID.}
     - {name: renderer_pack, type: string, required: true, description: Declared renderer owner.}
-    - {name: timeline_snapshot, type: json, required: true, description: Frozen resolved timeline.}
+    - {name: renderer_pack_digest, type: string, required: true, description: Admitted renderer source digest.}
+    - {name: timeline_snapshot, type: json, required: false, description: Frozen resolved timeline.}
     - {name: timeline_authority, type: json, required: true, description: Runtime revision authority.}
     - {name: timeline, type: file, required: false, description: Host materialized timeline.}
     - {name: assets_registry, type: file, required: false, description: Host materialized registry.}
@@ -1026,7 +1028,7 @@ actions:
       runtime_entrypoint: main
       runtime_file: actions/render/task_adapter.py
       runtime_module: astrid.packs.rendering.actions.render.task_adapter
-      auto_forward_skip: [timeline_snapshot, timeline_authority, renderer_pack]
+      auto_forward_skip: [timeline_snapshot, timeline_authority, renderer_pack, renderer_pack_digest]
     invocation:
       kind: command
       command:
@@ -1036,11 +1038,13 @@ actions:
   clip_copy:
     name: Render Clip Copy
     short_description: Render a frozen clip to transparent WebM and a contact sheet.
+    description: Render one renderer-owned clip against a checked frozen Runtime revision.
     version: '1.0'
     inputs:
     - {name: clip, type: string, required: true, description: Exact clip ID.}
     - {name: renderer_pack, type: string, required: true, description: Declared renderer owner.}
-    - {name: timeline_snapshot, type: json, required: true, description: Frozen resolved timeline.}
+    - {name: renderer_pack_digest, type: string, required: true, description: Admitted renderer source digest.}
+    - {name: timeline_snapshot, type: json, required: false, description: Frozen resolved timeline.}
     - {name: timeline_authority, type: json, required: true, description: Runtime revision authority.}
     - {name: timeline, type: file, required: false, description: Host materialized timeline.}
     - {name: assets_registry, type: file, required: false, description: Host materialized registry.}
@@ -1062,7 +1066,7 @@ actions:
       runtime_entrypoint: main
       runtime_file: actions/render/task_adapter.py
       runtime_module: astrid.packs.rendering.actions.render.task_adapter
-      auto_forward_skip: [timeline_snapshot, timeline_authority, renderer_pack]
+      auto_forward_skip: [timeline_snapshot, timeline_authority, renderer_pack, renderer_pack_digest]
     invocation:
       kind: command
       command:
