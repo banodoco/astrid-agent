@@ -56,6 +56,13 @@ when words need more time, or animate a still when that is the available picture
 Combine methods as needed, except `K` must stand alone. Prefer preserving real
 performance and reuse the same character and voice references across shots.
 
+**A new shot whose motion matters** (a camera move, or an action with timing:
+a reach, a touch, a transformation, a leap, an object flying in) **gets a
+[blockout](../materials/blockout.md) by default**: a flat previs video of the
+camera move and the action, rendered as one continuous move and given to H3 as
+a video reference. Stills and text alone gave cuts, jump zooms and subjects
+shuffling position. It goes on the asset list as **make**.
+
 | Method | Use when | Why | Risk | Ask the creator | Next action or recipe |
 | --- | --- | --- | --- | --- | --- |
 | **V** — voice over | Speech is heard without the speaker's mouth on screen | Picture can stay while the voice changes | Words or timing may not fit the cut | Does the line belong over this picture? | Make and place the voice in S5. A V-only shot keeps its picture and uses the reviewed voice recording as its take in S6; it needs no picture recipe, mask or generation. |

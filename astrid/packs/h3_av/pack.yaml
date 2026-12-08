@@ -79,6 +79,8 @@ resources:
 - kind: documentation
   path: docs/retake/shots/shot-types.md
 - kind: documentation
+  path: docs/retake/materials/blockout.md
+- kind: documentation
   path: docs/reference.md
 - kind: documentation
   path: docs/retake/checklist.md

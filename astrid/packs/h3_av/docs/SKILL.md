@@ -23,6 +23,8 @@ decisions while the guide explains how to do the work.
   not exact copies. Refer to reference media in the prompt as `<Picture 1>`,
   `<Video 1>`, or `<Audio 1>`, numbered separately by modality in listing
   order. A video reference can include its soundtrack with `audio: true`.
+  For a new shot whose motion matters, a flat blockout video of the camera move
+  and action is the default motion guide ([Retake blockout](retake/materials/blockout.md)).
 - **Process:** settings select how generation runs. `settings.adapter` selects
   the Character Swap adapter; `settings.turbo`, seed and steps are other
   choices. Consult `astrid generate describe --entry h3` for current support.

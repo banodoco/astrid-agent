@@ -21,6 +21,8 @@ Make the inputs in dependency order, not shot order:
 1. Shared references that most units need: the look plate, then the character sheets and any per-world or per-style sheets.
 2. Masks and reflected frames for region replaces.
 3. Anchors in scene order: each one references the previous approved anchor.
+   For a new shot whose motion matters, also its [blockout](blockout.md), and
+   clear its stills of anything that competes with the motion.
 4. Motion takes, then the voice once consent is recorded, picture lock, and sound.
 
 ## Make the assets

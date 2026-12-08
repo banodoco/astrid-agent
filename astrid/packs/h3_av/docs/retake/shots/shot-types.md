@@ -16,7 +16,7 @@ left should be taste (camera, performance, look).
 | Changes | nothing · a region (object, reflection) · a whole new image | `changes` |
 | In frame | characters and props present (never neighbours from other shots) | `in_frame` |
 | Neighbours | the shots before and after, for continuity | `neighbours` |
-| Previs | previs shot name and world-time range, for new picture | `previs` |
+| Previs | previs shot name and world-time range, for new picture; a [blockout](../materials/blockout.md) when the motion matters | `previs` |
 
 ## 2. Read off the method
 
@@ -34,7 +34,9 @@ Work down the list; the first rule that fits decides, and rules combine where no
 5. New picture, one beat → **M still to motion**: one anchor (the first frame).
 6. New picture, several beats or a continuous move → **chain**: split at the
    beats (section 4), one anchor per segment, each segment M, joined by cutting on
-   action or by continuing from the previous take.
+   action or by continuing from the previous take. When the motion matters,
+   make a [blockout](../materials/blockout.md) first: a continuous move it
+   carries can stay one generation, split only at a real cut.
 7. Existing footage too short for its words or beat → **E extend** (continuation).
 8. POV or reflection → derive the view physically in previs (camera at the eyes
    or lens), make that frame as an anchor, then composite it into the surface (R).
@@ -50,6 +52,7 @@ Work down the list; the first rule that fits decides, and rules combine where no
 | R | the shot, a region mask, a reference still of the replacement | none | `regional-mask`, `edit-lens-reference` |
 | M | one anchor (first frame) | silence or a sound cue only | `first-frame-via-still` |
 | Chain | one anchor per segment | cues per segment | `first-frame-via-still`, then `continuation` |
+| M, motion matters (default for a new move or timed action) | a flat [blockout](../materials/blockout.md) video for camera move, action and timing; first and last stills pinned, an interior still only where a pose must be exact | cues for the whole move | `exact-first-last` with the blockout as a video reference |
 | E | the real clip | the line if it speaks | `continuation` |
 
 Every anchor is made in [materials](../materials/SKILL.md) from the previs frame,

@@ -55,7 +55,8 @@ definition, not just media, and the next stage checks its output against it.
 - *Make:* start from each shot's answers and [shot types](shots/shot-types.md),
   which give the method, the assets and any splitting; then, with materials and
   voice in parallel, the look plate, character sheets, one anchor per segment,
-  masks, reflection composites and main words. The previs frame from the same world is the first
+  masks, reflection composites, a [blockout](materials/blockout.md) for each new
+  shot whose motion matters, and main words. The previs frame from the same world is the first
   reference for every new-picture anchor; do not re-stage a shot here.
 - *Enough:* model-ready inputs; this is where fidelity belongs.
 - *Must pass:* each anchor matches its previs frame and the staging sheet (same
@@ -140,6 +141,7 @@ revision or media; later changes reopen any affected gate.
 | Block and splice new beats into the full cut | [Previs](previs/SKILL.md); [playbook](previs/playbook.md) |
 | Map cuts, plan shots and choose methods | [Shots](shots/SKILL.md) |
 | Prepare look plate, sheets, masks and anchors | [Materials](materials/SKILL.md) |
+| Guide a new shot's camera move or timed action (the default when motion matters) | [Blockout](materials/blockout.md) |
 | Record and approve main words | [Voice](voice/SKILL.md) |
 | Generate, inspect and approve takes | [Takes](takes/SKILL.md) |
 | Lock picture, finish sound, deliver and close | [Finish](finish/SKILL.md) |
