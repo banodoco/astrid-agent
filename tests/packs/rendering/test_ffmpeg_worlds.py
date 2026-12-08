@@ -349,8 +349,8 @@ def test_assembled_world_pixel_cut_and_audio_parity(tmp_path, monkeypatch, remot
     ]
     pulse = tmp_path / "pulse.wav"
     _pulse(pulse)
-    assets = {"assets": {"pulse": {"object_id": "pulse-object", "media_type": "audio/wav",
-              "digest": "sha256:" + hashlib.sha256(pulse.read_bytes()).hexdigest()}}}
+    assets = {"assets": {"pulse": {"media_id": "pulse-object", "type": "audio/wav",
+              "content_sha256": hashlib.sha256(pulse.read_bytes()).hexdigest()}}}
     request = _request(tmp_path, timeline, assets, materialized_root=str(tmp_path),
                        materialized_objects={"pulse-object": str(pulse)})
     monkeypatch.setattr(elements, "cache_root", lambda: tmp_path / "world-cache")
