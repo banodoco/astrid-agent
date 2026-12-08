@@ -25,7 +25,7 @@
         "type": "string",
         "help": "Asset-map key for the desired ending image.",
         "source": {
-          "set": "end_image"
+          "shot": "inputs[use=end].media"
         }
       }
     ]

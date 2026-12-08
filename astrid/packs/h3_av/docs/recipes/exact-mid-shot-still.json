@@ -17,7 +17,7 @@
         "type": "string",
         "help": "Asset ID of the exact middle image.",
         "source": {
-          "set": "keyframe_image"
+          "shot": "inputs[use=keyframe,at=37].media"
         }
       }
     ]

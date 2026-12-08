@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+import re
 from pathlib import Path
 
 
@@ -51,6 +52,71 @@ def find(name):
     return matches[0][2]
 
 
+# A scalar tag selector must identify exactly one input. An explicitly
+# indexed pair is ordered by its distinct authored positions, not list order.
+_TAG = re.compile(
+    r"inputs\[use=([a-z0-9-]+(?:\|[a-z0-9-]+)*)(?:,for=([a-zA-Z0-9_-]+))?(?:,at=(-?\d+))?\]"
+    r"(?:\[(\d+)/(\d+)\])?(?:\.([a-z_]+))?"
+)
+
+
+def _shot_id(shot):
+    occurrence = shot.get('occurrence') or {}
+    return occurrence.get('shot_id') or shot.get('shot_id') or occurrence.get('occurrence_id') or '<unknown>'
+
+
+def _tagged_value(hole, shot, selector):
+    tags, target, at, index, count, field = selector.groups()
+    tag_set = set(tags.split('|'))
+    label = f"shot {_shot_id(shot)!r}, tag {tags!r}, hole {hole['name']!r}"
+    inputs = (shot.get('shot') or {}).get('inputs', [])
+    if not isinstance(inputs, list):
+        raise ValueError(f"{label}: missing tagged input (convert the shot plan first)")
+    matches = [row for row in inputs if isinstance(row, dict) and row.get('use') in tag_set
+               and (target is None or row.get('for') == target)
+               and (at is None or row.get('at') == int(at))]
+    if not matches:
+        raise ValueError(f"{label}: missing tagged input")
+    if index is not None:
+        i, n = int(index), int(count)
+        if i >= n or len(matches) != n:
+            problem = 'missing' if len(matches) < n else 'ambiguous'
+            raise ValueError(f"{label}: {problem} tagged inputs; expected exactly {n}, found {len(matches)}")
+        positions = [row.get('at') for row in matches]
+        if (any(type(at) not in (int, float) or not math.isfinite(at) for at in positions)
+                or len(set(positions)) != n):
+            raise ValueError(f"{label}: ambiguous tagged inputs; distinct at positions are required")
+        matches = [sorted(matches, key=lambda row: row['at'])[i]]
+    if field is not None:
+        if len(matches) != 1:
+            raise ValueError(f"{label}: ambiguous tagged input ({len(matches)} matches)")
+        if field not in matches[0] or 'make' in matches[0]:
+            raise ValueError(f"{label}: missing tagged input field {field!r}")
+        return matches[0][field]
+
+    # Array holes deliberately admit several tagged inputs. The recipe owns
+    # their request-field projection; the generic engine knows no model roles.
+    projections = hole.get('tag_items')
+    if not isinstance(projections, dict) or set(projections) != tag_set:
+        raise ValueError(f"{label}: missing or invalid tag_items projection")
+
+    def project(spec, row):
+        if isinstance(spec, dict):
+            if 'field' in spec:
+                key = spec['field']
+                if key not in row:
+                    raise ValueError(f"{label}: missing tagged input field {key!r} for {row.get('use')!r}")
+                return row[key]
+            return {key: project(value, row) for key, value in spec.items()
+                    if not (isinstance(value, dict) and value.get('optional') is True
+                            and value.get('field') not in row)}
+        if isinstance(spec, list):
+            return [project(value, row) for value in spec]
+        return spec
+
+    return [project(projections[row['use']], row) for row in matches]
+
+
 def fill(document, assignments=(), shot=None):
     holes = {}
     for hole in document['template']['holes']:
@@ -67,14 +133,21 @@ def fill(document, assignments=(), shot=None):
         holes[name] = hole
     values = {}
     def label(name):
-        return f"hole {name!r} (source {holes[name]['source']!r})"
+        source = holes[name]['source']
+        if shot is None and _TAG.fullmatch(source.get('shot', '')):
+            return f"hole {name!r} (source --set {name}, tagged source {source!r})"
+        return f"hole {name!r} (source {source!r})"
     for item in assignments:
         name, sep, raw = item.partition('=')
         if not sep or name not in holes:
             raise ValueError(f'unknown hole {name!r}; source --set {name}=JSON')
         if name in values:
             raise ValueError(f'duplicate fill for {label(name)}')
-        if holes[name]['source'] != {'set': name}:
+        source = holes[name]['source']
+        tagged = _TAG.fullmatch(source.get('shot', ''))
+        if source != {'set': name} and not (tagged and shot is None):
+            if tagged and shot is not None:
+                raise ValueError(f"shot {_shot_id(shot)!r}, tag {tagged.group(1)!r}: {label(name)} cannot be filled by --set")
             raise ValueError(f'{label(name)} cannot be filled by --set')
         try:
             values[name] = json.loads(raw, parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)))
@@ -83,7 +156,13 @@ def fill(document, assignments=(), shot=None):
     for name, hole in holes.items():
         source = hole['source']
         kind, key = next(iter(source.items()))
-        if kind != 'set' and shot is not None:
+        tagged = _TAG.fullmatch(key) if kind == 'shot' else None
+        if tagged:
+            if shot is not None:
+                values[name] = _tagged_value(hole, shot, tagged)
+            elif name not in values and 'standalone_default' in hole:
+                values[name] = hole['standalone_default']
+        elif kind != 'set' and shot is not None:
             value = shot.get(kind)
             try:
                 for part in key.split('.'):

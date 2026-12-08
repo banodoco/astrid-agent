@@ -33,7 +33,7 @@
         "type": "string",
         "help": "Asset-map key for the video with source audio.",
         "source": {
-          "set": "source"
+          "shot": "inputs[use=source].media"
         }
       },
       {
@@ -41,7 +41,7 @@
         "type": "array",
         "help": "Bounded selected source range; native preserved context uses 39 + 51k frames.",
         "source": {
-          "set": "source_range"
+          "shot": "inputs[use=source].range"
         }
       },
       {
@@ -49,7 +49,7 @@
         "type": "integer",
         "help": "Interior output frame, a positive multiple of 51; leave generated time on both sides.",
         "source": {
-          "set": "insert_frame"
+          "shot": "inputs[use=source].at"
         }
       }
     ]

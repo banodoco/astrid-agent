@@ -11,6 +11,36 @@
         "source": {
           "set": "prompt"
         }
+      },
+      {
+        "name": "source",
+        "type": "string",
+        "help": "source",
+        "source": {
+          "shot": "inputs[use=source].media"
+        },
+        "standalone_default": "bike.mp4"
+      },
+      {
+        "name": "source_range",
+        "type": "array",
+        "help": "source range",
+        "source": {
+          "shot": "inputs[use=source].range"
+        },
+        "standalone_default": [
+          0,
+          3
+        ]
+      },
+      {
+        "name": "mask",
+        "type": "string",
+        "help": "mask",
+        "source": {
+          "shot": "inputs[use=mask].media"
+        },
+        "standalone_default": "frame-mask.png"
       }
     ]
   },
@@ -19,28 +49,31 @@
     "prompt": {
       "$hole": "prompt"
     },
-    "duration": 3.0,
+    "duration": 3,
     "media": [
       {
-        "asset": "bike.mp4",
+        "asset": {
+          "$hole": "source"
+        },
         "role": "timeline",
         "modality": "video",
         "at": {
           "frame": 0
         },
-        "range": [
-          0.0,
-          3.0
-        ],
+        "range": {
+          "$hole": "source_range"
+        },
         "edit": [
           {
             "stream": "video",
             "during": [
-              0.0,
-              3.0
+              0,
+              3
             ],
             "mask": {
-              "asset": "frame-mask.png"
+              "asset": {
+                "$hole": "mask"
+              }
             },
             "action": "generate"
           }

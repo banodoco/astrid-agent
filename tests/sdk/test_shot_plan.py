@@ -811,3 +811,79 @@ def test_same_local_media_can_be_placed_twice_in_one_commit(tmp_path, realm, kin
     media = {shot['internal_timeline']['registry']['assets'][clip['asset']]['media_id']
              for shot in updated['shots'].values() for clip in shot['internal_timeline']['clips']}
     assert len(media) == 1
+
+
+
+def test_ts22_unknown_tag_is_refused_at_validation_and_merge():
+    entry = {"media": "still", "note": "Use this.", "use": "unregistered"}
+    with pytest.raises(ShotPlanError, match=r"plan.inputs\[0\].use.*unknown"):
+        validate_plan({"inputs": [entry]})
+    with pytest.raises(ShotPlanError, match=r"plan.inputs\[0\].use.*unknown"):
+        merge_plan(None, {"inputs": [entry]})
+    entry["use"] = "x-eyeline"
+    assert validate_plan({"inputs": [entry]})["inputs"] == [entry]
+    entry["use"] = "keyframe"
+    assert validate_plan({"inputs": [entry]})["inputs"] == [entry]
+
+
+def test_ts22_plan_list_assets_derived_from_step_scoped_inputs_and_linked_takes(monkeypatch, capsys):
+    from astrid.core.cli.domain_shots import build_parser
+    from astrid.sdk import shot_plan
+
+    plan = {"version": 1, "method": ["M"], "steps": [
+        {"name": "block", "note": "Block."}, {"name": "finish", "note": "Finish."}],
+        "inputs": [
+            {"media": "palette", "use": "look", "note": "Palette."},
+            {"make": "Final matte", "use": "mask", "step": "finish", "note": "Make matte."},
+            {"from": {"shot": "s", "step": "block"}, "step": "finish", "note": "Use the block."},
+            {"from": {"shot": "previous", "take": "p-take"}, "note": "Match the take."}],
+        "takes": []}
+    previous = {"version": 1, "takes": [{"media": "previous-media", "generation": "p-take"}]}
+    bundle = {"shots": {"s": {"payload": {"metadata": {"plan": plan}}},
+                        "previous": {"payload": {"metadata": {"plan": previous}}}},
+              "placements": [{"shot_id": "s", "occurrence_id": "o", "duration_ms": 1000}]}
+    monkeypatch.setattr(shot_plan, "_open", lambda *args: bundle)
+    from astrid.core.timeline import use_vocabulary
+    real = use_vocabulary.load_use_vocabulary
+    monkeypatch.setattr(use_vocabulary, "load_use_vocabulary",
+                        lambda meta=None, **kw: real(meta, packs=()))
+
+    def checklist():
+        parsed = build_parser(object()).parse_args(
+            ["plan", "list", "--project", "p", "--timeline", "t", "--assets", "--json"])
+        assert parsed.handler(parsed) == 0
+        return json.loads(capsys.readouterr().out)["data"]["shots"][0]["assets"]
+
+    first = checklist()
+    assert [row["status"] for row in first["inputs"]] == ["have", "make", "make", "have"]
+    assert first["inputs"][3]["linked_takes"] == previous["takes"]
+    assert [row["status"] for row in first["steps"]] == ["ready", "waiting"]
+    assert first["warnings"] == ["method M: missing start input"]
+    assert "assets" not in plan and "status" not in plan["inputs"][0]
+    plan["takes"].append({"media": "blocked", "step": "block"})
+    second = checklist()
+    assert [row["status"] for row in second["steps"]] == ["done", "waiting"]
+    assert second["inputs"][2]["linked_takes"] == plan["takes"]
+    plan["inputs"][1].pop("make")
+    plan["inputs"][1]["media"] = "matte"
+    assert [row["status"] for row in checklist()["steps"]] == ["done", "ready"]
+    plan["takes"].append({"media": "final", "step": "finish"})
+    assert [row["status"] for row in checklist()["steps"]] == ["done", "done"]
+
+
+def test_ts22_method_and_use_warnings_are_advisory(monkeypatch):
+    from astrid.core.timeline import use_vocabulary
+    from astrid.packs.h3_av.shared.use_tags import REQUIRED_TAGS
+    from astrid.sdk.shot_plan import asset_checklist
+    real = use_vocabulary.load_use_vocabulary
+    monkeypatch.setattr(use_vocabulary, "load_use_vocabulary",
+                        lambda meta=None, **kw: real(meta, packs=()))
+    assert REQUIRED_TAGS == {"K": (), "V": ("voice",), "LC": ("source",),
+                             "LM": ("source", "mask", "voice"), "R": ("source", "mask", "look"),
+                             "M": ("start",), "E": ("source",)}
+    plan = validate_plan({"method": ["LC"], "inputs": [
+        {"media": "clip", "use": "source", "note": "Use the source."},
+        {"media": "still", "use": "keyframe", "note": "Guide."}]})
+    warnings = asset_checklist({}, "s", plan)["warnings"]
+    assert warnings == ["plan.inputs[0]: use 'source' asks for 'range'",
+                        "plan.inputs[1]: use 'keyframe' asks for 'at'"]

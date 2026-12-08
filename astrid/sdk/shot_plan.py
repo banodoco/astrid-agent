@@ -243,6 +243,15 @@ def validate_plan(plan: Any, *, stored: bool = False) -> dict[str, Any]:
     steps = _step_names(out.get("steps", []))
     if "inputs" in out:
         _validate_inputs(out["inputs"], steps)
+        from astrid.core.timeline.use_vocabulary import check_input_use, load_use_vocabulary
+        # The open x- namespace needs no declaration for admission. Project
+        # and pack declarations add advisory asks in the checklist.
+        vocabulary = load_use_vocabulary(packs=())
+        for index, entry in enumerate(out["inputs"]):
+            try:
+                check_input_use(entry, vocabulary, path=f"plan.inputs[{index}]")
+            except ValueError as exc:
+                raise ShotPlanError(str(exc)) from exc
     if "takes" in out:
         takes = out["takes"]
         if not isinstance(takes, list):
@@ -394,7 +403,72 @@ def resolve_shot(bundle: Mapping[str, Any], ref: str) -> str:
     raise ShotPlanError(f"no shot {ref!r} on this timeline; shots: {names or 'none'}")
 
 
-def plan_rows(bundle: Mapping[str, Any]) -> list[dict[str, Any]]:
+def _linked_takes(bundle: Mapping[str, Any], link: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Resolve the declared shot/take or shot/step without guessing a take."""
+    try:
+        sid = resolve_shot(bundle, link["shot"])
+    except ShotPlanError:
+        return []
+    plan = read_plan(bundle["shots"][sid])
+    if not isinstance(plan, Mapping) or plan_problem(plan):
+        return []
+    takes = plan.get("takes", [])
+    if "step" in link:
+        return [take for take in takes if take.get("step") == link["step"]]
+    if link["take"] == "approved":
+        if plan.get("status") != "approved":
+            return []
+        methods = set(plan.get("method", []))
+        return [take for take in takes if methods.issubset(take.get("covers", [])) or _legacy_coverage(plan)]
+    return [take for take in takes if link["take"] in (take.get("media"), take.get("generation"))]
+
+
+def _bundle_config(bundle: Mapping[str, Any]) -> Mapping[str, Any]:
+    return bundle.get("base_config") or bundle.get("config") or {}
+
+
+def asset_checklist(bundle: Mapping[str, Any], shot_id: str, plan: Mapping[str, Any]) -> dict[str, Any]:
+    """Derive, never store, material availability and ordered step readiness."""
+    from astrid.core.timeline.use_vocabulary import check_input_use, load_use_vocabulary
+    from astrid.packs.h3_av.shared.use_tags import method_warnings
+
+    config = _bundle_config(bundle)
+    vocabulary = load_use_vocabulary(config.get("meta", bundle.get("meta")))
+    warnings = method_warnings(plan)
+    clip_ids = {row.get("id") for row in config.get("clips", []) if isinstance(row, Mapping)}
+    for shot in (bundle.get("shots") or {}).values():
+        internal = shot.get("internal_timeline") or shot.get("base_internal_timeline") or {}
+        clip_ids.update(row.get("id") for row in internal.get("clips", []) if isinstance(row, Mapping))
+    inputs = []
+    for index, entry in enumerate(plan.get("inputs", [])):
+        row = copy.deepcopy(dict(entry))
+        warnings.extend(check_input_use(row, vocabulary, path=f"plan.inputs[{index}]"))
+        if "from" in row:
+            linked = _linked_takes(bundle, row["from"])
+            row["linked_takes"] = copy.deepcopy(linked)
+            have = bool(linked)
+        elif "clip" in row:
+            have = row["clip"] in clip_ids
+        else:
+            have = "media" in row
+        row["status"] = "have" if have else "make"
+        inputs.append(row)
+
+    steps = []
+    prior_done = True
+    takes = plan.get("takes", [])
+    for step in plan.get("steps", []):
+        name = step["name"]
+        relevant = [index for index, row in enumerate(inputs) if row.get("step") in (None, name)]
+        done = any(take.get("step") == name for take in takes)
+        ready = prior_done and all(inputs[index]["status"] == "have" for index in relevant)
+        steps.append({**step, "status": "done" if done else "ready" if ready else "waiting",
+                      "inputs": relevant})
+        prior_done = prior_done and done
+    return {"inputs": inputs, "steps": steps, "takes": copy.deepcopy(takes), "warnings": warnings}
+
+
+def plan_rows(bundle: Mapping[str, Any], *, assets: bool = False) -> list[dict[str, Any]]:
     """One row per shot in time order: placement, name, whether it has a voiceover_script, and its plan."""
     shots = bundle.get("shots") or {}
     rows, seen = [], set()
@@ -413,6 +487,8 @@ def plan_rows(bundle: Mapping[str, Any]) -> list[dict[str, Any]]:
                      "voiceover_script": any(b.get("kind") == "voiceover_script" for b in bindings
                                              if isinstance(b, Mapping)),
                      "plan": plan, "invalid": problem, "coverage": _coverage_label(plan, problem)})
+        if assets and plan is not None and problem is None:
+            rows[-1]["assets"] = asset_checklist(bundle, sid, plan)
         seen.add(sid)
     return rows
 
@@ -491,7 +567,8 @@ def show_plan(client: Any, project: str, timeline: str, shot: str, *, revision_i
         "plan": plan, "invalid": problem, "coverage": _coverage_label(plan, problem)})
 
 
-def list_plans(client: Any, project: str, timeline: str, *, revision_id: str | None = None):
+def list_plans(client: Any, project: str, timeline: str, *, revision_id: str | None = None,
+               assets: bool = False):
     """``DomainResult`` with ``{revision_id, shots: [row…], unplanned, not_approved}`` in time order."""
     from astrid.sdk.contracts import DomainResult
 
@@ -499,7 +576,7 @@ def list_plans(client: Any, project: str, timeline: str, *, revision_id: str | N
         bundle = _open(client, project, timeline, revision_id)
     except ShotPlanError as exc:
         return _failure("validation_error", str(exc), {"timeline": timeline})
-    rows = plan_rows(bundle)
+    rows = plan_rows(bundle, assets=assets)
     unique = [row for row in rows if not row["shared"]]
     for row in unique:
         if _has_old_inputs(row["plan"]):

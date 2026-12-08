@@ -213,7 +213,7 @@ def _cmd_plan_list(parsed: argparse.Namespace) -> int:
     from astrid.sdk import shot_plan
 
     return print_result(shot_plan.list_plans(parsed.client, parsed.project, parsed.timeline,
-                                             revision_id=parsed.revision_id), as_json=parsed.json)
+                                             revision_id=parsed.revision_id, assets=parsed.assets), as_json=parsed.json)
 
 
 def _cmd_plan_convert(parsed: argparse.Namespace) -> int:
@@ -233,6 +233,9 @@ def _configure_plan(subparser: argparse.ArgumentParser) -> None:
         command.add_argument("--timeline", required=True, help="Timeline id or name whose shot(s) carry the plan.")
         _add_json_flag(command)
         command.set_defaults(handler=handler)
+        if verb == "list":
+            command.add_argument("--assets", action="store_true",
+                                 help="Include the derived input and step checklist with advisory method warnings.")
         if verb != "list":
             shot_help = "Shot id, occurrence id, or exact shot name on that timeline."
             if verb == "set":
