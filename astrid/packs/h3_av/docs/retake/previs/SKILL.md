@@ -82,13 +82,17 @@ Each section is a shot (`add_shot` with its plan) whose media are ranged clips
 of the source files. Scratch sound sits inside its shot, or on a parent audio
 track when it crosses a cut.
 
-Render previs frames at the cut's frame rate and place them on the working
-timeline: use `astrid timelines import-scene` when available, otherwise add the
-rendered clip in its shot. Trim footage on exact frame boundaries (floor
-ranges to whole milliseconds so a clip never runs past its shot). Render the
-timeline with `astrid timelines render` to review it.
+Render previs frames at the cut's frame rate and place them in the shot's
+previs lane on the working timeline. Give that lane status `previs`; it is
+retained for comparison, not exported. Trim footage on exact frame boundaries
+(floor ranges to whole milliseconds so a clip never runs past its shot).
+Review in the editor's Everything view when available, rather than expecting
+an ordinary export to include previs. Output only and export are for the
+approved picture and sound. Keep any already approved source picture on an
+`output` lane; do not turn it into previs merely because the shot has a plan.
 
-Keep scratch sound as separate cues, never as one mixed track: each line and
+Keep scratch sound on a non-rendering `previs` or `guide` lane as separate
+cues, never as one mixed track: each line and
 effect is its own clip placed relative to the shot's events (contact at +3.0 s,
 landing at +4.95 s), so re-timing a shot moves its sounds with it. Record the
 cue list with the shot.
