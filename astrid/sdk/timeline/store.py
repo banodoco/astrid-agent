@@ -213,6 +213,7 @@ def resolve_handle_entry(project: str, handle: str, *, client: Any = None) -> di
     """A media handle → a registry entry ``{key, media_id, content_sha256, type, resolution}`` (read-only)."""
     from astrid.sdk import AstridClient
     from astrid.sdk import media_handles as mh
+    from astrid.sdk.media_ids import registry_content_sha256
 
     def run(c: Any) -> dict[str, Any]:
         resolver = getattr(mh, "resolve_timeline_asset", None)
@@ -224,7 +225,7 @@ def resolve_handle_entry(project: str, handle: str, *, client: Any = None) -> di
             raise TimelineEditError(f"{handle}: {exc}") from None
         name = Path(str(descriptor.get("filename") or "media")).stem
         return {"key": re.sub(r"[^A-Za-z0-9_-]+", "-", name).strip("-") or "media", "media_id": descriptor["digest"],
-                "content_sha256": descriptor["digest"], "type": descriptor.get("media_type")}
+                "content_sha256": registry_content_sha256(descriptor["digest"]), "type": descriptor.get("media_type")}
 
     if client is not None:
         return run(client)
@@ -630,7 +631,10 @@ def import_media(path: Path, project: Any) -> dict[str, Any]:
         data = json.loads(out.stdout)["data"]
     except Exception as exc:
         raise TimelineEditError(f"media import of {path} failed: {(out.stderr or out.stdout)[-300:]}") from exc
-    entry = {"media_id": data["object_id"], "content_sha256": data.get("digest") or data["object_id"],
+    from astrid.sdk.media_ids import registry_content_sha256
+
+    entry = {"media_id": data["object_id"],
+             "content_sha256": registry_content_sha256(data.get("digest") or data["object_id"]),
              "type": data.get("media_type") or "application/octet-stream"}
     if data.get("resolution"):
         entry["resolution"] = data["resolution"]

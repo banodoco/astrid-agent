@@ -420,3 +420,24 @@ def test_transcript_load_skips_non_digest_registry_ids_and_never_lists_media(mon
     assert calls == [(D1, "src-a")]           # the bare digest is read as its canonical digest, once
     assert loaded[D1[7:]]["src-a"]["document_id"] == "doc-1"  # stored under the id the timeline names
     assert "clip-a" not in loaded
+
+
+@pytest.mark.parametrize("asset", [D1, D1[7:], D1[7:17], "run:run-h3/vibecomfy_run#0", "ref:Take",
+                                   {"key": "take", "media_id": D1}, {"key": "take", "digest": D1}])
+def test_registered_media_keeps_a_bare_hex_content_sha256(monkeypatch, asset) -> None:
+    """#3471: every route that registers media by identity (a digest, bare digest or prefix, a
+    run output, a reference, or an entry naming a digest) stores content_sha256 as the bare digest the readers' registry schema accepts,
+    even when the resolver hands back the canonical ``sha256:`` spelling."""
+    from astrid.core.timeline.reader_projection import reader_view
+    from astrid.core.timeline.validators.registry import validate_registry
+    from astrid.sdk.timeline import store
+
+    monkeypatch.setattr(store, "resolve_handle_entry", lambda project, handle, client=None: {
+        "key": "generated_00001-audio", "media_id": D1, "content_sha256": D1, "type": "video/x-matroska"})
+    stub = _timeline_stub()
+    key = stub._register_asset("s1", asset)
+    entry = stub.regs["s1"][key]
+    assert entry["media_id"] == D1
+    assert entry["content_sha256"] == D1.removeprefix("sha256:")
+    _config, registry = reader_view({"clips": []}, {"assets": {key: entry}})
+    validate_registry(registry)

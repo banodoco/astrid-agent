@@ -162,6 +162,17 @@ def require_canonical_digest(value: Any) -> str:
     return canonical
 
 
+def registry_content_sha256(value: Any) -> Any:
+    """The asset registry spelling of ``content_sha256``: the bare 64-hex digest.
+
+    Runtime media ids are ``sha256:<hex>``; the readers' registry schema stores the
+    digest without its prefix. A value that is not a full digest is returned unchanged
+    so the readers' own check reports it.
+    """
+    canonical = canonical_digest(value)
+    return canonical.removeprefix(CANONICAL_PREFIX) if canonical is not None else value
+
+
 def media_id_text(value: Any) -> str:
     """The printed form of a media id: canonical when it is a digest, otherwise the value unchanged."""
     canonical = canonical_digest(value)
