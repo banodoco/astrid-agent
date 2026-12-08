@@ -13,6 +13,8 @@ import wave
 import zipfile
 from array import array
 from contextlib import contextmanager
+from contextvars import ContextVar
+from copy import deepcopy
 from fractions import Fraction
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, Sequence
@@ -1967,8 +1969,46 @@ def _exact_delivery_audio_clock(preparation: Mapping[str, Any], owners=None, *,
     return audio_rate, int(Fraction(total * audio_rate, 48000))
 
 
+# Only composition can leave this one-use, in-process receipt for its verifier.
+# It is never reconstructed from caller-supplied composition evidence.
+_DELIVERY_RECEIPT: ContextVar[tuple[tuple[Any, ...], dict[str, Any]] | None] = ContextVar(
+    "h3_delivery_receipt", default=None,
+)
+
+
+def _delivery_verification_key(preparation: Mapping[str, Any], candidate: Path,
+                               masks: Sequence[Mapping[str, Any]]) -> tuple[Any, ...]:
+    return (
+        candidate.resolve(), _sha256(candidate), deepcopy(preparation),
+        tuple((deepcopy(mask), _sha256(Path(mask["path"]))) for mask in masks),
+    )
+
+
 def _verify_occurrence_delivery(preparation: Mapping[str, Any], candidate: Path,
-                                masks: Sequence[Mapping[str, Any]] = ()) -> dict[str, Any]:
+                                masks: Sequence[Mapping[str, Any]] = (), *,
+                                remember: bool = False) -> dict[str, Any]:
+    """Reuse this job's comparison once, only while all verified inputs match."""
+    receipt = _DELIVERY_RECEIPT.get()
+    _DELIVERY_RECEIPT.set(None)
+    if not isinstance(preparation.get("job"), Mapping):
+        return {}
+    key = _delivery_verification_key(preparation, candidate, masks) if remember or receipt is not None else None
+    if not remember and receipt is not None and receipt[0] == key:
+        # A hit still authenticates every prepared owner. Matching candidate
+        # bytes cannot certify a substituted source with unchanged metadata.
+        for row, _span in _exact_delivery_owners(preparation):
+            _occurrence_source(preparation, row)
+        return deepcopy(receipt[1])
+    evidence = _compare_occurrence_delivery(preparation, candidate, masks)
+    if remember and key is not None and key == _delivery_verification_key(preparation, candidate, masks):
+        # Do not reuse a comparison across a concurrent input change, and do
+        # not expose a mutable alias of the private receipt in the manifest.
+        _DELIVERY_RECEIPT.set((key, deepcopy(evidence)))
+    return evidence
+
+
+def _compare_occurrence_delivery(preparation: Mapping[str, Any], candidate: Path,
+                                 masks: Sequence[Mapping[str, Any]] = ()) -> dict[str, Any]:
     """Compare the final file to each named prepared RGB/PCM owner.
 
     Counts and bytes are exact; channel comparisons never downmix. Regional
@@ -2111,6 +2151,7 @@ def compose_candidate(
 ) -> dict[str, Any]:
     """Compose one candidate and publish custody plus preservation evidence."""
 
+    _DELIVERY_RECEIPT.set(None)
     if preparation.get("status") == "orchestration_only":
         raise CompositionError("orchestration-only preparation cannot be composed; use a compiled pass preparation")
     if preparation.get("status") == "requires_resolution":
@@ -2263,7 +2304,9 @@ def compose_candidate(
 
         evidence = dict(preservation_evidence or {})
         if preparation.get("job") and _probe(candidate) is not None:
-            evidence["exact_delivery"] = _verify_occurrence_delivery(preparation, candidate, spatial_video_masks)
+            evidence["exact_delivery"] = _verify_occurrence_delivery(
+                preparation, candidate, spatial_video_masks, remember=True,
+            )
         if source_path is not None and protected and _probe(source_path) is not None and _probe(candidate) is not None:
             try:
                 auto = _auto_sample_evidence(
