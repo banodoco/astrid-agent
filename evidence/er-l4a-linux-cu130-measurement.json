@@ -1,9 +1,9 @@
 {
   "schema": "astrid.engine-install-measurement.v1",
   "task": "94/ER-L4a",
-  "status": "unmeasured",
-  "note": "Work in progress; no hosted install has run. This document is a collection contract, not capacity evidence, and must not enable an offer.",
-  "source_commit": "54c0a55a1b8057b4a923721493b91d4c16f3d0cc",
+  "status": "partial_install_start_failed",
+  "note": "Real hosted source and environment installation completed, but the CLI failed at start before readiness. Partial observations only: no complete peak, no measured offer, no capacity-limit claim. The first run failed before download due to missing Runtime prerequisite and is excluded.",
+  "source_commit": "e1577610824d2c6b1406058c9fc0bca150f49c08",
   "engine": "comfyui",
   "platform": "linux-x86_64-cu130",
   "placement": "local",
@@ -18,23 +18,205 @@
   "venue": {
     "runner": "GitHub Actions standard hosted Linux x86_64 CPU (public repository)",
     "cost_usd": 0,
-    "run_id": null,
-    "run_url": null,
-    "actual_initial_free_bytes": null
+    "run_id": 47972179534,
+    "run_url": "https://github.com/banodoco/astrid-agent/actions/runs/47972179534",
+    "actual_initial_free_bytes": 92303220736,
+    "job_id": 147160707807,
+    "artifact_url": "https://github.com/banodoco/astrid-agent/actions/runs/47972179534/artifacts/16128314439",
+    "artifact_zip_sha256": "ebfb29f68b121a1502dfea9045c7e34414abebfad907a88e7de6e201f7501ab1",
+    "workflow_commit": "12c2029dc0a2777390807394ab0444e3b48dce64"
   },
   "observed": {
-    "recipe_sha256": null,
-    "models_lock_sha256": null,
-    "bootstrap_kind": null,
-    "install_exit_code": null,
-    "install_receipt_sha256": null,
-    "download_bytes": null,
-    "unpack_bytes": null,
-    "environment_bytes": null,
+    "before_du_benign_private_temp_errors": [
+      "du: cannot read directory '/tmp/systemd-private-8a348e256d214c5787e0cb7c0010a3b3-ModemManager.service-lC6E2H': Permission denied",
+      "du: cannot read directory '/tmp/systemd-private-8a348e256d214c5787e0cb7c0010a3b3-polkit.service-Az92Ty': Permission denied",
+      "du: cannot read directory '/tmp/snap-private-tmp': Permission denied",
+      "du: cannot read directory '/tmp/systemd-private-8a348e256d214c5787e0cb7c0010a3b3-chrony.service-k1b3Dm': Permission denied",
+      "du: cannot read directory '/tmp/systemd-private-8a348e256d214c5787e0cb7c0010a3b3-systemd-logind.service-p3XkVd': Permission denied",
+      "du: cannot read directory '/var/tmp/systemd-private-8a348e256d214c5787e0cb7c0010a3b3-chrony.service-rBvVCn': Permission denied",
+      "du: cannot read directory '/var/tmp/systemd-private-8a348e256d214c5787e0cb7c0010a3b3-polkit.service-EPVSpR': Permission denied",
+      "du: cannot read directory '/var/tmp/systemd-private-8a348e256d214c5787e0cb7c0010a3b3-ModemManager.service-WMBtUy': Permission denied",
+      "du: cannot read directory '/var/tmp/systemd-private-8a348e256d214c5787e0cb7c0010a3b3-systemd-logind.service-0LNwAp': Permission denied"
+    ],
+    "before_du_other_errors": [],
+    "bootstrap_kind": "system_pip",
+    "bootstrap_python": "/home/runner/work/_temp/er-l4a-agent-venv/bin/python",
+    "capacity_bytes": 154993672192,
+    "capacity_lower_bound_is_not_complete_peak": true,
+    "cli_error": {
+      "error": {
+        "code": "endpoint_unhealthy",
+        "message": "Engine operation failed.",
+        "reason": "owned engine exited before readiness",
+        "recovery_handle": null,
+        "retryable": false,
+        "step": "start"
+      }
+    },
+    "command": [
+      "astrid",
+      "engines",
+      "install",
+      "comfyui",
+      "--platform",
+      "linux-x86_64-cu130"
+    ],
+    "cost_usd": 0,
+    "download_basis": "non-loopback wire RX delta, includes overhead/background; not exact compressed package payload",
+    "download_bytes": 8269118614,
+    "du_incomplete_samples": 24,
+    "elapsed_seconds": 114.751,
+    "enospc_reported": false,
+    "environment_basis": "sampled allocated environment directories, counting links",
+    "environment_bytes": 7263612928,
+    "environment_pins": [
+      {
+        "name": "comfy",
+        "python_version": "3.12.10",
+        "relative_path": "runtime/venv",
+        "uv_version": "0.11.32"
+      }
+    ],
+    "final_free_bytes": 84240535552,
+    "floor_refusal": false,
+    "gpu": false,
+    "initial_free_bytes": 92303220736,
+    "install_exit_code": 1,
+    "install_receipt_sha256": "63c5e7da162da7fc797525fc7787f318049fc0bac261db800b43c5e155d6c7a3",
+    "install_receipt_status": "failed",
+    "locations": {
+      "home_cache": {
+        "baseline_bytes": 0,
+        "device": 66305,
+        "path": "/home/runner/work/_temp/er-l4a-clean-home/.cache",
+        "sampled_peak_additional_bytes": 4096
+      },
+      "home_other": {
+        "baseline_bytes": 4096,
+        "device": 66305,
+        "path": "/home/runner/work/_temp/er-l4a-clean-home",
+        "sampled_peak_additional_bytes": 16384
+      },
+      "managed_python": {
+        "baseline_bytes": 0,
+        "device": 66305,
+        "path": "/home/runner/work/_temp/er-l4a-clean-home/.local/share/uv/python",
+        "sampled_peak_additional_bytes": 117825536
+      },
+      "pip_cache": {
+        "baseline_bytes": 0,
+        "device": 66305,
+        "path": "/home/runner/work/_temp/er-l4a-clean-home/.cache/pip",
+        "sampled_peak_additional_bytes": 27856896
+      },
+      "registration": {
+        "baseline_bytes": 0,
+        "device": 66305,
+        "path": "/home/runner/work/_temp/er-l4a-clean-home/.astrid-data/engines",
+        "sampled_peak_additional_bytes": 0
+      },
+      "root": {
+        "baseline_bytes": 4096,
+        "device": 66305,
+        "path": "/home/runner/work/_temp/er-l4a-engine",
+        "sampled_peak_additional_bytes": 15100301312
+      },
+      "temp": {
+        "baseline_bytes": 61440,
+        "device": 66305,
+        "path": "/tmp",
+        "sampled_peak_additional_bytes": 27402240
+      },
+      "var_temp": {
+        "baseline_bytes": 24576,
+        "device": 66305,
+        "path": "/var/tmp",
+        "sampled_peak_additional_bytes": 0
+      }
+    },
+    "minimum_free_bytes": 84240535552,
+    "model_bytes": 0,
+    "models_lock_sha256": "e35d5189557b8fe09b54a218b69666a74c678182ea31344245726581130595ff",
+    "near_exhaustion_observed": false,
+    "observed_peak_lower_bound_bytes": 8062685184,
     "peak_additional_bytes": null,
-    "measured_seconds": null,
+    "peak_basis": "sampled df high-water additional used/free consumption on shared install device; between-sample transients may be missed",
+    "python_version": "3.11.18 (main, Oct 26 2026, 02:48:29) [GCC 15.2.0]",
+    "recipe_sha256": "167bc12c03d434253feb4508264a7ee89b43e261a8a7c273004f4e2c0e70b029",
+    "requirements_locks": {
+      "comfy": "e6e9f858e082845ba799172149c6db40a18ab0e648ac704960ea4322d422ab7e"
+    },
+    "retained_copy_basis": "root allocation counting links; conservative, excludes external cache/temp",
     "retained_working_copy_sample_bytes": null,
-    "locations": null
+    "run_attempt": "1",
+    "run_id": "47972179534",
+    "sample_interval_seconds": 5,
+    "samples": 24,
+    "schema": "astrid.engine-install-measurement.v1",
+    "source_commit": "e1577610824d2c6b1406058c9fc0bca150f49c08",
+    "source_pins": [
+      {
+        "name": "comfyui",
+        "pin": {
+          "repository": "https://github.com/Comfy-Org/ComfyUI.git",
+          "revision": "6bfaacc67c2103481e5f0c84d75257cd0581d86a"
+        },
+        "relative_path": "runtime/ComfyUI"
+      },
+      {
+        "name": "vibecomfy",
+        "pin": {
+          "repository": "https://github.com/banodoco/VibeComfy.git",
+          "revision": "9d176376d809e08d4208d1521c205dc69696c92f"
+        },
+        "relative_path": "runtime/vibecomfy"
+      },
+      {
+        "name": "h3-motion-context",
+        "pin": {
+          "repository": "https://github.com/seitanism/ComfyUI-H3-Motion-Context-MultiRef.git",
+          "revision": "361624fb406b63eb6694442eac6c895fc1533a70"
+        },
+        "relative_path": "runtime/ComfyUI/custom_nodes/ComfyUI-H3-Motion-Context-MultiRef"
+      },
+      {
+        "name": "videohelpersuite",
+        "pin": {
+          "repository": "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git",
+          "revision": "4ee72c065db22c9d96c2427954dc69e7b908444b"
+        },
+        "relative_path": "runtime/ComfyUI/custom_nodes/ComfyUI-VideoHelperSuite"
+      },
+      {
+        "name": "comfyui-hunyuanvideo-foley",
+        "pin": {
+          "repository": "https://github.com/BobRandomNumber/ComfyUI-HunyuanVideo_Foley.git",
+          "revision": "b94f7aca877ff2be5bc264b057abee3dac682c1b"
+        },
+        "relative_path": "runtime/ComfyUI/custom_nodes/ComfyUI-HunyuanVideo_Foley"
+      },
+      {
+        "name": "comfyui-qwentts",
+        "pin": {
+          "repository": "https://github.com/1038lab/ComfyUI-QwenTTS.git",
+          "revision": "d8122a8ba835b65fd65c113d2b273b1ad1579293"
+        },
+        "relative_path": "runtime/ComfyUI/custom_nodes/ComfyUI-QwenTTS"
+      },
+      {
+        "name": "comfyui-whisper",
+        "pin": {
+          "repository": "https://github.com/yuvraj108c/ComfyUI-Whisper.git",
+          "revision": "006a709848259ed3d69e2f9fcfd7a75f6c860ddd"
+        },
+        "relative_path": "runtime/ComfyUI/custom_nodes/ComfyUI-Whisper"
+      }
+    ],
+    "status": "failed",
+    "unpack_basis": "sampled allocated source checkout excluding git plus uv cache, counting hardlinks; not physical aggregate",
+    "unpack_bytes": 7606501376,
+    "workflow_commit": "12c2029dc0a2777390807394ab0444e3b48dce64",
+    "measured_seconds": null
   },
   "collection_requirements": [
     "Run the real local install command from the exact pinned Agent source with a supported interpreter and installed dependencies, on a fresh isolated runner account/engine root. Do not select a provider or GPU or use a sanity-command substitution. Confirm the dry-run plan resolves the production recipe and the real CLI entrypoint; save the plan, install output, exit code and exact install receipt.",
@@ -48,8 +230,127 @@
     "Until complete evidence is accepted, retain _LINUX_MANAGED_MEASUREMENT = None and the unmeasured refusal. Do not substitute the 10 GiB policy floor, the nominal hosted-runner free space, or a fixture profile."
   ],
   "claims_left": [
-    "hosted real CPU install and observations",
-    "source-owned measured offer and exact hosted dry-run proof",
+    "Orchestrator disposition of partial source/environment observations versus complete install requirement; source-owned measured offer and exact dry-run proof remain unqualified",
     "ER-L4 Linux journey to an image remains deferred to Plan 124 Q2"
-  ]
+  ],
+  "plan_base_commit": "54c0a55a1b8057b4a923721493b91d4c16f3d0cc",
+  "install_receipt": {
+    "completed_at": "2026-12-08T02:39:24.523212+00:00",
+    "engine": "comfyui",
+    "error_code": "endpoint_unhealthy",
+    "failed_step_id": null,
+    "health": null,
+    "models": [],
+    "models_lock_sha256": "e35d5189557b8fe09b54a218b69666a74c678182ea31344245726581130595ff",
+    "models_root": null,
+    "placement": "local",
+    "platform": "linux-x86_64-cu130",
+    "qualified": false,
+    "receipt_id": "ff41aaada791483482911d2e6e3000da",
+    "recipe_sha256": "167bc12c03d434253feb4508264a7ee89b43e261a8a7c273004f4e2c0e70b029",
+    "requirements_locks": {
+      "comfy": "e6e9f858e082845ba799172149c6db40a18ab0e648ac704960ea4322d422ab7e"
+    },
+    "root": "/home/runner/work/_temp/er-l4a-engine",
+    "schema": "astrid.engine-install.v1",
+    "source_commits": {
+      "comfyui": "6bfaacc67c2103481e5f0c84d75257cd0581d86a",
+      "comfyui-hunyuanvideo-foley": "b94f7aca877ff2be5bc264b057abee3dac682c1b",
+      "comfyui-qwentts": "d8122a8ba835b65fd65c113d2b273b1ad1579293",
+      "comfyui-whisper": "006a709848259ed3d69e2f9fcfd7a75f6c860ddd",
+      "h3-motion-context": "361624fb406b63eb6694442eac6c895fc1533a70",
+      "vibecomfy": "9d176376d809e08d4208d1521c205dc69696c92f",
+      "videohelpersuite": "4ee72c065db22c9d96c2427954dc69e7b908444b"
+    },
+    "started_at": "2026-12-08T02:37:29.928085+00:00",
+    "status": "failed",
+    "steps": [
+      {
+        "action": "executed",
+        "facts": {
+          "commit": "6bfaacc67c2103481e5f0c84d75257cd0581d86a"
+        },
+        "id": "source:comfyui",
+        "kind": "source",
+        "validation": "passed"
+      },
+      {
+        "action": "executed",
+        "facts": {
+          "commit": "9d176376d809e08d4208d1521c205dc69696c92f"
+        },
+        "id": "source:vibecomfy",
+        "kind": "source",
+        "validation": "passed"
+      },
+      {
+        "action": "executed",
+        "facts": {
+          "commit": "361624fb406b63eb6694442eac6c895fc1533a70"
+        },
+        "id": "source:h3-motion-context",
+        "kind": "source",
+        "validation": "passed"
+      },
+      {
+        "action": "executed",
+        "facts": {
+          "commit": "4ee72c065db22c9d96c2427954dc69e7b908444b"
+        },
+        "id": "source:videohelpersuite",
+        "kind": "source",
+        "validation": "passed"
+      },
+      {
+        "action": "executed",
+        "facts": {
+          "commit": "b94f7aca877ff2be5bc264b057abee3dac682c1b"
+        },
+        "id": "source:comfyui-hunyuanvideo-foley",
+        "kind": "source",
+        "validation": "passed"
+      },
+      {
+        "action": "executed",
+        "facts": {
+          "commit": "d8122a8ba835b65fd65c113d2b273b1ad1579293"
+        },
+        "id": "source:comfyui-qwentts",
+        "kind": "source",
+        "validation": "passed"
+      },
+      {
+        "action": "executed",
+        "facts": {
+          "commit": "006a709848259ed3d69e2f9fcfd7a75f6c860ddd"
+        },
+        "id": "source:comfyui-whisper",
+        "kind": "source",
+        "validation": "passed"
+      },
+      {
+        "action": "executed",
+        "facts": {
+          "requirements_lock_sha256": "e6e9f858e082845ba799172149c6db40a18ab0e648ac704960ea4322d422ab7e"
+        },
+        "id": "environment:comfy",
+        "kind": "environment",
+        "validation": "passed"
+      },
+      {
+        "action": "executed",
+        "facts": {
+          "error_code": "endpoint_unhealthy",
+          "reason": "owned engine exited before readiness"
+        },
+        "id": "start",
+        "kind": "start",
+        "validation": "failed"
+      }
+    ]
+  },
+  "excluded_run": {
+    "run_id": 47968311944,
+    "reason": "Harness fault before download (missing pinned Runtime prerequisite); not a measurement."
+  }
 }
