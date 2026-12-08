@@ -127,19 +127,26 @@ class TimelineClipView:
 def _exclude_source_tracks(payload: dict[str, Any]) -> None:
     """Keep only rendering material in a detached render payload."""
     from .effective_status import effective_status
-    from .status_vocabulary import load_status_vocabulary
+    from .status_vocabulary import _CUSTOM_ID, load_status_vocabulary
 
     tracks = payload.get("tracks", [])
     clips = payload.get("clips", [])
     if not isinstance(tracks, list) or not isinstance(clips, list):
         return
-    vocabulary = load_status_vocabulary(payload.get("meta"))
+    # Export and App Output only use the same portable, document-local registry.
+    # An installed pack cannot grant rendering permission without a declaration
+    # in the timeline's meta.astrid.statuses.
+    vocabulary = load_status_vocabulary(payload.get("meta"), packs=())
 
     def renders(row: Mapping[str, Any], track: Mapping[str, Any] | None = None) -> bool:
         status = effective_status(row, track)
-        if not isinstance(status, str) or status not in vocabulary:
-            raise ValueError(f"unknown status {status!r}; allowed: {', '.join(sorted(vocabulary))}")
-        return vocabulary[status].renders
+        if isinstance(status, str):
+            if status in vocabulary:
+                return vocabulary[status].renders
+            if _CUSTOM_ID.fullmatch(status):
+                # Valid but undeclared custom statuses are not rendering material.
+                return False
+        raise ValueError(f"unknown status {status!r}; allowed: {', '.join(sorted(vocabulary))}")
 
     for row in (*tracks, *clips):
         if isinstance(row, Mapping) and "role" in row:
