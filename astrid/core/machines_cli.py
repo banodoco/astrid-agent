@@ -418,7 +418,10 @@ def _claim(*, gpu_types: list[str], datacenter: str | None, max_usd: float, max_
         if ceiling is None:
             ceiling = (description.get("offer") or {}).get("hourly_usd")
             if ceiling is None:
-                raise ValueError("no current hourly quote; supply --max-hourly-usd to approve waiting for capacity")
+                raise ValueError(
+                    "no current hourly quote: add --max-hourly-usd with the most you will pay per hour "
+                    "while waiting for capacity, for example "
+                    f"`astrid machines claim --max-usd {cap:g} --max-hourly-usd 1.5`")
         ceiling = _number(ceiling, "hourly USD ceiling")
         seconds = _duration_seconds(for_duration) if for_duration else float(preferences.idle_timeout_seconds)
         if seconds <= 0:

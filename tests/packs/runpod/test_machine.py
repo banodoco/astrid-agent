@@ -2162,6 +2162,16 @@ def test_machine_claim_refuses_missing_paid_consent_or_stockless_missing_ceiling
     assert "--max-hourly-usd" in capsys.readouterr().out and not rows
 
 
+def test_machine_claim_without_a_quote_names_the_hourly_flag_with_an_example(monkeypatch, capsys):
+    cli, saved, rows, calls, describe, claim = _claim_cli_case(monkeypatch)
+    stockless = lambda **kwargs: {"waiting_policy": {"preferences": saved}}
+    assert cli.main(["claim", "--max-usd", "3", "--consent", "paid", "--json"], claim=claim, describe=stockless) == 2
+    out = capsys.readouterr().out
+    assert "no current hourly quote: add --max-hourly-usd" in out
+    assert "`astrid machines claim --max-usd 3 --max-hourly-usd 1.5`" in out
+    assert not rows and all(name != "claim" for name, _ in calls)
+
+
 def test_machine_claim_stockless_policy_and_cap_shortens_retention(monkeypatch, capsys):
     cli, saved, rows, calls, describe, claim = _claim_cli_case(monkeypatch)
     stockless = lambda **kwargs: {"waiting_policy": {"preferences": saved}, "availability": {"reason": "stock_unavailable"}}
