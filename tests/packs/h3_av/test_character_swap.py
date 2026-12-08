@@ -505,7 +505,7 @@ def test_silent_timeline_source_does_not_claim_an_audio_baseline(monkeypatch, tm
     raw["media"][0]["edit"].append({
         "stream": "audio", "during": [0, 1], "action": "preserve",
     })
-    with pytest.raises(prepare_module.PreparationError, match="preservation requires an authoritative audio baseline"):
+    with pytest.raises(prepare_module.PreparationError, match="audio preserve edit has no source audio coverage"):
         prepare_module.prepare_request(normalize_request(raw), asset_map=asset_map)
 
 

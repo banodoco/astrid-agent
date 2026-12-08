@@ -119,9 +119,10 @@ verified file; an existing track of the wrong kind refuses.
   without `hold` a video or audio file plays its verified duration.
   `.trim(in, out)` then sets the source window.
 - **`t.add_text(text, at=, hold=, track="titles", id=)`**: plain text at `at`
-  timeline seconds for `hold` seconds. A missing track is created as a
-  picture track; an existing track is used where it is, never moved. It takes
-  no position or style arguments. Give it an `id` and adjust it with `t.clip(id)`.
+  timeline seconds for `hold` seconds. A missing track is created above
+  the top picture track, so the text paints over the picture; an existing
+  track is used where it is, never moved. It takes no position or style
+  arguments. Give it an `id` and adjust it with `t.clip(id)`.
 - **`t.track(id, above=, kind=)`**, **`.rename(label)`**: create a track or
   select the existing one (never a second), optionally place it above another,
   and label it. Moving an existing track is not supported. `kind` is `"visual"` (default) or `"audio"`; `t.track("music",

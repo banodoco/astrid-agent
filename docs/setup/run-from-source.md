@@ -7,7 +7,8 @@ Use absolute paths below. Keep the three checkouts side by side.
 
 Prerequisites: Git, Python 3.11 or newer, FFmpeg on `PATH`, Node.js **20.19.4**
 (with npm **10.8.2**, which that Node release bundles) for the Remotion renderer,
-and a headless Chrome or `chrome-headless-shell` binary.
+a headless Chrome or `chrome-headless-shell` binary, and Bun **1.3.14** (the chat
+service runs on it).
 
 ## 1. Install one Python environment
 
@@ -48,6 +49,12 @@ export PYTHONPATH="$ASTRID_CHECKOUT:$RUNTIME_CHECKOUT"
 export DATA=$HOME/astrid-scratch        # disposable; any empty path
 mkdir -p "$DATA"
 
+# The Runtime starts the agent's services (the pack host and chat) only from a
+# declaration named in the manifest. Without it the chat panel reports that
+# chat is not running.
+python -m astrid.services declare --source-checkout "$ASTRID_CHECKOUT" \
+  --data-root "$DATA" --bun "$(command -v bun)" > "$DATA/services.json"
+
 python - <<'PY'
 import json, os
 from pathlib import Path
@@ -57,6 +64,7 @@ data = Path(os.environ["DATA"])
     "source_checkout": os.environ["ASTRID_CHECKOUT"],
     "runtime_checkout": os.environ["RUNTIME_CHECKOUT"],
     "runtime_environment": os.environ["VIRTUAL_ENV"],
+    "service_declaration": str(data / "services.json"),
 }, indent=2) + "\n", encoding="utf-8")
 PY
 
@@ -101,17 +109,25 @@ exist in a source setup; use `python -m astrid` in their place.
 
 ## 5. Run the editor from source
 
-Chat is off by default in a source editor; `--acp` turns it on.
+Chat needs no editor flag: the Runtime from step 3 starts it. Once `run` is up,
+`$DATA/runtime/chat.json` appears within a few seconds. If you started the
+Runtime without the declaration, add it to the manifest as in step 3, then
+restart the Runtime.
 
 ```sh
 cd astrid-app
 export PATH=/absolute/path/to/node-20.19.4/bin:$PATH
 npx -y npm@11 ci
-ASTRID_RUNTIME_PYTHON="$VIRTUAL_ENV/bin/python" npm run dev:local -- \
-  --data-root "$DATA" --runtime "$RUNTIME_CHECKOUT" --astrid "$ASTRID_CHECKOUT" --acp
+ASTRID_APP_LOOPBACK_ORIGIN=off ASTRID_RUNTIME_PYTHON="$VIRTUAL_ENV/bin/python" \
+  npm run dev:local -- \
+  --data-root "$DATA" --runtime "$RUNTIME_CHECKOUT" --astrid "$ASTRID_CHECKOUT"
 ```
+
+`ASTRID_APP_LOOPBACK_ORIGIN=off` matches the Runtime's `--hosted-origin off` from
+step 3. Without it the launcher stops with "Astrid's engine is running without a
+door for https://astrid.haus".
 
 `npm ci` may warn that some install scripts were not run. The editor still works.
 Open `http://127.0.0.1:5180/tools/video-editor?connect=1` and confirm it shows
 Connected. For one timeline, add `&project=<project-id>&timeline=<timeline>`.
-Without `--acp`, the chat panel reports that chat is not running.
+If the chat panel says chat is not running, check that `$DATA/runtime/chat.json` exists.
