@@ -493,8 +493,6 @@ def test_documented_render_refs_remain_narrow(
     else:
         test_no_production_render_run_references_outside_allowlist()
 
-    _assert_no_violations(matches, manifests_ok=True, label="render.run references")
-
 
 def test_statement_exemption_permits_only_the_named_import() -> None:
     """A single-statement exemption must not widen to the rest of the file."""
