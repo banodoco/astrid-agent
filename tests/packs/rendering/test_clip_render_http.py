@@ -1,0 +1,127 @@
+"""CR-3d joined proof: App-shaped HTTP through actual clip host claims.
+
+Run against the Runtime CR-3d tip. The unchanged runtime.lock.json remains the
+orchestrator's integration pin, so the two-tip hosted run is a joined claim.
+"""
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import runtime_protocol
+
+from runtime_protocol.daemon import RuntimeDaemon
+from runtime_protocol.door import DoorConfig
+from runtime_protocol.store import RealmStore
+from tests.packs.rendering.test_clip_render import _lease
+from tests.packs.rendering.test_clip_render_host import ClipCase
+from tests.packs.rendering.test_python_element_adapter import pack
+from astrid.packs.rendering.actions.render.task_adapter import CLIP_CHECK_CAPABILITY, CLIP_COPY_CAPABILITY
+
+
+@pytest.fixture
+def clip_http(pack, tmp_path, monkeypatch):
+    # Use the product's actual loopback door and scoped browser credential.
+    monkeypatch.syspath_prepend(str(Path(runtime_protocol.__file__).resolve().parents[1] / "tests"))
+    from door_helpers import HOSTED, DoorWorld
+
+    root = tmp_path / "http-realm"
+    RealmStore.initialize(root).close()
+    credential = tmp_path / "product.json"
+    daemon = RuntimeDaemon(root, support_root=tmp_path / "support", authoring_profile="astrid",
+                           door=DoorConfig(origin=HOSTED, port=0, credential_file=credential)).start()
+    world = DoorWorld(tmp_path, daemon, credential)
+    try:
+        world.provision()
+        case = ClipCase(daemon.service, pack, tmp_path, monkeypatch)
+
+        def request(key="render", *, body=None, lookup=False):
+            value = body if body is not None else {"project": case.project, "revision": case.revision, "clip": "clip-1"}
+            return world.call("/api/runtime/v1/clip-renders" + ("/lookup" if lookup else ""), "POST",
+                headers={"Content-Type": "application/json", "Idempotency-Key": key}, body=json.dumps(value).encode())
+
+        def ok(key="render", *, lookup=False):
+            reply = request(key, lookup=lookup)
+            assert reply.status == 200, reply.body
+            value = reply.json()
+            assert value["receipt"]["command_kind"] == "task.create"
+            return value["data"]
+
+        yield SimpleNamespace(case=case, world=world, request=request, ok=ok)
+    finally:
+        daemon.stop()
+
+
+def test_http_clip_request_runs_shared_check_copy_and_returns_managed_objects(clip_http):
+    world, case = clip_http, clip_http.case
+    pending = world.ok()
+    assert pending["phase"] == "check" and pending["task"]["state"] == "queued"
+    values = pending["task"]["spec"]["spec"]["inputs"]
+    assert "timeline_snapshot" not in values
+    assert values["timeline_snapshot_ref"]["source_kind"] == "revision"
+    assert values["timeline_authority"]["parent_revision_id"] == "revision-1"
+    assert "renderer_pack_digest" in values
+    assert world.ok()["task"]["task_id"] == pending["task"]["task_id"]
+    case.run(CLIP_CHECK_CAPABILITY)
+    queued = world.ok()
+    assert queued["phase"] == "copy" and queued["copy"] is None
+    assert world.ok()["task"]["task_id"] == queued["task"]["task_id"]
+    case.run(CLIP_COPY_CAPABILITY)
+    finished = world.ok()
+    assert finished["phase"] == "complete" and finished["copy"]["current"] is True
+    assert finished["task"]["task_id"] == queued["task"]["task_id"]
+    for port, output in finished["copy"]["outputs"].items():
+        assert port in {"clip_copy", "contact_sheet"}
+        assert output["task_id"] == queued["task"]["task_id"]
+        assert output["attempt_id"] == finished["copy"]["attempt_id"]
+        assert "path" not in output
+        read = world.world.call("/api/runtime/v1/objects/" + output["object_id"])
+        assert read.status == 200 and len(read.body) == output["size"]
+    assert case.service.store.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 2
+
+
+def test_http_missing_stale_revision_and_caller_authority_are_refused(clip_http):
+    world, case = clip_http, clip_http.case
+    selector = {"project": case.project, "revision": "revision-1", "clip": "clip-1"}
+    for body, status in (({"project": case.project, "clip": "clip-1"}, 422),
+                         ({**selector, "revision": "missing"}, 404)):
+        reply = world.request(body=body)
+        assert reply.status == status, reply.body
+    for field in ("timeline_snapshot", "timeline_snapshot_ref", "timeline_authority", "renderer_pack_digest",
+                  "expected_identity", "current", "inputs"):
+        reply = world.request(body={**selector, field: "forged"})
+        assert reply.status == 422, reply.body
+    case.publish("revision-2")
+    stale = world.request(body=selector)
+    assert stale.status == 409, stale.body
+    other = case.service.create_project({"slug": "other", "name": "Other"}, idempotency_key="other")
+    foreign = world.request(body={**selector, "project": other["id"], "revision": "revision-2"})
+    assert foreign.status == 404, foreign.body
+    assert case.service.store.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
+
+
+def test_http_newer_admission_fences_late_copy_after_newer_failure(clip_http):
+    world, case = clip_http, clip_http.case
+    world.ok("old")
+    case.run(CLIP_CHECK_CAPABILITY)
+    world.ok("old")
+    late = case.claim(CLIP_COPY_CAPABILITY)
+    _, late_outputs = case.execute(late)
+    case.config["clips"][0]["params"]["size"] = 21
+    case.publish("revision-2")
+    world.ok("new")
+    checking = case.claim(CLIP_CHECK_CAPABILITY, worker="worker-b")
+    _, checked_outputs = case.execute(checking)
+    case.settle(checking, checked_outputs)
+    newer = world.ok("new")
+    assert newer["phase"] == "copy"
+    failed = case.claim(CLIP_COPY_CAPABILITY, worker="worker-b")
+    case.service.fail_attempt(failed["attempt_id"], {**_lease(failed),
+        "error": {"code": "executor_failed", "message": "fixture failure"}}, idempotency_key="fail-new")
+    case.settle(late, late_outputs)
+    assert world.ok("new")["task"]["state"] == "failed"
+    world.ok("lookup", lookup=True)
+    case.run(CLIP_CHECK_CAPABILITY)
+    found = world.ok("lookup", lookup=True)
+    assert found["phase"] == "complete" and found["copy"] is None
