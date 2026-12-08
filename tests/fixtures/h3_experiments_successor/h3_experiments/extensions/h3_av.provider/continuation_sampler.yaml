@@ -1,0 +1,145 @@
+{
+  "api": 1,
+  "version": "0.1.0",
+  "summary": "Beta — Continuation Sampler",
+  "example": "See the Continuation Sampler section in docs/SKILL.md.",
+  "effects": "none",
+  "status": "experimental",
+  "sockets": [],
+  "nodes": [
+    {
+      "repository": "https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment.git",
+      "commit": "14cc4824d965f7c900b427b4d2d0241c8e7df58c",
+      "classes": [
+        "H3ExperimentsContinuationSampler"
+      ]
+    }
+  ],
+  "ports": {
+    "noise": "NOISE",
+    "guider": "GUIDER",
+    "sampler": "SAMPLER",
+    "sigmas": "SIGMAS",
+    "latent_image": "LATENT",
+    "cycles": "INT",
+    "context_frames": "INT",
+    "mask_playback": "STRING",
+    "save_checkpoints": "BOOLEAN",
+    "full_sequence": "LATENT",
+    "report": "STRING"
+  },
+  "parameters_schema": {
+    "type": "object",
+    "properties": {
+      "cycles": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 1000,
+        "default": 2
+      },
+      "context_frames": {
+        "type": "integer",
+        "minimum": 39,
+        "maximum": 9999,
+        "default": 39
+      },
+      "mask_playback": {
+        "type": "string",
+        "enum": [
+          "loop",
+          "hold"
+        ],
+        "default": "loop"
+      },
+      "save_checkpoints": {
+        "type": "boolean",
+        "const": false,
+        "default": false
+      }
+    },
+    "additionalProperties": false
+  },
+  "clocks": {},
+  "footprint": {
+    "writes": [],
+    "requirements": [],
+    "refuses": [],
+    "cost": 0,
+    "node_classes": [
+      "H3ExperimentsContinuationSampler"
+    ],
+    "noise_mask": false
+  },
+  "dependencies": [],
+  "capabilities": {
+    "h3_experiments.continuation_sampler": {
+      "family": "Process",
+      "shared_fields": {},
+      "params": {
+        "cycles": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000,
+          "default": 2
+        },
+        "context_frames": {
+          "type": "integer",
+          "minimum": 39,
+          "maximum": 9999,
+          "default": 39
+        },
+        "mask_playback": {
+          "type": "string",
+          "enum": [
+            "loop",
+            "hold"
+          ],
+          "default": "loop"
+        },
+        "save_checkpoints": {
+          "type": "boolean",
+          "const": false,
+          "default": false
+        }
+      },
+      "limits": {
+        "reason": "Continuation Sampler requires an admitted Regional Attention or Regional Interaction guider, a wrapped sampler, native joint AV latents, a schedule ending at zero and a verified cycles arrangement with length/time map and per-cycle seed receipt. Neither regional guider is admitted. Later cycles directly construct a joint noise_mask in carry_prefix, contrary to H3's sole-writer contract; https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/continuation.py#L182-L195. Upstream checkpoint saving defaults to true; no executable loop or explicit false checkpoint binding has been proved. Refuse before claim, with no checkpoint, resume or other file output. https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/continuation.py#L280-L320 https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/continuation.py#L330-L378",
+        "source_footprint": "wrapper:PREPARE_SAMPLING/h3_continuation_prepare and object_patch:diffusion_model.preprocess_text_embeds during preparation; wrapper:DIFFUSION_MODEL/h3_continuation_clock for subsequent windows, removed at cleanup. carry_prefix also directly constructs noise_mask on subsequent cycles (forbidden for an H3 provider); https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/continuation.py#L182-L195. https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/continuation.py#L73-L146 https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/continuation.py#L340-L359",
+        "required_regional_guider": [
+          "h3_experiments.regional_attention_guider",
+          "h3_experiments.regional_interaction_guider"
+        ],
+        "source_arrangement": "Source windows have W=5+17*n frames; context C snaps to 39+51*k within W-1. For N cycles without resume, total frames W+(N-1)*(W-C); window i starts at i*(W-C), with protected C-frame prefix for i>0. This is a source formula, not a compiled time map or receipt. https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/continuation.py#L45-L56 https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/continuation.py#L330-L369",
+        "source_seed_rule": "Cycle i seed is (initial seed+i) modulo 2**64, zero-based; source retains last_seed. No observed per-cycle seed receipt. https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/continuation.py#L341-L369",
+        "checkpoint_policy": "No checkpoint prefix or resume_state exposed; save_checkpoints must be false if a future lowering is admitted. Source defaults true and can write files at output_path/save_state. https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/continuation.py#L213-L248 https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/continuation.py#L292-L315 https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/continuation.py#L366-L378",
+        "live_only": "Native PackedLayout, joint AV shape, schedule and protected-prefix equality, actual seed receipts, clock map and file-write isolation. No live execution.",
+        "admitted_footprint": "No writes, no evaluations and no execution are claimed; source surfaces above are prospective only.",
+        "representation": "Unavailable capability metadata only (Option B, orchestrator ruling https://github.com/banodoco/astrid-dev/issues/2825#issuecomment-7483620151). No loop socket is exposed, no executable arrangement or length/time_map is declared, and the source-specific admit rule refuses before claim."
+      },
+      "conflicts": [],
+      "node_requirements": [],
+      "status": "unavailable",
+      "source_kind": "node_schema",
+      "source_ref": "https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/continuation.py#L280-L378",
+      "footprint": {
+        "writes": [],
+        "requirements": [],
+        "refuses": [],
+        "cost": 0,
+        "node_classes": [],
+        "noise_mask": false
+      }
+    }
+  },
+  "actions": [],
+  "admit": "admit_u5.py:admit_continuation_sampler",
+  "intent": {
+    "line": "Beta — Continuation Sampler",
+    "choose_when": "Choose when one generation window should repeatedly extend using protected AV history and advancing the mask and position clocks.",
+    "gives_up": "Continuation Sampler requires an admitted Regional Attention or Regional Interaction guider, a wrapped sampler, native joint AV latents, a schedule ending at zero and a verified cycles arrangement with length/time map and per-cycle seed receipt. Neither regional guider is admitted. Later cycles directly construct a joint noise_mask in carry_prefix, contrary to H3's sole-writer contract; https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/continuation.py#L182-L195. Upstream checkpoint saving defaults to true; no executable loop or explicit false checkpoint binding has been proved. Refuse before claim, with no checkpoint, resume or other file output. https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/continuation.py#L280-L320 https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/continuation.py#L330-L378"
+  },
+  "templates": [
+    "docs/templates/steer-regional-shot.md"
+  ],
+  "skill_section": "docs/SKILL.md#continuation-sampler"
+}

@@ -150,9 +150,9 @@ def _compute_extension_facts(registry: Any) -> tuple[Mapping[str, Mapping[str, A
 
     Listing, a sidecar digest and a PIN alone confer no admission. The existing
     group transaction is the authority for source and definition identity.
-    Nothing here imports or runs contribution code. The optional paired result
-    carries metadata from the same admission pass without changing facts rows
-    or the mapping returned to existing callers.
+    Nothing here imports or runs contribution code. Facts label active rows
+    stable and preserve experimental/deprecated status for consumer filtering.
+    The optional paired metadata comes from the same admission pass.
     """
     import hashlib
     import re
@@ -165,7 +165,7 @@ def _compute_extension_facts(registry: Any) -> tuple[Mapping[str, Mapping[str, A
     candidates: dict[Path, list[Any]] = {}
     registry.load()
     for point in registry.points():
-        for contribution in registry.contributions(point.id):
+        for contribution in registry.contributions(point.id, include_experimental=True):
             if contribution.scope != "built-in":
                 candidates.setdefault(contribution.path.parents[2], []).append(contribution)
 
@@ -232,7 +232,8 @@ def _compute_extension_facts(registry: Any) -> tuple[Mapping[str, Mapping[str, A
                     "action_outputs": MappingProxyType(action_outputs),
                 })
                 for contribution in current:
-                    result[contribution.id] = row
+                    status = "stable" if contribution.status == "active" else contribution.status
+                    result[contribution.id] = MappingProxyType({**row, "status": status})
                     metadata[contribution.id] = _freeze_extension_metadata({
                         "point": contribution.point,
                         "api": contribution.api,

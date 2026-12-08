@@ -89,6 +89,8 @@ _IMAGE_CLI_FEATURES: tuple[str, ...] = (
     "upscale_factor",
     "target_resolution",
     "noise_scale",
+    "prompt_mode",
+    "extra_refs",
 )
 
 _IMAGE_ARGV_FLAG_NAMES: tuple[str, ...] = (
@@ -96,11 +98,15 @@ _IMAGE_ARGV_FLAG_NAMES: tuple[str, ...] = (
     "prompt",
     "prompts_file",
     "model",
+    "codex_model",
+    "reasoning",
     "image_ref",
     "mask_ref",
     "execution",
     "style_ref",
     "brand_ref",
+    "prompt_mode",
+    "extra_refs",
     "count",
     "seed",
     "negative_prompt",
@@ -143,6 +149,7 @@ def _build_requested_params(
         prompt_text=prompt_text,
         prompt_entry=prompt_entry,
         cli_features=_IMAGE_CLI_FEATURES,
+        feature_transforms={"extra_refs": json.loads},
     )
 
 
@@ -253,6 +260,8 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         help="Model ID from the registry (e.g. 'z-image', 'flux-dev').",
     )
+    p.add_argument("--codex-model", default=None)
+    p.add_argument("--reasoning", choices=("low", "medium", "high", "xhigh"), default="high")
     p.add_argument(
         "--image-ref",
         dest="image_ref",
@@ -267,6 +276,8 @@ def build_parser() -> argparse.ArgumentParser:
     for index in range(16):
         p.add_argument(f"--image-ref-{index:02d}", dest=f"image_ref_{index:02d}", default=None)
     p.add_argument("--brand-ref", help="Additional Codex brand reference image.")
+    p.add_argument("--prompt-mode", choices=("agent", "verbatim"), default=None)
+    p.add_argument("--extra-refs", default=None, help=argparse.SUPPRESS)
     p.add_argument(
         "--mask-ref",
         dest="mask_ref",
@@ -325,6 +336,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=300,
         help="Codex per-image timeout seconds (default 300).",
+    )
+    p.add_argument(
+        "--diagnostics-retention-seconds",
+        type=int,
+        default=None,
+        help="Codex diagnostics managed-output retention in seconds (default 900).",
     )
     p.add_argument(
         "--strength",
@@ -673,6 +690,10 @@ def generate_core(
                 entry.id,
                 requested_params,
             )
+            if args.execution == CODEX_BACKEND_ID:
+                for control in ("prompt_mode", "extra_refs"):
+                    if control in requested_params:
+                        params[control] = requested_params[control]
             warnings.extend(extra_warns)
             dropped_features.extend(extra_drops)
             requested_seed = params.get("seed", args.seed)
@@ -689,6 +710,10 @@ def generate_core(
                 entry.id,
                 requested_params,
             )
+            if args.execution == CODEX_BACKEND_ID:
+                for control in ("prompt_mode", "extra_refs"):
+                    if control in requested_params:
+                        params[control] = requested_params[control]
             warnings.extend(extra_warns)
             dropped_features.extend(extra_drops)
             requested_seed = args.seed
@@ -713,6 +738,10 @@ def generate_core(
             params["loras"] = loras_parsed
         if args.execution == CODEX_BACKEND_ID:
             params["timeout"] = args.timeout
+            params["reasoning"] = args.reasoning
+            params["diagnostics_retention_seconds"] = args.diagnostics_retention_seconds
+            if args.codex_model:
+                params["model"] = args.codex_model
             for reference_key in ("style_ref", "brand_ref"):
                 if getattr(args, reference_key, None):
                     params[reference_key] = getattr(args, reference_key)
@@ -749,7 +778,7 @@ def generate_core(
             generated_paths.extend(result.image_paths)
 
             # Convert GenerationResult to manifest output dicts
-            for img_path in result.image_paths:
+            for image_index, img_path in enumerate(result.image_paths):
                 rel = str(img_path.relative_to(out))
                 # Embed Astrid metadata as astrid_* tEXt chunks (PR-017).
                 _embed_fields: dict[str, str] = {
@@ -788,6 +817,8 @@ def generate_core(
                     "content_hash": content_hash,
                     "bytes": img_path.stat().st_size,
                 }
+                if image_index < len(result.output_metadata):
+                    output_entry.update(result.output_metadata[image_index])
                 all_outputs.append(output_entry)
 
             final_seed = result.seed_used
@@ -835,6 +866,8 @@ def generate_core(
                     manifest_path = out / "manifest.json"
                     if loras_parsed:
                         manifest["loras"] = loras_parsed
+                    if result.backend_metadata:
+                        manifest["backend_metadata"] = result.backend_metadata
                     # Route output metadata through the shared contract.
                     manifest["outputs"] = complete_output_metadata(
                         manifest["outputs"], root_dir=out,
@@ -883,6 +916,8 @@ def generate_core(
     manifest_path = out / "manifest.json"
     if loras_parsed:
         manifest["loras"] = loras_parsed
+    if result.backend_metadata:
+        manifest["backend_metadata"] = result.backend_metadata
     # Route output metadata through the shared contract.
     manifest["outputs"] = complete_output_metadata(
         manifest["outputs"], root_dir=out,
@@ -942,6 +977,12 @@ def _build_inputs_request(
         val = getattr(args, key, None)
         if val is not None:
             inputs[key] = val
+    if args.execution == CODEX_BACKEND_ID:
+        request["reasoning"] = inputs["reasoning"] = args.reasoning
+        if args.diagnostics_retention_seconds is not None:
+            request["diagnostics_retention_seconds"] = inputs["diagnostics_retention_seconds"] = args.diagnostics_retention_seconds
+        if args.codex_model:
+            request["codex_model"] = inputs["codex_model"] = args.codex_model
     if image_ref_resolved is not None:
         inputs["image_ref_resolved"] = image_ref_resolved
     recipe = getattr(args, "shot_generation_recipe", None)

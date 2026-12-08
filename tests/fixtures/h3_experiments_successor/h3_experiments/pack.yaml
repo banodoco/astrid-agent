@@ -1,0 +1,90 @@
+{
+  "schema_version": 3,
+  "pack_api": "2.0",
+  "id": "h3_experiments",
+  "name": "H3 Experiments",
+  "version": "0.1.0",
+  "status": "experimental",
+  "visibility": "visible",
+  "domain": "generation",
+  "stability": "experimental",
+  "support": "project",
+  "description": "Independent optional H3 steering provider. Four retained U4 classes and four source-pinned, pre-claim-refused U5 classes; no new node installation or live-test claim.",
+  "keywords": [
+    "h3",
+    "steering",
+    "comfyui"
+  ],
+  "permissions": [],
+  "dependencies": {
+    "packs": [
+      "h3_av"
+    ]
+  },
+  "agent": {
+    "purpose": "Discover eight beta H3 experiment contributions and their explicit admission limits.",
+    "do_not_use_for": "Automatic node installation, GPU verification, or claims of exact reference placement.",
+    "normal_entrypoints": []
+  },
+  "documentation": {
+    "kind": "skill",
+    "path": "docs/SKILL.md"
+  },
+  "resources": [
+    {
+      "kind": "documentation",
+      "path": "docs/templates/steer-generated-timeline.md"
+    },
+    {
+      "kind": "profile",
+      "path": "node-source.json"
+    },
+    {
+      "kind": "implementation",
+      "path": "admit.py"
+    },
+    {
+      "kind": "profile",
+      "path": "node-source-u5.json"
+    },
+    {
+      "kind": "implementation",
+      "path": "admit_u5.py"
+    },
+    {
+      "kind": "documentation",
+      "path": "docs/templates/steer-regional-shot.md"
+    }
+  ],
+  "actions": {
+    "mask_profile": {
+      "name": "Mask Profile (unavailable beta)",
+      "version": "0.1.0",
+      "description": "Refuses before execution until the pinned two-mask node and managed output binding are admitted. Produces no output in this candidate.",
+      "invocation": {
+        "kind": "python",
+        "path": "actions/mask_profile.py",
+        "function": "run_mask_profile"
+      },
+      "inputs": [],
+      "outputs": [],
+      "metadata": {
+        "adapter_family": "cpu",
+        "resource_keys": [
+          "cpu"
+        ],
+        "project_scope": "optional"
+      },
+      "resources": [
+        {
+          "kind": "implementation",
+          "path": "admit.py"
+        },
+        {
+          "kind": "implementation",
+          "path": "actions/mask_profile.py"
+        }
+      ]
+    }
+  }
+}

@@ -277,6 +277,7 @@ def assemble_snapshot(
     requirement_conditions: Sequence[str] = (), native_models: Sequence[Mapping[str, Any]] = (),
     native_host_lock_identity: Mapping[str, Any] | None = None,
     native_runtime: Mapping[str, Any] | None = None, native_workflow_sources: Mapping[str, str] | None = None,
+    libraries: Sequence[Mapping[str, Any]] = (),
 ) -> ContributionSnapshot:
     """Admit once before claim; unused providers add no job requirements or cost.
 
@@ -465,7 +466,16 @@ def assemble_snapshot(
                                     else kind in used_kinds)
             if selected_requirement and requirement not in nodes:
                 nodes.append(requirement)
+    if libraries:
+        library_schema = json.loads((Path(__file__).resolve().parents[1] / 'extensions/points/library.schema.json').read_text())
+        validator = jsonschema.Draft202012Validator(library_schema)
+        for library in libraries:
+            try:
+                validator.validate(thaw(library['fields']))
+            except jsonschema.ValidationError as exc:
+                raise ValueError(f"{library['id']}: invalid library metadata: {exc.message}") from None
     document = freeze({'api': API_VERSION, 'capabilities': rows,
+        **({'libraries': sorted(libraries, key=lambda row: row['id'])} if libraries else {}),
         'providers': [{'id': p.id, 'api': p.api, 'provenance': p.provenance, 'fields': p.fields} for p in sorted(inventory.values(), key=lambda p: p.id)],
         'selected': sorted(requested), 'used_kinds': sorted(set(used_kinds)),
         'job_facts': facts, 'requirement_conditions': sorted(set(requirement_conditions)),
@@ -506,6 +516,14 @@ def host_provider_inputs(engine: Any) -> ProviderInputs:
     injected = getattr(engine, 'extension_facts', {})
     if not isinstance(injected, Mapping):
         raise ValueError('engine extension_facts must be a mapping')
+    value = injected.get('h3_av.provider')
+    if value is not None:
+        # An explicit ProviderInputs value injected under the point id still wins.
+        # Hooks load their own pack namespace. Structural conversion avoids requiring
+        # the host and hook to have imported the identical Python module instance.
+        if not all(hasattr(value, field) for field in ProviderInputs.__dataclass_fields__):
+            raise ValueError('h3_av.provider facts must be an explicit ProviderInputs value')
+        return ProviderInputs(**{field: getattr(value, field) for field in ProviderInputs.__dataclass_fields__})
     metadata = getattr(engine, 'extension_metadata', {})
     if not isinstance(metadata, Mapping):
         raise ValueError('engine extension_metadata must be a mapping')
@@ -550,6 +568,39 @@ def host_provider_inputs(engine: Any) -> ProviderInputs:
 
     return ProviderInputs(contributions=tuple(providers), admitted_actions=tuple(sorted(actions)),
                           available_requirements=tuple(sorted(requirements)))
+
+
+def host_library_inputs(engine: Any) -> tuple[Mapping[str, Any], ...]:
+    """Project only admitted data-point libraries, never provider code or files.
+
+    Keep these records separate from socket providers, actions and requirements.
+    The host has already checked current group admission and point compatibility.
+    """
+    facts = getattr(engine, 'extension_facts', {})
+    metadata = getattr(engine, 'extension_metadata', {})
+    if not isinstance(facts, Mapping) or not isinstance(metadata, Mapping):
+        raise ValueError('engine extension facts and metadata must be mappings')
+    libraries = []
+    for identifier in sorted(key for key in facts if isinstance(key, str)):
+        row, details = facts[identifier], metadata.get(identifier)
+        if (not isinstance(row, Mapping) or not isinstance(details, Mapping)
+                or details.get('point') != 'h3_av.library'):
+            continue
+        pack, identity, status = (row.get(name) for name in ('pack_id', 'group_identity', 'status'))
+        version, digest, api, fields = (details.get(name) for name in ('version', 'digest', 'api', 'fields'))
+        if (not QUALIFIED.fullmatch(identifier) or pack != identifier.split('.', 1)[0]
+                or not isinstance(identity, Mapping)
+                or status not in ('stable', 'experimental', 'deprecated')
+                or not isinstance(version, str) or not version
+                or type(api) is not int or api != API_VERSION
+                or not isinstance(digest, str)
+                or re.fullmatch(r'(?:[0-9a-f]{12}|[0-9a-f]{64})', digest) is None
+                or not isinstance(fields, Mapping)):
+            continue
+        libraries.append(freeze({'id': identifier, 'point': details['point'], 'api': api,
+            'status': status, 'provenance': {'pack': pack, 'version': version, 'digest': digest,
+                                            'group_identity': identity}, 'fields': fields}))
+    return tuple(libraries)
 
 
 def job_snapshot_facts(job: Mapping[str, Any]) -> tuple[dict[str, Any], list[str], list[str]]:

@@ -107,6 +107,9 @@ def write_json(path: Path, value: dict) -> None:
 
 
 TERMINAL_STEPS = frozenset({"complete", "rolled_back"})
+# How long a just-started Runtime may take to become ready: the installer, the
+# app updater and `astrid-runtime up/restart` all wait this long.
+RUNTIME_READY_TIMEOUT = 180
 # Timeline history guard layer 1 first ships with release-15 Runtimes.
 HISTORY_GUARD_RELEASE = 15
 
@@ -439,7 +442,7 @@ class Installer:
             with self._phase(f"Starting {version_name(version)}"):
                 self.backend.start(version, self.data)
             with self._phase(f"Checking {version_name(version)} started"):
-                self.backend.verify(version, self.data, realm_id)
+                self.backend.verify(version, self.data, realm_id, timeout=RUNTIME_READY_TIMEOUT)
         elif self.backend.workspace(version, self.data)["realm_id"] != realm_id:
             raise VerificationError("The installed workspace identity changed.")
 
@@ -800,7 +803,7 @@ class Installer:
             self.outcomes["startup"] = "configured; readiness not confirmed"
             install_launcher(self.root)
             self.backend.start(old, self.data)
-            self.backend.verify(old, self.data, realm["realm_id"])
+            self.backend.verify(old, self.data, realm["realm_id"], timeout=RUNTIME_READY_TIMEOUT)
             self.outcomes["startup"] = "running and ready"
             self._sync_skills_for_repair(old)
             self.say("Open https://astrid.haus")
@@ -853,7 +856,8 @@ class Installer:
                         self.backend.start(candidate, data)
                 if self.managed_by != "pinokio":
                     with self._phase(f"Checking {new} started"):
-                        self.backend.verify(candidate, data, selected_realm["realm_id"])
+                        self.backend.verify(candidate, data, selected_realm["realm_id"],
+                                            timeout=RUNTIME_READY_TIMEOUT)
                     self.outcomes["startup"] = "running and ready"
                 elif self.backend.workspace(candidate, data)["realm_id"] != selected_realm["realm_id"]:
                     raise VerificationError("The installed workspace identity changed.")
@@ -918,7 +922,8 @@ class Installer:
                     self.backend.start(candidate_version, self.data)
             if self.managed_by != "pinokio":
                 with self._phase(f"Checking {new} started"):
-                    self.backend.verify(candidate_version, self.data, realm["realm_id"])
+                    self.backend.verify(candidate_version, self.data, realm["realm_id"],
+                                        timeout=RUNTIME_READY_TIMEOUT)
                 self.outcomes["startup"] = "running and ready"
             else:
                 self.outcomes["startup"] = "registered; Pinokio owns startup"

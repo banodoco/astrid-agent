@@ -1606,6 +1606,13 @@ def attach_hooks(entry: Mapping[str, Any], inputs: Mapping[str, Any], job_dir: A
     return {**entry, 'hooks': hooks, 'files': job['files'], 'job_dir': job_dir, 'job_inputs': job['inputs']}
 
 
+def _current_build_registry() -> Any:
+    """The registry scoped to the current synchronous engine preparation call."""
+    from astrid.core.generation.engine_facts import _BUILD_REGISTRY
+
+    return _BUILD_REGISTRY.get()
+
+
 def build_entry(entry: Mapping[str, Any], inputs: Mapping[str, Any], job_dir: Any, *, registry: Any = None,
                 check_runtime: bool = False, publish_source: Any = None,
                 execution_context: Mapping[str, Any] | None = None) -> dict[str, Any] | None:

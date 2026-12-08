@@ -1,0 +1,121 @@
+{
+  "api": 1,
+  "version": "0.1.0",
+  "summary": "Beta — Timeline Forward Offset",
+  "example": "See the Timeline Forward Offset section in docs/SKILL.md.",
+  "effects": "none",
+  "status": "experimental",
+  "sockets": [
+    "model"
+  ],
+  "nodes": [
+    {
+      "repository": "https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment.git",
+      "commit": "14cc4824d965f7c900b427b4d2d0241c8e7df58c",
+      "classes": [
+        "H3ExperimentsGeneratedTimelineOffset"
+      ]
+    }
+  ],
+  "ports": {
+    "model": "MODEL",
+    "forward_seconds": "FLOAT",
+    "MODEL": "MODEL"
+  },
+  "parameters_schema": {
+    "type": "object",
+    "properties": {
+      "forward_seconds": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 15,
+        "default": 5
+      }
+    },
+    "additionalProperties": false
+  },
+  "clocks": {},
+  "footprint": {
+    "writes": [
+      {
+        "surface": "wrapper:diffusion_model/h3_experiments_generated_timeline_offset",
+        "mode": "single",
+        "scope": "global"
+      }
+    ],
+    "requirements": [],
+    "refuses": [],
+    "cost": 0,
+    "node_classes": [
+      "H3ExperimentsGeneratedTimelineOffset"
+    ],
+    "noise_mask": false
+  },
+  "dependencies": [],
+  "capabilities": {
+    "h3_experiments.timeline_offset": {
+      "family": "Process",
+      "shared_fields": {},
+      "params": {
+        "forward_seconds": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 15,
+          "default": 5
+        }
+      },
+      "limits": {
+        "live_only": "Native H3 PackedLayout and prepared AV segments during sampling; clone/shift position IDs for video and audio only; no extra model invocation.",
+        "single_instance": "The source removes an earlier wrapper with the same key before installing its own."
+      },
+      "conflicts": [],
+      "node_requirements": [],
+      "status": "compiles",
+      "source_kind": "node_schema",
+      "source_ref": "https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/timeline/timeline_offset.py#L9-L48",
+      "footprint": {
+        "writes": [],
+        "requirements": [],
+        "refuses": [],
+        "cost": 0,
+        "node_classes": [],
+        "noise_mask": false
+      }
+    }
+  },
+  "actions": [],
+  "admit": "admit.py:admit_timeline_offset",
+  "intent": {
+    "line": "Beta — Timeline Forward Offset",
+    "choose_when": "Choose when generated AV position IDs should be displaced relative to the reference context, without adding or removing frames.",
+    "gives_up": "No frame-count change, exact placement or live-quality claim. CPU graph candidate only; requires the exact source pin and ordinary consent. https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/timeline/timeline_offset.py#L9-L48"
+  },
+  "templates": [
+    "docs/templates/steer-generated-timeline.md"
+  ],
+  "skill_section": "docs/SKILL.md#timeline-forward-offset",
+  "lowerings": [
+    {
+      "id": "apply",
+      "socket": "model",
+      "anchor": "before_sample",
+      "node": {
+        "repository": "https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment.git",
+        "commit": "14cc4824d965f7c900b427b4d2d0241c8e7df58c",
+        "class": "H3ExperimentsGeneratedTimelineOffset"
+      },
+      "inputs": {
+        "model": {
+          "source": "model"
+        },
+        "forward_seconds": {
+          "parameter": "forward_seconds"
+        }
+      },
+      "outputs": [
+        "MODEL"
+      ],
+      "output": "MODEL"
+    }
+  ]
+}

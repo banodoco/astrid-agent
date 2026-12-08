@@ -28,7 +28,7 @@
     "workflow-bundle/workflow.vibe.json": "1dd9598f65ab4279f7b72851d7eb9cfba409fb874f7cbf620c17ce890f98e60b"
   },
   "watermark": {
-    "compilation.json": "b8997a177a7eac504bcefc290771cc792d47eb5b9b161dab4da7aafaa720bd6f",
+    "compilation.json": "bb97ca6c86fd0f5230c897c7c571bafea49e630b005b58b84d21e82dd17a8538",
     "managed-assets.zip": "6b571cbf1ec4e21ca0e552014b0ece71a87082c86975ab4bb2a79f4d0b823229",
     "native-masked-edit-bundle/.workflow.py.vibe.lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "native-masked-edit-bundle/source.json": "7b2369a260e81bb58e97f2d511d645b82e7b31f18abe9b3f18fdf78f3e3741b5",

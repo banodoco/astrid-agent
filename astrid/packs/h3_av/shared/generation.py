@@ -383,7 +383,8 @@ def describe_intent_index(snapshot: Any) -> list[dict[str, Any]]:
                     'Control contributions are unavailable in the native table.', []),
     }
     groups: dict[str, list[dict[str, Any]]] = {}
-    for provider in snapshot.as_dict()['providers']:
+    document = snapshot.as_dict()
+    for provider in document['providers']:
         fields = provider['fields']
         if 'intent' not in fields:
             for kind, row in fields['capabilities'].items():
@@ -405,6 +406,15 @@ def describe_intent_index(snapshot: Any) -> list[dict[str, Any]]:
                     'actions': fields.get('actions', []),
                     'nodes': fields.get('nodes', [])}
             groups.setdefault(intent['line'], []).append(item)
+    for library in document.get('libraries', []):
+        fields = library['fields']
+        intent = fields['intent']
+        item = {'id': library['id'], 'point': library['point'], 'api': library['api'],
+                'status': library['status'], 'choose_when': intent['choose_when'],
+                'gives_up': intent['gives_up'], 'skill_section': fields['skill_section'],
+                'templates': fields['templates'], 'provenance': library['provenance'],
+                'library': fields['entries']}
+        groups.setdefault(intent['line'], []).append(item)
     return [{'intent': line, 'contributions': sorted(items, key=lambda item: item['id'])}
             for line, items in sorted(groups.items())]
 

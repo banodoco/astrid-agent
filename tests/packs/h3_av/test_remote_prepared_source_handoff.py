@@ -330,7 +330,7 @@ def test_restored_controller_snapshot_refuses_different_worker_node_identity(tmp
     claimed = sources[key]
     sources[key] = replace(claimed, **{field: '1' * 40 if field == 'revision' else 'https://example.org/worker.git'})
     worker = SimpleNamespace(**{**vars(controller), 'custom_node_sources': lambda: sources, 'extension_facts': {}})
-    monkeypatch.setattr(host_facts, 'comfyui_facts', lambda: worker)
+    monkeypatch.setattr(host_facts, 'comfyui_facts', lambda registry=None: worker)
     hook = entries.entry_hooks(entries.find_entry('h3'))['build']
     contributions = hook.__globals__['_shared']('contributions')
     monkeypatch.setattr(contributions, 'assemble_snapshot', lambda *a, **k: pytest.fail('worker re-admitted providers'))

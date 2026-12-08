@@ -179,7 +179,7 @@
     },
     {
       "builder": "build_parser",
-      "enum_arg_count": 5,
+      "enum_arg_count": 7,
       "module": "astrid.packs.generation.actions.generate_image.run",
       "path": "astrid/packs/generation/actions/generate_image/run.py",
       "prog": "-c"

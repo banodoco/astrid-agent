@@ -79,8 +79,8 @@ def capture_placement(bundle, owner, clip_id, on, *, ownership):
 
 def placement_create(ctx, command):
     """Image-only expression at an absolute time; the wrapper adds no media semantics."""
-    owner, _ = _owner(ctx, command['select'])
-    _exclusive(ctx, owner)
+    owner_info = _owner(ctx, command['select'])
+    owner = owner_info[0]
     args = command['args']
     _, kind = _verified(ctx, args['media'])
     if kind != 'image':
@@ -95,7 +95,7 @@ def placement_create(ctx, command):
     clip = {'id': args['id'], 'clipType': 'image', 'asset': args['media']['asset'], 'track': lane,
             'at': at, 'hold': args['hold']}
     add_media(ctx, {'select': owner, 'args': {'row': clip, 'media': args['media'],
-                                                  'consumed': args.get('consumed', [])}})
+                                                  'consumed': args.get('consumed', [])}}, owner_info=owner_info)
 
 
 def placement_unplace(ctx, command):

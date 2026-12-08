@@ -1,0 +1,128 @@
+{
+  "api": 1,
+  "version": "0.1.0",
+  "summary": "Beta — Masked Conditioning Guider",
+  "example": "See the Masked Conditioning Guider section in docs/SKILL.md.",
+  "effects": "none",
+  "status": "experimental",
+  "sockets": [
+    "guider"
+  ],
+  "nodes": [
+    {
+      "repository": "https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment.git",
+      "commit": "14cc4824d965f7c900b427b4d2d0241c8e7df58c",
+      "classes": [
+        "H3ExperimentsMaskedConditioningGuider"
+      ]
+    }
+  ],
+  "ports": {
+    "model": "MODEL",
+    "conditioning": "CONDITIONING",
+    "mask_space": "STRING",
+    "blend_mode": "STRING",
+    "overlap_mix": "FLOAT",
+    "GUIDER": "GUIDER"
+  },
+  "parameters_schema": {
+    "type": "object",
+    "properties": {
+      "mask_space": {
+        "type": "string",
+        "enum": [
+          "frames",
+          "latent"
+        ],
+        "default": "frames"
+      },
+      "blend_mode": {
+        "type": "string",
+        "enum": [
+          "predictions",
+          "embedding_overlap"
+        ],
+        "default": "predictions"
+      },
+      "overlap_mix": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 1,
+        "default": 1
+      }
+    },
+    "additionalProperties": false
+  },
+  "clocks": {},
+  "footprint": {
+    "writes": [],
+    "requirements": [],
+    "refuses": [],
+    "cost": 0,
+    "node_classes": [
+      "H3ExperimentsMaskedConditioningGuider"
+    ],
+    "noise_mask": false
+  },
+  "dependencies": [],
+  "capabilities": {
+    "h3_experiments.masked_conditioning_guider": {
+      "family": "Process",
+      "shared_fields": {},
+      "params": {
+        "mask_space": {
+          "type": "string",
+          "enum": [
+            "frames",
+            "latent"
+          ],
+          "default": "frames"
+        },
+        "blend_mode": {
+          "type": "string",
+          "enum": [
+            "predictions",
+            "embedding_overlap"
+          ],
+          "default": "predictions"
+        },
+        "overlap_mix": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 1
+        }
+      },
+      "limits": {
+        "reason": "Masked Conditioning Guider requires joint H3 AV latents, refuses area conditioning, and expects separate full-canvas mask-bearing entries for masked blending; embedding_overlap requires at least two entries and adds data-dependent pairwise model evaluations. No admitted CPU runtime schema and branch/cost witness establish those inputs and evaluations; refuse before claim. https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/masked_guider.py#L13-L98 https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/masked_guider.py#L101-L121",
+        "source_footprint": "Guider-local conditioning preparation and separate calc_cond_batch calls, no model patch or direct noise_mask write. H3MaskedGuider packs mask weights over joint AV and restores its positive conditioning after sampling. https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/masked_guider.py#L27-L98",
+        "live_only": "Native joint AV shapes, mask-space mapping, overlap activation and data-dependent call count; no measured per-step cost or regional quality claim.",
+        "admitted_footprint": "No writes, no evaluations and no execution are claimed; source surfaces above are prospective only."
+      },
+      "conflicts": [],
+      "node_requirements": [],
+      "status": "unavailable",
+      "source_kind": "node_schema",
+      "source_ref": "https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/masked_guider.py#L101-L121",
+      "footprint": {
+        "writes": [],
+        "requirements": [],
+        "refuses": [],
+        "cost": 0,
+        "node_classes": [],
+        "noise_mask": false
+      }
+    }
+  },
+  "actions": [],
+  "admit": "admit_u5.py:admit_masked_conditioning_guider",
+  "intent": {
+    "line": "Beta — Masked Conditioning Guider",
+    "choose_when": "Choose when overlapping masked conditioning predictions should blend without spatial attention routing.",
+    "gives_up": "Masked Conditioning Guider requires joint H3 AV latents, refuses area conditioning, and expects separate full-canvas mask-bearing entries for masked blending; embedding_overlap requires at least two entries and adds data-dependent pairwise model evaluations. No admitted CPU runtime schema and branch/cost witness establish those inputs and evaluations; refuse before claim. https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/masked_guider.py#L13-L98 https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment/blob/14cc4824d965f7c900b427b4d2d0241c8e7df58c/sampling/masked_guider.py#L101-L121"
+  },
+  "templates": [
+    "docs/templates/steer-regional-shot.md"
+  ],
+  "skill_section": "docs/SKILL.md#masked-conditioning-guider"
+}
