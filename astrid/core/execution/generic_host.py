@@ -7703,6 +7703,9 @@ class GenericPackHost:
                 raise HostError(f"invalid frozen {label} snapshot") from exc
             try:
                 discovered_sources = getattr(self, "_discovered_source_inventory", {})
+                # Use the same host-owned project context as discover(); a
+                # task-supplied path must not add another source authority.
+                project_root = self.pack_roots[0] if self.pack_roots else REPO_ROOT
                 for owner in sorted(owners):
                     owner_root = inventory.get(owner)
                     if owner_root is None:
@@ -7711,7 +7714,7 @@ class GenericPackHost:
                                 else inputs.get("renderer_pack_digest"))
                     if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
                         raise HostError(f"{label} renderer requires an admitted source digest")
-                    _require_renderer_origin(owner_root.resolve(), owner, Path(REPO_ROOT))
+                    _require_renderer_origin(owner_root.resolve(), owner, Path(project_root))
                     visit(owner, owner_root)
                     if selected[owner]["source_digest"] != expected:
                         raise HostError(f"{label} renderer source digest mismatch")
