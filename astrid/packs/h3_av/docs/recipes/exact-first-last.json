@@ -17,7 +17,7 @@
         "type": "string",
         "help": "Asset ID of the exact first image.",
         "source": {
-          "set": "first_image"
+          "shot": "inputs[use=start].media"
         }
       },
       {
@@ -25,7 +25,7 @@
         "type": "string",
         "help": "Asset ID of the exact last image.",
         "source": {
-          "set": "last_image"
+          "shot": "inputs[use=end].media"
         }
       }
     ]

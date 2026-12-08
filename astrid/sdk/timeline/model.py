@@ -175,10 +175,30 @@ _LOOK_FLAG = {"volume": "--volume / --gain-db"}
 class Clip(_Suggest):
     """A live view of one clip. Reads and writes go straight to the checkout document."""
 
-    def __init__(self, tl: "Checkout", shot_id: str, data: dict[str, Any]):  # noqa: F821
+    def __init__(self, tl: "Checkout", shot_id: str, data: dict[str, Any], *,
+                 occurrence: dict[str, Any] | None = None):  # noqa: F821
         self._tl = tl
         self.shot_id = shot_id
         self.data = data
+        self._occurrence = occurrence
+
+    def _selection_occurrence(self) -> dict[str, Any] | None:
+        """Resolve this view's placement, never a different use of the same shot."""
+        if self.shot_id == PARENT_SHOT:
+            return None
+        rows = [row for row in self._tl.bundle.get("placements") or []
+                if str(row.get("shot_id")) == self.shot_id]
+        if self._occurrence is not None:
+            identity = self._occurrence.get("occurrence_id")
+            matches = [row for row in rows if row is self._occurrence
+                       or (identity is not None and row.get("occurrence_id") == identity)]
+            if len(matches) == 1:
+                return matches[0]
+            if identity is not None:
+                raise TimelineEditError(f"{self.address}: missing or ambiguous occurrence {identity!r}")
+        if len(rows) == 1:
+            return rows[0]
+        raise TimelineEditError(f"{self.address}: select a particular shot occurrence")
 
     # identity -----------------------------------------------------------
     @property
@@ -258,6 +278,10 @@ class Clip(_Suggest):
     @property
     def start(self) -> float:
         """Timeline seconds."""
+        if self._occurrence is not None:
+            from astrid.sdk.timeline.doc import _row_start
+
+            return _r(_row_start(self._selection_occurrence()) / 1000.0 + self.at)
         return _r(self._tl._shot_start(self.shot_id) + self.at)
 
     @property

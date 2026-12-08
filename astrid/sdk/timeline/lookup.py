@@ -123,7 +123,9 @@ class _LookupMixin:
     def clips(self) -> Selection:
         """Every clip, in timeline order (a Selection). Call it to filter: ``tl.clips(role="label")``,
         ``tl.clips(chapter="02", element="am-type")``, ``tl.clips("cut=c1 track=sprite")``. ``tl.clips()`` is all."""
-        pool = [Clip(self, sid, c) for sid in self._shot_ids() for c in self._internal(sid)["clips"]]
+        rows = sorted(self.bundle.get("placements") or [], key=_row_start)
+        pool = [Clip(self, str(row.get("shot_id")), c, occurrence=row)
+                for row in rows for c in self._internal(str(row.get("shot_id")))["clips"]]
         pool += [Clip(self, PARENT_SHOT, c) for c in self._parent_clips()]
         return Selection(sorted(pool, key=lambda c: (c.start, c.id)), kind="clip", tl=self)
 

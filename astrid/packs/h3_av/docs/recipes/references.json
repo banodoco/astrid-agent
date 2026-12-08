@@ -25,7 +25,122 @@
         "type": "array",
         "help": "references",
         "source": {
-          "set": "references"
+          "shot": "inputs[use=character|look|voice|motion|layout|keyframe|start|end|source]"
+        },
+        "tag_items": {
+          "character": {
+            "asset": {
+              "field": "media"
+            },
+            "role": "reference",
+            "modality": {
+              "field": "range",
+              "optional": true,
+              "literal": "video"
+            },
+            "for": {
+              "field": "for"
+            },
+            "range": {
+              "field": "range",
+              "optional": true
+            }
+          },
+          "look": {
+            "asset": {
+              "field": "media"
+            },
+            "role": "reference",
+            "modality": "image",
+            "for": {
+              "field": "for",
+              "optional": true
+            }
+          },
+          "voice": {
+            "asset": {
+              "field": "media"
+            },
+            "role": "reference",
+            "modality": "audio",
+            "range": {
+              "field": "range",
+              "optional": true
+            }
+          },
+          "motion": {
+            "asset": {
+              "field": "media"
+            },
+            "role": "guide",
+            "modality": "video",
+            "at": {
+              "frame": {
+                "field": "at"
+              }
+            },
+            "range": {
+              "field": "range",
+              "optional": true
+            }
+          },
+          "layout": {
+            "asset": {
+              "field": "media"
+            },
+            "role": "guide",
+            "modality": "image",
+            "at": {
+              "frame": {
+                "field": "at"
+              }
+            }
+          },
+          "keyframe": {
+            "asset": {
+              "field": "media"
+            },
+            "role": "guide",
+            "modality": "image",
+            "at": {
+              "frame": {
+                "field": "at"
+              }
+            }
+          },
+          "start": {
+            "asset": {
+              "field": "media"
+            },
+            "role": "timeline",
+            "modality": "image",
+            "at": {
+              "frame": 0
+            }
+          },
+          "end": {
+            "asset": {
+              "field": "media"
+            },
+            "role": "timeline",
+            "modality": "image",
+            "at": {
+              "frame": -1
+            }
+          },
+          "source": {
+            "asset": {
+              "field": "media"
+            },
+            "role": "timeline",
+            "modality": "video",
+            "at": {
+              "frame": 0
+            },
+            "range": {
+              "field": "range"
+            }
+          }
         }
       }
     ]

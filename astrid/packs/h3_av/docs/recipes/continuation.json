@@ -25,7 +25,7 @@
         "type": "string",
         "help": "Asset-map key for the source video.",
         "source": {
-          "set": "source"
+          "shot": "inputs[use=source].media"
         }
       },
       {
@@ -33,7 +33,7 @@
         "type": "array",
         "help": "Bounded source range starting at its origin, shorter than the output. The native path requires source audio and at least 39 usable frames.",
         "source": {
-          "set": "source_range"
+          "shot": "inputs[use=source].range"
         }
       }
     ]

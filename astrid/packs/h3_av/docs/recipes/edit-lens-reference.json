@@ -11,6 +11,45 @@
         "source": {
           "set": "prompt"
         }
+      },
+      {
+        "name": "source",
+        "type": "string",
+        "help": "source",
+        "source": {
+          "shot": "inputs[use=source].media"
+        },
+        "standalone_default": "shot.mp4"
+      },
+      {
+        "name": "source_range",
+        "type": "array",
+        "help": "source range",
+        "source": {
+          "shot": "inputs[use=source].range"
+        },
+        "standalone_default": [
+          0,
+          3
+        ]
+      },
+      {
+        "name": "mask",
+        "type": "string",
+        "help": "mask",
+        "source": {
+          "shot": "inputs[use=mask].media"
+        },
+        "standalone_default": "lens-mask.png"
+      },
+      {
+        "name": "replacement",
+        "type": "string",
+        "help": "replacement",
+        "source": {
+          "shot": "inputs[use=look].media"
+        },
+        "standalone_default": "old-man.png"
       }
     ]
   },
@@ -24,25 +63,28 @@
     "media": [
       {
         "id": "shot",
-        "asset": "shot.mp4",
+        "asset": {
+          "$hole": "source"
+        },
         "role": "timeline",
         "modality": "video",
         "at": {
           "frame": 0
         },
-        "range": [
-          0,
-          3
-        ],
+        "range": {
+          "$hole": "source_range"
+        },
         "edit": [
           {
             "stream": "video",
             "during": [
-              1.0,
+              1,
               2.5
             ],
             "mask": {
-              "asset": "lens-mask.png"
+              "asset": {
+                "$hole": "mask"
+              }
             },
             "guides": [
               "old-man"
@@ -52,7 +94,9 @@
       },
       {
         "id": "old-man",
-        "asset": "old-man.png",
+        "asset": {
+          "$hole": "replacement"
+        },
         "role": "reference",
         "modality": "image"
       }

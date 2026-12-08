@@ -9,6 +9,14 @@ description: Retake shots workstream.
 For each new beat, record the previs shot name and world-time range in its
 shot plan, together with the source cinematography it matches. Link the plan
 to the corresponding previs and, as they are approved, material references.
+Keep the shot's material in aligned lanes: `previs` for staging and timing,
+`guide` for anchors and other inputs, and a takes lane whose candidates start
+as `draft`. Keep unchanged source picture and approved delivery material
+`output`. The timeline status controls rendering, not the shot plan's workflow
+status (`planned`, `in_progress`, `take_ready`, `approved`). The clip's status
+wins over its track's, then its shot occurrence's; absent all three it is
+`output`. Set statuses on the actual occurrence or track, and use a clip
+status for an individual take, not a whole-lane promotion.
 
 ## S2 — Map the cut and structure
 
@@ -79,7 +87,9 @@ continue a real close-up for a new line and replace its lens reflection as
 the region pass on that result and check both changes. Record methods, intent,
 check, inputs and `status=planned` in each shot plan, including `K`. One candidate
 take must cover **every** planned method before `take_ready` or approval; record
-its verified `covers` in the plan. Review the S3 choices with the creator and
+its verified `covers` in the plan. A ready take is still `draft`. Explicit
+approval selects the rendering take by clip identity in the completed TS-17/18
+workflow, leaving the other takes and guide material available for review. Review the S3 choices with the creator and
 ask for the gate decision.
 
 **Checklist:** S3.1–S3.2; gate S3. Then [Look, report, get feedback](../SKILL.md#look-report-get-feedback).

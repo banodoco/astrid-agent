@@ -53,7 +53,7 @@
         "type": "string",
         "help": "mask",
         "source": {
-          "set": "mask"
+          "shot": "inputs[use=mask].media"
         }
       },
       {
@@ -61,7 +61,7 @@
         "type": "string",
         "help": "voice",
         "source": {
-          "shot": "inputs.voice.media"
+          "shot": "inputs[use=voice].media"
         }
       },
       {
@@ -69,7 +69,7 @@
         "type": "array",
         "help": "voice range",
         "source": {
-          "shot": "inputs.voice.range"
+          "shot": "inputs[use=voice].range"
         },
         "units": "seconds",
         "relative_to": "media"
