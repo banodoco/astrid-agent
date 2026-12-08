@@ -17,7 +17,7 @@ from astrid.core.generation.engine_facts import comfyui_facts
 from astrid.packs.h3_av.shared import take
 from astrid.packs.h3_av.shared.request import H3RequestError, normalize_request
 from astrid.packs.h3_av.shared.request_v2 import normalize_v2
-from tests.packs.h3_av.test_request_contract import SCHEMA, _request
+from tests.packs.h3_av.test_request_contract import _retired_v1_request
 from tests.v10.test_media_trim import _source
 
 PACK = Path(__file__).resolve().parents[3] / "astrid/packs/h3_av"
@@ -29,9 +29,11 @@ def _continue(**output: object) -> dict[str, object]:
 
 
 def _v2(**extra: object) -> dict[str, object]:
+    """A continuation: a video timeline at frame 0 that ends before ``duration``."""
     raw = {"version": 2, "prompt": "Continue.", "duration": 8,
-           "media": [{"id": "src", "asset": "source.mp4", "role": "timeline", "modality": "video", "at": {"frame": 0}}],
-           "settings": {}, "continuation": True}
+           "media": [{"id": "src", "asset": "source.mp4", "role": "timeline", "modality": "video",
+                      "at": {"frame": 0}, "range": [0, 3.25]}],
+           "settings": {}}
     raw.update(extra)
     return raw
 
@@ -54,21 +56,21 @@ def test_lead_in_validates_and_schema_agrees() -> None:
     jsonschema.validate(_continue(lead_in="keep"), SCHEMA_V2)
     with pytest.raises(H3RequestError, match="one of"):
         normalize_request(_continue(lead_in="trim"))
-    edit = _v2(continuation=False, output={"lead_in": "keep"})
+    generated = _v2(media=[], output={"lead_in": "keep"})
     with pytest.raises(H3RequestError, match="only for a continuation"):
-        normalize_request(edit)
-    with pytest.raises(Exception):
-        jsonschema.validate(_v2(continuation=False, output={"lead_in": "keep"}), SCHEMA_V2)
+        normalize_request(generated)
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(generated, SCHEMA_V2)
 
 
 @pytest.mark.parametrize("flag", [True, False])
 def test_clip_lead_in_is_refused_by_requests_and_schemas(flag) -> None:
-    legacy = _request(output={"duration": 8, "clip_lead_in": flag})
+    legacy = _retired_v1_request(output={"duration": 8, "clip_lead_in": flag})
     with pytest.raises(H3RequestError) as caught:
         normalize_request(legacy)
     assert str(caught.value) == "Request version 1 is no longer supported; rewrite it as request v2."
     with pytest.raises(jsonschema.ValidationError):
-        jsonschema.validate(legacy, SCHEMA)
+        jsonschema.validate(legacy, SCHEMA_V2)
     for normalize, raw, schema in (
         (normalize_v2, _v2(output={"clip_lead_in": flag}), SCHEMA_V2),
     ):
@@ -82,10 +84,15 @@ def test_v2_output_is_continuation_only() -> None:
     value = normalize_v2(_v2(output={"lead_in": "keep"}))
     assert value.value["output"] == {"lead_in": "keep"}
     jsonschema.validate(_v2(output={"lead_in": "keep"}), SCHEMA_V2)
-    with pytest.raises(H3RequestError, match="only for a continuation"):
-        normalize_v2(_v2(continuation=False, output={"lead_in": "keep"}))
-    with pytest.raises(Exception):
-        jsonschema.validate(_v2(continuation=False, output={"lead_in": "keep"}), SCHEMA_V2)
+    for media in ([], [{"asset": "still.png", "role": "timeline", "modality": "image", "at": {"frame": 0}}]):
+        with pytest.raises(H3RequestError, match="only for a continuation"):
+            normalize_v2(_v2(media=media, output={"lead_in": "keep"}))
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate(_v2(media=media, output={"lead_in": "keep"}), SCHEMA_V2)
+    with pytest.raises(H3RequestError, match="continuation is not a request field"):
+        normalize_v2(_v2(continuation=True))
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(_v2(continuation=True), SCHEMA_V2)
 
 
 # -- range derivation -------------------------------------------------------
@@ -126,8 +133,6 @@ def _install_hook_fakes(monkeypatch, tmp_path: Path, candidate: Path, calls: lis
     hooks._pack()  # registers the private package the hook's shared modules load from
 
     document = deepcopy(document)
-    if document.get("continuation"):
-        document["media"][0]["range"] = [0, 3.25]
     request_path = tmp_path / "request.json"
     request_path.write_text(json.dumps(document))
     built = hooks.build({"request": str(request_path), "asset_map": {"source.mp4": str(candidate)}},
@@ -197,7 +202,7 @@ def test_no_take_json_for_a_non_continuation(tmp_path, monkeypatch) -> None:
     source = _source(tmp_path / "candidate.mkv")
     job = tmp_path / "job"
     job.mkdir()
-    hooks, context = _install_hook_fakes(monkeypatch, tmp_path, source, [], _v2(continuation=False, media=[]))
+    hooks, context = _install_hook_fakes(monkeypatch, tmp_path, source, [], _v2(media=[]))
     outputs = hooks.after_outputs(str(job), {}, {}, [str(source)], execution_context=context)
     assert outputs == [str(source)]
     assert not (job / "h3" / "take.json").exists()

@@ -191,17 +191,31 @@ def test_source_owned_pcm_is_validated_before_submission(tmp_path, rate, layout)
     assert prepared["mask_schedule"]["audio"]["protected_intervals"] == []
 
 
-def test_44100hz_continuation_and_preserve_only_keep_existing_admission(tmp_path):
-    from astrid.packs.h3_av.shared.prepare import prepare_request
+def test_44100hz_continuation_conforms_and_preserve_only_keeps_existing_admission(tmp_path):
+    """A 44.1 kHz prefix is conformed to 48 kHz and continues through its context.
+
+    Without a conform (plan time), the existing exact PCM preflight names the fix.
+    """
+    from astrid.packs.h3_av.shared.compile import compile_preparation
+    from astrid.packs.h3_av.shared.generation import prefix_arrangement
+    from astrid.packs.h3_av.shared.prepare import PreparationError, prepare_request
     from astrid.packs.h3_av.shared.request import normalize_request
 
     source = tmp_path / "source.mkv"
-    _ffmpeg("-f", "lavfi", "-i", "color=s=1024x576:r=24:d=1", "-f", "lavfi", "-i",
-            "anullsrc=r=44100:cl=stereo", "-t", "1", "-c:v", "ffv1", "-c:a", "pcm_s16le", str(source))
-    timeline = {"asset": "source", "role": "timeline", "modality": "video", "at": {"frame": 0}, "range": [0, 1]}
-    continuation = {"version": 2, "duration": 2, "prompt": "Continue", "continuation": True, "media": [timeline]}
-    prep = prepare_request(normalize_request(continuation), asset_map={"source": str(source)})
-    assert prep["request"]["continuation"] is True
+    _ffmpeg("-f", "lavfi", "-i", "color=s=1024x576:r=24:d=2", "-f", "lavfi", "-i",
+            "sine=frequency=440:sample_rate=44100", "-t", "2", "-c:v", "ffv1", "-c:a", "pcm_s16le",
+            "-ac", "2", str(source))
+    timeline = {"asset": "source", "role": "timeline", "modality": "video", "at": {"frame": 0}, "range": [0, 2]}
+    continuation = normalize_request({"version": 2, "duration": 3, "prompt": "Continue", "media": [timeline]})
+    with pytest.raises(PreparationError, match="source-owned audio rejected before submission.*48000"):
+        prepare_request(continuation, asset_map={"source": str(source)})
+    prep = prepare_request(continuation, asset_map={"source": str(source)}, out_dir=tmp_path / "prepared")
+    assert "continuation" not in prep["request"]
+    assert prep["source_conform"]["audio"]["sample_rate"] == 48000
+    assert prefix_arrangement(prep["job"]) == "context"
+    compiled = compile_preparation(prep, out_dir=tmp_path / "compiled")
+    assert compiled["continuation_timing"]["requested_output_frames"] == 72
+    timeline["range"] = [0, 1]
     timeline["edit"] = [{"stream": "audio", "during": [0, 1], "action": "preserve"}]
     preserve = {"version": 2, "duration": 1, "prompt": "Keep", "media": [timeline]}
     prep = prepare_request(normalize_request(preserve), asset_map={"source": str(source)})
@@ -209,6 +223,7 @@ def test_44100hz_continuation_and_preserve_only_keep_existing_admission(tmp_path
 
 
 def test_cc7d1_48000hz_audio_bearing_offset_zero_stays_native(tmp_path):
+    from astrid.packs.h3_av.shared.generation import prefix_arrangement
     from astrid.packs.h3_av.shared.prepare import prepare_request
     from astrid.packs.h3_av.shared.request import normalize_request
 
@@ -216,51 +231,22 @@ def test_cc7d1_48000hz_audio_bearing_offset_zero_stays_native(tmp_path):
     _ffmpeg("-f", "lavfi", "-i", "color=s=1024x576:r=24:d=2", "-f", "lavfi", "-i",
             "sine=frequency=440:sample_rate=48000", "-t", "2",
             "-c:v", "ffv1", "-c:a", "pcm_s16le", "-ac", "2", str(source))
-    request = {"version": 2, "duration": 3, "prompt": "Continue", "continuation": True,
+    request = {"version": 2, "duration": 3, "prompt": "Continue",
                "media": [{"asset": "source", "role": "timeline", "modality": "video",
                           "at": {"frame": 0}, "range": [0, 2]}]}
     prepared = prepare_request(normalize_request(request), asset_map={"source": str(source)})
     assert prepared["job"]["passes"] == [{"id": "pass-1"}]
+    assert prefix_arrangement(prepared["job"]) == "context"
 
 
-@pytest.mark.parametrize("rate", [None, "N/A", "0"], ids=["missing", "unknown", "zero"])
-def test_cc7d1_missing_or_unknown_audio_rate_stays_native(rate):
-    from astrid.packs.h3_av.shared.prepare import _select_captured_continuation
-
-    digest = "a" * 64
-    source = {"asset": "source", "role": "timeline", "modality": "video",
-              "resolved_at": {"value": 0}, "resolved_range": [0, 48],
-              "resolved_streams": {"video": {"track": 0, "clock": 24, "range": [0, 48]},
-                                   "audio": {"track": 1, "clock": 48000, "range": [0, 96000]}}}
-    value = {"continuation": True, "duration": 3, "media": [source]}
-    assets = [{"asset": "source", "status": "resolved", "sha256": digest}]
-    audio_stream = {"codec_type": "audio", "index": 1}
-    if rate is not None:
-        audio_stream["sample_rate"] = rate
-    # Match _measure_originals' fallback clocks; neither is evidence of a rate.
-    fallback_clock = 24 if rate == "0" else 48000
-    measured = {digest: {"sha256": digest, "tracks": [
-        {"stream": "video", "index": 0, "clock": 24, "count": 48, "duration": 2},
-        {"stream": "audio", "index": 1, "clock": fallback_clock,
-         "count": 96000, "duration": 2},
-    ], "_probe": {"streams": [{"codec_type": "video", "index": 0}, audio_stream]}}}
-    assert _select_captured_continuation(value, assets, measured, None) is False
-    frozen = {digest: {key: val for key, val in measured[digest].items() if key != "_probe"}}
-    assert _select_captured_continuation(value, assets, frozen, None) is False
-    # Prove this fixture reaches the classifier and still obeys the prior offset rule.
-    source["resolved_range"] = [1, 48]
-    source["resolved_streams"]["video"]["range"] = [1, 48]
-    assert _select_captured_continuation(value, assets, measured, None) is True
-
-
-@pytest.mark.parametrize("rate,expected_pass", [(44100, "captured-continuation"), (48000, "pass-1")])
-def test_cc7d1_original_rate_agrees_at_preflight_and_sealed_pass(tmp_path, monkeypatch, rate, expected_pass):
-    """Observe both classifier calls on the original and the frozen-source replay."""
+@pytest.mark.parametrize("rate", [44100, 48000])
+def test_cc7d1_original_rate_conforms_and_replays_on_the_native_prefix(tmp_path, rate):
+    """The controller conform and the frozen-source replay seal the same native prefix."""
     import hashlib
     import json
-    from fractions import Fraction
 
     from astrid.packs.h3_av.shared import prepare
+    from astrid.packs.h3_av.shared.generation import prefix_arrangement
     from astrid.packs.h3_av.shared.request import normalize_request
 
     source = tmp_path / "source.mkv"
@@ -269,24 +255,10 @@ def test_cc7d1_original_rate_agrees_at_preflight_and_sealed_pass(tmp_path, monke
             "-c:v", "ffv1", "-c:a", "pcm_s16le", "-ac", "2", str(source))
     original_digest = hashlib.sha256(source.read_bytes()).hexdigest()
     request = normalize_request({
-        "version": 2, "duration": 3, "prompt": "Continue", "continuation": True,
+        "version": 2, "duration": 3, "prompt": "Continue",
         "media": [{"asset": "source", "role": "timeline", "modality": "video",
                    "at": {"frame": 0}, "range": [0, 2]}],
     })
-    classify = prepare._select_captured_continuation
-    observed = []
-
-    def observe(value, assets, measurements, source_conform):
-        digest = next(row["sha256"] for row in assets if row["asset"] == "source")
-        measured = measurements[digest]
-        timeline = next(row for row in value["media"] if row["role"] == "timeline")
-        track = next(row for row in measured["tracks"] if row["stream"] == "audio"
-                     and row["index"] == timeline["resolved_streams"]["audio"]["track"])
-        answer = classify(value, assets, measurements, source_conform)
-        observed.append((digest, Fraction(track["clock"]), "_probe" in measured, answer))
-        return answer
-
-    monkeypatch.setattr(prepare, "_select_captured_continuation", observe)
     controller_dir = tmp_path / "controller"
     prepared = prepare.prepare_request(request, asset_map={"source": str(source)}, out_dir=controller_dir)
     conform = prepared["source_conform"]
@@ -304,11 +276,9 @@ def test_cc7d1_original_rate_agrees_at_preflight_and_sealed_pass(tmp_path, monke
     }))
     replayed = prepare.prepare_request(request, asset_map={"source": str(derivative)},
                                        out_dir=tmp_path / "worker", frozen_source=frozen)
-    captured = expected_pass == "captured-continuation"
-    assert observed == [(original_digest, rate, True, captured)] * 2 + [
-        (original_digest, rate, False, captured)] * 2
-    assert prepared["job"]["passes"] == replayed["job"]["passes"] == [{"id": expected_pass}]
-
+    assert prepared["job"]["passes"] == replayed["job"]["passes"] == [{"id": "pass-1"}]
+    assert prefix_arrangement(prepared["job"]) == prefix_arrangement(replayed["job"]) == "context"
+    assert prepared["job"] == replayed["job"]
 
 
 def test_readable_source_rejects_missing_audio_ownership_schedule(tmp_path, monkeypatch):

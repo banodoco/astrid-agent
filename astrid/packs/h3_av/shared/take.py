@@ -22,11 +22,11 @@ class TakeError(ValueError):
     """The take's evidence cannot give a single, honest range."""
 
 
-def is_continuation(request_value: Mapping[str, Any]) -> bool:
-    """A v1 ``operation: continue`` or a v2 request with ``continuation: true``."""
-    if request_value.get("version") == 2:
-        return request_value.get("continuation") is True
-    return request_value.get("operation") == "continue"
+def is_continuation(job: Mapping[str, Any]) -> bool:
+    """A prepared job that keeps a video prefix at frame 0 and generates after it."""
+    from .generation import prefix_arrangement
+
+    return prefix_arrangement(job) is not None
 
 
 def lead_in_of(request_value: Mapping[str, Any]) -> str:

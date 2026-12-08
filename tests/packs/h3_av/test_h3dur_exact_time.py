@@ -58,7 +58,7 @@ def test_h3dur_exact_windows_validate_persist_and_compile(tmp_path: Path, mode, 
     preparation = prepare_request(request, asset_map=assets)
     path = write_preparation(tmp_path / "preparation.json", preparation)
     persisted = json.loads(path.read_text())
-    replay = read_prepared_request(persisted["request"], request.digest, require_normalized_v2=True)
+    replay = read_prepared_request(persisted["request"], request.digest)
     assert replay == request
     assert isinstance(replay.value["duration"], Fraction)
     save_build_state(tmp_path / "state", request=request, document=_document(mode, duration),

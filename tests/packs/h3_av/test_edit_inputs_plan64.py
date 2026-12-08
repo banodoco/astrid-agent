@@ -16,11 +16,11 @@ def test_character_swap_minimum_and_additional_references_are_admitted():
         {"role": "reference", "modality": "image"},
         {"role": "reference", "modality": "video"},
         {"role": "reference", "modality": "image"},
-    ], False)
+    ])
     with pytest.raises(H3RequestError, match="at least one video"):
         _validate_character_swap_media({"adapter": {"id": "character_swap_v1"}}, [
             {"role": "reference", "modality": "image"},
-        ], False)
+        ])
 
 
 def test_shared_limits_table_has_node_and_lowering_sources():
@@ -28,9 +28,8 @@ def test_shared_limits_table_has_node_and_lowering_sources():
     assert builder_slots["value"] == {"image": 9, "video": 3, "audio": 3}
     assert builder_slots["source_kind"] == "node_schema"
     assert builder_slots["source_ref"] == "vibecomfy@pinned/porting/cache/object_info/comfy_core@cpu-runtime.json#MiniMaxH3ReferenceToVideo.inputs.optional.ref_images,ref_videos,ref_audios.template.max"
-    continuation_references = LIMITS["place"]["limits"]["continuation_references"]
-    assert continuation_references["source_kind"] == "astrid_rule"
-    assert continuation_references["source_ref"] == "Plan 64 SR-3"
+    # The retired fixed two-slot continuation graph had its own reference limit.
+    assert "continuation_references" not in LIMITS["place"]["limits"]
     assert LIMITS["reference"]["limits"]["conditioning_files"]["value"] == 12
     # Builder validation is pinned to the cached MiniMaxH3ReferenceToVideo schema.
     from astrid.packs.h3_av.shared import generation
@@ -40,7 +39,7 @@ def test_shared_limits_table_has_node_and_lowering_sources():
 
 
 def _request(items):
-    return H3Request({"version": 2, "media": items, "continuation": False, "duration": 6}, "test")
+    return H3Request({"version": 2, "media": items, "duration": 6}, "test")
 
 
 def test_preclaim_measures_each_occurrence_and_sums_video_soundtrack(monkeypatch, tmp_path: Path):
@@ -307,15 +306,14 @@ def test_conditioning_file_boundary(extra, accepted):
             prepare._admit_conditioning(_request(items), [])
 
 
-@pytest.mark.parametrize("modality, count, accepted", [("image", 2, True), ("image", 3, False), ("video", 0, True), ("video", 1, False), ("audio", 0, True), ("audio", 1, False)])
-def test_continuation_reference_boundaries(modality, count, accepted):
+@pytest.mark.parametrize("modality, count", [("image", 3), ("video", 1), ("audio", 1)])
+def test_prefix_continuation_keeps_general_reference_capacity(modality, count):
+    """A placed prefix admits references past the retired two-image continuation graph's limit."""
+    prefix = {"occurrence_id": "prefix", "asset": "prefix", "role": "timeline", "modality": "video",
+              "resolved_at": {"value": 0}, "resolved_range": [0, 48]}
     items = [{"occurrence_id": str(i), "asset": str(i), "role": "reference", "modality": modality} for i in range(count)]
-    req = H3Request({"version": 2, "media": items, "continuation": True}, "test")
-    if accepted:
-        assert len(prepare._admit_conditioning(req, [])) == count
-    else:
-        with pytest.raises(prepare.PreparationError, match="continuation references"):
-            prepare._admit_conditioning(req, [])
+    req = H3Request({"version": 2, "duration": 3, "media": [prefix, *items]}, "test")
+    assert len(prepare._admit_conditioning(req, [])) == count
 
 
 @pytest.mark.parametrize("frames, warned", [(123, True), (124, False), (362, False), (363, True)])
@@ -336,8 +334,8 @@ def test_character_swap_requires_each_minimum_reference():
     for missing in ("image", "video"):
         refs = [{"role": "reference", "modality": kind} for kind in ("image", "video") if kind != missing]
         with pytest.raises(H3RequestError, match="references"):
-            _validate_character_swap_media(settings, refs, False)
-    _validate_character_swap_media(settings, [{"role": "reference", "modality": kind} for kind in ("image", "video")], False)
+            _validate_character_swap_media(settings, refs)
+    _validate_character_swap_media(settings, [{"role": "reference", "modality": kind} for kind in ("image", "video")])
 
 
 @pytest.mark.parametrize("modality", ["video", "audio"])
@@ -523,7 +521,7 @@ def test_continuation_resource_estimate_uses_actual_raw_extension(monkeypatch):
     from fractions import Fraction
     from astrid.packs.h3_av.shared.timing import plan_continuation
     request = normalize_v2({
-        "version": 2, "prompt": "Continue the source clip.", "duration": 8, "continuation": True,
+        "version": 2, "prompt": "Continue the source clip.", "duration": 8,
         "media": [{"id": "source", "asset": "clip", "role": "timeline", "modality": "video",
                    "at": {"frame": 0}, "range": [0, 5]}],
     })
@@ -649,7 +647,7 @@ def test_planner_persists_and_reloads_classified_uses_for_each_pass(tmp_path):
     assert Path(composed["candidate"]["path"]).is_file()
     for index in range(1, 4):
         preparation = json.loads((tmp_path / "plan" / "passes" / f"{index:02d}" / "preparation.json").read_text())
-        loaded = read_prepared_request(preparation["request"], preparation["request_digest"], require_normalized_v2=True)
+        loaded = read_prepared_request(preparation["request"], preparation["request_digest"])
         assert [row.get("use") for row in loaded.value["media"][1:]] == ["replacement", "conditioning"]
         from astrid.packs.h3_av.shared.compile import CompilationError, compile_preparation
         assert preparation["joint_preparation"]["request_digest"] == result["request_digest"]

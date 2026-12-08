@@ -569,15 +569,12 @@ def job_snapshot_facts(job: Mapping[str, Any]) -> tuple[dict[str, Any], list[str
     video = [row for row in job['placed'] if row['stream'] == 'video']
     video_grants = [row for row in job['grants'] if row['stream'] == 'video' and row['action'] == 'generate']
     audio_grants = [row for row in job['grants'] if row['stream'] == 'audio' and row['action'] == 'generate' and row['strength'] > 0]
-    prefix = (len(video) == 1 and video[0].get('modality') == 'video'
-              and video[0]['interval'][0] == 0 and video[0]['interval'][1] < job['canvas']['frames'])
-    continuation = prefix and not video_grants
-    from .generation import _is_bridge_job
+    from .generation import _is_bridge_job, prefix_arrangement
+    continuation = prefix_arrangement(job) == 'context'
     bridge = _is_bridge_job(job)
     regional = any(not (row.get('region') or {}).get('full_frame') for row in video_grants)
     source_latent = bool(video and (not job['model'].get('adapters') or regional or audio_grants)) and not continuation and not bridge
-    captured = continuation and any(row.get('id') == 'captured-continuation' for row in job.get('passes', ()))
-    conditions = (['captured_continuation'] if captured else ['continuation']) if continuation else ['generated_builder']
+    conditions = ['continuation'] if continuation else ['generated_builder']
     if bridge:
         conditions.append('bridge')
     from .generation import _is_insert_job
@@ -607,7 +604,7 @@ def job_snapshot_facts(job: Mapping[str, Any]) -> tuple[dict[str, Any], list[str
         conditions.append('video_guide')
     features = [f'kind={kind}' for kind in kinds]
     if continuation:
-        features.append('continuation=true')
+        features.append('prefix continuation')
     return ({'steps': job['sampling']['steps'], 'features': features,
              'canvas': job['canvas'], 'passes': job.get('passes', []), 'branches': job.get('branches', []),
              'sampling': job['sampling'], 'model': job['model']}, kinds, conditions)

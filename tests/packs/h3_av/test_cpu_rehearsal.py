@@ -31,7 +31,7 @@ FIXTURES = Path(__file__).resolve().parents[2] / "fixtures" / "h3_cpu"
 
 def _request() -> object:
     return normalize_request({
-        "version": 2, "duration": 8 / 3, "prompt": "continue", "continuation": True,
+        "version": 2, "duration": 8 / 3, "prompt": "continue",
         "media": [{"id": "source", "asset": "source", "role": "timeline", "modality": "video",
                    "at": {"frame": 0}, "range": [0, 5 / 3]}],
         "settings": {},

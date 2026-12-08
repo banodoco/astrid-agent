@@ -75,10 +75,6 @@ def _probe_strict(path: Path) -> dict[str, Any]:
 
 def _source_offset(preparation: Mapping[str, Any]) -> float:
     request = preparation.get("request")
-    source = request.get("source") if isinstance(request, Mapping) else None
-    value = source.get("range") if isinstance(source, Mapping) else None
-    if isinstance(value, (list, tuple)) and len(value) == 2:
-        return float(value[0])
     if isinstance(request, Mapping) and request.get("version") == 2:
         for item in request.get("media", []):
             if (

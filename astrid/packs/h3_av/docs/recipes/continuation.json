@@ -31,7 +31,7 @@
       {
         "name": "source_range",
         "type": "array",
-        "help": "Bounded source range starting at its origin, shorter than the output. The native path requires source audio and at least 39 usable frames.",
+        "help": "Bounded source range, shorter than the output and at least 39 frames. It may start anywhere in the source. A source with audio keeps its prefix soundtrack; a silent source has its whole soundtrack generated.",
         "source": {
           "set": "source_range"
         }
@@ -46,7 +46,6 @@
     "prompt": {
       "$hole": "prompt"
     },
-    "continuation": true,
     "media": [
       {
         "asset": {

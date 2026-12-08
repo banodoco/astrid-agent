@@ -2,7 +2,8 @@
 
 This pack turns one small request into a deterministic preparation manifest,
 an H3 workflow bundle, a generated candidate, and preservation evidence. The
-public request uses `changes.video` and `changes.audio` schedules. The active
+public request is request v2 (`schemas/request.v2.json`): media placed on a
+timeline, with per-occurrence `edit` permissions for video and audio. The active
 H3 pack contract supports source-backed edits, native continuation, reference-guided generation,
 and explicit mask assets without creating a second project or task database.
 
@@ -40,21 +41,21 @@ baked into the adapter. Defaults are 8 steps, res_multistep/simple, CFG 1, video
 shift 12 and audio shift 3. `settings.guidance` and `settings.guidance_scale` are
 legacy LoRA strength aliases, not CFG; do not combine them with turbo.strength.
 Non-1 CFG is refused. Disabling Turbo removes its loader and model requirement
-where supported; continuation currently refuses disabled Turbo. The compilation records
+where supported. The compilation records
 effective settings and only connected model assets. We do not download LoRA
 weights as part of request preparation or claim inference quality from this
 candidate.
 
 For Character Swap, source-free use needs no timeline media. Source-backed use
 accepts one bounded video timeline at frame zero with explicit video edit
-permissions. The current preparation probes the timeline container for an audio stream; the composer
+permissions, or a shorter one that it continues through the prefix context. The current preparation probes the timeline container for an audio stream; the composer
 preserves source audio where it exists and uses generated audio for uncovered
 intervals. Explicit audio preservation requires a source audio stream. The
 composer applies temporal video permissions, including resolved image masks,
 and whole-stream audio intervals. Character Swap accepts full-frame masks or
 resolved image-mask assets; rectangle/polygon geometry masks, channel-specific
-audio edits, continuation, audio-only timelines, and separate timeline audio or
-image anchors fail before execution. These are Character Swap limits. Ordinary
+audio edits, continuing a prefix that keeps no source audio, audio-only timelines,
+and separate timeline audio or image anchors fail before execution. These are Character Swap limits. Ordinary
 source-backed edits admit regional `mask_asset` requests through the native
 masked-edit route; ordinary edits cannot regenerate audio and keep source audio.
 Runtime raw publication and local candidate verification remain separate from
@@ -63,7 +64,8 @@ publication was accepted.
 
 The request.v2 schema has no `operation` field. It requires `version: 2`, a
 non-empty `prompt`, a `media` list, and `settings`; optional fields include
-`duration` and `continuation`. For example, a source-free request with one
+`duration` and `output`. A video timeline at frame 0 that ends before `duration`
+is continued; there is no continuation flag. For example, a source-free request with one
 image reference is:
 
 ```json
@@ -82,19 +84,18 @@ Each asset-map key must exactly equal the corresponding reference's `asset`
 value, including its spelling and path. `shared/generation.py` builds one
 sampling graph from the existing H3 reference node family. Images are
 simultaneous conditioning inputs, not successive segments or implicit
-keyframes. `edit` and `continue` still require a source.
+keyframes. A request with `version: 1` is refused; rewrite it as request v2.
 
-The compiler targets the packaged native Seitanism MiniMax H3 AV continuation
-graph, the native `H3V2VGranularFractionalDenoise` spatial/temporal mask route
+The compiler builds the native Seitanism MiniMax H3 AV graphs (generation,
+prefix continuation, bridges and inserts), the native `H3V2VGranularFractionalDenoise` spatial/temporal mask route
 for ordinary source-backed edits, and the opt-in native-v2 Character Swap graph.
 It fails closed when a request asks for a graph or composition
 feature the selected route cannot represent.
 Runtime admission and RunPod lifecycle remain Astrid/VibeComfy
 responsibilities.
 
-References are an ordered request list. The current continuation graph accepts
-up to two image references; generation accepts one to nine; the edit graph
-accepts none. Excess references fail admission or compilation. There is no
+References are an ordered request list. Generation and continuation accept one
+to nine image references; the edit graph accepts none. Excess references fail admission or compilation. There is no
 request-level `reference_strategy` or project-specific
 workflow selection.
 
@@ -113,8 +114,8 @@ silently reduce duration or chain clips. For ordinary source-free generation,
 video/audio references, timed keyframes, and source-free masks are not implemented
 and fail closed. Character Swap is the separate native-v2 exception for one typed
 video and one image reference. The default canvas is 1024×576; `guidance` uses
-the Turbo LoRA strength convention. V1 native requests can set
-`overrides.turbo_lora`, `sampler`, `scheduler`, `cfg`, `video_shift`, and
+the Turbo LoRA strength convention. Request `settings` can set
+`turbo.lora`, `sampler`, `scheduler`, `cfg`, `video_shift`, and
 `audio_shift`; non-1 CFG and incompatible LoRA variants are refused.
 
 The generated bundle is self-contained and portable. Reference filenames are
@@ -125,6 +126,7 @@ CPU tests cover structure, bindings, duration and managed transport. Live target
 schema/model attestation, GPU memory sufficiency, and visual acceptance remain
 to be tested on the target machine.
 
-The bundled continuation workflow pairs are historical source captures. Compile them
-through the H3 request path, which emits the selected, compatible LoRA and settings
-into a request-specific bundle before execution.
+The bundled `native_h3_continuation*` workflow pairs are historical source
+captures. They remain the extension entry's declared bundle and runtime
+declaration; no request compiles them. Every request is compiled into a
+request-specific native bundle before execution.

@@ -102,7 +102,7 @@ def test_skill_example_is_admitted(name, examples, assets, tmp_path, monkeypatch
         assert any(node["class_type"] == "ImageToMask" for node in graph.values())
 
 
-def test_skill_edit_audio_generation_is_rejected(examples, assets, tmp_path):
+def test_skill_v1_request_is_refused_through_the_public_path(examples, assets, tmp_path):
     document = {
         "version": 1, "operation": "edit",
         "source": {"asset": "bike.mp4", "range": [0.0, 3.0]},
@@ -412,7 +412,7 @@ def test_blocked_joint_plan_retains_inspection_pass_count(conflict, assets, tmp_
 
 
 @pytest.mark.parametrize('name', ['source-free', 'references', 'character-swap', 'continuation', 'fixed-audio-redub',
-                                 'bridge', 'insert', 'continuation-guide'])
+                                 'bridge', 'insert', 'continuation-guide', 'continuation-to-still'])
 def test_installed_base_recipes_compile(name, tmp_path, monkeypatch):
     from astrid.core.generation.templates import fill, find
 
@@ -436,6 +436,8 @@ def test_installed_base_recipes_compile(name, tmp_path, monkeypatch):
     # A continuation has a shorter retained prefix than its output.
     if name == 'continuation':
         values['source_range'] = [0, 2]
+    if name == 'continuation-to-still':
+        values.update(source_range=[0, 2], end_image='image')
     if name == 'continuation-guide':
         values.update(duration=2.625, source_range=[0, 1.625], guide='image', guide_frame=62)
     asset_map = {'video': str(video), 'image': str(image), 'voice': str(voice)}
@@ -473,6 +475,14 @@ def test_installed_base_recipes_compile(name, tmp_path, monkeypatch):
                             asset_map=asset_map)
     assert result['status'] == 'ready', result
     assert observed['graph']
+    if name == 'continuation-to-still':
+        assert 'continuation' not in request
+        assert [row['role'] for row in request['media']] == ['timeline', 'timeline']
+        assert request['media'][1]['at'] == {'frame': -1} and request['media'][1]['hold'] == 'chunk'
+        # One job on the full canvas: no prefix context initializer, one sampler.
+        graph = observed['graph']
+        assert not any(node['class_type'] == 'MiniMaxH3ExistingVideoMaskedContext' for node in graph.values())
+        assert sum(node['class_type'] == 'SamplerCustomAdvanced' for node in graph.values()) == 1
     if name == 'continuation-guide':
         graph = observed['graph']
         assert graph['prefix_context']['class_type'] == 'MiniMaxH3ExistingVideoMaskedContext'

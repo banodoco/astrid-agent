@@ -97,11 +97,7 @@ resources:
 - kind: implementation
   path: __init__.py
 - kind: profile
-  path: profiles/native-v1.yaml
-- kind: profile
   path: profiles/native-v2.yaml
-- kind: schema
-  path: schemas/request.v1.json
 - kind: schema
   path: schemas/request.v2.json
 - kind: implementation

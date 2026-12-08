@@ -19,7 +19,8 @@ def _install_engine_facts() -> None:
     engine_facts.install(comfyui_facts())
 
 
-def _v1(operation: str) -> Any:
+def _named(operation: str) -> Any:
+    """A request whose assets use short ids ("source", "image-0")."""
     raw: dict[str, Any] = {
         "version": 2, "duration": 1, "prompt": "Keep the source second intact.",
         "media": [], "settings": {"seed": 42, "steps": 8},
@@ -51,7 +52,8 @@ def _v2(*, continuation: bool) -> Any:
         "settings": {},
     }
     if continuation:
-        raw["continuation"] = True
+        # The one-second source becomes a prefix: the following second is generated.
+        raw["duration"] = 2
     return normalize_request(raw)
 
 
@@ -134,8 +136,7 @@ def _assert_prepared_conform(
 
 
 ROUTES = [
-    pytest.param(lambda: _v1("continue"), "source", id="v1-continue"),
-    pytest.param(lambda: _v1("edit"), "source", id="v1-edit"),
+    pytest.param(lambda: _named("edit"), "source", id="named-source"),
     pytest.param(lambda: _v2(continuation=False), "source.mp4", id="v2-source-backed"),
     pytest.param(lambda: _v2(continuation=True), "source.mp4", id="v2-extension-context"),
 ]
@@ -183,7 +184,7 @@ def test_wrong_size_silent_source_is_conformed_without_adding_audio(
     assert f'{source_video["width"]}x{source_video["height"]}' == dimensions
     out_dir = tmp_path / "prepared"
     preparation = prepare_request(
-        _v1("edit"), asset_map={"source": str(source)}, out_dir=out_dir,
+        _named("edit"), asset_map={"source": str(source)}, out_dir=out_dir,
     )
     _assert_prepared_conform(preparation, source, out_dir, audio=False)
 
@@ -232,7 +233,7 @@ def test_short_audio_range_fails_instead_of_synthesizing_missing_samples(tmp_pat
     assert durations["audio"] < 1.0
     out_dir = tmp_path / "prepared"
     with pytest.raises(PreparationError, match="source streams must cover the requested range"):
-        prepare_request(_v1("continue"), asset_map={"source": str(source)}, out_dir=out_dir)
+        prepare_request(_named("continue"), asset_map={"source": str(source)}, out_dir=out_dir)
     assert not (out_dir / "conformed-source").exists()
 
 
@@ -241,7 +242,7 @@ def test_missing_ffprobe_has_coded_error(monkeypatch: pytest.MonkeyPatch, tmp_pa
     source.write_bytes(b"source")
     monkeypatch.setattr(prepare_module.shutil, "which", lambda _: None)
     with pytest.raises(PreparationError) as raised:
-        prepare_request(_v1("edit"), asset_map={"source": str(source)})
+        prepare_request(_named("edit"), asset_map={"source": str(source)})
     envelope = coerce_astrid_error(raised.value).to_envelope()
     assert {key: envelope[key] for key in ("code", "message", "field", "fix")} == {
         "code": "H3_SOURCE_AV_FFPROBE",
@@ -255,7 +256,7 @@ def test_unreadable_source_is_rejected_before_submission(tmp_path: Path) -> None
     source = tmp_path / "fixture.mp4"
     source.write_bytes(b"opaque non-media test fixture")
     with pytest.raises(PreparationError) as raised:
-        prepare_request(_v1("edit"), asset_map={"source": str(source)})
+        prepare_request(_named("edit"), asset_map={"source": str(source)})
     envelope = coerce_astrid_error(raised.value).to_envelope()
     assert envelope["code"] == "H3_SOURCE_AV_PROBE"
     assert envelope["field"] == "source.asset"
@@ -276,8 +277,8 @@ def test_source_free_generate_never_probes_a_source(
     from PIL import Image
     Image.new("RGB", (32, 32)).save(reference)
     monkeypatch.setattr(prepare_module.subprocess, "run", spy)
-    v1 = prepare_request(_v1("generate"), asset_map={"image-0": str(reference)})
-    v2 = prepare_request(_v2_source_free(), asset_map={"look.png": str(reference)})
-    assert v1["status"] == "prepared"
-    assert v2["status"] == "prepared"
+    named = prepare_request(_named("generate"), asset_map={"image-0": str(reference)})
+    look = prepare_request(_v2_source_free(), asset_map={"look.png": str(reference)})
+    assert named["status"] == "prepared"
+    assert look["status"] == "prepared"
     assert not [argv for argv in probed if "ffprobe" in argv[0]]

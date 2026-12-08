@@ -253,7 +253,7 @@ def test_invalid_request_preserves_structured_error_in_sdk_and_cli(tmp_path, cap
     captured = capsys.readouterr()
     sdk_error = caught.value.to_envelope()
     issue, = sdk_error["issues"]
-    assert caught.value.fix == "Correct the request using its v1/v2 schema"
+    assert caught.value.fix == "Correct the request using its v2 schema"
     assert issue["code"] == "h3.request.invalid"
     assert issue["message"].startswith("request is not valid JSON/YAML")
     assert issue["details"] == {"field": "request", "fix": caught.value.fix}

@@ -67,7 +67,7 @@ def test_edit_rejects_invalid_spec_before_writing(tmp_path) -> None:
     assert not path.exists()
 
 
-def test_edit_updates_v1_without_changing_other_request_fields(tmp_path, capsys) -> None:
+def test_edit_refuses_a_v1_request_without_writing(tmp_path, capsys) -> None:
     document = {
         "version": 1, "operation": "generate", "source": None,
         "content": {"prompt": "A quiet cafe."}, "output": {"duration": 5},
@@ -81,16 +81,6 @@ def test_edit_updates_v1_without_changing_other_request_fields(tmp_path, capsys)
     assert cli.main(["edit", "--spec", str(source), "--prompt", prompt,
                          "--duration", "6", "--out", str(out)]) != 0
     assert "Request version 1 is no longer supported; rewrite it as request v2." in capsys.readouterr().err
-    assert not out.exists()
-
-
-@pytest.mark.parametrize(("container", "flag"), [("content", "--prompt"), ("output", "--duration")])
-@pytest.mark.parametrize("invalid", [None, "not an object", []])
-def test_edit_rejects_invalid_v1_container_without_writing(tmp_path, capsys, container, flag, invalid) -> None:
-    source = _write(tmp_path / "source.json", {"version": 1, container: invalid})
-    out = tmp_path / "edited.json"
-    assert cli.main(["edit", "--spec", str(source), flag, "6", "--out", str(out)]) != 0
-    assert "h3.request.invalid" in capsys.readouterr().err
     assert not out.exists()
 
 

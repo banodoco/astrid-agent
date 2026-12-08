@@ -60,71 +60,117 @@ def test_description_projects_table_with_worker_pins():
     json.dumps(description)
 
 
-def test_adapter_continuation_conflict_names_both_features_and_fix():
-    request = _request()
-    request["settings"]["adapter"] = {"id": "character_swap_v1"}
-    request["continuation"] = True
-    request["media"].append({"asset": "reference.mp4", "role": "reference", "modality": "video"})
+def _prefix_clip(path, *, frames=96, audio=True):
+    import subprocess
+
+    command = ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=blue:s=1024x576:r=24"]
+    if audio:
+        command += ["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"]
+    command += ["-frames:v", str(frames), "-t", str(frames / 24), "-c:v", "ffv1"]
+    command += ["-c:a", "pcm_s16le", "-ac", "2"] if audio else ["-an"]
+    subprocess.run([*command, str(path)], check=True, capture_output=True)
+    return path
+
+
+def _compile_prefix(tmp_path, raw, files):
+    from astrid.packs.h3_av.shared.compile import compile_preparation
+    from astrid.packs.h3_av.shared.prepare import prepare_request
+
+    prepared = prepare_request(normalize_request(raw), asset_map=files)
+    return compile_preparation(prepared, out_dir=tmp_path / "compiled")
+
+
+def test_adapter_continuation_conflict_names_both_features_and_fix(tmp_path):
+    """Character Swap continues a prefix only through its context, which needs its soundtrack."""
+    from PIL import Image
+
+    from astrid.packs.h3_av.shared.compile import CompilationError
+
+    files = {"clip": str(_prefix_clip(tmp_path / "clip.mkv", frames=48, audio=False)),
+             "performance": str(_prefix_clip(tmp_path / "performance.mkv", frames=48)),
+             "look": str(tmp_path / "look.png")}
+    Image.new("RGB", (64, 64), "white").save(files["look"])
+    raw = {"version": 2, "prompt": "In <Video 1> the person speaks. See <Picture 1>.", "duration": 3,
+           "settings": {"adapter": {"id": "character_swap_v1"}},
+           "media": [{"id": "clip", "asset": "clip", "role": "timeline", "modality": "video",
+                      "at": {"frame": 0}, "range": [0, 2]},
+                     {"asset": "performance", "role": "reference", "modality": "video", "range": [0, 2]},
+                     {"asset": "look", "role": "reference", "modality": "image"}]}
     conflict = LIMITS["LoRA"]["conflicts"][0]
-    with pytest.raises(H3RequestError) as exc:
-        normalize_request(request)
+    with pytest.raises(CompilationError) as exc:
+        _compile_prefix(tmp_path, raw, files)
     for feature in conflict["features"]:
         assert feature in str(exc.value)
     assert conflict["fix"] in str(exc.value)
+    assert str(exc.value).startswith("clip: ")
+    assert not list((tmp_path / "compiled").rglob("workflow.py"))
 
 
-def test_continuation_prefix_edit_is_refused_with_two_job_fix():
-    request = _request()
-    request.update(duration=5, continuation=True)
-    request["media"] = [{"asset": "clip.mp4", "role": "timeline", "modality": "video",
-                         "at": {"frame": 0}, "range": [0, 3],
-                         "edit": [{"stream": "video", "during": [1, 2],
-                                   "mask": {"rectangle": [0, 0, 20, 20]}}]}]
-    conflict = LIMITS["place"]["conflicts"][0]
-    with pytest.raises(H3RequestError) as exc:
-        normalize_request(request)
-    assert "continuation=true" in str(exc.value)
-    assert "media[0].edit[0]" in str(exc.value)
-    assert conflict["fix"] in str(exc.value)
+def test_continuation_prefix_edit_is_refused_with_two_job_fix(tmp_path):
+    from astrid.packs.h3_av.shared.compile import CompilationError
+
+    files = {"clip": str(_prefix_clip(tmp_path / "clip.mkv"))}
+    raw = {"version": 2, "prompt": "A scene.", "duration": 5,
+           "media": [{"id": "clip", "asset": "clip", "role": "timeline", "modality": "video",
+                      "at": {"frame": 0}, "range": [0, 3],
+                      "edit": [{"stream": "video", "during": [1, 2],
+                                "mask": {"rectangle": [0, 0, 20, 20]}}]}]}
+    with pytest.raises(CompilationError) as exc:
+        _compile_prefix(tmp_path, raw, files)
+    assert str(exc.value) == ("clip.edit[0]: cannot modify continuation prefix clip; "
+                              "edit it first, then continue that result in a second job (two jobs)")
     # A full-length placement has no continuation suffix.
-    request["media"][0]["range"] = [0, 5]
-    assert normalize_request(request)
+    raw["media"][0]["range"] = [0, 4]
+    raw["duration"] = 4
+    assert normalize_request(raw)
 
 
 @pytest.mark.parametrize("control,value", [("strength", 0.5), ("seed", 17)])
-def test_continuation_prefix_edit_with_control_refuses_before_build(control, value):
-    cases = json.loads((Path(__file__).parent / "fixtures/edit_binding.json").read_text())
-    request = cases[2]["v2"]
-    request.update(duration=5, continuation=True)
-    request["media"][0]["edit"][0][control] = value
-    conflict = LIMITS["place"]["conflicts"][0]
-    with pytest.raises(H3RequestError) as exc:
-        normalize_request(request)
-    assert "continuation=true" in str(exc.value)
-    assert "media[0].edit[0]" in str(exc.value)
-    assert conflict["fix"] in str(exc.value)
+def test_continuation_prefix_edit_with_control_refuses_before_build(tmp_path, control, value):
+    from astrid.packs.h3_av.shared.compile import CompilationError
+
+    files = {"clip": str(_prefix_clip(tmp_path / "clip.mkv"))}
+    raw = {"version": 2, "prompt": "A scene.", "duration": 5,
+           "media": [{"id": "clip", "asset": "clip", "role": "timeline", "modality": "video",
+                      "at": {"frame": 0}, "range": [0, 3],
+                      "edit": [{"stream": "video", "during": [1, 2], "mask": {"full_frame": True},
+                                control: value}]}]}
+    rule = LIMITS["place"]["control_rules"]["sealed_continuation"]
+    with pytest.raises(CompilationError) as exc:
+        _compile_prefix(tmp_path, raw, files)
+    assert str(exc.value) == rule["message"]
+    assert rule["features"][0] == "prefix continuation"
+    assert not list((tmp_path / "compiled").rglob("workflow.py"))
 
 
-def test_prefix_check_uses_half_open_intervals_and_requires_continuation():
-    from astrid.packs.h3_av.shared.request_v2 import continuation_prefix_conflict
+@pytest.mark.parametrize("first,refused", [(72, False), (71, True)])
+def test_prefix_check_uses_half_open_intervals(tmp_path, first, refused):
+    """A video edit starting at the prefix's end frame does not modify the prefix."""
+    from astrid.packs.h3_av.shared.compile import CompilationError
 
-    media = [{"role": "timeline", "modality": "video", "resolved_at": {"value": 0},
-              "resolved_range": [0, 72], "edit": [{"stream": "video", "action": "generate",
-                  "resolved": {"range": [72, 96]}}]}]
-    assert continuation_prefix_conflict(media, True) is None
-    media[0]["edit"][0]["resolved"]["range"] = [71, 96]
-    assert continuation_prefix_conflict(media, True) is not None
-    assert continuation_prefix_conflict(media, False) is None
+    files = {"clip": str(_prefix_clip(tmp_path / "clip.mkv"))}
+    raw = {"version": 2, "prompt": "A scene.", "duration": 4,
+           "media": [{"id": "clip", "asset": "clip", "role": "timeline", "modality": "video",
+                      "at": {"frame": 0}, "range": [{"frame": 0}, {"frame": 72}],
+                      "edit": [{"stream": "video", "during": [{"frame": first}, {"frame": 96}],
+                                "mask": {"full_frame": True}}]}]}
+    with pytest.raises(CompilationError) as exc:
+        _compile_prefix(tmp_path, raw, files)
+    assert ("cannot modify continuation prefix clip" in str(exc.value)) is refused
 
 
-def test_unmeasured_prefix_is_checked_when_its_range_is_resolved():
-    from astrid.packs.h3_av.shared.request_v2 import continuation_prefix_conflict
+@pytest.mark.parametrize("source_range", ["end", "omitted"])
+def test_unbounded_prefix_edit_is_checked_once_measured(tmp_path, source_range):
+    from astrid.packs.h3_av.shared.compile import CompilationError
 
-    media = [{"role": "timeline", "modality": "video", "resolved_at": {"value": 0},
-              "edit": [{"stream": "video", "action": "generate", "resolved": {"range": [1, 2]}}]}]
-    assert continuation_prefix_conflict(media, True) is None
-    media[0]["resolved_range"] = [0, 48]
-    assert "media[0].edit[0]" in continuation_prefix_conflict(media, True)
+    files = {"clip": str(_prefix_clip(tmp_path / "clip.mkv", frames=48))}
+    placed = {"id": "clip", "asset": "clip", "role": "timeline", "modality": "video", "at": {"frame": 0},
+              "edit": [{"stream": "video", "during": [1, 2], "mask": {"full_frame": True}}]}
+    if source_range == "end":
+        placed["range"] = [0, "end"]
+    raw = {"version": 2, "prompt": "A scene.", "duration": 3, "media": [placed]}
+    with pytest.raises(CompilationError, match=r"^clip\.edit\[0\]: cannot modify continuation prefix clip"):
+        _compile_prefix(tmp_path, raw, files)
 
 
 def test_adapter_model_conflict_names_both_features_and_fix():
@@ -297,9 +343,7 @@ def test_adapter_timeline_conflicts_name_features_and_fix(index, timeline):
 
 
 @pytest.mark.parametrize("kind,rule,accepted,refused", [
-    ("LoRA", "legacy_adapter", {"strength": 1}, {"seed": 1}),
     ("LoRA", "sealed_adapter", {"strength": 1, "seed_authored": False}, {"strength": 1, "seed_authored": True}),
-    ("place", "legacy_continuation", {}, {"strength": 1}),
     ("place", "sealed_continuation", {"strength_authored": False}, {"strength_authored": True}),
 ])
 def test_authored_control_rule_reports_its_original_boundary(kind, rule, accepted, refused):
@@ -324,40 +368,9 @@ def test_adapter_minimum_reference_counts():
         assert str(exc.value), row["source_ref"]
 
 
-def test_continuation_reference_limits_and_one_past():
-    from astrid.packs.h3_av.shared.prepare import PreparationError, _admit_conditioning
-
-    row = LIMITS["place"]["limits"]["continuation_references"]
-    for modality in ("image", "video", "audio"):
-        limit = row["value"][modality]
-        def request_with(count):
-            request = _request()
-            request["continuation"] = True
-            request["media"] = [{"asset": f"ref-{n}", "role": "reference", "modality": modality} for n in range(count)]
-            return normalize_request(request)
-        assert len(_admit_conditioning(request_with(limit), [])) == limit, row["source_ref"]
-        with pytest.raises(PreparationError, match="continuation references") as exc:
-            _admit_conditioning(request_with(limit + 1), [])
-        assert str(exc.value), row["source_ref"]
-
-
 @pytest.mark.parametrize("modality", ["image", "video", "audio"])
-def test_cc8_join_reference_only_legacy_one_past_by_modality(modality):
-    from astrid.packs.h3_av.shared.prepare import PreparationError, _admit_conditioning
-
-    limit = LIMITS["place"]["limits"]["continuation_references"]["value"][modality]
-    raw = _request()
-    raw["continuation"] = True
-    raw["media"] = [{"asset": f"ref-{index}", "role": "reference", "modality": modality}
-                    for index in range(limit + 1)]
-    with pytest.raises(PreparationError, match="continuation references"):
-        _admit_conditioning(normalize_request(raw), [])
-
-
-@pytest.mark.parametrize("flag", [None, True])
-@pytest.mark.parametrize("modality", ["image", "video", "audio"])
-def test_cc8_join_native_prefix_keeps_reference_capacity(tmp_path, flag, modality):
-    """Real native prefixes keep capacity above each captured-route limit."""
+def test_cc8_join_native_prefix_keeps_reference_capacity(tmp_path, modality):
+    """Real native prefixes bind more references than the old fixed two-slot graph had."""
     import subprocess
     import wave
 
@@ -373,7 +386,7 @@ def test_cc8_join_native_prefix_keeps_reference_capacity(tmp_path, flag, modalit
         "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-frames:v", "48",
         "-t", "2", "-c:v", "ffv1", "-c:a", "pcm_s16le", str(source),
     ], check=True, capture_output=True)
-    count = LIMITS["place"]["limits"]["continuation_references"]["value"][modality] + 1
+    count = {"image": 3, "video": 1, "audio": 1}[modality]
     files = {"prefix": str(source)}
     media = [{"id": "prefix", "asset": "prefix", "role": "timeline", "modality": "video",
               "at": {"frame": 0}, "range": [0, "39/24"]}]
@@ -395,8 +408,6 @@ def test_cc8_join_native_prefix_keeps_reference_capacity(tmp_path, flag, modalit
         media.append(reference)
     raw = {"version": 2, "prompt": "Continue with every declared reference.",
            "duration": "63/24", "output": {"size": [64, 32]}, "media": media}
-    if flag is not None:
-        raw["continuation"] = flag
     prepared = prepare_request(normalize_request(raw), asset_map=files)
     compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
     api = load_workflow_any(compiled["workflow"]["workflow.py"]["path"]).compile(
@@ -458,18 +469,11 @@ def test_conditioning_duration_limits_and_one_sample_past(monkeypatch):
     assert str(exc.value), total["source_ref"]
 
 
-def test_continuation_canvas_and_timeline_image_frame_limits():
+def test_timeline_image_frame_limits():
     from astrid.packs.h3_av.shared.request_v2 import timeline_image_limit_error
 
-    canvas = LIMITS["place"]["limits"]["continuation_canvas"]
-    request = _request()
-    request.update(continuation=True, output={"size": canvas["value"]})
-    assert normalize_request(request), canvas["source_ref"]
-    request["output"] = {"size": [canvas["value"][0] + 32, canvas["value"][1]]}
-    with pytest.raises(H3RequestError, match="continuation_canvas") as exc:
-        normalize_request(request)
-    assert str(exc.value), canvas["source_ref"]
-
+    assert "continuation_canvas" not in LIMITS["place"]["limits"]
+    assert "continuation_references" not in LIMITS["place"]["limits"]
     row = LIMITS["place"]["limits"]["timeline_image_frame"]
     request = _request()
     assert row["value"] == {"min": 0, "max_exclusive": "delivered_frame_count"}
@@ -660,7 +664,7 @@ def test_generic_host_accepts_only_a_mapping_from_the_optional_hook(monkeypatch)
         entries._entry_capabilities({"id": "example"})
 
 
-@pytest.mark.parametrize("feature", ["control", "phase", "prefix"])
+@pytest.mark.parametrize("feature", ["control", "phase", "continuation-flag"])
 def test_public_sdk_and_cli_refuse_before_build(feature, tmp_path, monkeypatch, capsys):
     from astrid.core.generation import cli, entries, preflight, settings
     from astrid.core.generation.preflight import GenerationReadinessError
@@ -682,7 +686,7 @@ def test_public_sdk_and_cli_refuse_before_build(feature, tmp_path, monkeypatch, 
         document["media"] = [{"asset": "clip.mp4", "role": "timeline", "modality": "video",
                               "at": {"frame": 0}, "range": [0, 3],
                               "edit": [{"stream": "video", "during": [1, 2], "mask": {"full_frame": True}}]}]
-        label = "media[0].edit[0]"
+        label = "continuation is not a request field"
     path = tmp_path / "request.json"
     path.write_text(json.dumps(document), encoding="utf-8")
     with pytest.raises(GenerationReadinessError) as caught:

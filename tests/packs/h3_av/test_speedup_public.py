@@ -10,7 +10,8 @@ from astrid.packs.h3_av.shared.request import normalize_request
 
 
 @pytest.mark.parametrize('with_reference', [False, True])
-def test_v1_continuation_binds_explicit_strength_and_sampler(tmp_path: Path, with_reference: bool, valid_h3_av_source: Path):
+def test_silent_prefix_continuation_binds_explicit_strength_and_sampler(tmp_path: Path, with_reference: bool, valid_h3_av_source: Path):
+    """A silent prefix samples the full canvas and still binds the request's settings."""
     from tests.packs.h3_av.test_real_media_preflight import _ffmpeg
 
     source = tmp_path / 'silent-source.mp4'
@@ -24,17 +25,18 @@ def test_v1_continuation_binds_explicit_strength_and_sampler(tmp_path: Path, wit
         assets['reference.png'] = str(image)
         references.append({'asset': 'reference.png', 'role': 'reference', 'modality': 'image'})
     request = normalize_request({
-        'version': 2, 'duration': 7, 'continuation': True, 'prompt': 'Continue the shot.',
+        'version': 2, 'duration': 7, 'prompt': 'Continue the shot.',
         'media': [{'id': 'source', 'asset': 'source.mp4', 'role': 'timeline', 'modality': 'video',
                    'at': {'frame': 0}, 'range': [0, 4]}, *references],
         'settings': {'guidance': 1.0, 'sampler': 'euler'},
     })
     compiled = compile_preparation(prepare_request(request, asset_map=assets), out_dir=tmp_path / 'result')
+    assert 'continuation_timing' not in compiled
     graph = load_bundle(compiled['workflow']['workflow.py']['path'], trust=Provenance.USER_CONFIRMED).workflow
     api = graph.compile('api', run_inputs=compiled['workflow_inputs'])
-    assert api['935']['inputs']['lora_name'] == 'pika_h3_flex_turbo_8step_hd_ref2va.safetensors'
-    assert api['935']['inputs']['strength_model'] == 1.0
-    assert api['937']['inputs']['sampler_name'] == 'euler'
+    assert api['turbo_lora']['inputs']['lora_name'] == 'pika_h3_flex_turbo_8step_hd_ref2va.safetensors'
+    assert api['turbo_lora']['inputs']['strength_model'] == 1.0
+    assert api['sampler']['inputs']['sampler_name'] == 'euler'
     loras = [model for model in graph.requirements.models if model['subdir'] == 'loras']
     assert [model['name'] for model in loras] == ['pika_h3_flex_turbo_8step_hd_ref2va.safetensors']
     assert loras[0]['sha256'] == 'dfe46d972408d1094053ff1f30c720bf16176ec334962009767ab0fff29e6de2'

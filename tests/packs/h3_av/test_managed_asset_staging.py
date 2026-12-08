@@ -20,7 +20,7 @@ def test_compiler_archive_stages_to_comfy_input(tmp_path: Path) -> None:
     source = tmp_path / "source.mp4"
     source.write_bytes(b"fixture-video")
     request = normalize_request({
-        "version": 2, "duration": "8/3", "continuation": True,
+        "version": 2, "duration": "8/3",
         "prompt": "The speaker finishes the sentence in the same room.",
         "media": [{"id": "source", "asset": "source", "role": "timeline", "modality": "video",
                    "at": {"frame": 0}, "range": [0, "5/3"]}],

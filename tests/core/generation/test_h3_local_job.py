@@ -89,7 +89,7 @@ def test_job_runs_h3_build_and_after_outputs_once_each(tmp_path, monkeypatch, pr
     monkeypatch.setattr("astrid.core.generation.preflight.require_generation_target_readiness", lambda *a: None)
     monkeypatch.setattr(entries, "target_schema", lambda *a, **k: None)
     sealed = {}
-    generated = _video(tmp_path / "generated.mp4", 4.5)
+    generated = _video(tmp_path / "generated.mp4", 4)  # exactly the 96 requested frames
 
     def settle(workflow, out, **kwargs):
         """The run action's seam: the hook sees the generated output before it is sealed."""

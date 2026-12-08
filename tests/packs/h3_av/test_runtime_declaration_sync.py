@@ -76,7 +76,7 @@ def _compile_v2_context(tmp_path: Path, *, with_reference: bool):
         asset_map["reference.png"] = str(reference)
     request = normalize_request({
         "version": 2, "prompt": "Continue the source.", "duration": 2,
-        "continuation": True, "media": media, "settings": {},
+        "media": media, "settings": {},
     })
     prepared = prepare_request(request, asset_map=asset_map)
     return compile_preparation(prepared, out_dir=tmp_path / "compiled")
@@ -85,7 +85,7 @@ def _compile_v2_context(tmp_path: Path, *, with_reference: bool):
 def test_active_h3_runtime_declarations_match_the_shared_recipe_and_lock(tmp_path: Path) -> None:
     expected = _recipe_runtime()
 
-    # The generated native-v1/source-free graph is the active built form.
+    # The generated source-free graph is the active built form.
     generated = build_generation_workflow(generation_inputs_from_bindings(
         references=["reference.png"], prompt="A scene.", frames=24,
         model="minimax_h3_ref2va_pruned_int8_convrot.safetensors", steps=8, seed=1,
@@ -94,17 +94,16 @@ def test_active_h3_runtime_declarations_match_the_shared_recipe_and_lock(tmp_pat
     reference = tmp_path / "generated/reference.png"
     reference.parent.mkdir(parents=True)
     Image.new("RGB", (16, 16), color=(32, 64, 128)).save(reference)
-    v1_request = normalize_request({
+    generated_request = normalize_request({
         "version": 2, "duration": 1, "prompt": "A scene.",
         "media": [{"asset": "reference.png", "role": "reference", "modality": "image"}],
         "settings": {"steps": 8, "seed": 1},
     })
-    v1_preparation = prepare_request(v1_request, asset_map={"reference.png": str(reference)})
-    v1_compiled = compile_preparation(v1_preparation, out_dir=tmp_path / "generated/compiled")
-    assert v1_compiled["workflow"]["workflow.py"]["path"].endswith("workflow-bundle/workflow.py")
+    generated_preparation = prepare_request(generated_request, asset_map={"reference.png": str(reference)})
+    generated_compiled = compile_preparation(generated_preparation, out_dir=tmp_path / "generated/compiled")
+    assert generated_compiled["workflow"]["workflow.py"]["path"].endswith("workflow-bundle/workflow.py")
 
-    # Native-v1 continuation copies its primary scaffold; native-v2 chooses the
-    # reference scaffold only when references exist. These compile paths prove
+    # Continuation compiles with and without references. These compile paths prove
     # the metadata consumed by the engine, rather than only checking source text.
     no_reference = _compile_v2_context(tmp_path / "without-reference", with_reference=False)
     with_reference = _compile_v2_context(tmp_path / "with-reference", with_reference=True)
@@ -118,7 +117,7 @@ def test_active_h3_runtime_declarations_match_the_shared_recipe_and_lock(tmp_pat
     from vibecomfy.workflow_bundle import load_bundle
 
     selected_generated = load_bundle(
-        v1_compiled["workflow"]["workflow.py"]["path"], trust=Provenance.AGENT_AUTHORED
+        generated_compiled["workflow"]["workflow.py"]["path"], trust=Provenance.AGENT_AUTHORED
     )
     _assert_runtime(selected_generated.workflow.metadata["requirements"]["runtime"], expected)
 
@@ -132,7 +131,7 @@ def test_active_h3_runtime_declarations_match_the_shared_recipe_and_lock(tmp_pat
         _assert_runtime(selected.workflow.metadata["requirements"]["runtime"], expected)
         _assert_runtime(expected_metadata["requirements"]["runtime"], expected)
 
-    profile = yaml.safe_load((PACK / "profiles/native-v1.yaml").read_text(encoding="utf-8"))
+    profile = yaml.safe_load((PACK / "profiles/native-v2.yaml").read_text(encoding="utf-8"))
     assert profile["runtime"]["comfy_version"] == expected["comfy_version"]
     for package, version in expected["packages"].items():
         assert profile["runtime"][package] == version

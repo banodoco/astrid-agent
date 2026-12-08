@@ -366,7 +366,7 @@ def test_continuation_refuses_prefix_audio_grants_before_artifacts(tmp_path, fix
 
     source = tmp_path / "source.mkv"
     _av(source, frames=42, color="blue", frequency=440)
-    raw = {"version": 2, "prompt": "Continue", "duration": 2, "continuation": True,
+    raw = {"version": 2, "prompt": "Continue", "duration": 2,
            "media": [{"id": "prefix", "asset": "source", "role": "timeline", "modality": "video",
                       "at": {"frame": 0}, "range": [0, 1.75], "edit": [{"stream": "audio", "during": [0, 1]}]}]}
     files = {"source": str(source)}
@@ -447,44 +447,6 @@ def _assert_single_public_video(compiled: dict, *, internal_outputs: list[str]) 
     assert intent["groups"] == [{"group_key": "main", "selectors": public["selectors"]}]
 
 
-def _request(**overrides):
-    value = {
-        "version": 1,
-        "operation": "edit",
-        "source": {"asset": "source.mp4", "range": [0, 4]},
-        "output": {"duration": 4},
-        "content": {"prompt": "Keep the shot and replace the spoken line."},
-        "changes": {
-            "video": [{"during": [1, 3], "area": {"full_frame": True}, "action": "generate"}],
-            "audio": [{"during": [0.5, 1.25], "action": "generate", "dialogue": "Say hello."}],
-        },
-        "references": [],
-        "overrides": {"steps": 12, "seed": 7},
-    }
-    value.update(overrides)
-    return normalize_request(value)
-
-
-def _prepared(
-    tmp_path: Path, request, *, masks: bool = False, references: bool = False,
-    source_path: Path | None = None,
-):
-    source = source_path or (tmp_path / "source.mp4")
-    if source_path is None:
-        source.write_bytes(b"source-video")
-    asset_map = {"source.mp4": str(source)}
-    if masks:
-        mask = tmp_path / "mask.png"
-        from PIL import Image
-        Image.new("L", (1024, 576), 255).save(mask)
-        asset_map["mask.png"] = str(mask)
-    if references:
-        ref = tmp_path / "reference.png"
-        ref.write_bytes(b"reference-image")
-        asset_map["reference.png"] = str(ref)
-    return prepare_request(request, asset_map=asset_map)
-
-
 def _prepared_v2(tmp_path: Path, document, *, audio=True):
     from PIL import Image
     from tests.packs.h3_av.test_native_v2_contract import _av
@@ -513,18 +475,18 @@ def _native_edit_document(*, during):
             "settings": {"steps": 12, "seed": 7}}
 
 
-@pytest.mark.parametrize("captured", [False, True])
-def test_captured_compatibility_route_is_sealed(tmp_path, captured):
+@pytest.mark.parametrize("silent", [False, True])
+def test_prefix_route_is_sealed(tmp_path, silent):
+    """Both prefix arrangements are sealed in the snapshot; a changed pass is refused."""
     from copy import deepcopy
     from astrid.packs.h3_av.shared.compile import compile_job
+    from astrid.packs.h3_av.shared.generation import prefix_arrangement
     from vibecomfy.cli_loader import load_workflow_any
 
     document = {"version": 2, "prompt": "Continue the same prefix.", "duration": 7,
                 "media": [{"id": "prefix", "asset": "source.mp4", "role": "timeline",
                            "modality": "video", "at": {"frame": 0}, "range": [0, 4]}]}
-    if captured:
-        document["continuation"] = True
-    prepared = _prepared_v2(tmp_path, document, audio=not captured)
+    prepared = _prepared_v2(tmp_path, document, audio=not silent)
     job = prepared["job"]
     bindings = {key: prepared[key] for key in ("assets", "occurrence_bindings", "request_digest")}
     sealed = deepcopy(job)
@@ -534,27 +496,27 @@ def test_captured_compatibility_route_is_sealed(tmp_path, captured):
     assert job == sealed
     assert "continuation" not in job
     assert compiled["contribution_snapshot_digest"] == job["contribution_snapshot"]["digest"]
-    assert job["passes"] == [{"id": "captured-continuation" if captured else "pass-1"}]
-    assert ("captured_continuation" in job["contribution_snapshot"]["document"]["requirement_conditions"]) is captured
-    if captured:
-        assert graph["935"]["class_type"] == "LoraLoaderModelOnly"
-        assert compiled["workflow_inputs"]["source_frames"] == 96
-        assert compiled["workflow_inputs"]["duration"] == 124 / 24
+    assert job["passes"] == [{"id": "pass-1"}]
+    conditions = job["contribution_snapshot"]["document"]["requirement_conditions"]
+    assert "captured_continuation" not in conditions
+    assert prefix_arrangement(job) == ("canvas" if silent else "context")
+    if silent:
+        assert "prefix_context" not in graph
+        assert compiled["capabilities"]["mask_binding"] == "per-frame video mask"
+        assert compiled["capabilities"]["generation_timing"]["raw_frames"] == 175
     else:
         assert graph["prefix_context"]["class_type"] == "MiniMaxH3ExistingVideoMaskedContext"
         assert graph["target"]["inputs"]["length"] == 124
         assert compiled["continuation_timing"]["expected_graph_output_frames"] == 168
     changed = deepcopy(job)
-    changed["passes"][0]["id"] = "pass-1" if captured else "captured-continuation"
+    changed["passes"][0]["id"] = "captured-continuation"
     destination = tmp_path / "changed-route"
     with pytest.raises(CompilationError, match="does not match its admitted contribution snapshot"):
         compile_job(changed, bindings, destination)
     assert not destination.exists()
 
 
-
-
-def test_imported_v1_regional_change_binds_native_red_mask(tmp_path: Path) -> None:
+def test_regional_mask_edit_binds_native_red_mask(tmp_path: Path) -> None:
     from vibecomfy.cli_loader import load_workflow_any
 
     compiled = compile_preparation(
@@ -625,7 +587,7 @@ def test_native_continuation_binds_zero_one_or_two_actual_reference_slots(tmp_pa
 
 
 def test_unsupported_capabilities_fail_before_graph_submission(tmp_path: Path) -> None:
-    document = {"version": 2, "prompt": "continue", "duration": 7, "continuation": True,
+    document = {"version": 2, "prompt": "continue", "duration": 7,
                 "media": [{"id": "source", "asset": "source.mp4", "role": "timeline", "modality": "video",
                            "at": {"frame": 0}, "range": [0, 4]},
                           *[{"asset": "reference.png", "role": "reference", "modality": "image"}
@@ -694,18 +656,6 @@ def test_native_bindings_preserve_prompt_duration_masks_and_audio_intervals(tmp_
     assert compiled["capabilities"]["output_contract"] == "muxed_av_full_timeline"
     _assert_single_public_video(compiled, internal_outputs=[])
 
-
-
-def test_v1_sequential_operations_remain_fail_closed(tmp_path, valid_h3_av_source):
-    request = _request(changes={"video": [
-        {"during": [0, 2], "area": {"full_frame": True}, "action": "generate"},
-        {"during": [2, 4], "area": {"full_frame": True}, "action": "generate"},
-    ], "audio": []})
-    with pytest.raises(CompilationError, match=r"^Ordered version 1 requests must be planned before compilation\.$"):
-        compile_preparation(
-            _prepared(tmp_path, request, source_path=valid_h3_av_source),
-            out_dir=tmp_path / "compiled",
-        )
 
 
 def test_lower_job_model_preserves_branch_selection():
@@ -847,6 +797,19 @@ def test_native_prefix_context_edges_trim_and_shared_canvas():
                 "ResolutionSelector", "RepeatImageBatch"}.intersection(row["class_type"] for row in api.values())
 
 
+def test_native_prefix_reads_a_source_offset_on_both_streams():
+    from dataclasses import replace
+
+    inputs = _native_prefix_inputs()
+    placed = [dict(row) for row in inputs.placed]
+    placed[0]["source_offset"], placed[1]["source_offset"] = 30, 30 * 2000
+    workflow, api = _prefix_api(replace(inputs, placed=tuple(placed)))
+    source = api["99"]["inputs"]
+    assert source["start_time"] == 30 / 24 and source["frame_load_cap"] == 120
+    assert api["prefix_context"]["inputs"]["source_audio"] == ["99", 2]
+    assert workflow.metadata["prefix_context"]["source_offset_frames"] == 30
+
+
 @pytest.mark.parametrize("count", [0, 1, 2, 3])
 def test_native_prefix_binds_each_reference_once_and_keeps_speaker(count):
     inputs = _native_prefix_inputs(images=count, speaker=count == 3)
@@ -890,11 +853,11 @@ def test_native_prefix_character_swap_keeps_both_adapters_and_reference():
 
 @pytest.mark.parametrize("case,message", [
     ("short", "prefix.*at least 39"), ("silent", "prefix continuation requires source audio"),
-    ("trim", "prefix.*origin.*explicit timeline placement"),
+    ("unpaired", "prefix.*one source time.*same range"),
     ("region", "prefix.edit.*two jobs"), ("regenerate", "prefix.edit.*two jobs"),
     ("audio", "prefix.edit.*two jobs"), ("replacement", "prefix.edit.*two jobs"),
     ("end_still", "end-still.*prefix.*two jobs"),
-    ("provider_mask", "masker.*provider mask_claims.*captured continuation context.*Omni"),
+    ("provider_mask", "masker.*provider mask_claims and prefix continuation context.*Omni"),
     ("guide_before", "early-guide.*sampled segment"),
 ])
 def test_native_prefix_refusals_name_the_item_before_graph_build(monkeypatch, case, message):
@@ -905,7 +868,7 @@ def test_native_prefix_refusals_name_the_item_before_graph_build(monkeypatch, ca
     placed = [dict(row) for row in inputs.placed]
     if case == "silent":
         placed = placed[:1]
-    elif case == "trim":
+    elif case == "unpaired":
         placed[0]["source_offset"] = 1
     elif case == "end_still":
         placed.append({"occurrence": "end-still", "id": "end-still", "modality": "image",
@@ -1096,12 +1059,12 @@ def test_native_prefix_public_job_uses_shared_canvas_references_and_adapters(tmp
         assert compiled["capabilities"]["conditioning"][0]["tag"] == "<Picture 1>"
 
 
+# A silent prefix and a prefix ending on a still are supported on the full
+# canvas; see test_prefix_continuation_cases.py.
 @pytest.mark.parametrize("case,message", [
-    ("short", "prefix.*at least 39"), ("silent", "prefix continuation requires source audio"),
-    ("trim", "prefix.*origin.*explicit timeline placement"),
+    ("short", "prefix.*at least 39"),
     ("region", r"prefix.edit\[0\].*two jobs"), ("regenerate", r"prefix.edit\[0\].*two jobs"),
     ("audio", r"prefix.edit\[0\].*two jobs"), ("fixed", r"prefix.edit\[0\].*two jobs"),
-    ("end_still", "end-still.*prefix.*two jobs"),
 ])
 def test_native_prefix_public_refusals_precede_workflow_artifacts(tmp_path, case, message):
     import subprocess
@@ -1231,7 +1194,7 @@ def test_joined_prefix_keeps_timed_prompt_guide_adapter_and_snapshot(tmp_path, a
 
 @pytest.mark.parametrize("socket", ["model", "conditioning", "guider", "sampler_wrap", "loop"])
 def test_joined_native_prefix_sockets_keep_edges_and_clock(tmp_path, monkeypatch, socket):
-    """Keep the native socket witness alongside the unchanged captured oracle."""
+    """Provider sockets keep their edges and the prefix clock."""
     from dataclasses import replace
     from astrid.packs.h3_av.shared.compile import compile_job
     from astrid.packs.h3_av.shared.contributions import thaw
@@ -1330,8 +1293,8 @@ def test_joined_native_prefix_mask_refusal_names_owners_before_artifacts(tmp_pat
     with pytest.raises(CompilationError) as caught:
         compile_job(job, bindings, destination)
     assert str(caught.value) == (
-        "prefix: fixture.conditioning: provider mask_claims and captured continuation context: "
-        "the captured initializer owns context and feather masks and exposes no mask inlet; "
+        "prefix: fixture.conditioning: provider mask_claims and prefix continuation context: "
+        "the prefix context initializer owns context and feather masks and exposes no mask inlet; "
         "Use source-free Omni or native masked edit, or remove the provider mask claim.")
     assert not destination.exists()
 

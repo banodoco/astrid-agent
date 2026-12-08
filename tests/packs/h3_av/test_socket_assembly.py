@@ -377,8 +377,8 @@ def test_continuation_sockets_keep_context_and_map_canvas_frame(tmp_path, monkey
             'sampler_in': ['sampler', 0], 'latent_in': ['prefix_context', 0],
             'sigmas_in': [_class_id(graph, 'BasicScheduler'), 0], 'noise_in': ['noise', 0], 'length_in': 73}
         video_id, audio_id = _class_id(graph, 'VAEDecode'), _class_id(graph, 'VAEDecodeAudio')
-        # CC-7a replaces the captured stream's extension_1 inlet with decoded,
-        # trimmed AV. Keep the loop-to-final-output ownership check on that path.
+        # The native prefix assembles decoded, trimmed AV. Keep the
+        # loop-to-final-output ownership check on that path.
         assembled = graph['prefix_assemble']
         assert assembled['class_type'] == 'MiniMaxH3AssembleExtension'
         assert assembled['inputs']['continuation_images'] == ['prefix_generated_pictures', 0]
@@ -420,35 +420,34 @@ def test_continuation_mask_claim_has_named_refusal_before_artifacts(tmp_path, mo
     with pytest.raises(ValueError) as caught:
         compile_job(job, bindings, destination)
     assert str(caught.value) == (
-        'prefix: fixture.conditioning: provider mask_claims and captured continuation context: '
-        'the captured initializer owns context and feather masks and exposes no mask inlet; '
+        'prefix: fixture.conditioning: provider mask_claims and prefix continuation context: '
+        'the prefix context initializer owns context and feather masks and exposes no mask inlet; '
         'Use source-free Omni or native masked edit, or remove the provider mask claim.')
     assert not destination.exists()
 
 
-def test_captured_continuation_mask_claim_has_named_refusal_before_artifacts(tmp_path, monkeypatch):
+def test_silent_prefix_mask_claim_is_not_refused_as_prefix_context(tmp_path, monkeypatch):
+    """A silent prefix samples the full canvas, which has no prefix context initializer."""
     from tests.packs.h3_av.test_real_media_preflight import _ffmpeg
+    from astrid.packs.h3_av.shared.generation import prefix_arrangement
 
     injected = _socket_inputs(monkeypatch, _mask_provider())
     source = tmp_path / 'source.mkv'
     _ffmpeg('-f', 'lavfi', '-i', 'color=c=blue:s=1024x576:r=24',
             '-frames:v', '120', '-c:v', 'ffv1', '-an', str(source))
     prepared = prepare_request(normalize_request({
-        'version': 2, 'duration': 6, 'prompt': 'Continue the captured source.', 'continuation': True,
+        'version': 2, 'duration': 6, 'prompt': 'Continue the silent source.',
         'media': [{'id': 'prefix', 'asset': 'source', 'role': 'timeline', 'modality': 'video',
                    'at': {'frame': 0}, 'range': [0, 5]}],
     }), asset_map={'source': str(source)}, provider_inputs=injected)
     job = prepared['job']
-    assert 'captured_continuation' in job['contribution_snapshot']['document']['requirement_conditions']
+    conditions = job['contribution_snapshot']['document']['requirement_conditions']
+    assert prefix_arrangement(job) == 'canvas'
+    assert 'continuation' not in conditions and 'captured_continuation' not in conditions
     bindings = {key: prepared[key] for key in ('assets', 'occurrence_bindings', 'request_digest')}
-    destination = tmp_path / 'refused'
-    with pytest.raises(ValueError) as caught:
-        compile_job(job, bindings, destination)
-    assert str(caught.value) == (
-        'prefix: fixture.conditioning: provider mask_claims and captured continuation context: '
-        'the captured initializer owns context and feather masks and exposes no mask inlet; '
-        'Use source-free Omni or native masked edit, or remove the provider mask claim.')
-    assert not destination.exists()
+    result = compile_job(job, bindings, tmp_path / 'compiled')
+    assert result['capabilities']['mask_binding'] == 'per-frame video mask'
+    assert 'prefix_context' not in _api(result)
 
 
 def test_continuation_firstframe_branch_binds_its_image_and_prompt(tmp_path):

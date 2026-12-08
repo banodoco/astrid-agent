@@ -5,8 +5,9 @@
   "type": "object",
   "additionalProperties": false,
   "required": ["version", "prompt", "media", "settings"],
-  "if": {"not": {"properties": {"continuation": {"const": true}}, "required": ["continuation"]}},
-  "then": {"properties": {"output": {"required": ["size"], "not": {"required": ["lead_in"]}}}},
+  "if": {"properties": {"output": {"required": ["lead_in"]}}, "required": ["output"]},
+  "then": {"properties": {"media": {"contains": {"required": ["role"], "properties": {"role": {"const": "timeline"}},
+    "not": {"required": ["modality"], "properties": {"modality": {"enum": ["image", "audio"]}}}}}}},
   "properties": {
     "version": {"const": 2},
     "prompt": {"oneOf": [
@@ -17,10 +18,10 @@
           "text": {"type": "string", "minLength": 1}}}}
     ]},
     "duration": {"type": ["number", "string"], "exclusiveMinimum": 0},
-    "continuation": {"type": "boolean"},
     "output": {
       "type": "object",
       "additionalProperties": false,
+      "anyOf": [{"required": ["size"]}, {"required": ["lead_in"]}],
       "properties": {
         "lead_in": {"enum": ["drop", "keep"]},
         "size": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "integer", "minimum": 32, "maximum": 16384, "multipleOf": 32}}
