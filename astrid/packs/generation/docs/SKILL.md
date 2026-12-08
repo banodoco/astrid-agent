@@ -105,7 +105,9 @@ The CLI has the same shape:
 "${XDG_DATA_HOME:-$HOME/.local/share}/astrid/run-astrid" generate video --entry h3 --inputs-json FILE --dry-run
 ```
 
-`--dry-run` prints the plan without running it. `--out` puts the result in a
+`--dry-run` prints the plan without running it. With `--placement runpod` and no
+claimed machine it stays ready and adds a `warnings` entry naming
+`astrid machines claim`, which the real run needs. `--out` puts the result in a
 folder you name; without it, files land in `./outputs/<task-id>/`.
 
 Until first-frame conditioning lands, image-to-video uses the image as a style and subject reference, not as the exact first frame; the first frame is not guaranteed to match the picture.

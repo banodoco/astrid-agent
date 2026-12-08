@@ -126,6 +126,35 @@ def test_valid_remote_request_still_requires_a_claimed_machine(monkeypatch, tmp_
                        audio_ref=str(_wav(tmp_path / "input.wav")), placement="runpod")
 
 
+_LIVE_LEASE = {"machine": "machine-1", "id": "machine-1", "state": "idle", "live": True,
+               "release_at": 4102444800.0}
+
+
+@pytest.mark.parametrize("leases", [[], [_LIVE_LEASE]], ids=["unclaimed", "claimed"])
+def test_runpod_dry_run_warns_when_the_submit_would_need_a_claim(monkeypatch, tmp_path, leases):
+    """The dry run stays ready, but says the real submit is blocked until a machine is claimed."""
+    from astrid.core.generation import placement
+    from astrid.sdk.generation import generate
+
+    monkeypatch.setattr(placement, "_runpod_leases", lambda kind: leases)
+
+    result = generate.audio(entry="transcription", mode="transcribe",
+                            audio_ref=str(_wav(tmp_path / "input.wav")),
+                            placement="runpod", dry_run=True)
+
+    assert result["status"] == "ready"
+    assert result["issues"] == []
+    if leases:
+        assert "warnings" not in result
+    else:
+        assert result["warnings"] == [{
+            "code": "no_machine_claimed",
+            "message": "no machine is claimed, so submitting this request would be refused: "
+                       "run `astrid machines claim` first",
+            "argv": ["astrid", "machines", "claim"],
+        }]
+
+
 def _transcripts_namespace(client, consent=()):
     return argparse.Namespace(
         media_id="sha256:" + "0" * 64, project="minkhole", client=client,

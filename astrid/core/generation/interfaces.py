@@ -138,6 +138,8 @@ class ReadinessEnvelope(TypedDict):
     next_action: NotRequired[ReadinessNextAction | None]
     summary: NotRequired[str]
     plan: NotRequired[RequirementsPlan]
+    # Advisory notes that leave the status as it is, e.g. a remote dry run with no claimed machine.
+    warnings: NotRequired[list[dict[str, Any]]]
 
 
 class GenerationErrorEnvelope(ReadinessEnvelope):

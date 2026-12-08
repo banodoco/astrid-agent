@@ -527,6 +527,21 @@ def _require_claimed_machine(kind, machine=None):
         raise GenerationInputError(_NO_MACHINE)
 
 
+def _claimed_machine_warning(kind, machine=None):
+    """A dry-run warning when the real submit would stop for want of a claimed machine.
+
+    The dry run proves admission and stays ready; this names the one step it does not cover.
+    It reads the same local custody as ``_require_claimed_machine``."""
+    try:
+        _require_claimed_machine(kind, machine)
+    except GenerationInputError:
+        return {'code': 'no_machine_claimed',
+                'message': 'no machine is claimed, so submitting this request would be refused: '
+                           'run `astrid machines claim` first',
+                'argv': ['astrid', 'machines', 'claim']}
+    return None
+
+
 def _runpod_placement_policy(*, engine, machine=None, consent=(), idle_timeout_s=None):
     """A job may shorten its warm hold; the claim owns its paid bounds."""
     return {'kind': 'runpod', 'engine': engine,
@@ -2363,6 +2378,12 @@ class GenerationFacade:
             readiness['entry'].update(preview)
             if align == 'trust':
                 readiness['alignment'] = {'mode': 'trust', 'verified': False}
+            if is_remote_target:
+                # Kept out of ``issues`` so the dry run still reads ready: the request is admissible,
+                # and the claim is a separate step the person may take after the dry run.
+                warning = _claimed_machine_warning(placement.kind, placement.machine)
+                if warning is not None:
+                    readiness['warnings'] = [warning]
             return readiness
 
         from vibecomfy.workflow_bundle import emit_bundle
