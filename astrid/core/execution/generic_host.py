@@ -7689,7 +7689,10 @@ class GenericPackHost:
             if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
                 raise HostError("clip renderer requires an admitted source digest")
             try:
-                _require_renderer_origin(owner_root.resolve(), owner, Path(REPO_ROOT))
+                # Use the same host-owned project context as discover(); a
+                # task-supplied path must not add another source authority.
+                project_root = self.pack_roots[0] if self.pack_roots else REPO_ROOT
+                _require_renderer_origin(owner_root.resolve(), owner, Path(project_root))
                 visit(owner, owner_root)
                 if selected[owner]["source_digest"] != expected:
                     raise HostError("clip renderer source digest mismatch")
