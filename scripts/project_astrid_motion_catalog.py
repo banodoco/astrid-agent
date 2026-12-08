@@ -78,6 +78,16 @@ def replace_motion_rows(source: str, rows: list[dict]) -> str:
             ).replace("\n", "\n  ")
             replacements.append((cursor, row_end, replacement))
         cursor = row_end
+    if not found:
+        # Motion rows moved to poms_packs, so the Agent catalog no longer carries them.
+        insert_at = payload.rstrip().rfind("]")
+        body = payload[:insert_at].rstrip()
+        rows_text = ",\n  ".join(
+            json.dumps(expected[key], indent=2, sort_keys=True, ensure_ascii=False).replace("\n", "\n  ")
+            for key in sorted(expected)
+        )
+        payload = body + (",\n  " if decoded else "") + rows_text + "\n" + payload[insert_at:]
+        return source[:start] + payload + source[end:]
     if found != set(expected):
         raise ValueError(f"Motion catalog membership changed: {sorted(set(expected) - found)}")
     for row_start, row_end, replacement in reversed(replacements):
