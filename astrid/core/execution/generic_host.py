@@ -10540,14 +10540,19 @@ class GenericPackHost:
                 raise HostError("captured external commands require the admitted Python interpreter")
             inherited_fds += (source_channel.fileno(),)
             if child_bridge is None:
-                from astrid.core.pack.identity import pack_digest
+                # A folder executor's source_root names its executor directory,
+                # not the pack selected by Runtime. Encode the very descriptor
+                # inherited by the worker, including any verified relocation.
+                try:
+                    from .generic_host_worker import captured_pack_command
 
-                captured_root = (Path(record.definition.metadata["pack_root"])
-                                 if record.captured_from is not None else Path(record.source_root))
+                    control = captured_pack_command(json.load(source_channel), argv[1:])
+                    source_channel.seek(0)
+                except BaseException:
+                    source_channel.close()
+                    raise
                 argv = [sys.executable, "-m", "astrid.core.execution.generic_host_worker",
-                        "--pack-command", json.dumps({
-                            "pack_id": captured_root.name, "root": str(captured_root),
-                            "source_digest": pack_digest(captured_root), "argv": argv[1:]})]
+                        "--pack-command", control]
             worker_index = argv.index("astrid.core.execution.generic_host_worker") + 1
             argv[worker_index:worker_index] = ["--external-source-fd", str(source_channel.fileno())]
             # The descriptor proves Runtime selection/custody; execution reads raw source.
