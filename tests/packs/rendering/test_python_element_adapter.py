@@ -703,7 +703,7 @@ def test_pack_renderer_output_contract(pack, workspace, mode) -> None:
     errors, _ = validate_pack(pack)
     assert not errors, errors
     assert _renderability(_direct_definition(pack)) == {
-        "preview": "blocked", "browserExport": "blocked", "workerExport": "supported",
+        "preview": "rendered", "browserExport": "blocked", "workerExport": "supported",
     }
     clip = _clip("direct", 0, track="video", mode=mode)
     rendered = _direct_render(pack, workspace, clip)

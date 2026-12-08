@@ -279,10 +279,9 @@ def _renderability(definition: Any, *, files=None) -> dict[str, str]:
     adapter = definition.runtime.get("adapter") if isinstance(definition.runtime, dict) else None
     if adapter == "python":
         # Final renders run the pack's Python entry through the FFmpeg element
-        # pass.  The browser has no Python runtime, so there is no live editor
-        # preview or in-browser export yet (a rendered proxy is the later
-        # stage; the descriptor vocabulary has no value for it today).
-        return {"preview": "blocked", "browserExport": "blocked", "workerExport": "supported"}
+        # pass.  Preview requires a rendered copy; the browser has no Python
+        # runtime for a live preview or in-browser export.
+        return {"preview": "rendered", "browserExport": "blocked", "workerExport": "supported"}
     if isinstance(adapter, str) and "." in adapter and files is None:
         # Only a declared, statically valid contribution is a worker renderer.
         # This is data-only catalog inspection, not executable admission.
@@ -297,7 +296,7 @@ def _renderability(definition: Any, *, files=None) -> dict[str, str]:
                 owner, name = adapter.split(".", 1)
                 if owner == pack.id and name in pack.rendering:
                     read_clip_renderer(root, owner, name, pack.rendering[name])
-                    return {"preview": "blocked", "browserExport": "blocked", "workerExport": "supported"}
+                    return {"preview": "rendered", "browserExport": "blocked", "workerExport": "supported"}
             except (OSError, ValueError):
                 pass
     supported = adapter == "remotion" and (definition.component.is_file() if files is None
