@@ -20,7 +20,7 @@ from astrid.core.timeline.duration import (
     clip_start_frame,
     clip_timeline_duration,
     timeline_duration_frames,
-    timeline_render_duration_frames,
+    timeline_export_duration_frames,
 )
 
 _MIB = 1024**2
@@ -308,7 +308,7 @@ def managed_render_window(
         raise StorageEstimateError("range must satisfy 0 <= START < END")
     profile = _render_profile(timeline, registry, requested_profile)
     fps = Fraction(*profile.fps_rational)
-    total_frames = timeline_render_duration_frames(timeline, float(fps))
+    total_frames = timeline_export_duration_frames(timeline, float(fps))
     duration = Fraction(total_frames, 1) / fps
     if end > duration:
         raise StorageEstimateError(
@@ -398,7 +398,7 @@ def estimate_managed_render_storage(
         profile = review_render_profile(profile, alpha=alpha)
     fps = Fraction(*profile.fps_rational)
     authored_frames = timeline_duration_frames(timeline, float(fps))
-    authored_render_frames = timeline_render_duration_frames(timeline, float(fps))
+    authored_render_frames = timeline_export_duration_frames(timeline, float(fps))
     if window is not None and not isinstance(window, FrameWindow):
         try:
             window = FrameWindow.from_dict(window)
@@ -489,8 +489,12 @@ def estimate_managed_render_storage(
     # mixer keeps one sparse WAV per such ID.  Each frame writes at its global
     # output position, so a clip at 90s leaves a WAV whose logical extent is
     # 90s + its duration.  These files coexist until createAudio() finishes.
+    from astrid.core.timeline.banodoco_composer import _exclude_source_tracks
+
     inline_audio_assets: set[tuple[str, int, int]] = set()
-    for clip in timeline.get("clips", []):
+    render_payload = dict(timeline)
+    _exclude_source_tracks(render_payload)
+    for clip in render_payload.get("clips", []):
         if not isinstance(clip, Mapping):
             continue
         track = visual_tracks.get(clip.get("track"))

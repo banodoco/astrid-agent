@@ -3,7 +3,7 @@
 A pack declares its skills in ``pack.yaml``: the one ``documentation: {kind: skill}``
 file and any ``resources: - kind: skill`` extras. Discovery drops a declared skill
 silently when its file is missing, its frontmatter lacks ``name``/``description``,
-or an extra sits outside ``docs/<name>/SKILL.md``. This test makes those mistakes
+or an extra sits outside ``docs/<name>[/<part>...]/SKILL.md``. This test makes those mistakes
 fail loudly, and checks that discovery actually returns each declared skill.
 """
 
@@ -27,7 +27,7 @@ KNOWN_SHORT_WORDS: dict[tuple[str, str], int] = {
     ("local", "docs/SKILL.md"): 51,
     ("rendering", "docs/SKILL.md"): 124,
 }
-EXTRA_SKILL_PATH = re.compile(r"docs/[a-z0-9][a-z0-9-]*/SKILL\.md")
+EXTRA_SKILL_PATH = re.compile(r"docs/(?:[a-z0-9][a-z0-9-]*/)+SKILL\.md")
 
 
 def _declared_skills() -> list[tuple[str, str, str]]:
@@ -118,7 +118,7 @@ def test_declared_skill_has_substantive_body(entry: tuple[str, str, str]) -> Non
 )
 def test_declared_extra_skill_has_discoverable_path(entry: tuple[str, str, str]) -> None:
     assert EXTRA_SKILL_PATH.fullmatch(entry[2]), (
-        f"{entry[0]}: extra skill {entry[2]!r} must be docs/<name>/SKILL.md "
+        f"{entry[0]}: extra skill {entry[2]!r} must be docs/<name>[/<part>...]/SKILL.md "
         "or discovery ignores it"
     )
 

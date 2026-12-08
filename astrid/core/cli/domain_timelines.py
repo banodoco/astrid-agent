@@ -79,6 +79,7 @@ _cmd_elements = _provided('_cmd_elements')
 _cmd_export = _provided('_cmd_export')
 _cmd_history = _provided('_cmd_history')
 _cmd_import = _provided('_cmd_import')
+_cmd_import_scene = _provided('_cmd_import_scene')
 _cmd_inspect = _provided('_cmd_inspect')
 _cmd_list = _provided('_cmd_list')
 _cmd_place_element = _provided('_cmd_place_element')
@@ -114,7 +115,7 @@ _working_cmd_transcripts_show = _provided('_working_cmd_transcripts_show')
 _working_cmd_transcripts_sync = _provided('_working_cmd_transcripts_sync')
 _working_cmd_words = _provided('_working_cmd_words')
 
-_HANDLER_NAMES = frozenset({'_as_timeline_verb', '_cmd_apply', '_cmd_archive', '_cmd_assets', '_cmd_check', '_cmd_checkout', '_cmd_commit', '_cmd_create', '_cmd_diff', '_cmd_edit', '_cmd_elements', '_cmd_export', '_cmd_history', '_cmd_import', '_cmd_inspect', '_cmd_list', '_cmd_place_element', '_cmd_recover', '_cmd_redo', '_cmd_render', '_cmd_replace_parent_media', '_cmd_script', '_cmd_show', '_cmd_status', '_cmd_undo', '_cmd_update_element', '_cmd_visualize', '_find_run_find', '_guarded', '_log_run_log', '_pending_cmd_drop', '_pending_cmd_list', '_pending_cmd_retry', '_pending_cmd_show', '_pending_run', '_with_steps', '_working_cmd_discard', '_working_cmd_duplicate', '_working_cmd_lines', '_working_cmd_lint', '_working_cmd_rename', '_working_cmd_restructure', '_working_cmd_transcripts_import', '_working_cmd_transcripts_refresh', '_working_cmd_transcripts_run', '_working_cmd_transcripts_show', '_working_cmd_transcripts_sync', '_working_cmd_words'})
+_HANDLER_NAMES = frozenset({'_as_timeline_verb', '_cmd_apply', '_cmd_archive', '_cmd_assets', '_cmd_check', '_cmd_checkout', '_cmd_commit', '_cmd_create', '_cmd_diff', '_cmd_edit', '_cmd_elements', '_cmd_export', '_cmd_history', '_cmd_import', '_cmd_import_scene', '_cmd_inspect', '_cmd_list', '_cmd_place_element', '_cmd_recover', '_cmd_redo', '_cmd_render', '_cmd_replace_parent_media', '_cmd_script', '_cmd_show', '_cmd_status', '_cmd_undo', '_cmd_update_element', '_cmd_visualize', '_find_run_find', '_guarded', '_log_run_log', '_pending_cmd_drop', '_pending_cmd_list', '_pending_cmd_retry', '_pending_cmd_show', '_pending_run', '_with_steps', '_working_cmd_discard', '_working_cmd_duplicate', '_working_cmd_lines', '_working_cmd_lint', '_working_cmd_rename', '_working_cmd_restructure', '_working_cmd_transcripts_import', '_working_cmd_transcripts_refresh', '_working_cmd_transcripts_run', '_working_cmd_transcripts_show', '_working_cmd_transcripts_sync', '_working_cmd_words'})
 
 
 def _add_idempotency_key(subparser: argparse.ArgumentParser) -> None:
@@ -665,6 +666,16 @@ def _configure_history_edit(subparser: argparse.ArgumentParser, handler) -> None
                            help="Local edit count, or with --commit a JSON map of receipt IDs to step-ID lists.")
     _native_configure_history_options(subparser)
     subparser.set_defaults(handler=_as_timeline_verb(_guarded(2, _with_steps(handler))))
+
+
+def _configure_import_scene(subparser: argparse.ArgumentParser) -> None:
+    _add_project_arg(subparser, required=True)
+    subparser.add_argument("path", type=Path, help="Prepared scene JSON handoff.")
+    subparser.add_argument("--timeline", default=None, help="Timeline ID or slug (default: selected timeline).")
+    subparser.add_argument("--at", type=float, default=0, help="Placement time in seconds.")
+    subparser.add_argument("--track", default="V1", help="Visual track ID (default: V1).")
+    _add_json_flag(subparser)
+    subparser.set_defaults(handler=_cmd_import_scene)
 
 
 def _configure_import(subparser: argparse.ArgumentParser) -> None:
@@ -1517,6 +1528,7 @@ _FAMILY = "timelines"
 
 
 COMMANDS: tuple[CommandSpec, ...] = (
+    CommandSpec("import-scene", help="Import a prepared live scene into a timeline.", configure=_configure_import_scene),
     CommandSpec("import", help="Import a validated .astrid timeline archive into a project.", configure=_configure_import),
     CommandSpec("export", help="Export the saved head and its media into a .astrid archive.", configure=_configure_export),
     CommandSpec("checkout", help="Create or open a detached editable working copy.", configure=_configure_checkout),

@@ -226,12 +226,12 @@ def _continuation_timing(preparation: Mapping[str, Any]) -> ContinuationTiming |
         ]
         if len(videos) != 1:
             raise ContinuationTimingError(
-                "native-v2 continuation preparation requires one timeline video"
+                "continuation=true requires exactly one video timeline; remove extra video timelines."
             )
         source_range = videos[0].get("range")
         if not isinstance(source_range, list) or len(source_range) != 2:
             raise ContinuationTimingError(
-                "native-v2 continuation preparation requires a bounded timeline video range"
+                "continuation=true requires media[].range=[start, end] for its video timeline."
             )
         return plan_continuation(
             source_end=float(source_range[1]) - float(source_range[0]),
@@ -398,16 +398,16 @@ def _validate_candidate_coverage(
             native_fps = 24.0
             if abs(video["fps"] - native_fps) > 1e-6:
                 raise CompositionError(
-                    f"source-backed native-v2 candidate must be {native_fps:g} fps"
+                    f"video timeline candidate must be {native_fps:g} fps; provide a 24 fps candidate."
                 )
             requested_frames = round(requested_duration * native_fps)
             if abs(requested_frames / native_fps - requested_duration) > 1e-6:
                 raise CompositionError(
-                    "source-backed native-v2 duration is not representable on the 24 fps frame grid"
+                    "video timeline duration is not representable on the 24 fps frame grid; use a whole-frame duration."
                 )
             if video["frames"] != requested_frames:
                 raise CompositionError(
-                    "source-backed native-v2 candidate does not match requested frame coverage: "
+                    "video timeline candidate does not match requested frame coverage: "
                     f"observed {video['frames']}, expected {requested_frames}"
                 )
             requested_duration = requested_frames / native_fps

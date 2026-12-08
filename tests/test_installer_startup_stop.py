@@ -700,3 +700,44 @@ def test_unknown_identity_observation_does_not_signal(tmp_path, monkeypatch):
     with pytest.raises(PermissionError, match="cannot observe"):
         value.service.stop_foreground(expected=value.service.recorded()["foreground"])
     signal.assert_not_called()
+
+
+BOOT_A = "11111111-1111-4111-8111-111111111111"
+BOOT_B = "22222222-2222-4222-8222-222222222222"
+
+
+@pytest.mark.parametrize(("observed", "why"), [
+    # A record written inside a sandbox's pid namespace: here its pid names another process.
+    (f"proc-start-ticks:9999;boot:{BOOT_A};pidns:4026531836", "another process namespace"),
+    # A record from before a restart: that process is gone and the pid was reused.
+    (f"proc-start-ticks:4242;boot:{BOOT_B};pidns:4026532001", "before this computer restarted"),
+])
+def test_foreground_record_from_another_pid_namespace_or_boot_is_cleared_without_signal(
+        tmp_path, monkeypatch, observed, why):
+    value = backend(tmp_path, monkeypatch)
+    record(value.service, 123, f"proc-start-ticks:4242;boot:{BOOT_A};pidns:4026532001")
+    monkeypatch.setattr(platform, "current_user", lambda: 7)
+    monkeypatch.setattr(platform, "process_identity", lambda pid: {"pid": pid, "birth_id": observed, "uid": 7})
+    signal = Mock()
+    monkeypatch.setattr(platform, "signal_process", signal)
+    monkeypatch.setattr(value, "runtime", Mock(side_effect=AssertionError("no Runtime down endpoint")))
+
+    value.stop(value._test_old, value._test_paths.app_support)
+
+    signal.assert_not_called()
+    assert "foreground" not in value.service.recorded()
+    log = (tmp_path / "install.log").read_text(encoding="utf-8")
+    assert "stale foreground Runtime record" in log and why in log
+
+
+def test_same_scope_foreground_birth_change_is_still_refused(tmp_path, monkeypatch):
+    value = backend(tmp_path, monkeypatch)
+    record(value.service, 123, f"proc-start-ticks:4242;boot:{BOOT_A};pidns:4026532001")
+    monkeypatch.setattr(platform, "process_identity", lambda pid: {
+        "pid": pid, "birth_id": f"proc-start-ticks:9999;boot:{BOOT_A};pidns:4026532001", "uid": 7})
+    signal = Mock()
+    monkeypatch.setattr(platform, "signal_process", signal)
+
+    with pytest.raises(ValueError, match="identity changed"):
+        value.service.stop_foreground(expected=value.service.recorded()["foreground"])
+    signal.assert_not_called()
