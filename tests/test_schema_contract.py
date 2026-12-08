@@ -100,9 +100,10 @@ class SchemaContractTest(unittest.TestCase):
         config = timeline.load_timeline(EXAMPLES / "hype.timeline.full.json")
         registry = timeline.load_registry(EXAMPLES / "hype.assets.full.json")
 
-        # Exercise the optional Runtime 0.0.2 track role on this local copy so
+        # Exercise the optional track and clip statuses on this local copy so
         # the shared characterization fixture keeps its original digest input.
-        config["tracks"][0]["role"] = "output"
+        config["tracks"][0]["status"] = "reference"
+        config["clips"][0]["status"] = "output"
         # The Runtime clip fit extension keeps this manual-image fixture on cover.
         config["clips"][0]["fit"] = "cover"
         timeline.validate_timeline(config)

@@ -102,12 +102,13 @@ class TimelineRoundTripFixtureTest(unittest.TestCase):
                 f"section {section!r} drifted after round-trip",
             )
 
-    def test_track_roles_survive_round_trip(self) -> None:
-        for role in ("output", "source"):
-            with self.subTest(role=role), tempfile.TemporaryDirectory() as tmp:
+    def test_track_and_clip_statuses_survive_round_trip(self) -> None:
+        for track_status, clip_status in (("output", "reference"), ("reference", "output")):
+            with self.subTest(track_status=track_status, clip_status=clip_status), tempfile.TemporaryDirectory() as tmp:
                 injected = json.loads(self.original_text)
-                injected["tracks"][0]["role"] = role
-                in_path = Path(tmp) / "with_role.json"
+                injected["tracks"][0]["status"] = track_status
+                injected["clips"][0]["status"] = clip_status
+                in_path = Path(tmp) / "with_status.json"
                 in_path.write_text(json.dumps(injected, indent=2) + "\n", encoding="utf-8")
 
                 config = load_timeline(in_path)
@@ -116,7 +117,8 @@ class TimelineRoundTripFixtureTest(unittest.TestCase):
                 after = json.loads(out_path.read_text(encoding="utf-8"))
 
                 self.assertEqual(after, injected)
-                self.assertEqual(after["tracks"][0]["role"], role)
+                self.assertEqual(after["tracks"][0]["status"], track_status)
+                self.assertEqual(after["clips"][0]["status"], clip_status)
 
     def test_opaque_meta_survives_round_trip_at_known_locations(self) -> None:
         injected = json.loads(self.original_text)

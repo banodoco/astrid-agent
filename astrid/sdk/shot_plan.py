@@ -6,6 +6,7 @@ archives, and read the same way by every skill:
 
     astrid timelines shots plan set  <shot> --project P --timeline T --set method=LM,R --set status=planned
     astrid timelines shots plan show <shot> --project P --timeline T
+    astrid timelines shots plan convert <shot> --project P --timeline T
     astrid timelines shots plan list        --project P --timeline T
     astrid timelines visualize T --project P --preset overview --shot-plans
 
@@ -20,12 +21,14 @@ Shape (``version`` 1; every other key optional; unknown keys are refused)::
       "on_screen": ["Morpheus"],                 # who or what is seen
       "line": "You have two options.",           # words heard in this shot, as planned (label only;
                                                  #   the narration itself is the voiceover_script binding)
-      "intent": "keep the real performance",     # what must change, in a sentence
+      "intent": "keep the real performance",     # the shot's overall note: how its inputs fit together
       "method": ["LM", "R"],                     # V LC LM R M E K (the recast skill's codes)
       "check": "mouth matches the voice track",  # what to look at when judging a take
-      "inputs": {"references": ["sha256:…"],     # fixed reference media ids
-                 "voice": {"media": "sha256:…", "range": [5.0, 8.0]},  # seconds into that voice media
-                 "masks": ["sha256:…"]},
+      "steps": [{"name": "redub", "note": "Time the new line."},
+                {"name": "finish", "note": "Match the final look."}],
+      "inputs": [{"media": "sha256:…", "use": "voice", "range": [5.0, 8.0],
+                  "step": "redub", "note": "Use the original delivery."},
+                 {"from": {"shot": "intro", "take": "approved"}, "note": "Match the lighting."}],
       "status": "planned",                       # planned | in_progress | take_ready | approved
                                                  #   (take_ready/approved need one fully checked take, except a K shot)
       "takes": [{"generation": "run-…", "media": "sha256:…", "note": "…", "covers": ["LM", "R"]}]
@@ -37,28 +40,27 @@ import copy
 import json
 import math
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any
 
 PLAN_KEY = "plan"
 PLAN_VERSION = 1
 METHOD_CODES = ("V", "LC", "LM", "R", "M", "E", "K")
 STATUSES = ("planned", "in_progress", "take_ready", "approved")
-FIELDS = ("version", "on_screen", "line", "intent", "method", "check", "inputs", "status", "takes")
-INPUT_FIELDS = ("references", "voice", "masks")
-VOICE_FIELDS = ("media", "range")
-TAKE_FIELDS = ("generation", "media", "note", "range", "covers")
-# ``--set`` paths and how their text is read.
+FIELDS = ("version", "on_screen", "line", "intent", "method", "check", "inputs", "steps", "status", "takes")
+THING_FIELDS = ("media", "clip", "from", "make")
+INPUT_FIELDS = (*THING_FIELDS, "note", "use", "for", "at", "range", "step")
+TAKE_FIELDS = ("generation", "media", "note", "range", "covers", "step")
+CONVERT_HINT = "plan.inputs uses the old object shape; run timelines shots plan convert"
 SET_PATHS = {
     "line": "text", "intent": "text", "check": "text", "status": "status",
     "method": "methods", "on_screen": "list",
-    "inputs.references": "list", "inputs.masks": "list",
-    "inputs.voice.media": "text", "inputs.voice.range": "range",
+    "inputs": "json-list", "steps": "json-list",
 }
 
 __all__ = [
     "FIELDS", "METHOD_CODES", "PLAN_KEY", "PLAN_VERSION", "STATUSES", "ShotPlanError",
-    "apply_assignments", "list_plans", "merge_plan", "plan_label", "plan_rows", "read_plan",
+    "apply_assignments", "convert_plan", "list_plans", "merge_plan", "plan_label", "plan_rows", "read_plan",
     "resolve_shot", "set_plan", "show_plan", "validate_plan",
 ]
 
@@ -69,6 +71,14 @@ class ShotPlanError(ValueError):
 
 class _ShotGone(ShotPlanError):
     """The shot left the timeline between reading it and committing its plan."""
+
+
+class _PlanUnchanged(Exception):
+    """The guarded revision already contains the requested plan."""
+
+    def __init__(self, plan: dict[str, Any], revision_id: str | None):
+        self.plan = plan
+        self.revision_id = revision_id
 
 
 def _text(value: Any, where: str) -> str:
@@ -87,6 +97,89 @@ def _unknown(value: Mapping[str, Any], allowed: Sequence[str], where: str) -> No
     extra = sorted(str(key) for key in value if key not in allowed)
     if extra:
         raise ShotPlanError(f"unknown key(s) under {where}: {', '.join(extra)}; allowed: {', '.join(allowed)}")
+
+
+def _required_text(row: Mapping[str, Any], key: str, where: str) -> str:
+    value = row.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ShotPlanError(f"{where}.{key} must be a non-empty string")
+    return value
+
+
+def _note(row: Mapping[str, Any], where: str) -> None:
+    note = _required_text(row, "note", where)
+    if note.splitlines() != [note]:
+        raise ShotPlanError(f"{where}.note must be one line")
+
+
+def _rows(value: Any, where: str) -> Iterator[tuple[str, Mapping[str, Any]]]:
+    if not isinstance(value, list):
+        raise ShotPlanError(f"{where} must be a list")
+    for index, row in enumerate(value):
+        path = f"{where}[{index}]"
+        if not isinstance(row, Mapping):
+            raise ShotPlanError(f"{path} must be an object")
+        yield path, row
+
+
+def _finite_number(value: Any) -> bool:
+    return type(value) is int or (isinstance(value, float) and math.isfinite(value))
+
+
+def _validate_range(span: Any, where: str, source: str) -> None:
+    if (not isinstance(span, list) or len(span) != 2 or not all(_finite_number(t) for t in span)
+            or not 0 <= span[0] < span[1]):
+        raise ShotPlanError(f"{where}.range must be [start, end] in seconds into {source} "
+                            "(not timeline time), with end > start >= 0")
+
+
+def _step_names(steps: Any) -> set[str]:
+    names = set()
+    for path, step in _rows(steps, "plan.steps"):
+        _unknown(step, ("name", "note"), path)
+        name = _required_text(step, "name", path)
+        _required_text(step, "note", path)
+        if name in names:
+            raise ShotPlanError(f"{path}.name duplicates step {name!r}")
+        names.add(name)
+    return names
+
+
+def _check_step(row: Mapping[str, Any], path: str, names: set[str]) -> None:
+    if "step" in row:
+        name = _required_text(row, "step", path)
+        if name not in names:
+            raise ShotPlanError(f"{path}.step names unknown step {name!r}")
+
+
+def _has_old_inputs(plan: Any) -> bool:
+    return isinstance(plan, Mapping) and isinstance(plan.get("inputs"), Mapping)
+
+
+def _validate_inputs(inputs: Any, steps: set[str]) -> None:
+    for path, row in _rows(inputs, "plan.inputs"):
+        _unknown(row, INPUT_FIELDS, path)
+        kinds = [key for key in THING_FIELDS if key in row]
+        if len(kinds) != 1:
+            raise ShotPlanError(f"{path} needs exactly one of media, clip, from or make")
+        kind = kinds[0]
+        if kind == "from":
+            link = row["from"]
+            if not isinstance(link, Mapping) or set(link) not in ({"shot", "take"}, {"shot", "step"}):
+                raise ShotPlanError(f"{path}.from must be {{shot, take}} or {{shot, step}}")
+            for key in link:
+                _required_text(link, key, f"{path}.from")
+        else:
+            _required_text(row, kind, path)
+        _note(row, path)
+        for key in ("use", "for"):
+            if key in row:
+                _required_text(row, key, path)
+        if "at" in row and not _finite_number(row["at"]):
+            raise ShotPlanError(f"{path}.at must be a finite number")
+        if "range" in row:
+            _validate_range(row["range"], path, "the input source")
+        _check_step(row, path, steps)
 
 
 def _missing_methods(plan: Mapping[str, Any]) -> list[str]:
@@ -121,6 +214,8 @@ def validate_plan(plan: Any, *, stored: bool = False) -> dict[str, Any]:
     """Return a checked copy of *plan* (``version`` filled in) or raise :class:`ShotPlanError`."""
     if not isinstance(plan, Mapping):
         raise ShotPlanError("plan must be a JSON object")
+    if _has_old_inputs(plan):
+        raise ShotPlanError(CONVERT_HINT)
     _unknown(plan, FIELDS, "plan")
     out = copy.deepcopy(dict(plan))
     version = out.setdefault("version", PLAN_VERSION)
@@ -145,31 +240,9 @@ def validate_plan(plan: Any, *, stored: bool = False) -> dict[str, Any]:
             raise ShotPlanError("plan.method K (keep) stands alone: a kept shot has no other method")
     if "status" in out and out["status"] not in STATUSES:
         raise ShotPlanError(f"plan.status must be one of {', '.join(STATUSES)}")
+    steps = _step_names(out.get("steps", []))
     if "inputs" in out:
-        inputs = out["inputs"]
-        if not isinstance(inputs, Mapping):
-            raise ShotPlanError("plan.inputs must be an object")
-        _unknown(inputs, INPUT_FIELDS, "plan.inputs")
-        for key in ("references", "masks"):
-            if key in inputs:
-                _texts(inputs[key], f"inputs.{key}")
-        if "voice" in inputs:
-            voice = inputs["voice"]
-            if not isinstance(voice, Mapping):
-                raise ShotPlanError("plan.inputs.voice must be an object")
-            _unknown(voice, VOICE_FIELDS, "plan.inputs.voice")
-            if "media" in voice:
-                _text(voice["media"], "inputs.voice.media")
-            if "range" in voice:
-                span = voice["range"]
-                if (not isinstance(span, list) or len(span) != 2
-                        or not all(isinstance(t, (int, float)) and not isinstance(t, bool) and math.isfinite(t)
-                                   and t >= 0 for t in span) or span[1] <= span[0]):
-                    raise ShotPlanError("plan.inputs.voice.range must be [start, end] in seconds into "
-                                        "inputs.voice.media (not timeline time), with end > start >= 0")
-                if not voice.get("media"):
-                    raise ShotPlanError("plan.inputs.voice.range needs plan.inputs.voice.media: the range is "
-                                        "seconds into that voice media, not timeline time")
+        _validate_inputs(out["inputs"], steps)
     if "takes" in out:
         takes = out["takes"]
         if not isinstance(takes, list):
@@ -178,6 +251,7 @@ def validate_plan(plan: Any, *, stored: bool = False) -> dict[str, Any]:
             if not isinstance(take, Mapping):
                 raise ShotPlanError(f"plan.takes[{index}] must be an object")
             _unknown(take, TAKE_FIELDS, f"plan.takes[{index}]")
+            _check_step(take, f"plan.takes[{index}]", steps)
             if not take.get("generation") and not take.get("media"):
                 raise ShotPlanError(f"plan.takes[{index}] needs a generation or a media id")
             for key in ("generation", "media", "note"):
@@ -189,12 +263,7 @@ def validate_plan(plan: Any, *, stored: bool = False) -> dict[str, Any]:
                     if code not in out.get("method", []):
                         raise ShotPlanError(f"plan.takes[{index}].covers names {code} outside plan.method")
             if "range" in take:
-                span = take["range"]
-                if (not isinstance(span, list) or len(span) != 2
-                        or not all(isinstance(t, (int, float)) and not isinstance(t, bool) and math.isfinite(t)
-                                   and t >= 0 for t in span) or span[1] <= span[0]):
-                    raise ShotPlanError(f"plan.takes[{index}].range must be [start, end] in seconds into that "
-                                        "take's media (not timeline time), with end > start >= 0")
+                _validate_range(take["range"], f"plan.takes[{index}]", "that take's media")
     if out.get("status") in ("take_ready", "approved"):
         keep = out.get("method") == ["K"]
         if not out.get("takes") and not (keep and out["status"] == "approved"):
@@ -211,32 +280,18 @@ def validate_plan(plan: Any, *, stored: bool = False) -> dict[str, Any]:
 
 
 def combine_patches(first: Mapping[str, Any] | None, second: Mapping[str, Any] | None) -> dict[str, Any]:
-    """*second* laid over *first* with the plan's merge rule (``inputs`` and ``inputs.voice`` key by key)."""
-    return _merged(dict(first or {}), second or {})
-
-
-def _merged(plan: dict[str, Any], patch: Mapping[str, Any]) -> dict[str, Any]:
-    plan = copy.deepcopy(plan)
-    for key, value in patch.items():
-        if key == "inputs" and isinstance(value, Mapping) and isinstance(plan.get("inputs"), Mapping):
-            inputs = dict(plan["inputs"])
-            for name, item in value.items():
-                if name == "voice" and isinstance(item, Mapping) and isinstance(inputs.get("voice"), Mapping):
-                    inputs["voice"] = {**inputs["voice"], **copy.deepcopy(dict(item))}
-                else:
-                    inputs[name] = copy.deepcopy(item)
-            plan["inputs"] = inputs
-        else:
-            plan[key] = copy.deepcopy(value)
-    return plan
+    """Overlay whole top-level fields, including the complete input and step lists."""
+    if _has_old_inputs(first) or _has_old_inputs(second):
+        raise ShotPlanError(CONVERT_HINT)
+    return copy.deepcopy({**(first or {}), **(second or {})})
 
 
 def merge_plan(current: Mapping[str, Any] | None, patch: Mapping[str, Any] | None = None, *,
                replace: bool = False, unset: Sequence[str] = (),
                add_takes: Sequence[Mapping[str, Any]] = ()) -> dict[str, Any]:
-    """The plan after one write: *patch* merged (top-level keys replaced, ``inputs`` and
-    ``inputs.voice`` merged key by key), *unset* dotted paths removed, *add_takes* appended.
-    ``replace`` starts from an empty plan instead of *current*. The result is validated."""
+    """Replace patched fields, remove unset fields, append takes and validate the resulting plan."""
+    if _has_old_inputs(current):
+        raise ShotPlanError(CONVERT_HINT)
     if patch is not None and not isinstance(patch, Mapping):
         raise ShotPlanError("plan patch must be a JSON object")
     if patch:
@@ -244,23 +299,18 @@ def merge_plan(current: Mapping[str, Any] | None, patch: Mapping[str, Any] | Non
     stored_problem = None if replace else plan_problem(current)
     if stored_problem is not None and not isinstance(current, Mapping):
         raise ShotPlanError(f"the stored plan is invalid ({stored_problem}); write a whole plan with --replace")
-    plan = _merged({} if replace or not current else dict(current), patch or {})
+    plan = combine_patches({} if replace else current, patch)
     for path in unset:
-        parts = str(path).split(".")
-        if parts[0] not in FIELDS or parts[0] == "version":
+        if path.startswith("inputs."):
+            raise ShotPlanError("dotted input paths are retired; replace the list with --set inputs=...")
+        if path not in FIELDS or path == "version":
             raise ShotPlanError(f"cannot unset {path!r}; unset one of {', '.join(f for f in FIELDS if f != 'version')}")
-        node: Any = plan
-        for part in parts[:-1]:
-            node = node.get(part) if isinstance(node, Mapping) else None
-        if isinstance(node, dict):
-            node.pop(parts[-1], None)
-        inputs = plan.get("inputs")
-        if isinstance(inputs, dict) and isinstance(inputs.get("voice"), dict) and not inputs["voice"]:
-            inputs.pop("voice")
-        if isinstance(inputs, dict) and not inputs:
-            plan.pop("inputs")
+        plan.pop(path, None)
     if add_takes:
-        plan["takes"] = list(plan.get("takes") or []) + [copy.deepcopy(dict(take)) for take in add_takes]
+        existing = plan.get("takes", [])
+        if not isinstance(existing, list):
+            raise ShotPlanError("plan.takes must be a list")
+        plan["takes"] = existing + copy.deepcopy(list(add_takes))
     try:
         return validate_plan(plan)
     except ShotPlanError as exc:
@@ -271,11 +321,13 @@ def merge_plan(current: Mapping[str, Any] | None, patch: Mapping[str, Any] | Non
 
 
 def apply_assignments(assignments: Sequence[str]) -> dict[str, Any]:
-    """Turn ``--set path=value`` strings into a patch (``method=LM,R``, ``inputs.voice.range=5,8``)."""
+    """Turn ``--set path=value`` strings into a patch (CSV methods/names, JSON input and step lists)."""
     patch: dict[str, Any] = {}
     for raw in assignments:
         path, sep, value = str(raw).partition("=")
         path = path.strip()
+        if path.startswith("inputs."):
+            raise ShotPlanError("dotted input paths are retired; replace the list with --set inputs=...")
         if not sep or path not in SET_PATHS:
             raise ShotPlanError(f"--set takes PATH=VALUE with PATH one of {', '.join(SET_PATHS)}; got {raw!r}")
         kind = SET_PATHS[path]
@@ -283,18 +335,17 @@ def apply_assignments(assignments: Sequence[str]) -> dict[str, Any]:
             parsed: Any = [item.strip() for item in value.split(",") if item.strip()]
             if kind == "methods":
                 parsed = [item.upper() for item in parsed]
-        elif kind == "range":
+        elif kind == "json-list":
             try:
-                parsed = [float(item) for item in value.replace("..", ",").split(",")]
-            except ValueError:
-                raise ShotPlanError(f"{path} takes START,END seconds; got {value!r}") from None
+                parsed = json.loads(value)
+            except ValueError as exc:
+                raise ShotPlanError(f"--set {path} requires a JSON list: {exc}") from exc
+            if not isinstance(parsed, list):
+                detail = f"; {CONVERT_HINT}" if path == "inputs" and isinstance(parsed, Mapping) else ""
+                raise ShotPlanError(f"--set {path} requires a JSON list{detail}")
         else:
             parsed = value
-        node = patch
-        parts = path.split(".")
-        for part in parts[:-1]:
-            node = node.setdefault(part, {})
-        node[parts[-1]] = parsed
+        patch[path] = parsed
     return patch
 
 
@@ -371,6 +422,8 @@ def plan_label(plan: Mapping[str, Any] | None, *, words: int = 8) -> str:
     if plan is None:
         return "no plan"
     problem = plan_problem(plan)
+    if _has_old_inputs(plan):
+        return f"invalid plan ({CONVERT_HINT})"
     if problem is not None:
         return f"invalid plan ({problem}); fix with plan set --replace"
     if not plan:
@@ -404,12 +457,12 @@ def _open(client: Any, project: str, timeline: str, revision_id: str | None = No
     return dict(opened.data["bundle"])
 
 
-def _drop_saved_edits(tl: Any, pending_id: str | None) -> list[str]:
+def _drop_saved_edits(tl: Any, pending_id: str | None, verb: str) -> list[str]:
     """Drop the saved (pending) copy of a failed plan write from the session outbox; its id, if any."""
     if tl is None or not pending_id:
         return []
     try:
-        tl.pending_drop(pending_id, reason="shot plan write: re-run plan set instead of retrying")
+        tl.pending_drop(pending_id, reason=f"shot plan write: re-run plan {verb} instead of retrying")
     except Exception:  # noqa: BLE001 - best effort: the failure itself is what gets reported
         return []
     return [pending_id]
@@ -427,6 +480,8 @@ def show_plan(client: Any, project: str, timeline: str, shot: str, *, revision_i
     rows = [row for row in plan_rows(bundle) if row["shot_id"] == sid]
     shot_row = bundle["shots"][sid]
     plan = read_plan(shot_row)
+    if _has_old_inputs(plan):
+        return _failure("validation_error", f"shot {sid}: {CONVERT_HINT}", {"shot": sid})
     problem = plan_problem(plan)
     return DomainResult.success({
         "shot_id": sid, "name": _shot_name(sid, shot_row),
@@ -446,6 +501,10 @@ def list_plans(client: Any, project: str, timeline: str, *, revision_id: str | N
         return _failure("validation_error", str(exc), {"timeline": timeline})
     rows = plan_rows(bundle)
     unique = [row for row in rows if not row["shared"]]
+    for row in unique:
+        if _has_old_inputs(row["plan"]):
+            sid = row["shot_id"]
+            return _failure("validation_error", f"shot {sid}: {CONVERT_HINT}", {"shot": sid})
     return DomainResult.success({
         "revision_id": (bundle.get("base_parent") or {}).get("revision_id"),
         "shots": rows,
@@ -474,56 +533,89 @@ def _canonical_media(client: Any, project: str, value: Any) -> Any:
 def canonical_plan_media(client: Any, project: str, plan: Mapping[str, Any]) -> dict[str, Any]:
     """A copy of *plan* with every media id in ``inputs`` and ``takes`` in canonical ``sha256:`` form."""
 
-    def media(value: Any) -> Any:
-        return _canonical_media(client, project, value)
-
+    if _has_old_inputs(plan):
+        raise ShotPlanError(CONVERT_HINT)
     out = copy.deepcopy(dict(plan))
-    inputs = out.get("inputs")
-    if isinstance(inputs, Mapping):
-        inputs = dict(inputs)
-        for key in ("references", "masks"):
-            if isinstance(inputs.get(key), list):
-                inputs[key] = [media(item) for item in inputs[key]]
-        voice = inputs.get("voice")
-        if isinstance(voice, Mapping) and isinstance(voice.get("media"), str):
-            inputs["voice"] = {**voice, "media": media(voice["media"])}
-        out["inputs"] = inputs
-    takes = out.get("takes")
-    if isinstance(takes, list):
-        out["takes"] = [
-            {**take, "media": media(take["media"])} if isinstance(take, Mapping) and isinstance(take.get("media"), str) else take
-            for take in takes
-        ]
+    for key in ("inputs", "takes"):
+        rows = out.get(key)
+        if isinstance(rows, list):
+            for row in rows:
+                if isinstance(row, dict) and "media" in row:
+                    row["media"] = _canonical_media(client, project, row["media"])
     return out
 
 
 def set_plan(client: Any, project: str, timeline: str, shot: str, *, patch: Mapping[str, Any] | None = None,
              replace: bool = False, unset: Sequence[str] = (), add_takes: Sequence[Mapping[str, Any]] = (),
              message: str | None = None, idempotency_key: str | None = None, outbox_path: Any = None):
-    """Merge a change into one shot's plan and commit it as a new timeline revision.
+    """Merge a change into one shot's plan and commit it as a new timeline revision."""
+    try:
+        if patch:
+            patch = canonical_plan_media(client, project, patch)
+        takes = canonical_plan_media(client, project, {"takes": list(add_takes)})["takes"]
+    except ShotPlanError as exc:
+        return _failure("validation_error", f"shot {shot}: {exc}", {"shot": shot})
 
-    The change is computed against the head the commit lands on (a conflicting head re-runs it),
-    validated before anything is sent, and written as ``metadata.plan`` only."""
+    def apply(current: Any) -> dict[str, Any]:
+        return merge_plan(current, patch, replace=replace, unset=unset, add_takes=takes)
+
+    return _write_plan(client, project, timeline, shot, apply, "set", message, idempotency_key, outbox_path)
+
+
+def _converted_plan(current: Any) -> dict[str, Any]:
+    """Convert only the stored input object. Other plan fields retain their stored semantics."""
+    if current is None:
+        raise ShotPlanError("shot has no stored plan to convert")
+    if not _has_old_inputs(current):
+        validate_plan(current, stored=True)
+        return copy.deepcopy(dict(current))
+    old = current["inputs"]
+    _unknown(old, ("references", "masks", "voice"), "plan.inputs")
+    inputs = []
+    for media in _texts(old.get("references", []), "inputs.references"):
+        inputs.append({"media": media, "note": "Carried over from references."})
+    for media in _texts(old.get("masks", []), "inputs.masks"):
+        inputs.append({"media": media, "use": "mask", "note": "Carried over from masks."})
+    if "voice" in old:
+        voice = old["voice"]
+        if not isinstance(voice, Mapping):
+            raise ShotPlanError("plan.inputs.voice must be an object")
+        _unknown(voice, ("media", "range"), "plan.inputs.voice")
+        if voice:
+            media = _required_text(voice, "media", "plan.inputs.voice")
+            entry: dict[str, Any] = {"media": media, "use": "voice", "note": "Carried over from voice."}
+            if "range" in voice:
+                entry["range"] = voice["range"]
+            inputs.append(entry)
+    return validate_plan({**current, "inputs": inputs}, stored=True)
+
+
+def convert_plan(client: Any, project: str, timeline: str, shot: str, *,
+                 message: str | None = None, idempotency_key: str | None = None, outbox_path: Any = None):
+    """Rewrite one stored legacy plan at the guarded head. An already-current plan is a no-op."""
+    return _write_plan(client, project, timeline, shot, _converted_plan, "convert", message, idempotency_key, outbox_path)
+
+
+def _write_plan(client: Any, project: str, timeline: str, shot: str, transform: Callable[[Any], dict[str, Any]], verb: str,
+                message: str | None, idempotency_key: str | None, outbox_path: Any):
     from astrid.sdk.contracts import DomainResult
     from astrid.sdk.timeline import Timeline, TimelineEditError
 
     try:
         bundle = _open(client, project, timeline)
         sid = resolve_shot(bundle, shot)
-        # Media ids are written in their canonical form, so every reader sees one spelling.
-        if patch:
-            patch = canonical_plan_media(client, project, patch)
-        add_takes = [{**take, "media": _canonical_media(client, project, take["media"])}
-                     if isinstance(take, Mapping) and isinstance(take.get("media"), str) else take
-                     for take in add_takes]
-        # Validate once up front so a bad patch is refused without opening a commit.
         current = read_plan(bundle["shots"][sid])
-        preview = merge_plan(current, patch, replace=replace, unset=unset, add_takes=add_takes)
+        preview = transform(current)
     except ShotPlanError as exc:
         return _failure("validation_error", f"shot {shot}: {exc}", {"shot": shot})
+
+    def unchanged(plan: dict[str, Any], revision: str | None):
+        return DomainResult.success({"shot_id": sid, "revision_id": revision, "label": None,
+                                     "unchanged": True, "plan": plan})
+
     if preview == current:
-        return DomainResult.success({"shot_id": sid, "revision_id": (bundle.get("base_parent") or {}).get("revision_id"),
-                                     "label": None, "unchanged": True, "plan": preview})
+        return unchanged(preview, (bundle.get("base_parent") or {}).get("revision_id"))
+
     written: dict[str, Any] = {}
 
     def edit(t: Any) -> None:
@@ -534,12 +626,16 @@ def set_plan(client: Any, project: str, timeline: str, shot: str, *, patch: Mapp
         metadata = payload.get("metadata")
         if not isinstance(metadata, dict):
             metadata = payload["metadata"] = {}
-        plan = merge_plan(metadata.get(PLAN_KEY), patch, replace=replace, unset=unset, add_takes=add_takes)
+        current = metadata.get(PLAN_KEY)
+        plan = transform(current)
+        if current == plan:
+            raise _PlanUnchanged(plan, (t.bundle.get("base_parent") or {}).get("revision_id"))
         metadata[PLAN_KEY] = plan
         written.clear()
         written.update(plan)
 
-    label = message or f"Plan shot {_shot_name(sid, bundle['shots'][sid])}"
+    action = "Convert plan for shot" if verb == "convert" else "Plan shot"
+    label = message or f"{action} {_shot_name(sid, bundle['shots'][sid])}"
     from astrid.sdk.timeline.sync import CommitConflict, CommitOutcomeUnknown
 
     # A key is always sent, so a write whose outcome is unknown can be confirmed by re-running it.
@@ -548,17 +644,19 @@ def set_plan(client: Any, project: str, timeline: str, shot: str, *, patch: Mapp
     try:
         tl = Timeline.open(project, timeline, client=client, outbox_path=outbox_path)
         result = tl.commit(edit, label=label, key=key)
+    except _PlanUnchanged as done:
+        return unchanged(done.plan, done.revision_id)
     except CommitOutcomeUnknown as exc:
         # The request was sent: it may have landed. Keep its record so the same key reconciles it.
         return _failure("outcome_unknown", (
             f"the plan write for shot {sid} was sent but its outcome is unknown: it may or may not have landed. "
-            f"Re-run the same `timelines shots plan set` command with `--idempotency-key {key}` to confirm."),
+            f"Re-run the same `timelines shots plan {verb}` command with `--idempotency-key {key}` to confirm."),
             {"shot": sid, "idempotency_key": key, "cause": str(exc)})
     except (ShotPlanError, TimelineEditError) as exc:
         # A plan write is recomputed from the head every time, so a saved retry of it is never
         # wanted: drop it, and tell the user to run the same command again.
-        dropped = _drop_saved_edits(tl, getattr(exc, "pending_id", None))
-        again = "Nothing was committed; run the same `timelines shots plan set` command again."
+        dropped = _drop_saved_edits(tl, getattr(exc, "pending_id", None), verb)
+        again = f"Nothing was committed; run the same `timelines shots plan {verb}` command again."
         if isinstance(exc, _ShotGone):
             return _failure("conflict", f"{exc}. {again}", {"shot": sid, "dropped_saved_edits": dropped})
         if isinstance(exc, ShotPlanError):
