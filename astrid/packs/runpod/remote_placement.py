@@ -1052,13 +1052,11 @@ class RemotePlacement:
     # -- step 4 ------------------------------------------------------------
 
     def _put_checked(self, state: RemoteRun, local: Path, remote: str) -> None:
+        """The pod agent verifies the upload digest before publishing the file."""
         assert state.claim is not None
-        expected = sha256_file(local)
+        self._check_deadline("upload")
         state.claim.ops.put(local, remote)
-        code, stdout, _e = self._exec(state, f"sha256sum {shlex.quote(remote)}", timeout=300)
-        actual = stdout.split()[0] if code == 0 and stdout.split() else ""
-        if actual != expected:
-            raise DigestMismatch(f"upload of {local.name} did not verify (expected {expected}, got {actual or 'none'})")
+        self._check_deadline("upload")
 
 
     # -- step 5 ------------------------------------------------------------

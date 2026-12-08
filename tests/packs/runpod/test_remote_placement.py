@@ -23,6 +23,73 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_put_checked_relies_on_the_real_pod_upload_digest(
+        tmp_path, monkeypatch, corrupt, record_property):
+    import threading
+    from types import SimpleNamespace
+
+    from runpod_lifecycle.https import HttpsPodTransport, PodTransportError
+    from runpod_lifecycle.pod_agent import AgentServer
+
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    token = "local-upload-proof-" + "x" * 40
+    server = AgentServer(("127.0.0.1", 0), token, tmp_path / "agent")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    transport = HttpsPodTransport("localpod", token,
+                                  base_url=f"http://127.0.0.1:{server.server_port}", poll_interval=.01)
+    source = tmp_path / "input.tar"
+    source.write_bytes(b"the job's verified upload")
+    target = tmp_path / "new-parent" / "job-inputs.tar"
+    requests, metadata, upload_ids = [], [], []
+    request = transport._request
+
+    def transfer(method, path, **kwargs):
+        requests.append((method, path))
+        if method == "POST" and path == "/uploads":
+            metadata.append(dict(kwargs["json"]))
+        if corrupt and method == "PUT":
+            data = kwargs["content"]
+            kwargs["content"] = bytes([data[0] ^ 1]) + data[1:]
+        response = request(method, path, **kwargs)
+        if method == "POST" and path == "/uploads":
+            upload_ids.append(response.json()["id"])
+        return response
+
+    monkeypatch.setattr(transport, "_request", transfer)
+    ops = SimpleNamespace(put=transport.put,
+                          exec=lambda *_args: pytest.fail("upload issued a separate exec"))
+    placement = RemotePlacement(SimpleNamespace())
+    state = placement.begin_claimed(Claim("localpod", ops, {}), out=tmp_path / "placement",
+                                     deadline_seconds=30)
+    placement.begin_execution(deadline_seconds=30)
+    try:
+        if corrupt:
+            with pytest.raises(PodTransportError, match="upload verification failed"):
+                placement._put_checked(state, source, str(target))
+            assert not target.exists()
+        else:
+            placement._put_checked(state, source, str(target))
+            assert target.read_bytes() == source.read_bytes()
+        assert metadata == [{"path": str(target), "size": source.stat().st_size,
+                             "sha256": _sha(source.read_bytes()), "reserved": False}]
+        assert requests.count(("POST", "/uploads")) == 1
+        assert sum(method == "PUT" for method, _path in requests) == 1
+        assert all(path.startswith("/uploads") for _method, path in requests)
+        receipt = json.loads((server.state_dir / f"{upload_ids[0]}.json").read_text())
+        assert receipt["sha256"] == _sha(source.read_bytes())
+        assert receipt["complete"] is (not corrupt)
+        if corrupt:
+            assert receipt["error"] == "upload verification or promotion failed"
+        record_property("upload_http_requests", len(requests))
+    finally:
+        transport.disconnect()
+        server.shutdown()
+        server.server_close()
+        thread.join(2)
+
+
 class FakePod:
     """In-memory pod: a persistent volume (files), an agent and detached jobs."""
 
@@ -99,7 +166,11 @@ class FakePod:
     def put(self, local, remote):
         self.put_log.append(remote)
         data = Path(local).read_bytes()
-        self.files[remote] = data + b"X" if self.corrupt_put else data
+        received = data + b"X" if self.corrupt_put else data
+        if _sha(received) != _sha(data):
+            from runpod_lifecycle.https import PodTransportError
+            raise PodTransportError("upload verification failed")
+        self.files[remote] = received
 
     def get(self, remote, local):
         data = self.files[remote]
@@ -156,11 +227,21 @@ class FakePod:
 
     def _enter(self, command: str, directory: str) -> tuple[int, str]:
         """The generation command's own gate: ready, no pending reset, entry listed."""
+        import io
         import shlex as _shlex
+        import tarfile
 
         assert "ensure_runtime" not in command and "astrid-runtime" not in command, "a warm job ran up/connect"
         assert "export ASTRID_PREPARED_CONNECTION=/root/astrid/prepared-connection.json" in command
         assert "flock -s 9" in command and "ASTRID_RUNTIME_DOOR_PORT=0" in command
+        if command.startswith("tar -xf "):
+            argv = _shlex.split(command.splitlines()[0])
+            source, root = argv[2], argv[4]
+            with tarfile.open(fileobj=io.BytesIO(self.files[source])) as archive:
+                for member in archive.getmembers():
+                    if member.isfile():
+                        self.files[f"{root}/{member.name}"] = archive.extractfile(member).read()
+            self.files.pop(source)
         if self.pod_state != "ready" or self.active_job is not None:
             return 75, "the pod is not ready: a reset is pending"
         active = next(row for row in command.splitlines()

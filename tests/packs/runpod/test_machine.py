@@ -138,6 +138,117 @@ def _claim_machine(c):
                          execution_seconds=0), requested_idle_seconds=c.grant.idle_seconds)
 
 
+def test_twelve_job_inputs_ship_once_with_identical_bytes_and_bindings(
+        machine_case, tmp_path, monkeypatch, record_property):
+    import hashlib
+    import subprocess
+
+    from astrid.core.generation.job_inputs import write_archive
+
+    c = machine_case
+    _claim_machine(c)
+    original = c.job()
+    public_files = []
+    for index in range(9):
+        path = original.scratch / f"public image {index}.png"
+        path.write_bytes(f"image-{index}".encode() + bytes(range(256)))
+        public_files.append(path)
+    entry_inputs = write_archive(original.scratch / "entry-inputs.zip", {
+        "image": str(public_files[0]),
+        "guides": {f"guide-{index}": str(path) for index, path in enumerate(public_files[1:], 1)},
+        "prompt": "keep the public inputs",
+    }, [{"name": "image", "type": "file"}, {"name": "guides", "type": "file_map"}])
+    job = replace(original, inputs={**original.inputs, "entry_inputs": str(entry_inputs),
+                                   "workflow_inputs": '{"seed": 7}', "strength": 0.25})
+    monkeypatch.setattr(rm, "RUNS_ROOT", str(tmp_path / "pod-runs"))
+    observed = {}
+    put = c.pod.put
+    start = c.machine.start
+
+    def upload(local, remote):
+        put(local, remote)
+        # Materialize the verified upload so the exact extraction command can
+        # also run on a real filesystem, independently of the in-memory pod.
+        target = Path(remote)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(Path(local).read_bytes())
+
+    def handoff(lease, request, **kwargs):
+        before = (len(c.pod.put_log), len(c.pod.exec_log), len(c.pod.job_log))
+        run = start(lease, request, **kwargs)
+        observed.update(root=run.remote_root, files=dict(c.pod.files),
+                        uploads=c.pod.put_log[before[0]:], command=c.pod.job_log[-1],
+                        requests={"upload": len(c.pod.put_log) - before[0],
+                                  "exec": len(c.pod.exec_log) - before[1],
+                                  "job_start": len(c.pod.job_log) - before[2]})
+        return run
+
+    monkeypatch.setattr(c.pod, "put", upload)
+    monkeypatch.setattr(c.machine, "start", handoff)
+    fetched = run_on_machine(c.machine, job, destination=job.scratch / "outputs",
+                             cancelled=lambda: False, sleep=lambda seconds: None)
+    record_property("handoff_requests", json.dumps(observed["requests"], sort_keys=True))
+    assert observed["requests"] == {"upload": 1, "exec": 0, "job_start": 1}
+    root = observed["root"]
+    assert observed["uploads"] == [f"{root}/job-inputs.tar"]
+    # Extraction is part of the detached start; there is no mkdir/sha256sum exec.
+    prefix, _generation = observed["command"].split("\nset -u\n", 1)
+    subprocess.run(["bash", "-c", prefix], check=True, capture_output=True, text=True)
+    assert (Path(root) / "in").is_dir() and (Path(root) / "out").is_dir()
+    assert not (Path(root) / "job-inputs.tar").exists()
+
+    body = json.loads((Path(root) / "job.json").read_text())
+    expected_execution = {name: f"{root}/in/{name}{''.join(Path(value).suffixes)[-16:]}"
+                          for name, value in original.inputs.items() if name in original.files}
+    assert body["execution"] == {**expected_execution, "strength": 0.25}
+    assert body["inputs"] == {
+        "image": f"{root}/in/entry-0.png",
+        "guides": {f"guide-{index}": f"{root}/in/entry-{index}.png" for index in range(1, 9)},
+        "prompt": "keep the public inputs",
+    }
+    assert body["bindings"] == {"seed": 7}
+    assert (body["entry"], body["mode"], body["align"]) == (job.entry, job.mode, job.align)
+    assert (body["task_identity"], body["attempt_identity"]) == (job.task_id, job.attempt_id)
+    assert body["code_approvals"] == list(job.code_approvals)
+    expected_files = {remote: Path(original.inputs[name]).read_bytes()
+                      for name, remote in expected_execution.items()}
+    expected_files.update({f"{root}/in/entry-{index}.png": path.read_bytes()
+                           for index, path in enumerate(public_files)})
+    assert len(expected_files) == 12
+    assert {str(path) for path in (Path(root) / "in").iterdir()} == set(expected_files)
+    for remote, expected in expected_files.items():
+        assert Path(remote).read_bytes() == observed["files"][remote] == expected
+        assert hashlib.sha256(Path(remote).read_bytes()).digest() == hashlib.sha256(expected).digest()
+    assert (Path(root) / rm.SELECTION_NAME).read_bytes() == observed["files"][f"{root}/{rm.SELECTION_NAME}"]
+    assert (job.scratch / "outputs/artifacts/cpu.png").read_bytes() == b"png-bytes"
+    assert set(fetched["files"]) == {"artifacts/cpu.png", "manifest.json"}
+    assert c.read()["lease"]["state"] == "idle"
+
+
+def test_corrupt_job_archive_is_refused_before_generation_start(machine_case):
+    from runpod_lifecycle.https import PodTransportError
+
+    c = machine_case
+    _claim_machine(c)
+    job = c.job()
+    before = {}
+
+    def corrupt_upload(_lease):
+        before.update(uploads=len(c.pod.put_log), jobs=list(c.pod.job_log))
+        c.pod.corrupt_put = True
+
+    with pytest.raises(PodTransportError, match="upload verification failed"):
+        run_on_machine(c.machine, job, destination=job.scratch / "outputs",
+                       cancelled=lambda: False, on_claim=corrupt_upload, sleep=lambda seconds: None)
+    uploaded = c.pod.put_log[before["uploads"]:]
+    assert len(uploaded) == 1 and uploaded[0].endswith("/job-inputs.tar")
+    assert uploaded[0] not in c.pod.files
+    assert c.pod.job_log == before["jobs"]
+    assert not c.pod.cancelled
+    assert c.read()["lease"]["state"] == "idle"
+    assert not (job.scratch / "machine/job-inputs.tar").exists()
+
+
 def test_a_job_runs_ships_fetches_and_settles_warm(machine_case, tmp_path):
     c = machine_case
     _claim_machine(c)
@@ -770,7 +881,7 @@ def test_cancel_during_shipping_stops_within_one_chunk_and_launches_nothing(mach
         path = metadata["path"]
         assert int(request.url.params["offset"]) == len(c.pod.files[path])
         c.pod.files[path] += request.content
-        if path.endswith(".bin"):
+        if path.endswith("/job-inputs.tar"):
             chunks.append(len(request.content))
             abort.set()  # The first in-flight chunk finishes after force_abort sets its signal.
         size = len(c.pod.files[path])
