@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 from astrid.core.cli.domain_media import build_parser
 from astrid.sdk.contracts import DomainResult
+from astrid.sdk.media_open import DEFAULT_MATERIALIZE_BYTES, DEFAULT_MAX_BYTES
 from astrid.sdk.remote import RemoteMedia
 
 
@@ -149,10 +150,50 @@ def test_cli_open_is_one_sdk_call_and_accepts_structured_reference(tmp_path: Pat
     assert calls == [
         (("demo", {"kind": "source", "object_id": "sha256:abc"}), {
             "materialize": True, "cache_root": str(tmp_path),
-            "preview_bytes": 16 * 1024, "max_bytes": 10 * 1024 * 1024,
+            "preview_bytes": 16 * 1024, "max_bytes": DEFAULT_MATERIALIZE_BYTES,
         })
     ]
     assert '"kind":"source"' in capsys.readouterr().out
+
+
+def test_cli_open_max_bytes_default_depends_on_materialize() -> None:
+    parser = build_parser(SimpleNamespace())
+    preview = parser.parse_args(["open", "media-1", "--project", "demo"])
+    materialize = parser.parse_args(["open", "media-1", "--project", "demo", "--materialize"])
+    explicit = parser.parse_args(
+        ["open", "media-1", "--project", "demo", "--materialize", "--max-bytes", "123"]
+    )
+
+    calls = []
+
+    def opened(*args, **kwargs):
+        calls.append(kwargs["max_bytes"])
+        return DomainResult.success({"kind": "media", "availability": "available"})
+
+    for parsed in (preview, materialize, explicit):
+        parsed.client = SimpleNamespace(media=SimpleNamespace(open=opened))
+        parsed.json = True
+        assert parsed.handler(parsed) == 0
+    assert calls == [DEFAULT_MAX_BYTES, DEFAULT_MATERIALIZE_BYTES, 123]
+
+
+def test_materialize_size_limit_names_size_limit_and_flag(tmp_path: Path) -> None:
+    runtime = _Runtime(b"0123456789")
+    ref = next(iter(runtime.objects))
+
+    result = RemoteMedia(runtime).open(
+        "demo", ref, materialize=True, cache_root=tmp_path, max_bytes=4, preview_bytes=2
+    )
+
+    assert not result.ok
+    assert result.error.code == "size_limit"
+    message = result.error.message
+    assert "10 bytes" in message
+    assert "4 bytes" in message
+    assert "--max-bytes N" in message
+    assert result.error.details["size_bytes"] == 10
+    assert result.error.details["max_bytes"] == 4
+    assert runtime.reads == []
 
 
 def test_media_open_defaults_to_human_output() -> None:

@@ -215,9 +215,19 @@ def _cmd_open(parsed: argparse.Namespace) -> int:
         materialize=parsed.materialize,
         cache_root=parsed.cache_root,
         preview_bytes=parsed.preview_bytes,
-        max_bytes=parsed.max_bytes,
+        max_bytes=_open_max_bytes(parsed),
     )
     return print_result(result, as_json=parsed.json)
+
+
+def _open_max_bytes(parsed: argparse.Namespace) -> int:
+    """Default the byte limit by mode: preview reads stay small, a
+    materialized copy gets the SDK's larger materialize budget."""
+    if parsed.max_bytes is not None:
+        return parsed.max_bytes
+    from astrid.sdk.media_open import DEFAULT_MATERIALIZE_BYTES, DEFAULT_MAX_BYTES
+
+    return DEFAULT_MATERIALIZE_BYTES if parsed.materialize else DEFAULT_MAX_BYTES
 
 
 def _cmd_verify(parsed: argparse.Namespace) -> int:
@@ -406,8 +416,9 @@ def _configure_open(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument(
         "--max-bytes",
         type=int,
-        default=10 * 1024 * 1024,
-        help="Maximum bytes read/materialized (default: 10485760).",
+        default=None,
+        help="Maximum bytes read/materialized (default: 10485760 to preview, "
+        "104857600 with --materialize).",
     )
     _add_json_flag(subparser)
     subparser.set_defaults(handler=_cmd_open)
