@@ -1,0 +1,6 @@
+{
+  "engine_deps": [
+    "test_dial_loader.py",
+    "test_dial_library_binding.py"
+  ]
+}
