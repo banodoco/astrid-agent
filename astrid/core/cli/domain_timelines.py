@@ -839,6 +839,7 @@ def _configure_render(subparser: argparse.ArgumentParser) -> None:
         "--range", nargs=2, metavar=("START", "END"), default=None,
         help="Render the half-open timeline window START END in seconds without editing the timeline.",
     )
+    subparser.add_argument("--clip", metavar="ID", help="Render one renderer-owned clip copy; exclusive with --range and --draft.")
     subparser.add_argument(
         "ref",
         nargs="?",
