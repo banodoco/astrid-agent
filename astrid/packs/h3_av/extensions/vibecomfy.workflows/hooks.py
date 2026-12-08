@@ -171,6 +171,24 @@ def inspect_inputs(inputs, *, host):
     return host.input_requirements(handle_ids=handles, file_map_port="asset_map", lineage_port="request.asset")
 
 
+def vary_inputs(inputs, *, field, value, scratch):
+    """One variant of these inputs with exactly ``field`` replaced (``generate --vary``).
+
+    A request document is copied into ``scratch`` with its prompt or one scalar setting
+    replaced; plain inputs replace the named input. Admission validates the result.
+    """
+    if not inputs.get("request"):
+        if field not in ("prompt", "seed", "steps"):
+            raise ValueError(f"h3 plain inputs can vary prompt, seed or steps, not {field!r}")
+        return {**inputs, field: value}
+    request = _shared("request")
+    document = request.with_request_field(
+        request.load_request_document(Path(str(inputs["request"])).expanduser()), field, value)
+    path = Path(scratch) / "request.json"
+    path.write_text(json.dumps(document, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return {**inputs, "request": str(path)}
+
+
 def _seal_local_compilation(compilation, preparation, native_bindings, facts):
     """Seal the local job-file bindings before the host retains the proposal."""
     compiler = _shared("compile")

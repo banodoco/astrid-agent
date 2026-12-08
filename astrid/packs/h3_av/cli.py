@@ -31,7 +31,7 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _document(args: argparse.Namespace, parser: argparse.ArgumentParser) -> dict[str, Any]:
-    from .shared.request import _object, load_request_document
+    from .shared.request import _object, load_request_document, with_request_field
 
     if args.spec:
         if args.reference is not None:
@@ -41,11 +41,7 @@ def _document(args: argparse.Namespace, parser: argparse.ArgumentParser) -> dict
         raw = load_request_document(args.spec)
         if args.command == "edit":
             if args.prompt is not None:
-                if raw.get("version") == 2:
-                    raw["prompt"] = args.prompt
-                else:
-                    raw["content"] = _object(raw.get("content", {}), "content") or {}
-                    raw["content"]["prompt"] = args.prompt
+                raw = with_request_field(raw, "prompt", args.prompt)
             if args.duration is not None:
                 if raw.get("version") == 2:
                     raw["duration"] = args.duration
