@@ -426,6 +426,7 @@ class RemoteRun:
     checkpoint: Callable[[Mapping[str, Any]], None] | None = None
     installed: Mapping[str, Any] | None = None
     install_unverified: str | None = None
+    attestation_scope: Mapping[str, Any] | None = None
     # The pinned network volume ({"mount_path", "size_gb"}); None means no volume for this run.
     volume: Mapping[str, Any] | None = None
 
@@ -488,6 +489,7 @@ class RemotePlacement:
                         installation: RunPodInstallation | None = None,
                         checkpoint: Callable[[Mapping[str, Any]], None] | None = None,
                         reuse_snapshot: Mapping[str, Any] | None = None,
+                        requirements_sha256: str | None = None,
                         volume: Mapping[str, Any] | None = None) -> RemoteRun:
         """Bootstrap/install an exact existing claim for ordinary prepared work.
 
@@ -507,6 +509,9 @@ class RemotePlacement:
             raise RemotePlacementError("retained installation requires its lease checkpoint")
         state = RemoteRun(run_id, f"{RUNS_ROOT}/{run_id}", out, claim=claim,
                           installation=installation, checkpoint=checkpoint, volume=volume)
+        if requirements_sha256 is not None and (claim.handle or {}).get("operation_id"):
+            state.attestation_scope = {"lease": claim.handle["operation_id"], "pod_id": claim.pod_id,
+                                       "requirements_sha256": requirements_sha256}
         try:
             from .pod_watchdog import IDENTITY_LOG_PATH, IDENTITY_MARK, write_deadline
             saved = (claim.handle or {}).get("self_stop")
@@ -524,13 +529,18 @@ class RemotePlacement:
                 assert self.source_root is not None
                 marker = f"{BOOTSTRAP_ROOT}/{source_digest(self.source_root)}/ok"
                 code, _, _ = self._exec(state, f"test -f {shlex.quote(marker)}", timeout=60)
-                if code != 0 or not self._canonical_installed(state) or state.installed != reuse_snapshot:
+                verified = (code == 0 and (
+                    self._attested_installed(state, reuse_snapshot, claim=True)
+                    or self._canonical_installed(state)))
+                if not verified or state.installed != reuse_snapshot:
                     raise RemotePlacementError("retained installed snapshot changed; exact lease requires cleanup")
                 state.note("bootstrap", "skipped")
                 state.note("install", "skipped")
             else:
                 self._bootstrap(state)
                 self._install(state)
+                if state.installed is not None:
+                    self._attested_installed(state, state.installed, claim=True, cold=True)
             self._check_deadline("prepared install")
         except BaseException:
             if state.job_id is not None:
@@ -939,6 +949,44 @@ class RemotePlacement:
             state.note("engine_snapshot_publish", "skipped", reason="publish_start_failed")
             return
         state.note("engine_snapshot_publish", "started", pid=pid)
+
+    def _attested_installed(self, state: RemoteRun, expected: Mapping[str, Any], *,
+                            claim: bool = False, cold: bool = False,
+                            verification_seconds: float | None = None) -> bool:
+        """D2 comparison on the pod; an unavailable/void stamp uses canonical status."""
+        from . import attestation
+
+        if state.attestation_scope is None or state.installation is None:
+            return False
+        remaining = min(30, self._remaining() if verification_seconds is None else verification_seconds)
+        if remaining <= 0:
+            return False
+        request = {"root": state.installation.root, "seconds": remaining,
+                   "scope": dict(state.attestation_scope), "installed": dict(expected),
+                   "claim": claim, "cold": cold}
+        command = (f"{POD_VENV}/bin/python -m astrid.packs.runpod.attestation observe "
+                   + shlex.quote(json.dumps(request, sort_keys=True)))
+        assert state.claim is not None
+        if verification_seconds is None:
+            code, output, _ = self._exec(state, command, timeout=remaining)
+        else:
+            code, output, _ = state.claim.ops.exec(command, remaining)
+        try:
+            value = json.loads(output) if len(output) <= 1024 * 1024 else {}
+            if (value.get("schema") != attestation.SCHEMA or type(value.get("valid")) is not bool
+                    or value.get("reason") not in attestation.REASONS):
+                return False
+            state.note("attestation", "check" if value["valid"] else "full", reason=value["reason"])
+            actual = value.get("installed")
+            if (code != 0 or not value["valid"] or not isinstance(actual, dict)
+                    or {**expected, "receipt_sha256": actual.get("receipt_sha256")} != actual
+                    or re.fullmatch(r"sha256:[0-9a-f]{64}", actual.get("receipt_sha256", "")) is None):
+                return False
+            state.installed = actual
+            state.install_unverified = None
+            return True
+        except (ValueError, TypeError, AttributeError):
+            return False
 
     def _canonical_installed(self, state: RemoteRun, *, verification_seconds: float | None = None) -> bool:
         from astrid.core.generation import engine_recipe, engine_runner
