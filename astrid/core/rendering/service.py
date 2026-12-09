@@ -1997,6 +1997,7 @@ class RenderService:
             result_path=result_path,
             cwd=candidate.pack_root,
             timeout=candidate.manifest.timeout_seconds,
+            stall_timeout=candidate.manifest.stall_timeout_seconds,
             required_binaries=(
                 candidate.manifest.required_binaries
                 if required_binaries is None

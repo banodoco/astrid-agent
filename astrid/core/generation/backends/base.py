@@ -163,6 +163,13 @@ class GenerationResult:
     source_ref: dict[str, Any] | str | None = None
     effective_settings_ref: dict[str, Any] | str | None = None
     logs: list[dict[str, Any]] = field(default_factory=list)
+    #: Backend-specific, non-secret run diagnostics suitable for the receipt.
+    backend_metadata: dict[str, Any] = field(default_factory=dict)
+    #: Optional managed diagnostic artifact staged by a backend.
+    diagnostics_path: Path | None = None
+
+    #: Per-output backend metadata, aligned with image_paths.
+    output_metadata: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -195,6 +202,7 @@ class GenerationResult:
             "source_urls": (
                 list(self.source_urls) if self.source_urls is not None else None
             ),
+            "output_metadata": self.output_metadata,
             "error": _exec_error_to_json_safe(self.error),
             "manifest": self.manifest,
             "run_dir": str(self.run_dir) if self.run_dir is not None else None,
@@ -204,6 +212,8 @@ class GenerationResult:
             "source_ref": self.source_ref,
             "effective_settings_ref": self.effective_settings_ref,
             "logs": self.logs,
+            "backend_metadata": self.backend_metadata,
+            "diagnostics_path": str(self.diagnostics_path) if self.diagnostics_path else None,
         }
         return result
 
@@ -218,6 +228,7 @@ class GenerationResult:
         image_paths = [Path(p) for p in data.get("image_paths", [])]
         run_dir_raw = data.get("run_dir")
         run_dir = Path(run_dir_raw) if run_dir_raw else None
+        diagnostics_raw = data.get("diagnostics_path")
 
         error_raw = data.get("error")
         error: ExecError | None = None
@@ -243,6 +254,7 @@ class GenerationResult:
                 if data.get("source_urls") is not None
                 else None
             ),
+            output_metadata=list(data.get("output_metadata", [])),
             error=error,
             manifest=data.get("manifest"),
             run_dir=run_dir,
@@ -252,6 +264,8 @@ class GenerationResult:
             source_ref=data.get('source_ref'),
             effective_settings_ref=data.get('effective_settings_ref'),
             logs=list(data.get('logs', [])),
+            backend_metadata=dict(data.get("backend_metadata") or {}),
+            diagnostics_path=Path(diagnostics_raw) if diagnostics_raw else None,
         )
 
 

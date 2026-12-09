@@ -56,6 +56,98 @@ def _av(path: Path, *, frames: int, color: str, frequency: int) -> None:
     )
 
 
+def _continuation_refusal_document(control: str, value: object) -> tuple[dict, str]:
+    # CC-2.3 / RS1b: the explicit default strength must remain authored in the
+    # sealed job; it must not become an omitted control during preparation.
+    raw = {
+        "version": 2, "prompt": "Continue", "duration": 2, "continuation": True,
+        "media": [{"id": "source", "asset": "source", "role": "timeline",
+                   "modality": "video", "at": {"frame": 0}, "range": [0, 1.75]}],
+    }
+    if control == "turbo":
+        raw["settings"] = {"turbo": {"enabled": value}}
+        message = "continuation=true requires settings.turbo.enabled=true; enable Turbo or use a separate job."
+    else:
+        raw["media"][0]["edit"] = [{"stream": "video" if control == "seed" else "audio",
+                                   "during": [1.75, 2], control: value}]
+        message = (
+            "continuation=true does not support media[].edit[].strength or media[].edit[].seed; "
+            "remove those controls or use separate jobs."
+        )
+    return raw, message
+
+
+def _silent_continuation_source(path: Path, *, frames: int = 42) -> None:
+    # CC-7d keeps the Turbo-only captured continuation graph for positively
+    # silent sources; ordinary sources continue natively, where Turbo is optional.
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=blue:s=1024x576:r=24:d=2",
+         "-frames:v", str(frames), "-an", "-c:v", "ffv1", str(path)],
+        check=True, capture_output=True,
+    )
+
+
+@pytest.mark.ffmpeg
+@pytest.mark.parametrize("control,value", [
+    ("strength", 0.5), ("strength", 1), ("seed", 0), ("seed", 17), ("turbo", False),
+])
+def test_continuation_refusals_name_public_fields(tmp_path: Path, control: str, value: object) -> None:
+    from astrid.packs.h3_av.shared.compile import compile_job
+
+    source = tmp_path / "source.mkv"
+    if control == "turbo":
+        _silent_continuation_source(source)
+    else:
+        _av(source, frames=42, color="blue", frequency=440)
+    raw, message = _continuation_refusal_document(control, value)
+    preparation = prepare_request(normalize_request(raw), asset_map={"source": str(source)})
+    if control != "turbo":
+        grant = preparation["job"]["grants"][0]
+        assert grant[f"{control}_authored"] is True
+        assert grant[control] == value
+    bindings = {key: preparation[key] for key in ("assets", "occurrence_bindings", "request_digest")}
+    with pytest.raises(CompilationError) as sealed:
+        compile_job(preparation["job"], bindings, tmp_path / "sealed")
+    assert str(sealed.value) == message
+    with pytest.raises(CompilationError) as public:
+        compile_preparation(preparation, out_dir=tmp_path / "public")
+    assert str(public.value) == message
+    assert all(name not in message.lower() for name in ("native-v2", "lanpaint", "spec-min"))
+    if control == "strength" and value == 1:
+        del raw["media"][0]["edit"][0]["strength"]
+        ordinary = prepare_request(normalize_request(raw), asset_map={"source": str(source)})
+        assert ordinary["job"]["grants"][0]["strength_authored"] is False
+        assert ordinary["job"] != preparation["job"]
+        ordinary_bindings = {key: ordinary[key] for key in bindings}
+        result = compile_job(ordinary["job"], ordinary_bindings, tmp_path / "ordinary")
+        assert result["status"] == "compiled"
+        assert result["capabilities"]["source_binding"] == "source_video"
+
+
+def test_compile_and_plan_refusal_literals_do_not_name_retired_routes() -> None:
+    import ast
+
+    # Search refusal text, including f-string fragments and table messages,
+    # without treating workflow provenance, comments or function names as UI.
+    forbidden = ("native-v2", "lanpaint", "spec-min", "extension_context", "source_backed_v2v")
+    violations = []
+    for filename in ("compile.py", "planner.py", "generation.py", "prepare.py", "compose.py"):
+        source = PACK / "shared" / filename
+        for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):
+            expressions = []
+            if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call):
+                expressions = node.exc.args[:1]
+            elif isinstance(node, ast.Dict):
+                expressions = [value for key, value in zip(node.keys, node.values)
+                               if isinstance(key, ast.Constant) and key.value == "message"]
+            for expression in expressions:
+                text = " ".join(part.value for part in ast.walk(expression)
+                                if isinstance(part, ast.Constant) and isinstance(part.value, str)).lower()
+                if any(name in text for name in forbidden):
+                    violations.append(f"{filename}:{node.lineno}: {text}")
+    assert violations == []
+
+
 @pytest.mark.integration
 def test_native_v2_schema_profile_and_supported_branch_bindings(tmp_path: Path) -> None:
     from vibecomfy.cli_loader import load_workflow_any
@@ -444,6 +536,46 @@ def test_v2_full_timeline_audio_composes_with_independent_video_permissions(
             "version": 2,
             "prompt": "Regenerate the soundtrack while extending the picture.",
             "duration": "8/3",
+            "media": [
+                {
+                    "id": "source",
+                    "asset": "source.mkv",
+                    "role": "timeline",
+                    "modality": "video",
+                    "at": {"frame": 0},
+                    "range": [0, "5/3"],
+                    "edit": [
+                        {"stream": "audio", "during": [0, "8/3"]}
+                    ],
+                }
+            ],
+            "settings": {},
+        }
+    )
+    preparation = prepare_request(request, asset_map={"source.mkv": str(source)})
+    schedule = preparation["mask_schedule"]
+    assert schedule["video"]["protected_intervals"] == [[0.0, 5 / 3]]
+    assert schedule["video"]["generated_intervals"] == [[5 / 3, 8 / 3]]
+    assert schedule["audio"]["protected_intervals"] == []
+    assert schedule["audio"]["generated_intervals"] == [[0.0, 8 / 3]]
+
+    with pytest.raises(CompilationError, match=r"source.edit\[0\].*two jobs"):
+        compile_preparation(preparation, out_dir=tmp_path / "compiled")
+    assert not list((tmp_path / "compiled").rglob("*"))
+
+
+@pytest.mark.ffmpeg
+def test_legacy_full_timeline_audio_standin_composes_with_independent_video_permissions(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source.mkv"
+    generated = tmp_path / "generated.mkv"
+    _av(source, frames=40, color="blue", frequency=440)
+    request = normalize_request(
+        {
+            "version": 2,
+            "prompt": "Regenerate the soundtrack while extending the picture.",
+            "duration": "8/3",
             "continuation": True,
             "media": [
                 {
@@ -468,10 +600,12 @@ def test_v2_full_timeline_audio_composes_with_independent_video_permissions(
     assert schedule["audio"]["protected_intervals"] == []
     assert schedule["audio"]["generated_intervals"] == [[0.0, 8 / 3]]
 
-    compilation = compile_preparation(preparation, out_dir=tmp_path / "compiled")
+    # Legacy compositor witness only; native public compilation refuses this grant.
+    from astrid.packs.h3_av.shared.timing import plan_continuation
+    legacy_timing = plan_continuation(source_end="5/3", output_duration="8/3")
     _av(
         generated,
-        frames=compilation["continuation_timing"]["expected_graph_output_frames"],
+        frames=legacy_timing.expected_graph_output_frames,
         color="red",
         frequency=880,
     )
@@ -1040,6 +1174,111 @@ def test_untouched_native_rate_audio_refuses_nonintegral_sample_endpoints(
         compose_candidate(preparation=old_prepared, generated=source, source=source, out_dir=tmp_path / "old-preparation")
 
 
+@pytest.mark.parametrize("stream", ["video", "audio"])
+@pytest.mark.parametrize("reason", ["missing_baseline", "overlap"])
+def test_v2_mask_schedule_refusals_name_public_streams(stream: str, reason: str) -> None:
+    from astrid.packs.h3_av.shared.masks import MaskScheduleError
+    from astrid.packs.h3_av.shared.prepare import _v2_mask_schedule
+    from astrid.packs.h3_av.shared.request import H3Request
+
+    # Exercise the schedule's own refusal boundary with a normalized-shape
+    # input; no media probe, source file, or compiler is involved.
+    if reason == "missing_baseline":
+        edits = [{"stream": stream, "action": "preserve", "during": [1, 2]}]
+        source_end = 1
+        expected = (
+            f"{stream} preserve edit has no source {stream} coverage; "
+            "keep it within the source interval or remove the preserve edit."
+        )
+    else:
+        edits = [
+            {"stream": stream, "action": "generate", "during": [0.5, 1.5]},
+            {"stream": stream, "action": "preserve", "during": [0, 1]},
+        ]
+        source_end = 2
+        expected = f"{stream} generate and preserve edits overlap; separate their intervals."
+    if stream == "video":
+        for edit in edits:
+            edit["mask"] = {"full_frame": True}
+    request = H3Request(value={
+        "version": 2, "duration": 2, "profile": "h3_av.native.v2",
+        "media": [{
+            "role": "timeline", "modality": stream, "asset": "source",
+            "occurrence_id": "occurrence-1", "resolved_at": {"value": 0},
+            "range": [0, source_end], "edit": edits,
+        }],
+    }, digest="0" * 64)
+    with pytest.raises(MaskScheduleError) as caught:
+        _v2_mask_schedule(request)
+    assert str(caught.value) == expected
+    assert all(route not in str(caught.value).lower()
+               for route in ("native-v2", "lanpaint", "spec-min"))
+
+
+@pytest.mark.parametrize(("video_ranges", "expected"), [
+    (
+        [[0, 1.75], [0, 1.75]],
+        "continuation=true requires exactly one video timeline; remove extra video timelines.",
+    ),
+    (
+        [None],
+        "continuation=true requires media[].range=[start, end] for its video timeline.",
+    ),
+])
+def test_continuation_timing_refusals_name_public_media(
+    video_ranges: list, expected: str,
+) -> None:
+    from astrid.packs.h3_av.shared.compose import _continuation_timing
+
+    media = [{"role": "timeline", "modality": "video", **(
+        {"range": rng} if rng is not None else {})} for rng in video_ranges]
+    preparation = {
+        "request": {"version": 2, "continuation": True, "duration": 2, "media": media},
+        "mask_schedule": {"duration": 2},
+    }
+    with pytest.raises(CompositionError) as caught:
+        _continuation_timing(preparation)
+    assert str(caught.value) == expected
+    assert all(route not in str(caught.value).lower()
+               for route in ("native-v2", "lanpaint", "spec-min"))
+
+
+@pytest.mark.parametrize(("fps", "duration", "frames", "expected"), [
+    (
+        23.0, 1.0, 23,
+        "video timeline candidate must be 24 fps; provide a 24 fps candidate.",
+    ),
+    (
+        24.0, 1.01, 24,
+        "video timeline duration is not representable on the 24 fps frame grid; "
+        "use a whole-frame duration.",
+    ),
+    (
+        24.0, 1.0, 23,
+        "video timeline candidate does not match requested frame coverage: "
+        "observed 23, expected 24",
+    ),
+])
+def test_video_timeline_coverage_refusals_name_public_frames(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    fps: float, duration: float, frames: int, expected: str,
+) -> None:
+    monkeypatch.setattr(compose_module, "_video_coverage",
+                        lambda _path: {"fps": fps, "frames": frames, "duration": frames / fps})
+    monkeypatch.setattr(compose_module, "_audio_coverage",
+                        lambda _path: {"duration": duration, "sample_rate": 48_000})
+    preparation = {
+        "request": {"version": 2, "media": [
+            {"asset": "source", "role": "timeline", "modality": "video"}]},
+        "mask_schedule": {"duration": duration},
+    }
+    with pytest.raises(CompositionError) as caught:
+        _validate_candidate_coverage(preparation=preparation, candidate=tmp_path / "candidate.mkv")
+    assert str(caught.value) == expected
+    assert all(route not in str(caught.value).lower()
+               for route in ("native-v2", "lanpaint", "spec-min"))
+
+
 @pytest.mark.ffmpeg
 def test_reference_character_labels_follow_effective_audio_and_video_ports(tmp_path):
     from vibecomfy.cli_loader import load_workflow_any
@@ -1186,6 +1425,8 @@ def test_native_v2_timed_guides_refuse_collisions_and_edit_reference_alias(tmp_p
 
 
 def test_native_v2_captured_continuation_with_timed_guide_refuses(tmp_path):
+    """The native replacement maps valid guides and still refuses unmappable ones."""
+    from vibecomfy.cli_loader import load_workflow_any
     source = tmp_path / "source.mkv"
     still = tmp_path / "still.png"
     _av(source, frames=48, color="blue", frequency=440)
@@ -1193,11 +1434,320 @@ def test_native_v2_captured_continuation_with_timed_guide_refuses(tmp_path):
     request = normalize_request({"version": 2, "prompt": "Continue.", "duration": 5,
                                  "continuation": True, "media": [
         {"asset": "source", "role": "timeline", "modality": "video", "at": 0, "range": [0, 2]},
-        {"asset": "guide", "role": "guide", "modality": "image", "at": -1},
+        {"id": "last-guide", "asset": "guide", "role": "guide", "modality": "image", "at": -1},
     ]})
     prepared = prepare_request(request, asset_map={"source": str(source), "guide": str(still)})
-    with pytest.raises(CompilationError, match="timed guides with captured continuation are unavailable"):
-        compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    graph = load_workflow_any(compiled["workflow"]["workflow.py"]["path"]).compile("api", run_inputs=compiled["workflow_inputs"])
+    assert graph["timed_guide_0"]["inputs"]["frame_idx"] == 110
+    assert graph["timed_guide_0"]["inputs"]["latent"] == ["target", 1]
+    assert graph["prefix_context"]["class_type"] == "MiniMaxH3ExistingVideoMaskedContext"
+    invalid = {"version": 2, "prompt": "Continue.", "duration": 5, "media": [
+        {"asset": "source", "role": "timeline", "modality": "video", "at": 0, "range": [0, 2]},
+        {"id": "early-guide", "asset": "guide", "role": "guide", "modality": "image", "at": 0}]}
+    invalid_prepared = prepare_request(normalize_request(invalid), asset_map={"source": str(source), "guide": str(still)})
+    with pytest.raises(CompilationError, match="early-guide.*sampled segment"):
+        compile_preparation(invalid_prepared, out_dir=tmp_path / "invalid")
+    assert not list((tmp_path / "invalid").rglob("workflow.py"))
+
+
+@pytest.mark.parametrize("frames", [5, 7])
+def test_trimmed_occurrence_coverage_keeps_general_ownership_composition(tmp_path, monkeypatch, frames):
+    """A source trim at timeline zero is not the native source-origin prefix."""
+    from copy import deepcopy
+
+    prepared = {
+        "request": {"version": 2, "duration": frames / 24, "media": [
+            {"role": "timeline", "modality": "video", "range": [1 / 24, 3 / 24]}]},
+        "job": {"canvas": {"frames": frames}, "placed": [
+            {"stream": "video", "modality": "video", "interval": [0, 2], "source_offset": 1}]},
+        "mask_schedule": {}, "media": {"width": 32, "height": 32},
+    }
+    coverage = {"fps": 24, "frames": frames, "width": 32, "height": 32}
+    monkeypatch.setattr(compose_module, "_video_coverage", lambda path: coverage)
+    arguments = {"generated_video": tmp_path / "generated.mkv", "generated_audio": None}
+    assert compose_module._validate_generated_coverage(preparation=prepared, **arguments) == {"video": coverage}
+
+    # A true source-origin prefix still has to meet the 39-frame minimum.
+    prefix = deepcopy(prepared)
+    prefix["job"]["placed"][0]["source_offset"] = 0
+    prefix["request"]["media"][0]["range"] = [0, 2 / 24]
+    with pytest.raises(CompositionError, match="at least 39 source frames"):
+        compose_module._validate_generated_coverage(preparation=prefix, **arguments)
+
+
+def test_native_prefix_144_frame_standin_composes_exact_pixels_and_pcm(tmp_path):
+    """Prepare/compile a public native job, then compose a contrasting stand-in."""
+    from array import array
+    import wave
+    from astrid.packs.h3_av.shared.compose import _decode_exact_pcm, _decoded_rgb
+
+    def av(path, count, colour, amplitude):
+        pcm = array("h", [0]) * (count * 2000 * 2)
+        for sample in range(count * 2000):
+            pcm[2 * sample] = amplitude if sample % 13 else -amplitude
+            pcm[2 * sample + 1] = -amplitude if sample % 17 else amplitude // 2
+        audio = path.with_suffix(".wav")
+        with wave.open(str(audio), "wb") as handle:
+            handle.setnchannels(2)
+            handle.setsampwidth(2)
+            handle.setframerate(48000)
+            handle.writeframes(pcm.tobytes())
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                        f"color=c={colour}:s=64x32:r=24", "-i", str(audio),
+                        "-frames:v", str(count), "-c:v", "ffv1", "-pix_fmt", "gbrp",
+                        "-c:a", "pcm_s16le", str(path)], check=True, capture_output=True)
+        return pcm.tobytes()
+
+    source, generated, candidate = [tmp_path / f"{name}.mkv" for name in ("source", "generated", "candidate")]
+    original_pcm = av(source, 120, "blue", 17003)
+    generated_pcm = av(generated, 144, "red", 8001)
+    prepared = prepare_request(normalize_request({"version": 2, "prompt": "Continue.", "duration": 6,
+        "output": {"size": [64, 32]}, "media": [{"id": "prefix", "asset": "source", "role": "timeline",
+            "modality": "video", "at": 0, "range": [0, 5]}]}), asset_map={"source": str(source)})
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    assert compiled["continuation_timing"]["expected_graph_output_frames"] == 144
+    composition = compose_candidate(preparation=prepared, source=source, generated=generated, out_dir=tmp_path / "composed")
+    candidate = Path(composition["candidate"]["path"])
+    original_rgb = b"".join(_decoded_rgb(source, first=0, count=120, width=64, height=32))
+    prefix_rgb = b"".join(_decoded_rgb(candidate, first=0, count=120, width=64, height=32))
+    assert len(prefix_rgb) == len(original_rgb) == 120 * 64 * 32 * 3
+    assert prefix_rgb == original_rgb
+    suffix_rgb = b"".join(_decoded_rgb(candidate, first=120, count=24, width=64, height=32))
+    standin_suffix = b"".join(_decoded_rgb(generated, first=120, count=24, width=64, height=32))
+    assert len(suffix_rgb) == len(standin_suffix) == 24 * 64 * 32 * 3
+    assert suffix_rgb == standin_suffix
+    assert suffix_rgb != original_rgb[:len(suffix_rgb)]
+    delivered, channels = _decode_exact_pcm(candidate)
+    boundary = 120 * 2000 * 4
+    assert channels == 2 and len(delivered) == 144 * 2000 * 4
+    assert delivered[:boundary] == original_pcm
+    assert delivered[boundary:] == generated_pcm[boundary:]
+    short_audio = tmp_path / "short-audio.wav"
+    with wave.open(str(short_audio), "wb") as handle:
+        handle.setnchannels(2)
+        handle.setsampwidth(2)
+        handle.setframerate(48000)
+        handle.writeframes(generated_pcm[:-4])
+    short = tmp_path / "short.mkv"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(generated), "-i", str(short_audio),
+                    "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "pcm_s16le", str(short)],
+                   check=True, capture_output=True)
+    with pytest.raises(CompositionError, match="short; no PCM padding"):
+        compose_candidate(preparation=prepared, source=source, generated=short, out_dir=tmp_path / "short-composition")
+
+
+def _bridge_prepared_fixture(tmp_path, *, left=39, right=39, gap=63, offsets=(0, 0), repeated=False, right_audio=True):
+    from tests.packs.h3_av.test_handle_build_compose import _bridge_media_fixture
+
+    source_a, source_b = tmp_path / "a.mkv", tmp_path / "b.mkv"
+    first_count = max(offsets[0] + left, offsets[1] + right) if repeated else offsets[0] + left
+    _bridge_media_fixture(source_a, first_count, 7)
+    if repeated:
+        source_b = source_a
+    else:
+        _bridge_media_fixture(source_b, offsets[1] + right, 23, audio=right_audio)
+    raw = {"version": 2, "prompt": "Bridge the exact owners.", "duration": f"{left + gap + right}/24",
+           "output": {"size": [64, 32]}, "media": [
+               {"id": "clip-A", "asset": "a", "role": "timeline", "modality": "video", "at": {"frame": 0},
+                "range": [{"frame": offsets[0]}, {"frame": offsets[0] + left}]},
+               {"id": "clip-B", "asset": "a" if repeated else "b", "role": "timeline", "modality": "video",
+                "at": {"frame": left + gap}, "range": [{"frame": offsets[1]}, {"frame": offsets[1] + right}]},
+           ]}
+    assets = {"a": str(source_a), "b": str(source_b)}
+    prepared = prepare_request(normalize_request(raw), asset_map=assets)
+    return prepared, source_a, source_b, raw, assets
+
+
+@pytest.mark.parametrize("left,right,gap,offsets,repeated", [(39, 39, 63, (0, 0), False),
+    (39, 39, 12, (0, 0), False), (120, 90, 63, (17, 29), False), (120, 90, 63, (17, 157), True)])
+def test_bridge_exact_complete_owner_pixels_pcm_and_generated_middle(tmp_path, left, right, gap, offsets, repeated):
+    from tests.packs.h3_av.test_handle_build_compose import _bridge_media_fixture
+    from astrid.packs.h3_av.shared.compose import _decode_exact_pcm, _decoded_rgb
+
+    prepared, source_a, source_b, _, _ = _bridge_prepared_fixture(
+        tmp_path, left=left, right=right, gap=gap, offsets=offsets, repeated=repeated)
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    assert compiled["capabilities"]["bridge_context"]["delivered_frames"] == left + gap + right
+    assert compiled["capabilities"]["bridge_context"]["raw_frames"] == 78 + gap
+    total = left + gap + right
+    generated = tmp_path / "standin.mkv"
+    _, generated_pcm = _bridge_media_fixture(generated, total, 101)
+    schedule = prepared["mask_schedule"]
+    assert schedule["video"]["protected_intervals"] == [[0, left / 24], [(left + gap) / 24, total / 24]]
+    assert schedule["video"]["generated_intervals"] == [[left / 24, (left + gap) / 24]]
+    assert schedule["audio"]["protected_intervals"] == schedule["video"]["protected_intervals"]
+    assert schedule["audio"]["generated_intervals"] == schedule["video"]["generated_intervals"]
+    composition = compose_candidate(preparation=prepared, source=source_a, generated=generated, out_dir=tmp_path / "composed")
+    candidate = Path(composition["candidate"]["path"])
+    rgb = lambda path, first, count: b"".join(_decoded_rgb(path, first=first, count=count, width=64, height=32))
+    expected_a, expected_b = rgb(source_a, offsets[0], left), rgb(source_b, offsets[1], right)
+    expected_gap = rgb(generated, left, gap)
+    delivered = rgb(candidate, 0, total)
+    assert len(delivered) == total * 64 * 32 * 3
+    assert delivered == expected_a + expected_gap + expected_b
+    assert expected_gap != expected_a[:len(expected_gap)]
+    pcm_a, channels_a = _decode_exact_pcm(source_a)
+    pcm_b, channels_b = _decode_exact_pcm(source_b)
+    pcm, channels = _decode_exact_pcm(candidate)
+    stride = 2000 * 4
+    assert channels_a == channels_b == channels == 2
+    expected_pcm = (pcm_a[offsets[0] * stride:(offsets[0] + left) * stride]
+                    + generated_pcm[left * stride:(left + gap) * stride]
+                    + pcm_b[offsets[1] * stride:(offsets[1] + right) * stride])
+    assert len(pcm) == total * stride and pcm == expected_pcm
+    evidence = composition["preservation_evidence"]["exact_delivery"]
+    assert evidence["status"] == "byte_identical"
+    assert len({row["occurrence"] for row in evidence["occurrences"]}) == 2
+    verification = verify_candidate(preparation=prepared, composition=composition, source=source_a)
+    assert verification["preservation"]["exact_delivery"]["status"] == "byte_identical"
+
+
+def test_bridge_delivery_refuses_raw_only_video_and_one_missing_pcm_sample(tmp_path):
+    from tests.packs.h3_av.test_handle_build_compose import _bridge_media_fixture
+
+    prepared, source_a, _, _, _ = _bridge_prepared_fixture(tmp_path, left=120, right=90)
+    raw = tmp_path / "raw-only.mkv"
+    _bridge_media_fixture(raw, 141, 101)
+    with pytest.raises(CompositionError, match="273 frames.*raw 141-frame"):
+        compose_candidate(preparation=prepared, source=source_a, generated=raw, out_dir=tmp_path / "raw-refused")
+    short = tmp_path / "one-sample-short.mkv"
+    _bridge_media_fixture(short, 273, 101, missing_samples=1)
+    with pytest.raises(CompositionError, match="bridge generated audio is short; no PCM padding"):
+        compose_candidate(preparation=prepared, source=source_a, generated=short, out_dir=tmp_path / "short-refused")
+
+
+@pytest.mark.parametrize("options,message", [({"left": 38}, "clip-A.*39 \\+ 51k"),
+    ({"right": 38}, "clip-B.*39 \\+ 51k"),
+    ({"gap": 13}, "13-frame gap.*5 \\+ 17k"), ({"right_audio": False}, "clip-B.*matching picture and PCM")])
+def test_bridge_public_preparation_refusals_before_compilation(tmp_path, options, message):
+    from astrid.packs.h3_av.shared.prepare import PreparationError
+    from astrid.packs.h3_av.shared.request import H3RequestError
+
+    with pytest.raises((PreparationError, H3RequestError), match=message):
+        _bridge_prepared_fixture(tmp_path, **options)
+    assert not list(tmp_path.rglob("workflow.py"))
+
+
+def test_bridge_zero_middle_keeps_adjacent_ownership_but_refuses_native_bridge(tmp_path):
+    from astrid.packs.h3_av.shared.generation import _bridge_context_plan, _is_bridge_job
+
+    prepared, _, _, _, _ = _bridge_prepared_fixture(tmp_path, gap=0)
+    job = prepared["job"]
+    # Adjacent exact occurrences already compose without a generated segment.
+    assert prepared["status"] == "prepared"
+    assert not _is_bridge_job(job)
+    with pytest.raises(ValueError, match="non-empty generated middle"):
+        _bridge_context_plan(job["canvas"], job["placed"], job["grants"])
+
+
+@pytest.mark.parametrize("owner,change", [("A", "missing"), ("B", "changed")])
+def test_bridge_derived_baseline_requires_each_authenticated_occurrence(tmp_path, owner, change):
+    from tests.packs.h3_av.test_handle_build_compose import _bridge_media_fixture
+
+    prepared, source_a, source_b, _, _ = _bridge_prepared_fixture(tmp_path)
+    compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    generated = tmp_path / "generated.mkv"
+    _bridge_media_fixture(generated, 141, 101)
+    source = source_a if owner == "A" else source_b
+    if change == "missing":
+        source.unlink()
+    else:
+        source.write_bytes(source.read_bytes() + b"changed")
+    with pytest.raises(CompositionError, match=f"clip-{owner}: prepared occurrence digest mismatch"):
+        compose_candidate(preparation=prepared, generated=generated, out_dir=tmp_path / "refused")
+
+
+def _native_insert_exact_av(path, *, frames, marker):
+    import numpy as np
+    import wave
+
+    pixels = np.fromfunction(lambda f, y, x, c: (f * 31 + y * 11 + x * 7 + c * 53 + marker) % 251,
+                             (frames, 32, 64, 3), dtype=int).astype(np.uint8)
+    samples = np.arange(frames * 2000, dtype=np.int64)
+    pcm = np.stack(((samples * 17 + marker) % 60001 - 30000,
+                    (samples * 31 + marker * 7) % 50001 - 25000), axis=1).astype("<i2").tobytes()
+    audio = path.with_suffix(".wav")
+    with wave.open(str(audio), "wb") as handle:
+        handle.setnchannels(2)
+        handle.setsampwidth(2)
+        handle.setframerate(48000)
+        handle.writeframes(pcm)
+    video = path.with_name(path.stem + "-video.mkv")
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                    "-s", "64x32", "-framerate", "24", "-i", "pipe:0", "-an", "-c:v", "ffv1",
+                    "-pix_fmt", "gbrp", str(video)], input=pixels.tobytes(), check=True, capture_output=True)
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(video), "-i", str(audio),
+                    "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "pcm_s16le", str(path)],
+                   check=True, capture_output=True)
+    return pcm
+
+
+@pytest.mark.parametrize("count,offset,target,source_offset", [(39, 51, 141, 7), (90, 51, 192, 11), (39, 102, 158, 19)])
+def test_native_insert_public_composition_delivers_every_pixel_and_stereo_sample(tmp_path, count, offset, target, source_offset):
+    """The actual public graph precedes exact composition of contrasting AV."""
+    import wave
+    from vibecomfy.cli_loader import load_workflow_any
+    from astrid.packs.h3_av.shared.prepare import schedule_from_job
+
+    source, generated = tmp_path / "source.mkv", tmp_path / "generated.mkv"
+    source_pcm = _native_insert_exact_av(source, frames=120, marker=19)
+    raw_frames = generation_timing(target / 24)["raw_frames"]
+    generated_pcm = _native_insert_exact_av(generated, frames=raw_frames, marker=137)
+    request = normalize_request({"version": 2, "prompt": "Generate on both sides of the selected insert.",
+        "duration": f"{target}/24", "output": {"size": [64, 32]}, "media": [
+            {"id": "insert", "asset": "source", "role": "timeline", "modality": "video",
+             "at": {"frame": offset}, "range": [{"frame": source_offset}, {"frame": source_offset + count}]}]})
+    prepared = prepare_request(request, asset_map={"source": str(source)})
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    api = load_workflow_any(compiled["workflow"]["workflow.py"]["path"]).compile("api", run_inputs=compiled["workflow_inputs"])
+    assert api["insert_context"]["inputs"]["insert_frame"] == offset
+    assert api["insert_assemble"]["inputs"]["preserved_frames"] == ["insert_context", 3]
+    assert compiled["capabilities"]["generation_timing"]["raw_frames"] == raw_frames
+    schedule = schedule_from_job(prepared)
+    for stream in ("video", "audio"):
+        assert schedule[stream]["protected_intervals"] == [[offset / 24, (offset + count) / 24]]
+        assert schedule[stream]["generated_intervals"] == [[0, offset / 24], [(offset + count) / 24, target / 24]]
+
+    result = compose_candidate(preparation=prepared, source=source, generated=generated, out_dir=tmp_path / "composed")
+    candidate = Path(result["candidate"]["path"])
+    verified = verify_candidate(preparation=prepared, composition=result, source=source)
+    assert verified["preservation"]["exact_delivery"]["status"] == "byte_identical"
+    rgb = lambda path, first, count: b"".join(compose_module._decoded_rgb(path, first=first, count=count, width=64, height=32))
+    expected_insert = rgb(source, source_offset, count)
+    assert len(expected_insert) == count * 64 * 32 * 3
+    assert rgb(candidate, offset, count) == expected_insert
+    assert rgb(candidate, 0, offset) == rgb(generated, 0, offset)
+    assert rgb(candidate, offset + count, target - offset - count) == rgb(generated, offset + count, target - offset - count)
+    assert expected_insert != rgb(generated, offset, count)
+    delivered, channels = compose_module._decode_exact_pcm(candidate)
+    first, last = offset * 2000 * 4, (offset + count) * 2000 * 4
+    source_first = source_offset * 2000 * 4
+    assert channels == 2 and len(delivered) == target * 2000 * 4
+    assert delivered[first:last] == source_pcm[source_first:source_first + count * 2000 * 4]
+    assert delivered[:first] == generated_pcm[:first]
+    assert delivered[last:] == generated_pcm[last:target * 2000 * 4]
+    evidence = result["preservation_evidence"]["exact_delivery"]
+    owners = {row["stream"]: row for row in evidence["occurrences"]}
+    assert owners["video"]["destination"] == [offset, offset + count]
+    assert owners["audio"]["destination"] == [offset * 2000, (offset + count) * 2000]
+    assert owners["video"]["prepared_offset"] == source_offset
+    assert owners["audio"]["prepared_offset"] == source_offset * 2000
+
+    short_audio = tmp_path / "one-sample-short.wav"
+    with wave.open(str(short_audio), "wb") as handle:
+        handle.setnchannels(2)
+        handle.setsampwidth(2)
+        handle.setframerate(48000)
+        handle.writeframes(generated_pcm[:target * 2000 * 4 - 4])
+    short = tmp_path / "short.mkv"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(generated), "-i", str(short_audio),
+                    "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "pcm_s16le", str(short)],
+                   check=True, capture_output=True)
+    with pytest.raises(CompositionError, match="insert generated audio is short; no PCM padding"):
+        compose_candidate(preparation=prepared, source=source, generated=short, out_dir=tmp_path / "short-composition")
+
+
 @pytest.mark.parametrize("hold", ["chunk", "frame"])
 def test_cc8_stills_in_one_latent_chunk_refuse_both_occurrences(hold):
     from astrid.packs.h3_av.shared.prepare import PreparationError, _still_holds
@@ -1296,6 +1846,76 @@ def test_cc8_public_still_outside_delivery_refuses_before_artifacts(tmp_path, fr
     with pytest.raises(PreparationError, match="past the measured end|delivered canvas"):
         prepare_request(normalize_request(raw), asset_map={"still": str(still)}, out_dir=destination)
     assert not destination.exists()
+
+
+@pytest.mark.parametrize("flag", [None, True])
+@pytest.mark.parametrize("source_range", ["seconds", "frames", "end", "omitted"])
+def test_cc8_join_continuation_canvas_keeps_native_prefix(tmp_path, flag, source_range):
+    """The legacy flag cannot narrow a real prefix's requested canvas."""
+    from copy import deepcopy
+
+    from vibecomfy.cli_loader import load_workflow_any
+
+    source = tmp_path / "prefix.mkv"
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=blue:s=64x32:r=24",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-frames:v", "39",
+        "-t", "1.625", "-c:v", "ffv1", "-c:a", "pcm_s16le", str(source),
+    ], check=True, capture_output=True)
+    placed = {"id": "prefix", "asset": "prefix", "role": "timeline",
+              "modality": "video", "at": {"frame": 0}}
+    ranges = {"seconds": [0, "39/24"], "frames": [{"frame": 0}, {"frame": 39}],
+              "end": [0, "end"]}
+    if source_range in ranges:
+        placed["range"] = ranges[source_range]
+    raw = {"version": 2, "prompt": "Continue the measured prefix.", "duration": "63/24",
+           "output": {"size": [64, 32]}, "media": [placed]}
+    if flag is not None:
+        raw["continuation"] = flag
+    before = deepcopy(raw)
+    prepared = prepare_request(normalize_request(raw), asset_map={"prefix": str(source)})
+    frozen = deepcopy({key: prepared[key] for key in ("job", "job_digest", "occurrence_bindings")})
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    api = load_workflow_any(compiled["workflow"]["workflow.py"]["path"]).compile(
+        "api", run_inputs=compiled["workflow_inputs"])
+    assert raw == before
+    assert {key: prepared[key] for key in frozen} == frozen
+    assert prepared["job"]["canvas"]["frames"] == 63
+    assert "continuation" not in prepared["job"]
+    assert compiled["continuation_timing"]["expected_graph_output_frames"] == 63
+    assert api["target"]["inputs"]["width"] == api["99"]["inputs"]["custom_width"] == 64
+    assert api["target"]["inputs"]["height"] == api["99"]["inputs"]["custom_height"] == 32
+    assert api["prefix_context"]["inputs"]["insert_frame"] == 0
+    assert api["prefix_context"]["inputs"]["latent"] == ["target", 1]
+    assert compiled["contribution_snapshot_digest"] == prepared["job"]["contribution_snapshot"]["digest"]
+
+
+@pytest.mark.parametrize("case", ["empty", "references", "whole-video", "offset-video"])
+def test_cc8_join_continuation_flag_requires_legacy_canvas_without_prefix(case):
+    """The legacy source-free flag retains its existing fixed-canvas refusal."""
+    from copy import deepcopy
+
+    from astrid.packs.h3_av.shared.request import H3RequestError
+
+    media = []
+    if case == "references":
+        media = [{"asset": "look.png", "role": "reference", "modality": "image"}]
+    elif case in {"whole-video", "offset-video"}:
+        media = [{"asset": "clip", "role": "timeline", "modality": "video",
+                  "at": {"frame": 0 if case == "whole-video" else 51},
+                  "range": [0, 5 if case == "whole-video" else 1]}]
+    raw = {"version": 2, "prompt": "Keep the legacy flag contract.", "duration": 5,
+           "media": media, "continuation": True, "output": {"size": [1056, 576]}}
+    before = deepcopy(raw)
+    with pytest.raises(H3RequestError) as error:
+        normalize_request(raw)
+    assert str(error.value) == "output.size is limited by continuation_canvas: [1024, 576]"
+    assert raw == before
+    raw["output"]["size"] = [1024, 576]
+    assert normalize_request(raw).value["canvas"] == {"width": 1024, "height": 576}
+    raw["continuation"] = False
+    raw["output"]["size"] = [1056, 576]
+    assert normalize_request(raw).value["canvas"] == {"width": 1056, "height": 576}
 
 
 @pytest.mark.parametrize("mode,positions", [("chunk", [61, 62]), ("frame", [61, 62]), ("frame", [61, 61])])
@@ -1415,3 +2035,708 @@ def test_cc8_public_clip_overlap_names_both_exact_owners(tmp_path):
         {"id": "still-owner", "asset": "image-0", "role": "timeline", "modality": "image", "at": {"frame": 11}}]}
     with pytest.raises(PreparationError, match="exact video owners clip-owner and still-owner overlap"):
         prepare_request(normalize_request(raw), asset_map=assets)
+
+
+@pytest.mark.parametrize("hold", ["chunk", "frame"])
+def test_cc8_join_still_canvas_keeps_timed_prompts_guides_and_snapshot(tmp_path, hold):
+    """The joined dispatcher preserves exact owners and sealed soft guidance."""
+    from copy import deepcopy
+
+    from astrid.packs.h3_av.shared.stages import _resolved_job_view
+    from tests.packs.h3_av.test_native_masked_edit import _cc8_public_media
+    from vibecomfy.cli_loader import load_workflow_any
+
+    assets, pixels, generated, standin, pcm = _cc8_public_media(tmp_path, 73)
+    raw = {"version": 2, "duration": "63/24", "output": {"size": [64, 64]},
+           "prompt": [{"during": [0, {"frame": 51}], "text": "Begin with <Picture 1>."},
+                      {"during": [{"frame": 51}, "end"], "text": "Finish at the exact still."}],
+           "media": [
+               {"id": "opening", "asset": "image-0", "role": "timeline", "modality": "image", "at": 0},
+               {"id": "soft-guide", "asset": "image-0", "role": "guide", "modality": "image", "at": {"frame": 17}},
+               {"id": "closing", "asset": "image-1", "role": "timeline", "modality": "image",
+                "at": {"frame": 61}, "hold": hold},
+               {"id": "look", "asset": "image-1", "role": "reference", "modality": "image", "for": "actor"}]}
+    request = normalize_request(raw)
+    prepared = prepare_request(request, asset_map=assets, out_dir=tmp_path / "prepared")
+    keys = ("intent", "intent_digest", "request", "request_digest", "job", "job_digest", "occurrence_bindings")
+    frozen = deepcopy({key: prepared[key] for key in keys})
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    assert {key: prepared[key] for key in keys} == frozen
+    assert prepared["intent_digest"] == request.digest
+    assert compiled["request_digest"] == prepared["request_digest"]
+    assert compiled["contribution_snapshot_digest"] == prepared["job"]["contribution_snapshot"]["digest"]
+    workflow = load_workflow_any(compiled["workflow"]["workflow.py"]["path"])
+    api = workflow.compile("api", run_inputs=compiled["workflow_inputs"])
+    expected_prompt = "[Shot 1] Begin with <Picture 1>.\n[Shot 2] At 00:02.125, Finish at the exact still."
+    assert compiled["workflow_inputs"]["prompt"] == api["target"]["inputs"]["prompt"] == expected_prompt
+    assert api["target"]["inputs"]["length"] == 73
+    assert compiled["socket_assembly"]["frame_map"] == list(range(73))
+    guides = [(key, row) for key, row in api.items() if row["class_type"] == "MiniMaxH3AddGuide"]
+    assert [row["inputs"]["frame_idx"] for _, row in guides] == ([17, 61] if hold == "frame" else [17])
+    assert all(row["inputs"]["latent"] == ["target", 1] for _, row in guides)
+    if hold == "frame":
+        assert guides[1][1]["inputs"]["positive"] == [guides[0][0], 0]
+    assert any(row["class_type"] == "H3V2VGranularFractionalDenoise" for row in api.values())
+    assert not any(row["class_type"] in {"MiniMaxH3ExistingVideoMaskedContext", "MiniMaxH3MaskedAVBridge"}
+                   for row in api.values())
+    snapshot = prepared["job"]["contribution_snapshot"]["document"]
+    assert {"generated_builder", "masked_edit", "masked_edit_audio_mask"} <= set(snapshot["requirement_conditions"])
+    assert not {"continuation", "bridge", "insert"} & set(snapshot["requirement_conditions"])
+    assert "guide" in snapshot["used_kinds"]
+    assert sorted(workflow.requirements.models, key=lambda row: row["name"]) == sorted(
+        snapshot["model_requirements"], key=lambda row: row["name"])
+    view = _resolved_job_view(prepared, compiled)
+    assert [row["interval"] for row in view["prompt_timing"]["segments"]] == [[0, 51], [51, 63]]
+    assert view["guides"] == prepared["job"]["guides"]
+    assert [row["occurrence"] for row in view["guides"]] == ["occurrence-2"]
+    held = [[0, 1], [61, 62] if hold == "frame" else [60, 63]]
+    assert [row["delivered_hold"] for row in view["stills"]] == held
+    assert [row["occurrence"] for row in view["stills"]] == ["occurrence-1", "occurrence-3"]
+    mask = compiled["capabilities"]["video_time_mask"]["frame_values"]
+    assert mask == [0.0 if frame == 0 or (hold == "chunk" and 60 <= frame < 64) else 1.0
+                    for frame in range(73)]
+    source = tmp_path / "compiled" / "prepared-still-source.mkv"
+    composed = compose_candidate(preparation=prepared, source=source, generated=generated,
+                                 out_dir=tmp_path / "composed")
+    candidate = Path(composed["candidate"]["path"])
+    actual = list(compose_module._decoded_rgb(candidate, first=0, count=63, width=64, height=64))
+    assert len(actual) == 63
+    for frame in range(63):
+        owner = next((index for index, span in enumerate(held) if span[0] <= frame < span[1]), None)
+        assert actual[frame] == (standin[frame] if owner is None else pixels[owner]), frame
+    soundtrack, channels = compose_module._decode_exact_pcm(candidate)
+    assert channels == 2 and soundtrack == pcm[:63 * 2000 * 4]
+
+
+@pytest.mark.parametrize("frames", [1, 2, 3, 4])
+@pytest.mark.parametrize("hold", ["chunk", "frame"])
+def test_cc8_join_short_still_identity_keeps_model_minimum(tmp_path, frames, hold):
+    """Identity records retain true delivery time below model admission."""
+    from copy import deepcopy
+
+    from astrid.packs.h3_av.shared.prepare import (
+        PreparationError, _resolve_v2_job_times, _resolved_job,
+        require_resolved_job_fields, validate_resolved_job,
+    )
+    from astrid.packs.h3_av.shared.request_v2 import json_times
+
+    path = tmp_path / "still.png"
+    Image.new("RGB", (64, 64), (35, 67, 109)).save(path)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    assets = [{"asset": "still", "sha256": digest, "status": "resolved",
+               "kind": "file", "path": str(path), "size": path.stat().st_size}]
+    measurements = {digest: {"tracks": [{"stream": "video", "duration": "1/24", "index": 0}]}}
+    intent = normalize_request({
+        "version": 2, "prompt": "Keep the exact still identity.",
+        "duration": f"{frames}/24", "output": {"size": [64, 64]},
+        "media": [{"id": "still", "asset": "still", "role": "timeline",
+                   "modality": "image", "at": {"frame": 0}, "hold": hold}],
+    })
+    resolved = _resolve_v2_job_times(intent, assets, measurements)
+    sealed = _resolved_job(intent, resolved, assets, measurements, None)
+    restored = json.loads(json.dumps(json_times({**sealed, "assets": assets})))
+    before = deepcopy(restored)
+    validate_resolved_job(restored)
+    assert restored == before
+    assert restored["job"] == sealed["job"]
+    assert restored["job_digest"] == sealed["job_digest"]
+    assert restored["job"]["canvas"]["frames"] == frames
+    still = restored["job"]["placed"][0]["still"]
+    assert still["requested_frame_count"] == still["delivered_frame_count"] == frames
+    assert still["sampled_frame_count"] == 5
+    assert still["requested_frame"] == 0 and still["delivered_hold"] == [0, 1]
+    assert still["hold"] == hold
+    invalid = deepcopy(restored["job"])
+    invalid["placed"][0]["still"]["sampled_frame_count"] = frames
+    with pytest.raises(PreparationError, match="exact-still metadata differs from its owned span"):
+        require_resolved_job_fields(invalid)
+
+
+@pytest.mark.parametrize("frames", [1, 2, 3, 4])
+@pytest.mark.parametrize("hold", ["chunk", "frame"])
+def test_cc8_join_short_still_compile_refuses_model_minimum(tmp_path, frames, hold):
+    """Sealable short identities do not relax the real compiler's minimum."""
+    from copy import deepcopy
+
+    from astrid.packs.h3_av.shared.compile import compile_job
+    from astrid.packs.h3_av.shared.prepare import _resolve_v2_job_times, _resolved_job
+
+    path = tmp_path / "still.png"
+    Image.new("RGB", (64, 64), (35, 67, 109)).save(path)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    assets = [{"asset": "still", "sha256": digest, "status": "resolved",
+               "kind": "file", "path": str(path), "size": path.stat().st_size}]
+    measurements = {digest: {"tracks": [{"stream": "video", "duration": "1/24", "index": 0}]}}
+    intent = normalize_request({
+        "version": 2, "prompt": "Refuse short model execution.",
+        "duration": f"{frames}/24", "output": {"size": [64, 64]},
+        "media": [{"id": "still", "asset": "still", "role": "timeline",
+                   "modality": "image", "at": {"frame": 0}, "hold": hold}],
+    })
+    resolved = _resolve_v2_job_times(intent, assets, measurements)
+    sealed = _resolved_job(intent, resolved, assets, measurements, None)
+    bindings = {"assets": assets, "occurrence_bindings": sealed["occurrence_bindings"],
+                "request_digest": resolved.digest}
+    before = deepcopy((sealed, bindings))
+    destination = tmp_path / "compiled"
+    with pytest.raises(CompilationError) as error:
+        compile_job(sealed["job"], bindings, destination)
+    assert str(error.value) == "job length frames 5..3600: requested duration exceeds the node grid"
+    assert (sealed, bindings) == before
+    assert not destination.exists()
+
+
+@pytest.mark.ffmpeg
+@pytest.mark.parametrize("case", ["silent", "whole-audio", "source-offset"])
+@pytest.mark.parametrize("references", [0, 2])
+def test_cc7d_option2_retained_captured_routes(tmp_path, case, references):
+    """The three retained envelopes must still compile, with sealed requirements.
+
+    Exercise both captured bundles through public preparation and compilation.
+    This is CPU graph/binding evidence, not execution of an H3 model.
+    """
+    from copy import deepcopy
+    from vibecomfy.cli_loader import load_workflow_any
+
+    source = tmp_path / "source.mkv"
+    if case == "silent":
+        subprocess.run([
+            "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+            "color=c=blue:s=1024x576:r=24:d=2", "-frames:v", "48",
+            "-an", "-c:v", "ffv1", str(source),
+        ], check=True, capture_output=True)
+    else:
+        _av(source, frames=96 if case == "source-offset" else 48,
+            color="blue", frequency=440)
+
+    item = {"id": "prefix", "asset": "source", "role": "timeline",
+            "modality": "video", "at": {"frame": 0},
+            "range": [1, 3] if case == "source-offset" else [0, 2]}
+    if case == "whole-audio":
+        item["edit"] = [{"stream": "audio", "during": [0, 3],
+                         "action": "generate", "channels": "all"}]
+    media = [item]
+    files = {"source": str(source)}
+    for index in range(references):
+        asset = f"look-{index}.png"
+        picture = tmp_path / asset
+        Image.new("RGB", (32, 32), (40 + 80 * index, 10, 160)).save(picture)
+        files[asset] = str(picture)
+        media.append({"id": f"look-{index}", "asset": asset,
+                      "role": "reference", "modality": "image"})
+    document = {"version": 2, "prompt": "Continue the source.", "duration": 3,
+                "continuation": True, "media": media, "settings": {"seed": 17}}
+    before = deepcopy(document)
+    prepared = prepare_request(normalize_request(document), asset_map=files)
+    job = prepared["job"]
+    frozen = deepcopy(job)
+    snapshot = job["contribution_snapshot"]
+    assert job["passes"] == [{"id": "captured-continuation"}]
+    assert "captured_continuation" in snapshot["document"]["requirement_conditions"]
+    picture = next(owner for owner in job["placed"] if owner["stream"] == "video")
+    assert picture["interval"] == [0, 48]
+    assert picture["source_offset"] == (24 if case == "source-offset" else 0)
+    audio = [owner for owner in job["placed"] if owner["stream"] == "audio"]
+    if case == "silent":
+        assert audio == []
+    else:
+        assert len(audio) == 1
+        assert audio[0]["interval"] == [0, 48 * 2000]
+        assert audio[0]["source_offset"] == (48000 if case == "source-offset" else 0)
+    if case == "whole-audio":
+        grant = next(row for row in job["grants"] if row["stream"] == "audio")
+        assert grant["interval"] == [0, 3 * 48000]
+        assert grant["action"] == "generate" and grant.get("channels", "all") == "all"
+        assert not grant["references"]
+        assert prepared["mask_schedule"]["audio"]["protected_intervals"] == []
+        assert prepared["mask_schedule"]["audio"]["generated_intervals"] == [[0.0, 3.0]]
+
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    inputs = compiled["workflow_inputs"]
+    graph = load_workflow_any(compiled["workflow"]["workflow.py"]["path"]).compile(
+        "api", run_inputs=inputs)
+    assert document == before and job == frozen
+    assert compiled["contribution_snapshot_digest"] == snapshot["digest"]
+    assert compiled["provider_requirements"]["models"] == snapshot["document"]["model_requirements"]
+    assert compiled["provider_requirements"]["nodes"] == snapshot["document"]["node_requirements"]
+    assert graph["935"]["class_type"] == "LoraLoaderModelOnly"
+    assert inputs["source_start"] == (1.0 if case == "source-offset" else 0.0)
+    assert inputs["source_frames"] == 48
+    assert inputs["duration"] == 73 / 24
+    assert compiled["continuation_timing"]["requested_output_frames"] == 72
+    assert compiled["capabilities"]["output_contract"] == "muxed_av_full_timeline"
+    assert compiled["capabilities"]["references"] == references
+    assert {key for key in inputs if key.startswith("reference_")} == {
+        f"reference_{index}" for index in range(references)}
+    # This proves captured admission and compilation, without claiming a
+    # generated soundtrack, native inference or silent-PCM manufacture.
+
+
+@pytest.mark.ffmpeg
+@pytest.mark.parametrize("references", [0, 1, 2])
+def test_cc7d_cpu_prefix_delivery_parity(tmp_path, references):
+    """Compare authored flag forms at the real CPU compile/compose boundary.
+
+    The captured path historically duplicates one image and returns raw tail
+    capacity; the native path binds each image once and trims in the graph.
+    Compare the admitted ownership, effective controls, raw timing and final
+    decoded delivery, not graph byte identity or model inference.
+    """
+    from copy import deepcopy
+    from astrid.packs.h3_av.shared.compose import _decode_exact_pcm
+    from vibecomfy.cli_loader import load_workflow_any
+
+    source = tmp_path / "source.mkv"
+    _av(source, frames=48, color="blue", frequency=440)
+    files = {"source": str(source)}
+    media = [{"id": "prefix", "asset": "source", "role": "timeline",
+              "modality": "video", "at": 0, "range": [0, 2]}]
+    for index in range(references):
+        name = f"look-{index}.png"
+        path = tmp_path / name
+        Image.new("RGB", (32, 32), (50 + index * 80, 20, 130)).save(path)
+        files[name] = str(path)
+        media.append({"id": f"look-{index}", "asset": name,
+                      "role": "reference", "modality": "image"})
+
+    receipts = []
+    for flag in (True, False):
+        name = "flagged" if flag else "placement"
+        raw = {"version": 2, "prompt": "Continue the same prefix.", "duration": 3,
+               "media": deepcopy(media), "settings": {"seed": 17}}
+        if flag:
+            raw["continuation"] = True
+        authored = deepcopy(raw)
+        request = normalize_request(raw)
+        preparation = prepare_request(request, asset_map=files)
+        job = preparation["job"]
+        frozen = deepcopy(job)
+        compiled = compile_preparation(preparation, out_dir=tmp_path / (name + "-compile"))
+        timing = compiled["continuation_timing"]
+        inputs = compiled["workflow_inputs"]
+        graph = load_workflow_any(compiled["workflow"]["workflow.py"]["path"]).compile(
+            "api", run_inputs=inputs)
+        snapshot = job["contribution_snapshot"]
+        captured = "captured_continuation" in snapshot["document"]["requirement_conditions"]
+        # The unchanged explicit captured-route test is the baseline route
+        # oracle. This delivery comparison remains valid when a reviewed
+        # retirement makes the flagged route use the native graph.
+        if captured:
+            assert flag
+            assert graph["935"]["class_type"] == "LoraLoaderModelOnly"
+            assert inputs["source_frames"] == 48 and inputs["duration"] == 73 / 24
+            assert timing["expected_graph_output_frames"] == 82
+            slots = {key for key in inputs if key.startswith("reference_")}
+            assert slots == ({"reference_0", "reference_1"} if references else set())
+            if references == 1:
+                rows = {row["binding"]: row["sha256"]
+                        for row in compiled["managed_assets"]["manifest"]["assets"]}
+                assert rows["reference_0"] == rows["reference_1"]
+        else:
+            assert graph["prefix_context"]["class_type"] == "MiniMaxH3ExistingVideoMaskedContext"
+            assert graph["prefix_context"]["inputs"]["insert_frame"] == 0
+            assert graph["target"]["inputs"]["length"] == 73
+            assert timing["expected_graph_output_frames"] == 72
+            assert {key for key in inputs if key.startswith("reference_")} == {
+                f"reference_{index}" for index in range(references)}
+        assert raw == authored and job == frozen
+        assert compiled["contribution_snapshot_digest"] == snapshot["digest"]
+        assert compiled["provider_requirements"]["models"] == snapshot["document"]["model_requirements"]
+        assert compiled["provider_requirements"]["nodes"] == snapshot["document"]["node_requirements"]
+        assert compiled["capabilities"]["output_contract"] == "muxed_av_full_timeline"
+        assert compiled["capabilities"]["references"] == references
+        assert timing["source_frames"] == 48 and timing["requested_output_frames"] == 72
+        assert timing["requested_new_frames"] == 24 and timing["raw_extension_frames"] == 73
+
+        generated = tmp_path / (name + "-generated.mkv")
+        _av(generated, frames=timing["expected_graph_output_frames"],
+            color="red", frequency=880)
+        composition = compose_candidate(preparation=preparation, source=source,
+                                        generated=generated, out_dir=tmp_path / (name + "-compose"))
+        verification = verify_candidate(preparation=preparation, composition=composition,
+                                        source=source)
+        candidate = Path(composition["candidate"]["path"])
+        assert composition["coverage"]["candidate"]["video"]["frames"] == 72
+        assert verification["preservation"]["status"] == "protected_sample_evidence"
+        assert _sample_digest(candidate, "video", 0, 2) == _sample_digest(source, "video", 0, 2)
+        assert _sample_digest(candidate, "video", 2, 1) == _sample_digest(generated, "video", 2, 1)
+        pcm, channels = _decode_exact_pcm(candidate)
+        source_pcm, source_channels = _decode_exact_pcm(source)
+        standin_pcm, standin_channels = _decode_exact_pcm(generated)
+        assert channels == source_channels == standin_channels
+        boundary = 48 * 2000 * channels * 2
+        total = 72 * 2000 * channels * 2
+        assert len(pcm) == total
+        assert pcm[:boundary] == source_pcm[:boundary]
+        assert pcm[boundary:] == standin_pcm[boundary:total]
+        receipts.append({
+            "placed": job["placed"], "grants": job["grants"],
+            "conditioning": job["conditioning"], "settings": compiled["effective_settings"],
+            "timing": {key: timing[key] for key in (
+                "source_frames", "requested_output_frames", "requested_new_frames",
+                "context_frames", "raw_extension_frames", "generated_capacity_frames", "trim_tail_frames")},
+            "permissions": composition["changed_permissions"],
+            "video": _sample_digest(candidate, "video", 0, 3), "pcm": pcm,
+        })
+        print(f"CC-7d CPU witness {name}: {'captured' if captured else 'native'}, "
+              f"{references} references, {timing['expected_graph_output_frames']} graph frames, 72 delivered")
+    assert receipts[0] == receipts[1]
+
+
+def _cc7d_measured_av(path, *, frames=48, size=(1024, 576), zero_pcm=False, pts_offset=False):
+    """Real selected AV, including a zero-valued but present audio stream."""
+    width, height = size
+    audio = ("anullsrc=r=48000:cl=mono" if zero_pcm
+             else "sine=frequency=440:sample_rate=48000")
+    command = [
+        "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+        f"color=c=blue:s={width}x{height}:r=24",
+        "-f", "lavfi", "-i", audio, "-frames:v", str(frames),
+        "-t", str(frames / 24), "-c:v", "ffv1", "-c:a", "pcm_s16le",
+    ]
+    if pts_offset:
+        command.extend(["-output_ts_offset", "1"])
+    subprocess.run([*command, str(path)], check=True, capture_output=True)
+
+
+def _cc7d_assert_route(prepared, *, captured):
+    job = prepared["job"]
+    conditions = job["contribution_snapshot"]["document"]["requirement_conditions"]
+    assert job["passes"] == [{"id": "captured-continuation" if captured else "pass-1"}]
+    assert ("captured_continuation" in conditions) is captured
+    assert ("continuation" in conditions) is not captured
+
+
+@pytest.mark.ffmpeg
+@pytest.mark.parametrize("case", [
+    "ordinary", "zero-pcm", "container-pts", "non-default-canvas",
+    "three-references", "timed-guide",
+])
+def test_cc7d_classifier_native_measured_prefix(tmp_path, monkeypatch, case):
+    """Flagged measured AV without S/O/A, and outside-E cases, use native.
+
+    Observe the existing exact PCM preflight too, so selecting native only at
+    the later sealed-pass seam is not enough to pass this test.
+    """
+    import inspect
+    from copy import deepcopy
+    from fractions import Fraction
+    from astrid.packs.h3_av.shared import compose
+    from vibecomfy.cli_loader import load_workflow_any
+
+    source = tmp_path / "source.mkv"
+    size = (64, 32) if case == "non-default-canvas" else (1024, 576)
+    _cc7d_measured_av(source, size=size, zero_pcm=case == "zero-pcm",
+                      pts_offset=case == "container-pts")
+    real_decode = compose._decode_exact_pcm
+    if case == "zero-pcm":
+        pcm, channels = real_decode(source)
+        assert len(pcm) == 48 * 2000 * channels * 2
+        assert pcm == bytes(len(pcm))
+
+    preflight_paths = []
+
+    def observe_decode(path, *args, **kwargs):
+        if inspect.currentframe().f_back.f_code.co_name == "prepare_request":
+            preflight_paths.append(Path(path).resolve())
+        return real_decode(path, *args, **kwargs)
+
+    monkeypatch.setattr(compose, "_decode_exact_pcm", observe_decode)
+    raw = {"version": 2, "prompt": "Continue the measured source.", "duration": 3,
+           "continuation": True, "settings": {"seed": 17},
+           "media": [{"id": "prefix", "asset": "source", "role": "timeline",
+                      "modality": "video", "at": 0, "range": [0, 2]}]}
+    files = {"source": str(source)}
+    if case == "non-default-canvas":
+        raw["output"] = {"size": list(size)}
+    if case == "three-references":
+        for index in range(3):
+            asset = f"look-{index}.png"
+            path = tmp_path / asset
+            Image.new("RGB", (32, 32), (40 + 60 * index, 10, 160)).save(path)
+            files[asset] = str(path)
+            raw["media"].append({"id": f"look-{index}", "asset": asset,
+                                 "role": "reference", "modality": "image"})
+    if case == "timed-guide":
+        raw["duration"] = 5
+        still = tmp_path / "guide.png"
+        Image.new("RGB", (32, 32), "red").save(still)
+        files["guide"] = str(still)
+        raw["media"].append({"id": "last-guide", "asset": "guide",
+                             "role": "guide", "modality": "image", "at": -1})
+
+    before = deepcopy(raw)
+    request = normalize_request(raw)
+    prepared = prepare_request(request, asset_map=files)
+    job = prepared["job"]
+    frozen = deepcopy(job)
+    binding = next(row for row in prepared["occurrence_bindings"] if row["asset"] == "source")
+    assert binding["tracks"]["video"]["range"] == [0, 48]
+    assert binding["tracks"]["audio"]["range"] == [0, 96000]
+    assert all(row["source_offset"] == 0 for row in job["placed"])
+    assert job["grants"] == []
+    if case == "container-pts":
+        assert Fraction(binding["tracks"]["video"]["source_pts"]) > 0
+    _cc7d_assert_route(prepared, captured=False)
+    assert preflight_paths == [source.resolve()]
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    inputs = compiled["workflow_inputs"]
+    graph = load_workflow_any(compiled["workflow"]["workflow.py"]["path"]).compile(
+        "api", run_inputs=inputs)
+    assert raw == before and job == frozen
+    assert prepared["intent_digest"] == request.digest
+    assert prepared["request"]["continuation"] is True
+    assert compiled["contribution_snapshot_digest"] == job["contribution_snapshot"]["digest"]
+    assert compiled["provider_requirements"]["models"] == job["contribution_snapshot"]["document"]["model_requirements"]
+    assert compiled["provider_requirements"]["nodes"] == job["contribution_snapshot"]["document"]["node_requirements"]
+    assert graph["prefix_context"]["class_type"] == "MiniMaxH3ExistingVideoMaskedContext"
+    assert graph["prefix_context"]["inputs"]["insert_frame"] == 0
+    assert (graph["target"]["inputs"]["width"], graph["target"]["inputs"]["height"]) == size
+    assert compiled["continuation_timing"]["expected_graph_output_frames"] == raw["duration"] * 24
+    count = 3 if case == "three-references" else 0
+    assert {key for key in graph["target"]["inputs"] if key.startswith("ref_images.")} == {
+        f"ref_images.ref_image_{index}" for index in range(count)}
+    if case == "timed-guide":
+        assert graph["timed_guide_0"]["inputs"]["frame_idx"] == 110
+        assert graph["timed_guide_0"]["inputs"]["latent"] == ["target", 1]
+
+
+@pytest.mark.ffmpeg
+@pytest.mark.parametrize("case", [
+    "whole", "partial", "split", "preserve", "zero-strength", "channel-specific", "guided",
+])
+def test_cc7d_classifier_requires_one_active_whole_audio_grant(tmp_path, case):
+    """Only one actual active all-channel whole-timeline grant is A.
+
+    A union of partial grants is not A. Existing control/refusal semantics
+    are exercised separately; classification is not a new admission rule.
+    """
+    source = tmp_path / "source.mkv"
+    _av(source, frames=48, color="blue", frequency=440)
+    edit = {"stream": "audio", "action": "generate", "during": [0, 3]}
+    if case == "partial":
+        edit["during"] = [0, 1]
+    elif case == "preserve":
+        edit.update(action="preserve", during=[0, 2])
+    elif case == "zero-strength":
+        edit["strength"] = 0
+    elif case == "channel-specific":
+        edit["channels"] = "left"
+    edits = [edit]
+    if case == "split":
+        edits = [{**edit, "during": [0, 1]}, {**edit, "during": [1, 3]}]
+    media = [{"id": "prefix", "asset": "source", "role": "timeline",
+              "modality": "video", "at": 0, "range": [0, 2], "edit": edits}]
+    files = {"source": str(source)}
+    if case == "guided":
+        voice = tmp_path / "voice.wav"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                        "sine=frequency=880:sample_rate=48000:duration=3",
+                        "-ac", "1", str(voice)], check=True, capture_output=True)
+        files["voice"] = str(voice)
+        edit["guides"] = ["voice"]
+        media.append({"id": "voice", "asset": "voice", "role": "reference", "modality": "audio"})
+    request = normalize_request({
+        "version": 2, "prompt": "Continue with the stated audio permissions.",
+        "duration": 3, "continuation": True, "media": media,
+    })
+    prepared = prepare_request(request, asset_map=files)
+    job = prepared["job"]
+    assert len(job["grants"]) == len(edits)
+    for grant, authored in zip(job["grants"], edits, strict=True):
+        assert grant["interval"] == [point * 48000 for point in authored["during"]]
+        assert grant["action"] == authored["action"]
+        assert grant["strength"] == authored.get("strength", 1)
+        assert grant.get("channels", "all") == authored.get("channels", "all")
+        assert [row["id"] for row in grant["references"]] == authored.get("guides", [])
+    _cc7d_assert_route(prepared, captured=case == "whole")
+    if case in {"partial", "split", "channel-specific", "guided"}:
+        destination = tmp_path / "refused"
+        with pytest.raises(CompilationError, match=r"prefix.edit\[0\].*continuation prefix.*second job"):
+            compile_preparation(prepared, out_dir=destination)
+        assert not list(destination.rglob("*"))
+
+
+@pytest.mark.ffmpeg
+@pytest.mark.parametrize("case", ["ordinary", "offset", "whole-audio"])
+def test_cc7d_classifier_requires_measured_selected_picture(tmp_path, monkeypatch, case):
+    """A finite authored range and synthetic ownership cannot replace measurement.
+
+    The real media remains readable by the existing independent preflight.
+    Remove only the original selection measurement, to exercise unknown
+    evidence rather than mislabelling a corrupt file as a silent source.
+    """
+    from astrid.packs.h3_av.shared import prepare
+
+    source = tmp_path / "source.mkv"
+    _av(source, frames=96 if case == "offset" else 48, color="blue", frequency=440)
+    real_measure = prepare._measure_originals
+
+    def missing_selection(assets):
+        result = real_measure(assets)
+        for row in assets:
+            if row["asset"] == "source":
+                record = result[row["sha256"]]
+                assert any(track["stream"] == "video" for track in record["tracks"])
+                record.update(tracks=[], _probe=None)
+        return result
+
+    monkeypatch.setattr(prepare, "_measure_originals", missing_selection)
+    item = {"id": "prefix", "asset": "source", "role": "timeline",
+            "modality": "video", "at": 0,
+            "range": [1, 3] if case == "offset" else [0, 2]}
+    if case == "whole-audio":
+        item["edit"] = [{"stream": "audio", "during": [0, 3], "action": "generate"}]
+    request = normalize_request({"version": 2, "prompt": "Continue the source.",
+                                 "duration": 3, "continuation": True, "media": [item]})
+    prepared = prepare_request(request, asset_map={"source": str(source)})
+    binding = next(row for row in prepared["occurrence_bindings"] if row["asset"] == "source")
+    assert binding["tracks"] == {}
+    assert prepared["measurements"][binding["sha256"]]["tracks"] == []
+    _cc7d_assert_route(prepared, captured=False)
+
+
+@pytest.mark.ffmpeg
+@pytest.mark.parametrize("case", ["unmeasured-audio", "missing-stream-census"])
+def test_cc7d_classifier_does_not_infer_silence(tmp_path, monkeypatch, case):
+    """A missing selected-audio row is not a positively measured silent source."""
+    from astrid.packs.h3_av.shared import prepare
+
+    source = tmp_path / "source.mkv"
+    if case == "missing-stream-census":
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                        "color=c=blue:s=1024x576:r=24:d=2", "-frames:v", "48",
+                        "-an", "-c:v", "ffv1", str(source)], check=True, capture_output=True)
+    else:
+        _av(source, frames=48, color="blue", frequency=440)
+    real_measure = prepare._measure_originals
+
+    def incomplete_measurement(assets):
+        result = real_measure(assets)
+        for row in assets:
+            if row["asset"] != "source":
+                continue
+            record = result[row["sha256"]]
+            assert any(track["stream"] == "video" for track in record["tracks"])
+            if case == "unmeasured-audio":
+                assert any(track["stream"] == "audio" for track in record["tracks"])
+                assert any(stream["codec_type"] == "audio" for stream in record["_probe"]["streams"])
+                record["tracks"] = [track for track in record["tracks"] if track["stream"] != "audio"]
+            else:
+                assert not any(stream["codec_type"] == "audio" for stream in record["_probe"]["streams"])
+                record["_probe"] = None
+        return result
+
+    monkeypatch.setattr(prepare, "_measure_originals", incomplete_measurement)
+    request = normalize_request({"version": 2, "prompt": "Continue.", "duration": 3,
+        "continuation": True, "media": [{"id": "prefix", "asset": "source",
+        "role": "timeline", "modality": "video", "at": 0, "range": [0, 2]}]})
+    prepared = prepare_request(request, asset_map={"source": str(source)})
+    binding = next(row for row in prepared["occurrence_bindings"] if row["asset"] == "source")
+    assert binding["tracks"]["video"]["range"] == [0, 48]
+    assert "audio" not in binding["tracks"]
+    _cc7d_assert_route(prepared, captured=False)
+
+
+@pytest.mark.ffmpeg
+def test_cc7d_classifier_independent_measured_audio_origin(tmp_path, monkeypatch):
+    """O also includes a measured independent selected audio offset.
+
+    The public v2 fixture authors one range. At its existing resolution seam
+    supply the independent derived audio selection from the same real track.
+    This checks route selection and the frozen original clock, not captured
+    model execution or an invented author-facing range syntax.
+    """
+    from copy import deepcopy
+    from fractions import Fraction
+    from astrid.packs.h3_av.shared import prepare
+    from astrid.packs.h3_av.shared.request import H3Request
+
+    source = tmp_path / "source.mkv"
+    _av(source, frames=96, color="blue", frequency=440)
+    real_resolve = prepare._resolve_v2_job_times
+
+    def independent_audio(*args, **kwargs):
+        resolved = real_resolve(*args, **kwargs)
+        value = deepcopy(resolved.value)
+        selected = value["media"][0]["resolved_streams"]
+        assert selected["video"]["range"] == [0, 48]
+        assert selected["audio"]["range"] == [0, 96000]
+        selected["audio"]["range"] = [48000, 144000]
+        selected["audio"]["source_pts"] += Fraction(1)
+        selected["audio"]["source_end_pts"] += Fraction(1)
+        return H3Request(value=value, digest=resolved.digest)
+
+    monkeypatch.setattr(prepare, "_resolve_v2_job_times", independent_audio)
+    request = normalize_request({"version": 2, "prompt": "Continue.", "duration": 3,
+        "continuation": True, "media": [{"id": "prefix", "asset": "source",
+        "role": "timeline", "modality": "video", "at": 0, "range": [0, 2]}]})
+    prepared = prepare_request(request, asset_map={"source": str(source)})
+    binding = next(row for row in prepared["occurrence_bindings"] if row["asset"] == "source")
+    assert binding["tracks"]["video"]["range"] == [0, 48]
+    assert binding["tracks"]["audio"]["range"] == [48000, 144000]
+    owners = {row["stream"]: row for row in prepared["job"]["placed"]}
+    assert owners["video"]["source_offset"] == 0
+    assert owners["audio"]["source_offset"] == 48000
+    measured = prepared["measurements"][binding["sha256"]]["tracks"]
+    track = next(row for row in measured if row["stream"] == "audio")
+    assert track["index"] == binding["tracks"]["audio"]["track"]
+    assert track["count"] >= 144000
+    _cc7d_assert_route(prepared, captured=True)
+
+
+@pytest.mark.ffmpeg
+@pytest.mark.parametrize("case", ["ordinary", "source-offset", "silent"])
+def test_cc7d_classifier_conform_uses_original_source_facts(tmp_path, monkeypatch, case):
+    """Conform resets local offsets; both selector seams use original facts."""
+    import inspect
+    from fractions import Fraction
+    from astrid.packs.h3_av.shared import compose
+    from vibecomfy.cli_loader import load_workflow_any
+
+    source = tmp_path / "source.mkv"
+    if case == "silent":
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                        "color=c=blue:s=1024x576:r=24:d=2", "-frames:v", "48",
+                        "-an", "-c:v", "ffv1", str(source)], check=True, capture_output=True)
+    else:
+        _av(source, frames=96 if case == "source-offset" else 48, color="blue", frequency=440)
+    observed = []
+    real_decode = compose._decode_exact_pcm
+
+    def observe_decode(path, *args, **kwargs):
+        if inspect.currentframe().f_back.f_code.co_name == "prepare_request":
+            observed.append(Path(path).resolve())
+        return real_decode(path, *args, **kwargs)
+
+    monkeypatch.setattr(compose, "_decode_exact_pcm", observe_decode)
+    start = 1 if case == "source-offset" else 0
+    request = normalize_request({"version": 2, "prompt": "Continue the selected range.",
+        "duration": 3, "continuation": True, "media": [{"id": "prefix", "asset": "source",
+        "role": "timeline", "modality": "video", "at": 0, "range": [start, start + 2]}]})
+    prepared = prepare_request(request, asset_map={"source": str(source)}, out_dir=tmp_path / "prepared")
+    conform = prepared["source_conform"]
+    binding = next(row for row in prepared["occurrence_bindings"] if row["asset"] == "source")
+    assert [Fraction(str(value)) for value in conform["source"]["range_seconds"]] == [start, start + 2]
+    assert binding["tracks"]["video"]["range"] == [start * 24, (start + 2) * 24]
+    assert binding["prepared_offsets"]["video"] == 0
+    assert prepared["request"]["media"][0]["resolved_range"] == [0, 48]
+    if case == "silent":
+        assert conform["audio"] is None and conform["decoded_av"]["has_audio"] is False
+        assert "audio" not in binding["tracks"]
+    else:
+        assert binding["tracks"]["audio"]["range"] == [start * 48000, (start + 2) * 48000]
+        assert binding["prepared_offsets"]["audio"] == 0
+    captured = case != "ordinary"
+    _cc7d_assert_route(prepared, captured=captured)
+    assert len(observed) == (0 if captured else 1)
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    graph = load_workflow_any(compiled["workflow"]["workflow.py"]["path"]).compile(
+        "api", run_inputs=compiled["workflow_inputs"])
+    if captured:
+        assert graph["935"]["class_type"] == "LoraLoaderModelOnly"
+        assert compiled["workflow_inputs"]["source_start"] == 0.0
+        assert compiled["workflow_inputs"]["source_frames"] == 48
+    else:
+        assert graph["prefix_context"]["class_type"] == "MiniMaxH3ExistingVideoMaskedContext"
+    assert compiled["contribution_snapshot_digest"] == prepared["job"]["contribution_snapshot"]["digest"]

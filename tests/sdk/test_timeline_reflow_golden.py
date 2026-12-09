@@ -61,6 +61,17 @@ def film():
     }
 
 
+def test_clip_on_numeric_seconds_rounds_to_nearest_frame():
+    bundle = film()
+    bundle["parent"]["clips"] = [
+        {"id": "plain", "clipType": "media", "track": "video", "asset": "P", "at": 0.0, "hold": 1.0}
+    ]
+    tl = Checkout(bundle)
+    tl.fps = 24
+    tl.clip("plain").on(20.2417)
+    assert tl.clip("plain").start == pytest.approx(20.25)
+
+
 def test_removing_a_line_keeps_its_cut_as_orphans_the_music_ending_and_blocks_publish():
     tl = Checkout(film())
     assert tl.resolve() == [] or True

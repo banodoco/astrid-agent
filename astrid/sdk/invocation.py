@@ -752,15 +752,9 @@ def _validate_timeline_visualize_inputs(
         inspection_options(values)
     except ValueError as exc:
         raise CapabilityValidationError(str(exc)) from exc
-    # The paired rendered filmstrip is the only public timeline visualization
-    # surface.  The former structural diagram and frozen-object navigation
-    # route were removed; all review navigation is render-scoped (range,
-    # timestamp, shot, clip, asset, track, and density).
-    view = values.get("view", "filmstrip")
-    if view not in {"filmstrip", "contact", "motion"}:
-        raise CapabilityValidationError(
-            "view must be filmstrip, contact or motion; the structural timeline view was removed"
-        )
+    view = values.get("view") or "contact"
+    if view not in {"contact", "motion"}:
+        raise CapabilityValidationError("view must be contact or motion")
     removed = [
         name for name in ("all", "from_view", "focus", "refresh_root", "layout", "filmstrip", "scope")
         if values.get(name) not in (None, "", False, [])
@@ -2789,7 +2783,7 @@ def _kernel_invoke(
                 continue
             if not isinstance(reference, Mapping):
                 raise CapabilityValidationError(f"{name} requires a managed image descriptor")
-            digest = str(reference.get("digest") or "").removeprefix("sha256:")
+            digest = str(reference.get("digest") or reference.get("object_id") or "").removeprefix("sha256:")
             if not re.fullmatch(r"[0-9a-f]{64}", digest):
                 raise CapabilityValidationError(f"{name} requires a managed SHA-256 digest")
             canonical_digest = "sha256:" + digest
@@ -2797,7 +2791,23 @@ def _kernel_invoke(
                 raise CapabilityValidationError("Codex reference roles must use distinct images")
             seen_reference_digests.add(canonical_digest)
             codex_reference_digests.append(canonical_digest)
+        extra_refs = request_inputs.get("extra_refs") or []
+        if not isinstance(extra_refs, list):
+            raise CapabilityValidationError("extra_refs must be an ordered list of managed image descriptors")
+        for index, reference in enumerate(extra_refs):
+            if not isinstance(reference, Mapping):
+                raise CapabilityValidationError(f"extra_refs[{index}] must be a managed image descriptor")
+            digest = str(reference.get("digest") or reference.get("object_id") or "").removeprefix("sha256:")
+            if not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise CapabilityValidationError(f"extra_refs[{index}] requires a managed SHA-256 digest")
+            canonical_digest = "sha256:" + digest
+            if canonical_digest in seen_reference_digests:
+                raise CapabilityValidationError("Codex reference roles must use distinct images")
+            seen_reference_digests.add(canonical_digest)
+            codex_reference_digests.append(canonical_digest)
         if codex_reference_digests:
+            if len(codex_reference_digests) > 4:
+                raise CapabilityValidationError("Codex accepts at most four ordered reference images")
             codex_reference_set = set(codex_reference_digests)
             input_manifest = [
                 digest for digest in input_manifest
@@ -4778,6 +4788,7 @@ def invoke(
                 or sorted(selector["ordinal"] for selector in selectors) != list(range(request_inputs["count"]))):
             raise CapabilityValidationError("OpenAI generation_intent differs from the expanded output cardinality")
     if capability.id == "generation.generate_image_codex":
+        _validate_manifest_preview_inputs(capability, inputs=request_inputs, orchestrator_args=())
         count = request_inputs.get("count", 1)
         if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= 4:
             raise CapabilityValidationError("Codex count must be an integer between 1 and 4")

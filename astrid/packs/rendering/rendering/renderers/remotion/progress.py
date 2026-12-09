@@ -21,6 +21,7 @@ from typing import Any
 from astrid.core.rendering.revision_notice import NOTICE_ACK_NAME
 
 PROGRESS_PATH_ENV = "ASTRID_PROGRESS_PATH"
+LIVENESS_PATH_ENV = "ASTRID_RENDER_LIVENESS_PATH"
 
 _RENDERED = re.compile(r"Rendered (\d+)/(\d+)(?:, time remaining: ([0-9hms ]+))?")
 _ENCODED = re.compile(r"Encoded (\d+)/(\d+)")
@@ -72,8 +73,13 @@ class RemotionProgressRelay:
         progress_path: str | os.PathLike[str] | None = None,
         interval_seconds: float = 1.0,
         notices: list[str] | None = None,
+        liveness_path: str | os.PathLike[str] | None = None,
     ) -> None:
         raw = progress_path
+        # Transport-owned file the stall watchdog watches; touched whenever
+        # the log grows so callers without a host progress path stay alive.
+        raw_live = liveness_path or os.environ.get(LIVENESS_PATH_ENV)
+        self.liveness_path = Path(raw_live) if raw_live else None
         self.log_path = Path(log_path)
         self.progress_path = Path(raw) if raw else None
         self.interval_seconds = interval_seconds
@@ -87,8 +93,8 @@ class RemotionProgressRelay:
         self._thread: threading.Thread | None = None
 
     def __enter__(self) -> "RemotionProgressRelay":
-        if self.progress_path is not None:
-            if self.notices:
+        if self.progress_path is not None or self.liveness_path is not None:
+            if self.notices and self.progress_path is not None:
                 self._publish_initial_notices()
             self._thread = threading.Thread(
                 target=self._run, name="astrid-remotion-progress", daemon=True
@@ -145,7 +151,11 @@ class RemotionProgressRelay:
                 self._offset += len(chunk)
         except OSError:
             return self.latest
-        lines = (self._partial + chunk.decode("utf-8", errors="replace")).split("\n")
+        if chunk:
+            self._touch_liveness()
+        # Remotion redraws with carriage returns on some terminals/pipes.
+        text = (self._partial + chunk.decode("utf-8", errors="replace")).replace("\r", "\n")
+        lines = text.split("\n")
         self._partial = lines.pop()[-4096:]
         for line in lines:
             parsed = parse_progress_line(line)
@@ -154,6 +164,15 @@ class RemotionProgressRelay:
         if self.latest is not None and self.latest != self._published:
             self._publish(self.latest)
         return self.latest
+
+    def _touch_liveness(self) -> None:
+        if self.liveness_path is None:
+            return
+        try:
+            self.liveness_path.touch()
+            os.utime(self.liveness_path)
+        except OSError:
+            pass
 
     def _publish(self, progress: dict[str, Any], *, notice: str | None = None) -> None:
         if self.progress_path is None:
@@ -173,4 +192,4 @@ class RemotionProgressRelay:
         self._published = dict(progress)
 
 
-__all__ = ["PROGRESS_PATH_ENV", "RemotionProgressRelay", "parse_progress_line"]
+__all__ = ["LIVENESS_PATH_ENV", "PROGRESS_PATH_ENV", "RemotionProgressRelay", "parse_progress_line"]

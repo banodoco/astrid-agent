@@ -4,7 +4,7 @@ description: Change a timeline safely - commits, one undo each, retry on conflic
 ---
 # Edit a timeline
 
-Astrid commands here run through the launcher; its path on each OS is in the [astrid-setup skill's Launcher paths](../../../setup/docs/SKILL.md#launcher-paths), and the commands show the Linux path as `run-astrid`.
+Astrid commands here run through the launcher; its path on each OS is in the [astrid-setup skill's Launcher paths](../../../setup/docs/SKILL.md#launcher-paths), and the commands show the Linux path as `run-astrid`. From a source checkout, run the CLI as a Python module instead of the launcher; see [running from source](https://github.com/banodoco/astrid-agent/blob/main/docs/setup/run-from-source.md).
 
 ## Philosophy
 Every change is a commit to the timeline: one commit is one undo, it lands on the latest revision, and if someone else changed the timeline first it is retried on top of their change rather than overwriting it. Edit only what you have found with `timeline-show` and seen with `timeline-visualize`, then look again at the moments you changed. Never edit timeline files by hand; go through Astrid.

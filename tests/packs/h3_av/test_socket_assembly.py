@@ -365,36 +365,48 @@ def test_continuation_sockets_keep_context_and_map_canvas_frame(tmp_path, monkey
     graph = _api(result)
     ident = 'socket_fixture_sampler__wrap_apply' if socket == 'sampler_wrap' else f'socket_fixture_{socket}_apply'
     assert graph[ident]['inputs']['amount'] == 0.375
-    assert graph['110']['inputs']['prompt'] == graph['continuation_branch_1']['inputs']['prompt'] == job['prompt']
-    assert graph['branch_join_1']['inputs'] == {'conditioning_1': ['110', 0], 'conditioning_2': ['continuation_branch_1', 0]}
-    context = graph['103']
-    assert context['class_type'] == 'MiniMaxH3StartMaskedContext'
+    assert graph['target']['inputs']['prompt'] == graph['target_1']['inputs']['prompt'] == job['prompt']
+    assert graph['branch_join_1']['inputs'] == {'conditioning_1': ['target', 0], 'conditioning_2': ['target_1', 0]}
+    context = graph['prefix_context']
+    assert context['class_type'] == 'MiniMaxH3ExistingVideoMaskedContext'
     assert context['inputs']['context_length'] == 39
     assert context['inputs']['audio_feather_ticks'] == 8
     assert not any(row['class_type'] == 'MiniMaxH3SetAVNoiseMask' for row in graph.values())
     if socket == 'loop':
-        assert graph[ident]['inputs'] == {'amount': 0.375, 'guider_in': ['121', 0],
-            'sampler_in': ['937', 0], 'latent_in': ['103', 0], 'sigmas_in': ['976', 0],
-            'noise_in': ['120', 0], 'length_in': 73}
-        assert graph['946']['inputs']['extension_1'] == [ident, 0]
-        assert graph['990']['inputs']['samples'] == graph['991']['inputs']['samples'] == [ident, 0]
+        assert graph[ident]['inputs'] == {'amount': 0.375, 'guider_in': [_class_id(graph, 'BasicGuider'), 0],
+            'sampler_in': ['sampler', 0], 'latent_in': ['prefix_context', 0],
+            'sigmas_in': [_class_id(graph, 'BasicScheduler'), 0], 'noise_in': ['noise', 0], 'length_in': 73}
+        video_id, audio_id = _class_id(graph, 'VAEDecode'), _class_id(graph, 'VAEDecodeAudio')
+        # CC-7a replaces the captured stream's extension_1 inlet with decoded,
+        # trimmed AV. Keep the loop-to-final-output ownership check on that path.
+        assembled = graph['prefix_assemble']
+        assert assembled['class_type'] == 'MiniMaxH3AssembleExtension'
+        assert assembled['inputs']['continuation_images'] == ['prefix_generated_pictures', 0]
+        assert graph['prefix_generated_pictures']['inputs']['image'] == [video_id, 0]
+        assert assembled['inputs']['continuation_audio'] == ['prefix_generated_audio', 0]
+        assert graph['prefix_generated_audio']['inputs']['audio'] == ['prefix_checked_audio', 0]
+        assert graph['prefix_checked_audio']['inputs']['audio1'] == [audio_id, 0]
+        mux = graph[_class_id(graph, 'VHS_VideoCombine')]['inputs']
+        assert mux['images'] == ['prefix_assemble', 0]
+        assert mux['audio'] == ['prefix_assemble', 1]
+        assert graph[video_id]['inputs']['samples'] == graph[audio_id]['inputs']['samples'] == [ident, 0]
         assert not any(row['class_type'] == 'SamplerCustomAdvanced' for row in graph.values())
     else:
-        assert graph['124']['inputs']['latent_image'] == ['103', 0]
+        assert graph[_class_id(graph, 'SamplerCustomAdvanced')]['inputs']['latent_image'] == ['prefix_context', 0]
         if socket == 'model':
-            assert graph[ident]['inputs']['model_in'] == ['5', 0]
-            assert graph['121']['inputs']['model'] == graph['976']['inputs']['model'] == [ident, 0]
+            assert graph[ident]['inputs']['model_in'] == [_class_id(graph, 'MiniMaxH3SigmaShift'), 0]
+            assert graph[_class_id(graph, 'BasicGuider')]['inputs']['model'] == graph[_class_id(graph, 'BasicScheduler')]['inputs']['model'] == [ident, 0]
         elif socket == 'conditioning':
             assert graph[ident]['inputs']['conditioning_in'] == ['branch_join_1', 0]
             assert graph[ident]['inputs']['at'] == 62
-            assert graph['121']['inputs']['conditioning'] == [ident, 0]
+            assert graph[_class_id(graph, 'BasicGuider')]['inputs']['conditioning'] == [ident, 0]
         elif socket == 'guider':
             assert graph[ident]['inputs']['conditioning_in'] == ['branch_join_1', 0]
-            assert graph[ident]['inputs']['model_in'] == ['5', 0]
-            assert graph['124']['inputs']['guider'] == [ident, 0]
+            assert graph[ident]['inputs']['model_in'] == [_class_id(graph, 'MiniMaxH3SigmaShift'), 0]
+            assert graph[_class_id(graph, 'SamplerCustomAdvanced')]['inputs']['guider'] == [ident, 0]
         else:
-            assert graph[ident]['inputs']['sampler_in'] == ['937', 0]
-            assert graph['124']['inputs']['sampler'] == [ident, 0]
+            assert graph[ident]['inputs']['sampler_in'] == ['sampler', 0]
+            assert graph[_class_id(graph, 'SamplerCustomAdvanced')]['inputs']['sampler'] == [ident, 0]
     assert result['socket_assembly']['frame_map'] == list(range(81, 154))
     assert result['socket_assembly']['parameters'][provider.id]['at'] == 62
     assert result['socket_assembly']['calls'][0]['inputs'] == graph[ident]['inputs']
@@ -408,7 +420,32 @@ def test_continuation_mask_claim_has_named_refusal_before_artifacts(tmp_path, mo
     with pytest.raises(ValueError) as caught:
         compile_job(job, bindings, destination)
     assert str(caught.value) == (
-        'fixture.conditioning: provider mask_claims and captured continuation context: '
+        'prefix: fixture.conditioning: provider mask_claims and captured continuation context: '
+        'the captured initializer owns context and feather masks and exposes no mask inlet; '
+        'Use source-free Omni or native masked edit, or remove the provider mask claim.')
+    assert not destination.exists()
+
+
+def test_captured_continuation_mask_claim_has_named_refusal_before_artifacts(tmp_path, monkeypatch):
+    from tests.packs.h3_av.test_real_media_preflight import _ffmpeg
+
+    injected = _socket_inputs(monkeypatch, _mask_provider())
+    source = tmp_path / 'source.mkv'
+    _ffmpeg('-f', 'lavfi', '-i', 'color=c=blue:s=1024x576:r=24',
+            '-frames:v', '120', '-c:v', 'ffv1', '-an', str(source))
+    prepared = prepare_request(normalize_request({
+        'version': 2, 'duration': 6, 'prompt': 'Continue the captured source.', 'continuation': True,
+        'media': [{'id': 'prefix', 'asset': 'source', 'role': 'timeline', 'modality': 'video',
+                   'at': {'frame': 0}, 'range': [0, 5]}],
+    }), asset_map={'source': str(source)}, provider_inputs=injected)
+    job = prepared['job']
+    assert 'captured_continuation' in job['contribution_snapshot']['document']['requirement_conditions']
+    bindings = {key: prepared[key] for key in ('assets', 'occurrence_bindings', 'request_digest')}
+    destination = tmp_path / 'refused'
+    with pytest.raises(ValueError) as caught:
+        compile_job(job, bindings, destination)
+    assert str(caught.value) == (
+        'prefix: fixture.conditioning: provider mask_claims and captured continuation context: '
         'the captured initializer owns context and feather masks and exposes no mask inlet; '
         'Use source-free Omni or native masked edit, or remove the provider mask claim.')
     assert not destination.exists()
@@ -419,14 +456,14 @@ def test_continuation_firstframe_branch_binds_its_image_and_prompt(tmp_path):
         branches=[{'id': 'first', 'encoder': 'FirstFrame'}, {'id': 'omni', 'encoder': 'Omni'}], reference=True)
     result = compile_job(job, bindings, tmp_path / 'compiled')
     graph = _api(result)
-    first = graph['continuation_branch_0']
+    first = graph['target']
     assert first['class_type'] == 'MiniMaxH3ImageToVideo'
-    assert first['inputs']['first_frame'] == ['1020', 0]
-    assert first['inputs']['prompt'] == graph['continuation_branch_1']['inputs']['prompt'] == job['prompt']
-    assert graph['103']['inputs']['latent'] == ['continuation_branch_0', 1]
-    assert graph['branch_join_1']['inputs'] == {'conditioning_1': ['continuation_branch_0', 0],
-                                               'conditioning_2': ['continuation_branch_1', 0]}
-    assert graph['124']['inputs']['latent_image'] == ['103', 0]
+    assert first['inputs']['first_frame'] == ['reference_0', 0]
+    assert first['inputs']['prompt'] == graph['target_1']['inputs']['prompt'] == job['prompt']
+    assert graph['prefix_context']['inputs']['latent'] == ['target', 1]
+    assert graph['branch_join_1']['inputs'] == {'conditioning_1': ['target', 0],
+                                               'conditioning_2': ['target_1', 0]}
+    assert graph[_class_id(graph, 'SamplerCustomAdvanced')]['inputs']['latent_image'] == ['prefix_context', 0]
 
 
 def test_per_branch_and_post_join_stack_with_converted_range_endpoints(tmp_path, monkeypatch):

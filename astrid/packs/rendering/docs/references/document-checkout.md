@@ -1,5 +1,7 @@
 # Timeline document inspection and held checkout reference
 
+> Not the default route: this detached JSON/checkout reference is not how to author timelines. Use `Timeline` (see the [timeline skill](../../../timeline/docs/SKILL.md)).
+
 Use this page for the complete closure's read/validation shape, media
 inventory, and migration notes. A checkout is a detached snapshot, not a lock.
 For writes, follow [Editing a timeline](../../../timeline/docs/SKILL.md#editing-a-timeline): guarded
@@ -85,11 +87,10 @@ postpublication change view. Integer `--from-version` / `--to-version` address
 the separate legacy shot/reference snapshot reader and cannot be mixed with
 canonical revision IDs.
 Forward the exact scoped `next_actions`: use `timelines show` to view the timeline and
-`timelines visualize --mode inputs` to visualize its declared layout. Both
-commands read the **current head**, because these commands do not support an
-exact revision option; retain `summary.new_head` as the publication identity.
-Input visualization is a placement diagram. Saving does not verify composed
-pixels or audio playback, and these suggestions do not start a render.
+`timelines visualize` to see the current frames. Both commands read the
+**current head**, because these commands do not support an exact revision
+option; retain `summary.new_head` as the publication identity. Saving does not
+verify audio playback, and these suggestions do not start a render.
 
 ## The control map
 
@@ -202,11 +203,10 @@ new head and capture a fresh command.
 ## Review and recover
 
 - **No render needed for saving:** refresh/open the same project and timeline in
-  Astrid App after publication. `timelines visualize --mode inputs` gives declared
-  placement evidence without rendering. The default/`--mode auto` route uses a
-  matching render when available and otherwise captures bounded composed frames
-  through the canonical Remotion route; use it to check your visual edits
-  ([timeline-visualize](../../../timeline/docs/visualize/SKILL.md)). Use `--mode inputs` for render-free evidence; a frozen candidate JSON is not a visual preview.
+  Astrid App after publication. `timelines visualize` captures bounded composed
+  frames from the saved revision through the canonical Remotion route; use it to
+  check your visual edits
+  ([timeline-visualize](../../../timeline/docs/visualize/SKILL.md)). A frozen candidate JSON is not a visual preview.
 - **Empty or wrong project list:** check the launcher/runtime selection before
   creating a new project or importing data.
 - **Stale head:** inspect the new head and capture a fresh native command. Do

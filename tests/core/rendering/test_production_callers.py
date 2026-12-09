@@ -128,6 +128,20 @@ _ALLOWED_FILES: dict[str, str] = {
     ),
 }
 
+# Single-statement exemptions: the file is NOT allowlisted wholesale; only the
+# exact import statements listed here are permitted for it. Any other backend
+# import from the same file still fails the gate.
+_ALLOWED_STATEMENTS: dict[str, dict[str, str]] = {
+    "astrid/core/execution/host_render_support.py": {
+        "from astrid.packs.rendering.rendering.renderers.ffmpeg import element_clips": (
+            "host render preflight: asks the FFmpeg backend's public "
+            "element_clips helper whether a timeline needs the Remotion "
+            "element pass, so the host validates the Remotion runtime for "
+            "exactly the timelines the backend will hand to it"
+        ),
+    },
+}
+
 # Manifests (executor / renderer declarations) are data, not code: their argv
 # and metadata declare the facade runtime module and neutral selectors.
 _MANIFEST_SUFFIXES = {".yaml", ".yml", ".json"}
@@ -190,6 +204,9 @@ def _allowed(match: str, *, manifests_ok: bool) -> bool:
         return True
     if rel in _ALLOWED_FILES:
         return True
+    parts = match.split(":", 2)
+    if len(parts) == 3 and parts[2].strip() in _ALLOWED_STATEMENTS.get(rel, {}):
+        return True
     if manifests_ok and Path(rel).suffix in _MANIFEST_SUFFIXES:
         return True
     return False
@@ -202,6 +219,11 @@ def _assert_no_violations(matches: list[str], *, manifests_ok: bool, label: str)
         + "\n".join(violations)
         + "\n\nAllowlisted files:\n"
         + "\n".join(f"  {path} — {reason}" for path, reason in _ALLOWED_FILES.items())
+        + "".join(
+            f"\n  {path}: `{stmt}` only — {reason}"
+            for path, stmts in _ALLOWED_STATEMENTS.items()
+            for stmt, reason in stmts.items()
+        )
         + f"\n  {_BACKEND_IMPL_PREFIX}* — backend implementations"
         + ("\n  *.yaml/*.yml/*.json — manifests" if manifests_ok else "")
     )
@@ -265,3 +287,24 @@ def test_no_production_render_run_references_outside_allowlist() -> None:
     matches = _run_grep(_RENDER_RUN_REF, _SPAWN_GLOBS)
     assert matches, "render-run grep found nothing; pattern may be broken"
     _assert_no_violations(matches, manifests_ok=True, label="render.run references")
+
+
+def test_statement_exemption_permits_only_the_named_import() -> None:
+    """A single-statement exemption must not widen to the rest of the file."""
+    path = "astrid/core/execution/host_render_support.py"
+    base = "astrid.packs.rendering.rendering.renderers"
+    full = str(REPO_ROOT / path)
+    permitted = f"{full}:143:    from {base}.ffmpeg import element_clips"
+    assert _allowed(permitted, manifests_ok=False)
+    for other in (
+        f"from {base}.ffmpeg import element_clips, other_helper",
+        f"from {base}.ffmpeg.support import element_clips",
+        f"from {base}.remotion import run",
+        f"import {base}.ffmpeg",
+    ):
+        assert not _allowed(f"{full}:9:    {other}", manifests_ok=False), other
+    # The same statement is not exempt in any other file.
+    other_file = str(REPO_ROOT / "astrid/core/rendering/other.py")
+    assert not _allowed(
+        f"{other_file}:1:from {base}.ffmpeg import element_clips", manifests_ok=False
+    )
