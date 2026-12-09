@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import math
@@ -34,10 +35,42 @@ class _LoopbackRedirects(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+class _EarlyReplyConnection(http.client.HTTPConnection):
+    """Keep a reply the server sent while the request body was still going out.
+
+    A server that refuses a request early (for example 413 on an oversized
+    body) answers and closes before reading the body, so the client's send
+    fails with EPIPE or ECONNRESET. The reply is already waiting on the socket;
+    surface it instead of the transport error. If no reply can be read, the
+    original send error is raised unchanged.
+    """
+
+    _early_reply = None
+
+    def request(self, *args: Any, **kwargs: Any) -> None:
+        self._early_reply = None
+        try:
+            super().request(*args, **kwargs)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as error:
+            try:
+                self._early_reply = super().getresponse()
+            except Exception:
+                raise error from None
+
+    def getresponse(self) -> http.client.HTTPResponse:
+        reply, self._early_reply = self._early_reply, None
+        return reply if reply is not None else super().getresponse()
+
+
+class _EarlyReplyHandler(urllib.request.HTTPHandler):
+    def http_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(_EarlyReplyConnection, req)
+
+
 def _urlopen_loopback(request: urllib.request.Request, *, timeout: float) -> Any:
     """Open `request` without any configured HTTP proxy; loopback hosts only."""
     _require_loopback(request.full_url)
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _LoopbackRedirects)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _EarlyReplyHandler, _LoopbackRedirects)
     return opener.open(request, timeout=timeout)
 
 
