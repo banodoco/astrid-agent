@@ -33,7 +33,7 @@
         "type": "string",
         "help": "Asset-map key for the first video, with audio.",
         "source": {
-          "set": "left"
+          "shot": "inputs[use=source][0/2].media"
         }
       },
       {
@@ -41,7 +41,7 @@
         "type": "array",
         "help": "Selected source range for the first clip. It must start at output frame zero and have at least 39 usable frames of context.",
         "source": {
-          "set": "left_range"
+          "shot": "inputs[use=source][0/2].range"
         }
       },
       {
@@ -49,7 +49,7 @@
         "type": "string",
         "help": "Asset-map key for the second video, with audio.",
         "source": {
-          "set": "right"
+          "shot": "inputs[use=source][1/2].media"
         }
       },
       {
@@ -57,7 +57,7 @@
         "type": "array",
         "help": "Selected source range for the second clip, with at least 39 usable frames of context.",
         "source": {
-          "set": "right_range"
+          "shot": "inputs[use=source][1/2].range"
         }
       },
       {
@@ -65,7 +65,7 @@
         "type": "integer",
         "help": "Output frame where the second clip starts; it must end at the output end and leave a nonempty gap. The sampled bridge uses a shared 39 + 51k frame context on each side and a valid 5 + 17k target length.",
         "source": {
-          "set": "right_frame"
+          "shot": "inputs[use=source][1/2].at"
         }
       }
     ]

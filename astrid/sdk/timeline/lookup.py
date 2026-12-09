@@ -123,7 +123,9 @@ class _LookupMixin:
     def clips(self) -> Selection:
         """Every clip, in timeline order (a Selection). Call it to filter: ``tl.clips(role="label")``,
         ``tl.clips(chapter="02", element="am-type")``, ``tl.clips("cut=c1 track=sprite")``. ``tl.clips()`` is all."""
-        pool = [Clip(self, sid, c) for sid in self._shot_ids() for c in self._internal(sid)["clips"]]
+        rows = sorted(self.bundle.get("placements") or [], key=_row_start)
+        pool = [Clip(self, str(row.get("shot_id")), c, occurrence=row)
+                for row in rows for c in self._internal(str(row.get("shot_id")))["clips"]]
         pool += [Clip(self, PARENT_SHOT, c) for c in self._parent_clips()]
         return Selection(sorted(pool, key=lambda c: (c.start, c.id)), kind="clip", tl=self)
 
@@ -177,7 +179,7 @@ class _LookupMixin:
             if kind not in {"visual", "audio"}:
                 raise TimelineEditError("track kind must be 'visual' or 'audio'")
             # The timeline schema requires a label; a new track is labelled with its id.
-            row = label_track_with_id({"id": track, "kind": kind, "role": "output"})
+            row = label_track_with_id({"id": track, "kind": kind})
             stamp_new_track_appearance(row)
             command = getattr(self, "command", None)
             if callable(command):
@@ -187,7 +189,7 @@ class _LookupMixin:
                 tracks = self._parent_track_list(create=True) or []
                 row = next(item for item in tracks if str(item.get("id")) == track)
             else:
-                tracks = self._parent_track_list(create=True) or tracks
+                tracks = self._parent_track_list(create=True)
                 tracks.append(row)
         if above is not None:
             tracks[:] = [item for item in tracks if str(item.get("id")) != track]
@@ -204,6 +206,37 @@ class _LookupMixin:
         top = next((str(row.get("id")) for row in tracks if row.get("kind") == "visual"), None)
         if top is not None and not any(str(row.get("id")) == track for row in tracks):
             self.track(track, above=top)
+
+    def _status_occurrence(self, occurrence: str) -> dict[str, Any]:
+        rows = [row for row in self.bundle.get("placements", []) if row.get("occurrence_id") == occurrence]
+        if len(rows) != 1:
+            raise TimelineEditError(f"expected one shot occurrence with ID {occurrence!r}, found {len(rows)}")
+        return rows[0]
+
+    def set_shot_status(self, occurrence: str, status: str | None) -> None:
+        """Set one placed shot's status by occurrence ID. None restores inheritance."""
+        from ._status import validate_status, write_status
+
+        row = self._status_occurrence(occurrence)
+        if status is not None:
+            validate_status(self.bundle, status)
+        write_status(row, status)
+
+    def set_track_status(self, track: str, status: str | None, *, occurrence: str | None = None) -> None:
+        """Set an existing parent track or a track inside the named shot occurrence."""
+        from ._status import validate_status, write_status
+
+        if occurrence is None:
+            tracks = self._parent_track_list() or []
+        else:
+            shot = self._status_occurrence(occurrence)["shot_id"]
+            tracks = self.bundle["shots"][shot]["internal_timeline"].get("tracks", [])
+        rows = [row for row in tracks if row.get("id") == track]
+        if len(rows) != 1:
+            raise TimelineEditError(f"expected one track with ID {track!r}, found {len(rows)}")
+        if status is not None:
+            validate_status(self.bundle, status)
+        write_status(rows[0], status)
 
     def _matches(self, c: Clip, query: str) -> bool:
         text = str(query).strip()

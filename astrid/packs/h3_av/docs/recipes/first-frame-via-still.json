@@ -11,6 +11,15 @@
         "source": {
           "set": "prompt"
         }
+      },
+      {
+        "name": "start",
+        "type": "string",
+        "help": "start",
+        "source": {
+          "shot": "inputs[use=start].media"
+        },
+        "standalone_default": "bike-still.mp4"
       }
     ]
   },
@@ -19,25 +28,27 @@
     "prompt": {
       "$hole": "prompt"
     },
-    "duration": 3.0,
+    "duration": 3,
     "media": [
       {
-        "asset": "bike-still.mp4",
+        "asset": {
+          "$hole": "start"
+        },
         "role": "timeline",
         "modality": "video",
         "at": {
           "frame": 0
         },
         "range": [
-          0.0,
-          3.0
+          0,
+          3
         ],
         "edit": [
           {
             "stream": "video",
             "during": [
               "1/6",
-              3.0
+              3
             ],
             "mask": {
               "full_frame": true

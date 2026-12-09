@@ -67,11 +67,11 @@ def test_staged_canonical_schema_reaches_strict_consumer(tmp_path, monkeypatch):
         "f870150ffd0e42365c048965e2f7c08efc959c36db76ed4cba59de2e58ab4e08"
     )
 
-    # Use the exact producer contract, including source-role admission.
+    # Use the exact producer contract, including reference track admission.
     monkeypatch.setattr(banodoco_schema, "_VENDORED_SCHEMA", agent / SCHEMA)
     contract = banodoco_schema.load_vendored_timeline_schema()
     jsonschema.validate({"tracks": [{"id": "source", "kind": "visual",
-                                    "label": "Source", "role": "source"}], "clips": []}, contract)
+                                    "label": "Source", "status": "reference"}], "clips": []}, contract)
     with pytest.raises(jsonschema.ValidationError):
         jsonschema.validate({"tracks": [], "clips": "invalid"}, contract)
 

@@ -21,12 +21,20 @@ from astrid.sdk.shot_plan import (
 from tests.sdk.test_timeline_restructure import restructure_runtime  # noqa: F401
 from tests.timeline.test_audio_import_runtime import realm  # noqa: F401
 
-FULL = {
+LEGACY_FULL = {
     "version": 1, "on_screen": ["Morpheus"], "line": "You have two options.", "intent": "new line, real face",
     "method": ["LM", "R"], "check": "mouth follows the voice track",
     "inputs": {"references": ["sha256:" + "a" * 64], "voice": {"media": "sha256:" + "b" * 64, "range": [5.0, 8.0]},
                "masks": ["sha256:" + "c" * 64]},
-    "status": "planned", "takes": [{"generation": "run-1", "media": "sha256:" + "d" * 64, "note": "first"}],
+    "status": "planned", "takes": [{"generation": "run-1", "media": "sha256:" + "d" * 64, "clip": "take-1", "note": "first"}],
+}
+
+FULL = {
+    **LEGACY_FULL,
+    "inputs": [{"media": "sha256:" + "a" * 64, "note": "Match the lighting."},
+               {"media": "sha256:" + "c" * 64, "use": "mask", "note": "Isolate the face."},
+               {"media": "sha256:" + "b" * 64, "use": "voice", "range": [5.0, 8.0],
+                "note": "Use the original delivery."}],
 }
 
 
@@ -46,15 +54,17 @@ def test_full_plan_validates_and_version_is_filled_in():
     ({"method": ["V", "V"]}, "lists a code twice"),
     ({"status": "done"}, "plan.status must be one of planned, in_progress, take_ready, approved"),
     ({"version": 2}, "plan.version must be 1"),
-    ({"inputs": {"voice": {"media": "m", "range": [8, 5]}}}, "seconds into inputs.voice.media (not timeline time)"),
-    ({"inputs": {"voice": {"range": [1, 2]}}}, "range needs plan.inputs.voice.media"),
+    ({"inputs": [{"media": "m", "note": "Listen.", "use": "voice", "range": [8, 5]}]},
+     "seconds into the input source (not timeline time)"),
+    ({"inputs": [{"use": "voice", "note": "Listen.", "range": [1, 2]}]}, "needs exactly one of"),
     ({"method": []}, "plan.method must name at least one code"),
     ({"method": ["K", "R"]}, "K (keep) stands alone"),
     ({"method": ["LM"], "status": "take_ready"}, "plan.status take_ready needs at least one take"),
     ({"method": ["LM"], "status": "approved", "takes": []}, "plan.status approved needs at least one take"),
     ({"method": ["K"], "status": "take_ready"}, "plan.status take_ready needs at least one take"),
-    ({"inputs": {"refs": []}}, "unknown key(s) under plan.inputs: refs"),
-    ({"inputs": {"voice": {"clip": "x"}}}, "unknown key(s) under plan.inputs.voice: clip"),
+    ({"inputs": [{"refs": []}]}, "unknown key(s) under plan.inputs[0]: refs"),
+    ({"inputs": [{"from": {"shot": "x", "clip": "y"}, "note": "Match."}]},
+     "plan.inputs[0].from must be {shot, take} or {shot, step}"),
     ({"takes": [{"note": "no media"}]}, "needs a generation or a media id"),
     ({"takes": [{"media": "m", "score": 3}]}, "unknown key(s) under plan.takes[0]: score"),
     ({"takes": [{"media": "m", "range": [6.5, 3.25]}]}, "plan.takes[0].range must be [start, end]"),
@@ -70,26 +80,26 @@ def test_invalid_plans_are_refused_with_a_clear_message(plan, message):
 
 def test_take_range_is_optional_and_validated_as_seconds_into_the_take():
     plan = {"method": ["LC"], "status": "take_ready",
-            "takes": [{"media": "m", "range": [3.25, 6.5], "covers": ["LC"], "note": "LC take, new line only"}, {"media": "n"}]}
+            "takes": [{"media": "m", "clip": "take-1", "range": [3.25, 6.5], "covers": ["LC"], "note": "LC take, new line only"}, {"media": "n", "clip": "take-2"}]}
     assert validate_plan(plan)["takes"][0]["range"] == [3.25, 6.5]
     assert "range" not in validate_plan(plan)["takes"][1]
 
 
 def test_merge_keeps_other_fields_merges_inputs_unsets_and_appends_takes():
-    current = {"version": 1, "method": ["LM"], "inputs": {"references": ["r1"]}, "status": "planned"}
-    merged = merge_plan(current, {"inputs": {"voice": {"media": "v", "range": [1, 2]}}, "status": "in_progress"})
-    assert merged == {"version": 1, "method": ["LM"], "status": "in_progress",
-                      "inputs": {"references": ["r1"], "voice": {"media": "v", "range": [1, 2]}}}
-    assert merge_plan(merged, {"inputs": {"voice": {"range": [1, 3]}}})["inputs"]["voice"] == {"media": "v", "range": [1, 3]}
-    assert "voice" not in merge_plan(merged, unset=["inputs.voice"])["inputs"]
     from astrid.sdk.shot_plan import combine_patches
-    assert combine_patches({"inputs": {"voice": {"media": "v"}, "references": ["r"]}},
-                           {"inputs": {"voice": {"range": [1, 2]}}}) == {
-        "inputs": {"voice": {"media": "v", "range": [1, 2]}, "references": ["r"]}}
-    taken = merge_plan(merged, {"status": "take_ready"}, add_takes=[{"generation": "g1", "covers": ["LM"]}])
-    assert merge_plan(taken, add_takes=[{"media": "m2"}])["takes"] == [{"generation": "g1", "covers": ["LM"]}, {"media": "m2"}]
+    ref = {"media": "r1", "note": "Match the look."}
+    voice = {"media": "v", "use": "voice", "range": [1, 2], "note": "Use this delivery."}
+    current = {"version": 1, "method": ["LM"], "inputs": [ref], "status": "planned"}
+    merged = merge_plan(current, {"inputs": [voice], "status": "in_progress"})
+    assert merged == {"version": 1, "method": ["LM"], "status": "in_progress", "inputs": [voice]}
+    revised = {**voice, "range": [1, 3]}
+    assert merge_plan(merged, {"inputs": [revised]})["inputs"] == [revised]
+    assert "inputs" not in merge_plan(merged, unset=["inputs"])
+    assert combine_patches({"inputs": [ref]}, {"inputs": [voice]}) == {"inputs": [voice]}
+    taken = merge_plan(merged, {"status": "take_ready"}, add_takes=[{"generation": "g1", "clip": "take-1", "covers": ["LM"]}])
+    assert merge_plan(taken, add_takes=[{"media": "m2", "clip": "take-2"}])["takes"] == [{"generation": "g1", "clip": "take-1", "covers": ["LM"]}, {"media": "m2", "clip": "take-2"}]
     assert merge_plan(merged, {"method": ["K"]}, replace=True) == {"version": 1, "method": ["K"]}
-    assert current == {"version": 1, "method": ["LM"], "inputs": {"references": ["r1"]}, "status": "planned"}
+    assert current == {"version": 1, "method": ["LM"], "inputs": [{"media": "r1", "note": "Match the look."}], "status": "planned"}
     with pytest.raises(ShotPlanError, match="unknown key"):
         merge_plan(current, {"owner": "x"})
     with pytest.raises(ShotPlanError, match="cannot unset 'version'"):
@@ -97,13 +107,15 @@ def test_merge_keeps_other_fields_merges_inputs_unsets_and_appends_takes():
 
 
 def test_set_assignments_parse_by_field():
+    inputs = [{"media": "v", "range": [12.2, 16.5], "note": "Use this line."}]
+    steps = [{"name": "redub", "note": "Time the new line."}]
     assert apply_assignments(["method=lm, r", "status=planned", "line=Hello, you.", "on_screen=A,B",
-                              "inputs.voice.range=12.2,16.5", "inputs.voice.media=v"]) == {
+                              "inputs=" + json.dumps(inputs), "steps=" + json.dumps(steps)]) == {
         "method": ["LM", "R"], "status": "planned", "line": "Hello, you.", "on_screen": ["A", "B"],
-        "inputs": {"voice": {"range": [12.2, 16.5], "media": "v"}}}
+        "inputs": inputs, "steps": steps}
     with pytest.raises(ShotPlanError, match="PATH one of"):
         apply_assignments(["owner=me"])
-    with pytest.raises(ShotPlanError, match="START,END"):
+    with pytest.raises(ShotPlanError, match="--set inputs="):
         apply_assignments(["inputs.voice.range=a,b"])
 
 
@@ -209,29 +221,28 @@ def test_cli_sets_merges_shows_and_lists_plans_through_timeline_revisions(restru
 
     plan_file = tmp_path / "plan.json"
     plan_file.write_text(json.dumps({"on_screen": ["Morpheus"], "intent": "re-voice"}), encoding="utf-8")
+    ref = FULL["inputs"][0]
     code, out = _run(parser, ["plan", "set", "FILM", *base, "--json-file", str(plan_file),
                               "--set", "method=LM,R", "--set", "status=planned",
-                              "--set", "inputs.references=sha256:" + "a" * 64], capsys)
+                              "--set", "inputs=" + json.dumps([ref])], capsys)
     assert code == 0, out
     first_revision = out["data"]["revision_id"]
     assert out["data"]["plan"] == {"version": 1, "on_screen": ["Morpheus"], "intent": "re-voice",
-                                   "method": ["LM", "R"], "status": "planned",
-                                   "inputs": {"references": ["sha256:" + "a" * 64]}}
+                                   "method": ["LM", "R"], "status": "planned", "inputs": [ref]}
 
-    # Stage 4 then 5: the voice slice, then a take; earlier fields stay. A --json-file voice media
-    # and a --set range combine (inputs.voice merges key by key).
+    # --set replaces the file's input list, including the voice range. Other fields survive.
+    voice = FULL["inputs"][2]
     voice_file = tmp_path / "voice.json"
-    voice_file.write_text(json.dumps({"inputs": {"voice": {"media": "sha256:" + "b" * 64}}}), encoding="utf-8")
+    voice_file.write_text(json.dumps({"inputs": [voice]}), encoding="utf-8")
     code, out = _run(parser, ["plan", "set", "film", *base, "--json-file", str(voice_file),
-                              "--set", "inputs.voice.range=5,8"], capsys)
+                              "--set", "inputs=" + json.dumps([ref, voice])], capsys)
     assert code == 0, out
-    assert out["data"]["plan"]["inputs"]["voice"] == {"media": "sha256:" + "b" * 64, "range": [5.0, 8.0]}
+    assert out["data"]["plan"]["inputs"] == [ref, voice]
     code, out = _run(parser, ["plan", "set", "occ-film", *base, "--set", "status=take_ready",
-                              "--add-take", '{"generation": "run-1", "note": "first", "covers": ["LM", "R"]}'], capsys)
+                              "--add-take", '{"generation": "run-1", "clip": "p1", "note": "first", "covers": ["LM", "R"]}'], capsys)
     assert code == 0
-    assert out["data"]["plan"]["inputs"] == {"references": ["sha256:" + "a" * 64],
-                                             "voice": {"media": "sha256:" + "b" * 64, "range": [5.0, 8.0]}}
-    assert out["data"]["plan"]["takes"] == [{"generation": "run-1", "note": "first", "covers": ["LM", "R"]}]
+    assert out["data"]["plan"]["inputs"] == [ref, voice]
+    assert out["data"]["plan"]["takes"] == [{"generation": "run-1", "clip": "p1", "note": "first", "covers": ["LM", "R"]}]
 
     # Refused before anything is committed.
     head = env.client.timelines.history(env.project, "t", limit=1).data["head"]
@@ -312,7 +323,6 @@ def test_shot_plan_survives_astrid_export_and_import(tmp_path, real_runtime, cap
     from astrid.sdk.timeline import Timeline
     from astrid.sdk.timeline.capture import capture_track_create
     from astrid.sdk.timeline.commit import bundle_from_document
-    from astrid.sdk.timeline.native_occurrence_create import capture_occurrence_create
     from astrid.sdk.timeline_checkout import Checkout
     from tests.editing_conformance.test_commit_runtime_m1 import open_client
     from tests.helpers.runtime import runtime_checkout, use_runtime
@@ -336,10 +346,13 @@ def test_shot_plan_survives_astrid_export_and_import(tmp_path, real_runtime, cap
     tl = opened()
     tl.commit([capture_track_create(snapshot(tl), "parent", {"id": "picture", "kind": "visual"})],
               label="Picture track", key="plan-track")
+    from PIL import Image
+    still = tmp_path / "take.png"
+    Image.new("RGB", (32, 32), "red").save(still)
     tl = opened()
-    tl.commit([capture_occurrence_create(snapshot(tl), "occ-ms", "morpheus-ms", name="Morpheus MS",
-                                         track="picture", on=0, duration=3)], label="Shot", key="plan-shot")
-    plan = {**FULL, "takes": [{"generation": "run-1", "note": "first"}]}
+    tl.commit(lambda t: t.add_shot("Morpheus MS", at=0, duration=3, track="picture", id="morpheus-ms").add(
+        still, at=0, hold=3, id="take-1"), label="Take clip")
+    plan = {**FULL, "takes": [{"generation": "run-1", "clip": "take-1", "note": "first"}]}
     written = shot_plan.set_plan(source, source_id, "main", "Morpheus MS", patch=plan,
                                  outbox_path=tmp_path / "outbox.json")
     assert written.ok, written.as_dict()
@@ -479,6 +492,113 @@ def test_unexpected_key_error_is_not_reported_as_conflict(monkeypatch):
     monkeypatch.setattr(Timeline, "open", classmethod(lambda cls, *a, **k: Session()))
     with pytest.raises(KeyError, match="unrelated"):
         shot_plan.set_plan(client, "p", "t", "s1", patch={"method": ["V"]})
+
+
+def test_input_kinds_reference_ordered_steps_and_take_output():
+    steps = [{"name": "block", "note": "Set the camera."}, {"name": "finish", "note": "Grade the shot."}]
+    inputs = [
+        {"media": "paint", "note": "Match the palette.", "use": "look", "for": "Morpheus"},
+        {"clip": "plate", "note": "Use the final frame.", "at": -1},
+        {"from": {"shot": "previous", "take": "approved"}, "note": "Match the incoming light."},
+        {"from": {"shot": "current", "step": "block"}, "note": "Grade this pass.", "step": "finish"},
+        {"make": "A wider plate", "note": "Leave room on the right.", "step": "block"},
+    ]
+    plan = {"steps": steps, "inputs": inputs, "takes": [{"media": "preview", "clip": "preview-clip", "step": "block"}]}
+    assert validate_plan(plan) == {"version": 1, **plan}
+    replacement = [{"name": "finish", "note": "Regrade the new plate."}]
+    assert merge_plan({"steps": steps}, {"steps": replacement})["steps"] == replacement
+    with pytest.raises(ShotPlanError, match="unknown step 'block'"):
+        merge_plan(plan, {"steps": replacement})
+
+
+@pytest.mark.parametrize("plan,message", [
+    ({"inputs": [{"clip": "c", "media": "m", "note": "Use once."}]}, "exactly one"),
+    ({"inputs": [{"note": "Choose a plate."}]}, "exactly one"),
+    ({"inputs": [{"make": "Plate"}]}, "note must be a non-empty string"),
+    ({"inputs": [{"make": "Plate", "note": " "}]}, "note must be a non-empty string"),
+    ({"inputs": [{"make": "Plate", "note": "Two\nlines"}]}, "note must be one line"),
+    ({"inputs": [{"make": " ", "note": "Create it."}]}, "make must be a non-empty string"),
+    ({"inputs": [{"from": {"shot": "s", "take": "t", "step": "a"}, "note": "Match."}]}, "{shot, take}"),
+    ({"inputs": [{"from": {"shot": "s"}, "note": "Match."}]}, "{shot, take}"),
+    ({"inputs": [{"from": {"shot": "", "step": "a"}, "note": "Match."}]}, "shot must be a non-empty string"),
+    ({"inputs": [{"media": "m", "note": "Match.", "at": True}]}, "at must be a finite number"),
+    ({"inputs": [{"clip": "c", "note": "Match.", "range": [False, 1]}]}, "range must be [start, end]"),
+    ({"inputs": [{"clip": "c", "note": "Match.", "step": "missing"}]}, "unknown step 'missing'"),
+    ({"takes": [{"generation": "g", "step": "missing"}]}, "unknown step 'missing'"),
+    ({"steps": [{"name": "first"}]}, "note must be a non-empty string"),
+    ({"steps": [{"name": "a", "note": "A"}, {"name": "a", "note": "B"}]}, "duplicates step 'a'"),
+    ({"steps": [{"name": "first", "note": "A", "done": True}]}, "unknown key"),
+])
+def test_bad_inputs_and_step_references_are_refused(plan, message):
+    with pytest.raises(ShotPlanError, match=re.escape(message)):
+        validate_plan(plan)
+
+
+def test_old_inputs_require_explicit_conversion():
+    for stored in (True, False):
+        with pytest.raises(ShotPlanError, match="timelines shots plan convert"):
+            validate_plan(LEGACY_FULL, stored=stored)
+    for replace in (True, False):
+        with pytest.raises(ShotPlanError, match="timelines shots plan convert"):
+            merge_plan(LEGACY_FULL, FULL, replace=replace)
+    for path in ("inputs.references", "inputs.masks", "inputs.voice.media", "inputs.voice.range"):
+        with pytest.raises(ShotPlanError, match="--set inputs="):
+            apply_assignments([path + "=value"])
+        with pytest.raises(ShotPlanError, match="--set inputs="):
+            merge_plan(FULL, unset=[path])
+    for assignment in ("inputs={}", "steps=null", "inputs=not-json"):
+        with pytest.raises(ShotPlanError, match="JSON list"):
+            apply_assignments([assignment])
+
+
+def test_cli_converts_stored_legacy_inputs_once(restructure_runtime, tmp_path, capsys, monkeypatch):
+    from astrid.core.cli.domain_shots import build_parser
+    from astrid.sdk import shot_plan
+    from astrid.sdk.timeline import Timeline
+
+    env = restructure_runtime
+    outbox = tmp_path / "outbox.json"
+    timeline = Timeline.open(env.project, "t", client=env.client, outbox_path=outbox)
+
+    def store_legacy(t):
+        t.bundle["shots"]["film"]["payload"]["metadata"].update({"plan": LEGACY_FULL, "keep": "original"})
+
+    old_revision = timeline.commit(store_legacy, label="Historical plan", key="old-plan")["data"]["accepted_revision_id"]
+    parser = build_parser(env.client)
+    args = ["--project", env.project, "--timeline", "t"]
+    convert = shot_plan.convert_plan
+    monkeypatch.setattr(shot_plan, "convert_plan", lambda *a, **k: convert(*a, **k, outbox_path=outbox))
+    for command in (["show", "film"], ["list"], ["set", "film", "--set", "status=planned"]):
+        code, result = _run(parser, ["plan", *command, *args], capsys)
+        assert code != 0 and "timelines shots plan convert" in result["error"]["message"]
+    calls = len(env.calls)
+    code, result = _run(parser, ["plan", "convert", "occ-film", *args], capsys)
+    assert code == 0, result
+    legacy = LEGACY_FULL["inputs"]
+    inputs = result["data"]["plan"]["inputs"]
+    assert all("carried over" in entry["note"].lower() for entry in inputs)
+    assert [{k: v for k, v in entry.items() if k != "note"} for entry in inputs] == [
+        {"media": legacy["references"][0]}, {"media": legacy["masks"][0], "use": "mask"},
+        {"media": legacy["voice"]["media"], "use": "voice", "range": legacy["voice"]["range"]}]
+    expected = {**LEGACY_FULL, "inputs": inputs}
+    metadata = bundle_from_document_(env)["shots"]["film"]["payload"]["metadata"]
+    assert metadata == {"plan": expected, "keep": "original"}
+    assert _run(parser, ["plan", "show", "film", *args], capsys)[1]["data"]["plan"] == expected
+    assert _run(parser, ["plan", "list", *args], capsys)[1]["data"]["shots"][0]["plan"] == expected
+    historical = shot_plan._open(env.client, env.project, "t", old_revision)
+    assert shot_plan.read_plan(historical["shots"]["film"]) == LEGACY_FULL
+    code, again = _run(parser, ["plan", "convert", "film", *args], capsys)
+    assert code == 0 and again["data"]["unchanged"] is True
+    assert again["data"]["revision_id"] == result["data"]["revision_id"] != old_revision
+    assert len(env.calls) == calls + 1
+
+    # A second writer may have read the old plan immediately before the first writer committed.
+    monkeypatch.setattr(shot_plan, "_open", lambda *args: historical)
+    code, raced = _run(parser, ["plan", "convert", "film", *args], capsys)
+    assert code == 0 and raced["data"]["unchanged"] is True
+    assert raced["data"]["plan"] == expected
+    assert raced["data"]["revision_id"] == again["data"]["revision_id"]
+    assert len(env.calls) == calls + 1
 
 
 @pytest.mark.parametrize('separate', [False, True])
@@ -693,3 +813,371 @@ def test_same_local_media_can_be_placed_twice_in_one_commit(tmp_path, realm, kin
     media = {shot['internal_timeline']['registry']['assets'][clip['asset']]['media_id']
              for shot in updated['shots'].values() for clip in shot['internal_timeline']['clips']}
     assert len(media) == 1
+
+
+
+def test_ts22_unknown_tag_is_refused_at_validation_and_merge():
+    entry = {"media": "still", "note": "Use this.", "use": "unregistered"}
+    with pytest.raises(ShotPlanError, match=r"plan.inputs\[0\].use.*unknown"):
+        validate_plan({"inputs": [entry]})
+    with pytest.raises(ShotPlanError, match=r"plan.inputs\[0\].use.*unknown"):
+        merge_plan(None, {"inputs": [entry]})
+    entry["use"] = "x-eyeline"
+    assert validate_plan({"inputs": [entry]})["inputs"] == [entry]
+    entry["use"] = "keyframe"
+    assert validate_plan({"inputs": [entry]})["inputs"] == [entry]
+
+
+def test_ts22_plan_list_assets_derived_from_step_scoped_inputs_and_linked_takes(monkeypatch, capsys):
+    from astrid.core.cli.domain_shots import build_parser
+    from astrid.sdk import shot_plan
+
+    plan = {"version": 1, "method": ["M"], "steps": [
+        {"name": "block", "note": "Block."}, {"name": "finish", "note": "Finish."}],
+        "inputs": [
+            {"media": "palette", "use": "look", "note": "Palette."},
+            {"make": "Final matte", "use": "mask", "step": "finish", "note": "Make matte."},
+            {"from": {"shot": "s", "step": "block"}, "step": "finish", "note": "Use the block."},
+            {"from": {"shot": "previous", "take": "p-take"}, "note": "Match the take."}],
+        "takes": []}
+    previous = {"version": 1, "takes": [{"media": "previous-media", "generation": "p-take", "clip": "previous-clip"}]}
+    bundle = {"shots": {"s": {"payload": {"metadata": {"plan": plan}}},
+                        "previous": {"payload": {"metadata": {"plan": previous}}}},
+              "placements": [{"shot_id": "s", "occurrence_id": "o", "duration_ms": 1000}]}
+    monkeypatch.setattr(shot_plan, "_open", lambda *args: bundle)
+    from astrid.core.timeline import use_vocabulary
+    real = use_vocabulary.load_use_vocabulary
+    monkeypatch.setattr(use_vocabulary, "load_use_vocabulary",
+                        lambda meta=None, **kw: real(meta, packs=()))
+
+    def checklist():
+        parsed = build_parser(object()).parse_args(
+            ["plan", "list", "--project", "p", "--timeline", "t", "--assets", "--json"])
+        assert parsed.handler(parsed) == 0
+        return json.loads(capsys.readouterr().out)["data"]["shots"][0]["assets"]
+
+    first = checklist()
+    assert [row["status"] for row in first["inputs"]] == ["have", "make", "make", "have"]
+    assert first["inputs"][3]["linked_takes"] == previous["takes"]
+    assert [row["status"] for row in first["steps"]] == ["ready", "waiting"]
+    assert first["warnings"] == ["method M: missing start input"]
+    assert "assets" not in plan and "status" not in plan["inputs"][0]
+    plan["takes"].append({"media": "blocked", "clip": "block-clip", "step": "block"})
+    second = checklist()
+    assert [row["status"] for row in second["steps"]] == ["done", "waiting"]
+    assert second["inputs"][2]["linked_takes"] == plan["takes"]
+    plan["inputs"][1].pop("make")
+    plan["inputs"][1]["media"] = "matte"
+    assert [row["status"] for row in checklist()["steps"]] == ["done", "ready"]
+    plan["takes"].append({"media": "final", "clip": "final-clip", "step": "finish"})
+    assert [row["status"] for row in checklist()["steps"]] == ["done", "done"]
+
+
+def test_ts22_method_and_use_warnings_are_advisory(monkeypatch):
+    from astrid.core.timeline import use_vocabulary
+    from astrid.packs.h3_av.shared.use_tags import REQUIRED_TAGS
+    from astrid.sdk.shot_plan import asset_checklist
+    real = use_vocabulary.load_use_vocabulary
+    monkeypatch.setattr(use_vocabulary, "load_use_vocabulary",
+                        lambda meta=None, **kw: real(meta, packs=()))
+    assert REQUIRED_TAGS == {"K": (), "V": ("voice",), "LC": ("source",),
+                             "LM": ("source", "mask", "voice"), "R": ("source", "mask", "look"),
+                             "M": ("start",), "E": ("source",)}
+    plan = validate_plan({"method": ["LC"], "inputs": [
+        {"media": "clip", "use": "source", "note": "Use the source."},
+        {"media": "still", "use": "keyframe", "note": "Guide."}]})
+    warnings = asset_checklist({}, "s", plan)["warnings"]
+    assert warnings == ["plan.inputs[0]: use 'source' asks for 'range'",
+                        "plan.inputs[1]: use 'keyframe' asks for 'at'"]
+
+
+@pytest.fixture
+def approval_port(monkeypatch):
+    """In-memory commit port: publish the callback's complete bundle only on success."""
+    import copy
+    from astrid.sdk.timeline import Timeline
+
+    clips = [{"id": cid, "track": "takes", "clipType": "text", "at": 0.0, "hold": 2.0,
+              "text": {"content": cid}, "params": {}, "status": "draft"} for cid in ("one", "two")]
+    internal = {"tracks": [{"id": "takes", "kind": "visual", "status": "draft"}], "clips": clips}
+    state = {"base_parent": {"revision_id": "r0"}, "placements": [],
+             "shots": {"s": {"payload": {"metadata": {}}, "internal_timeline": internal},
+                       "other": {"payload": {}, "internal_timeline": {"clips": [{"id": "elsewhere"}]}}}}
+    history = []
+
+    class Port:
+        def commit(self, fn, *, label, key):
+            candidate = copy.deepcopy(state)
+            fn(SimpleNamespace(bundle=candidate))
+            candidate["base_parent"]["revision_id"] = f"r{len(history) + 1}"
+            history.append(copy.deepcopy(candidate))
+            state.clear()
+            state.update(candidate)
+            return {"data": {"accepted_revision_id": state["base_parent"]["revision_id"]}}
+
+    client = SimpleNamespace(timelines=SimpleNamespace(
+        open_bundle=lambda *a, **k: DomainResult.success({"bundle": copy.deepcopy(state)})))
+    monkeypatch.setattr(Timeline, "open", classmethod(lambda cls, *a, **k: Port()))
+    return client, state, history
+
+
+def test_ts17_approval_and_reapproval_export_only_selected_take(approval_port, capsys):
+    from astrid.core.cli.domain_shots import build_parser
+    from astrid.packs.rendering.shared.rendering_backend import _serialize_admitted_timeline
+    from astrid.sdk.shot_plan import read_plan
+
+    client, state, history = approval_port
+    parser = build_parser(client)
+    args = ["plan", "set", "s", "--project", "p", "--timeline", "t"]
+    takes = [{"generation": "g1", "clip": "one", "covers": ["V"]},
+             {"generation": "g2", "clip": "two", "covers": ["V"]}]
+    code, out = _run(parser, args + ["--set", "method=V", "--set", "status=take_ready",
+                                     "--add-take", json.dumps(takes[0])], capsys)
+    assert code == 0, out
+    code, out = _run(parser, args + ["--set", "status=approved"], capsys)
+    assert code == 0, out
+    assert len(history) == 2
+
+    def witness(selected, other):
+        shot = state["shots"]["s"]
+        plan = read_plan(shot)
+        assert plan["status"] == "approved"
+        statuses = {c["id"]: c["status"] for c in shot["internal_timeline"]["clips"]}
+        assert statuses == {selected: "output", other: "draft"}
+        assert [c["id"] for c in _serialize_admitted_timeline(shot["internal_timeline"])["clips"]] == [selected]
+
+    witness("one", "two")
+    code, out = _run(parser, args + ["--approve-take", "two", "--add-take", json.dumps(takes[1])], capsys)
+    assert code == 0, out
+    assert len(history) == 3
+    assert read_plan(state["shots"]["s"])["takes"] == takes
+    witness("two", "one")
+    assert history[1]["shots"]["s"]["internal_timeline"]["clips"][0]["status"] == "output"
+    code, out = _run(parser, args + ["--approve-take", "two"], capsys)
+    assert code == 0 and out["data"]["unchanged"] is True
+    assert len(history) == 3
+
+
+@pytest.mark.parametrize("clip,selected,message", [
+    (None, None, "clip must be a non-empty string"),
+    ("absent", None, "take clip 'absent' is missing"),
+    ("elsewhere", None, "take clip 'elsewhere' is missing"),
+    ("one", "elsewhere", "not recorded on this shot"),
+])
+def test_ts17_approval_refuses_missing_or_wrong_shot_clip(approval_port, clip, selected, message):
+    import copy
+    from astrid.sdk.shot_plan import set_plan
+
+    client, state, history = approval_port
+    before = copy.deepcopy(state)
+    take = {"generation": "g1", "covers": ["V"]}
+    if clip is not None:
+        take["clip"] = clip
+    result = set_plan(client, "p", "t", "s", patch={"method": ["V"], "status": "approved"},
+                      add_takes=[take], approve_take=selected)
+    assert not result.ok and message in result.error.message
+    assert state == before and not history
+
+
+def test_ts17_approval_refuses_ambiguous_or_incomplete_take(approval_port):
+    import copy
+    from astrid.sdk.shot_plan import set_plan
+
+    client, state, history = approval_port
+    takes = [{"generation": cid, "clip": cid, "covers": ["V"]} for cid in ("one", "two")]
+    before = copy.deepcopy(state)
+    result = set_plan(client, "p", "t", "s", patch={"method": ["V"], "status": "approved"}, add_takes=takes)
+    assert not result.ok and "--approve-take" in result.error.message
+    assert state == before and not history
+    takes[1]["covers"] = []
+    result = set_plan(client, "p", "t", "s", patch={"method": ["V"]}, add_takes=takes, approve_take="two")
+    assert not result.ok and "does not cover every planned method" in result.error.message
+    assert state == before and not history
+
+
+
+def test_ts18_cli_places_previs_anchor_and_two_takes_atomically(tmp_path, realm, capsys, monkeypatch):
+    """Real pinned Runtime, with CLI-only placement on a fixture shot."""
+    import subprocess
+    from PIL import Image
+    from astrid.core.cli.domain_shots import build_parser
+    from astrid.sdk.shot_plan import read_plan
+    from astrid.sdk.timeline import Timeline
+    from astrid.sdk.timeline.commit import bundle_from_document
+    from astrid.packs.rendering.shared.rendering_backend import _serialize_admitted_timeline
+    from tests.timeline.test_audio_import_runtime import session_for
+
+    service, writer, candidate = realm
+    project, timeline = candidate["project_id"], candidate["timeline_id"]
+    outbox = tmp_path / "outbox.json"
+    session = session_for(service, writer, candidate, outbox)
+    client = session.client
+    original_open = Timeline.open
+    monkeypatch.setattr(Timeline, "open", classmethod(
+        lambda cls, *a, **k: original_open(*a, **{**k, "outbox_path": outbox})))
+    tl = Timeline.open(project, timeline, client=client)
+    assert tl.commit(lambda t: t.add_shot("Opening", at=0, duration=2, id="opening"),
+                     label="Fixture shot")["status"] == "accepted"
+
+    def snapshot():
+        head = writer.list_timeline_commits(project, timeline)["head"]
+        doc = service._timeline_commits()[0].revision_closure(project, timeline, head["revision_id"])
+        return bundle_from_document(doc)["shots"]["opening"]
+
+    def video(name, color):
+        path = tmp_path / (name + ".mp4")
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i",
+                        f"color={color}:s=32x32:r=30:d=3", "-pix_fmt", "yuv420p", str(path)], check=True)
+        return path
+
+    previs = video("previs", "red")
+    anchor = tmp_path / "anchor.png"
+    Image.new("RGB", (32, 32), "blue").save(anchor)
+    parser = build_parser(client)
+    args = ["--project", project, "--timeline", timeline]
+    for status, path, cid, at, hold in (
+            ("previs", previs, "previs-clip", "0", "2"),
+            ("guide", anchor, "anchor-clip", "0.5", "1")):
+        code, result = _run(parser, ["place", "Opening", *args, "--media", str(path),
+                                     "--status", status, "--at", at, "--hold", hold, "--clip-id", cid], capsys)
+        assert code == 0, result
+        assert result["data"]["clip_id"] == cid
+
+    def import_take(name, color):
+        path = video(name, color)
+        return service.import_media(project, path.read_bytes(), media_type="video/mp4",
+                                    original_name=path.name, width=32, height=32, duration_seconds=3,
+                                    idempotency_key=name, actor_id="author")["data"]
+
+    first, second = import_take("take-one", "green"), import_take("take-two", "yellow")
+    set_args = ["plan", "set", "opening", *args]
+    first_take = {"generation": first["generation_id"], "range": [0.5, 2.5], "covers": ["M"]}
+    second_take = {"media": second["asset_id"], "covers": ["M"]}
+    command = [*set_args, "--set", "method=M", "--set", "status=take_ready",
+               "--add-take", json.dumps(first_take), "--add-take", json.dumps(second_take),
+               "--idempotency-key", "record-two-takes"]
+    before = len(writer.requests)
+    code, result = _run(parser, command, capsys)
+    assert code == 0, result
+    assert len(writer.requests) == before + 1
+    shot = snapshot()
+    plan = read_plan(shot)
+    assert result["data"]["plan"] == plan
+    take_ids = [row["clip"] for row in plan["takes"]]
+    assert len(take_ids) == 2 and len(set(take_ids)) == 2
+    assert plan["takes"] == [dict(first_take, clip=take_ids[0]), dict(second_take, clip=take_ids[1])]
+    internal = shot["internal_timeline"]
+    clips = {row["id"]: row for row in internal["clips"]}
+    tracks = {row["id"]: row for row in internal["tracks"]}
+    assert {cid: (clips[cid]["track"], clips[cid]["status"]) for cid in clips} == {
+        "previs-clip": ("previs", "previs"), "anchor-clip": ("guide", "guide"),
+        take_ids[0]: ("takes", "draft"), take_ids[1]: ("takes", "draft")}
+    assert {key: tracks[key]["status"] for key in ("previs", "guide", "takes")} == {
+        "previs": "previs", "guide": "guide", "takes": "draft"}
+    assert (clips["anchor-clip"]["clipType"], clips["anchor-clip"]["at"], clips["anchor-clip"]["hold"]) == (
+        "image", 0.5, 1)
+    assert (clips[take_ids[0]]["at"], clips[take_ids[0]]["from"], clips[take_ids[0]]["to"]) == (0, 0.5, 2.5)
+    assets = internal["registry"]["assets"]
+    assert assets[clips[take_ids[0]]["asset"]]["media_id"] == first["asset_id"]
+    assert assets[clips[take_ids[1]]["asset"]]["media_id"] == second["asset_id"]
+    assert _serialize_admitted_timeline(internal)["clips"] == []
+
+    # Runtime deliberately replays the acknowledged body. This is a second
+    # transport request, not a second accepted revision.
+    history = writer.list_timeline_commits(project, timeline)
+    code, result = _run(parser, command, capsys)
+    assert code == 0, result
+    assert len(writer.requests) == before + 2
+    assert writer.requests[-1] == writer.requests[-2]
+    assert writer.list_timeline_commits(project, timeline) == history
+    assert snapshot() == shot
+    after_replay = len(writer.requests)
+
+    # A missing explicit clip and an unmatched generation/media pair cannot
+    # create a clip, take record or revision, even beside a valid new take.
+    for bad in ({"generation": first["generation_id"], "clip": "missing", "covers": ["M"]},
+                {"generation": first["generation_id"], "media": second["asset_id"], "covers": ["M"]}):
+        code, result = _run(parser, [*set_args, "--add-take", json.dumps(first_take),
+                                     "--add-take", json.dumps(bad)], capsys)
+        assert code != 0, result
+        assert len(writer.requests) == after_replay and snapshot() == shot
+        assert writer.list_timeline_commits(project, timeline) == history
+
+    for selected, other in (take_ids, take_ids[::-1]):
+        code, result = _run(parser, [*set_args, "--approve-take", selected], capsys)
+        assert code == 0, result
+        internal = snapshot()["internal_timeline"]
+        statuses = {row["id"]: row["status"] for row in internal["clips"]}
+        assert statuses == {"previs-clip": "previs", "anchor-clip": "guide", selected: "output", other: "draft"}
+        assert [row["id"] for row in _serialize_admitted_timeline(internal)["clips"]] == [selected]
+
+
+def test_ts18_alternate_still_uses_native_birth_at_snapped_time(tmp_path, realm):
+    from PIL import Image
+    from astrid.sdk.timeline import Timeline
+    from tests.timeline.test_audio_import_runtime import session_for
+
+    service, writer, candidate = realm
+    project, timeline = candidate["project_id"], candidate["timeline_id"]
+    outbox = tmp_path / "outbox.json"
+    session = session_for(service, writer, candidate, outbox)
+    tl = Timeline.open(project, timeline, client=session.client, outbox_path=outbox)
+    still = tmp_path / "still.png"
+    Image.new("RGB", (32, 32), "blue").save(still)
+
+    def build(t):
+        shot = t.add_shot("Still", at=0, duration=2, id="still-shot")
+        shot.add(still, at=0, hold=1, id="primary")
+        shot.add(still, at=0.51, hold=1, track="alternate", id="alternate")
+
+    assert tl.commit(build, label="Two still lanes")["status"] == "accepted"
+    clips = {row["id"]: row for row in tl.bundle["shots"]["still-shot"]["internal_timeline"]["clips"]}
+    assert (clips["primary"]["track"], clips["primary"]["at"], clips["primary"]["hold"]) == ("V1", 0, 1)
+    assert clips["alternate"]["track"] == "alternate"
+    assert clips["alternate"]["at"] == pytest.approx(round(0.51 * tl.fps) / tl.fps)
+    assert clips["alternate"]["hold"] == 1
+    assert "from" not in clips["alternate"] and "to" not in clips["alternate"]
+    native = [c["op"] for c in writer.requests[-1]["commands"]]
+    assert "placement.create" in native and "occurrence.add-media" in native
+
+
+
+def test_ts18_new_voice_take_can_be_approved_in_its_birth_commit(tmp_path, realm, capsys, monkeypatch):
+    from astrid.core.cli.domain_shots import build_parser
+    from astrid.sdk.timeline import Timeline
+    from astrid.sdk.shot_plan import read_plan
+    from tests.timeline.test_audio_import_runtime import session_for, wav
+
+    service, writer, candidate = realm
+    project, timeline = candidate["project_id"], candidate["timeline_id"]
+    outbox = tmp_path / "outbox.json"
+    session = session_for(service, writer, candidate, outbox)
+    client = session.client
+    original_open = Timeline.open
+    monkeypatch.setattr(Timeline, "open", classmethod(
+        lambda cls, *a, **k: original_open(*a, **{**k, "outbox_path": outbox})))
+    tl = Timeline.open(project, timeline, client=client)
+    assert tl.commit(lambda t: t.add_shot("Voice", at=0, duration=2, id="voice-shot"),
+                     label="Fixture shot")["status"] == "accepted"
+    audio = wav(tmp_path / "voice.wav")
+    imported = service.import_media(project, audio.read_bytes(), media_type="audio/wav",
+                                    original_name=audio.name, duration_seconds=2,
+                                    idempotency_key="voice-import", actor_id="author")["data"]
+    parser = build_parser(client)
+    before = len(writer.requests)
+    take = {"generation": imported["generation_id"], "media": imported["asset_id"], "covers": ["V"]}
+    code, result = _run(parser, ["plan", "set", "voice-shot", "--project", project, "--timeline", timeline,
+                                 "--set", "method=V", "--set", "status=approved",
+                                 "--add-take", json.dumps(take)], capsys)
+    assert code == 0, result
+    assert len(writer.requests) == before + 1
+    assert "occurrence.add-media" in [row["op"] for row in writer.requests[-1]["commands"]]
+    shot = Timeline.open(project, timeline, client=client).bundle["shots"]["voice-shot"]
+    plan = read_plan(shot)
+    assert plan["status"] == "approved"
+    assert plan == result["data"]["plan"]
+    clip = shot["internal_timeline"]["clips"][0]
+    assert (clip["id"], clip["track"], clip["clipType"], clip["status"]) == (
+        plan["takes"][0]["clip"], "takes-audio", "audio", "output")
+    track = next(row for row in shot["internal_timeline"]["tracks"] if row["id"] == "takes-audio")
+    assert (track["kind"], track["status"]) == ("audio", "draft")

@@ -345,8 +345,8 @@ def _build_track_group(
         track_ids[track_id] = projected_id
         projected = copy.deepcopy(dict(track))
         projected["id"] = projected_id
-        if projected.get("role") == "source":
-            projected["role"] = "output"
+        if "status" in occurrence:
+            projected.setdefault("status", occurrence["status"])
         app = projected.get("app")
         if not isinstance(app, dict):
             app = {}
@@ -441,6 +441,18 @@ def _project_clip(
     relative_at = _number(clip.get("at", 0), f"{path}.at", default=0.0)
     _placement_speed(occurrence_speed, path=f"{path}.occurrence_speed")
     is_audio = _audio_clip(clip, track_definitions=track_definitions, revision=revision)
+    if is_audio:
+        from .effective_status import effective_status
+
+        # A merged audio lane is shared across occurrences. Resolve against
+        # the authored child track (first), not that projected lane, so a
+        # different shot or loose parent clip cannot change its status.
+        source_track = next(
+            (row for row in track_definitions
+             if isinstance(row, Mapping) and row.get("id") == clip["track"]),
+            None,
+        )
+        clip["status"] = effective_status(clip, source_track, occurrence)
     authored_child_speed = clip.get("speed")
     child_speed = _number(authored_child_speed, f"{path}.speed", default=1.0)
     effective_speed = child_speed if authored_child_speed is not None else (1.0 if is_audio else occurrence_speed)

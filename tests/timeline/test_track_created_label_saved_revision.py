@@ -25,7 +25,7 @@ class _Doc(_LookupMixin):
 
 
 def test_sdk_created_tracks_carry_label_and_save_as_a_valid_revision():
-    doc = _Doc([{"id": "V1", "kind": "visual", "label": "Visual 1", "role": "output"}])
+    doc = _Doc([{"id": "V1", "kind": "visual", "label": "Visual 1", "status": "output"}])
 
     doc.track("Titles", kind="visual")
     doc.track("Shots", kind="visual", above="V1")

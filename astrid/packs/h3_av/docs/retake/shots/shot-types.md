@@ -6,17 +6,17 @@ left should be taste (camera, performance, look).
 
 ## 1. Answer these for every shot
 
-| Answer | Values | Shot-plan field |
+| Answer | Values | Where to record it |
 | --- | --- | --- |
-| Source | `keep` existing footage · `edit` existing footage · `new` picture | `source` |
-| Length | seconds; can the cut grow? | `duration`, `can_grow` |
-| Camera | locked · move · continuous move across beats | `camera` |
-| Beats | the actions inside the shot, in order (e.g. reach, touch, shrink, land) | `beats` |
-| Speech | who speaks, and is their mouth visible? | `speaker`, `mouth_visible` |
-| Changes | nothing · a region (object, reflection) · a whole new image | `changes` |
-| In frame | characters and props present (never neighbours from other shots) | `in_frame` |
-| Neighbours | the shots before and after, for continuity | `neighbours` |
-| Previs | previs shot name and world-time range, for new picture | `previs` |
+| Source | `keep` existing footage · `edit` existing footage · `new` picture | Overall note; source input and range where applicable |
+| Length | seconds; can the cut grow? | Overall note; occurrence timing |
+| Camera | locked · move · continuous move across beats | Overall note |
+| Beats | the actions inside the shot, in order (e.g. reach, touch, shrink, land) | Overall note; ordered steps if multiple passes |
+| Speech | who speaks, and is their mouth visible? | Overall note, `line` label; voice input |
+| Changes | nothing · a region (object, reflection) · a whole new image | Overall note and relevant input notes |
+| In frame | characters and props present (never neighbours from other shots) | `on_screen` |
+| Neighbours | the shots before and after, for continuity | Overall note or linked input note |
+| Previs | previs shot name and world-time range, for new picture | Overall note; previs input note |
 
 ## 2. Read off the method
 
@@ -53,6 +53,36 @@ Work down the list; the first rule that fits decides, and rules combine where no
 | M | one anchor (first frame) | silence or a sound cue only | `first-frame-via-still` |
 | Chain | one anchor per segment | cues per segment | `first-frame-via-still`, then `continuation` |
 | E | the real clip | the line if it speaks | `continuation` |
+
+The checklist's method warnings ask for these tags: K none; V voice;
+LC and E source; LM source, mask and voice; R source, mask and look;
+M start. LC voice is optional. A chain is split into its constituent M/E
+shots or ordered passes, not a separate method code. These warnings are
+advisory; inspect the actual recipe for its required values.
+
+### Use tags and request fields
+
+| Input use | H3 request meaning |
+| --- | --- |
+| `start` | Timeline material at frame 0 |
+| `end` | Exact timeline still at frame -1 |
+| `keyframe` | Exact still or guide at the authored `at` |
+| `character` | Reference for the named subject (`for`) |
+| `look` | Appearance reference; name its subject with `for` where relevant |
+| `motion` | Video control or guide |
+| `source` | Timeline material with its source `range` |
+| `mask` | Edit mask asset |
+| `voice` | Audio reference with the selected source `range` for fixed audio |
+| `layout` | Composition guide at the authored time |
+
+The tag map describes intent, not automatic model support. Recipes choose
+the actual operation and may have narrower requirements; inspect and dry-run
+the recipe before generating (for example, first-frame-via-still needs a
+prepared source video). The built-in vocabulary asks for `at` on keyframe,
+`for` on character and `range` on source. Missing asked-for fields produce
+checklist warnings. Other tags can omit their fields unless the recipe
+requires them. Custom tags use the `x-` prefix; an unknown unprefixed tag is
+refused. Tags are not timeline statuses.
 
 Every anchor is made in [materials](../materials/SKILL.md) from the previs frame,
 the look plate, the character sheet and the previous anchor.

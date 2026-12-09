@@ -389,13 +389,13 @@ describe('whole-film reading', () => {
     { sourceItemId: 'c1', sourceId: 'astrid.narration', assetId: 'take-c', documentId: 'doc-c', documentVersion: 1, start: 0, end: 1.2, text: 'A wall-crossing line.',
       words: [word('c-a', 'A', 0, 0.2), word('c-wall', 'wall-crossing', 0.2, 0.8), word('c-line', 'line', 0.8, 1.2)] },
   ];
-  const clip = (id: string, asset: string, at: number, duration: number, sourceOffset = 0, assetKind: 'audio' | 'video' | 'image' = 'audio') => ({ id, track: 'vo', at, duration, sourceOffset, rate: 1, assetKey: asset, assetKind });
+  const clip = (id: string, asset: string, at: number, duration: number, sourceOffset = 0, assetKind: 'audio' | 'video' | 'image' = 'audio') => ({ id, track: 'vo', at, duration, sourceOffset, rate: 1, assetKey: asset, assetKind, status: 'output', renders: true });
   // Shots arrive out of order; the reading is in timeline order.
   const timeline = {
-    tracks: [{ id: 'vo', kind: 'audio', label: 'VO', muted: false }, { id: 'raw', kind: 'audio', label: 'Raw', role: 'source', muted: false }],
+    tracks: [{ id: 'vo', kind: 'audio', label: 'VO', muted: false }, { id: 'raw', kind: 'audio', label: 'Raw', status: 'reference', renders: false, muted: false }],
     clips: [
       // Raw material on a Source lane is never played, so it is never read.
-      { ...clip('raw-c', 'take-c', 0, 1.2), track: 'raw', managed: false },
+      { ...clip('raw-c', 'take-c', 0, 1.2), track: 'raw', status: 'reference', renders: false, managed: false },
       { ...clip('music', 'music', 0, 30), managed: false },
       { ...clip('clip-c', 'take-c', 9.8, 1.2), managed: false },
       { ...clip('shell', 'shell-asset', 0, 10), clipType: 'shot', managed: false },
@@ -419,6 +419,19 @@ describe('whole-film reading', () => {
     expect(first.timing.get('a-inside')).toMatchObject({ timing: 'word', timelineStart: 3.5, timelineEnd: 3.9 });
     expect(first.timing.get('a-the')?.timing).toBe('outside');
     expect(paragraphs[1].start).toBeCloseTo(9.8);
+  });
+
+  it('excludes by the clip\'s effective renders, not its track: a draft clip on an output track is dropped and an explicit output clip on a reference track is kept', () => {
+    const override = {
+      tracks: [{ id: 'vo', kind: 'audio', label: 'VO', status: 'output', renders: true, muted: false }, { id: 'raw', kind: 'audio', label: 'Raw', status: 'reference', renders: false, muted: false }],
+      clips: [
+        { ...clip('draft-c', 'take-c', 0, 1.2), status: 'draft', renders: false, managed: false },
+        { ...clip('kept-b', 'take-b', 2, 1.4), track: 'raw', status: 'output', renders: true, managed: false },
+      ],
+      shots: [{ id: 'occ-1', shotId: 'one', name: '01 One', at: 0, duration: 10, clips: [{ ...clip('occ-1:a', 'take-a', 3, 0.9, 0.4), status: 'previs', renders: false }, clip('occ-1:b', 'take-b', 5, 1.4)] }],
+    } as unknown as TimelineSnapshot;
+    expect(playedFromReader(override).media.sort()).toEqual(['take-b']);
+    expect(playedFromReader(override).clips.map((played) => played.id).sort()).toEqual(['kept-b', 'occ-1:b']);
   });
 
   it('without shots, gives each clip its own paragraphs, broken at long pauses', () => {

@@ -8,7 +8,7 @@ weaken the assertions to make them pass.
     (astrid-app, Codex's checkout) is not reachable from this worktree, so the simulation mirrors
     `ALLOWED_TOP_LEVEL_KEYS` (timeline-domain.ts:217-226), `withCanonicalClips` (timeline-domain.ts:1241-1250)
     and the `app` replace on save (timeline-patch.ts:1261-1266), as the platform doc describes them.
-(b) A track with role "source" is excluded from render (today the Astrid validator rejects `role`).
+(b) A track with status "reference" stays in the timeline and is excluded from render.
 (c) Preview-vs-render parity is not asserted here: it needs the App preview in a browser, so it lives in the
     F2 journey (step 4) in the App's `tests/e2e/local/three-products.spec.ts`; see tests/removed.yaml.
 
@@ -111,11 +111,11 @@ def test_film_level_intent_survives_app_round_trip(film):
 
 
 def _source_track_config() -> dict:
-    """A raw TimelineConfig with an output track and a Source-role track, one clip on each."""
+    """A raw TimelineConfig with an output track and a reference track, one clip on each."""
     return {
         "tracks": [
             {"id": "main", "kind": "visual", "label": "Main"},
-            {"id": "reference", "kind": "visual", "label": "Reference", "role": "source"},
+            {"id": "reference", "kind": "visual", "label": "Reference", "status": "reference"},
         ],
         "clips": [
             {"id": "keep", "at": 0.0, "track": "main", "clipType": "text", "hold": 2.0,
@@ -126,10 +126,10 @@ def _source_track_config() -> dict:
     }
 
 
-def test_source_role_track_is_excluded_from_render():
-    """A track with role "source" is reference material: the render payload must not contain it."""
+def test_reference_status_track_is_excluded_from_render():
+    """The stored timeline keeps the reference track, and the render payload excludes it."""
     config = _source_track_config()
-    timeline = Timeline(config)  # validation must accept the role
+    timeline = Timeline(config)
     # The render payload is `for_render().to_json_data()` (rendering_backend._serialize_timeline).
     # `Timeline.to_json_data()` is the persisted form and must keep the Source track for the App.
     stored = timeline.to_json_data()

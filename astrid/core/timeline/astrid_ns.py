@@ -12,6 +12,8 @@ from typing import Any
 
 NS = "astrid"
 LEGACY = "_legacy"
+# Timeline status belongs to the row itself, outside the app intent namespace.
+STATUS_KEY = "status"
 CLIP_INTENT_KEYS = frozenset({
     "on", "until", "for", "cut", "layer", "deliberate", "deliberate_hold",
     "why", "why_layers", "formulas", "segment", "words", "text", "gap_after_s",

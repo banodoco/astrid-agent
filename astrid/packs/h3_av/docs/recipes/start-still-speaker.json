@@ -11,6 +11,36 @@
         "source": {
           "set": "prompt"
         }
+      },
+      {
+        "name": "start",
+        "type": "string",
+        "help": "start",
+        "source": {
+          "shot": "inputs[use=start].media"
+        },
+        "standalone_default": "window-portrait.png"
+      },
+      {
+        "name": "voice",
+        "type": "string",
+        "help": "voice",
+        "source": {
+          "shot": "inputs[use=voice].media"
+        },
+        "standalone_default": "speaker-sample.mp4"
+      },
+      {
+        "name": "voice_range",
+        "type": "array",
+        "help": "voice range",
+        "source": {
+          "shot": "inputs[use=voice].range"
+        },
+        "standalone_default": [
+          0,
+          3
+        ]
       }
     ]
   },
@@ -22,7 +52,9 @@
     },
     "media": [
       {
-        "asset": "window-portrait.png",
+        "asset": {
+          "$hole": "start"
+        },
         "role": "timeline",
         "modality": "image",
         "at": {
@@ -30,13 +62,14 @@
         }
       },
       {
-        "asset": "speaker-sample.mp4",
+        "asset": {
+          "$hole": "voice"
+        },
         "role": "reference",
         "modality": "video",
-        "range": [
-          0,
-          3
-        ],
+        "range": {
+          "$hole": "voice_range"
+        },
         "audio": true
       }
     ],

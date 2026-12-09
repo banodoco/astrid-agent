@@ -14,11 +14,13 @@ from typing import Any, Mapping, Sequence
 
 from astrid.core.timeline import clip_fields as cf
 from astrid.core.timeline import moments as mo
+from astrid.core.timeline.astrid_ns import STATUS_KEY
 from astrid.core.timeline.cuts import (
     clip_duration,
 )
 from astrid.sdk import timeline_intent as intent
 from astrid.sdk.timeline import look as _look
+from astrid.sdk.timeline._status import validate_status, write_status
 from astrid.sdk.timeline import store as _store
 from astrid.sdk.timeline._common import (
     PARENT_SHOT,
@@ -175,10 +177,30 @@ _LOOK_FLAG = {"volume": "--volume / --gain-db"}
 class Clip(_Suggest):
     """A live view of one clip. Reads and writes go straight to the checkout document."""
 
-    def __init__(self, tl: "Checkout", shot_id: str, data: dict[str, Any]):  # noqa: F821
+    def __init__(self, tl: "Checkout", shot_id: str, data: dict[str, Any], *,
+                 occurrence: dict[str, Any] | None = None):  # noqa: F821
         self._tl = tl
         self.shot_id = shot_id
         self.data = data
+        self._occurrence = occurrence
+
+    def _selection_occurrence(self) -> dict[str, Any] | None:
+        """Resolve this view's placement, never a different use of the same shot."""
+        if self.shot_id == PARENT_SHOT:
+            return None
+        rows = [row for row in self._tl.bundle.get("placements") or []
+                if str(row.get("shot_id")) == self.shot_id]
+        if self._occurrence is not None:
+            identity = self._occurrence.get("occurrence_id")
+            matches = [row for row in rows if row is self._occurrence
+                       or (identity is not None and row.get("occurrence_id") == identity)]
+            if len(matches) == 1:
+                return matches[0]
+            if identity is not None:
+                raise TimelineEditError(f"{self.address}: missing or ambiguous occurrence {identity!r}")
+        if len(rows) == 1:
+            return rows[0]
+        raise TimelineEditError(f"{self.address}: select a particular shot occurrence")
 
     # identity -----------------------------------------------------------
     @property
@@ -258,6 +280,10 @@ class Clip(_Suggest):
     @property
     def start(self) -> float:
         """Timeline seconds."""
+        if self._occurrence is not None:
+            from astrid.sdk.timeline.doc import _row_start
+
+            return _r(_row_start(self._selection_occurrence()) / 1000.0 + self.at)
         return _r(self._tl._shot_start(self.shot_id) + self.at)
 
     @property
@@ -649,14 +675,16 @@ class Clip(_Suggest):
         return self
 
     def tag(self, **kv: Any) -> "Clip":
-        """The validated setter for ``app.role``, ``app.style``, ``app.group`` and ``app.duck`` (None removes one)."""
-        unknown = sorted(set(kv) - {"role", "style", "group", "duck"})
+        """Set the clip's timeline status or its role, style, group and duck intent. None clears a field."""
+        unknown = sorted(set(kv) - {"role", "style", "group", "duck", STATUS_KEY})
         if unknown or not kv:
-            raise TimelineEditError(f"{self.address}: tag takes role, style, group or duck"
+            raise TimelineEditError(f"{self.address}: tag takes role, style, group or duck as intent, or status on the clip"
                                     + (f"; not {', '.join(unknown)}" if unknown else ""))
         for key, value in kv.items():
             if value is None:
                 continue
+            if key == STATUS_KEY:
+                validate_status(self._tl.bundle, value)
             if key == "role" and value not in ROLE_VOCABULARY:
                 raise TimelineEditError(f"{self.address}: role {value!r} is not in the vocabulary; allowed: {', '.join(ROLE_VOCABULARY)}")
             if key in ("style", "group") and (not isinstance(value, str) or not value.strip()):
@@ -664,7 +692,10 @@ class Clip(_Suggest):
             if key == "duck" and not isinstance(value, Mapping):
                 raise TimelineEditError(f"{self.address}: duck must be a mapping of the duck rule; got {value!r}")
         for key, value in kv.items():
-            intent._set_or_drop(self.data, key, copy.deepcopy(dict(value)) if key == "duck" and value is not None else value)
+            if key == STATUS_KEY:
+                write_status(self.data, value)
+            else:
+                intent._set_or_drop(self.data, key, copy.deepcopy(dict(value)) if key == "duck" and value is not None else value)
         return self
 
     def move_to_cut(self, cut: Any, *, on: Any = None) -> "Clip":
@@ -885,12 +916,16 @@ class Clip(_Suggest):
 
 
 class _TrackRef:
-    """A narrow parent-track handle for the existing label command."""
+    """A parent track selected for editing."""
 
     def __init__(self, tl: "Checkout", track_id: str, data: dict[str, Any]):  # noqa: F821
         self._tl = tl
         self.id = track_id
         self.data = data
+
+    def set_status(self, status: str | None) -> "_TrackRef":
+        self._tl.set_track_status(self.id, status)
+        return self
 
     def rename(self, label: str) -> "_TrackRef":
         if not isinstance(label, str) or not label.strip():

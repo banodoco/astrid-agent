@@ -9,6 +9,14 @@ description: Retake shots workstream.
 For each new beat, record the previs shot name and world-time range in its
 shot plan, together with the source cinematography it matches. Link the plan
 to the corresponding previs and, as they are approved, material references.
+Keep the shot's material in aligned lanes: `previs` for staging and timing,
+`guide` for anchors and other inputs, and a takes lane whose candidates start
+as `draft`. Keep unchanged source picture and approved delivery material
+`output`. The timeline status controls rendering, not the shot plan's workflow
+status (`planned`, `in_progress`, `take_ready`, `approved`). The clip's status
+wins over its track's, then its shot occurrence's; absent all three it is
+`output`. Set statuses on the actual occurrence or track, and use a clip
+status for an individual take, not a whole-lane promotion.
 
 ## S2 — Map the cut and structure
 
@@ -22,10 +30,57 @@ Turn the cut into shot occurrences with the [shots skill](../../../../timeline/d
 Find reused shots: occurrences share a stored shot and its plan, so decide which
 need independent shots and plans because their intended changes differ. For each
 shot write a [shot plan](../../../../timeline/docs/shots/SKILL.md#shot-plans) with
-the on-screen people, line label, intent, check and inputs (references, masks
-and voice slice as available). The `line` is a label; put the actual script in
+the on-screen people, line label, overall note (`intent`), check and a single
+ordered `inputs` list. Give each input its own one-line `note`: what this
+material does for this shot. The `line` is a label; put the actual script in
 the shot's `voiceover_script` text. For a redub, choose its prompt from the
 actual script and intended edit, not the label.
+
+### Write the plan
+
+Each input has exactly one of `media` (project media ID), `clip` (timeline
+clip ID), `from` (a link to a shot's take or a step's output), or `make`
+(text describing material still to make), plus a required one-line `note`.
+Optional `use` selects a [tag](shot-types.md#use-tags-and-request-fields);
+`for` names its subject, `at` is a numeric time, `range` is a numeric
+[start, end] in seconds into the input source, and `step` names the pass
+that consumes it. Untagged inputs are allowed. The overall note explains how
+the inputs fit together rather than duplicating their individual notes.
+
+For example, save this as PLAN.json, substituting real project IDs for SOURCE
+and VOICE. This planned redub has its source and voice but still needs a mask:
+
+```json
+{
+  "on_screen": ["Guide"],
+  "line": "Come here.",
+  "intent": "Keep the real performance and replace only the mouth and voice.",
+  "method": ["LM"],
+  "check": "Check the last syllable and the mask edges.",
+  "steps": [{"name": "redub", "note": "Fit the new words to the real shot."}],
+  "inputs": [
+    {"media": "SOURCE", "use": "source", "range": [0, 3], "note": "Keep the filmed performance."},
+    {"make": "Mouth mask", "use": "mask", "step": "redub", "note": "Open only the mouth."},
+    {"media": "VOICE", "use": "voice", "range": [2, 5], "step": "redub", "note": "Use the reviewed line."}
+  ],
+  "status": "planned"
+}
+```
+
+For linked inputs use `{"from":{"shot":"previous","take":"approved"},"note":"Match the previous take."}`
+or `{"from":{"shot":"SHOT","step":"redub"},"note":"Use the redub result.","step":"finish"}`
+with actual shot and step names. These are valid planning links; installed
+recipe filling currently requires a media ID for a tagged recipe input, not a
+clip or from link. Resolve and select the project media explicitly before
+filling a recipe. Do not invent a media ID for missing material.
+
+An ordered `steps` list contains objects with a unique `name` and `note`;
+inputs without a step apply to every pass. A take can name its producing
+step. Set a complete inputs list when updating material; the list replaces
+the previous list rather than merging individual entries. Old input objects
+are refused; convert an already stored old plan explicitly with
+`timelines shots plan convert SHOT --project P --timeline T`, then review
+the carried-over notes and tags. Do not write old-shaped plans.
 
 Use `timelines visualize T --project P --revision-id A --preset overview`
 to map the approved cut. Keep A as the approved picture being inspected. Write
@@ -33,18 +88,17 @@ each shot plan with `timelines shots plan set SHOT --project P --timeline T
 --json-file PLAN.json --json`; each successful write returns the revision that
 contains that plan. After all writes, use the `data.revision_id` from the last
 successful plan write (B) to read the complete set with
-`timelines shots plan list --project P --timeline T --revision-id B`. Do not
+`timelines shots plan list --project P --timeline T --revision-id B --assets`. Do not
 list at A: plan writes create new revisions, so A does not contain them. The
-[shots skill](../../../../timeline/docs/shots/SKILL.md#shot-plans) documents the
-plan fields and commands.
+list includes the derived asset and step checklist; see [materials](../materials/SKILL.md#start-from-the-asset-list).
 
 **Checklist:** S2.1–S2.4. Then [Look, report, get feedback](../SKILL.md#look-report-get-feedback).
 
 ## S3 — Choose a method
 
 Record each shot's answers (source, length, camera, beats, speech, changes, in
-frame, neighbours, previs) in its shot plan, then read the method, assets and
-splits from [shot types](shot-types.md). The rest of this section explains the
+frame, neighbours, previs) in its overall note and relevant input notes, then
+read the method, assets and splits from [shot types](shot-types.md). The rest of this section explains the
 methods in detail.
 
 For each shot choose the smallest change that serves the cut. First ask whether
@@ -76,10 +130,12 @@ the tradeoff with the creator.
 Examples: keep an unchanged logo as `K`; put a line over a hand shot as `V`;
 continue a real close-up for a new line and replace its lens reflection as
 `LC,R`. In the last choice, continuation alone leaves the old reflection: run
-the region pass on that result and check both changes. Record methods, intent,
-check, inputs and `status=planned` in each shot plan, including `K`. One candidate
+the region pass on that result and check both changes. Record methods, overall note (`intent`),
+check, tagged inputs and `status=planned` in each shot plan, including `K`. One candidate
 take must cover **every** planned method before `take_ready` or approval; record
-its verified `covers` in the plan. Review the S3 choices with the creator and
+its verified `covers` in the plan. A ready take is still `draft`. Explicit
+approval selects the rendering take by clip identity in the completed TS-17/18
+workflow, leaving the other takes and guide material available for review. Review the S3 choices with the creator and
 ask for the gate decision.
 
 **Checklist:** S3.1–S3.2; gate S3. Then [Look, report, get feedback](../SKILL.md#look-report-get-feedback).

@@ -25,7 +25,62 @@
         "type": "array",
         "help": "references",
         "source": {
-          "set": "references"
+          "shot": "inputs[use=source|character|look|voice]"
+        },
+        "tag_items": {
+          "source": {
+            "asset": {
+              "field": "media"
+            },
+            "role": "timeline",
+            "modality": "video",
+            "at": {
+              "frame": 0
+            },
+            "range": {
+              "field": "range"
+            }
+          },
+          "character": {
+            "asset": {
+              "field": "media"
+            },
+            "role": "reference",
+            "modality": {
+              "field": "range",
+              "optional": true,
+              "literal": "video"
+            },
+            "for": {
+              "field": "for"
+            },
+            "range": {
+              "field": "range",
+              "optional": true
+            }
+          },
+          "look": {
+            "asset": {
+              "field": "media"
+            },
+            "role": "reference",
+            "modality": "image",
+            "for": {
+              "field": "for",
+              "optional": true
+            }
+          },
+          "voice": {
+            "asset": {
+              "field": "media"
+            },
+            "role": "reference",
+            "modality": "audio",
+            "range": {
+              "field": "range",
+              "optional": true
+            }
+          }
         }
       }
     ]

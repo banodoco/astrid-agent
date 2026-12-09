@@ -37,7 +37,7 @@ def _adapt(tmp_path, *, shape="empty", hold=10, pair=(30, 1), end=180,
     if shape == "sparse":
         raw["clips"].append({"id": "early", "track": "top", "at": 0.016682, "hold": 1})
     if shape == "source":
-        raw["tracks"].append({"id": "reference", "kind": "visual", "label": "Reference", "role": "source"})
+        raw["tracks"].append({"id": "reference", "kind": "visual", "label": "Reference", "status": "reference"})
         raw["clips"].append({"id": "reference", "track": "reference", "asset": "reference", "at": 0, "hold": 40})
     path = tmp_path / "timeline.json"
     path.write_text(json.dumps(raw))

@@ -20,7 +20,7 @@ from tests.helpers.runtime import locate_runtime
 
 FIXTURE = Path(__file__).parents[1] / "fixtures" / "timeline" / "shot-layering-v1.json"
 # Exact Runtime conformance/fixtures/shot-layering-v1.json, shared with the App.
-FIXTURE_SHA256 = "4900be369f31bd03736b7eadaf2f8595a7ce48df5218296d405162cb13cfc16c"
+FIXTURE_SHA256 = "60fda3c26cedc5319a0e80d07348594d33eda0e79675c7c3523658fdf686ba03"
 CASES = json.loads(FIXTURE.read_bytes())["cases"]
 
 
@@ -76,7 +76,7 @@ def test_shared_fixture_projection(project, case, caplog):
     assert len(tracks_by_id) == len(tracks)
     assert all(clip["track"] in tracks_by_id for clip in projection.config["clips"])
     assert [track["id"] for track in tracks] == expected["track_order"]
-    assert [{"id": track["id"], **({"role": track["role"]} if "role" in track else {}),
+    assert [{"id": track["id"], **({"status": track["status"]} if "status" in track else {}),
              "app": {"group": track["app"]["group"]}}
             for track in tracks if "group" in track.get("app", {})] == expected["group_tracks"]
     assert {
@@ -106,15 +106,18 @@ def test_shared_fixture_projection(project, case, caplog):
 
 
 def test_source_role_visual_track_is_grouped(project):
+    from astrid.core.timeline.banodoco_composer import _exclude_source_tracks
+
     case = next(case for case in CASES if case["id"] == "film-picture-over-type")
+    before = copy.deepcopy(case["input"])
     projection = project(case["input"])
     tracks = projection.config["tracks"]
     assert tracks[2] == {
-        "id": "occ-vision~source-plate", "kind": "visual", "role": "output",
+        "id": "occ-vision~source-plate", "kind": "visual", "status": "guide",
         "app": {"group": {"id": "occ-vision", "sourceTrack": "source-plate"}},
     }
     assert {
-        "id": "occ-vision~source-plate", "role": "output",
+        "id": "occ-vision~source-plate", "status": "guide",
         "app": {"group": {"id": "occ-vision", "sourceTrack": "source-plate"}},
     } in case["expected"]["group_tracks"]
     assert [track["id"] for track in tracks[:4]] == [
@@ -122,6 +125,38 @@ def test_source_role_visual_track_is_grouped(project):
     ]
     clip = next(clip for clip in projection.config["clips"] if clip["id"] == "occ-vision:vision-source-plate")
     assert clip["track"] == "occ-vision~source-plate"
+    assert tracks[0]["status"] == "output"
+    assert tracks[1]["status"] == "output"  # inherited from the occurrence
+    payload = copy.deepcopy(projection.config)
+    _exclude_source_tracks(payload)
+    assert "occ-vision~source-plate" not in {track["id"] for track in payload["tracks"]}
+    assert "occ-vision~plate" in {track["id"] for track in payload["tracks"]}
+    assert clip["id"] not in {row["id"] for row in payload["clips"]}
+    assert "occ-vision:vision-plate" in {row["id"] for row in payload["clips"]}
+    assert clip in projection.config["clips"]
+    assert case["input"] == before
+
+
+def test_audio_status_survives_shared_and_inserted_lanes(project):
+    from astrid.core.timeline.banodoco_composer import _exclude_source_tracks
+
+    case = next(case for case in CASES if case["id"] == "audio-status-inheritance")
+    graph = copy.deepcopy(case["input"])
+    projection = project(graph)
+    expected = case["expected"]
+    clips = {clip["id"]: clip for clip in projection.config["clips"]}
+    for raw_id, status in expected["audio_clip_statuses"].items():
+        clip = clips[f"occ-vision:{raw_id}"]
+        assert clip["status"] == status
+    parent_tracks = graph["parent_composition"]["config"]["tracks"]
+    for parent_track in parent_tracks:
+        assert parent_track in projection.config["tracks"]
+
+    payload = copy.deepcopy(projection.config)
+    _exclude_source_tracks(payload)
+    assert {clip["id"] for clip in payload["clips"]} == set(expected["output_clip_ids"])
+    assert "occ-vision:vision-audio" in clips  # Still present for inspection.
+    assert graph == case["input"]
 
 
 def source_graph():

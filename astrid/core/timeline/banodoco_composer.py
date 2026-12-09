@@ -125,31 +125,47 @@ class TimelineClipView:
 
 
 def _exclude_source_tracks(payload: dict[str, Any]) -> None:
-    """Drop Source-role tracks and the clips on them from a render payload.
+    """Keep only rendering material in a detached render payload."""
+    from .effective_status import effective_status
+    from .status_vocabulary import _CUSTOM_ID, load_status_vocabulary
 
-    A track with ``role: "source"`` is reference material (the App keeps it
-    for the editor, never for export). ``role`` defaults to ``output``, so
-    documents without it render unchanged. The stored document keeps the
-    Source track; only the render payload excludes it.
-    """
-    tracks = payload.get("tracks")
-    if not isinstance(tracks, list):
+    tracks = payload.get("tracks", [])
+    clips = payload.get("clips", [])
+    if not isinstance(tracks, list) or not isinstance(clips, list):
         return
-    source_ids = {
-        track.get("id")
-        for track in tracks
-        if isinstance(track, dict) and track.get("role") == "source"
-    }
-    if not source_ids:
-        return
-    payload["tracks"] = [
-        track for track in tracks if not (isinstance(track, dict) and track.get("id") in source_ids)
+    # Export and App Output only use the same portable, document-local registry.
+    # An installed pack cannot grant rendering permission without a declaration
+    # in the timeline's meta.astrid.statuses.
+    vocabulary = load_status_vocabulary(payload.get("meta"), packs=())
+
+    def renders(row: Mapping[str, Any], track: Mapping[str, Any] | None = None) -> bool:
+        status = effective_status(row, track)
+        if isinstance(status, str):
+            if status in vocabulary:
+                return vocabulary[status].renders
+            if _CUSTOM_ID.fullmatch(status):
+                # Valid but undeclared custom statuses are not rendering material.
+                return False
+        raise ValueError(f"unknown status {status!r}; allowed: {', '.join(sorted(vocabulary))}")
+
+    for row in (*tracks, *clips):
+        if isinstance(row, Mapping) and "role" in row:
+            raise ValueError("legacy timeline role is not allowed; use status")
+    by_id = {track.get("id"): track for track in tracks if isinstance(track, Mapping)}
+    rendering_tracks = {key for key, track in by_id.items() if renders(track)}
+    rendering_clips = [
+        clip for clip in clips
+        if not isinstance(clip, Mapping) or renders(clip, by_id.get(clip.get("track")))
     ]
-    clips = payload.get("clips")
-    if isinstance(clips, list):
-        payload["clips"] = [
-            clip for clip in clips if not (isinstance(clip, dict) and clip.get("track") in source_ids)
+    # An explicit rendering clip overrides its track's inherited status.
+    rendering_tracks.update(clip.get("track") for clip in rendering_clips if isinstance(clip, Mapping))
+    if "tracks" in payload:
+        payload["tracks"] = [
+            track for track in tracks
+            if not isinstance(track, Mapping) or track.get("id") in rendering_tracks
         ]
+    if "clips" in payload:
+        payload["clips"] = rendering_clips
 
 
 class TimelineRenderView:

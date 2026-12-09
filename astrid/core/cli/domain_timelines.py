@@ -458,6 +458,10 @@ def _configure_edit(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument("--draft", default=None, help="Working copy name (default: current working copy).")
     subparser.add_argument("--operations", metavar="JSON_FILE", help="Commit a JSON file of media add operations together (the batch form of --add-media); see docs/timelines/batch-operations.md.")
     subparser.add_argument("--clip", help="Clip by address (c30.cover), layer name, asset key, id or prefix, element, or on-screen text.")
+    subparser.add_argument("--status", metavar="STATUS",
+                           help="Set a registered timeline status on --clip, --track or --shot.")
+    subparser.add_argument("--shot", "--occurrence", dest="status_occurrence", metavar="OCCURRENCE_ID",
+                           help="With --status, select a shot occurrence by ID, or scope --track to that occurrence.")
     subparser.add_argument("--near", default=None, help="With --clip: the match nearest this word or time.")
     subparser.add_argument("--add-media", dest="add_media", default=None, metavar="FILE|HANDLE|KEY",
                            help="Add an audio media clip; audio tracks stay independent of picture cuts "
@@ -471,7 +475,7 @@ def _configure_edit(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument("--layer", default=None, metavar="NAME", help="Layer name for --add-layer (default: its asset or element name).")
     subparser.add_argument("--layer-asset", dest="layer_asset", default=None, metavar="ASSET",
                            help="Asset (key, file or media handle) for --add-layer.")
-    subparser.add_argument("--track", default=None, metavar="TRACK", help="Track for --add-layer, or the audio track for --add-media (music, vo, sfx ...).")
+    subparser.add_argument("--track", default=None, metavar="TRACK", help="Track for --status or --add-layer, or the audio track for --add-media.")
     subparser.add_argument("--id", dest="clip_id", default=None, metavar="ID", help="Clip id for --add-media or --add-layer.")
     subparser.add_argument("--trim-in", dest="trim_in", type=float, default=None, metavar="SECONDS",
                            help="Set a media clip's source in point; its film start stays and its length follows.")

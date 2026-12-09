@@ -11,6 +11,57 @@
         "source": {
           "set": "prompt"
         }
+      },
+      {
+        "name": "source",
+        "type": "string",
+        "help": "source",
+        "source": {
+          "shot": "inputs[use=source].media"
+        },
+        "standalone_default": "window-shot.mp4"
+      },
+      {
+        "name": "source_range",
+        "type": "array",
+        "help": "source range",
+        "source": {
+          "shot": "inputs[use=source].range"
+        },
+        "standalone_default": [
+          0,
+          6
+        ]
+      },
+      {
+        "name": "mask",
+        "type": "string",
+        "help": "mask",
+        "source": {
+          "shot": "inputs[use=mask].media"
+        },
+        "standalone_default": "mouth-mask.png"
+      },
+      {
+        "name": "voice",
+        "type": "string",
+        "help": "voice",
+        "source": {
+          "shot": "inputs[use=voice].media"
+        },
+        "standalone_default": "speaker-sample.wav"
+      },
+      {
+        "name": "voice_range",
+        "type": "array",
+        "help": "voice range",
+        "source": {
+          "shot": "inputs[use=voice].range"
+        },
+        "standalone_default": [
+          0,
+          3
+        ]
       }
     ]
   },
@@ -22,16 +73,17 @@
     },
     "media": [
       {
-        "asset": "window-shot.mp4",
+        "asset": {
+          "$hole": "source"
+        },
         "role": "timeline",
         "modality": "video",
         "at": {
           "frame": 0
         },
-        "range": [
-          0,
-          6
-        ],
+        "range": {
+          "$hole": "source_range"
+        },
         "edit": [
           {
             "stream": "video",
@@ -40,7 +92,9 @@
               4
             ],
             "mask": {
-              "asset": "mouth-mask.png"
+              "asset": {
+                "$hole": "mask"
+              }
             },
             "guides": [
               "speaker"
@@ -58,13 +112,14 @@
       },
       {
         "id": "speaker",
-        "asset": "speaker-sample.wav",
+        "asset": {
+          "$hole": "voice"
+        },
         "role": "reference",
         "modality": "audio",
-        "range": [
-          0,
-          3
-        ]
+        "range": {
+          "$hole": "voice_range"
+        }
       }
     ],
     "settings": {
