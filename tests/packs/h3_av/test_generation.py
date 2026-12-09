@@ -1846,3 +1846,41 @@ def test_cs3_full_phase_and_unphased_are_distinct():
     assert guide_phase_segments([{"id": "guide"}], settings) is None
     assert guide_phase_segments([{"id": "guide", "phase": [0, 1]}], settings) == ((0.0, 1.0, (0,)),)
 
+
+
+def test_cs4_ordinary_curve_wav_at_frame_zero_with_stock_phase(tmp_path):
+    """The curve output contract is ordinary PCM audio, not an NKD lever."""
+    import wave
+    from vibecomfy.cli_loader import load_workflow_any
+    from astrid.packs.h3_av.shared.contributions import ProviderInputs
+
+    sound = tmp_path / "curve.wav"
+    # Format witness only: the independent action's actual node execution
+    # and WAV provenance belong to its own CPU proof, not this H3 lowering.
+    with wave.open(str(sound), "wb") as stream:
+        stream.setparams((2, 2, 32000, 0, "NONE", "not compressed"))
+        stream.writeframes(b"\x00" * (32000 * 3 * 4))
+    request = normalize_request({
+        "version": 2, "prompt": "Scene.", "duration": 3,
+        "settings": {"steps": 5, "sampler": "res_multistep", "scheduler": "simple", "video_shift": 12},
+        "media": [{"id": "cue", "asset": "curve", "role": "guide",
+                   "modality": "audio", "at": 0, "phase": [0, .2]}],
+    })
+    prepared = prepare_request(request, asset_map={"curve": str(sound)}, provider_inputs=ProviderInputs())
+    guide, = prepared["job"]["guides"]
+    assert guide["resolved_frame"] == 0 and guide["modality"] == "audio"
+    assert guide["phase"] == [0, .2]
+    assert guide["phase_lowering"] == "stock_step_quantized_half_open"
+    assert not prepared["job"]["conditioning"] and not prepared["job"]["placed"]
+    compiled = compile_preparation(prepared, out_dir=tmp_path / "compiled")
+    workflow = load_workflow_any(compiled["workflow"]["workflow.py"]["path"])
+    api = workflow.compile("api", run_inputs=compiled["workflow_inputs"])
+    guides = [row for row in api.values() if row["class_type"] == "MiniMaxH3AddGuide"]
+    attached, = guides
+    assert attached["inputs"]["frame_idx"] == 0 and "audio" in attached["inputs"]
+    classes = {row["class_type"] for row in api.values()}
+    assert {"LoadAudio", "ConditioningSetTimestepRange", "MiniMaxH3AddGuide"} <= classes
+    assert not ({"NKDEventCurveAudio", "NKDMiniMaxGuides"} & classes)
+    snapshot = prepared["job"]["contribution_snapshot"]["document"]
+    assert all("Nekodificador/ComfyUI-NKD-Basic-Tools" not in row["repository"]
+               for row in snapshot["node_requirements"])

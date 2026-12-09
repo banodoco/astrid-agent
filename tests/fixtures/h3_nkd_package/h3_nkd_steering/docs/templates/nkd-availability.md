@@ -1,3 +1,11 @@
-# Check steering availability
+# Prepare an Event Curve guide
 
-When preparing a shot that might benefit from a speech-like or other event cue, first check whether a supported input-making action actually exists in the admitted provider inventory. This pack identifies the source only; it has no runnable action. If none exists, use native H3 inputs and supported guides, or supply an independently prepared audio reference. A cue can bias timing but does not guarantee words, onset, or exactness. Do not fetch nodes or assume that a metadata record authorizes execution.
+Check that `h3_nkd_steering.media_curve` is admitted and that the selected CPU ComfyUI has the exact pinned NKD node. Use the ordinary action runner with a managed points document such as `{"points":[[0,0],[0.2,0.2],[0.8,0.2],[1,0]]}`. Bind `mode: W`, `length: 2`, `fps: 24` and the points file; authorize the single `vibecomfy.run` child via the existing delegation contract. Alternatively bind exactly one managed audio or video file.
+
+The returned audio is the guide; use its managed asset identity in the H3 request:
+
+```json
+{"asset":"curve.wav","role":"guide","modality":"audio","at":0,"phase":[0,0.2]}
+```
+
+The action's provenance records the authored curve or derived source identity and method, the NKD source pin and the settled WAV digest. No NKD lever is introduced. If the action is absent, use an independently prepared audio guide.

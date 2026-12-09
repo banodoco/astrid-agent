@@ -1,9 +1,10 @@
 """CS-1: the reviewed NKD metadata crosses the existing host admission seam.
 
-A local Git mirror of the exact five-file fixture supplies a normal group
-receipt. This is not a release install, an executable action or node activation.
+A local Git mirror of the exact source fixture supplies a normal group
+receipt. This is not a release install, action execution or node activation.
 """
 from dataclasses import replace
+from importlib.metadata import version
 import json
 from pathlib import Path
 import shutil
@@ -17,9 +18,10 @@ from astrid.core.pack.identity import pack_digest, read_pin
 from astrid.packs.h3_av.shared.contributions import host_provider_inputs
 from astrid.packs.h3_av.shared.prepare import prepare_request
 from astrid.packs.h3_av.shared.request import normalize_request
-from tests.core.pack.test_transaction import Repository, accepted_refresh, install
+from astrid.core.pack.transaction import install_group
+from tests.core.pack.test_transaction import Repository, accepted_refresh
 from tests.packs.h3_av.test_nkd_package_registration import (
-    PACK, ID, PIN, NODE_REPO, CLASSES, SIDE, POINT,
+    PACK, ID, PIN, NODE_REPO, CLASSES, SIDE, POINT, ACTION,
 )
 from tests.packs.h3_av.test_provider_snapshot_integration import _document, _image, _hooks
 
@@ -34,8 +36,9 @@ def nkd_group(tmp_path, monkeypatch):
     shutil.copytree(PACK, candidate)
     repository.publish()
     monkeypatch.delenv("ASTRID_PACKS_PATH", raising=False)
-    result = install(
-        repository, Path.home() / "Astrid/packs",
+    result = install_group(
+        source=repository.bare, revision=repository.commit, packs_root=Path.home() / "Astrid/packs",
+        python_packages={"vibecomfy": version("vibecomfy")},
         packs={PACK.name: "packs/" + PACK.name},
         expected_digests={PACK.name: pack_digest(PACK)},
         consent=lambda preview: True, refresh=accepted_refresh,
@@ -58,7 +61,7 @@ def _prepare(tmp_path, inputs, name):
                            provider_inputs=inputs)
 
 
-def test_admitted_nkd_discovery_names_owner_pin_and_nodes_without_action(nkd_group):
+def test_admitted_nkd_discovery_names_owner_pin_and_nodes_with_action(nkd_group):
     registry = ExtensionRegistry().load()
     admitted = registry.resolve(POINT, ID)
     engine = comfyui_facts(registry)
@@ -71,16 +74,20 @@ def test_admitted_nkd_discovery_names_owner_pin_and_nodes_without_action(nkd_gro
     }
     assert engine.extension_facts[ID]["group_identity"]["sourceDigest"] == pack_digest(nkd_group)
     assert nkd["nodes"] == NODES
-    assert nkd["actions"] == []
+    assert nkd["actions"] == [ACTION]
     assert nkd["capabilities"] == []
-    assert "preprocessing_actions" not in description["capabilities"]
+    assert description["capabilities"]["preprocessing_actions"] == {
+        ACTION: {"providers": [{"id": ID, "api": admitted.api, "provenance": nkd["provenance"]}]},
+    }
+    assert engine.extension_facts[ID]["action_ids"] == (ACTION,)
     assert admitted.entry is None
 
 
 def test_nkd_node_requirements_are_selected_only_when_requested(nkd_group, tmp_path):
     inputs = host_provider_inputs(comfyui_facts(ExtensionRegistry()))
     assert [provider.id for provider in inputs.contributions] == [ID]
-    assert inputs.selected == inputs.admitted_actions == ()
+    assert inputs.selected == ()
+    assert inputs.admitted_actions == (ACTION,)
     native = _prepare(tmp_path, type(inputs)(), "native")["job"]["contribution_snapshot"]["document"]
     unused = _prepare(tmp_path, inputs, "unused")["job"]["contribution_snapshot"]["document"]
     # Presence changes inventory, not native admission or node provisioning.
@@ -90,7 +97,7 @@ def test_nkd_node_requirements_are_selected_only_when_requested(nkd_group, tmp_p
     assert ID not in unused["selected"]
     assert all(row["repository"] != NODE_REPO for row in unused["node_requirements"])
     # Exercise the explicit host selection at preparation, before a claim.
-    # No NKD graph or action exists yet; CS-4 owns actual use.
+    # The standalone action is admitted but does not select an H3 provider by default.
     selected = _prepare(tmp_path, replace(inputs, selected=(ID,)), "selected")
     snapshot = selected["job"]["contribution_snapshot"]["document"]
     assert ID in snapshot["selected"]

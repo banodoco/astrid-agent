@@ -6,6 +6,7 @@ The source receipt binds the fixture to the separately versioned poms pack.
 from __future__ import annotations
 
 import hashlib
+from importlib.metadata import version
 import json
 import shutil
 from pathlib import Path
@@ -18,6 +19,7 @@ from astrid.core.extensions import registry as reg
 from astrid.core.extensions.registry import ExtensionRegistry, ExtensionUnavailable, parse_staged_candidate
 from astrid.core.extensions.scopes import Root
 from astrid.core.pack import load_pack_manifest
+from astrid import pack_api, sdk
 from astrid.pack_api import VERSION
 from astrid.pack_imports import ImportContract, check_pack_imports
 from astrid.pack_validation import validate_pack
@@ -29,6 +31,8 @@ PACK = FIXTURE / "h3_nkd_steering"
 H3 = ROOT / "astrid/packs/h3_av"
 SIDE = "extensions/h3_av.provider/nkd.yaml"
 ID = "h3_nkd_steering.nkd"
+ACTION = "h3_nkd_steering.media_curve"
+VIBECOMFY = H3.parent / "vibecomfy"
 POINT = "h3_av.provider"
 PIN = "c157722a2b484d80dee6b6d3f166c90d9ec197b8"
 NODE_REPO = "https://github.com/Nekodificador/ComfyUI-NKD-Basic-Tools.git"
@@ -42,13 +46,15 @@ def _manifest(root=PACK):
 def test_fixture_is_exact_independent_source_metadata():
     receipt = json.loads((FIXTURE / "source.json").read_text())
     assert receipt["repository"] == "banodoco/poms_packs"
-    assert receipt["commit"] == "601ae1a2ea19079191c410085f6b4fa1af403a9e"
+    assert receipt["commit"] == "fb65468aaff918b06f45254ec78b8c71ff3580b2"
     assert receipt["subpath"] == PACK.name
     assert {str(p.relative_to(PACK)) for p in PACK.rglob("*") if p.is_file()} == set(receipt["blobs"])
     for relative, expected in receipt["blobs"].items():
         data = (PACK / relative).read_bytes()
         assert hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest() == expected
-    assert not list(PACK.rglob("*.py"))
+    assert {p.relative_to(PACK).as_posix() for p in PACK.rglob("*.py")} == {
+        "__init__.py", "media_curve.py", "test_media_curve.py",
+    }
 
 
 def test_manifest_and_import_checks_use_real_package():
@@ -56,21 +62,40 @@ def test_manifest_and_import_checks_use_real_package():
     raw = _manifest()
     assert pack.id == "h3_nkd_steering"
     assert pack.install_tier == "default"
-    assert pack.dependencies["packs"] == ["h3_av"]
-    assert not pack.permissions
-    assert not pack.actions
+    assert pack.dependencies["packs"] == ["h3_av", "vibecomfy"]
+    assert pack.dependencies["python_requirements"] == ["vibecomfy"]
+    assert [permission.to_dict() for permission in pack.permissions] == [{
+        "id": "subprocess",
+        "reason": "Use local FFmpeg to bound video input and convert the settled lossless audio result to PCM WAV.",
+    }]
+    assert {f"{pack.id}.{name}" for name in pack.actions} == {ACTION}
     assert "h3_nkd_steering" not in yaml.safe_load((H3 / "pack.yaml").read_text())["dependencies"]["packs"]
-    violations = check_pack_imports(PACK, contract=ImportContract(), manifest=raw)
+    contract = ImportContract(
+        facade_exports=frozenset(pack_api.__all__), facade_version=VERSION,
+        sdk_names=frozenset(sdk.__all__), core_pack_apis={"vibecomfy": "astrid.packs.vibecomfy.api"},
+    )
+    violations = check_pack_imports(PACK, contract=contract, manifest=raw)
     assert violations == []
     facts = {"id": pack.id, "canonical_root": str(PACK), "dependencies": raw["dependencies"]}
     kwargs = dict(mode="inventory", manifest=raw, candidate=facts, core_api=VERSION,
-                  release_pins={}, python_packages={}, import_violations=violations)
+                  release_pins={}, python_packages={"vibecomfy": version("vibecomfy")},
+                  import_violations=violations)
     owner = {"id": "h3_av", "dependencies": {"packs": []}}
-    assert validate_pack(selected={"h3_av": owner}, **kwargs)["ok"]
-    missing = validate_pack(selected={}, **kwargs)
+    vibe_raw = _manifest(VIBECOMFY)
+    vibe = {"id": "vibecomfy", "canonical_root": str(VIBECOMFY),
+            "dependencies": vibe_raw.get("dependencies", {"packs": []})}
+    selected = {"h3_av": owner, "vibecomfy": vibe}
+    assert validate_pack(selected=selected, **kwargs)["ok"]
+    missing = validate_pack(selected={"vibecomfy": vibe}, **kwargs)
     assert not missing["ok"] and missing["code"] == "missing_dep"
-    incompatible = validate_pack(selected={"h3_av": owner}, **{**kwargs, "manifest": {**raw, "pack_api": "99.0"}})
+    incompatible = validate_pack(selected=selected, **{**kwargs, "manifest": {**raw, "pack_api": "99.0"}})
     assert not incompatible["ok"] and incompatible["code"] == "api_major"
+    # The dependency's own pack API is checked by the same validator, not
+    # inferred from the Python distribution's version or the consumer's API.
+    incompatible_vibe = validate_pack(selected={"h3_av": owner}, **{
+        **kwargs, "candidate": vibe, "manifest": {**vibe_raw, "pack_api": "99.0"},
+    })
+    assert not incompatible_vibe["ok"] and incompatible_vibe["code"] == "api_major"
 
 
 def test_exact_node_declaration_and_schema_reference_without_capture():
@@ -83,7 +108,7 @@ def test_exact_node_declaration_and_schema_reference_without_capture():
         "pack_slug": "ComfyUI-NKD-Basic-Tools", "git_commit": PIN, "classes": CLASSES,
     }
     assert sidecar["nodes"] == [{"repository": NODE_REPO, "commit": PIN, "classes": CLASSES}]
-    assert sidecar["actions"] == [] and sidecar["capabilities"] == {} and sidecar["sockets"] == []
+    assert sidecar["actions"] == [ACTION] and sidecar["capabilities"] == {} and sidecar["sockets"] == []
     assert sidecar["effects"] == "none" and "entry" not in sidecar
     assert (PACK / sidecar["templates"][0]).is_file()
     assert (PACK / sidecar["skill_section"].split("#")[0]).is_file()
@@ -132,13 +157,13 @@ def test_registry_resolves_metadata_only_and_native_snapshot_stays_unchanged(tmp
                                  discover=lambda **kwargs: records).load()
     found = registry.resolve(POINT, ID)
     assert found.id == ID and found.pack == external.id and found.api == 1
-    assert found.entry is None and found.fields["actions"] == []
+    assert found.entry is None and found.fields["actions"] == [ACTION]
     provider = ProviderContribution(found.id, found.api,
         {"pack": found.pack, "version": found.version, "digest": found.digest}, found.fields)
     limits = {"prompt": {"status": "compiles", "node_requirements": [],
                          "footprint": {"writes": [], "requirements": [], "refuses": [], "cost": 0}}}
     base = assemble_snapshot(limits, used_kinds=["prompt"])
-    present = assemble_snapshot(limits, [provider], used_kinds=["prompt"])
+    present = assemble_snapshot(limits, [provider], used_kinds=["prompt"], admitted_actions=(ACTION,))
     for key in ("capabilities", "selected", "requirements", "node_requirements", "cost", "footprints"):
         assert present.document[key] == base.document[key]
     assert present.document["node_requirements"] == ()
@@ -178,7 +203,7 @@ def test_normal_discovery_admits_package_metadata_and_quarantines_incompatible_a
     inventory = {item.id: item for item in discover()}
     assert {"h3_av", "h3_nkd_steering"} <= set(inventory)
     assert inventory["h3_nkd_steering"].pack_dir == installed
-    assert inventory["h3_nkd_steering"].pack.actions == {}
+    assert {f"{PACK.name}.{name}" for name in inventory[PACK.name].pack.actions} == {ACTION}
     roots = [Root("built-in", H3.parent, True, "source tree"),
              Root("installed", collection, True, "isolated collection")]
     registry = ExtensionRegistry(roots=roots, sdk_root=tmp_path / "sdk", discover=discover).load()

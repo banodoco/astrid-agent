@@ -1,14 +1,16 @@
 ---
 name: h3_nkd_steering
-description: Identify the independently pinned NKD steering provider and its availability for H3.
+description: Prepare ordinary audio guides through the independently pinned NKD Event Curve node.
 ---
 
 # H3 NKD steering
 
 ## Availability
 
-This companion carries metadata for NKD Basic Tools, not an executable action. Its H3 provider point is version 1. H3 remains usable when this companion is absent or removed. No native H3 graph needs NKD merely because the companion is present.
+Discover `h3_nkd_steering.media_curve` through the ordinary pack action inventory. Its absence does not prevent native H3 jobs. The companion provides no new H3 lever or socket lowering. The pinned external source and GPL-3.0 license are in [node-source.json](../node-source.json). Only an admitted ComfyUI worker with the exact source may run the graph; this pack does not install or activate it on discovery.
 
-The external ComfyUI node repository is [NKD Basic Tools](https://github.com/Nekodificador/ComfyUI-NKD-Basic-Tools/tree/c157722a2b484d80dee6b6d3f166c90d9ec197b8), at commit `c157722a2b484d80dee6b6d3f166c90d9ec197b8`, under GPL-3.0. See [the node declaration](../node-source.json) for the exact identity and object-info lookup. No upstream node code is included. This pack neither downloads nor activates the nodes; schema identity is not evidence that a worker has the nodes installed.
+The action takes `mode` (P, F, M, B, U or W), `length` in seconds, optional `fps` (24 by default), `offset` and `strength`, and exactly one managed file input: `points` (JSON normalized [x,y] pairs with optional corner boolean), `from_audio` (loudness) or `from_video` (motion). Length must fit the frame grid. The upstream offset is in cycles and is ignored for custom or source-derived curves; it is not H3's denoising phase.
 
-The Event Curve node makes a soft timing cue, not spoken words or a transcript. MiniMax Guides schedules conditioning during denoising; that clock differs from clip time. No curve tool or custom guide lowering is exposed by this release. Use ordinary H3 capabilities for supported jobs; do not request the future NKD action until it actually ships and is admitted. See [the availability example](templates/nkd-availability.md).
+Invoke the action through the ordinary Runtime/SDK action path with a child-delegation policy admitting the exact `vibecomfy.run` capability digest on its selected CPU ComfyUI target and enough bounded derived-file capacity for the authored bundle and media archive. An existing admitted loopback CPU endpoint can be passed as `comfy_url`. No GPU model is loaded by the graph. The action settles `curve.wav` and `curve.provenance.json`; the former is a regular managed audio asset. The generic action route is used rather than adding an NKD-specific core CLI command.
+
+Use the WAV at frame 0 as an ordinary `role: guide`, `modality: audio` item; choose a denoising `phase` on that H3 request, independently of curve offset. The cue can bias timing but does not guarantee words, onset or exactness. See [the example](templates/nkd-availability.md).

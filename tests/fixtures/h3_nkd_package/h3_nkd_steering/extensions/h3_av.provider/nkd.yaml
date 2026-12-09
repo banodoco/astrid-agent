@@ -1,7 +1,7 @@
 {
   "api": 1,
-  "summary": "Pinned NKD node provider metadata for H3; no executable action or lowering is shipped.",
-  "example": "Inspect the NKD source and availability before choosing a future steering tool.",
+  "summary": "Pinned NKD source and standalone Event Curve audio action; no H3 graph lowering.",
+  "example": "Create a curve WAV and use it as an ordinary H3 audio guide at frame zero.",
   "version": "0.1.0",
   "effects": "none",
   "sockets": [],
@@ -29,11 +29,13 @@
   },
   "dependencies": [],
   "capabilities": {},
-  "actions": [],
+  "actions": [
+    "h3_nkd_steering.media_curve"
+  ],
   "intent": {
-    "line": "Identify the optional pinned NKD steering node provider.",
-    "choose_when": "Checking which source would supply event-curve and MiniMax guide tools.",
-    "gives_up": "No runnable action, guide lowering, node installation, or quality guarantee in this release."
+    "line": "Prepare an ordinary Event Curve timing audio guide.",
+    "choose_when": "Draw timing points or derive a cue from managed audio or video.",
+    "gives_up": "No new lever, node installation, exact timing guarantee or automatic H3 graph dependency."
   },
   "templates": [
     "docs/templates/nkd-availability.md"
