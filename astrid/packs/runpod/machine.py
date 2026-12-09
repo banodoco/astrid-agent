@@ -462,19 +462,34 @@ def generation_command(entry: str | None, remote_root: str, *, mode: str | None,
 def finish_command(remote_root: str, *, python: str = f"{POD_VENV}/bin/python") -> str:
     """Best-effort declaration, collection and transfer manifest for pod job logs."""
     from astrid.core._shared import run_logs
+    from .remote_placement import _MANIFEST_SCRIPT
 
-    source = shlex.quote(Path(run_logs.__file__).read_text(encoding="utf-8"))
+    source = Path(run_logs.__file__).read_text(encoding="utf-8")
     interpreter = shlex.quote(python)
     out = f"{remote_root}/out"
     jobdir = '"$(dirname "$0")"'
-    commands = [
-        f"{interpreter} -c {source} declare {shlex.quote(out)} --name job.stdout --role stdout --path {jobdir}/stdout",
-        f"{interpreter} -c {source} declare {shlex.quote(out)} --name job.stderr --role stderr --path {jobdir}/stderr",
-        f"{interpreter} -c {source} declare {shlex.quote(out)} --name generation.stdout --role stdout --path {shlex.quote(f'{remote_root}/result.json')}",
-        f"{interpreter} -c {source} collect {shlex.quote(out)}",
-        f"{manifest_command(f'{out}/logs', interpreter)} | sed 's/^{MANIFEST_MARK}/LOGS_MANIFEST_SHA256=/'",
-    ]
-    return "( " + "; ".join(commands) + " ) 2>/dev/null || true"
+    program = (
+        "import sys, types\n"
+        "logs = types.ModuleType('_astrid_run_logs')\n"
+        "sys.modules[logs.__name__] = logs\n"
+        f"exec({source!r}, logs.__dict__)\n"
+        "out, jobdir, result = sys.argv[1:]\n"
+        "commands = [\n"
+        "    ['declare', out, '--name', 'job.stdout', '--role', 'stdout', '--path', jobdir + '/stdout'],\n"
+        "    ['declare', out, '--name', 'job.stderr', '--role', 'stderr', '--path', jobdir + '/stderr'],\n"
+        "    ['declare', out, '--name', 'generation.stdout', '--role', 'stdout', '--path', result],\n"
+        "    ['collect', out],\n"
+        "]\n"
+        "for command in commands:\n"
+        "    try:\n"
+        "        logs.main(command)\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "sys.argv = [sys.argv[0], out + '/logs']\n"
+        f"exec({_MANIFEST_SCRIPT.replace(MANIFEST_MARK, LOGS_MANIFEST_MARK)!r}, {{}})\n"
+    )
+    return (f"( {interpreter} -c {shlex.quote(program)} {shlex.quote(out)} {jobdir} "
+            f"{shlex.quote(f'{remote_root}/result.json')} ) 2>/dev/null || true")
 
 
 LOGS_MANIFEST_MARK = "LOGS_MANIFEST_SHA256="
