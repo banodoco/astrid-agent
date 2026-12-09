@@ -762,6 +762,9 @@ class Timeline(Checkout):
                 self._append([{'schema_version': 1, 'op': 'track.create', 'version': '1',
                                'select': owner, 'args': {'row': {'id': lane, 'kind': 'audio' if kind == 'audio' else 'visual', 'label': lane}}}],
                              label="Create shot media track", capture=True)
+                if kind != 'audio':
+                    # track.create appends at the bottom; media added to it would hide under the shot's picture.
+                    self._place_new_shot_track_on_top(shot.shot_id, lane)
             verified = {**copy.deepcopy(verified), "object_id": pin["object_id"],
                         "pin": {"media_id": pin["object_id"], "content_digest": pin["object_id"]}}
             media_inputs = [*self._verified_media]
