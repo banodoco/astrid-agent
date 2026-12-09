@@ -1971,6 +1971,12 @@ def test_real_cli_git_child_receives_only_declared_environment(
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/tmp/ambient-global-config")
     monkeypatch.setenv("GIT_TERMINAL_PROMPT", "1")
     monkeypatch.setenv("ASTRID_TEST_PARENT_SECRET", "must-not-reach-child")
+    # Network transport settings are the one deliberate pass-through (a proxy or a
+    # private CA is the only way out on many hosts); start from a known set of them.
+    for name in install_module._TRANSPORT_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example.test:3128")
     monkeypatch.setattr("builtins.input", lambda _prompt: "yes")
 
     assert packs_cli_main(["update", "--source", repo.bare.as_uri(), "--revision", repo.commit,
@@ -1979,11 +1985,13 @@ def test_real_cli_git_child_receives_only_declared_environment(
     assert seen
     for command, env in seen:
         assert env is not None
-        # Exactly the declared keys: nothing from the parent, including GIT_*, HOME,
-        # proxy variables and SSH_AUTH_SOCK, reaches the git child.
+        # Exactly the declared keys plus the proxy: nothing else from the parent,
+        # including GIT_*, HOME and SSH_AUTH_SOCK, reaches the git child.
         assert set(env) == {"PATH", "HOME", "LC_ALL", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL",
-                            "GIT_TERMINAL_PROMPT", "GIT_ASKPASS", "GIT_NO_REPLACE_OBJECTS", "GIT_SSH_COMMAND"}
-        for leaked in ("GIT_CONFIG", "ASTRID_TEST_PARENT_SECRET", "HTTPS_PROXY", "HTTP_PROXY",
+                            "GIT_TERMINAL_PROMPT", "GIT_ASKPASS", "GIT_NO_REPLACE_OBJECTS", "GIT_SSH_COMMAND",
+                            "HTTPS_PROXY"}
+        assert env["HTTPS_PROXY"] == "http://proxy.example.test:3128"
+        for leaked in ("GIT_CONFIG", "ASTRID_TEST_PARENT_SECRET", "HTTP_PROXY",
                        "SSH_AUTH_SOCK", "USERPROFILE", "TEMP", "TMP"):
             assert leaked not in env
         # The child's PATH is the filtered resolver PATH: absolute entries only.
