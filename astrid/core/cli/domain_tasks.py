@@ -235,7 +235,37 @@ def _cmd_show(parsed: argparse.Namespace) -> int:
         stuck = result.data.get('stuck')
         if isinstance(stuck, Mapping) and isinstance(stuck.get('hint'), str):
             print(stuck['hint'])
+        if result.data.get('state') == 'failed' or result.data.get('status') == 'failed':
+            for line in _failure_reason_lines(task_id):
+                print(line)
     return code
+
+
+def _failure_reason_lines(task_id: str) -> list[str]:
+    """The local generation failure receipt's reason for a failed task, if one was collected.
+
+    The Runtime's task read model carries only the terminal state; the cause a
+    machine reported is kept in the Agent's failure receipt. Reads that file
+    only, and stays silent when there is none or it cannot be read.
+    """
+    try:
+        from astrid.core._shared.log_redaction import redact_log
+        from astrid.packs.runpod import failure_receipt
+
+        path = failure_receipt.find_receipt(task_id)
+        if path is None:
+            return []
+        receipt = json.loads(path.read_text(encoding="utf-8"))
+        cause = receipt.get("cause") if isinstance(receipt, Mapping) else None
+        message = cause.get("issue_message") if isinstance(cause, Mapping) else None
+        if not isinstance(message, str) or not message.strip():
+            message = receipt.get("message") if isinstance(receipt, Mapping) else None
+        if not isinstance(message, str) or not message.strip():
+            return []
+        return [redact_log(f"reason: {message.strip()}"),
+                f"details: astrid generate failure {task_id} --logs"]
+    except Exception:  # noqa: BLE001 - the task view itself has already been printed
+        return []
 
 
 def _cmd_cancel(parsed: argparse.Namespace) -> int:
