@@ -589,6 +589,9 @@ def test_forced_update_restages_damaged_agent_and_tools_from_fresh_candidate(
     backend.service.login_service_exists = lambda: False
     backend.source_checkout_ownership = lambda *_args: False
     backend.preflight_stop = lambda *_args: None
+    # The workspace backup that a direct update reserves space for is sized by walking the
+    # realm root, so the retained realm has to exist on disk as it would on a real install.
+    (data / "realm").mkdir()
     backend.workspace = lambda *_args: {"realm_id": "retained-realm", "realm_root": str(data / "realm")}
     backend.has_workspace = lambda _data: True
     calls = {name: [] for name in ("validate", "stop", "backup", "upgrade", "register", "start", "verify", "finish")}
