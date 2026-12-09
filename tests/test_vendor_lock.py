@@ -73,7 +73,7 @@ def test_one_root_lock_covers_all_known_runtime_paths() -> None:
         )],
     }
     bundle = json.loads(LOCK.read_text())
-    assert bundle["source_commit"] == "3e95cac2d66319f1c9ee8248a0d61f1f1302c8b2"
+    assert bundle["source_commit"] == "b4dd6a6ebbd84aecdee01087ab60f798c67de0e7"
     assert set(bundle["files"]) == expected
     # Timeline commit types are now part of the exact published producer.
     assert (ROOT / "astrid_runtime_client/timeline_commit_types.py").is_file()
