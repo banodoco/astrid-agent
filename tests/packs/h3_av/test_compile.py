@@ -32,8 +32,11 @@ def _request(prompt: str = PROMPT):
 
 
 def test_compile_freezes_bundle_and_is_deterministic(tmp_path: Path) -> None:
+    from tests.packs.h3_av.test_real_media_preflight import _ffmpeg
+
     source = tmp_path / "source.mp4"
-    source.write_bytes(b"fixture-video")
+    _ffmpeg("-f", "lavfi", "-i", "color=c=blue:s=1024x576:r=24",
+            "-frames:v", "96", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-an", str(source))
     request = _request()
     preparation = prepare_request(request, asset_map={"source": str(source)})
 

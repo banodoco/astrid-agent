@@ -128,6 +128,33 @@ def _backend_config(
     return config
 
 
+def _with_element_pass_config(
+    config: dict[str, dict[str, Any]], timeline_path: Path
+) -> dict[str, dict[str, Any]]:
+    """Hand FFmpeg the Remotion settings its element pass renders element clips with.
+
+    A backend sees only its own configuration namespace, so the host's
+    Remotion project and theme travel inside ``rendering.ffmpeg``.  Only a
+    timeline with element clips gets them.
+    """
+    from astrid.packs.rendering.rendering.renderers.ffmpeg.support import element_clips
+
+    remotion = {
+        key: value
+        for key, value in config.get("rendering.remotion", {}).items()
+        if key in {"project_dir", "theme_path", "min_free_gb"} and value is not None
+    }
+    if not remotion:
+        return config
+    try:
+        timeline = json.loads(Path(timeline_path).expanduser().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return config
+    if not isinstance(timeline, Mapping) or not element_clips(timeline):
+        return config
+    return {**config, "rendering.ffmpeg": {**config.get("rendering.ffmpeg", {}), "remotion": remotion}}
+
+
 def _parse_backend_config(value: str | None) -> dict[str, dict[str, Any]]:
     """Parse the ``--backend-config`` CLI payload (JSON or Python literal)."""
     if value is None or value == "":
@@ -485,6 +512,8 @@ def render(
             overlaid = dict(existing)
             overlaid.update({k: v for k, v in value.items() if v is not None})
             config[str(key)] = overlaid
+    if selector == "rendering.ffmpeg":
+        config = _with_element_pass_config(config, Path(timeline_path))
     request = RenderRequest.from_dict(
         {
             "schema_version": RENDER_SCHEMA_VERSION,

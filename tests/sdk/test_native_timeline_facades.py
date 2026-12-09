@@ -371,12 +371,12 @@ def test_remote_visualize_creates_runtime_owned_view_without_executor() -> None:
     assert isinstance(result, DomainResult)
     assert not result.ok
     assert result.error.code == "render_required"
-    assert result.error.details["input_only_available"] is True
-    assert result.error.details["next_actions"]
+    assert result.error.details["timeline_id"] == "tl-1"
+    assert "input_only_available" not in result.error.details
     assert transport.view_calls == []
 
 
-def test_remote_visualize_default_requests_composed_output_with_input_lanes() -> None:
+def test_remote_visualize_default_requests_composed_capture_without_implicit_components() -> None:
     transport = _SelectedNativeTransport()
     calls = []
 
@@ -392,7 +392,9 @@ def test_remote_visualize_default_requests_composed_output_with_input_lanes() ->
     assert calls[0][0] == "rendering.timeline_visualize"
     inputs = calls[0][1]["inputs"]
     assert inputs["composed_capture"] is True
-    assert inputs["show"] == ["output", "inputs", "text", "audio"]
+    # The single page design carries no implicit paired input lanes; callers
+    # opt into information strips with show/hide.
+    assert "show" not in inputs
     assert inputs["every_frames"] == 6
 
 
@@ -444,18 +446,6 @@ def test_native_visualize_rejects_arbitrary_output_path() -> None:
     assert result.error.code == "validation_error"
 
 
-def test_inputs_mode_never_reads_render_history() -> None:
-    transport = _NativeTransport()
-    result = RemoteTimelines(transport).visualize(
-        "project-1", "main", mode="inputs", occurrence="occ-1"
-    )
-    assert result.ok
-    assert result.data["evidence_kind"] == "declared_inputs"
-    # _NativeTransport intentionally has no list_project_runs method.  The
-    # render-free input route must still work on that minimal native surface.
-    assert transport.view_calls
-
-
 def test_inputs_mode_reuses_exact_key_and_options_for_a_transport_retry() -> None:
     transport = _NativeTransport()
     timelines = RemoteTimelines(transport)
@@ -483,41 +473,6 @@ def test_inputs_mode_reuses_exact_key_and_options_for_a_transport_retry() -> Non
     ]
 
 
-def test_inputs_mode_allocates_a_fresh_key_for_a_new_head_request() -> None:
-    transport = _NativeTransport()
-    timelines = RemoteTimelines(transport)
-
-    first = timelines.visualize("project-1", "main", mode="inputs")
-    refreshed = timelines.visualize("project-1", "main", mode="inputs")
-
-    assert first.ok and refreshed.ok
-    assert first.idempotency_key
-    assert refreshed.idempotency_key
-    assert first.idempotency_key != refreshed.idempotency_key
-    assert transport.view_calls[0][2] == transport.view_calls[1][2]
-    assert transport.view_calls[0][3] == first.idempotency_key
-    assert transport.view_calls[1][3] == refreshed.idempotency_key
-
-
-def test_inputs_mode_surfaces_read_only_refusal_before_view_write() -> None:
-    class ReadOnlyTransport(_NativeTransport):
-        def create_timeline_view(self, *args, **kwargs):  # noqa: ANN002, ANN003
-            raise WorkspaceClientError(
-                401,
-                "forbidden",
-                "projects:write is required to create a timeline view",
-                {"required_scope": "projects:write"},
-            )
-
-    result = RemoteTimelines(ReadOnlyTransport()).visualize(
-        "project-1", "main", mode="inputs"
-    )
-
-    assert not result.ok
-    assert result.error.code == "forbidden"
-    assert result.error.details == {"required_scope": "projects:write"}
-
-
 def test_composed_mode_fails_closed_when_no_exact_render_reader_exists() -> None:
     result = RemoteTimelines(_NativeTransport()).visualize(
         "project-1", "main", mode="composed", occurrence="occ-1"
@@ -526,7 +481,18 @@ def test_composed_mode_fails_closed_when_no_exact_render_reader_exists() -> None
     assert not result.ok
     assert result.error.code == "render_required"
     assert result.error.details["timeline_id"] == "tl-1"
-    assert result.error.details["next_actions"]
+
+
+def test_render_free_inputs_mode_is_removed() -> None:
+    transport = _NativeTransport()
+    result = RemoteTimelines(transport).visualize(
+        "project-1", "main", mode="inputs", occurrence="occ-1"
+    )
+    assert isinstance(result, DomainResult)
+    assert not result.ok
+    assert result.error.code == "validation_error"
+    assert result.error.details == {"field": "mode"}
+    assert transport.view_calls == []
 
 
 @pytest.mark.parametrize("mode", ["auto", "composed"])

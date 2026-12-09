@@ -19,33 +19,18 @@ def parser():
 @pytest.mark.parametrize(
     "argv",
     [
+        ["visualize", "main", "--project", "demo"],
+        ["visualize", "main", "--project", "demo", "--preset", "scan", "--range", "0..4", "--every", "0.5"],
         [
             "visualize",
             "main",
             "--project",
             "demo",
-            "--view",
-            "filmstrip",
-            "--render-run",
-            "latest",
-            "--every",
-            "0.5",
-            "--include-media",
-        ],
-        [
-            "visualize",
-            "main",
-            "--project",
-            "demo",
-            "--view",
-            "filmstrip",
-            "--render-run",
-            "run-123",
             "--range",
             "10..20",
             "--every-frames",
             "6",
-            "--resolution",
+            "--size",
             "320x180",
         ],
     ],
@@ -55,17 +40,30 @@ def test_documented_visualize_commands_parse(parser, argv):
     assert parsed.handler.__name__ == "_cmd_visualize"
 
 
-def test_visualize_help_exposes_managed_render_provenance(parser):
+def test_visualize_help_exposes_the_single_page_presets(parser):
     help_text = " ".join(
         parser._subparsers._group_actions[0].choices["visualize"].format_help().split()
     )
-    assert "--render-run" in help_text
-    assert "latest" in help_text
-    assert "only view" in help_text
     assert "structure" not in help_text
-    # --preset names intents (overview/scan/motion/beat/frame/cut/compare), not the removed structural presets
-    assert "--preset {overview,scan,motion,beat,frame,cut,compare}" in help_text
-    assert "--resolution" in help_text
+    # --preset names intents (overview/scan/motion/beat/frame/cut/compare/diff), not the removed structural presets
+    assert "--preset {overview,scan,motion,beat,frame,cut,compare,diff}" in help_text
+    assert "--size" in help_text
+    # the paired filmstrip and its render-provenance, input-lane and view-selection flags are retired
+    for retired in ("--view", "--mode", "--render-run", "--resolution", "--include-media", "--page-size",
+                    "--sample", "--track", "--overlay", "Rendered paired filmstrip"):
+        assert retired not in help_text.replace("--render-every", ""), retired
+
+
+@pytest.mark.parametrize(
+    "flag",
+    ["--view", "--mode", "--render-run", "--resolution", "--include-media", "--page-size", "--sample",
+     "--track", "--overlay", "--include-cuts"],
+)
+def test_retired_paired_filmstrip_flags_are_not_public_cli_routes(parser, flag):
+    visualize = parser._subparsers._group_actions[0].choices["visualize"]
+    assert flag not in visualize._option_string_actions
+    with pytest.raises(SystemExit):
+        parser.parse_args(["visualize", "main", "--project", "demo", flag, "value"])
 
 
 def test_visualize_default_view_follows_the_window(parser):
@@ -81,13 +79,10 @@ def test_visualize_default_view_follows_the_window(parser):
     assert resolved("--at", "7.2") == ("motion", "frame")
     assert resolved("--at", "7.2", "--preset", "motion") == ("motion", "motion")
     assert resolved("--cut", "17") == ("motion", "cut")
-    assert resolved("--range", "5..10", "--show", "inputs") == ("filmstrip", None)
+    # information strips no longer switch to a paired filmstrip: the window decides the page
+    assert resolved("--range", "5..10", "--show", "tracks") == ("motion", "scan")
     assert resolved("--preset", "overview") == ("contact", "overview")
-    help_text = " ".join(
-        parser._subparsers._group_actions[0].choices["visualize"].format_help().split()
-    )
-    assert "Rendered paired filmstrip" in help_text
-    assert "synchronized inputs" in help_text
+    assert resolved("--preset", "diff") == ("diff", "diff")
 
 
 def test_structural_view_is_not_a_public_cli_route(parser):

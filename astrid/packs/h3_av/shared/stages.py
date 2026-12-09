@@ -239,12 +239,36 @@ def _resolved_job_view(preparation: Mapping[str, Any], compilation: Mapping[str,
     compiled_references = compilation.get("capabilities", {}).get("conditioning", [])
     conditioning = {row["occurrence"]: row for row in job.get("conditioning", [])}
     references = []
+    tag_bindings = []
     for reference in compiled_references:
         row = deepcopy(reference)
         declared = conditioning.get(row.get("occurrence"), {})
         row["purpose"] = declared.get("use", "conditioning")
         row["mechanism"] = "reference_slot"
+        if "for" in declared:
+            row["for"] = declared["for"]
         references.append(row)
+        binding = row.get("input_binding")
+        if not isinstance(binding, Mapping) or "tag" not in row:
+            continue  # a compiled row without a bound input reports no tag binding
+        tag_bindings.append({"tag": row["tag"], "occurrence": row["occurrence"],
+                             "modality": row["modality"], "soundtrack": False,
+                             "port": binding["port"], "for": declared.get("for")})
+        if "soundtrack" in binding:
+            soundtrack = binding["soundtrack"]
+            tag_bindings.append({"tag": soundtrack["tag"], "occurrence": row["occurrence"],
+                                 "modality": "audio", "soundtrack": True,
+                                 "port": soundtrack["port"], "for": declared.get("for")})
+    # The captured continuation reference workflow has two image slots.
+    # Its compiler binds both, duplicating the first when only one is supplied.
+    # Unlike the native builder it does not emit a conditioning row list.
+    workflow_inputs = compilation.get("workflow_inputs", {})
+    if isinstance(continuation, Mapping) and "reference_0" in workflow_inputs and "reference_1" in workflow_inputs:
+        images = [row for row in job["conditioning"] if row["modality"] == "image"]
+        for index, declared in enumerate((images[0], images[-1])):
+            tag_bindings.append({"tag": f"<Picture {index + 1}>", "occurrence": declared["occurrence"],
+                                 "modality": "image", "soundtrack": False,
+                                 "port": f"ref_images.ref_image_{index}", "for": declared.get("for")})
     from .contributions import selected_provider_metadata, snapshot_from_job
     snapshot = snapshot_from_job(job)
     requested_grants = []
@@ -268,6 +292,8 @@ def _resolved_job_view(preparation: Mapping[str, Any], compilation: Mapping[str,
         "delivered_frame_count": frames,
         "references": deepcopy(references),
         "prompt": compilation.get("workflow_inputs", {}).get("prompt", job["prompt"]),
+        "tag_bindings": tag_bindings,
+        "character_binding": {"status": "soft", "description": "Intended labels are reported from occurrence metadata; use prompt text, not routing."},
         "request_digest": preparation["intent_digest"],
         "job_digest": preparation["job_digest"],
         "compilation_digest": compilation["compilation_digest"],
@@ -276,6 +302,16 @@ def _resolved_job_view(preparation: Mapping[str, Any], compilation: Mapping[str,
         "provider_requirements": snapshot.as_dict()["node_requirements"],
         "provider_model_requirements": snapshot.as_dict()["model_requirements"],
     }
+    if isinstance(job["prompt"], list):
+        view["prompt_timing"] = {"status": "soft", "interval_units": "frames",
+                                 "interval_semantics": "half_open", "fps": job["canvas"]["fps"],
+                                 "segments": deepcopy(job["prompt"]),
+                                 "description": "Shot starts are prompt text; end frames do not impose hard isolation."}
+    if job.get("guides"):
+        view["guides"] = deepcopy(job["guides"])
+    stills = [deepcopy(row["still"]) for row in job["placed"] if "still" in row]
+    if stills:
+        view["stills"] = stills
     if isinstance(preparation.get("resource_estimate"), Mapping):
         view["resource_estimate"] = deepcopy(preparation["resource_estimate"])
     # Project the compiler's data-only labels, not a receipt or a new trust
@@ -330,9 +366,23 @@ def load_compilation_manifest(directory: Path, *, expected_digest: str,
     return manifest
 
 
-def materialize_file_map(request: H3Request, files: Mapping[str, Any], destination: Path,
+def materialize_file_map(request: H3Request, files: Mapping[str, Any], destination: Path, *,
+                         frozen_source: Mapping[str, Any] | None = None,
                          ) -> tuple[dict[str, str], list[dict[str, Any]]]:
     """Copy exactly the request's declared assets from ``{id: path}`` into ``destination``."""
+    prepared_asset = None
+    prepared_basename = None
+    if frozen_source is not None:
+        prepared_asset = _authoritative_source_asset_id(request)
+        if prepared_asset is None or frozen_source.get("asset") != prepared_asset:
+            raise PreparationError("prepared source identity does not match the original request")
+        conform = frozen_source.get("conform")
+        output = conform.get("output") if isinstance(conform, Mapping) else None
+        # The conformer publishes one canonical file, not the archive's numbered
+        # transport locator or an arbitrary filename supplied by an envelope.
+        if not isinstance(output, Mapping) or output.get("file") != "source.mp4":
+            raise PreparationError("prepared source basename must be source.mp4")
+        prepared_basename = output["file"]
     destination = destination.resolve()
     paths: dict[str, str] = {}
     identities: list[dict[str, Any]] = []
@@ -349,7 +399,9 @@ def materialize_file_map(request: H3Request, files: Mapping[str, Any], destinati
         source = Path(value).expanduser().resolve(strict=True)
         if not source.is_file():
             raise PreparationError(f"asset {asset_id!r} is not a regular file: {source}")
-        member = f"assets/{hashlib.sha256(asset_id.encode()).hexdigest()[:16]}{source.suffix}"
+        basename = (prepared_basename if asset_id == prepared_asset
+                    else f"{hashlib.sha256(asset_id.encode()).hexdigest()[:16]}{source.suffix}")
+        member = f"assets/{basename}"
         target = (destination / member).resolve()
         if not target.is_relative_to(destination):
             raise PreparationError("asset member escapes its attempt directory")
@@ -391,7 +443,8 @@ def compile_stages(request: H3Request, files: Mapping[str, Any], destination: Pa
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise PreparationError("output directory already exists for a different or unsealed build") from exc
         preparation_dir = Path(tempfile.mkdtemp(prefix="preparation-", dir=destination))
-    paths, identities = materialize_file_map(request, files, destination / "assets")
+    paths, identities = materialize_file_map(request, files, destination / "assets",
+                                             frozen_source=frozen_source)
     preparation = prepare_request(request, asset_map=paths, out_dir=preparation_dir, frozen_source=frozen_source,
                                   provider_inputs=provider_inputs)
     paths = {str(item["asset"]): str(item["path"]) for item in preparation["assets"]}
