@@ -152,11 +152,13 @@ def test_text_only_change_rerenders_no_element_window(pack, tmp_path, remotion_r
         "cold_windows": [{**row, "cache_key": row["cache_key"][:12]} for row in cold_windows],
         "cached_windows": [{**row, "cache_key": row["cache_key"][:12]} for row in cached_windows],
     }
-    target = os.environ.get("CR9_EVIDENCE_JSON")
-    if target:
-        path = Path(target)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(evidence, indent=2, sort_keys=True) + "\n")
+    target = Path(os.environ.get("CR9_EVIDENCE_JSON") or EVIDENCE)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(evidence, indent=2, sort_keys=True) + "\n"
+    target.write_text(payload, encoding="utf-8")
+    # Lanes retains passing-test stdout with -rA; expose the measured record
+    # there so it can be recovered after the disposable runner exits.
+    print(f"CR9_EVIDENCE_JSON_BEGIN\n{payload}CR9_EVIDENCE_JSON_END")
     assert subprocess.run(["ffmpeg", "-version"], capture_output=True).returncode == 0
 
 
