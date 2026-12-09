@@ -126,7 +126,10 @@ def _cpu_server(engine, root):
              "--disable-all-custom-nodes", "--whitelist-custom-nodes", node.name,
              "--database-url", "sqlite:///:memory:"],
             cwd=engine, stdout=stream, stderr=subprocess.STDOUT,
-            env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "PYTHONDONTWRITEBYTECODE": "1"},
+            # PYTHONSAFEPATH remains enabled: explicitly select the verified
+            # checkout, rather than relying on implicit script-directory imports.
+            env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "PYTHONDONTWRITEBYTECODE": "1",
+                 "PYTHONPATH": os.pathsep.join((str(engine), os.environ["ASTRID_VIBECOMFY_CHECKOUT"]))},
         )
         try:
             deadline = time.monotonic() + 120
