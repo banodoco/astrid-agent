@@ -112,6 +112,10 @@ _ASTRID_PROPAGATED_ENV = frozenset(
         TASK_ITERATION_ENV,
         PACKS_PATH_ENV,
         ASTRID_NODE_EXECUTABLE,
+        # The astrid_video pack runs ``node --experimental-strip-types`` and needs
+        # Node >=22.6, while the install bundles Node 20; this is the host's path
+        # to a suitable Node, a non-secret executable path like the one above.
+        "ASTRID_VIDEO_NODE",
         ASTRID_REMOTION_VALIDATION_PATH,
         ASTRID_REMOTION_VALIDATION_SHA256,
         ASTRID_REMOTION_VALIDATION_LAUNCH,

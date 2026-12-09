@@ -140,3 +140,13 @@ def test_explicit_selected_pack_path_overrides_parent_without_overriding_invaria
 
     with pytest.raises(subprocess_env.SubprocessEnvPolicyError, match="parent-owned"):
         build_child_subprocess_env(base={}, parent=parent, explicit_env={"ASTRID_HOST_EXECUTION_PROFILE": "installed"})
+
+
+def test_astrid_video_node_override_reaches_element_subprocesses() -> None:
+    env = build_child_subprocess_env(
+        base={"PATH": "/bin"},
+        parent={"ASTRID_VIDEO_NODE": "/opt/node22/bin/node", "ASTRID_UNLISTED_NODE": "/x"},
+    )
+    assert env["ASTRID_VIDEO_NODE"] == "/opt/node22/bin/node"
+    assert "ASTRID_UNLISTED_NODE" not in env
+    assert "ASTRID_VIDEO_NODE" not in build_child_subprocess_env(base={"PATH": "/bin"}, parent={})
