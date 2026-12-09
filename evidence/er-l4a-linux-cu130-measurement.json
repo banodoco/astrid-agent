@@ -167,7 +167,7 @@
         "name": "vibecomfy",
         "pin": {
           "repository": "https://github.com/banodoco/VibeComfy.git",
-          "revision": "9d176376d809e08d4208d1521c205dc69696c92f"
+          "revision": "astrid/core/generation/vibecomfy_dependency.py::VIBECOMFY_ENGINE_REVISION"
         },
         "relative_path": "runtime/vibecomfy"
       },
@@ -259,7 +259,7 @@
       "comfyui-qwentts": "d8122a8ba835b65fd65c113d2b273b1ad1579293",
       "comfyui-whisper": "006a709848259ed3d69e2f9fcfd7a75f6c860ddd",
       "h3-motion-context": "361624fb406b63eb6694442eac6c895fc1533a70",
-      "vibecomfy": "9d176376d809e08d4208d1521c205dc69696c92f",
+      "vibecomfy": "astrid/core/generation/vibecomfy_dependency.py::VIBECOMFY_ENGINE_REVISION",
       "videohelpersuite": "4ee72c065db22c9d96c2427954dc69e7b908444b"
     },
     "started_at": "2026-12-08T02:37:29.928085+00:00",
@@ -277,7 +277,7 @@
       {
         "action": "executed",
         "facts": {
-          "commit": "9d176376d809e08d4208d1521c205dc69696c92f"
+          "commit": "astrid/core/generation/vibecomfy_dependency.py::VIBECOMFY_ENGINE_REVISION"
         },
         "id": "source:vibecomfy",
         "kind": "source",
