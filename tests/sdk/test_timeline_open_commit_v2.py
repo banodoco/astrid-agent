@@ -483,6 +483,86 @@ def test_function_admission_refusal_does_not_rerun_or_save(connected, monkeypatc
     assert not json.loads(path.read_text()).get("pending_changes")
 
 
+def _reserved_id_refusal(generated, ref="parent/clip:t-a"):
+    return ApiError(409, "conflict", "created identity was already reserved", details={
+        "status": "conflict", "reason": "identity_collision", "code": "identity_collision",
+        "conflicts": [{"kind": "identity_collision", "ref": ref, "path": []}],
+        "base": copy.deepcopy(generated.head), "current": copy.deepcopy(generated.head),
+    })
+
+
+def _reserved_id_text(ref="parent/clip:t-a"):
+    return ("Clip id 't-a' was already used on this timeline (ids of removed clips stay reserved); "
+            "choose a new id or edit the existing clip.")
+
+
+def test_function_readd_of_removed_clip_id_refused_once_without_rerun(connected, monkeypatch):
+    tl = opened(connected)
+    _, generated, path = connected
+    evaluations = []
+    monkeypatch.setattr(generated, "commit_timeline",
+                        lambda *a, **k: (_ for _ in ()).throw(_reserved_id_refusal(generated)))
+
+    def edit(working):
+        evaluations.append(1)
+        working.move("parent/clip:a", 1)
+
+    with pytest.raises(CommitRefused) as caught:
+        tl.commit(edit)
+    assert not isinstance(caught.value, CommitConflict)
+    assert evaluations == [1]
+    assert str(caught.value) == _reserved_id_text()
+    assert "Someone else" not in str(caught.value)
+    assert caught.value.details["reason"] == "identity_collision"
+    assert not json.loads(path.read_text()).get("pending_changes")
+
+
+def test_function_remove_and_readd_in_one_commit_refused_once(connected, monkeypatch):
+    tl = opened(connected)
+    _, generated, path = connected
+    evaluations, sent = [], []
+
+    def refuse(*args, **kwargs):
+        sent.append(kwargs.get("idempotency_key"))
+        raise _reserved_id_refusal(generated)
+
+    monkeypatch.setattr(generated, "commit_timeline", refuse)
+
+    def edit(working):
+        evaluations.append(1)
+        working.clip("a").remove()
+        working.move("parent/clip:b", 2)
+
+    with pytest.raises(CommitRefused) as caught:
+        tl.commit(edit)
+    assert evaluations == [1] and len(sent) == 1
+    assert str(caught.value) == _reserved_id_text()
+    assert not json.loads(path.read_text()).get("pending_changes")
+
+
+def test_function_collision_with_moved_head_still_re_evaluates(connected, monkeypatch):
+    tl = opened(connected)
+    _, generated, path = connected
+    monkeypatch.setattr(commit_session, "_function_rerun_conflict", lambda *args: None)
+    evaluations = []
+
+    def refuse(*args, **kwargs):
+        advance(generated, len(evaluations))
+        error = _reserved_id_refusal(generated)
+        error.details["base"] = {"revision_id": "r0", "publication_id": "pub0"}
+        raise error
+
+    monkeypatch.setattr(generated, "commit_timeline", refuse)
+
+    def edit(working):
+        evaluations.append(1)
+        working.move("parent/clip:b", 2)
+
+    with pytest.raises(CommitConflict):
+        tl.commit(edit)
+    assert len(evaluations) == 3
+
+
 def test_three_evaluation_bound_saves_function_record(connected, monkeypatch):
     tl = opened(connected)
     _, generated, path = connected

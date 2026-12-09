@@ -456,12 +456,13 @@ def _configure_edit(subparser: argparse.ArgumentParser) -> None:
                            help="Timeline id or slug with a saved working copy (or use --file).")
     subparser.add_argument("--file", default=None, help="Edit a local checkout file instead of the working copy.")
     subparser.add_argument("--draft", default=None, help="Working copy name (default: current working copy).")
-    subparser.add_argument("--operations", metavar="JSON_FILE", help="Commit a JSON file of media add operations together; see docs/timelines/batch-operations.md.")
+    subparser.add_argument("--operations", metavar="JSON_FILE", help="Commit a JSON file of media add operations together (the batch form of --add-media); see docs/timelines/batch-operations.md.")
     subparser.add_argument("--clip", help="Clip by address (c30.cover), layer name, asset key, id or prefix, element, or on-screen text.")
     subparser.add_argument("--near", default=None, help="With --clip: the match nearest this word or time.")
     subparser.add_argument("--add-media", dest="add_media", default=None, metavar="FILE|HANDLE|KEY",
                            help="Add an audio media clip; audio tracks stay independent of picture cuts "
-                                "(needs --track and --on; --for/--until/--trim-in/--trim-out/--gain-db/--id optional).")
+                                "(needs --track and --on; --for/--until/--trim-in/--trim-out/--gain-db/--id optional). "
+                                "Adds one clip; for several use --operations.")
     subparser.add_argument("--add-layer", dest="add_layer", default=None, metavar="ELEMENT",
                            help="Add media directly through the commit door, including the first clip "
                                 "(--layer-asset FILE|HANDLE|KEY --on SECONDS --for SECONDS --track V1). "
@@ -670,6 +671,10 @@ def _configure_import_scene(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument("--timeline", default=None, help="Timeline ID or slug (default: selected timeline).")
     subparser.add_argument("--at", type=float, default=0, help="Placement time in seconds.")
     subparser.add_argument("--track", default="V1", help="Visual track ID (default: V1).")
+    subparser.add_argument("--clip-id", dest="clip_id", default=None,
+                           help="Clip id to give the placed world (default: generated).")
+    subparser.add_argument("--from", dest="from_s", type=float, default=None, help="Start the scene at this second of its own time (default: 0).")
+    subparser.add_argument("--to", dest="to_s", type=float, default=None, help="Stop the scene at this second of its own time (default: its end).")
     _add_json_flag(subparser)
     subparser.set_defaults(handler=_cmd_import_scene)
 
