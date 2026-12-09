@@ -1,8 +1,9 @@
-name: 09 R1.2 Agent-only five-target capacity observations
-run-name: R1.2 Agent capacity observations ${{ github.sha }}
+name: 09 R1.2 Agent-only Windows capacity retry
+run-name: R1.2 Windows capacity retry ${{ github.sha }}
 
-# Authorized by core-orchestrator #2687/7536554678. Non-landing proof only.
-# Exactly one non-forced push from Agent 1a21d6bd5a3f6d425ccafb3aa780007ce930a024.
+# Single Windows retry authorized by core-orchestrator #2687/7550846227.
+# Non-landing proof only; original four target observations are retained.
+# Exactly one non-forced push from original proof 8a54a44194393dc5385a33a17b16009c70509338.
 on:
   push:
     branches: [proof/09/R1.2-capacity]
@@ -17,7 +18,7 @@ concurrency:
 
 jobs:
   collect:
-    if: ${{ github.event_name == 'push' && github.repository == 'banodoco/astrid-agent' && github.ref == 'refs/heads/proof/09/R1.2-capacity' && github.run_attempt == 1 && github.event.before == '1a21d6bd5a3f6d425ccafb3aa780007ce930a024' && github.event.after == github.sha && !github.event.forced }}
+    if: ${{ github.event_name == 'push' && github.repository == 'banodoco/astrid-agent' && github.ref == 'refs/heads/proof/09/R1.2-capacity' && github.run_attempt == 1 && github.event.before == '8a54a44194393dc5385a33a17b16009c70509338' && github.event.after == github.sha && !github.event.forced }}
     name: R1.2 observe ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
@@ -25,20 +26,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: linux-x64
-            runner: ubuntu-24.04
-          - target: linux-arm64
-            runner: ubuntu-24.04-arm
-          - target: macos-arm64
-            runner: macos-15
-          - target: macos-x64
-            runner: macos-15-intel
           - target: windows-x64
             runner: windows-2025
     env:
       B1_APPROVED_TARGET: ${{ matrix.target }}
       B1_LEAD_MAPPING: https://github.com/banodoco/astrid-dev/issues/2686#issuecomment-7446960211
       R12_RULING: https://github.com/banodoco/astrid-dev/issues/2687#issuecomment-7536554678
+      R12_RETRY_RULING: https://github.com/banodoco/astrid-dev/issues/2687#issuecomment-7550846227
       B1_APPROVED_PROOF_SHA: ${{ github.sha }}
       GITHUB_WORKFLOW_SHA: ${{ github.workflow_sha }}
     steps:
@@ -49,7 +43,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 2
+          fetch-depth: 3
           path: proof
           persist-credentials: false
       - name: Check out exact App bootstrap and manifest producer (read-only)
@@ -77,13 +71,111 @@ jobs:
           B1_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         shell: bash
         run: |
-          python proof/tests/proof/09-r1.2-capacity/capacity-collector.py --target "$B1_APPROVED_TARGET" --proof-source proof --candidate candidate --artifact "$RUNNER_TEMP/r12-capacity-artifact"
-      - name: Retain raw samples, observation and console evidence
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import shutil
+          import subprocess
+          import sys
+          import types
+          
+          proof = Path("proof").resolve(strict=True)
+          candidate = Path("candidate").resolve(strict=True)
+          artifact = (Path(os.environ["RUNNER_TEMP"]) / "r12-capacity-artifact").resolve()
+          artifact.mkdir(parents=True, exist_ok=True)
+          original = "8a54a44194393dc5385a33a17b16009c70509338"
+          agent = "1a21d6bd5a3f6d425ccafb3aa780007ce930a024"
+          workflow_path = ".github/workflows/09-r1-2-capacity-proof.yml"
+          collector_path = "tests/proof/09-r1.2-capacity/capacity-collector.py"
+          inputs_path = "tests/proof/09-r1.2-capacity/manifest-inputs.json"
+          
+          def require(ok, message):
+              if not ok:
+                  raise RuntimeError(message)
+          
+          def git(*args):
+              return subprocess.check_output(["git", "-C", str(proof), *args], text=True).strip()
+          
+          head = git("rev-parse", "HEAD")
+          require(head == os.environ["GITHUB_SHA"] == os.environ["GITHUB_WORKFLOW_SHA"]
+                  == os.environ["B1_APPROVED_PROOF_SHA"], "wrong retry workflow/checkout SHA")
+          require(os.environ["R12_RETRY_RULING"] == "https://github.com/banodoco/astrid-dev/issues/2687#issuecomment-7550846227"
+                  and os.environ["B1_APPROVED_TARGET"] == "windows-x64", "wrong retry ruling/target")
+          require(git("rev-parse", "HEAD^") == original and git("rev-parse", "HEAD^^") == agent,
+                  "retry is not a child of the original exact proof")
+          require(git("diff", "--name-only", "HEAD^", "HEAD").splitlines() == [workflow_path],
+                  "retry modifies more than the authorized workflow")
+          require(git("hash-object", collector_path) == "a02f3e5085eba737ff6e66dcd1b2e88fce8c077b"
+                  and git("hash-object", inputs_path) == "fbcea7dbdd238353cec4c5f03e9592ae45987989",
+                  "retained collector or frozen inputs changed")
+          
+          # Keep the original tracked collector unchanged. Adapt only its proof topology
+          # check to the strictly validated workflow-only child, and separate the outer
+          # installer stdout/stderr. All product/phase assertions remain identical.
+          source_file = proof / collector_path
+          source = source_file.read_text(encoding="utf-8")
+          edits = [
+              ("    require(git(args.proof_source, \"rev-parse\", \"HEAD^\") == AGENT,\n            \"proof commit is not a direct child of the exact measured Agent\")", "    require(git(args.proof_source, \"rev-parse\", \"HEAD^\") == \"8a54a44194393dc5385a33a17b16009c70509338\"\n            and git(args.proof_source, \"rev-parse\", \"HEAD^^\") == AGENT\n            and set(git(args.proof_source, \"diff\", \"--name-only\", \"HEAD^\", \"HEAD\").splitlines()) == {WORKFLOW},\n            \"retry must be the one workflow-only child of the original proof and exact measured Agent\")"),
+              ("git(args.proof_source, \"diff\", \"--name-only\", \"HEAD^\", \"HEAD\").splitlines())\n            == {WORKFLOW, PROOF_DIR", "git(args.proof_source, \"diff\", \"--name-only\", \"HEAD^^\", \"HEAD\").splitlines())\n            == {WORKFLOW, PROOF_DIR"),
+              ("with (artifact / (name + \".stdout.txt\")).open(\"wb\") as output:", "with (artifact / (name + \".stdout.txt\")).open(\"wb\") as output, (artifact / (name + \".stderr.txt\")).open(\"wb\") as child_stderr:"),
+              ("stderr=subprocess.STDOUT, timeout=timeout, check=False)", "stderr=child_stderr, timeout=timeout, check=False)"),
+          ]
+          for before, after in edits:
+              require(source.count(before) == 1, "unexpected retained collector source")
+              source = source.replace(before, after, 1)
+          module = types.ModuleType("r12_capacity_retry")
+          module.__file__ = str(source_file)
+          sys.modules[module.__name__] = module
+          exec(compile(source, str(source_file), "exec"), module.__dict__)
+          (artifact / "retry-provenance.json").write_text(json.dumps({
+              "retry_ruling": os.environ["R12_RETRY_RULING"],
+              "original_proof": original,
+              "retry_workflow_sha": head,
+              "agent_sha": agent,
+              "target": "windows-x64",
+              "collector_git_blob": "a02f3e5085eba737ff6e66dcd1b2e88fce8c077b",
+              "frozen_inputs_git_blob": "fbcea7dbdd238353cec4c5f03e9592ae45987989",
+              "effective_collector_sha256": hashlib.sha256(source.encode("utf-8")).hexdigest(),
+              "runtime_adaptation": "strict workflow-only successor lineage; split installer stderr; retain cold install log after phase",
+          }, indent=2) + "\n", encoding="utf-8")
+          original_phase = module.phase
+          
+          def phase_with_cold_log(name, argv, env, layout, allocation, artifact, timeout):
+              try:
+                  return original_phase(name, argv, env, layout, allocation, artifact, timeout)
+              finally:
+                  if name == "cold_direct_install":
+                      # The pinned PS bootstrap appends child stderr to install.log.
+                      # Backend.run likewise records both separate/merged command output
+                      # and the CLI's actual traceback there. Copy the exact known
+                      # disposable-root log after sampling stops, before any update.
+                      source_log = layout.log_dir / "install.log"
+                      retained_log = artifact / "cold_direct_install.install.log"
+                      details = {"source": str(source_log), "retained": False}
+                      try:
+                          shutil.copyfile(source_log, retained_log)
+                          data = retained_log.read_bytes()
+                          details.update({"retained": True, "bytes": len(data),
+                                          "sha256": hashlib.sha256(data).hexdigest()})
+                      except OSError as exc:
+                          details["error"] = str(exc)
+                      (artifact / "cold_direct_install.log-retention.json").write_text(
+                          json.dumps(details, indent=2) + "\n", encoding="utf-8")
+          
+          module.phase = phase_with_cold_log
+          sys.argv = [str(source_file), "--target", "windows-x64",
+                      "--proof-source", str(proof), "--candidate", str(candidate),
+                      "--artifact", str(artifact)]
+          raise SystemExit(module.main())
+          PY
+      - name: Retain raw samples, observation, child stderr and cold install log
         if: always()
         uses: actions/upload-artifact@v4
         with:
           retention-days: 30
-          name: r12-capacity-${{ matrix.target }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: r12-capacity-retry-${{ matrix.target }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/r12-capacity-artifact/
           if-no-files-found: warn
           compression-level: 0
