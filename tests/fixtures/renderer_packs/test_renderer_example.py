@@ -52,6 +52,30 @@ def test_example_is_discovered_and_draws_real_alpha_frames(tmp_path):
 
 @pytest.mark.integration
 @pytest.mark.remotion
+@pytest.mark.timeout(900)
+def test_cr9_joined_cli_clip_copy_and_editor_out_of_date_rerender(tmp_path):
+    """CR-9: fresh-process CLI --clip, edit, editor-door lookup and re-render."""
+    result = subprocess.run([sys.executable, str(FIXTURES / "renderer_example_journey.py"),
+                             "joined", str(tmp_path / "joined-proof")],
+                            capture_output=True, text=True, timeout=840, cwd=ROOT)
+    assert result.returncode == 0, result.stdout + result.stderr
+    proof = json.loads(result.stdout)
+    assert proof["clips"] == ["hello-square-1", "world-1", "title-1"]
+    assert proof["descriptor"]["renderability"]["preview"] == "rendered"
+    assert proof["film"]["frames"] == 24 and proof["film"]["seconds"] > 0
+    assert proof["cli"]["reused_second_call"] is True
+    assert proof["cli"]["copy_frames"] == 24 and proof["cli"]["seconds"] > 0
+    assert proof["lookup"]["current"] is False
+    assert proof["lookup"]["task_id"] == proof["cli"]["task_id"]
+    assert proof["lookup"]["render_identity"] != proof["cli"]["render_identity"]
+    assert proof["rerender"]["current"] is True
+    assert proof["rerender"]["task_id"] != proof["cli"]["task_id"]
+    assert proof["rerender"]["render_identity"] == proof["lookup"]["render_identity"]
+    assert proof["new_revision"] != proof["revision"]
+
+
+@pytest.mark.integration
+@pytest.mark.remotion
 @pytest.mark.timeout(300)
 def test_example_saved_exported_and_rendered_from_editor():
     """Closing proof: no fake discovery, source map, task or browser response."""

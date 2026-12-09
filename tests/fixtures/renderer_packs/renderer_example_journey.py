@@ -167,7 +167,7 @@ window.astridScene = {
             "packageBody": encoded, "html": html}
 
 
-def save_film(client, descriptor: dict) -> tuple[str, str, dict]:
+def save_film(client, descriptor: dict, *, with_text: bool = False) -> tuple[str, str, dict]:
     from astrid.sdk.timeline._clip_commands import capture_clip_add
     from astrid.sdk.timeline.capture import capture_track_create
     from astrid.sdk.timeline.commands import execute
@@ -179,13 +179,16 @@ def save_film(client, descriptor: dict) -> tuple[str, str, dict]:
     opened = ok(client.timelines.open_bundle(project, "film"))
     bundle = opened["bundle"]
     commands = []
-    for track in ("square", "world"):
+    for track in ("square", "world", "titles") if with_text else ("square", "world"):
         command = capture_track_create(bundle, "parent", {"id": track, "kind": "visual", "label": track})
         commands.append(command)
         bundle = execute(bundle, [command]).bundle
     clips = [element_clip(descriptor),
              {"id": "world-1", "track": "world", "clipType": "haus.astrid.liveScene",
               "at": 0, "hold": FRAMES / FPS, "app": {"liveScene": package}}]
+    if with_text:
+        clips.append({"id": "title-1", "track": "titles", "clipType": "text", "at": 0,
+                      "hold": FRAMES / FPS, "text": {"content": "CR-9 title", "fontSize": 24}})
     for row in clips:
         command = capture_clip_add(bundle, "parent", row)
         commands.append(command)
@@ -312,9 +315,221 @@ def serve(work: Path) -> None:
         daemon.stop()
 
 
+def _clip_http(endpoint: str, token: str, path: str, body: dict, key: str) -> dict:
+    request = urllib.request.Request(
+        endpoint + path, method="POST",
+        data=json.dumps(body).encode(),
+        headers={"Authorization": "Bearer " + token, "Content-Type": "application/json",
+                 "Idempotency-Key": key})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return json.loads(response.read())["data"]
+
+
+def _poll_clip(endpoint: str, token: str, path: str, body: dict, key: str, *, complete) -> dict:
+    import time
+
+    deadline = time.monotonic() + 240
+    while True:
+        data = _clip_http(endpoint, token, path, body, key)
+        if complete(data):
+            return data
+        if time.monotonic() > deadline:
+            raise AssertionError(f"clip request did not complete at {path}: {data}")
+        time.sleep(0.5)
+
+
+def _decode_copy(data: bytes) -> tuple:
+    stride = WIDTH * HEIGHT * 4
+    assert len(data) == FRAMES * stride, len(data)
+    first, last = data[:stride], data[-stride:]
+
+    def pixel(frame, x, y):
+        offset = (y * WIDTH + x) * 4
+        return tuple(frame[offset:offset + 4])
+
+    return pixel(first, 5, 35), pixel(last, 5, 35)
+
+
+def joined(work: Path) -> dict:
+    """CR-9: CLI --clip copy, then an edit the editor door reports out of date."""
+    import time
+
+    from astrid.core.execution.generic_host import GenericPackHost, RuntimeProtocolClient
+    from astrid.sdk.client import AstridClient
+    from astrid.sdk.timeline._scalar_commands import capture_clip_set_params
+    from astrid.sdk.timeline.commands import execute
+    from tests.helpers.runtime import new_runtime_daemon
+
+    descriptor = discovered()
+    subprocess.run([sys.executable, str(ROOT / "scripts/gen_element_catalog.py")],
+                   cwd=ROOT, check=True, stdout=sys.stderr)
+    daemon = new_runtime_daemon(work / "realm", support_root=work / "support",
+                                authoring_profile="astrid").start()
+    host = None
+    try:
+        host = GenericPackHost(pack_roots=[ROOT / "astrid/packs/rendering"],
+            client=RuntimeProtocolClient(daemon.endpoint, daemon.worker_token),
+            executor_id="astrid-pack-host", attempt_root=work / "attempts")
+        host.discover()
+        host.register(deliberate=True)
+        client = AstridClient.open(endpoint=daemon.endpoint, credential=daemon.credential_path,
+            realm_id=daemon.service.realm["id"], actor_id="owner", client_name="cr9-joined",
+            client_version="1", protocol_version="workspace.v1")
+        project, revision, config = save_film(client, descriptor, with_text=True)
+        assert [clip["id"] for clip in config["clips"]] == [CLIP_ID, "world-1", "title-1"]
+        credential_file = browser_credential(daemon, work)
+        token = json.loads(credential_file.read_text())["token"]
+        failure: list[BaseException] = []
+        stop = threading.Event()
+
+        def claim_loop():
+            try:
+                while not stop.is_set():
+                    host.run(once=True)
+                    stop.wait(0.1)
+            except BaseException as error:
+                failure.append(error)
+                stop.set()
+
+        worker = threading.Thread(target=claim_loop, name="cr9-real-host", daemon=True)
+        worker.start()
+        try:
+            started = time.monotonic()
+            exported = client.invoke_result("rendering.render", kind="executor", project=project,
+                inputs={"timeline_ref": "film", "output_name": "joined.mp4"}, wait=True,
+                read_managed_outputs=True, timeout_seconds=240, poll_seconds=0.1)
+            export_seconds = time.monotonic() - started
+            assert exported.ok, exported.to_dict()
+            if failure:
+                raise failure[0]
+            rows = exported.outputs["managed_outputs"]
+            video_row, = [row for row in rows if row["output_port"] == "video"]
+            film_path = work / "joined.mp4"
+            film_path.write_bytes(client.media.read_bytes(video_row["object_id"]))
+            pixels = subprocess.run(["ffmpeg", "-v", "error", "-i", str(film_path), "-f", "rawvideo",
+                "-pix_fmt", "rgb24", "-threads", "1", "-"], check=True, capture_output=True).stdout
+            stride = WIDTH * HEIGHT * 3
+            assert len(pixels) == FRAMES * stride
+            def near(frame, x, y, color):
+                offset = frame * stride + (y * WIDTH + x) * 3
+                actual = tuple(pixels[offset:offset + 3])
+                assert all(abs(a - b) < 35 for a, b in zip(actual, color)), (frame, x, y, actual)
+            near(0, 5, 35, (240, 210, 20))
+            near(FRAMES - 1, 150, 35, (240, 210, 20))
+
+            # The public CLI, in a fresh process, renders the Python clip copy.
+            owner_credential = json.loads(Path(daemon.credential_path).read_text())
+            connection = work / "prepared-connection.json"
+            connection.write_text(json.dumps({
+                "endpoint": daemon.endpoint,
+                "credential_file": str(daemon.credential_path),
+                "realm_id": daemon.service.realm["id"],
+                "actor_id": owner_credential.get("actor_id", "owner"),
+            }))
+            cli_env = dict(environment(ROOT, work), ASTRID_PREPARED_CONNECTION=str(connection))
+            argv = [sys.executable, "-m", "astrid", "timelines", "render", "film",
+                    "--project", "cr6-example", "--clip", CLIP_ID, "--json"]
+            started = time.monotonic()
+            cli = subprocess.run(argv, cwd=ROOT, env=cli_env, capture_output=True, text=True, timeout=300)
+            cli_seconds = time.monotonic() - started
+            assert cli.returncode == 0, cli.stdout + cli.stderr
+            payload = json.loads(cli.stdout)
+            assert payload["ok"] is True, payload
+            cli_outputs = payload["data"]["outputs"]
+            cli_task = payload["data"]["kernel_task_id"]
+            cli_identity = cli_outputs["render_identity"]
+            copy_path = Path(cli_outputs["clip_copy"])
+            sheet_path = Path(cli_outputs["contact_sheet"])
+            if not copy_path.is_absolute():
+                copy_path = ROOT / copy_path
+            if not sheet_path.is_absolute():
+                sheet_path = ROOT / sheet_path
+            assert copy_path.is_file() and sheet_path.is_file(), (copy_path, sheet_path)
+            raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(copy_path), "-f", "rawvideo",
+                                  "-pix_fmt", "rgba", "-threads", "1", "-"],
+                                 check=True, capture_output=True).stdout
+            first_pixel, faded_pixel = _decode_copy(raw)
+            assert first_pixel[3] > 250 and faded_pixel[3] < 10, (first_pixel, faded_pixel)
+            from PIL import Image
+            with Image.open(sheet_path) as sheet:
+                assert sheet.size == (WIDTH * 3, HEIGHT), sheet.size
+            cli_bytes = copy_path.read_bytes()
+
+            reused = subprocess.run(argv, cwd=ROOT, env=cli_env, capture_output=True, text=True, timeout=300)
+            assert reused.returncode == 0, reused.stdout + reused.stderr
+            assert json.loads(reused.stdout)["data"]["outputs"]["reused"] is True
+
+            # An edit through the canonical commit door: new colour, new revision.
+            opened = ok(client.timelines.open_bundle(project, "film"))
+            bundle = opened["bundle"]
+            command = capture_clip_set_params(bundle, f"parent/clip:{CLIP_ID}",
+                                              values={"color": "#2140f0"})
+            bundle = execute(bundle, [command]).bundle
+            head = ok(client.timelines.history(project, "film", limit=100))["head"]
+            saved = ok(client.timelines.commit(project, "film", {
+                "api_version": 1, "project_id": project, "timeline_id": "film",
+                "base_revision_id": head["revision_id"], "base_publication_id": head["publication_id"],
+                "commands": [command],
+            }, idempotency_key="cr9-edit-color"))
+            new_revision = saved["accepted_revision_id"]
+            reopened = ok(client.timelines.open_bundle(project, "film", revision_id=new_revision))["bundle"]
+            square, = [clip for clip in reopened["parent"]["clips"] if clip["id"] == CLIP_ID]
+            assert square["params"]["color"] == "#2140f0", square
+
+            # The editor's request door: lookup reports the old copy out of date.
+            body = {"project": project, "revision": new_revision, "clip": CLIP_ID}
+            found = _poll_clip(daemon.endpoint, token, "/v1/clip-renders/lookup", body,
+                               "cr9-lookup-" + new_revision[:16],
+                               complete=lambda d: d.get("phase") == "complete" and d.get("copy"))
+            assert found["copy"]["current"] is False, found
+            assert found["copy"]["task_id"] == cli_task, found
+            assert found["copy"]["render_identity"] != cli_identity, found
+
+            # The editor's button re-renders it against the same real Runtime.
+            done = _poll_clip(daemon.endpoint, token, "/v1/clip-renders", body,
+                              "cr9-render-" + new_revision[:16],
+                              complete=lambda d: d.get("phase") == "complete"
+                              and (d.get("copy") or {}).get("current") is True)
+            assert done["copy"]["task_id"] != cli_task, done
+            assert set(done["copy"]["outputs"]) == {"clip_copy", "contact_sheet"}, done
+            new_bytes = client.media.read_bytes(done["copy"]["outputs"]["clip_copy"]["object_id"])
+            assert new_bytes != cli_bytes
+            raw = subprocess.run(["ffmpeg", "-v", "error", "-i", "-", "-f", "rawvideo",
+                                  "-pix_fmt", "rgba", "-threads", "1", "-"],
+                                 input=new_bytes, check=True, capture_output=True).stdout
+            blue_pixel, _ = _decode_copy(raw)
+            assert blue_pixel[3] > 250 and abs(blue_pixel[0] - 33) < 35 \
+                and abs(blue_pixel[1] - 64) < 35 and abs(blue_pixel[2] - 240) < 35, blue_pixel
+            if failure:
+                raise failure[0]
+            return {
+                "project": project, "revision": revision, "new_revision": new_revision,
+                "descriptor": descriptor,
+                "film": {"frames": FRAMES, "task_id": exported.kernel_task_id,
+                         "seconds": round(export_seconds, 3)},
+                "cli": {"task_id": cli_task, "render_identity": cli_identity,
+                        "reused_second_call": True, "seconds": round(cli_seconds, 3),
+                        "copy_frames": FRAMES, "contact_sheet": [WIDTH * 3, HEIGHT]},
+                "lookup": {"current": False, "task_id": found["copy"]["task_id"],
+                           "render_identity": found["copy"]["render_identity"]},
+                "rerender": {"task_id": done["copy"]["task_id"], "current": True,
+                             "render_identity": done["copy"]["render_identity"]},
+                "clips": [clip["id"] for clip in config["clips"]],
+            }
+        finally:
+            stop.set()
+            host.shutdown()
+            worker.join(timeout=20)
+            assert not worker.is_alive(), "real host did not stop"
+    finally:
+        if host is not None:
+            host.shutdown()
+        daemon.stop()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("probe", "serve"))
+    parser.add_argument("mode", choices=("probe", "serve", "joined"))
     parser.add_argument("work", type=Path)
     parser.add_argument("--staged", action="store_true")
     args = parser.parse_args()
@@ -329,6 +544,10 @@ def main() -> int:
         # Keep dependency diagnostics off the JSON response channel.
         with contextlib.redirect_stdout(sys.stderr):
             result = probe(work)
+        print(json.dumps(result), flush=True)
+    elif args.mode == "joined":
+        with contextlib.redirect_stdout(sys.stderr):
+            result = joined(work)
         print(json.dumps(result), flush=True)
     else:
         serve(work)
