@@ -257,6 +257,31 @@ def _validate_track_semantics(track: Mapping[str, Any]) -> list[str]:
     return reasons
 
 
+def _position_reasons(
+    clip: Mapping[str, Any], clip_id: Any, positioned: list[str], *, is_text: bool
+) -> list[str]:
+    """A media clip may sit in a box (x, y, width, height in canvas px, fit contain).
+
+    The layered compositor scales it into the box and overlays it at (x, y), as
+    Remotion's VisualClip does. A partial box, a text clip, or a non-positive size
+    is still refused.
+    """
+    if is_text:
+        return [f"Clip {clip_id!r} uses unsupported transforms: {', '.join(positioned)}"]
+    missing = sorted(_POSITION_KEYS - set(positioned))
+    if missing:
+        return [f"Clip {clip_id!r} uses unsupported transforms: {', '.join(positioned)} "
+                f"(a positioned clip needs x, y, width and height; missing {', '.join(missing)})"]
+    reasons = []
+    for key in ("x", "y", "width", "height"):
+        value = clip[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+            reasons.append(f"Clip {clip_id!r} property {key} must be a finite number")
+        elif key in ("width", "height") and float(value) <= 0:
+            reasons.append(f"Clip {clip_id!r} property {key} must be positive")
+    return reasons
+
+
 def _validate_clip_semantics(
     clip: Mapping[str, Any],
     track: Mapping[str, Any],
@@ -287,9 +312,7 @@ def _validate_clip_semantics(
 
     positioned = sorted(key for key in _POSITION_KEYS if key in clip)
     if positioned:
-        reasons.append(
-            f"Clip {clip_id!r} uses unsupported transforms: {', '.join(positioned)}"
-        )
+        reasons.extend(_position_reasons(clip, clip_id, positioned, is_text=is_text))
     cropped = sorted(
         key
         for key in _CROP_KEYS

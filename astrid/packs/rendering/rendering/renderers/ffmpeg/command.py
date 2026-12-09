@@ -61,6 +61,19 @@ class RenderCommandInputs:
     concat_list_path: Path | None = None
 
 
+def clip_box(clip: Mapping[str, Any]) -> tuple[int, int, int, int] | None:
+    """``(x, y, width, height)`` in canvas px for a positioned media clip, else None.
+
+    A positioned clip is drawn inside its box with ``fit: contain``, centred and
+    letterboxed transparently, as Remotion's VisualClip does. Support has already
+    refused partial or invalid boxes, so all four keys are present here.
+    """
+    if not all(key in clip for key in ("x", "y", "width", "height")):
+        return None
+    return (round(float(clip["x"])), round(float(clip["y"])),
+            max(1, round(float(clip["width"]))), max(1, round(float(clip["height"]))))
+
+
 def timeline_canvas(timeline_data: Mapping[str, Any]) -> tuple[int, int, int]:
     from astrid.core.rendering.profile import explicit_timeline_canvas
     explicit = explicit_timeline_canvas(timeline_data)
@@ -288,6 +301,9 @@ def build_filter_graph(
     from astrid.packs.rendering.rendering.renderers.ffmpeg.elements import INTERMEDIATE_PREFIX
     if any(str(clip.get("asset", "")).startswith(INTERMEDIATE_PREFIX) for clip in all_visual):
         legacy = False
+    # Positioned clips are drawn into their box on the layered path.
+    if any(clip_box(clip) for clip in all_visual):
+        legacy = False
     if not legacy:
         copy_video_input = None
     layered_spine = copy_video_input is None and not legacy
@@ -310,14 +326,16 @@ def build_filter_graph(
                 # early on both sides, so every frame time falls well inside one window.
                 at = (start_frame - 0.5) / fps
                 end = (clip_end_frame(clip, fps) - 0.5) / fps
+                box = clip_box(clip)
+                bx, by, bw, bh = box if box else (0, 0, width, height)
                 filters.append(
                     f"[{inp}:v]trim=start={start:.6f}:duration={clip_source_duration(clip):.6f},"
-                    f"setpts=PTS-STARTPTS,format=rgba,scale={width}:{height}:force_original_aspect_ratio=decrease,"
-                    f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black@0,"
+                    f"setpts=PTS-STARTPTS,format=rgba,scale={bw}:{bh}:force_original_aspect_ratio=decrease,"
+                    f"pad={bw}:{bh}:(ow-iw)/2:(oh-ih)/2:color=black@0,"
                     f"fps={fps},tpad=stop_mode=clone:stop_duration=1,trim=end_frame={frames},"
                     f"setpts=PTS-STARTPTS+{start_frame}/{fps}/TB[clip{layer}]"
                 )
-                filters.append(f"[{spine}][clip{layer}]overlay=0:0:eof_action=pass:enable='gte(t,{max(at, 0.0):.6f})*lt(t,{end:.6f})':format=auto[layer{layer + 1}]")
+                filters.append(f"[{spine}][clip{layer}]overlay={bx}:{by}:eof_action=pass:enable='gte(t,{max(at, 0.0):.6f})*lt(t,{end:.6f})':format=auto[layer{layer + 1}]")
                 layer += 1
                 spine = f"layer{layer}"
         if not inputs.text_overlays:
