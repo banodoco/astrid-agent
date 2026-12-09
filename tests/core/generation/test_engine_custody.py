@@ -882,6 +882,74 @@ def test_engine_survives_two_finite_client_exits_and_uses_existing_vibe_registry
     assert len(list(Path(client.control).glob("*.json"))) == 1
 
 
+def _cpu_source_patch_operation(root, recipe, source, operation):
+    from astrid.core.generation.engine_runner import _HELPER_SCHEMA
+    from astrid.core.generation.engine_runner_target import dispatch
+
+    payload = {"schema": _HELPER_SCHEMA, "engine": recipe.engine, "platform": recipe.platform,
+               "root": str(root), "recipe_sha256": recipe_digest(recipe),
+               "helper_sha256": _sha(helper_manifest(recipe)), "source": source}
+    result = dispatch(operation, payload)
+    assert result["schema"] == _HELPER_SCHEMA and result["operation"] == operation
+    return result["facts"]
+
+
+def _stage_cpu_custom_source_patches(root, recipe):
+    for source in sorted({patch.source for patch in recipe.source_patches}):
+        _cpu_source_patch_operation(root, recipe, source, "apply-source-patches")
+        assert _cpu_source_patch_operation(root, recipe, source, "verify-source-patches") == {"changed": False}
+
+
+def test_cpu_custom_source_patches_before_receipt(tmp_path, monkeypatch):
+    from astrid.core.generation import engine_recipe
+    from astrid.core.generation.engine_contracts import DataRef, IntegrityError
+
+    canonical = load_recipe("comfyui", PLATFORM)
+    assert canonical.source_patches
+    sources = {source.name: source for source in canonical.sources}
+    # Independent, offline before-byte witnesses. Keep the actual packaged
+    # replacement references and after digests, not synthetic replacements.
+    before = {patch: (patch.path + "\nCPU before witness\n").encode() for patch in canonical.source_patches}
+    recipe = replace(canonical, source_patches=tuple(
+        replace(patch, sha256_before=hashlib.sha256(before[patch]).hexdigest())
+        for patch in canonical.source_patches))
+    monkeypatch.setattr(engine_recipe, "load_recipe", lambda engine, platform: recipe)
+    paths = {}
+    for patch, data in before.items():
+        path = tmp_path / sources[patch.source].relative_path / patch.path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        paths[patch] = path
+
+    for source in sorted({patch.source for patch in canonical.source_patches}):
+        with pytest.raises(IntegrityError, match="source patch digest mismatch"):
+            _cpu_source_patch_operation(tmp_path, recipe, source, "verify-source-patches")
+    assert all(path.read_bytes() == before[patch] for patch, path in paths.items())
+
+    _stage_cpu_custom_source_patches(tmp_path, recipe)
+    after = {}
+    for patch, path in paths.items():
+        _, expected = engine_recipe._read_ref(DataRef(patch.replacement, patch.sha256_after))
+        after[patch] = expected
+        assert path.read_bytes() == expected
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == patch.sha256_after
+    for source in sorted({patch.source for patch in canonical.source_patches}):
+        assert _cpu_source_patch_operation(tmp_path, recipe, source, "verify-source-patches") == {"changed": False}
+
+    patch = canonical.source_patches[0]
+    unexpected = b"unexpected CPU source bytes"
+    paths[patch].write_bytes(unexpected)
+    for operation in ("verify-source-patches", "apply-source-patches"):
+        with pytest.raises(IntegrityError, match="source patch digest mismatch"):
+            _cpu_source_patch_operation(tmp_path, recipe, patch.source, operation)
+        assert paths[patch].read_bytes() == unexpected
+    with pytest.raises(IntegrityError, match="source patch digest mismatch"):
+        _stage_cpu_custom_source_patches(tmp_path, recipe)
+    assert all(path.read_bytes() == (unexpected if p == patch else after[p])
+               for p, path in paths.items())
+    assert not (tmp_path / ".astrid-engine" / "install.json").exists()
+
+
 @pytest.fixture
 def cpu_h3_install(session, monkeypatch, request):
     """CPU inventory for the real receipt/preflight path, without GPU downloads.
@@ -1069,6 +1137,10 @@ def cpu_h3_install(session, monkeypatch, request):
                             "origin", spec.pin.revision], check=True, capture_output=True, timeout=180)
             subprocess.run(["git", "-C", str(checkout), "checkout", "--quiet", "--detach",
                             spec.pin.revision], check=True, capture_output=True, timeout=60)
+    if getattr(request, "include_custom_sources", False):
+        # The receipt claims an installed source, not a pristine checkout.
+        # Apply the canonical checked patches before any receipt or service.
+        _stage_cpu_custom_source_patches(root, engine_recipe.load_recipe("comfyui", PLATFORM))
     source_names = {s.name for s in original.sources}
     if not getattr(request, "include_custom_sources", False):
         source_names &= {"comfyui", "vibecomfy"}
@@ -1228,7 +1300,7 @@ def test_two_full_h3_runtime_runs_reuse_owned_native_service(cpu_h3_install, tmp
     from PIL import Image
     from contextlib import contextmanager
     from astrid.core import action_cli
-    from tests.core.test_action_cli_clip_rehearsal import _last_json_document, _probe
+    from astrid.core.media import ffprobe_metadata_strict
     from tests.helpers.h3_native_engine import observe_requests
 
     client, payload, recipe, root, started, bootstrap = cpu_h3_install
@@ -2506,6 +2578,19 @@ except DeadlineExceeded:
         server.shutdown()
         server.server_close()
         thread.join(timeout=3)
+
+
+
+def _last_json_document(stdout):
+    """The last JSON document the CLI printed (its final summary line)."""
+    start = stdout.rfind("\n{")
+    return json.loads(stdout[start + 1:] if start >= 0 else stdout)
+
+
+def _probe(path):
+    """The final media's first video stream as ffprobe reports it (raw stream fields)."""
+    streams = ffprobe_metadata_strict(path)._raw.get("streams", [])
+    return next(stream for stream in streams if stream.get("codec_type") == "video")
 
 
 @pytest.mark.parametrize("system, expected", [
