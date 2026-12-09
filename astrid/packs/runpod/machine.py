@@ -16,7 +16,8 @@ Money rules (pinned by ``tests/packs/runpod/test_machine.py``):
   starts, so a crashed host's job is cancelled by ``recover()``.
 * the pod keeps one long-lived Runtime (T5f): after the digest-verified fetch a
   detached reset (``pod_reset``) restores the empty-realm template in place,
-  before the lease settles warm; a failed reset releases the pod. The next job's
+  after host terminal publication and before the lease settles warm; a failed
+  reset releases the pod. The next job's
   command opens the prepared connection: no ``up`` and no ``connect`` per job.
 
 Warm reuse is keyed on one machine-custody digest of the account, the observed
@@ -538,6 +539,8 @@ class MachineLease:
     custody: Mapping[str, Any]
     warm: bool
     released: bool = False
+    #: The host owns the finalizer; the lease stays active until its reset completes.
+    cleanup_pending: bool = False
     #: The job's run directory and detached job directory, removed by the reset.
     run_dir: str | None = None
     job_dir: str | None = None
@@ -651,11 +654,21 @@ class RunPodMachine:
         self.adapter = adapter
         self._begin, self._done = begin, done
         self._observe_mounts = observe_mounts
+        self._register_cleanup: Callable[[Callable[[bool], None]], None] | None = None
 
     def for_host(self, adapter: Any, *, begin: Callable[[Any], None], done: Callable[[Any], None],
                  observe_mounts: Callable[[str, str], Mapping[str, Any]] | None = None) -> "RunPodMachine":
         return type(self)(adapter, begin=begin, done=done,
                           observe_mounts=observe_mounts or getattr(adapter, "observe_mounts", None))
+
+    def defer_cleanup(self, register: Callable[[Callable[[bool], None]], None]) -> None:
+        """Let the host run verified cleanup after its terminal publication.
+
+        The finalizer receives whether publication was confirmed. An unknown
+        outcome releases the exact pod instead of resetting it for warm reuse.
+        Direct machine callers keep the synchronous release contract.
+        """
+        self._register_cleanup = register
 
     def failure_recorder(self, job: Any, machine_of: Callable[[], Mapping[str, Any] | None],
                          timing: Any) -> Callable[[Mapping[str, Any]], None]:
@@ -1477,6 +1490,8 @@ class RunPodMachine:
 
     def release(self, lease: MachineLease, warm: bool, *, reason: str = "task_failed",
                 failure: BaseException | None = None, stage: str = "execution") -> None:
+        if lease.cleanup_pending:
+            return
         owner = self._require().lease_owner
         _stamp(getattr(lease, "timing", None), "release_started_at", first=True)
         observer_key = abort_event = None
@@ -1486,13 +1501,41 @@ class RunPodMachine:
             except Exception:  # noqa: BLE001 - custody: observation setup failure must not prevent exact release
                 _logger.debug("Could not begin failure observation; continuing release", exc_info=True)
                 pass  # _release_impl still fences unsafe custody and reconciles exact release.
-        try:
-            self._release_impl(lease, warm, reason=reason, failure=failure, stage=stage,
-                               abort_event=abort_event, observer_key=observer_key)
-        finally:
+        def ended() -> None:
             _stamp(getattr(lease, "timing", None), "released_at")
             if observer_key is not None:
                 owner.end_failure_observation(observer_key)
+
+        deferred = False
+        try:
+            pending = self._release_impl(lease, warm, reason=reason, failure=failure, stage=stage,
+                                         abort_event=abort_event, observer_key=observer_key)
+            if pending is not None:
+                lease.cleanup_pending = True
+
+                def finalize(terminal_confirmed: bool) -> None:
+                    nonlocal pending
+                    with owner.lock:
+                        cleanup, pending = pending, None
+                    if cleanup is None:
+                        return
+                    try:
+                        cleanup(terminal_confirmed)
+                    finally:
+                        lease.cleanup_pending = False
+                        ended()
+
+                deferred = True
+                try:
+                    assert self._register_cleanup is not None
+                    self._register_cleanup(finalize)
+                except BaseException:
+                    # A failed handoff must not strand the active lease.
+                    finalize(False)
+                    raise
+        finally:
+            if not deferred:
+                ended()
 
     def settle_interrupted_job(self, invocation) -> None:
         """Reconnect the original invocation for failed-job verification and reset."""
@@ -1515,8 +1558,8 @@ class RunPodMachine:
 
     def _release_impl(self, lease: MachineLease, warm: bool, *, reason: str,
                       failure: BaseException | None, stage: str,
-                      abort_event: Any = None, observer_key: Any = None) -> None:
-        """Reset a verified job's Runtime, then settle idle; release unsafe custody."""
+                      abort_event: Any = None, observer_key: Any = None) -> Callable[[bool], None] | None:
+        """Verify before publication; only reset and lease cleanup may be deferred."""
         from .worker_preparation import AcquisitionUnresolvedError
 
         adapter = self._require()
@@ -1668,17 +1711,6 @@ class RunPodMachine:
             warm, reason = False, rejection
         elif failure is not None:
             warm = True
-        if warm and job is not None and reason != "verification_timeout":
-            try:
-                self._reset(lease, verify_deadline=verify_deadline, paid_expiry=paid_expiry)
-                if (verify_deadline is not None and time.monotonic() >= verify_deadline) or owner.clock() >= paid_expiry:
-                    raise MachineError("failure reset exceeded the original paid limit")
-            except Exception as exc:  # noqa: BLE001 - custody: any failed reset must release the exact pod
-                _logger.debug("Remote reset failed; releasing the exact pod", exc_info=True)
-                lease.state.note("reset", "failed", error=type(exc).__name__)
-                warm, reason = False, "reset_failed"
-        if warm and stale:
-            self._save_installation(owner, lease, preparation, {"state": "stale_after_failure"})
         unreaped = getattr(lease.claim.ops, "unreaped_child", None)
         if unreaped is not None:
             owner.fence_unreaped_observer(lease.lease, lease.claim.pod_id, unreaped)
@@ -1697,49 +1729,76 @@ class RunPodMachine:
                 progress_phase=lease.failure_progress_phase)
         outcome = ("cancelled" if isinstance(failure, MachineRunCancelled) else
                    "failed" if failure else "success")
-        if not warm and summary is not None:
+
+        def complete(terminal_confirmed: bool) -> None:
+            nonlocal warm, reason
+            if not terminal_confirmed:
+                warm, reason = False, "settlement_unverified"
+            if warm and job is not None and reason != "verification_timeout":
+                try:
+                    self._reset(lease, verify_deadline=verify_deadline, paid_expiry=paid_expiry)
+                    if (verify_deadline is not None and time.monotonic() >= verify_deadline) or owner.clock() >= paid_expiry:
+                        raise MachineError("failure reset exceeded the original paid limit")
+                except Exception as exc:  # noqa: BLE001 - custody: any failed reset must release the exact pod
+                    _logger.debug("Remote reset failed; releasing the exact pod", exc_info=True)
+                    lease.state.note("reset", "failed", error=type(exc).__name__)
+                    warm, reason = False, "reset_failed"
+            if warm and stale:
+                self._save_installation(owner, lease, preparation, {"state": "stale_after_failure"})
+            unreaped = getattr(lease.claim.ops, "unreaped_child", None)
+            if unreaped is not None:
+                owner.fence_unreaped_observer(lease.lease, lease.claim.pod_id, unreaped)
+                lease.claim.ops = original_ops
+                raise AcquisitionUnresolvedError("bounded pod observer remains alive; exact custody is pending")
+            if not warm and summary is not None:
+                try:
+                    owner.note_failed_job(lease.lease, summary, outcome=outcome, node_ids=lease.node_ids,
+                                          node_names=lease.node_names)
+                except Exception:  # noqa: BLE001 - custody: diagnostic failure must not prevent unsafe release
+                    _logger.debug("Could not record the failed job before release", exc_info=True)
+                    pass  # Unsafe release still has priority over a diagnostic read/write.
+            self._finish(lease.lease)
+            if warm:
+                try:
+                    owner.settle(lease.lease, outcome=outcome, failure=summary, node_ids=lease.node_ids,
+                                 node_names=lease.node_names)
+                except Exception:  # noqa: BLE001 - custody: any settlement failure must still release the exact pod
+                    _logger.debug("Job settlement failed; releasing the exact pod", exc_info=True)
+                    if observer_key is not None:
+                        owner.end_failure_observation(observer_key)
+                    owner.release(reason="settlement_unverified", _expected_operation=lease.lease.operation_id,
+                                  expected_machine_id=lease.claim.pod_id)
+                    raise
+                lease.released = True
+                lease.kept, lease.release_reason = True, reason if reason == "verification_timeout" else None
+                record = owner._read()
+                info = record["lease"]
+                lease.expires_at = info.get("idle_expires_at")
+                lease.cost_usd = record.get("estimated_cost_usd", 0) + max(0, owner.clock() - info.get("accounted_at", info["started_at"])) * info.get("hourly_usd", 0) / 3600
+                lease.preparation_state = (info.get("preparation") or {}).get("state")
+                return
             try:
-                owner.note_failed_job(lease.lease, summary, outcome=outcome, node_ids=lease.node_ids,
-                                      node_names=lease.node_names)
-            except Exception:  # noqa: BLE001 - custody: diagnostic failure must not prevent unsafe release
-                _logger.debug("Could not record the failed job before release", exc_info=True)
-                pass  # Unsafe release still has priority over a diagnostic read/write.
-        self._finish(lease.lease)
-        if warm:
-            try:
-                owner.settle(lease.lease, outcome=outcome, failure=summary, node_ids=lease.node_ids,
-                             node_names=lease.node_names)
-            except Exception:  # noqa: BLE001 - custody: any settlement failure must still release the exact pod
-                _logger.debug("Job settlement failed; releasing the exact pod", exc_info=True)
                 if observer_key is not None:
                     owner.end_failure_observation(observer_key)
-                owner.release(reason="settlement_unverified", _expected_operation=lease.lease.operation_id,
+                lease.kept, lease.release_reason = False, reason
+                owner.release(reason=reason, _expected_operation=lease.lease.operation_id,
                               expected_machine_id=lease.claim.pod_id)
-                raise
+            except AcquisitionUnresolvedError:
+                # A deadline or explicit release may already own the one terminal
+                # transition while it waits for this exact drain.
+                with owner.lock:
+                    record = owner._read()
+                    if not (owner._release_inflight and record is not None
+                            and record.get("operation_id") == lease.lease.operation_id
+                            and record.get("lease", {}).get("state") == "releasing"):
+                        raise
             lease.released = True
-            lease.kept, lease.release_reason = True, reason if reason == "verification_timeout" else None
-            record = owner._read()
-            info = record["lease"]
-            lease.expires_at = info.get("idle_expires_at")
-            lease.cost_usd = record.get("estimated_cost_usd", 0) + max(0, owner.clock() - info.get("accounted_at", info["started_at"])) * info.get("hourly_usd", 0) / 3600
-            lease.preparation_state = (info.get("preparation") or {}).get("state")
-            return
-        try:
-            if observer_key is not None:
-                owner.end_failure_observation(observer_key)
-            lease.kept, lease.release_reason = False, reason
-            owner.release(reason=reason, _expected_operation=lease.lease.operation_id,
-                          expected_machine_id=lease.claim.pod_id)
-        except AcquisitionUnresolvedError:
-            # A deadline or explicit release may already own the one terminal
-            # transition while it waits for this exact drain.
-            with owner.lock:
-                record = owner._read()
-                if not (owner._release_inflight and record is not None
-                        and record.get("operation_id") == lease.lease.operation_id
-                        and record.get("lease", {}).get("state") == "releasing"):
-                    raise
-        lease.released = True
+
+        if (self._register_cleanup is not None and warm and job is not None
+                and reason != "verification_timeout"):
+            return complete
+        complete(True)
+        return None
 
     def _reset(self, lease: MachineLease, *, verify_deadline: float | None = None,
                paid_expiry: float | None = None) -> dict[str, Any]:

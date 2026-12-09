@@ -388,6 +388,7 @@ def test_host_job_function_puts_timing_on_terminal_machine_and_writes_the_receip
                         lambda task: {"metadata": {"model": "cpu-image", "mode": "t2i"}})
     monkeypatch.setenv("ASTRID_MACHINE_POLL_SECONDS", "0")
     host_job(good, ok)
+    ok.pop("machine_finalizer")(True)  # Simulate the host's confirmed terminal publication.
     assert ok["machine"]["timing"]["phases"]["execution"]["seconds"] is not None and ok["machine"]["files"]
     assert not receipts.exists()
 
@@ -395,6 +396,7 @@ def test_host_job_function_puts_timing_on_terminal_machine_and_writes_the_receip
     bad = {}
     with pytest.raises(rm.MachineError):
         host_job(c.job(2), bad)
+    bad.pop("machine_finalizer")(True)
     receipt = _only(receipts)
     assert receipt["identity"]["attempt_id"] == "attempt-2" and receipt["stage"] == "execution"
     assert bad["machine"]["timing"] == receipt["timing"]
