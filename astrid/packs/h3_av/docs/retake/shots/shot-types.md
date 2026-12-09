@@ -28,7 +28,9 @@ Work down the list; the first rule that fits decides, and rules combine where no
    comes from the voice recording (see [voice](../voice/SKILL.md)).
 3. Speech, mouth visible:
    - real footage of the speaker exists and the cut can grow → **LC continuation**;
-   - the filmed frames must stay → **LM mouth mask with fixed audio**.
+   - the filmed frames must stay → **LM mouth mask with fixed audio**;
+   - re-saying a line in the speaker's own voice with no recorded slice → **LM** with
+     generated audio and a voice reference ([re-say a line](../takes/SKILL.md#re-say-a-line-in-a-close-up)).
 4. A region of existing footage changes (object, reflection, sign) → **R region
    replace**, as its own pass after any LC/LM pass.
 5. New picture, one beat → **M still to motion**: one anchor (the first frame).
